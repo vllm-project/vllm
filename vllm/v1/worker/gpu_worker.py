@@ -956,10 +956,9 @@ class Worker(WorkerBase):
                 profile_result.transient_peak_headroom += shortfall
                 profile_result.non_kv_cache_memory += shortfall
 
+        self.non_torch_memory = profile_result.non_torch_increase
+        self.peak_activation_memory = profile_result.torch_peak_increase
         self.total_consumed = profile_result.total_consumed
-        self.peak_activation_memory = (
-            profile_result.transient_peak_headroom + cudagraph_memory_estimate
-        )
         self.cudagraph_memory_estimate = cudagraph_memory_estimate
 
         self.available_kv_cache_memory_bytes = (
@@ -1006,6 +1005,69 @@ class Worker(WorkerBase):
                 current_util,
                 equiv_util,
                 suggested_util,
+            )
+
+        return self._reserve_mm_ipc_gpu_memory(
+            int(self.available_kv_cache_memory_bytes)
+        )
+
+    @staticmethod
+    def _uses_gpu_video_backend(mm_config) -> bool:
+        video_kwargs = mm_config.media_io_kwargs.get("video", {})
+        video_loader_backend = (
+            video_kwargs.get("video_backend") or envs.VLLM_VIDEO_LOADER_BACKEND
+        )
+        codec_backend = video_kwargs.get("backend")
+        return VIDEO_LOADER_REGISTRY.backend_requires_gpu(video_loader_backend) or (
+            codec_backend is not None
+            and VIDEO_LOADER_REGISTRY.backend_requires_gpu(codec_backend)
+        )
+
+    def _reserve_mm_ipc_gpu_memory(self, available_kv_cache_memory_bytes: int) -> int:
+        """Carve frontend multimodal GPU memory out of the KV cache.
+
+        The frontend (API-server) process allocates GPU memory for hardware
+        multimodal decoding. Raw decoded frames are bounded by
+        ``mm_ipc_gpu_memory_gb`` and acquired by the frontend semaphore. Some
+        decoders also keep persistent surfaces around; reserve a fixed upper
+        bound for those when the corresponding backend is configured.
+        """
+        mm_config = self.model_config.multimodal_config
+        if mm_config is None:
+            return available_kv_cache_memory_bytes
+
+        raw_frame_reserved_bytes = int(mm_config.mm_ipc_gpu_memory_gb * GiB_bytes)
+        # Each api_server_count process runs its OWN decoder surfaces + NVDEC/CUVID
+        # CUDA context on the GPU, outside this (worker) memory pool. Reserve that
+        # per-server footprint x api_server_count so gpu_memory_utilization bounds
+        # TOTAL GPU usage across all API-server processes. Without the multiply,
+        # HW decode overshoots the budget by ~(api_server_count-1) x per-server and
+        # OOMs at high gmu, while SW decode (no per-server GPU allocation) does not.
+        num_api_servers = max(1, getattr(self.parallel_config, "_api_process_count", 1))
+        per_server_decoder_bytes = (
+            PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES
+            * PYNVVIDEOCODEC_MAX_RETAINED_DECODERS
+            + PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES
+        )
+        decoder_reserved_bytes = (
+            num_api_servers * per_server_decoder_bytes
+            if self._uses_gpu_video_backend(mm_config)
+            else 0
+        )
+        reserved_bytes = raw_frame_reserved_bytes + decoder_reserved_bytes
+        if reserved_bytes <= 0:
+            return available_kv_cache_memory_bytes
+
+        remaining = available_kv_cache_memory_bytes - reserved_bytes
+        if remaining <= 0:
+            raise ValueError(
+                f"frontend multimodal GPU decoding reserves "
+                f"{format_gib(reserved_bytes)} GiB "
+                f"({format_gib(raw_frame_reserved_bytes)} GiB raw-frame budget, "
+                f"{format_gib(decoder_reserved_bytes)} GiB decoder cache budget), "
+                f"but only {format_gib(available_kv_cache_memory_bytes)} GiB is "
+                "available for the KV cache. Reduce mm_ipc_gpu_memory_gb, use a "
+                "different video backend, or increase gpu_memory_utilization."
             )
         elif (
             may_capture_graphs
