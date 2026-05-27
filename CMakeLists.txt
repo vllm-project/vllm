@@ -751,6 +751,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     DEFINES ENABLE_CUTLASS_MOE_SM100=1
   )
 
+  optional_cuda_sources(grouped_mm_c3x_sm120
+    ARCHS ${SM120_ARCHS}
+    SRCS "csrc/quantization/w8a8/cutlass/moe/grouped_mm_c3x_sm120.cu"
+    DEFINES ENABLE_CUTLASS_MOE_SM120=1
+  )
+
   # moe_data.cu is used by all CUTLASS MoE kernels.
   optional_cuda_sources(moe_data
     ARCHS 12.3: 9.0a ${SM100_ARCHS} ${SM120_ARCHS}
