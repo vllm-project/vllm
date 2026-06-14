@@ -4284,13 +4284,24 @@ class Scheduler(SchedulerInterface):
 
         elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
             # Check whether grammar compilation has finished.
-            struct_output_req = request.structured_output_request
-            if not struct_output_req or struct_output_req.grammar is None:
+            if request.request_id in self.grammar_compile_error_reqs:
                 return False
-            if isinstance(struct_output_req.grammar, Exception):
+            struct_output_req = request.structured_output_request
+            if struct_output_req is None:
+                return False
+            grammar = struct_output_req.grammar
+            if grammar is None:
+                timeout = self.vllm_config.structured_outputs_config.compilation_timeout
+                if struct_output_req.cancel_grammar_if_expired(timeout):
+                    self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                        code="grammar_compilation_timeout",
+                        message=f"Grammar compilation timed out after {timeout}s.",
+                    )
+                return False
+            if isinstance(grammar, Exception):
                 self.grammar_compile_error_reqs[request.request_id] = RequestError(
                     code="validation_error",
-                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
+                    message=f"Invalid structured outputs: {grammar}",
                 )
                 return False
             # Grammar is ready, promote to waiting state.

@@ -174,6 +174,7 @@ class StructuredOutputManager:
 
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         if self._use_async_grammar_compilation:
+            request.structured_output_request.start_compilation()
             grammar = self.executor.submit(self._create_grammar, request, backend)
         else:
             try:

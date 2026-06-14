@@ -49,6 +49,12 @@ request. You may also choose a specific backend, along with
 some options. A full set of options is available in the `vllm serve --help`
 text.
 
+The engine waits up to 10 seconds for asynchronous grammar compilation, including
+time in the compilation queue. Set
+`--structured-outputs-config.compilation_timeout` to change the limit or use
+`0` to disable it. A timeout fails the request and cancels the compilation if
+it is still queued.
+
 Now let's see an example for each of the cases, starting with the `choice`, as it's the easiest one:
 
 ??? code
