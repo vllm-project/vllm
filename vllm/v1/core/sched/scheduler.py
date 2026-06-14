@@ -1086,6 +1086,85 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        def _preempt_lowest_priority_running(request: Request) -> bool:
+            """Preempt a lower-priority running request for request admission."""
+            nonlocal token_budget, input_budget, encoder_compute_budget
+            nonlocal num_scheduled_encoder_inputs
+
+            # On a throttled step the waiting loop's prefill gate would hold
+            # the request after its victim was preempted.
+            if (
+                self.policy != SchedulingPolicy.PRIORITY
+                or self._pause_state != PauseState.UNPAUSED
+                or defer_prefills
+            ):
+                return False
+
+            # Requests admitted from the waiting queues in this step are not
+            # victims; their admission state is not unwound here.
+            admitted_req_ids = {req.request_id for req in scheduled_new_reqs}
+            preempted_req = max(
+                (r for r in self.running if r.request_id not in admitted_req_ids),
+                key=lambda r: (r.priority, r.arrival_time),
+                default=None,
+            )
+            # Lower numeric values indicate higher priority. Equal-priority
+            # waiting requests should not displace running requests.
+            if preempted_req is None or request.priority >= preempted_req.priority:
+                return False
+
+            preempted_encoder_inputs = scheduled_encoder_inputs.get(
+                preempted_req.request_id
+            )
+            if (
+                preempted_encoder_inputs
+                and not self.is_encoder_decoder
+                and not self.encoder_cache_manager.try_rollback_allocations(
+                    preempted_req, preempted_encoder_inputs
+                )
+            ):
+                return False
+
+            self.running.remove(preempted_req)
+            if self.lora_config:
+                lora_request = preempted_req.lora_request
+                if lora_request and lora_request.lora_int_id > 0:
+                    lora_id = lora_request.lora_int_id
+                    if not any(
+                        req.lora_request and req.lora_request.lora_int_id == lora_id
+                        for req in self.running
+                    ):
+                        scheduled_loras.discard(lora_id)
+            if preempted_req in scheduled_running_reqs:
+                preempted_req_id = preempted_req.request_id
+                if self.ec_connector is not None and not self.is_encoder_decoder:
+                    self.encoder_cache_manager.rollback_pending_loads(
+                        preempted_req, self.ec_connector.cancel_pending_load
+                    )
+                scheduled_running_reqs.remove(preempted_req)
+                restored = num_scheduled_tokens.pop(preempted_req_id)
+                token_budget += restored
+                input_budget += restored + draft_slots
+                req_to_new_blocks.pop(preempted_req_id)
+                scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                if preempted_encoder_inputs:
+                    del scheduled_encoder_inputs[preempted_req_id]
+                    num_embeds_to_restore = sum(
+                        preempted_req.get_num_encoder_embeds(i)
+                        for i in preempted_encoder_inputs
+                    )
+                    encoder_compute_budget += num_embeds_to_restore
+                    if iteration_details is not None:
+                        num_scheduled_encoder_inputs -= len(preempted_encoder_inputs)
+
+            self._preempt_request(
+                preempted_req,
+                scheduled_timestamp,
+                drop_stale_output=self.requires_kv_delivery,
+            )
+            preempted_reqs.append(preempted_req)
+            return True
+
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
@@ -1117,13 +1196,22 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            priority_preempt_exhausted = False
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
-                loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                at_capacity = num_running >= self.max_num_active_reqs
+                can_preempt_for_capacity = (
+                    at_capacity
+                    and not priority_preempt_exhausted
+                    and self.policy == SchedulingPolicy.PRIORITY
+                    and self._pause_state == PauseState.UNPAUSED
+                    and not defer_prefills
                 )
+                loads_only = (
+                    at_capacity and not can_preempt_for_capacity
+                ) or token_budget <= 0
                 if not loads_only:
                     # Requests holding KV blocks are always drained first, and are
                     # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
@@ -1172,6 +1260,20 @@ class Scheduler(SchedulerInterface):
                     # Scheduling would exceed max_loras, skip.
                     skip_request(request_queue)
                     continue
+
+                # If the running-request cap is the only blocker, a higher-priority
+                # waiting request can make room by preempting a running one.
+                if can_preempt_for_capacity and not _preempt_lowest_priority_running(
+                    request
+                ):
+                    if (
+                        take_async_kv
+                        and self.scheduler_config.max_num_inflight_kv_loads
+                        and self._pause_state == PauseState.UNPAUSED
+                    ):
+                        priority_preempt_exhausted = True
+                        continue
+                    break
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
