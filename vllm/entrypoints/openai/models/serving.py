@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from asyncio import Lock
+from asyncio import Lock, to_thread
 from collections import defaultdict
 from http import HTTPStatus
 
@@ -21,6 +21,7 @@ from vllm.entrypoints.serve.lora.protocol import (
 )
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
+from vllm.lora.cache_identity import compute_lora_cache_key
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 from vllm.utils.counter import AtomicCounter
@@ -191,6 +192,12 @@ class OpenAIServingModels:
             if base_model_name is not None and self.is_base_model(base_model_name):
                 lora_request.base_model_name = base_model_name
 
+            lora_request.lora_cache_key = await to_thread(
+                compute_lora_cache_key,
+                lora_path,
+                is_3d_lora_weight=lora_request.is_3d_lora_weight,
+            )
+
             # Validate that the adapter can be loaded into the engine
             # This will also preload it for incoming requests
             try:
@@ -213,7 +220,11 @@ class OpenAIServingModels:
                 )
 
             previous = self.lora_requests.get(lora_name)
-            if previous is not None and previous.lora_path == lora_path:
+            if (
+                previous is not None
+                and previous.lora_path == lora_path
+                and lora_request.lora_cache_key is None
+            ):
                 logger.warning(
                     "Reloaded LoRA adapter '%s' in place from the same path '%s'. "
                     "Prefix-cache blocks computed with its previous weights are "
