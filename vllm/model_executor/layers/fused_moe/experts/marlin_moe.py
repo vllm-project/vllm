@@ -26,8 +26,11 @@ from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
     LoRAExpertsMixin,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    RADIX_SORT_MIN_ROUTED_ENTRIES,
+    MoEAlignRadixScratch,
     batched_moe_align_block_size,
-    moe_align_block_size,
+    moe_align_block_size_radix,
+    moe_align_block_size_stable_small,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
@@ -230,6 +233,7 @@ def fused_marlin_moe(
     output: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
+    align_radix_scratch: MoEAlignRadixScratch | None = None,
 ) -> torch.Tensor:
     """This function computes a Mixture of Experts (MoE) layer using two sets of
     weights, w1 and w2, and top-k gating mechanism.
@@ -271,6 +275,9 @@ def fused_marlin_moe(
         activation_config (ApplyMoEActivationConfig|None): Extra
             configuration forwarded to the activation.
         mul_topk_weights_in_gemm2 (bool): Apply top-k weights in GEMM2.
+        align_radix_scratch (MoEAlignRadixScratch|None): Persistent scratch
+            buffers for the radix alignment path. Allocated call-locally
+            when omitted.
 
     Returns:
         torch.Tensor: The output tensor after applying the MoE layer.
@@ -318,13 +325,35 @@ def fused_marlin_moe(
         if M * topk / E / block_size_m < 0.9:
             break
 
-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids,
-        block_size_m,
-        global_num_experts,
-        expert_map,
-        ignore_invalid_experts=True,
-    )
+    if topk_ids.numel() >= RADIX_SORT_MIN_ROUTED_ENTRIES:
+        if align_radix_scratch is None:
+            # The functional API permits call-local output and GEMM workspaces.
+            # Production modular-kernel callers pass persistent scratch so
+            # serving and graph replay do not allocate here.
+            align_radix_scratch = MoEAlignRadixScratch(
+                max_num_tokens=topk_ids.size(0),
+                topk=topk,
+                num_experts=global_num_experts,
+                device=topk_ids.device,
+            )
+        sorted_token_ids, expert_ids, num_tokens_post_padded = (
+            moe_align_block_size_radix(
+                topk_ids,
+                block_size_m,
+                global_num_experts,
+                align_radix_scratch,
+                expert_map,
+            )
+        )
+    else:
+        sorted_token_ids, expert_ids, num_tokens_post_padded = (
+            moe_align_block_size_stable_small(
+                topk_ids,
+                block_size_m,
+                global_num_experts,
+                expert_map,
+            )
+        )
 
     assert activation is not None
     moe_output = _fused_marlin_moe(
@@ -535,6 +564,7 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
             or quant_config.use_int8_w8a16
             or quant_config.use_fp8_w8a16
         ), "Supports only {mxfp,nvfp,int}4_w4a16, int8_w8a16 or fp8_w8a16"
+        self._align_radix_scratch: MoEAlignRadixScratch | None = None
 
         super().__init__(
             moe_config=moe_config,
@@ -545,6 +575,20 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
         # Round the inputs of both GEMMs to MXFP8 values when the experts were
         # trained against MXFP8 activations.
         self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
+
+    def _get_align_radix_scratch(
+        self, topk_ids: torch.Tensor
+    ) -> MoEAlignRadixScratch | None:
+        if topk_ids.numel() < RADIX_SORT_MIN_ROUTED_ENTRIES:
+            return None
+        if self._align_radix_scratch is None:
+            self._align_radix_scratch = MoEAlignRadixScratch(
+                max_num_tokens=self.moe_config.max_num_tokens,
+                topk=self.moe_config.experts_per_token,
+                num_experts=self.moe_config.num_experts,
+                device=torch.device(self.moe_config.device),
+            )
+        return self._align_radix_scratch
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -792,6 +836,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 intermediate_cache13=workspace2,
                 intermediate_cache2=workspace13,
                 mul_topk_weights_in_gemm2=not hooked,
+                align_radix_scratch=self._get_align_radix_scratch(topk_ids),
             )
             return
 
@@ -899,6 +944,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             output=output,
             intermediate_cache13=workspace2,
             intermediate_cache2=workspace13,
+            align_radix_scratch=self._get_align_radix_scratch(topk_ids),
         )
 
     def moe_sum(
