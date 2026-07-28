@@ -2676,7 +2676,15 @@ class MooncakeConnectorWorker:
                 sender_tasks.add(asyncio.create_task(self._expire_sends_periodically()))
             ready_event.set()
             while True:
-                identity, metadata_bytes = await sock.recv_multipart()
+                frames = await sock.recv_multipart()
+                if len(frames) != 2:
+                    logger.warning(
+                        "Dropped malformed ZMQ envelope with %d frame(s) "
+                        "(expected 2). Possible malicious peer.",
+                        len(frames),
+                    )
+                    continue
+                identity, metadata_bytes = frames
                 # Handle lease control inline so it never queues behind transfers.
                 if await self._handle_control_message(identity, metadata_bytes, sock):
                     continue
