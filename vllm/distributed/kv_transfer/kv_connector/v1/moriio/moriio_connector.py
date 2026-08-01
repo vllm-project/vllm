@@ -60,6 +60,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     WriteTransferState,
     fill_remote_pod_from_config,
     fold_local_rank,
+    get_moriio_expected_ack_count,
     get_moriio_mode,
     get_peer_zmq_from_request_id,
     get_port_offset,
@@ -162,6 +163,7 @@ _MAX_LOCAL_MAMBA_TAIL_BLOCKS = 1
 # see the request would otherwise keep its transfer id forever.
 _MAX_UNMATCHED_WRITE_FAILURES = 4096
 _MAX_FINISHED_TRANSFER_IDS = 4096
+_PENDING_ACK_MAX_ENTRIES = 1024
 
 
 try:
@@ -254,19 +256,6 @@ def get_moriio_peer_tp_size(params: dict[str, Any] | None, local_tp_size: int) -
     """TP size of the peer named in `kv_transfer_params`; unknown means equal."""
     params = params or {}
     return int(params.get("remote_tp_size") or params.get("tp_size") or local_tp_size)
-
-
-def get_moriio_expected_ack_count(producer_tp_size: int, consumer_tp_size: int) -> int:
-    if producer_tp_size <= 0 or consumer_tp_size <= 0:
-        raise ValueError("TP sizes must be positive")
-    if consumer_tp_size <= producer_tp_size:
-        return 1
-    if consumer_tp_size % producer_tp_size != 0:
-        raise ValueError(
-            f"consumer tp_size {consumer_tp_size} must be a multiple of "
-            f"producer tp_size {producer_tp_size} for heterogeneous-TP P/D"
-        )
-    return consumer_tp_size // producer_tp_size
 
 
 def resolve_moriio_transfer_ack(
@@ -2619,6 +2608,7 @@ class MoRIIOConnectorWorker:
             tp_rank=self.tp_rank,
             dp_rank=self.dp_rank,
             transfer_timeout=self.moriio_config.transfer_timeout,
+            tp_size=self.moriio_config.tp_size,
         )
         self.moriio_wrapper.set_moriio_engine(self.moriio_engine)
         backend = (
@@ -2769,7 +2759,7 @@ class MoRIIOConnectorWorker:
         # BEFORE resolve_moriio_transfer_ack, so each ACK is counted exactly once
         # (on the tick its mapping exists) -- the heterogeneous-TP ack-counting
         # is preserved.
-        self._pending_unmapped_acks: list[tuple[Any, float]] = []
+        self._pending_unmapped_acks: list[tuple[MoRIIOTransferAck | str, float]] = []
 
     def schedule_write_blocks(
         self,
@@ -3693,6 +3683,12 @@ class MoRIIOConnectorWorker:
                     # still match it (e.g. a duplicate release), so drop it.
                     if now - first_seen > self.moriio_config.defer_timeout:
                         logger.debug("Dropping unmatched release %s", transfer_id)
+                    elif len(self._pending_unmapped_acks) >= _PENDING_ACK_MAX_ENTRIES:
+                        logger.warning_once(
+                            "MoRIIO pending release buffer full (%d), dropping "
+                            "unmatched releases.",
+                            _PENDING_ACK_MAX_ENTRIES,
+                        )
                     else:
                         self._pending_unmapped_acks.append((ack, first_seen))
                     continue

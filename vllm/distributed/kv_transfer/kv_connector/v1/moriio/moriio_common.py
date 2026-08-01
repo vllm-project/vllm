@@ -285,6 +285,19 @@ def get_moriio_mode(kv_transfer_config: KVTransferConfig) -> MoRIIOMode:
         return MoRIIOMode.WRITE
 
 
+def get_moriio_expected_ack_count(producer_tp_size: int, consumer_tp_size: int) -> int:
+    if producer_tp_size <= 0 or consumer_tp_size <= 0:
+        raise ValueError("TP sizes must be positive")
+    if consumer_tp_size <= producer_tp_size:
+        return 1
+    if consumer_tp_size % producer_tp_size != 0:
+        raise ValueError(
+            f"consumer tp_size {consumer_tp_size} must be a multiple of "
+            f"producer tp_size {producer_tp_size} for heterogeneous-TP P/D"
+        )
+    return consumer_tp_size // producer_tp_size
+
+
 def get_port_offset(
     dp_rank: int,
     tp_rank: int,

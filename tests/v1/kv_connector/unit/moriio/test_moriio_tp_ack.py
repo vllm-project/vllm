@@ -248,6 +248,30 @@ def test_ack_for_non_live_transfer_is_ignored():
     assert completed_transfer_ids == set()
 
 
+@pytest.mark.parametrize(("consumer_tp_size", "expected"), [(2, 1), (4, 1), (8, 2)])
+def test_release_buffer_preserves_required_decode_ranks(consumer_tp_size, expected):
+    original_role = moriio_common.get_role()
+    wrapper = MoRIIOWrapper(tp_size=4)
+    release = {
+        "type": "release",
+        "transfer_id": "tx",
+        "consumer_tp_size": consumer_tp_size,
+    }
+    try:
+        moriio_common.set_role(moriio_common.ROLE.PRODUCER)
+        for _ in range(expected + 1):
+            wrapper._handle_structured_message(release)
+        assert (
+            wrapper.pop_finished_req_ids()
+            == [MoRIIOTransferAck("tx", consumer_tp_size)] * expected
+        )
+        wrapper._handle_structured_message(release)
+        assert wrapper.pop_finished_req_ids() == []
+    finally:
+        moriio_common.set_role(original_role)
+        wrapper.shutdown()
+
+
 def test_worker_get_finished_counts_structured_release_fan_in():
     class FakeWrapper:
         def __init__(self):
@@ -1028,10 +1052,11 @@ def test_requested_cudagraph_mode_is_never_overridden():
     )
 
 
-def test_unmatched_release_is_dropped_after_defer_timeout(monkeypatch):
+@pytest.mark.parametrize(("count", "buffered"), [(1, 1), (1025, 1024)])
+def test_unmatched_release_is_dropped_after_defer_timeout(monkeypatch, count, buffered):
     """A release whose transfer prefill no longer knows (e.g. a second release
     for a failed request) is retried for a while, then dropped."""
-    acks = [["tx-gone"]]
+    acks = [[f"tx-{i}" for i in range(count)]]
 
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker.is_producer = True
@@ -1050,10 +1075,10 @@ def test_unmatched_release_is_dropped_after_defer_timeout(monkeypatch):
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
     assert worker.get_finished() == (set(), set())
-    assert len(worker._pending_unmapped_acks) == 1
+    assert len(worker._pending_unmapped_acks) == buffered
     now[0] += 30
     worker.get_finished()
-    assert len(worker._pending_unmapped_acks) == 1
+    assert len(worker._pending_unmapped_acks) == buffered
     now[0] += 31
     worker.get_finished()
     assert worker._pending_unmapped_acks == []
