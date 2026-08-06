@@ -3770,6 +3770,67 @@ def test_sleep_unregisters_and_restores_kv_caches():
 
 
 @pytest.mark.asyncio
+async def test_send_kv_to_decode_orphan_timeout_and_cleanup(monkeypatch):
+    """An unclaimed transfer must not occupy a sender until the abort timeout."""
+    monkeypatch.setattr(envs, "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT", 0)
+    config, caches = _single_layer_cache()
+    with mooncake_register_worker(config, kv_role="kv_producer") as (worker, _):
+        try:
+            worker.register_kv_caches(caches)
+            meta = _xfer_meta(
+                worker.registered_regions,
+                {"d": ("orphan", [[1]])},
+            )
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            await asyncio.wait_for(worker.send_kv_to_decode(b"decoder", sock, meta), 2)
+            _, payload = sock.send_multipart.call_args.args[0]
+            response = worker._xfer_resp_decoder.decode(payload)
+            assert response.status == MooncakeXferResponseStatus.FINISH
+            assert response.err_reqs == ["d"]
+            assert response.err_msg and "Timeout" in response.err_msg
+            assert "orphan" not in worker.reqs_need_send
+            assert worker.get_finished()[0] is None
+        finally:
+            worker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_claimed_placeholder_uses_full_timeout():
+    """Only unclaimed transfers expire before the normal handoff deadline."""
+    config = _make_test_kv_cache_config()
+    with mooncake_register_worker(config, kv_role="kv_producer") as (worker, _):
+        try:
+            now = time.perf_counter()
+            for tid, expiry in (
+                ("orphan", now - 1),
+                ("active", now + 60),
+                ("claimed", now - 1),
+            ):
+                worker.reqs_need_send[tid] = SendBlockMeta(
+                    p_req_id="",
+                    transfer_id=tid,
+                    local_block_ids=[],
+                    ready=asyncio.Event(),
+                    expire_time=expiry,
+                )
+            meta = MooncakeConnectorMetadata()
+            meta.reqs_to_send = {"p": ("claimed", [])}
+            await worker.record_send_reqs(meta)
+            worker._expire_sends()
+            assert set(worker.reqs_need_send) == {"active", "claimed"}
+            assert worker.get_finished()[0] is None
+            meta.reqs_to_send = {"p": ("claimed", [[1]])}
+            await worker.record_send_reqs(meta)
+            claimed = worker.reqs_need_send["claimed"]
+            assert claimed.expire_time >= now + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+            claimed.expire_time = now - 1
+            worker._expire_sends()
+            assert worker.get_finished()[0] == {"p"}
+        finally:
+            worker.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
     _attach_test_worker_config(worker)

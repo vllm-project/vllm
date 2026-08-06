@@ -2180,7 +2180,7 @@ class MooncakeConnectorWorker:
             # Skip transfers not prefilled yet or already freed; a renewal
             # must not recreate them.
             send_meta = self.reqs_need_send.get(transfer_id)
-            if send_meta is not None:
+            if send_meta is not None and send_meta.p_req_id:
                 send_meta.expire_time = max(send_meta.expire_time, new_expire_time)
         return MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
 
@@ -2281,6 +2281,8 @@ class MooncakeConnectorWorker:
                     transfer_id=transfer_id,
                     local_block_ids=[],
                     ready=asyncio.Event(),
+                    expire_time=time.perf_counter()
+                    + envs.VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT,
                 )
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
@@ -2302,7 +2304,21 @@ class MooncakeConnectorWorker:
 
         async def wait_and_ret(
             d_req_id: ReqId, send_meta: SendBlockMeta
-        ) -> tuple[ReqId, SendBlockMeta]:
+        ) -> tuple[ReqId, SendBlockMeta | None]:
+            if not send_meta.p_req_id:
+                try:
+                    async with asyncio.timeout(
+                        send_meta.expire_time - time.perf_counter()
+                    ):
+                        await send_meta.ready.wait()
+                        return d_req_id, send_meta
+                except TimeoutError:
+                    # Allocation may claim a placeholder before its KV is ready.
+                    if not send_meta.p_req_id:
+                        tid = send_meta.transfer_id
+                        if self.reqs_need_send.get(tid) is send_meta:
+                            self._drop_transfer(tid, abort=True)
+                        return d_req_id, None
             await send_meta.ready.wait()
             return d_req_id, send_meta
 
@@ -2341,10 +2357,14 @@ class MooncakeConnectorWorker:
                     if wait_tasks
                     else MooncakeXferResponseStatus.FINISH
                 )
+                timed_out: list[ReqId] = []
                 done_reqs: list[tuple[ReqId, SendBlockMeta]] = []
                 for task in done:
                     d_req_id, send_meta = task.result()
                     del pending_reqs[d_req_id]
+                    if send_meta is None:
+                        timed_out.append(d_req_id)
+                        continue
                     done_reqs.append((d_req_id, send_meta))
 
                 async with self._sender_transfer_semaphore:
@@ -2433,6 +2453,11 @@ class MooncakeConnectorWorker:
                                 rejected_msg
                                 if err_msg is None
                                 else f"{rejected_msg}; {err_msg}"
+                            )
+                        if timed_out:
+                            err_reqs.extend(timed_out)
+                            err_msg = (
+                                err_msg or "Timeout waiting for P side registration."
                             )
                         err_req_set = set(err_reqs)
                         ok_ready_reqs = [
