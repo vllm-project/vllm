@@ -579,6 +579,16 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
         engine_inputs = result
 
+        if (
+            len(engine_inputs) > 1
+            and request.kv_transfer_params
+            and request.kv_transfer_params.get("remote_block_ids")
+        ):
+            return self.create_error_response(
+                "kv_transfer_params.remote_block_ids belongs to a single prompt. "
+                "Submit one prompt per request."
+            )
+
         request_id = f"cmpl-{self._base_request_id(raw_request, request.request_id)}"
         created_time = int(time.time())
 
