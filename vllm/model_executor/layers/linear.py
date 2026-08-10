@@ -15,6 +15,8 @@ from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    sequence_parallel_all_gather,
+    sequence_parallel_reduce_scatter,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -466,6 +468,8 @@ class ColumnParallelLinear(LinearBase):
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
+        sequence_parallel: If true, gather token shards before the matrix
+            multiplication.
         tp_rank: Override the tensor-parallel rank used for sharding. Defaults to
             the global TP rank. Used to shard at a coarser granularity than one
             shard per rank (see `DCPGroupColumnParallelLinear`).
@@ -489,6 +493,7 @@ class ColumnParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        sequence_parallel: bool = False,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ):
@@ -529,6 +534,7 @@ class ColumnParallelLinear(LinearBase):
 
         self._maybe_allow_fp8_block_shape_mismatch()
         self.gather_output = gather_output
+        self.sequence_parallel = sequence_parallel
 
         from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 
@@ -628,6 +634,7 @@ class ColumnParallelLinear(LinearBase):
         self,
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        input_ = self.prepare_input(input_)
         bias = self.bias if not self.skip_bias_add else None
 
         # Matrix multiply.
@@ -645,12 +652,18 @@ class ColumnParallelLinear(LinearBase):
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
 
+    def prepare_input(self, input_: torch.Tensor) -> torch.Tensor:
+        if self.sequence_parallel and self.tp_size > 1:
+            return sequence_parallel_all_gather(input_)
+        return input_
+
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size}"
         s += f", output_features={self.output_size_per_partition}"
         s += f", bias={self.bias is not None}"
         s += f", tp_size={self.tp_size}"
         s += f", gather_output={self.gather_output}"
+        s += f", sequence_parallel={self.sequence_parallel}"
         return s
 
 
@@ -777,7 +790,8 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                     will be treated as a "Replicated" MergedLinear.
         padding_size: Extra output rows on each TP rank, appended after the
             real output_sizes. These rows are zeroed and are not checkpoint shards.
-
+        sequence_parallel: If true, gather token shards before the matrix
+            multiplication.
     """
 
     def __init__(
@@ -794,6 +808,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         padding_size: int = 0,
+        sequence_parallel: bool = False,
     ):
         self.padding_size = padding_size
         self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
@@ -815,6 +830,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            sequence_parallel=sequence_parallel,
         )
         if padding_size:
             for param in (self.weight, self.bias):
@@ -1116,7 +1132,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
-
+        sequence_parallel: If true, gather token shards before the matrix
+            multiplication.
     """
 
     shard_ids: tuple[str, ...] = ("q", "k", "v")
@@ -1136,6 +1153,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        sequence_parallel: bool = False,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
@@ -1172,6 +1190,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            sequence_parallel=sequence_parallel,
         )
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str):
@@ -1751,7 +1770,8 @@ class RowParallelLinear(LinearBase):
                         (e.g. model.layers.0.down_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
-
+        sequence_parallel: If true, reduce-scatter partial outputs along the
+            token dimension instead of all-reducing them.
     """
 
     # --8<-- [end:row_parallel_linear]
@@ -1770,6 +1790,7 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        sequence_parallel: bool = False,
     ):
         # Divide the weight matrix along the first dimension.
         self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
@@ -1792,6 +1813,7 @@ class RowParallelLinear(LinearBase):
 
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
+        self.sequence_parallel = sequence_parallel
 
         from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 
@@ -1884,15 +1906,19 @@ class RowParallelLinear(LinearBase):
         apply = partial(self.quant_method.apply, self, bias=bias_)
         output_parallel = apply_flattened(apply, input_parallel)
 
-        if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
-        else:
-            output = output_parallel
+        output = self.reduce_output(output_parallel)
 
         if not self.return_bias:
             return output
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
+
+    def reduce_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
+        if not self.reduce_results or self.tp_size == 1:
+            return output_parallel
+        if self.sequence_parallel:
+            return sequence_parallel_reduce_scatter(output_parallel)
+        return tensor_model_parallel_all_reduce(output_parallel)
 
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size_per_partition}"
@@ -1900,4 +1926,5 @@ class RowParallelLinear(LinearBase):
         s += f", bias={self.bias is not None}"
         s += f", tp_size={self.tp_size}"
         s += f", reduce_results={self.reduce_results}"
+        s += f", sequence_parallel={self.sequence_parallel}"
         return s
