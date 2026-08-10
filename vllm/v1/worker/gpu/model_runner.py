@@ -85,7 +85,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
@@ -251,7 +251,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else None
         )
         self.max_model_len = self.model_config.max_model_len
-        self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        self.max_num_tokens = self._pad_for_sequence_parallelism(
+            self.scheduler_config.max_num_batched_tokens
+        )
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -392,6 +394,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
+
+    def _pad_for_sequence_parallelism(self, num_tokens: int) -> int:
+        tp_size = self.parallel_config.tensor_parallel_size
+        if self.parallel_config.use_sequence_parallel_moe and tp_size > 1:
+            return round_up(num_tokens, tp_size)
+        return num_tokens
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -1511,6 +1519,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if envs.VLLM_MOE_SKIP_PADDING:
             is_padding[:num_tokens].fill_(False)
             is_padding[num_tokens:].fill_(True)
+        if num_tokens_after_padding > num_tokens:
+            self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
+            self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
@@ -1944,7 +1955,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
-            num_toks,
+            self._pad_for_sequence_parallelism(num_toks),
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
@@ -2143,6 +2154,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
                 input_ids = None
 
+        if (
+            inputs_embeds is not None
+            and input_batch.num_tokens_after_padding > input_batch.num_tokens
+        ):
+            inputs_embeds[
+                input_batch.num_tokens : input_batch.num_tokens_after_padding
+            ].zero_()
+
+        model_state_inputs = self.model_state.prepare_inputs(
+            input_batch,
+            self.req_states,
+        )
+        model_state_positions = model_state_inputs.get("positions")
+        if (
+            model_state_positions is not None
+            and input_batch.num_tokens_after_padding > input_batch.num_tokens
+        ):
+            model_state_positions[
+                ..., input_batch.num_tokens : input_batch.num_tokens_after_padding
+            ].zero_()
+
         model_inputs = {
             "input_ids": input_ids,
             "positions": input_batch.positions,
@@ -2150,7 +2182,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             "intermediate_tensors": None,
             # NOTE: Values returned by `prepare_inputs` will override the default
             # values above.
-            **self.model_state.prepare_inputs(input_batch, self.req_states),
+            **model_state_inputs,
         }
         if not self.is_first_pp_rank:
             # Update for non-first PP ranks.
