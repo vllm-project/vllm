@@ -573,7 +573,7 @@ class CompletionRequest(OpenAIBaseModel):
         for field_name in ("prompt_logprobs", "logprobs"):
             validate_integer_input(data.get(field_name), field_name)
         if (prompt_logprobs := data.get("prompt_logprobs")) is not None:
-            if data.get("stream") and (prompt_logprobs > 0 or prompt_logprobs == -1):
+            if data.get("stream"):
                 raise VLLMValidationError(
                     "`prompt_logprobs` are not available when `stream=True`.",
                     parameter="prompt_logprobs",
