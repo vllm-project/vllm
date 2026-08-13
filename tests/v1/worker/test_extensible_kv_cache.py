@@ -1098,9 +1098,9 @@ def test_adaptive_verification_profiles_against_the_final_cache(
     committed_when_profiled = []
     profile = GPUModelRunner.profile_adaptive_verification
 
-    def recording_profile(self):
+    def recording_profile(self, *, provisional=False):
         committed_when_profiled.append(self.extensible_kv_cache.num_committed_blocks)
-        return profile(self)
+        return profile(self, provisional=provisional)
 
     monkeypatch.setattr(
         GPUModelRunner, "profile_adaptive_verification", recording_profile

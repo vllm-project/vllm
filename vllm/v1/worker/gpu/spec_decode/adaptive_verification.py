@@ -486,7 +486,9 @@ class AdaptiveVerificationManager:
                         "context_len": context_len,
                     }
 
-    def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
+    def set_initial_cost_curves(
+        self, samples: list[StepTimingSample]
+    ) -> tuple[list[tuple[int, float]], list[tuple[int, float]], float]:
         def median_curve(
             points: Iterable[tuple[int, float]],
         ) -> list[tuple[int, float]]:
@@ -504,6 +506,7 @@ class AdaptiveVerificationManager:
         )
         verify_curve, kv_cost_ms_per_token = fit_verify_cost_model(samples)
         self.set_cost_curves(draft_curve, verify_curve, kv_cost_ms_per_token)
+        return draft_curve, verify_curve, kv_cost_ms_per_token
 
     def set_cost_curves(
         self,

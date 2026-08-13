@@ -101,3 +101,18 @@ export VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=131072
 ```
 
 The KV cost is one linear term over all KV tokens, so it is an approximation for models whose KV read stops growing with context, such as sliding-window attention, or that read KV only in some layers, such as hybrid attention/state-space models.
+
+The full cost profile is hardware- and configuration-specific. To reuse an exact
+profile across otherwise identical engine starts, enable its persistent cache:
+
+```bash
+export VLLM_ENABLE_ADAPTIVE_VERIFICATION_PROFILE_CACHE=1
+```
+
+Only final calibration is cached, including the fitted cost per KV token.
+Profiles are stored under `$VLLM_CACHE_ROOT/adaptive_verification/`. A cache hit
+must match the model revision, GPU, software stack, parallel configuration,
+resolved kernels and attention/KV backends, speculative width, scheduler limits,
+CUDA graph configuration, and profile context. It is then checked with two GPU
+sentinel replays. An unreadable, stale, or anomalous entry is ignored and the
+full profile is regenerated.

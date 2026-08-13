@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
+    VLLM_ENABLE_ADAPTIVE_VERIFICATION_PROFILE_CACHE: bool = False
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -1185,6 +1186,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Clamped to max_model_len - query_len. Default: 8192 tokens
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
+    ),
+    "VLLM_ENABLE_ADAPTIVE_VERIFICATION_PROFILE_CACHE": lambda: bool(
+        int(os.getenv("VLLM_ENABLE_ADAPTIVE_VERIFICATION_PROFILE_CACHE", "0"))
     ),
     # Deprecated: use --keep-alive-on-engine-death instead.
     # This environment variable will be removed in v0.36.0.
@@ -2660,7 +2664,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         "VLLM_STARTUP_TIMING_DIR",
-        # Runtime memory-plan persistence; does not affect compiled graphs.
+        # Runtime profile and memory-plan persistence; does not affect compiled graphs.
+        "VLLM_ENABLE_ADAPTIVE_VERIFICATION_PROFILE_CACHE",
         "VLLM_ENABLE_STARTUP_PLAN",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating

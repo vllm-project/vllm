@@ -108,6 +108,9 @@ from vllm.v1.watermarking.spec_decode import (
     create_sampler_watermarker,
     speculative_target_watermark_key,
 )
+from vllm.v1.worker.adaptive_verification_profile_cache import (
+    initialize_adaptive_verification_profile,
+)
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
     kv_cache_export_handle_types,
@@ -1305,7 +1308,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         with self.draft_context():
                             self.speculator.capture()
                     if self.adaptive_verification is not None and not profile_only:
-                        self.profile_adaptive_verification()
+                        self.profile_adaptive_verification(
+                            provisional=self.extensible_kv_cache is not None
+                        )
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
@@ -1333,17 +1338,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return cuda_graph_size
 
     @torch.inference_mode()
-    def profile_adaptive_verification(self) -> None:
+    def profile_adaptive_verification(self, *, provisional: bool = False) -> None:
         """Seed adaptive verification's cost curves from timed dummy runs, which
         read KV context from the committed blocks."""
         assert self.adaptive_verification is not None
         assert self.cudagraph_manager is not None
-        with self.step_timing.collect() as timings:
-            for batch in self.adaptive_verification.batches_to_profile(
-                self.cudagraph_manager.captured_token_counts()
-            ):
-                self._dummy_run(**batch, skip_eplb=True)
-        self.adaptive_verification.set_initial_cost_curves(timings)
+        initialize_adaptive_verification_profile(
+            self,
+            self.cudagraph_manager.captured_token_counts(),
+            provisional=provisional,
+        )
 
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
