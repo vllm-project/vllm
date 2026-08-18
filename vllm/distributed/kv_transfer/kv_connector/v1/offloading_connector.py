@@ -71,9 +71,17 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @property
+    @property
     def scheduler(self) -> OffloadingConnectorScheduler:
         assert self.connector_scheduler is not None
         return self.connector_scheduler
+
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        # Divergent hits are resolved by a longer external hit or by
+        # get_hybrid_backfill_tokens(); the scheduler reconciles otherwise.
+        cs = self.connector_scheduler
+        return cs is not None and cs.supports_hybrid_backfill
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -219,6 +227,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_external_cache_hit_sources(
             request, num_external_tokens
+        )
+
+    def get_hybrid_backfill_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> tuple[int, int]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_hybrid_backfill_tokens(
+            request, num_computed_tokens
         )
 
     def update_state_after_alloc(
