@@ -1270,7 +1270,14 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
             prefer_overlap_with_compute=envs.VLLM_DEEPEP_V2_PREFER_OVERLAP,
             allow_multiple_reduction=(envs.VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION),
             explicitly_destroy=True,
-            **({} if timeout_s is None else {"num_gpu_timeout_secs": timeout_s}),
+            **(
+                {}
+                if timeout_s is None
+                else {
+                    "num_cpu_timeout_secs": timeout_s,
+                    "num_gpu_timeout_secs": timeout_s,
+                }
+            ),
         )
 
     def _check_gin_support(self, group) -> None:
