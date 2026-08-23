@@ -25,7 +25,7 @@ from vllm.config.utils import (
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config, iter_rope_parameters
 from vllm.transformers_utils.repo_utils import get_subfolder_path
-from vllm.utils.import_utils import LazyLoader
+from vllm.utils.import_utils import LazyLoader, resolve_obj_by_qualname
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     DraftModelSpeculatorConfig,
@@ -570,6 +570,31 @@ class SpeculativeConfig:
     inclusive batch-size range.
     """
 
+    skip_draft_when_k0: bool = False
+    """Opt-in: on decode steps whose dynamically resolved
+    `num_speculative_tokens` is 0, skip the draft-model forward that
+    otherwise keeps the drafter's state in sync for a possible later
+    K>0 resume (the `DSD K=0` sync pass).
+
+    The skip never applies to a step that schedules prompt tokens: there
+    the drafter's forward is what stores its own state for the prompt.
+    It is intended for use with `num_speculative_tokens_per_batch_size`;
+    without a dynamic schedule, a static K reaches this branch only on
+    scheduler-resolved K=0 steps, such as terminal decode steps. It is
+    not supported with `prefill_skip_draft_verification` or
+    `prefill_context_kv_only`.
+
+    Measured (see the linked issue): the sync forward costs 4-11% decode
+    time on K=0-resolving batch sizes. Skipping it is safe only for
+    drafters whose proposals do not depend on their own full-attention KV
+    history: on the tested 1-layer target-anchored MTP drafter the resume
+    cost was ~1.5% acceptance at K=2 (12-16% at K=8), while an EAGLE3
+    drafter's acceptance collapsed non-recovering after unsynced K=0
+    steps, at every tested K. Safety is drafter-architecture dependent
+    and validated only on the checkpoints named in issue #53420; EAGLE-family
+    methods are refused. Default off.
+    """
+
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the draft model initialized internal."""
@@ -779,6 +804,7 @@ class SpeculativeConfig:
             "fly_window_size",
             "fly_entropy_threshold",
             "fly_entropy_top_k",
+            "skip_draft_when_k0",
         }
         factors = get_compile_factors(self, ignored_factors)
         # Eagle3 and extract_hidden_states affect the computation graph because
@@ -1489,6 +1515,10 @@ class SpeculativeConfig:
         return None
 
     def __post_init__(self):
+        # Refuse methods that can never honor skip_draft_when_k0 before
+        # anything touches the filesystem (subfolder lookup below).
+        self._validate_skip_draft_when_k0(early=True)
+
         if self.draft_temperature_scale == 0.0:
             if self.draft_sample_method == "probabilistic":
                 logger.info(
@@ -1546,6 +1576,10 @@ class SpeculativeConfig:
         elif self.method == "[ngram]":
             self.method = "ngram"
 
+        # Re-check after method normalization: a custom method may resolve
+        # to a refused base method (e.g. eagle).
+        self._validate_skip_draft_when_k0(early=True)
+
         config_cls = get_method_config_class(self)
         # A draft checkpoint may give num_speculative_tokens, so resolve its
         # default model even without it.
@@ -1598,6 +1632,8 @@ class SpeculativeConfig:
                 "materializes. Disable one of them."
             )
 
+        self._validate_skip_draft_when_k0(warn_without_dynamic_schedule=True)
+
         return self
 
     @property
@@ -1622,6 +1658,98 @@ class SpeculativeConfig:
     def uses_separate_workspace_lane(self) -> bool:
         """See `SpeculatorConfig.uses_separate_workspace_lane`."""
         return self.speculator_config.uses_separate_workspace_lane
+
+    # The speculators whose propose() honors the K=0 skip.
+    _SKIP_K0_SPECULATORS = frozenset(
+        {
+            "vllm.v1.worker.gpu.spec_decode.mtp.speculator.MTPSpeculator",
+        }
+    )
+    # Methods refused outright, with the reason.
+    _SKIP_K0_REFUSED_METHODS = {
+        "eagle": "full-attention drafters lose non-recovering "
+        "speculative acceptance after unsynced K=0 steps (measured on "
+        "an EAGLE3 checkpoint)",
+        "eagle3": "full-attention drafters lose non-recovering "
+        "speculative acceptance after unsynced K=0 steps (measured on "
+        "an EAGLE3 checkpoint)",
+        "dspark": "unvalidated (no DSpark checkpoint has been measured "
+        "across unsynced K=0 steps)",
+    }
+
+    def _validate_skip_draft_when_k0(
+        self,
+        warn_without_dynamic_schedule: bool = False,
+        early: bool = False,
+    ) -> None:
+        if not self.skip_draft_when_k0:
+            return
+        if self.method in self._SKIP_K0_REFUSED_METHODS:
+            raise ValueError(
+                f"skip_draft_when_k0 is not supported for method "
+                f"'{self.method}': {self._SKIP_K0_REFUSED_METHODS[self.method]}"
+                "; see issue #53420."
+            )
+        if self.prefill_skip_draft_verification or self.prefill_context_kv_only:
+            raise ValueError(
+                "skip_draft_when_k0 is not supported with "
+                "prefill_skip_draft_verification or "
+                "prefill_context_kv_only; see issue #53420."
+            )
+        if early:
+            # The draft checkpoint is not loaded yet: the speculator is
+            # resolved later in __post_init__ — check it at the final call.
+            return
+        if self.method != "mtp":
+            raise ValueError(
+                "skip_draft_when_k0 is validated only for method "
+                f"'mtp' (got '{self.method}'); see issue #53420."
+            )
+        # Within those methods the speculator is still selected by the
+        # draft ARCHITECTURE, not the method string: resolve it the way
+        # init_speculator does and accept only those running a propose()
+        # that implements the skip. gemma4 MTP is unmeasured;
+        # multi-module MTP has its own propose() without the skip.
+        speculator = self.speculator_config.speculator_class
+        spec_cls = resolve_obj_by_qualname(speculator) if speculator else None
+        base = next(
+            (
+                b
+                for b in map(resolve_obj_by_qualname, self._SKIP_K0_SPECULATORS)
+                if spec_cls is not None
+                and issubclass(spec_cls, b)
+                # Only the base's own propose() has the skip, and only
+                # the first propose() in the MRO runs: comparing those two
+                # also refuses a subclass whose propose() is overridden in
+                # an intermediate class, which would silently ignore the
+                # option.
+                and self._inherited_propose(spec_cls) is self._inherited_propose(b)
+            ),
+            None,
+        )
+        if base is None:
+            raise ValueError(
+                "skip_draft_when_k0 is validated only for the standard "
+                f"single-module MTP drafter (resolved speculator: "
+                f"{speculator}); see issue #53420."
+            )
+        if warn_without_dynamic_schedule and (
+            not self.uses_dynamic_speculative_decoding()
+        ):
+            logger.warning(
+                "skip_draft_when_k0 is intended for use with "
+                "num_speculative_tokens_per_batch_size. Without a dynamic "
+                "schedule, a static K reaches the skip only on "
+                "scheduler-resolved K=0 steps, such as terminal decode "
+                "steps."
+            )
+
+    @staticmethod
+    def _inherited_propose(spec_cls: type) -> Callable:
+        """The first `propose` in the MRO: the one an instance runs."""
+        return next(
+            vars(c)["propose"] for c in spec_cls.__mro__ if "propose" in vars(c)
+        )
 
     @staticmethod
     def _maybe_override_draft_max_model_len(

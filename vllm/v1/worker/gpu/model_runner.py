@@ -1947,6 +1947,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            has_prefill=batch_req_state.has_prefill if batch_req_state else False,
         )
 
         if batch_desc.num_tokens == 0:
