@@ -592,7 +592,10 @@ class SpeculativeConfig:
     drafter's acceptance collapsed non-recovering after unsynced K=0
     steps, at every tested K. Safety is drafter-architecture dependent
     and validated only on the checkpoints named in issue #53420; EAGLE-family
-    methods are refused. Default off.
+    methods are refused. For dflash, skipped steps leave the drafter's
+    context-KV stale (its hidden-state buffer is per-step), so resume
+    acceptance after a K=0 phase is checkpoint-dependent and must be
+    validated. Default off.
     """
 
     # params generated in the post-init stage
@@ -1663,6 +1666,7 @@ class SpeculativeConfig:
     _SKIP_K0_SPECULATORS = frozenset(
         {
             "vllm.v1.worker.gpu.spec_decode.mtp.speculator.MTPSpeculator",
+            "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator",
         }
     )
     # Methods refused outright, with the reason.
@@ -1700,10 +1704,11 @@ class SpeculativeConfig:
             # The draft checkpoint is not loaded yet: the speculator is
             # resolved later in __post_init__ — check it at the final call.
             return
-        if self.method != "mtp":
+        if self.method not in ("mtp", "dflash"):
             raise ValueError(
-                "skip_draft_when_k0 is validated only for method "
-                f"'mtp' (got '{self.method}'); see issue #53420."
+                "skip_draft_when_k0 is validated only for methods "
+                f"'mtp' and 'dflash' (got '{self.method}'); see "
+                "issue #53420."
             )
         # Within those methods the speculator is still selected by the
         # draft ARCHITECTURE, not the method string: resolve it the way
@@ -1730,7 +1735,7 @@ class SpeculativeConfig:
         if base is None:
             raise ValueError(
                 "skip_draft_when_k0 is validated only for the standard "
-                f"single-module MTP drafter (resolved speculator: "
+                f"single-module MTP and DFlash drafters (resolved speculator: "
                 f"{speculator}); see issue #53420."
             )
         if warn_without_dynamic_schedule and (

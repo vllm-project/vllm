@@ -32,6 +32,24 @@ implies that:
 * K=1 will be used when the concurrency is in range [65, 128]
 * K=0 will be used when the concurrency is in range [129, 512], i.e., no draft tokens will be produced.
 
+### Skipping the draft sync forward at `K=0` (`skip_draft_when_k0`)
+
+By default, even on steps where the dynamic schedule resolves `K=0`, vLLM still runs a draft-model forward pass to keep the drafter's KV state in sync for a later `K>0` resume. For single-module `mtp` and `dflash` drafters, you can opt in to skipping that sync forward on decode-only `K=0` steps by setting `"skip_draft_when_k0": true` in `--speculative-config` (default `false`):
+
+```bash
+--speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 2,
+    "num_speculative_tokens_per_batch_size": [
+      [1, 2, 2],
+      [3, 16, 0]
+    ],
+    "skip_draft_when_k0": true
+  }'
+```
+
+Steps that schedule prompt tokens are never skipped (the drafter still stores its KV for the prompt). Under data parallelism, the skip is suppressed if any rank schedules prompt tokens. The option is intended for use with a dynamic schedule; without one, a static K reaches the skip only on scheduler-resolved `K=0` steps, such as terminal decode steps. Full-attention EAGLE-family drafters (`eagle`, `eagle3`) and unvalidated methods (`dspark`, multi-module MTP, Gemma 4 MTP) are refused, as are the prefill/decode-disaggregation modes `prefill_skip_draft_verification` and `prefill_context_kv_only`. Skipped steps leave the drafter's state unsynced, so resume acceptance after a `K=0` phase is checkpoint-dependent and must be validated.
+
 ## Online Examples
 
 ### Dynamic SD Eagle Drafter

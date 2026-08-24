@@ -22,6 +22,9 @@ from vllm.config.parallel import ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode import speculator_config
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+    DFlash2Speculator,
+)
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     register_speculative_method,
@@ -101,6 +104,13 @@ def test_refused_for_unvalidated_dspark():
     unvalidated."""
     with pytest.raises(ValueError, match="unvalidated"):
         _validator_target("dspark")._validate_skip_draft_when_k0()
+
+
+@pytest.mark.cpu_test
+def test_validator_accepts_dflash():
+    _validator_target("dflash")._validate_skip_draft_when_k0(
+        warn_without_dynamic_schedule=True
+    )  # must not raise
 
 
 @pytest.mark.cpu_test
@@ -288,6 +298,81 @@ class SentinelError(Exception):
     pass
 
 
+# --- DFlash speculator K=0 skip (mirrors the AutoRegressive tests above) ---
+
+
+def _bare_dflash(skip: bool) -> "DFlash2Speculator":
+    """Only the state propose() touches before the K=0 branch. The
+    draft_kv_cache_group_id is intentionally absent: propose() reaching the
+    forward path raises on it, proving the skip did (or did not) fire."""
+    spec = DFlash2Speculator.__new__(DFlash2Speculator)
+    spec.skip_draft_when_k0 = skip
+    spec.draft_tokens = torch.zeros(4, 7, dtype=torch.int64)
+    spec.num_query_per_req = 8
+    spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=128))
+    spec.pcp_manager = None
+    # propose() forces K=0 in context_kv_only mode; the fixture is not.
+    spec.context_kv_only = False
+    return spec
+
+
+@pytest.mark.cpu_test
+def test_dflash_skip_returns_invalidated_full_width_at_k0():
+    spec = _bare_dflash(skip=True)
+    out = _call_propose(spec, _k0_batch(num_reqs=2))  # must NOT raise
+    assert out.shape == (2, 7)
+    assert out.dtype == torch.int64
+    assert torch.all(out == -1)
+
+
+@pytest.mark.cpu_test
+def test_dflash_flag_off_runs_forward_at_k0():
+    spec = _bare_dflash(skip=False)
+    with pytest.raises(AttributeError, match="draft_kv_cache_group_id"):
+        _call_propose(spec, _k0_batch(num_reqs=2))
+
+
+@pytest.mark.cpu_test
+def test_dflash_skip_does_not_fire_when_k_unresolved_or_positive():
+    spec = _bare_dflash(skip=True)
+    with pytest.raises(AttributeError, match="draft_kv_cache_group_id"):
+        _call_propose(spec, _k0_batch(num_reqs=2), num_speculative_tokens=None)
+    with pytest.raises(AttributeError, match="draft_kv_cache_group_id"):
+        _call_propose(spec, _k0_batch(num_reqs=2), num_speculative_tokens=7)
+
+
+@pytest.mark.cpu_test
+def test_dflash_skip_never_fires_in_context_kv_only_mode():
+    """propose() forces K=0 in context_kv_only mode; the skip must not
+    drop the context-K/V pass that is that mode's only output."""
+    spec = _bare_dflash(skip=True)
+    spec.context_kv_only = True
+    with pytest.raises(AttributeError, match="draft_kv_cache_group_id"):
+        _call_propose(spec, _k0_batch(num_reqs=2), num_speculative_tokens=7)
+
+
+@pytest.mark.cpu_test
+def test_dflash_skip_does_not_fire_on_prefill_steps():
+    """K=0 + flag on + has_prefill=True: never skip a step that schedules
+    prompt tokens, since the drafter must still write its context K/V."""
+    spec = _bare_dflash(skip=True)
+    with pytest.raises(AttributeError, match="draft_kv_cache_group_id"):
+        _call_propose(spec, _k0_batch(num_reqs=2, has_prefill=True))
+
+
+@pytest.mark.cpu_test
+def test_dflash_skip_uses_agreed_dp_prefill_state():
+    """Under DP, a peer rank scheduling prompt tokens suppresses the skip
+    on decode-only ranks too."""
+    spec = _bare_dflash(skip=True)
+    out = _call_propose(
+        spec, _k0_batch(num_reqs=2), dp_sync_state=_dp_sync_state(False)
+    )
+    assert torch.all(out == -1)
+    with pytest.raises(AttributeError, match="draft_kv_cache_group_id"):
+        _call_propose(spec, _k0_batch(num_reqs=2), dp_sync_state=_dp_sync_state(True))
+
+
 @pytest.mark.cpu_test
 def test_support_matrix_validator_level():
     """Every method boundary resolves to accept or a specific rejection
@@ -308,9 +393,13 @@ def test_support_matrix_validator_level():
     for method in ("dspark",):
         with pytest.raises(ValueError, match="unvalidated"):
             _validator_target(method)._validate_skip_draft_when_k0()
+    # accepted since the DFlash propose() gained the K=0 skip
+    _validator_target("dflash")._validate_skip_draft_when_k0(
+        warn_without_dynamic_schedule=True
+    )  # must not raise
     # any other non-mtp method string (including impossible states)
     # -> rejected as out of scope
-    for method in ("dflash", "gemma4", "multi_module_mtp", "medusa", "ngram"):
+    for method in ("gemma4", "multi_module_mtp", "medusa", "ngram"):
         with pytest.raises(ValueError, match="validated only for method"):
             _validator_target(method)._validate_skip_draft_when_k0()
 
@@ -387,6 +476,12 @@ def test_cli_json_plumbing_via_engine_args():
     "method, speculator_class, accepted",
     [
         ("mtp", "vllm.v1.worker.gpu.spec_decode.mtp.speculator.MTPSpeculator", True),
+        # DFlash2 inherits DFlash's propose(); it must be accepted.
+        (
+            "dflash",
+            "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator",
+            True,
+        ),
         (
             "mtp",
             "vllm.v1.worker.gpu.spec_decode.gemma4.speculator.Gemma4Speculator",

@@ -87,6 +87,12 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
         )
 
+        # K=0 skip mirrors TargetDependentARSpeculator; see
+        # SpeculativeConfig.skip_draft_when_k0 for the resume caveat.
+        self.skip_draft_when_k0 = bool(
+            vllm_config.speculative_config.skip_draft_when_k0
+        )
+
         # Multimodal inputs not currently supported.
         self.supports_mm_inputs = False
 
@@ -576,6 +582,22 @@ class DFlashSpeculator(DraftModelSpeculator):
                 num_tokens_across_dp=None,
                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
             )
+            return self.draft_tokens[:num_reqs]
+
+        # The context-K/V pass below keeps the drafter in sync for a later
+        # K>0 resume; operators can opt out (drafter-dependent, issue
+        # #53420). Never in context_kv_only mode: there the stored K/V is
+        # the output the decode instance reads. Nor on a step that
+        # schedules prompt tokens (locally or, under DP, on any rank):
+        # that pass is the only way the prompt's context K/V gets stored.
+        if (
+            self.skip_draft_when_k0
+            and num_speculative_tokens == 0
+            and not self.context_kv_only
+            and not input_batch.has_prefill
+            and (dp_sync_state is None or not dp_sync_state.any_has_prefill)
+        ):
+            self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
 
         if self.pcp_manager is not None:
