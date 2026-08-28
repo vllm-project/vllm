@@ -34,6 +34,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     filter_safetensors_files_by_weight_name,
     get_quant_config,
     get_safetensors_files_in_index,
+    get_safetensors_index_weights_by_file,
     instanttensor_weights_iterator,
     maybe_download_from_modelscope,
     multi_thread_pt_weights_iterator,
@@ -313,6 +314,11 @@ class DefaultModelLoader(BaseModelLoader):
                 source.allow_patterns_overrides,
             )
         )
+        indexed_weights_by_file = (
+            get_safetensors_index_weights_by_file(hf_folder, index_file)
+            if use_safetensors
+            else None
+        )
         if (
             self._encoder_only_lm_prefixes is not None
             and use_safetensors
@@ -383,6 +389,7 @@ class DefaultModelLoader(BaseModelLoader):
                         self.load_config.use_tqdm_on_load,
                         self.load_config.safetensors_load_strategy,
                         local_expert_ids=self.local_expert_ids,
+                        indexed_weights_by_file=indexed_weights_by_file,
                         safetensors_prefetch_num_threads=(
                             self.load_config.safetensors_prefetch_num_threads
                         ),
