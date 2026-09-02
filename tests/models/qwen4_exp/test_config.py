@@ -25,7 +25,9 @@ from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
 )
+from vllm.models.qwen4_exp.common.qsa_indexer import qsa_ring_capacity
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from ...utils import spawn_new_process_for_each_test
@@ -466,3 +468,28 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+@pytest.mark.parametrize("block_size", [848, 1616])
+def test_qsa_ring_capacity_divides_block_size(block_size: int) -> None:
+    compress_ratio = 4
+    for num_spec in range(17):
+        span = compress_ratio + num_spec
+        minimal = compress_ratio * cdiv(span, compress_ratio)
+        capacity = qsa_ring_capacity(compress_ratio, num_spec, block_size)
+        assert capacity >= span
+        assert capacity % compress_ratio == 0
+        assert block_size % capacity == 0
+        if block_size % minimal == 0:
+            # Every previously legal depth keeps its ring size.
+            assert capacity == minimal
+
+
+def test_qsa_ring_capacity_widens_or_raises() -> None:
+    # compress_ratio 4, num_speculative_tokens 5..8 need 12 rows; 848 has no
+    # factor 3, so the ring widens to the next multiple of 4 that divides it.
+    assert qsa_ring_capacity(4, 5, 848) == 16
+    assert qsa_ring_capacity(4, 8, 1616) == 16
+    assert qsa_ring_capacity(4, 5, 16) == 16
+    with pytest.raises(ValueError, match="QSA ring"):
+        qsa_ring_capacity(4, 13, 16)
