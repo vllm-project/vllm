@@ -2999,6 +2999,24 @@ class NixlBaseConnectorWorker:
             for group, num in zip(block_ids, physical_blocks_per_group)
         ]
 
+    def _kernel_block_window(
+        self,
+        load_start_token: int,
+        load_end_token: int,
+        block_size_ratio: int = 1,
+    ) -> tuple[int, int]:
+        """Return the remote-granularity block start and transfer count."""
+        assert 0 <= load_start_token <= load_end_token
+        assert block_size_ratio >= 1
+        assert self.block_size % block_size_ratio == 0
+        transfer_block_size = self.block_size // block_size_ratio
+        assert load_start_token % transfer_block_size == 0, (
+            f"Load start {load_start_token} is not aligned to transfer block size "
+            f"{transfer_block_size}"
+        )
+        start = load_start_token // transfer_block_size
+        return start, cdiv(load_end_token, transfer_block_size) - start
+
     def _apply_prefix_caching(
         self,
         decode_block_ids: BlockIds,
@@ -3006,8 +3024,11 @@ class NixlBaseConnectorWorker:
         decode_physical_per_logical: int,
         prefill_physical_per_logical: int,
         prefill_group_ids: Sequence[int] | None = None,
+        load_start_token: int = 0,
+        load_end_token: int = 0,
+        block_size_ratio: int = 1,
     ) -> tuple[BlockIds, BlockIds]:
-        """Trim block ID lists so only the uncomputed suffix is transferred.
+        """Pair Decode destinations with the same Prefill token window.
 
         Inputs are *kernel* (physical) block IDs, already expanded from logical IDs
         with each side's physical-per-logical ratio. Both pull and push call this after
@@ -3036,12 +3057,32 @@ class NixlBaseConnectorWorker:
         # Partial prefix cache hit: just transfer uncomputed blocks.
         # Skip mamba groups — their blocks represent full state (conv+ssm),
         # not per-token data, so trimming would corrupt the transfer.
+        has_window = load_end_token > load_start_token
         if not self._has_mamba:
+            decode_block_ids = list(decode_block_ids)
             for i, prefill_group in enumerate(prefill_block_ids):
                 num_decode_blocks = len(decode_block_ids[i])
+                if (
+                    num_decode_blocks
+                    and has_window
+                    and issubclass(
+                        self.kv_cache_config.transfer_groups[i].manager_cls,
+                        FullAttentionManager,
+                    )
+                ):
+                    start, count = self._kernel_block_window(
+                        load_start_token, load_end_token, block_size_ratio
+                    )
+                    assert num_decode_blocks >= count
+                    assert len(prefill_group) >= start + count
+                    decode_block_ids[i] = decode_block_ids[i][:count]
+                    prefill_block_ids[i] = prefill_group[start : start + count]
+                    continue
                 assert num_decode_blocks <= len(prefill_group)
                 if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = (
+                        prefill_group[-num_decode_blocks:] if num_decode_blocks else []
+                    )
         else:
             # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
             # due to logical block rounding.
