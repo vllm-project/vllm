@@ -420,6 +420,7 @@ class ParserEngine(Parser):
         as a closed JSON string.
         """
         last_colon = -1
+        last_comma = -1
         last_key: str | None = None
         pending_key: str | None = None
         in_string = False
@@ -449,40 +450,64 @@ class ParserEngine(Parser):
                 last_colon = i
                 last_key = pending_key
                 pending_key = None
+            elif c == "," and depth == 1:
+                last_comma = i
         return ParserEngine._safe_arg_prefix_tail(
-            json_str, last_colon, last_key, string_keys
+            json_str, last_colon, last_comma, last_key, string_keys
         )
 
     @staticmethod
     def _safe_arg_prefix_tail(
         json_str: str,
         last_colon: int,
+        last_comma: int,
         last_key: str | None,
         string_keys: set[str] | None,
     ) -> tuple[str, bool]:
-        """`_safe_arg_prefix` given the index and key of the last top-level
-        colon of *json_str*."""
+        """`_safe_arg_prefix` given the indexes of the last top-level colon
+        and comma of *json_str* and the key of that colon."""
         if last_colon < 0:
             return "", False
         end = last_colon + 1
         while end < len(json_str) and json_str[end] in (" ", "\t", "\n", "\r"):
             end += 1
-        if end >= len(json_str) or json_str[end] != '"':
-            return json_str[:end], False
-        if string_keys is not None and last_key not in string_keys:
-            return json_str[:end], False
+        if (
+            end >= len(json_str)
+            or json_str[end] != '"'
+            or (string_keys is not None and last_key not in string_keys)
+        ):
+            # The trailing value cannot stream. Stop after the last complete
+            # top-level value rather than after ``"key": ``: the flush can
+            # drop an unfinished parameter, and a prefix that ends on the
+            # separator then has no valid completion.
+            return (json_str[:last_comma] if last_comma >= 0 else ""), False
 
         escape = False
+        escape_start = -1
+        hex_left = 0
         for i in range(end + 1, len(json_str)):
             c = json_str[i]
+            if hex_left:
+                hex_left -= 1
+                if hex_left == 0:
+                    escape_start = -1
+                continue
             if escape:
                 escape = False
+                if c == "u":
+                    hex_left = 4
+                else:
+                    escape_start = -1
                 continue
             if c == "\\":
                 escape = True
+                escape_start = i
                 continue
             if c == '"':
                 return json_str[:i], True
+        if escape_start >= 0:
+            # Never end on a partial escape: ``\u12`` has no valid completion.
+            return json_str[:escape_start], True
         return json_str, True
 
     @staticmethod
@@ -1188,7 +1213,11 @@ class ParserEngine(Parser):
         scan = slot.arg_scan
         if scan is not None and current_json is scan.last_span:
             return self._safe_arg_prefix_tail(
-                current_json, scan.last_colon, scan.last_key, slot.string_keys
+                current_json,
+                scan.last_colon,
+                scan.last_comma,
+                scan.last_key,
+                slot.string_keys,
             )
         return self._safe_arg_prefix(current_json, slot.string_keys)
 
@@ -1337,6 +1366,16 @@ class ParserEngine(Parser):
             suffix += "\\"
         if in_string:
             suffix += '"'
+        else:
+            # A dangling separator has no value to close; ``null`` is the one
+            # placeholder every schema type accepts. An object cannot be
+            # completed after a comma without inventing a key, so that case
+            # falls through to the parse check below and yields no suffix.
+            tail = prefix.rstrip()
+            if tail.endswith(":") or (
+                tail.endswith(",") and stack and stack[-1] == "]"
+            ):
+                suffix += "null"
         suffix += "".join(reversed(stack))
         if not suffix:
             return ""

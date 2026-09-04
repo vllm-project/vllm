@@ -212,7 +212,7 @@ class JsonMemberScan:
     def __init__(self, key: str) -> None:
         self.key = key
         self.parts_seen = self.pos = self.depth = self.obj_depth = 0
-        self.value_start = self.end = self.last_colon = -1
+        self.value_start = self.end = self.last_colon = self.last_comma = -1
         self.in_string = self.escape = self.after_colon = False
         self.error = self.in_value = False
         self.str_parts: list[str] | None = None
@@ -274,6 +274,8 @@ class JsonMemberScan:
                     if self.in_value:
                         self.last_colon = i - self.value_start
                         self.last_key, self.pending_key = self.pending_key, None
+                    else:
+                        self.last_comma = i - self.value_start
             if self.str_parts is not None:
                 self.str_parts.append(ch)
 

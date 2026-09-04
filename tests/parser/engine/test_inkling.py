@@ -398,7 +398,7 @@ class TestIncrementalArgScan:
             assert span == expected
             if span:
                 assert ParserEngine._safe_arg_prefix_tail(
-                    span, scan.last_colon, scan.last_key, None
+                    span, scan.last_colon, scan.last_comma, scan.last_key, None
                 ) == ParserEngine._safe_arg_prefix(span)
 
     def test_string_value_extends_from_its_opening_quote(self):
