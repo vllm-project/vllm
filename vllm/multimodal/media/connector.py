@@ -52,6 +52,9 @@ global_thread_pool = ThreadPoolExecutor(
 )
 atexit.register(global_thread_pool.shutdown)
 
+# Charge a minimum per file to bound the number of tiny cache entries.
+_MEDIA_CACHE_MIN_ENTRY_BYTES = 4096
+
 MEDIA_CONNECTOR_REGISTRY = ExtensionManager()
 
 MODALITY_IO_MAP: dict[str, type[MediaIO]] = {
@@ -310,7 +313,7 @@ class MediaConnector:
 
     def _put_cached_bytes(self, url: str, data: bytes) -> None:
         """Store downloaded bytes and evict if over budget."""
-        if not self._media_cache_dir:
+        if not self._media_cache_dir or not data:
             return
         cache_path = self._media_cache_path(url)
         # Atomic write via temp file + rename
@@ -348,11 +351,12 @@ class MediaConnector:
             if age > self._media_cache_ttl_secs:
                 expired.append(f)
                 continue
-            total_size += stat.st_size
+            charged = max(stat.st_size, _MEDIA_CACHE_MIN_ENTRY_BYTES)
+            total_size += charged
             # Never evict the file we just wrote
             if exclude is not None and f.name == exclude.name:
                 continue
-            entries.append((stat.st_mtime, stat.st_size, f))
+            entries.append((stat.st_mtime, charged, f))
 
         # Evict items according to LRU policy
         entries.sort(key=lambda e: e[0], reverse=True)
@@ -477,9 +481,10 @@ class MediaConnector:
                 raise
 
             connection.check_media_fetch_cancelled()
-            self._put_cached_bytes(url, data)
+            loaded = media_io.load_bytes(data)
             connection.check_media_fetch_cancelled()
-            return media_io.load_bytes(data)
+            self._put_cached_bytes(url, data)
+            return loaded
 
         if url_spec.scheme == "file":
             return self._load_file_url(url_spec, media_io)
@@ -508,16 +513,17 @@ class MediaConnector:
             self._assert_url_in_allowed_media_domains(url_spec)
             max_bytes = media_io.get_max_bytes()
 
+            connection = self.connection
             cached = await loop.run_in_executor(
                 global_thread_pool, self._get_cached_bytes, url
             )
             if cached is not None:
+                connection.check_media_fetch_cancelled()
                 future = loop.run_in_executor(
                     global_thread_pool, media_io.load_bytes, cached
                 )
                 return await future
 
-            connection = self.connection
             budget_kwargs = (
                 {"request_budget": self.download_budget}
                 if self.download_budget is not None
@@ -542,11 +548,15 @@ class MediaConnector:
                     raise wrapped from e
                 raise
 
+            connection.check_media_fetch_cancelled()
+            loaded = await loop.run_in_executor(
+                global_thread_pool, media_io.load_bytes, data
+            )
+            connection.check_media_fetch_cancelled()
             await loop.run_in_executor(
                 global_thread_pool, self._put_cached_bytes, url, data
             )
-            future = loop.run_in_executor(global_thread_pool, media_io.load_bytes, data)
-            return await future
+            return loaded
 
         if url_spec.scheme == "file":
             future = loop.run_in_executor(
