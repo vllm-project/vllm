@@ -117,6 +117,31 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             and current_platform.is_cuda_alike(),
         )
 
+    def _can_register_remote_prefill(
+        self, request: Request, params: dict[str, Any]
+    ) -> bool:
+        if get_transfer_id(params) is None:
+            # P can't pair with this request, so prefill it locally.
+            logger.warning_once(
+                "Push mode: router did not set transfer_id in "
+                "kv_transfer_params; prefilling locally on D. Upgrade the "
+                "router to one that sets transfer_id on both requests."
+            )
+            logger.debug(
+                "Missing transfer_id, prefilling %s locally", request.request_id
+            )
+        elif all(
+            params.get(key) is not None
+            for key in ("remote_engine_id", "remote_host", "remote_port", "tp_size")
+        ):
+            return True
+        else:
+            logger.warning_once("Ignoring incomplete NIXL Push remote parameters.")
+
+        params["do_remote_prefill"] = False
+        self._stop_heartbeat(request.request_id)
+        return False
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int, bool]:
@@ -133,20 +158,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
-        if params is None or not params.get("do_remote_prefill"):
+        if not isinstance(params, dict) or not params.get("do_remote_prefill"):
             return 0, False
-        if get_transfer_id(params) is None:
-            # P can't pair with this request, so prefill it locally.
-            logger.warning_once(
-                "Push mode: router did not set transfer_id in "
-                "kv_transfer_params; prefilling locally on D. Upgrade the "
-                "router to one that sets transfer_id on both requests."
-            )
-            logger.debug(
-                "Missing transfer_id, prefilling %s locally", request.request_id
-            )
-            params["do_remote_prefill"] = False
-            self._stop_heartbeat(request.request_id)
+        if not self._can_register_remote_prefill(request, params):
             return 0, False
 
         actual = self._get_remote_prefill_token_count(request)
@@ -169,7 +183,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
-        if not params:
+        if not isinstance(params, dict) or not params:
             return
 
         # P side: track the request as in-batch so the lease accounting
@@ -192,6 +206,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         if num_external_tokens <= 0:
             # Nothing to receive: full prefix-cache hit on D, no
             # registration to stage.
+            return
+
+        if not self._can_register_remote_prefill(request, params):
             return
 
         # First-pass D path: stash registration data the worker will
