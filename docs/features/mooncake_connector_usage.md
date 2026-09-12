@@ -192,6 +192,15 @@ set `--kv-transfer-config` to:
 Set `host_pool_gib` to the host-cache capacity in GiB per data-parallel replica.
 The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
 
+### Request validation
+
+Invalid `kv_transfer_params` are rejected before scheduling and return HTTP 400
+on the inference API. A `kv_producer` cannot request `do_remote_prefill`, and a
+`kv_consumer` cannot request `do_remote_decode`. A remote-prefill request must
+provide non-empty string values for `transfer_id`, `remote_engine_id`, and
+`remote_bootstrap_addr`; a remote-decode request must provide `transfer_id`.
+The proxy supplies these values when coordinating a transfer.
+
 ## Environment Variables
 
 - `VLLM_MOONCAKE_BOOTSTRAP_PORT`: Port for Mooncake bootstrap server

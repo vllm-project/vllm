@@ -1344,6 +1344,10 @@ class EngineCore:
         )
         if req.kv_transfer_params:
             validate_transferred_mrope_position_delta(self.vllm_config, req)
+        if self.vllm_config.kv_transfer_config is not None and (
+            connector := self.scheduler.get_kv_connector()
+        ):
+            connector.validate_request(req)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
