@@ -6278,3 +6278,15 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             VllmConfig(model_config=model_config, cache_config=cache_config)
+
+
+def test_flashinfer_mla_decode_backend_changes_config_hash():
+    auto = AttentionConfig()
+    cute = AttentionConfig(flashinfer_mla_decode_backend="cute-dsl")
+    assert auto.flashinfer_mla_decode_backend == "auto"
+    assert auto.compile_factors() != cute.compile_factors()
+
+
+def test_flashinfer_mla_decode_backend_rejects_unknown_kernel():
+    with pytest.raises(ValidationError, match="flashinfer_mla_decode_backend"):
+        AttentionConfig(flashinfer_mla_decode_backend="unknown")
