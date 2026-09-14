@@ -47,9 +47,9 @@ pub(in crate::routes) fn prepare_messages_request(
         merge_ec_transfer_params(
             body.vllm_xargs.map(VllmXargs::into_inner),
             body.ec_transfer_params.as_ref(),
-        ),
+        )?,
         body.kv_transfer_params.as_ref(),
-    );
+    )?;
     request.decode_options.stop_strings = body.stop_sequences;
     request.decode_options.min_tokens = body.min_tokens.unwrap_or(0);
     request.intermediate = body.stream == Some(true);
