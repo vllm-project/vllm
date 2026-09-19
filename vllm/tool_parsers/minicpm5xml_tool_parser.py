@@ -9,6 +9,7 @@ from typing import Any
 import regex as re
 from openai.types.responses import FunctionTool
 
+import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -22,6 +23,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.logger import init_logger
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import (
@@ -39,6 +41,8 @@ from vllm.tool_parsers.utils import (
     partial_tag_overlap,
     safe_literal_eval,
 )
+
+logger = init_logger(__name__)
 
 _FUNCTION_START = "<function"
 _FUNCTION_END = "</function>"
@@ -257,7 +261,12 @@ def _read_param(text: str, start: int, end: int) -> tuple[str, int]:
             return text[start:cdata_end], after
 
     close = text.find(_PARAM_END, start, end)
-    next_param = _PARAM.search(text, start, end if close == -1 else close)
+    next_param = _PARAM.search(
+        text,
+        start,
+        end if close == -1 else close,
+        timeout=envs.VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS,
+    )
     if next_param is not None:
         stop = next_param.start()
         value, after = text[start:stop].strip(), stop
@@ -265,7 +274,12 @@ def _read_param(text: str, start: int, end: int) -> tuple[str, int]:
         value, after = text[start:close], close + len(_PARAM_END)
     else:
         value, after = text[start:end].strip(), end
-    return _XML_ENTITY.sub(lambda match: html.unescape(match[0]), value), after
+    value = _XML_ENTITY.sub(
+        lambda match: html.unescape(match[0]),
+        value,
+        timeout=envs.VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS,
+    )
+    return value, after
 
 
 class MiniCPM5XMLToolParser(ToolParser):
@@ -279,6 +293,7 @@ class MiniCPM5XMLToolParser(ToolParser):
         super().__init__(tokenizer, tools)
         self._remainder = ""
         self._request: ChatCompletionRequest | ResponsesRequest | None = None
+        self._stream_regex_timed_out = False
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -310,7 +325,12 @@ class MiniCPM5XMLToolParser(ToolParser):
                 pos = stop
                 break
             content.append(text[pos:start])
-            opener = _FUNCTION_NAME.match(text, start, partial=not final)
+            opener = _FUNCTION_NAME.match(
+                text,
+                start,
+                partial=not final,
+                timeout=envs.VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS,
+            )
             if opener is not None and opener.partial:
                 return "".join(content), calls, start
             if opener is None:
@@ -338,7 +358,9 @@ class MiniCPM5XMLToolParser(ToolParser):
             args: dict[str, Any] = {}
             seen: set[str] = set()
             i = opener.end()
-            while param := _PARAM.search(text, i, body_end):
+            while param := _PARAM.search(
+                text, i, body_end, timeout=envs.VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS
+            ):
                 value, i = _read_param(text, param.end(), body_end)
                 if param[1] is not None:
                     _add_argument(
@@ -368,7 +390,13 @@ class MiniCPM5XMLToolParser(ToolParser):
         self, model_output: str, request: ChatCompletionRequest | ResponsesRequest
     ) -> ExtractedToolCallInformation:
         text = _normalize_model_output(model_output)
-        content, calls, _ = self._scan(text, request, final=True)
+        try:
+            content, calls, _ = self._scan(text, request, final=True)
+        except TimeoutError:
+            logger.warning("Regex timeout occurred when matching tool call pattern.")
+            return ExtractedToolCallInformation(
+                tools_called=False, tool_calls=[], content=model_output
+            )
         if _FUNCTION_START in text:
             content = content.strip()
         return ExtractedToolCallInformation(
@@ -417,15 +445,31 @@ class MiniCPM5XMLToolParser(ToolParser):
         if request.tool_choice == "none" or not request.tools:
             return DeltaMessage(content=delta_text) if delta_text else None
 
+        if self._stream_regex_timed_out:
+            return None
         text = _normalize_model_output(self._remainder + delta_text)
-        content, calls, consumed = self._scan(text, request, final=False)
-        self._remainder = text[consumed:]
-        self._request = request
-        return self._make_delta(content, calls)
+        return self._scan_stream(text, request, final=False)
 
     def finish_streaming(self) -> DeltaMessage | None:
         if not self._remainder or self._request is None:
             return None
-        content, calls, _ = self._scan(self._remainder, self._request, final=True)
-        self._remainder = ""
+        return self._scan_stream(self._remainder, self._request, final=True)
+
+    def _scan_stream(
+        self,
+        text: str,
+        request: ChatCompletionRequest | ResponsesRequest,
+        *,
+        final: bool,
+    ) -> DeltaMessage | None:
+        try:
+            content, calls, consumed = self._scan(text, request, final=final)
+        except TimeoutError:
+            logger.warning("Regex timeout occurred when matching tool call pattern.")
+            self._stream_regex_timed_out = True
+            self._remainder = ""
+            self._request = None
+            return None
+        self._remainder = text[consumed:]
+        self._request = request if self._remainder else None
         return self._make_delta(content, calls)
