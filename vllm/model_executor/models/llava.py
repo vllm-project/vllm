@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal, Protocol, TypeAlias, TypeVar
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from functools import cached_property
+from typing import Annotated, Any, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
 import torch.nn as nn
@@ -48,12 +49,19 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .clip import CLIPVisionModel
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEagle,
     SupportsEagle3,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -63,6 +71,7 @@ from .pixtral import PixtralHFEncoderInfo, PixtralHFVisionModel
 from .siglip import SiglipVisionModel
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     get_layer_index,
     init_vllm_registered_model,
@@ -512,6 +521,7 @@ class LlavaForConditionalGeneration(
     SupportsPP,
     SupportsEagle,
     SupportsEagle3,
+    SupportsEncoderCudaGraph,
 ):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -678,6 +688,123 @@ class LlavaForConditionalGeneration(
             return []
 
         return self._process_image_input(image_input)
+
+    @cached_property
+    def _encoder_tokens_per_image(self) -> int:
+        if not isinstance(
+            self.config.vision_config, (CLIPVisionConfig, SiglipVisionConfig)
+        ):
+            return 0
+
+        vision_info = get_vision_encoder_info(self.config)
+        image_size = self.config.vision_config.image_size
+        return get_num_selected_vision_tokens(
+            vision_info.get_num_image_tokens(
+                image_width=image_size, image_height=image_size
+            ),
+            self.config.vision_feature_select_strategy,
+        )
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        out_hidden_size = self.config.text_config.hidden_size
+        if (
+            not self._encoder_tokens_per_image
+            or isinstance(self.vision_tower, StageMissingLayer)
+            or isinstance(self.multi_modal_projector, StageMissingLayer)
+        ):
+            return EncoderCudaGraphConfig([], [], out_hidden_size)
+
+        # Non-UVA offloading stages CPU weights during forward. Dynamic FP8
+        # scales depend on the padded capture batch and cannot be replayed.
+        graph_safe = all(
+            param.device.type != "cpu"
+            for module in (self.vision_tower, self.multi_modal_projector)
+            for param in module.parameters()
+        ) and not any(
+            getattr(module, "_fp8_dynamic_scale", False)
+            for module in self.vision_tower.modules()
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if graph_safe else [],
+            buffer_keys=["pixel_values"] if graph_safe else [],
+            out_hidden_size=out_hidden_size,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 0
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        min_budget = max(self._encoder_tokens_per_image, 1)
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return min_budget, max(min_budget, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        return [
+            EncoderItemSpec(input_size=1, output_tokens=self._encoder_tokens_per_image)
+            for _ in range(len(mm_kwargs["pixel_values"]))
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        return {"pixel_values": mm_kwargs["pixel_values"][indices]}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        num_images = min(
+            max_batch_size, max(token_budget // self._encoder_tokens_per_image, 1)
+        )
+        image_size = self.config.vision_config.image_size
+        return EncoderCudaGraphCaptureInputs(
+            values={
+                "pixel_values": torch.zeros(
+                    num_images,
+                    3,
+                    image_size,
+                    image_size,
+                    device=device,
+                    dtype=self.input_norm.input_dtype or dtype,
+                )
+            }
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"]}
+        )
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        pixel_values = self.input_norm(values["pixel_values"], self.vision_tower.dtype)
+        features = self._image_pixels_to_features(self.vision_tower, pixel_values)
+        return self.multi_modal_projector(features).flatten(0, 1)
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        return self.encoder_cudagraph_forward(mm_kwargs, path=path)
 
     def forward(
         self,
