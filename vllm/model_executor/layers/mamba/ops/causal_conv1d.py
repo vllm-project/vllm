@@ -812,6 +812,7 @@ def _causal_conv1d_update_kernel(
     BLOCK_N: tl.constexpr,
     PDL_SUPPORTED: tl.constexpr,
 ):
+    """Causal conv1d decode step; an invalid accepted count zeroes the output."""
     # ruff: noqa: E501
     idx_seq = tl.program_id(0)
     if idx_seq >= batch:
