@@ -39,6 +39,10 @@ class EncoderItemSpec:
     default path.
     """
 
+    cudagraph_compatible: bool = True
+    """False if this item cannot be replayed by the captured graph; its batch
+    runs eagerly."""
+
     def get_path_output_tokens(self, path: str) -> int:
         if path == "default" and not self.path_output_tokens:
             return self.output_tokens
