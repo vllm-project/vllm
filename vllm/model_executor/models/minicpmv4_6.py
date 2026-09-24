@@ -3,9 +3,9 @@
 """Inference-only MiniCPM-V 4.6 model (MiniCPMV4_6ForConditionalGeneration)."""
 
 import math
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Hashable, Iterable, Mapping
 from functools import cached_property
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -45,6 +45,13 @@ from vllm.multimodal.processing.processor import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .idefics2_vision_model import Idefics2VarlenMetadata, Idefics2VisionTransformer
 from .interfaces import (
@@ -52,6 +59,7 @@ from .interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
     SupportsEagle3,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMRoPE,
     SupportsMultiModal,
@@ -60,6 +68,8 @@ from .interfaces import (
 )
 from .minicpmv import (
     _MAX_FRAMES_PER_VIDEO,
+    _MINICPMV_BASE_PATCH_BUCKETS,
+    _MINICPMV_CUDAGRAPH_PATCH_GRID_KEY,
     MiniCPMVDummyInputsBuilder,
     MiniCPMVImageEmbeddingInputs,
     MiniCPMVImageEmbeddingItems,
@@ -234,6 +244,12 @@ def _scoped_mm_kwarg(
     if isinstance(scoped, Mapping):
         return scoped.get(key)
     return None
+
+
+def _pad_with_last_value(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Pad the destination tensor with the last value of the source tensor."""
+    dst[: src.shape[0]].copy_(src)
+    dst[src.shape[0] :] = src[-1]
 
 
 class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
@@ -1306,14 +1322,20 @@ class MiniCPMV4_6ViTWindowAttentionMerger(nn.Module):
         nh, nw = H // wh, W // ww
         num_windows = nh * nw
 
-        x = valid_states.view(H, W, D)
-        x = x.view(nh, wh, nw, ww, D).permute(0, 2, 1, 3, 4).contiguous()
-        x = x.view(num_windows, wh * ww, D)
+        x = valid_states.reshape(-1, H, W, D)
+        B = x.shape[0]
+
+        x = x.view(B, nh, wh, nw, ww, D).permute(0, 1, 3, 2, 4, 5).contiguous()
+        x = x.view(B * num_windows, wh * ww, D)
 
         x = self.self_attn(x)
 
-        x = x.view(nh, nw, wh, ww, D).permute(0, 2, 1, 3, 4).contiguous()
-        return x.view(H * W, D)
+        x = x.view(B, nh, nw, wh, ww, D).permute(0, 1, 3, 2, 4, 5).contiguous()
+        x = x.view(B, H * W, D)
+
+        if valid_states.dim() == 2:
+            x = x.squeeze(0)
+        return x
 
     def _apply_mlp_downsample(
         self,
@@ -1325,17 +1347,22 @@ class MiniCPMV4_6ViTWindowAttentionMerger(nn.Module):
         wh, ww = self.window_kernel_size
         nh, nw = H // wh, W // ww
 
-        x = valid_states.view(H, W, D)
-        x = x.view(nh, wh, nw, ww, D).permute(0, 2, 1, 3, 4).contiguous()
+        x = valid_states.reshape(-1, H, W, D)
+        B = x.shape[0]
+        x = x.view(B, nh, wh, nw, ww, D).permute(0, 1, 3, 2, 4, 5).contiguous()
 
-        residual = x.reshape(nh * nw, wh * ww, D).mean(dim=1)
-        x = x.reshape(nh * nw, wh * ww * D)
+        residual = x.reshape(B, nh * nw, wh * ww, D).mean(dim=2)
+        x = x.reshape(B, nh * nw, wh * ww * D)
 
         x = self.pre_norm(x)
         x = self.linear_1(x)
         x = self.act(x)
         x = self.linear_2(x)
-        return x + residual
+
+        x = x + residual
+        if valid_states.dim() == 2:
+            x = x.squeeze(0)
+        return x
 
     def forward(
         self,
@@ -1395,6 +1422,21 @@ class MiniCPMV4_6ViTWindowAttentionMerger(nn.Module):
             new_attention_mask = new_attention_mask[:, None, None, :]
 
         return new_hidden, new_tgt_sizes, new_attention_mask
+
+    def forward_cudagraph(
+        self,
+        hidden_states: torch.Tensor,
+        mask2d: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _, H, W = mask2d.shape
+
+        residual = hidden_states
+        hidden_states = self.layer_norm1(hidden_states)
+        hidden_states = residual + self._apply_window_attention(hidden_states, H, W)
+        hidden_states = self._apply_mlp_downsample(hidden_states, H, W)
+        wh, ww = self.window_kernel_size
+        mask2d = mask2d[:, ::wh, ::ww]
+        return hidden_states, mask2d
 
 
 class MiniCPMV4_6DownsampleMLP(nn.Module):
@@ -1485,6 +1527,38 @@ class MiniCPMV4_6Merger(nn.Module):
 
         return results
 
+    def forward_cudagraph(
+        self,
+        hidden_states: torch.Tensor,
+        mask2d: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, H, W = mask2d.shape
+        m1, m2 = self.merge_kernel_size
+
+        hs = hidden_states.reshape(B, H // m1, m1, W // m2, m2, -1)
+        hs = hs.permute(0, 1, 3, 2, 4, 5).reshape(
+            B,
+            (H // m1) * (W // m2),
+            m1 * m2 * hs.shape[-1],
+        )
+        hs = self.mlp[0](hs)
+
+        if self.times > 1:
+            cur_h, cur_w = H // m1, W // m2
+            for t in range(1, self.times):
+                cur_h, cur_w = cur_h // m1, cur_w // m2
+                hs = hs.reshape(B, cur_h, m1, cur_w, m2, -1)
+                hs = hs.permute(0, 1, 3, 2, 4, 5).reshape(
+                    B,
+                    cur_h * cur_w,
+                    m1 * m2 * hs.shape[-1],
+                )
+                hs = self.mlp[t](hs)
+
+        mask2d = mask2d[:, :: m1**self.times, :: m2**self.times]
+
+        return hs, mask2d
+
 
 @MULTIMODAL_REGISTRY.register_processor(
     MiniCPMV4_6MultiModalProcessor,
@@ -1500,6 +1574,7 @@ class MiniCPMV4_6ForConditionalGeneration(
     IsHybrid,
     SupportsEagle3,
     SupportsMRoPE,
+    SupportsEncoderCudaGraph,
 ):
     supports_encoder_tp_data = True
     supports_mm_device_do_normalize = True
@@ -1564,6 +1639,7 @@ class MiniCPMV4_6ForConditionalGeneration(
 
         self.config = config
         self.multimodal_config = multimodal_config
+        self.model_config = vllm_config.model_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
 
         # --- Vision tower ---
@@ -1742,12 +1818,7 @@ class MiniCPMV4_6ForConditionalGeneration(
             )
             if varlen is not None:
                 merged_lens = tgt_sizes.prod(-1)
-                if merged_lens.device != device:
-                    merged_lens = async_tensor_h2d(merged_lens, device)
-                merged_mask = (
-                    torch.arange(hidden_states.size(1), device=device)
-                    < merged_lens[:, None]
-                )
+                merged_mask = torch.arange(hidden_states.size(1)) < merged_lens[:, None]
                 varlen = self.vpm.get_varlen_metadata(merged_mask)
 
         hidden_states = self._run_vpm_layers(
@@ -1936,3 +2007,635 @@ class MiniCPMV4_6ForConditionalGeneration(
     @classmethod
     def get_mamba_state_copy_func(cls):
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+
+    # ----- Encoder Cuda Graph -----
+
+    def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
+        buffer_keys = [
+            "all_pixel_values",
+            "tgt_sizes",
+            "patch_attn_mask",
+        ]
+        padding_logics = {}
+        use_vit_merger = self._mcpmv_cudagraph_use_vit_merger
+        if self.vpm.prefer_varlen_attention:
+            buffer_keys += ["token_index", "cu_seqlens"]
+            if use_vit_merger:
+                buffer_keys += ["merged_token_index", "merged_cu_seqlens"]
+                padding_logics["merged_cu_seqlens"] = _pad_with_last_value
+
+        return EncoderCudaGraphConfig(
+            modalities=["image", "video"],
+            buffer_keys=buffer_keys,
+            out_hidden_size=int(self.config.text_config.hidden_size),
+            padding_logics=padding_logics,
+            max_frames_per_video=self.get_max_frames_per_video(),
+            capture_axes=(self._mcpmv_patch_grid_keys(),),
+        )
+
+    def get_input_modality(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> str:
+        """Return the modality of the inputs (default: image-only)."""
+        if "video_pixel_values" in mm_kwargs:
+            return "video"
+        return "image"
+
+    def get_max_frames_per_video(
+        self,
+    ) -> int:
+        """Return model-specific max frames per video."""
+        info = self._processing_info
+        return int(
+            info.get_num_frames_with_most_features(
+                seq_len=self.model_config.max_model_len,
+                num_videos=self.multimodal_config.get_limit_per_prompt("video"),
+            )
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: "VllmConfig",
+    ) -> tuple[int, int]:
+        """Return (min_token_budget, max_token_budget) for auto-inference.
+
+        - min_token_budget: estimated smallest possible encoder input
+          (e.g. 64 for a 224x224 image)
+        - max_token_budget: estimated largest budget worth capturing
+          (e.g. max_num_batched_tokens)
+
+        Used when `encoder_cudagraph_token_budgets` and/or
+        `encoder_cudagraph_max_vision_items_per_batch` are not explicitly
+        specified by the user.
+        """
+        info = self._processing_info
+        image_processor = info.get_image_processor()
+        scale_res = int(image_processor.scale_resolution)
+
+        # not exactly correct, but a good estimate
+        min_budget = info.get_num_image_tokens(
+            ImageSize(width=scale_res, height=scale_res)
+        )
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list["EncoderItemSpec"]:
+        """Return specs describing each item in the batch.
+
+        Replaces the former separate methods for num_items,
+        per_item_output_tokens, and per_item_input_sizes.
+        The manager derives all three from this single return value.
+        """
+        if "image_embeds" in mm_kwargs or "video_embeds" in mm_kwargs:
+            raise ValueError(
+                "MiniCPMV4_6 encoder CUDA graph does not support "
+                "precomputed image_embeds/video_embeds"
+            )
+
+        modality = self.get_input_modality(mm_kwargs)
+        tgt_sizes_key = "video_tgt_sizes" if modality == "video" else "tgt_sizes"
+        use_vit_merger_key = (
+            "video_use_vit_merger" if modality == "video" else "use_vit_merger"
+        )
+        tgt_sizes = mm_kwargs[tgt_sizes_key]
+        use_vit_merger = mm_kwargs.get(use_vit_merger_key)
+        flags = _expand_flags(use_vit_merger, len(tgt_sizes))
+        default_downsample_flag = self._mcpmv_cudagraph_use_vit_merger
+        max_grid_h, max_grid_W = self._mcpmv_patch_grid_keys()[-1]
+
+        specs = []
+        for tgt_size, flag in zip(tgt_sizes, flags):
+            flag = default_downsample_flag if flag is None else flag
+            input_patch_num = tgt_size.prod(-1).sum().item()
+            max_patch_num_h, max_patch_num_w = tgt_size.max(dim=0).values.tolist()
+            divisor = 16 if flag else 4
+            specs.append(
+                EncoderItemSpec(
+                    input_size=input_patch_num,
+                    output_tokens=input_patch_num // divisor,
+                    cudagraph_compatible=(
+                        flag == default_downsample_flag
+                        and max_patch_num_h <= max_grid_h
+                        and max_patch_num_w <= max_grid_W
+                    ),
+                )
+            )
+
+        return specs
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        """Select a subset of items and return mm_kwargs for the sub-batch.
+
+        Called by the manager during greedy packing and DP sharding to
+        extract inputs for a specific set of items (e.g. images at
+        indices [0, 3, 5]).  The implementation is model-specific
+        because input formats differ:
+
+        - Qwen-family: slice concatenated pixel_values by cumulative
+          patch offsets, subset grid_thw by indices.
+        - Batched models (CLIP): index pixel_values along dim 0.
+
+        Models that configure `EncoderCudaGraphConfig.capture_axes` must
+        additionally store the resolved per-axis keys (one key per axis, in
+        order) under `ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG` in the returned
+        dict; the manager pops it before the kwargs are used elsewhere.
+        """
+        modality = self.get_input_modality(mm_kwargs)
+        pixel_values_key = (
+            "video_pixel_values" if modality == "video" else "pixel_values"
+        )
+        tgt_sizes_key = "video_tgt_sizes" if modality == "video" else "tgt_sizes"
+        use_vit_merger_key = (
+            "video_use_vit_merger" if modality == "video" else "use_vit_merger"
+        )
+        use_vit_merger = mm_kwargs.get(use_vit_merger_key)
+        use_vit_merger_flags = _expand_flags(
+            use_vit_merger, len(mm_kwargs[pixel_values_key])
+        )
+        keys = self._mcpmv_patch_grid_keys()
+
+        subset = dict(mm_kwargs)
+        if not indices:
+            subset.update(
+                {
+                    pixel_values_key: [],
+                    tgt_sizes_key: [],
+                    use_vit_merger_key: None,
+                    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG: (keys[0],),
+                    _MINICPMV_CUDAGRAPH_PATCH_GRID_KEY: keys[0],
+                }
+            )
+            return subset
+
+        selected_pixel_values = []
+        selected_tgt_sizes = []
+        selected_use_vit_merger = []
+        patch_grid = keys[-1]
+
+        for index in indices:
+            selected_pixel_values.append(mm_kwargs[pixel_values_key][index])
+            selected_tgt_sizes.append(mm_kwargs[tgt_sizes_key][index])
+            selected_use_vit_merger.append(use_vit_merger_flags[index])
+
+        tgt = torch.cat(selected_tgt_sizes, dim=0)
+        max_patch_num_h, max_patch_num_w = tgt.max(dim=0).values
+        for th, tw in keys:
+            if th >= max_patch_num_h and tw >= max_patch_num_w:
+                patch_grid = (th, tw)
+                break
+
+        subset.update(
+            {
+                pixel_values_key: selected_pixel_values,
+                tgt_sizes_key: selected_tgt_sizes,
+                use_vit_merger_key: (
+                    selected_use_vit_merger if use_vit_merger is not None else None
+                ),
+                ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG: (patch_grid,),
+                _MINICPMV_CUDAGRAPH_PATCH_GRID_KEY: patch_grid,
+            }
+        )
+        return subset
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> "EncoderCudaGraphCaptureInputs":
+        """Create dummy inputs and buffers for CUDA graph capture.
+
+        Args:
+            token_budget: Token budget the capture is sized for.
+            max_batch_size: Maximum number of items in a captured batch.
+            max_frames_per_batch: Maximum number of frames in a captured batch.
+            device: Device the dummy inputs and buffers are created on.
+            dtype: Dtype of the dummy inputs and buffers.
+            path: Configured encoder path.
+            axis_keys: The resolved capture-axis keys (one per axis of
+                `EncoderCudaGraphConfig.capture_axes`) this capture is for.
+                None or empty when no capture axes are configured; models
+                without capture axes ignore it.
+
+        """
+        info = self._processing_info
+        image_processor = info.get_image_processor()
+        patch_size = image_processor.patch_size
+
+        patch_grid = (
+            cast("tuple[int, int]", axis_keys[0])
+            if axis_keys
+            else self._mcpmv_patch_grid_keys()[-1]
+        )
+
+        patch_num_h, patch_num_w = patch_grid
+        pixel_h, pixel_w = patch_num_h * patch_size, patch_num_w * patch_size
+        max_slice_num = max(
+            info.get_image_max_slice_num(), info.get_video_max_slice_num()
+        )
+        max_slices_by_content = max(max_batch_size, max_frames_per_batch) * (
+            max_slice_num + 1
+        )
+        max_slices_by_token_budget = token_budget // self._min_tokens_per_slice
+        max_num_slices = min(max_slices_by_content, max_slices_by_token_budget)
+
+        all_pixel_values_buffer = torch.zeros(
+            (max_num_slices, 3, pixel_h, pixel_w),
+            device=device,
+            dtype=dtype,
+        )
+
+        tgt_sizes_buffer = torch.zeros(
+            (max_num_slices, 2),
+            device=device,
+            dtype=torch.long,
+        )
+        tgt_sizes_buffer[:, 0] = patch_num_h
+        tgt_sizes_buffer[:, 1] = patch_num_w
+
+        patch_attn_mask_buffer = torch.zeros(
+            (max_num_slices, patch_num_h, patch_num_w),
+            dtype=torch.bool,
+            device=device,
+        )
+
+        values: dict[str, torch.Tensor] = {
+            "all_pixel_values": all_pixel_values_buffer,
+            "tgt_sizes": tgt_sizes_buffer,
+            "patch_attn_mask": patch_attn_mask_buffer,
+        }
+
+        if self.vpm.prefer_varlen_attention:
+            use_vit_merger = self._mcpmv_cudagraph_use_vit_merger
+            patches_per_output_token = 16 if use_vit_merger else 4
+            max_patch_num = min(
+                patch_num_h * patch_num_w * max_num_slices,
+                token_budget * patches_per_output_token,
+            )
+            values["token_index"] = torch.zeros(
+                max_patch_num, device=device, dtype=torch.long
+            )
+            values["cu_seqlens"] = torch.zeros(
+                max_num_slices + 1, device=device, dtype=torch.int32
+            )
+            if use_vit_merger:
+                wh, ww = self.vit_merger.window_kernel_size
+                max_merged_patch_num = min(
+                    (patch_num_h // wh) * (patch_num_w // ww) * max_num_slices,
+                    token_budget * 4,
+                )
+                values["merged_token_index"] = torch.zeros(
+                    max_merged_patch_num, device=device, dtype=torch.long
+                )
+                values["merged_cu_seqlens"] = torch.zeros(
+                    max_num_slices + 1, device=device, dtype=torch.int32
+                )
+
+        return EncoderCudaGraphCaptureInputs(values=values)
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> "EncoderCudaGraphReplayBuffers":
+        """Compute buffer values from actual batch inputs for replay."""
+        info = self._processing_info
+        image_processor = info.get_image_processor()
+        patch_size = image_processor.patch_size
+
+        modality = self.get_input_modality(mm_kwargs)
+        pixel_values_key = (
+            "video_pixel_values" if modality == "video" else "pixel_values"
+        )
+        tgt_sizes_key = "video_tgt_sizes" if modality == "video" else "tgt_sizes"
+
+        patch_grid = mm_kwargs[_MINICPMV_CUDAGRAPH_PATCH_GRID_KEY]
+        patch_num_h, patch_num_w = patch_grid
+
+        pixel_values = mm_kwargs[pixel_values_key]
+        tgt_sizes = mm_kwargs[tgt_sizes_key]
+
+        slices = [slc for img in pixel_values for slc in img]
+        tgt_sizes = torch.cat(tgt_sizes, dim=0)
+        device, dtype = slices[0].device, slices[0].dtype
+
+        pixel_values_canvas = torch.zeros(
+            len(slices),
+            3,
+            patch_num_h * patch_size,
+            patch_num_w * patch_size,
+            dtype=dtype,
+            device=device,
+        )
+        patch_atten_mask = torch.zeros(
+            len(slices),
+            patch_num_h,
+            patch_num_w,
+            dtype=torch.bool,
+            device=device,
+        )
+
+        for i in range(len(slices)):
+            tgt_size = tgt_sizes[i]
+            th, tw = tgt_size
+            img = (
+                slices[i][..., : th * tw * patch_size]
+                .view(3, patch_size, th, tw, patch_size)
+                .permute(0, 2, 1, 3, 4)
+            )
+            h, w = th * patch_size, tw * patch_size
+            pixel_values_canvas[i, :, :h, :w] = img.reshape(3, h, w)
+            patch_atten_mask[i, :th, :tw] = True
+
+        values: dict[str, torch.Tensor] = {
+            "all_pixel_values": pixel_values_canvas,
+            "tgt_sizes": async_tensor_h2d(tgt_sizes, device, dtype=torch.long),
+            "patch_attn_mask": patch_atten_mask,
+        }
+
+        if self.vpm.prefer_varlen_attention:
+            tgt_sizes_list = [(h, w) for h, w in tgt_sizes.tolist()]
+            token_index = self._mcpmv_canvas_index(
+                tgt_sizes_list,
+                patch_num_w,
+                patch_num_h * patch_num_w,
+            )
+            seqlens = [h * w for h, w in tgt_sizes_list]
+            cu_seqlens = np.concatenate([[0], np.cumsum(seqlens)])
+            values["token_index"] = async_tensor_h2d(
+                token_index, device, dtype=torch.long
+            )
+            values["cu_seqlens"] = async_tensor_h2d(
+                cu_seqlens, device, dtype=torch.int32
+            )
+
+            if self._mcpmv_cudagraph_use_vit_merger:
+                wh, ww = self.vit_merger.window_kernel_size
+                merged_tgt_sizes = [(h // wh, w // ww) for h, w in tgt_sizes_list]
+                merged_token_index = self._mcpmv_canvas_index(
+                    merged_tgt_sizes,
+                    patch_num_w // ww,
+                    (patch_num_h // wh) * (patch_num_w // ww),
+                )
+                merged_seqlens = [h * w for h, w in merged_tgt_sizes]
+                merged_cu_seqlens = np.concatenate([[0], np.cumsum(merged_seqlens)])
+                values["merged_token_index"] = async_tensor_h2d(
+                    merged_token_index, device, dtype=torch.long
+                )
+                values["merged_cu_seqlens"] = async_tensor_h2d(
+                    merged_cu_seqlens, device, dtype=torch.int32
+                )
+
+        return EncoderCudaGraphReplayBuffers(values=values)
+
+    def _mcpmv_canvas_index(
+        self, tgt_sizes: list[tuple[int, int]], canvas_w: int, canvas_size: int
+    ) -> np.ndarray:
+        parts = []
+        for i, (h, w) in enumerate(tgt_sizes):
+            grid = np.arange(h)[:, None] * canvas_w + np.arange(w)[None, :]
+            parts.append(1 + i * canvas_size + grid.ravel())
+        return np.concatenate(parts)
+
+    def _format_2d_mask(
+        self, dtype: torch.dtype, patch_attn_mask: torch.Tensor
+    ) -> torch.Tensor:
+        min_val = torch.finfo(dtype).min
+        attention_mask = (~patch_attn_mask.flatten(1)).to(dtype) * min_val
+        attention_mask = attention_mask[:, None, None, :]
+        return attention_mask
+
+    def _encoder_cudagraph_pack(
+        self,
+        hidden_states: torch.Tensor,
+        token_index: torch.Tensor,
+    ) -> torch.Tensor:
+        """Packs the valid tokens of a padded (B, L, D) batch into (1, N, D).
+
+        row 0 is dummy position reserved for padding tokens
+        """
+        flat = hidden_states.flatten(0, 1)
+        flat = torch.cat([flat.new_zeros(1, flat.size(-1)), flat])
+        return flat.index_select(0, token_index).unsqueeze(0)
+
+    def _encoder_cudagraph_unpack(
+        self,
+        packed: torch.Tensor,
+        token_index: torch.Tensor,
+        batch_size: int,
+        seq_len: int,
+    ) -> torch.Tensor:
+        """Unpacks a packed (1, N, D) tensor into a padded (B, L, D) tensor."""
+        out = packed.new_zeros(1 + batch_size * seq_len, packed.size(-1))
+        out.index_copy_(
+            0, token_index, packed.squeeze(0)
+        )  # padding entries all land on row 0
+        return out[1:].view(batch_size, seq_len, -1)
+
+    def _run_encoder_cudagraph_layers(
+        self,
+        layers: Iterable[nn.Module],
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        varlen: Idefics2VarlenMetadata | None,
+    ) -> torch.Tensor:
+        if varlen is not None:
+            hidden_states = self._encoder_cudagraph_pack(
+                hidden_states, varlen.token_index
+            )
+            for layer in layers:
+                hidden_states = layer(hidden_states, varlen=varlen)
+            hidden_states = self._encoder_cudagraph_unpack(
+                hidden_states,
+                varlen.token_index,
+                varlen.batch_size,
+                varlen.seq_len,
+            )
+        else:
+            for layer in layers:
+                hidden_states = layer(hidden_states, attention_mask=attention_mask)
+        return hidden_states
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        """Run the encoder forward pass with precomputed buffers.
+
+        Used during both CUDA graph capture and replay.
+        """
+        all_pixel_values = values["all_pixel_values"]
+        patch_attn_mask = values["patch_attn_mask"]
+        tgt_sizes = values["tgt_sizes"]
+
+        hidden_states = self.vpm.embeddings(
+            all_pixel_values,
+            patch_attention_mask=patch_attn_mask,
+            tgt_sizes=tgt_sizes,
+        )  # (B, th * tw, D)
+
+        # Encoder layers with mid-encoder merger injection
+        insert_layer_id = getattr(self.config, "insert_layer_id", -1)
+        use_vit_merger = self._mcpmv_cudagraph_use_vit_merger
+
+        varlen = None
+        attention_mask = None
+        if self.vpm.prefer_varlen_attention:
+            # token_index is shifted by 1 to reserve row 0 as a dummy padding
+            # row; use _encoder_cudagraph_pack/unpack, not varlen.pack/unpack.
+            varlen = Idefics2VarlenMetadata(
+                token_index=values["token_index"],
+                batch_size=patch_attn_mask.shape[0],
+                seq_len=hidden_states.shape[1],
+                cu_seqlens=values["cu_seqlens"],
+                max_seqlen=torch.tensor(hidden_states.shape[1], dtype=torch.int32),
+                sequence_lengths=None,
+            )
+        else:
+            attention_mask = self._format_2d_mask(hidden_states.dtype, patch_attn_mask)
+
+        hidden_states = self._run_encoder_cudagraph_layers(
+            self.vpm.encoder.layers[: insert_layer_id + 1],
+            hidden_states,
+            attention_mask,
+            varlen,
+        )
+
+        if use_vit_merger:
+            hidden_states, patch_attn_mask = self.vit_merger.forward_cudagraph(
+                hidden_states, patch_attn_mask
+            )
+            if varlen is not None:
+                varlen = Idefics2VarlenMetadata(
+                    token_index=values["merged_token_index"],
+                    batch_size=patch_attn_mask.shape[0],
+                    seq_len=hidden_states.shape[1],
+                    cu_seqlens=values["merged_cu_seqlens"],
+                    max_seqlen=torch.tensor(hidden_states.shape[1], dtype=torch.int32),
+                    sequence_lengths=None,
+                )
+            else:
+                attention_mask = self._format_2d_mask(
+                    hidden_states.dtype, patch_attn_mask
+                )
+
+        hidden_states = self._run_encoder_cudagraph_layers(
+            self.vpm.encoder.layers[insert_layer_id + 1 :],
+            hidden_states,
+            attention_mask,
+            varlen,
+        )
+
+        hidden_states = self.vpm.post_layernorm(hidden_states)
+        hidden_states, patch_attn_mask = self.merger.forward_cudagraph(
+            hidden_states, patch_attn_mask
+        )
+
+        # compact valid tokens
+        valid = patch_attn_mask.flatten()
+        dest = torch.where(valid, valid.cumsum(0) - 1, valid.numel())
+        buf = hidden_states.new_zeros(valid.numel() + 1, hidden_states.shape[-1])
+        buf.index_copy_(0, dest, hidden_states.flatten(0, 1))
+        hidden_states = buf[:-1]
+
+        return hidden_states
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        """Run the encoder forward pass without precomputed buffers.
+
+        Used as eager fallback when inputs exceed all budgets.
+        """
+        return torch.cat(list(self.embed_multimodal(**mm_kwargs)), dim=0)
+
+    def _mcpmv_patch_grid_keys(self, alignment: int = 4) -> tuple[tuple[int, int], ...]:
+        """Ordered patch-grid keys `(nb_h, nb_w)` for the capture axis."""
+        max_side = (
+            math.ceil(
+                int(self.vpm.embeddings.image_size)
+                / int(self.vpm.embeddings.patch_size)
+                / alignment
+            )
+            * alignment
+        )
+
+        keys: list[tuple[int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        for th, tw in _MINICPMV_BASE_PATCH_BUCKETS:
+            if th <= max_side and tw <= max_side:
+                keys.append((th, tw))
+                seen.add((th, tw))
+        full = (max_side, max_side)
+        if full not in seen:
+            keys.append(full)
+        return tuple(keys)
+
+    @cached_property
+    def _processing_info(self) -> MiniCPMV4_6ProcessingInfo:
+        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
+        assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+        return info
+
+    @cached_property
+    def _mcpmv_cudagraph_use_vit_merger(self) -> bool:
+        info = self._processing_info
+        merged = info._merge_and_resolve_mm_processor_kwargs({})
+        downsample_mode = _scoped_mm_kwarg(merged, "image", "downsample_mode")
+        downsample_mode = info._get_downsample_mode(
+            None if downsample_mode is None else str(downsample_mode)
+        )
+        insert_layer_id = getattr(self.config, "insert_layer_id", -1)
+        return downsample_mode != "4x" and insert_layer_id >= 0
+
+    @cached_property
+    def _min_tokens_per_slice(self) -> int:
+        """Smallest encoder output of one slice, sampled from the processor."""
+        info = self._processing_info
+        image_processor = info.get_image_processor()
+        scale_res = int(image_processor.scale_resolution)
+        slice_limits = {
+            int(image_processor.max_slice_nums),
+            info.get_video_max_slice_num(),
+        }
+
+        min_tokens = None
+        for max_slice_nums in slice_limits:
+            for area_scale in range(1, max_slice_nums + 2):
+                side = scale_res * math.sqrt(area_scale)
+                for log_ratio in np.linspace(-math.log(50), math.log(50), 1001):
+                    width = max(1, round(side * math.exp(log_ratio / 2)))
+                    height = max(1, round(side * math.exp(-log_ratio / 2)))
+                    _, source_tokens, patch_tokens = info._compute_visual_tokens(
+                        ImageSize(width=width, height=height),
+                        max_slice_nums=max_slice_nums,
+                    )
+                    for tokens in (source_tokens, patch_tokens):
+                        if tokens > 0:
+                            min_tokens = (
+                                tokens
+                                if min_tokens is None
+                                else min(min_tokens, tokens)
+                            )
+        assert min_tokens is not None
+        return min_tokens
