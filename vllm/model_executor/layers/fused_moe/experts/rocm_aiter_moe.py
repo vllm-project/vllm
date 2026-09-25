@@ -292,7 +292,7 @@ def aiter_moe_pads(
     So both stage 1 kernels expect the undoubled pad. Recheck these lines on an
     AITER bump.
     """
-    if activation == MoEActivation.SITU:
+    if activation in (MoEActivation.SITU, MoEActivation.RELU2_NO_MUL):
         return hidden_pad, intermediate_pad
     double = (
         tp_size == 1
@@ -432,9 +432,7 @@ def rocm_aiter_fused_experts(
     """ROCm AITER fused MoE expert computation."""
     if quant_config is None:
         quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
-
     activation_method, activation_interleave = _resolve_aiter_activation(activation)
-    # All AITER Fused MoE kernels are expecting the following datatypes
     topk_weights = topk_weights.to(torch.float32)
     topk_ids = topk_ids.to(torch.int32)
 
@@ -614,7 +612,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return False
+        return True
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -624,6 +622,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             MoEActivation.SITU,
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.RELU2_NO_MUL,
         ]
 
     @staticmethod
