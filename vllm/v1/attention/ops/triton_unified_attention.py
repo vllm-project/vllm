@@ -537,7 +537,14 @@ def kernel_unified_attention(
     if USE_QQ_BIAS:
         qq_bias_row_ptrs = qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
 
-    loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
+    SHIFT_TILE_BASE: tl.constexpr = (
+        not IS_3D
+        and not USE_TD
+        and SLIDING_WINDOW > 0
+        and not USE_R_SWA
+        and (not USE_MM_PREFIX or MM_PREFIX_CLAMP_SW)
+    )
+    loop_lo, loop_hi, max_seq_prefix_len, tile_base = compute_tile_loop_bounds(
         context_len,
         seq_len,
         cur_batch_query_len,
@@ -561,15 +568,18 @@ def kernel_unified_attention(
         mm_prefix_range_ptr,
         seq_idx,
         segm_base_tile_or_0=segm_base_tile,
+        SHIFT_TILE_BASE=SHIFT_TILE_BASE,
     )
 
     # iterate through tiles (now limited to the sliding window range)
     for j in range(loop_lo, loop_hi):
-        seq_offset = j * TILE_SIZE + offs_t
+        seq_offset = tile_base + j * TILE_SIZE + offs_t
         tile_mask = seq_offset < max_seq_prefix_len
 
         physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE,
+            mask=tile_mask if SHIFT_TILE_BASE else None,
+            other=0 if SHIFT_TILE_BASE else None,
         ).to(tl.int64)
 
         if USE_TD:
