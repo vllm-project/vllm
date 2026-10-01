@@ -578,7 +578,7 @@ class Gemma3nDecoderLayer(nn.Module):
 
 # This enables torch.compile if --kv-sharing-fast-prefill passed
 @support_torch_compile(
-    enable_if=lambda vllm_config: vllm_config.cache_config.kv_sharing_fast_prefill
+    enable_if=lambda vllm_config: bool(vllm_config.cache_config.kv_sharing_fast_prefill)
 )
 class Gemma3nSelfDecoder(nn.Module):
     """Includes altup embedding and self decoder layers."""
@@ -759,7 +759,7 @@ class Gemma3nSelfDecoder(nn.Module):
 
 # This enables torch.compile if --kv-sharing-fast-prefill passed
 @support_torch_compile(
-    enable_if=lambda vllm_config: vllm_config.cache_config.kv_sharing_fast_prefill
+    enable_if=lambda vllm_config: bool(vllm_config.cache_config.kv_sharing_fast_prefill)
 )
 class Gemma3nCrossDecoder(nn.Module):
     """Cross-decoder layers."""
@@ -974,6 +974,9 @@ class Gemma3nTextModel(nn.Module, SupportsQuant):
             per_layer_inputs=per_layer_inputs,
             **kwargs,
         )
+
+        if num_logits_indices == 0:
+            return torch.zeros_like(self_decoder_hidden_states)
 
         if logits_indices_padded is None:
             logits_indices_padded = torch.arange(
