@@ -575,20 +575,6 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
         # trained against MXFP8 activations.
         self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
 
-        self._align_radix_scratch = MoEAlignRadixScratch(
-            max_num_tokens=self.moe_config.max_num_tokens,
-            topk=self.moe_config.experts_per_token,
-            num_experts=self.moe_config.num_experts,
-            device=torch.device(self.moe_config.device),
-        )
-
-    def _get_align_radix_scratch(
-        self, topk_ids: torch.Tensor
-    ) -> MoEAlignRadixScratch | None:
-        if topk_ids.numel() < RADIX_SORT_MIN_ROUTED_ENTRIES:
-            return None
-        return self._align_radix_scratch
-
     @staticmethod
     def _supports_current_device() -> bool:
         p = current_platform
