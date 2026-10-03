@@ -105,6 +105,9 @@ def region_pull_worker():
     worker._disconnected_remote_engines = set()
     worker._invalid_remote_engines = set()
     worker._remote_registration_generations = {}
+    worker._kv_load_timeout = 0.0
+    worker._recv_deadlines = {}
+    worker._aborted_recvs = set()
     worker.use_mla, worker._has_mamba = True, False
     worker.dcp_size = 1
     worker.dcp_rank = 0
@@ -501,6 +504,7 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
+    scheduler._reqs_awaiting_recv = set()
     scheduler.use_host_buffer = False
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
@@ -745,6 +749,7 @@ def test_read_blocks_for_req_expands_remote_ids(
     worker._engine_last_active = {}
     worker._engine_clock_offset = {}
     worker._recving_transfers = defaultdict(list)
+    worker._kv_load_timeout = 0.0
     worker._bidirectional_kv_xfer_enabled = False
     worker.dcp_size = 1
     worker.dcp_rank = 0

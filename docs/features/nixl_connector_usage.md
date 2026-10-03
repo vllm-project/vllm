@@ -183,6 +183,14 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
 
+- `kv_load_timeout` (via `kv_connector_extra_config`): Time (in seconds) the decoder waits for the KV reads of one request. (Optional)
+    - Default: the value of `decoder_kv_blocks_ttl` (480)
+    - A request whose reads are still in flight after this time is failed under `kv_load_failure_policy` and counted in `vllm:nixl_num_failed_transfers`. Its KV blocks stay allocated until the reads complete or fail, since an in-flight read can still write to them. Set to 0 or less to disable.
+
+- `kv_load_timeout_disconnect` (via `kv_connector_extra_config`): Also release the remote engine of a request that hit `kv_load_timeout`. (Optional)
+    - Default: false
+    - NIXL then reports every read still in flight to that engine as failed, the decoder frees their KV blocks, and the next request for the engine handshakes again. Enable it only with a NIXL build that stops the transfers to a removed remote agent before reporting them failed; otherwise a stalled read can still write to blocks that were freed and reused.
+
 - `mamba_checkpoint_backoff` (via `kv_connector_extra_config`): For a prefix-cached Mamba (recurrent) model, stop the prefiller at the last Mamba prefix-cache checkpoint so the decoder caches that state. (Optional)
     - Default: `false`
     - Off, P stops at the plain backoff (N-1 for Mamba) and D's steps stay decode-only, but D holds no prefix-cached state for the prompt, so a follow-up turn routed straight to D (conditional P/D) recomputes the whole history.
