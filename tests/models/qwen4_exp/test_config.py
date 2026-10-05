@@ -21,13 +21,13 @@ from vllm.model_executor.models.config import (
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
-from vllm.models.qwen4_exp.nvidia.model import (
-    Qwen4ExpForCausalLM,
-    Qwen4ExpForConditionalGeneration,
-)
 from vllm.models.qwen4_exp.common.qsa_indexer import (
     QSA_RING_MAX_WIDENING,
     qsa_ring_capacity,
+)
+from vllm.models.qwen4_exp.nvidia.model import (
+    Qwen4ExpForCausalLM,
+    Qwen4ExpForConditionalGeneration,
 )
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 from vllm.utils.math_utils import cdiv
