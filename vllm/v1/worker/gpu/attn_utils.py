@@ -27,11 +27,16 @@ from vllm.v1.hisparse.binding import (
     resolve_hisparse_specs,
 )
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheViews,
     MambaSpec,
+)
+from vllm.v1.worker.gpu.generic_kvp import (
+    get_generic_kvp_size,
+    symmetric_kv_cache_allocation,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
@@ -157,6 +162,18 @@ def get_kv_cache_layer_configs(
             layer_configs[layer_name] = layer_config
     if vllm_config.attention_config.hisparse_config is not None:
         layer_configs = resolve_hisparse_specs(vllm_config, layer_configs, attn_layers)
+    if get_generic_kvp_size() > 1:
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        # Generic KVP shards full-attention caches only; windowed and recurrent state
+        # stays replicated on every rank.
+        layer_configs = {
+            name: replace(config, spec=replace(config.spec, dcp_sharded=False))
+            if isinstance(config.spec, AttentionSpec)
+            and not issubclass(config.manager_cls, FullAttentionManager)
+            else config
+            for name, config in layer_configs.items()
+        }
     return layer_configs
 
 
@@ -432,6 +449,9 @@ def init_kv_cache(
     allocate: Callable[[int], torch.Tensor] | None = None,
 ) -> KVCacheViews:
     allocation_context = kv_cache_allocation_context or nullcontext()
+    if get_generic_kvp_size() > 1:
+        allocation_context = symmetric_kv_cache_allocation(device)
+        allocate = None
     with allocation_context:
         if vllm_config.attention_config.hisparse_config is not None:
             assert block_tables is not None
