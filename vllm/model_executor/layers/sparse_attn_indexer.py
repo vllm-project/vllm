@@ -87,6 +87,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -655,6 +656,8 @@ def sparse_attn_indexer(
     fp8_dtype = current_platform.fp8_dtype()
     fp4_dtype = torch.uint8 if current_platform.is_xpu() else torch.int8
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
+    if (generic_kvp := get_generic_kvp()) is not None:
+        generic_kvp.acquire(k_cache_prefix)
 
     if candidate_blocks is not None:
         # Candidate blocks are request-local; the DCP-sharded logits layout

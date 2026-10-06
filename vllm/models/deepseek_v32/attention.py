@@ -46,6 +46,7 @@ from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops.pcp import maybe_gather_mla_latent_cache_inputs
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
@@ -241,6 +242,7 @@ class DeepseekV32Attention(MLAAttention):
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
+        self.dcp_gather = vllm_config.parallel_config.dcp_gather
 
         self.skip_topk = False
         enable_short_prefill_scoring_skip = (
@@ -447,6 +449,8 @@ class DeepseekV32Attention(MLAAttention):
 
         kv_c_out = torch.empty_like(kv_c)
         k_pe_out = torch.empty_like(k_pe)
+        if self.dcp_gather:
+            self._acquire_kv_cache()
         q_c = fused_norm_rope(
             cache_positions,
             q_c,
@@ -546,6 +550,13 @@ class DeepseekV32Attention(MLAAttention):
         return self.o_proj(output)[0]
 
     @eager_break_during_capture
+    def _acquire_kv_cache(self) -> None:
+        """Wait for the gathered KV cache before the fused cache writes. An eager
+        break, so that it also runs on CUDA graph replay."""
+        if (generic_kvp := get_generic_kvp()) is not None:
+            generic_kvp.acquire(self.layer_name)
+
+    @eager_break_during_capture
     @maybe_transfer_kv_layer
     def _sparse_indexer_and_attn(
         self,
@@ -563,6 +574,7 @@ class DeepseekV32Attention(MLAAttention):
         output: torch.Tensor,
         layer_name: str,
     ) -> None:
+        generic_kvp = get_generic_kvp()
         if self.indexer is not None and not self.skip_topk:
             assert index_q_fp8 is not None
             assert index_weights_out is not None
@@ -634,6 +646,8 @@ class DeepseekV32Attention(MLAAttention):
 
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
         if num_actual == 0:
+            if generic_kvp is not None:
+                generic_kvp.release(self.layer_name)
             output.zero_()
             return
 
@@ -658,6 +672,8 @@ class DeepseekV32Attention(MLAAttention):
                 attn_metadata,
                 output,
             )
+            if generic_kvp is not None:
+                generic_kvp.release(self.layer_name)
             return
 
         if self._fp8_kv_needs_view:
@@ -679,5 +695,7 @@ class DeepseekV32Attention(MLAAttention):
             kv_c=kv_c,
             k_pe=k_pe,
         )
+        if generic_kvp is not None:
+            generic_kvp.release(self.layer_name)
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()

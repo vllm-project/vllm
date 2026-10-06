@@ -653,6 +653,10 @@ class ParallelConfig:
     )
     """DCP size of a parallelism group's layers (`-dcp.<group>`)."""
 
+    dcp_gather: bool = False
+    """Run DCP by gathering each layer's KV shards into a replicated scratch
+    cache, for MLA attention that cannot run DCP natively."""
+
     dcp_kv_cache_interleave_size: int = 1
     """
     Interleave size of kv_cache storage while using DCP.
