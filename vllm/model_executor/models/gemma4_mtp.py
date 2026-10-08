@@ -516,12 +516,15 @@ class Gemma4MTP(nn.Module):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        """Sparse argmax via centroids masking. Returns token IDs directly."""
-        assert self.masked_embedding is not None
-        return self.masked_embedding.get_top_tokens(
-            hidden_states,
-            self._get_full_lm_head_weight(),
-        )
+        """Return greedy top token IDs directly without materializing full-vocab
+        logits.
+        """
+        if self.masked_embedding is not None:
+            return self.masked_embedding.get_top_tokens(
+                hidden_states,
+                self._get_full_lm_head_weight(),
+            )
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
