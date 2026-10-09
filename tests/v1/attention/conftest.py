@@ -3,6 +3,7 @@
 import contextlib
 import os
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +14,7 @@ from vllm.distributed import (
     destroy_model_parallel,
     init_distributed_environment,
     initialize_model_parallel,
+    parallel_state,
 )
 from vllm.platforms import current_platform
 
@@ -98,3 +100,13 @@ def _cleanup_after_module():
     yield
     if current_platform.is_rocm():
         cleanup_dist_env_and_memory()
+
+
+@pytest.fixture
+def single_rank_tp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Provide TP rank metadata without initializing distributed."""
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(rank_in_group=0, world_size=1),
+    )
