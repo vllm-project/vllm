@@ -2182,13 +2182,14 @@ class MooncakeConnectorWorker:
         ):
             raise ValueError("Invalid remote PCP topology: require 0 <= rank < size")
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
-        if meta.remote_tp_rank not in remote_tp_ranks:
+        if not self.transfer_topo.is_handshake_target_rank(
+            meta.remote_tp_rank, meta.remote_tp_size
+        ):
             # This D worker does not pair with the P worker.
             msg = (
                 "This D tp_rank "
                 f"{meta.remote_tp_rank} is not paired with P tp_rank "
-                f"{self.tp_rank}; expected one of {remote_tp_ranks}."
+                f"{self.tp_rank}."
             )
             logger.error(msg)
             response = MooncakeXferResponse(
@@ -2197,6 +2198,8 @@ class MooncakeConnectorWorker:
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
+        tp_ratio = self.transfer_topo.tp_ratio(meta.remote_tp_size)
+        remote_tp_rank_count = max(1, -tp_ratio)
         if meta.layout_id and not meta.regions:
             stored = self._lookup_peer_layout(meta)
             if stored is None:
@@ -2313,7 +2316,7 @@ class MooncakeConnectorWorker:
                                 if not send_meta.need_send:
                                     self.resolve_need_send(
                                         send_meta,
-                                        remote_tp_ranks,
+                                        remote_tp_rank_count,
                                         meta.remote_pp_size,
                                         meta.remote_pcp_size,
                                     )
@@ -2402,9 +2405,9 @@ class MooncakeConnectorWorker:
                 await asyncio.gather(*wait_tasks, return_exceptions=True)
 
     def _expected_peer_workers(
-        self, remote_tp_ranks: Collection[int], remote_pp_size: int
+        self, remote_tp_rank_count: int, remote_pp_size: int
     ) -> int:
-        expected = len(remote_tp_ranks)
+        expected = remote_tp_rank_count
         if remote_pp_size > 1 and remote_pp_size != self.pp_size:
             # Every consumer PP stage pairs with every producer stage,
             # including peers with no shared layers.
@@ -2414,20 +2417,21 @@ class MooncakeConnectorWorker:
     def resolve_need_send(
         self,
         send_meta: SendBlockMeta,
-        remote_tp_ranks: list[int],
+        remote_tp_rank_count: int,
         remote_pp_size: int = 1,
         remote_pcp_size: int = 1,
     ):
         # Prepare for heterogeneous TP (one P pairs to multiple D)
         send_meta.need_send = (
-            self._expected_peer_workers(remote_tp_ranks, remote_pp_size)
+            self._expected_peer_workers(remote_tp_rank_count, remote_pp_size)
             * remote_pcp_size
         )
         logger.debug(
-            "Mooncake request %s will be served by %d consumer workers: TP ranks=%s",
+            "Mooncake request %s will be served by %d consumer workers "
+            "from %d TP ranks",
             send_meta.transfer_id,
             send_meta.need_send,
-            remote_tp_ranks,
+            remote_tp_rank_count,
         )
 
     @staticmethod
