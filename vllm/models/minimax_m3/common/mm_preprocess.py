@@ -40,6 +40,8 @@ from vllm.multimodal.video import (
     VideoTargetMetadata,
 )
 from vllm.transformers_utils.processors.minimax_m3 import (
+    VIDEO_DETAIL_MAX_LONG_SIDE_PIXEL,
+    VIDEO_MAX_TOTAL_PIXELS,
     MiniMaxM3VLImageProcessor,
     MiniMaxM3VLVideoProcessor,
     MiniMaxVLProcessor,
@@ -479,11 +481,12 @@ class MiniMaxM3VLMultiModalProcessor(
     video_processor="MiniMaxM3VLVideoProcessor",
 )
 class MiniMaxM3VideoBackend(VideoBackend):
-    # Samples at ``fps`` over the whole video (``num_frames`` is not used), so
-    # without a bound the frame count grows with duration: a one-hour video at
-    # the default 1 fps decodes 3,600 frames. Cap it at the video processor's
-    # declared ``max_frames``; ``max_frames`` in media_io_kwargs can lower it.
-    _MAX_FRAMES: ClassVar[int] = MiniMaxM3VLVideoProcessor.max_frames
+    # Upper bound on sampled frames: the default-detail frame count that fits
+    # the processor's volumetric limit. ``max_frames`` in media_io_kwargs can
+    # lower it.
+    _MAX_FRAMES: ClassVar[int] = VIDEO_MAX_TOTAL_PIXELS // (
+        VIDEO_DETAIL_MAX_LONG_SIDE_PIXEL["auto"] ** 2
+    )
 
     @classmethod
     def load_bytes(
