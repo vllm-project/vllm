@@ -181,6 +181,9 @@ class EngineCoreReadyResponse:
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None
+    # False when the engine disabled chunked prefill during initialization,
+    # e.g. for a model without KV cache.
+    enable_chunked_prefill: bool = True
 
 
 class EngineCoreRequest(
