@@ -808,6 +808,7 @@ def test_read_blocks_for_req_expands_remote_ids(
     worker._remote_registration_generations = {}
     worker._remote_agents = {"remote-engine": {}}
     worker._engine_by_address = {}
+    worker._handshake_lock = threading.RLock()
     worker._engine_last_active = {}
     worker._engine_clock_offset = {}
     worker._recving_transfers = defaultdict(list)
