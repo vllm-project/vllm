@@ -25,7 +25,9 @@ from vllm.config.utils import replace
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
+    PerRequestMetrics,
     RequestResponseMetadata,
+    SpeculativeDecodingMetrics,
 )
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
@@ -868,6 +870,14 @@ class OpenAIServingResponses(GenerateBaseServing):
                 first_content_token_ts=(
                     context.first_content_token_ts if request.stream else None
                 ),
+            )
+        # Spec-decode acceptance is additive, so unlike timing it is reported
+        # for multi-turn responses too, summed across generation turns.
+        if context.spec_decode_metrics is not None:
+            if per_request_metrics is None:
+                per_request_metrics = PerRequestMetrics()
+            per_request_metrics.speculative_decoding = SpeculativeDecodingMetrics(
+                **context.spec_decode_metrics.to_dict()
             )
         response = ResponsesResponse.from_request(
             request,
