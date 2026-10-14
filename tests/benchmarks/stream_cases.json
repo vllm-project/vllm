@@ -220,15 +220,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT.This response will be marked as failed!"
-    }
-   }
   }
  },
  {
@@ -260,15 +251,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT.This response will be marked as failed!"
-    }
-   }
   }
  },
  {
@@ -701,15 +683,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT.This response will be marked as failed!"
-    }
-   }
   }
  },
  {
@@ -741,15 +714,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT.This response will be marked as failed!"
-    }
-   }
   }
  },
  {
@@ -1456,15 +1420,6 @@
    "text": "aa",
    "output_tokens": 3,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a token delta to calculate TTFT.This response will be marked as failed!"
-    }
-   }
   }
  },
  {
