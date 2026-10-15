@@ -223,6 +223,29 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         return MoEOutput(routed=routed, shared_output=shared_output)
 
 
+def _validate_pcp_kv_transfer(vllm_config: VllmConfig) -> None:
+    parallel_config = vllm_config.parallel_config
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if parallel_config.prefill_context_parallel_size <= 1 or kv_transfer_config is None:
+        return
+
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPullConnector
+
+    if (
+        kv_transfer_config.kv_connector_module_path is not None
+        or kv_transfer_config.kv_buffer_device != "cuda"
+        or KVConnectorFactory.get_connector_class(kv_transfer_config)
+        is not NixlPullConnector
+    ):
+        raise NotImplementedError(
+            "DeepSeek-V4.1 PCP KV transfer requires the built-in NIXL pull "
+            "connector with kv_buffer_device='cuda'."
+        )
+    if parallel_config.pipeline_parallel_size != 1:
+        raise NotImplementedError("DeepSeek-V4.1 PCP with NIXL pull requires PP=1.")
+
+
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     """Pick the CUDA sparse-MLA attention class for the configured backend.
 
@@ -877,7 +900,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     or vllm_config.speculative_config.enable_adaptive_verification
                 )
             )
-            or vllm_config.kv_transfer_config is not None
             or (
                 vllm_config.cache_config.enable_prefix_caching
                 and not vllm_config.cache_config.swa_bounded_replay
@@ -886,10 +908,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ):
             raise NotImplementedError(
                 "DeepSeek-V4.1 PCP currently requires DCP=1, with no "
-                "microbatching, KV transfer, or MegaMoE. "
+                "microbatching or MegaMoE. "
                 "Speculative decoding requires fixed-length DSpark with PP=1. "
                 "Prefix caching requires SWA bounded replay."
             )
+        _validate_pcp_kv_transfer(vllm_config)
         self.use_native_mega_moe = (
             vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
         )
