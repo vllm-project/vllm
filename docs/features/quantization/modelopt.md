@@ -66,6 +66,11 @@ kernel page (P64 for FlashInfer NVFP4). This does not require additional
 kernels. An explicitly selected layer-outer layout, or a backend without
 block-outer support, uses the legacy aligned-page fallback.
 
+The built-in `OffloadingConnector` CPU tier supports this packed layout with
+its default worker-local storage format. It copies each full backing row,
+including KV data, scales, recurrent state, and any padding. Store and reload
+use the same checkpoint, layer-wise recipe, and parallel topology.
+
 This integration supports full FP8 K/V and full NVFP4 K/V layers. A format
 that mixes K and V within one layer, such as FP8 K with NVFP4 V, requires a
 separate attention-kernel implementation and is intentionally outside this

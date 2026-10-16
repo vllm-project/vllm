@@ -256,3 +256,43 @@ def test_layerwise_hybrid_without_prefix_caching_keeps_legacy_layout(hybrid_conf
     assert pages["attention"].shape[-2] == attn_layer.spec.get_num_kernel_states(
         kernel_block_size
     )
+
+
+@pytest.mark.parametrize(
+    ("layerwise", "dtype", "extra", "required"),
+    [
+        (True, "auto", {}, None),
+        (True, "fp8", {}, "LBHNC"),
+        (None, "auto", {}, "LBHNC"),
+        (False, "auto", {}, "LBHNC"),
+        (True, "auto", {"canonical_layout": True}, "LBHNC"),
+        (True, "auto", {"spec_name": "FSOffloadingSpec"}, "LBHNC"),
+    ],
+)
+def test_offloading_layout_preserves_layerwise_hybrid_packing(
+    hybrid_config, layerwise, dtype, extra, required
+):
+    from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
+    config = hybrid_config
+    config.cache_config.cache_dtype = dtype
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra,
+    )
+    if not layerwise:
+        config.quant_config = None if layerwise is None else Fp8Config()
+    assert OffloadingConnector.get_required_kvcache_layout(config) == required
+
+    Platform.update_block_size_for_backend(config)
+
+    if required is None:
+        assert config.cache_config.block_size == 64
+        assert config.cache_config.mamba_page_size_padded is None
+    else:
+        assert config.cache_config.block_size > 64
+        assert config.cache_config.mamba_page_size_padded is not None
