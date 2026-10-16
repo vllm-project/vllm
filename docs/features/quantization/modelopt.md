@@ -73,6 +73,11 @@ pages when each layer supports its block size on the recurrent checkpoint grid
 and honors the prefix-match unit. Other configurations use the existing sizing
 policy.
 
+The built-in `OffloadingConnector` CPU tier supports this packed layout with
+its default worker-local storage format. It copies each full backing row,
+including KV data, scales, recurrent state, and any padding. Store and reload
+use the same checkpoint, layer-wise recipe, and parallel topology.
+
 For compressed-tensors-style configuration, an explicit
 `kv_cache_quant_algo` takes precedence over the legacy `kv_cache_scheme` when
 both keys are present.
