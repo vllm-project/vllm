@@ -8,7 +8,7 @@ from typing import Annotated
 
 from anyio import CancelScope
 from fastapi import APIRouter, Form, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from vllm.entrypoints.serve.utils.api_utils import (
@@ -70,6 +70,9 @@ async def create_transcriptions(
         )
 
     elif isinstance(generator, TranscriptionResponseVariant):
+        if request.response_format in {"srt", "vtt"}:
+            # Subtitle tracks are returned as a plain-text body.
+            return PlainTextResponse(content=generator.text)
         return JSONResponse(content=generator.model_dump())
 
     if request.response_format == "diarized_json":
