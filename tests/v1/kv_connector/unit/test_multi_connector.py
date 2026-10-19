@@ -357,6 +357,25 @@ def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
     )
 
 
+def test_kv_checksum_sources_are_the_selected_connectors(mc: MultiConnector):
+    """A load is checked against stored checksums only if the connector that
+    serves it stores them: another one may report the same cache tier."""
+    request = MagicMock(request_id="request")
+    first, second = mc._connectors
+    assert isinstance(first, MagicMock) and isinstance(second, MagicMock)
+    first.get_kv_checksum_sources.return_value = frozenset({CacheHitSource.HOST})
+    second.get_kv_checksum_sources.return_value = frozenset()
+
+    mc._requests_to_connector[request.request_id] = 1
+    assert mc.get_kv_checksum_sources(request) == frozenset()
+    mc._requests_to_connector[request.request_id] = 0
+    assert mc.get_kv_checksum_sources(request) == {CacheHitSource.HOST}
+
+    mc.on_kv_checksum_failure(request, {0: [1]})
+    first.on_kv_checksum_failure.assert_called_once_with(request, {0: [1]})
+    second.on_kv_checksum_failure.assert_not_called()
+
+
 class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     """Deterministic external transport; MultiConnector itself is real."""
 
