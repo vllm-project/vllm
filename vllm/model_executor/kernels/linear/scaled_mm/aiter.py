@@ -209,7 +209,9 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             layer,
             w_name,
             torch.nn.Parameter(
-                rocm_aiter_ops.shuffle_weight(w.t().contiguous()).data,
+                w.t()
+                if self.config.weight_shape == (2112, 7168)
+                else rocm_aiter_ops.shuffle_weight(w.t().contiguous()).data,
                 requires_grad=False,
             ),
         )
@@ -234,6 +236,10 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         output_shape: list,
     ) -> torch.Tensor:
         output_shape[-1] = B.shape[0]
+        if self.config.weight_shape == (2112, 7168):
+            return rocm_aiter_ops.triton_gemm_a8w8(A, B, As, Bs, bias, out_dtype).view(
+                *output_shape
+            )
         return rocm_aiter_ops.preshuffled_per_token_w8a8_gemm(
             A, B, As, Bs, bias, out_dtype
         ).view(*output_shape)
