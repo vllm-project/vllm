@@ -297,6 +297,20 @@ class RankLocalStoreLayout(StoreLayout):
                 )
             )
 
+    def append_block_region(
+        self, base_addr: int, block_stride: int, block_len: int
+    ) -> None:
+        assert 0 < block_len <= block_stride
+        assert len(self._range_segments) <= 1
+        if not self._range_segments:
+            return
+        addrs, strides, lengths = self._range_segments[0]
+        self._range_segments[0] = (
+            np.append(addrs, np.int64(base_addr)),
+            np.append(strides, np.int64(block_stride)),
+            [*lengths, block_len],
+        )
+
     def prepare_values(
         self,
         chunks: Sequence[tuple[int, int]],

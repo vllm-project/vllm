@@ -77,6 +77,10 @@ MAX_KV_HEADS_PER_LAYER = 1 << 16
 """The stride between layers' slice IDs (`H` in the slice factor).
 Groups with more KV heads per layer are skipped."""
 
+BLOCK_CHECKSUM_BYTES = 8
+"""Bytes per block of the `KVChecksumWorker.init_block_checksums` tensor:
+one int64."""
+
 WorkerRank = tuple[int, int, int]
 """`(pp_rank, pcp_rank, tp_rank)` identifies a worker. DCP groups existing
 workers, and the kernel uses `DCPLayout.rank` to map local token indices to
