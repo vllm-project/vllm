@@ -305,6 +305,34 @@ contain failed requests.
 
 See [vllm run-batch](./run-batch.md) for the full reference of all available arguments.
 
+### Resume an interrupted batch
+
+To continue an interrupted run, repeat the original command with `--resume`.
+For the local batch above, run
+
+```bash
+vllm run-batch \
+    -i examples/features/openai_batch/openai_example_batch.jsonl \
+    -o results.jsonl \
+    --model meta-llama/Meta-Llama-3-8B-Instruct --resume
+```
+
+The runner skips requests with a successful response (HTTP 200 and no error)
+by matching `custom_id`. It retries failed or missing requests and appends new
+responses in input order. Earlier failures remain in the file, so use the
+successful response for each ID. Input IDs must be unique. The runner rejects
+successful output IDs absent from the input before loading the model.
+
+A final line interrupted during writing is discarded before appending. Malformed
+complete lines and invalid response metadata cause an error. When every
+request already succeeded, no model is loaded. A missing output file starts a
+new batch.
+
+Resume supports regular local output files only, and only one process should
+write to the file at a time. Keep the input requests and model settings unchanged.
+`custom_id` matching does not detect changed prompts or sampling parameters.
+Without `--resume`, the output file is overwritten as before.
+
 ## preload
 
 Launch a lightweight, zero-CUDA `WeightVault` keepalive server that holds exported VMM/memfd file descriptors over a local Unix socket so restarting vLLM engines map post-processed weights zero-copy without reloading from disk.
