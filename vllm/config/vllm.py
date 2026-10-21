@@ -160,10 +160,16 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # kernel selection during graph capture.
         # Qwen3.5 runs the eager vllm/models/qwen3_5/amd model.
         # GLM DSA benefits from breakable CUDA graphs on ROCm.
+        #
+        # GLM-5.3-Flash cannot torch.compile either, so without breakable
+        # graphs it falls back to FULL_DECODE_ONLY and every prefill or mixed
+        # step runs eagerly.
         return (
             frozenset(
                 {
                     "DeepseekV41ForCausalLM",
+                    "Glm5NextForCausalLM",
+                    "Glm5NextForConditionalGeneration",
                     "HYV4ForCausalLM",
                     "HYV4VLForConditionalGeneration",
                     "HYV4MTPModel",
