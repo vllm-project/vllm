@@ -752,6 +752,7 @@ _SPECULATIVE_DECODING_MODELS = {
         "vllm.models.minimax_m3.common.dspark",
         "MiniMaxM3DSparkForCausalLM",
     ),
+    "MambaAttnHybridDraftModel": ("mamba_attn_hybrid", "MambaAttnHybridForCausalLM"),
     "Qwen3DSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
     "CohereDSparkModel": ("cohere_dspark", "CohereDSparkModel"),
     "Qwen3OmniDSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),

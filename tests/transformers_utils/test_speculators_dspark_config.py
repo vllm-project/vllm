@@ -56,3 +56,27 @@ def test_dspark_updater_maps_bonus_anchor_semantics() -> None:
 
     assert config["sample_from_anchor"] is False
     assert config["dspark_bonus_anchor"] is True
+
+
+def test_hspec_keeps_seed_layers_separate_from_kv_layers() -> None:
+    checkpoint = _make_dspark_config("MambaAttnHybridSpeculator")
+    checkpoint.update(
+        speculators_model_type="mamba_attn_hybrid",
+        latent_fusion_layer_ids=[1, 2, 5],
+        attn_kv_layer_ids=[2, 5],
+        block_pattern=["mamba", "attention", "attention"],
+        mamba_num_heads=4,
+        mamba_head_dim=4,
+        mamba_d_state=2,
+        mamba_n_groups=1,
+        mamba_conv_kernel=4,
+        sample_from_anchor=False,
+    )
+
+    config = SpeculatorsConfig.extract_transformers_pre_trained_config(checkpoint)
+
+    assert config["architectures"] == ["MambaAttnHybridDraftModel"]
+    assert config["eagle_aux_hidden_state_layer_ids"] == [1, 2, 5]
+    assert config["attn_kv_layer_ids"] == [2, 5]
+    assert config["sample_from_anchor"] is False
+    assert config["block_size"] == 3
