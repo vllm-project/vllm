@@ -1638,6 +1638,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("BailingMoeV3MTPModel", "cpu", False),
         ("Glm5NextForCausalLM", "cuda", True),
         ("Glm5NextForConditionalGeneration", "cuda", True),
+        ("Glm5NextForConditionalGeneration", "rocm", True),
         ("Glm5NextMTPModel", "cuda", True),
         ("Qwen4ExpForCausalLM", "cuda", True),
         ("Qwen4ExpForCausalLM", "rocm", True),
