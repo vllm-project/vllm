@@ -10,7 +10,10 @@ from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
-from tests.tool_parsers.utils import run_tool_extraction_streaming
+from tests.tool_parsers.utils import (
+    run_tool_extraction_nonstreaming,
+    run_tool_extraction_streaming,
+)
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.internlm2_tool_parser import Internlm2ToolParser
 
@@ -197,3 +200,25 @@ def test_streaming_arguments_match_final_arguments(
     streamed = reconstructor.tool_calls[0].function.arguments
     streamed += parser.get_remaining_unstreamed_args()
     assert streamed == '{"location": "Beijing", "days": 3}'
+
+
+def test_nonstreaming_multiple_action_blocks(default_tokenizer: TokenizerLike):
+    """Every action block becomes its own tool call."""
+    parser = Internlm2ToolParser(default_tokenizer)
+    model_output = (
+        "Checking both cities."
+        '<|action_start|><|plugin|>{"name": "get_weather", '
+        '"parameters": {"city": "Tokyo"}}<|action_end|>'
+        '<|action_start|><|plugin|>{"name": "get_weather", '
+        '"arguments": {"city": "Paris"}}<|action_end|>'
+    )
+
+    result = run_tool_extraction_nonstreaming(parser, model_output)
+
+    assert result.tools_called
+    assert result.content == "Checking both cities."
+    assert [
+        (call.function.name, json.loads(call.function.arguments))
+        for call in result.tool_calls
+    ] == [("get_weather", {"city": "Tokyo"}), ("get_weather", {"city": "Paris"})]
+    assert len({call.id for call in result.tool_calls}) == 2
