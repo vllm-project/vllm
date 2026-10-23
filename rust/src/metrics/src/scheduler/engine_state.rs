@@ -44,6 +44,38 @@ pub struct LoraInfoLabels {
     pub waiting_lora_adapters: LoraAdapterNames,
 }
 
+/// Where a LoRA adapter is resident, encoded as the `level` label value.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LoraLoadedLevel {
+    /// Active in a GPU slot.
+    Gpu,
+    /// Only resident in the host cache.
+    Cpu,
+}
+
+impl EncodeLabelValue for LoraLoadedLevel {
+    fn encode(&self, encoder: &mut LabelValueEncoder) -> Result<(), std::fmt::Error> {
+        EncodeLabelValue::encode(
+            &match self {
+                Self::Gpu => "gpu",
+                Self::Cpu => "cpu",
+            },
+            encoder,
+        )
+    }
+}
+
+/// Labels for `vllm:lora_adapter_loaded`, one series per resident adapter.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, EncodeLabelSet)]
+pub struct LoraLoadedLabels {
+    pub model_name: String,
+    pub engine: u32,
+    pub adapter_name: String,
+    pub level: LoraLoadedLevel,
+    /// Whether the adapter is pinned in the caches.
+    pub pinned: bool,
+}
+
 /// Per-engine state that does not come from `SchedulerStats`.
 pub struct EngineStateMetrics {
     /// `vllm:engine_sleep_state`, set by the engine client's sleep and wake
@@ -57,6 +89,13 @@ pub struct EngineStateMetrics {
     /// `vllm:cache_config_info`, one series per engine, always `1`. Labeled
     /// with every `CacheConfig.metrics_info()` field plus `engine`.
     pub cache_config_info: Family<Vec<(String, String)>, F64Gauge>,
+
+    // Worker-side LoRA adapter cache residency, driven by `LoraLoadEvent`
+    // snapshots.
+    pub lora_gpu_adapters: Family<EngineLabels, U64Gauge>,
+    pub lora_cpu_adapters: Family<EngineLabels, U64Gauge>,
+    pub lora_gpu_slots: Family<EngineLabels, U64Gauge>,
+    pub lora_adapter_loaded: Family<LoraLoadedLabels, U64Gauge>,
 }
 
 impl EngineStateMetrics {
@@ -89,10 +128,42 @@ impl EngineStateMetrics {
             cache_config_info.clone(),
         );
 
+        let lora_gpu_adapters = Family::default();
+        registry.register(
+            "vllm:num_gpu_loaded_lora_adapters",
+            "Number of LoRA adapters currently loaded into GPU slots.",
+            lora_gpu_adapters.clone(),
+        );
+
+        let lora_cpu_adapters = Family::default();
+        registry.register(
+            "vllm:num_cpu_loaded_lora_adapters",
+            "Number of LoRA adapters currently resident in the worker's CPU cache (superset of the GPU-loaded set).",
+            lora_cpu_adapters.clone(),
+        );
+
+        let lora_gpu_slots = Family::default();
+        registry.register(
+            "vllm:max_gpu_lora_adapters",
+            "Number of GPU LoRA slots (max_loras).",
+            lora_gpu_slots.clone(),
+        );
+
+        let lora_adapter_loaded = Family::default();
+        registry.register(
+            "vllm:lora_adapter_loaded",
+            "Residency of individual LoRA adapters in the worker's adapter caches. The series exists (value 1) while the adapter is resident; 'level' is 'gpu' when the adapter is active in a GPU slot and 'cpu' when it is only in the host cache.",
+            lora_adapter_loaded.clone(),
+        );
+
         Self {
             engine_sleep_state,
             lora_info,
             cache_config_info,
+            lora_gpu_adapters,
+            lora_cpu_adapters,
+            lora_gpu_slots,
+            lora_adapter_loaded,
         }
     }
 
