@@ -109,6 +109,9 @@ from vllm.model_executor.kernels.linear.mixed_precision import (
 from vllm.model_executor.kernels.linear.mixed_precision.aiter_hipb_w4a16 import (
     AiterHipbW4A16LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.aiter_w4a16 import (
+    AiterW4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.conch import (
     ConchLinearKernel,
 )
@@ -417,6 +420,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         AiterFlyDSLMxfp8LinearKernel,
         AiterTritonMxfp8LinearKernel,
         AiterMxfp4LinearKernel,
+        AiterW4A16LinearKernel,
     },
     "machete": {
         MacheteLinearKernel,
@@ -614,6 +618,7 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
         RDNA3W4A16LinearKernel,
         RDNAHybridW4A16LinearKernel,
         RDNAW8A16LinearKernel,
+        AiterW4A16LinearKernel,
         TritonW4A16LinearKernel,
         ConchLinearKernel,
     ],
@@ -1603,6 +1608,7 @@ __all__ = [
     "MPLinearKernel",
     "MPLinearLayerConfig",
     "AiterHipbW4A16LinearKernel",
+    "AiterW4A16LinearKernel",
     "ConchLinearKernel",
     "CPUWNA16LinearKernel",
     "CutlassW4A8LinearKernel",
