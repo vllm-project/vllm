@@ -3,11 +3,15 @@
 
 // clang-format off
 
+#include <array>
+#include <cmath>
+
 #include <ATen/native/CPUBlas.h>
 #include <c10/util/Unroll.h>
 #include <torch/all.h>
 
 #include "common.h"
+#include "gemm.h"
 #include "vec.h"
 
 // Runtime check for AMX-FP8, implemented in cpu_isa.cpp.
@@ -401,6 +405,105 @@ void _float8_linear_impl(
 
 }  // anonymous namespace
 
+// Decode the existing 32-way MXFP4 pack into VNNI4 E4M3 panels.
+void unpack_mxfp4_e4m3(
+    at::Float8_e4m3fn* __restrict__ out,
+    const uint8_t* __restrict__ weight,
+    const uint8_t* __restrict__ scales,
+    int64_t K,
+    const uint8_t* __restrict__ channel_hi) {
+  constexpr int64_t BN = block_size_n();
+  // Exact E4M3 LUT for spreads 0..19; diff >= 19 strictly underflows to +/-0.0.
+  static const auto subnormal_lut = [] {
+    std::array<std::array<at::Float8_e4m3fn, 16>, 20> result;
+    constexpr float values[] = {0, .5, 1, 1.5, 2, 3, 4, 6, -0.f, -.5, -1, -1.5, -2, -3, -4, -6};
+    for (int s = 0; s < 20; ++s) {
+      for (int v = 0; v < 16; ++v) {
+        result[s][v] = at::Float8_e4m3fn(std::ldexp(values[v], 6 - s));
+      }
+    }
+    return result;
+  }();
+#if defined(CPU_CAPABILITY_AVX512)
+  // Signed int8 LUT at diff = 0 (2^6); +0.0 maps to -0.0 (0x80 = -128) so
+  // saturating subtract clamps both zero codes at -0.0 without masking.
+  const __m512i lut512 = _mm512_broadcast_i32x4(_mm_setr_epi8(
+      -128, 96, 104, 108, 112, 116, 120, 124,
+      -128, -32, -24, -20, -16, -12, -8, -4));
+  const __m512i nibble_mask = _mm512_set1_epi8(15);
+  const __m512i eleven16 = _mm512_set1_epi16(11);
+  alignas(64) static constexpr int16_t kVnni4Idx[32] = {
+      0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23,
+      8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31};
+  alignas(64) static constexpr int16_t kDupLoIdx[32] = {
+      0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+      8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15};
+  alignas(64) static constexpr int16_t kDupHiIdx[32] = {
+      16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23,
+      24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30, 30, 31, 31};
+  const __m512i vnni4_idx = _mm512_load_si512(kVnni4Idx);
+  const __m512i dup_lo_idx = _mm512_load_si512(kDupLoIdx);
+  const __m512i dup_hi_idx = _mm512_load_si512(kDupHiIdx);
+  const __m512i maxima16 = _mm512_cvtepu8_epi16(
+      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(channel_hi)));
+
+  for (int64_t g = 0; g < K / 32; ++g) {
+    const __m512i scales16 = _mm512_cvtepu8_epi16(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scales + g * BN)));
+    const __m512i diff16 = _mm512_sub_epi16(maxima16, scales16);
+    const __mmask32 wide = _mm512_cmpgt_epu16_mask(diff16, eleven16);
+    if (__builtin_expect(wide == 0, 1)) {
+      const __m512i d16 = _mm512_slli_epi16(diff16, 3);
+      // diff16 <= 11 implies d16 <= 88 (zero high byte), so OR duplicates it.
+      const __m512i d_dup = _mm512_or_si512(d16, _mm512_slli_epi16(d16, 8));
+      const __m512i diff_lo = _mm512_permutexvar_epi16(dup_lo_idx, d_dup);
+      const __m512i diff_hi = _mm512_permutexvar_epi16(dup_hi_idx, d_dup);
+      const uint8_t* w = weight + g * 16 * BN;
+      auto* dst = out + g * 32 * BN;
+      for (int64_t i = 0; i < 8; ++i, w += 64, dst += 128) {
+        const __m512i b = _mm512_permutexvar_epi16(vnni4_idx, _mm512_loadu_si512(w));
+        const __m512i lo = _mm512_subs_epi8(
+            _mm512_shuffle_epi8(lut512, _mm512_and_si512(b, nibble_mask)), diff_lo);
+        _mm512_storeu_si512(dst, lo);
+        const __m512i hi = _mm512_subs_epi8(
+            _mm512_shuffle_epi8(
+                lut512, _mm512_and_si512(_mm512_srli_epi16(b, 4), nibble_mask)),
+            diff_hi);
+        _mm512_storeu_si512(dst + 64, hi);
+      }
+      continue;
+    }
+    for (int64_t n = 0; n < BN; ++n) {
+      const int diff = std::min<int>(int(channel_hi[n]) - int(scales[g * BN + n]), 19);
+      const auto& values = subnormal_lut[diff];
+      for (int64_t k = g * 32; k < (g + 1) * 32; k += 4) {
+        for (int d = 0; d < 4; ++d) {
+          const int64_t index = ((k + d) / 2) * BN + (n * 2 + d % 2) % BN;
+          const uint8_t byte = weight[index];
+          const uint8_t code = n < BN / 2 ? byte & 15 : byte >> 4;
+          out[k * BN + n * 4 + d] = values[code];
+        }
+      }
+    }
+  }
+#else
+  for (int64_t g = 0; g < K / 32; ++g) {
+    for (int64_t n = 0; n < BN; ++n) {
+      const int diff = std::min<int>(int(channel_hi[n]) - int(scales[g * BN + n]), 19);
+      const auto& values = subnormal_lut[diff];
+      for (int64_t k = g * 32; k < (g + 1) * 32; k += 4) {
+        for (int d = 0; d < 4; ++d) {
+          const int64_t index = ((k + d) / 2) * BN + (n * 2 + d % 2) % BN;
+          const uint8_t byte = weight[index];
+          const uint8_t code = n < BN / 2 ? byte & 15 : byte >> 4;
+          out[k * BN + n * 4 + d] = values[code];
+        }
+      }
+    }
+  }
+#endif
+}
+
 void tinygemm_kernel(
     float* C,
     const at::Float8_e4m3fn* A,
@@ -716,60 +819,36 @@ inline __m128i cvtfp32_fp8e4m3(__m512& src) {
   const __m512i fp8_max = _mm512_set1_epi32(UINT32_C(1087) << 20);
   const __m512i denorm_thresh = _mm512_set1_epi32(UINT32_C(121) << 23);
   const __m512i denorm_mask = _mm512_set1_epi32(UINT32_C(141) << 23);
-  const __m512i bias_part1 = _mm512_set1_epi32((uint32_t)(7 - 127) << 23);
-  const __m512i rounding_bias = _mm512_set1_epi32(0x7FFFF);
-  __m512i f_bits = _mm512_castps_si512(src);
-  // Extract and save sign
-  __m512i sign = _mm512_and_epi32(f_bits, sign_mask);
-  f_bits = _mm512_xor_epi32(f_bits, sign);
+  const __m512i normal_bias_even = _mm512_set1_epi32(((uint32_t)(7 - 127) << 23) + 0x7FFFF);
+  const __m512i normal_bias_odd = _mm512_set1_epi32(((uint32_t)(7 - 127) << 23) + 0x80000);
+  const __m512i bit20 = _mm512_set1_epi32(1 << 20);
+  const __m512i sign8 = _mm512_set1_epi32(0x80);
+  const __m512i f_bits = _mm512_castps_si512(src);
+  const __m512i abs_bits = _mm512_andnot_epi32(sign_mask, f_bits);
+  const __mmask16 neg_mask = _mm512_test_epi32_mask(f_bits, sign_mask);
 
-  // Prepare result containers
-  __m512i result = _mm512_setzero_si512();
+  // Fast path: normal E4M3 round-to-nearest-even.
+  const __mmask16 odd_mask = _mm512_test_epi32_mask(abs_bits, bit20);
+  __m512i rounded = _mm512_add_epi32(abs_bits, normal_bias_even);
+  rounded = _mm512_mask_add_epi32(rounded, odd_mask, abs_bits, normal_bias_odd);
+  __m512i result = _mm512_srli_epi32(rounded, 20);
 
-  // Step 1: Handle case of overflow
-  // (f_bits >= fp8_max): set result = 0x7f
-  __mmask16 overflow_mask = _mm512_cmpge_epu32_mask(f_bits, fp8_max);
-  if (overflow_mask) {
-    result = _mm512_mask_set1_epi32(result, overflow_mask, 0x7f);
-  }
-
-  // Step 2: Handle small numbers (denormals)
-  // Small numbers (f_bits < denorm_thresh)
-  __mmask16 denorm_thresh_mask = _mm512_cmplt_epu32_mask(f_bits, denorm_thresh);
-
-  if (denorm_thresh_mask) {
-    __m512 small_input = _mm512_castsi512_ps(f_bits);
-    __m512 small_denorm = _mm512_add_ps(small_input, _mm512_castsi512_ps(denorm_mask));
-    __m512i small_denorm_bits = _mm512_castps_si512(small_denorm);
-    __m512i small_result = _mm512_sub_epi32(small_denorm_bits, denorm_mask);
+  const __mmask16 denorm_thresh_mask = _mm512_cmplt_epu32_mask(abs_bits, denorm_thresh);
+  if (__builtin_expect(denorm_thresh_mask != 0, 0)) {
+    const __m512 small_denorm = _mm512_add_ps(
+        _mm512_castsi512_ps(abs_bits), _mm512_castsi512_ps(denorm_mask));
+    const __m512i small_result = _mm512_sub_epi32(
+        _mm512_castps_si512(small_denorm), denorm_mask);
     result = _mm512_mask_mov_epi32(result, denorm_thresh_mask, small_result);
   }
 
-  // Step 3: Handle normal numbers
-  __mmask16 normal_mask = ~(overflow_mask | denorm_thresh_mask);
-
-  if (normal_mask) {
-    // mant_odd = (f_bits >> 20) & 1
-    __m512i mant_odd = _mm512_and_epi32(_mm512_srli_epi32(f_bits, 20), _mm512_set1_epi32(1));
-    // f_bits += bias_part1 + rounding_bias
-    __m512i rounded = _mm512_add_epi32(f_bits, bias_part1);
-    rounded = _mm512_add_epi32(rounded, rounding_bias);
-    // Add mant_odd
-    rounded = _mm512_add_epi32(rounded, mant_odd);
-    // Shift right by 20 bits
-    __m512i normal_result = _mm512_srli_epi32(rounded, 20);
-    result = _mm512_mask_mov_epi32(result, normal_mask, normal_result);
+  const __mmask16 overflow_mask = _mm512_cmpge_epu32_mask(abs_bits, fp8_max);
+  if (__builtin_expect(overflow_mask != 0, 0)) {
+    result = _mm512_mask_set1_epi32(result, overflow_mask, 0x7f);
   }
 
-  // Merge back the sign
-  __m512i sign_shifted = _mm512_srli_epi32(sign, 24);
-  result = _mm512_or_epi32(result, sign_shifted);
-
-  // Now result is 16 x 32-bit integers, but we only need 8-bit for each
-  __m512i packed = _mm512_and_si512(result, _mm512_set1_epi32(0xFF));
-
-  // Narrow 32-bit integers to 8-bit
-  return _mm512_cvtepi32_epi8(packed);
+  result = _mm512_mask_or_epi32(result, neg_mask, result, sign8);
+  return _mm512_cvtepi32_epi8(result);
 }
 
 #ifdef CPU_CAPABILITY_AVX10_2
@@ -808,97 +887,68 @@ __attribute__((target("avx10.2"))) void quantize_bf16_block_avx10_2(
 }
 #endif  // CPU_CAPABILITY_AVX10_2
 
-std::tuple<at::Tensor, at::Tensor> _quantize_fp8e4m3_bf16_per_tensor_no_scale(const at::Tensor& t) {
+template <typename scalar_t>
+static std::tuple<at::Tensor, at::Tensor> quantize_fp8e4m3_rows_impl(
+    const at::Tensor& t) {
   constexpr float quant_max = 448.0f;  // torch.finfo(torch.float8_e4m3fn).max
   constexpr float eps = std::numeric_limits<float>::epsilon();
+  using Vec = at::vec::Vectorized<float>;
 
-  // Input validation and preparation
-  assert(t.scalar_type() == at::ScalarType::BFloat16);
-  auto t_bf16 = t.contiguous();
-  int64_t num_channels = t_bf16.size(0);
-  int64_t elements_per_channel = t_bf16.numel() / num_channels;
-  assert(elements_per_channel % 32 == 0);  // do not consider tile currently
-  at::Tensor quant_t = at::empty(t_bf16.sizes(), t_bf16.options().dtype(at::kFloat8_e4m3fn));
+  auto input = t.contiguous();
+  const int64_t num_channels = input.size(0);
+  const int64_t elements_per_channel = num_channels ? input.numel() / num_channels : 0;
+  assert(elements_per_channel % (std::is_same_v<scalar_t, float> ? 16 : 32) == 0);
+  at::Tensor quant_t = at::empty(input.sizes(), input.options().dtype(at::kFloat8_e4m3fn));
+  at::Tensor scale_tensor = at::empty({num_channels}, input.options().dtype(at::ScalarType::Float));
+  const auto* src = input.data_ptr<scalar_t>();
+  auto* dst = quant_t.data_ptr<at::Float8_e4m3fn>();
+  auto* scale_data = scale_tensor.data_ptr<float>();
 
-  // Allocate output tensors
-  at::Tensor scale_tensor = at::empty({num_channels}, t_bf16.options().dtype(at::ScalarType::Float));
-  float* scale_data = scale_tensor.data_ptr<float>();
-
-  // Unified processing: compute max, apply scale, and quantize in single pass
   at::parallel_for(0, num_channels, 1, [&](int64_t start, int64_t end) {
     for (int64_t c = start; c < end; ++c) {
-      const at::BFloat16* channel_src = t_bf16.data_ptr<at::BFloat16>() + c * elements_per_channel;
-      at::Float8_e4m3fn* quant_dst = quant_t.data_ptr<at::Float8_e4m3fn>() + c * elements_per_channel;
-
+      const scalar_t* channel_src = src + c * elements_per_channel;
+      auto* quant_dst = dst + c * elements_per_channel;
       // Step 1: Compute channel-wise max using AVX512
-      float channel_max = 0.0f;
-      int64_t i = 0;
-
-      // Process 32 elements at a time for max computation
-      for (; i <= elements_per_channel - 32; i += 32) {
-        // Load 32 BF16 values (2x 256-bit vectors)
-        __m256i src_vec1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&channel_src[i]));
-        __m256i src_vec2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&channel_src[i + 16]));
-
-        // Convert BF16 to FP32
-        __m512i fp32_int1 = _mm512_cvtepu16_epi32(src_vec1);
-        __m512 fp32_vec1 = _mm512_castsi512_ps(_mm512_slli_epi32(fp32_int1, 16));
-
-        __m512i fp32_int2 = _mm512_cvtepu16_epi32(src_vec2);
-        __m512 fp32_vec2 = _mm512_castsi512_ps(_mm512_slli_epi32(fp32_int2, 16));
-
-        // Compute absolute values
-        __m512 abs_vec1 = _mm512_abs_ps(fp32_vec1);
-        __m512 abs_vec2 = _mm512_abs_ps(fp32_vec2);
-
-        // Find max in each vector
-        float max1 = _mm512_reduce_max_ps(abs_vec1);
-        float max2 = _mm512_reduce_max_ps(abs_vec2);
-        channel_max = std::max(channel_max, std::max(max1, max2));
+      Vec maximum(0.f);
+      for (int64_t i = 0; i < elements_per_channel; i += Vec::size()) {
+        maximum = at::vec::maximum(maximum, load_float_vec(channel_src + i).abs());
       }
-
+      const float channel_max = at::vec::vec_reduce_all<float>(
+          [](const Vec& a, const Vec& b) { return at::vec::maximum(a, b); }, maximum);
       // Step 2: Apply quant_max and EPS to compute scale
-      float scale_val = std::max(channel_max / quant_max, eps);
-      float scale_reciprocal = 1.0f / scale_val;
+      const float scale_val = std::max(channel_max / quant_max, eps);
+      const float scale_reciprocal = 1.0f / scale_val;
       scale_data[c] = scale_val;
-
       // Step 3: Scale and clamp using AVX512 (reuse the same loop structure)
 #ifdef CPU_CAPABILITY_AVX10_2
-      if (avx10_2_available()) {
-        quantize_bf16_block_avx10_2(channel_src, quant_dst, elements_per_channel, scale_reciprocal);
-        continue;
+      if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+        if (avx10_2_available()) {
+          quantize_bf16_block_avx10_2(channel_src, quant_dst, elements_per_channel, scale_reciprocal);
+          continue;
+        }
       }
 #endif
-      i = 0;
       const __m512 scale_recip_vec = _mm512_set1_ps(scale_reciprocal);
       const __m512 quant_max_vec = _mm512_set1_ps(quant_max);
       const __m512 neg_quant_max_vec = _mm512_set1_ps(-quant_max);
-
-      for (; i <= elements_per_channel - 32; i += 32) {
-        // Load 32 BF16 values
-        __m256i src_vec1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&channel_src[i]));
-        __m256i src_vec2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&channel_src[i + 16]));
-
-        // Convert BF16 to FP32
-        __m512 fp32_vec1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(src_vec1), 16));
-        __m512 fp32_vec2 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(src_vec2), 16));
-
-        // Scale and clamp
-        __m512 scaled_vec1 = _mm512_mul_ps(fp32_vec1, scale_recip_vec);
-        __m512 clamped_vec1 = _mm512_min_ps(_mm512_max_ps(scaled_vec1, neg_quant_max_vec), quant_max_vec);
-
-        __m512 scaled_vec2 = _mm512_mul_ps(fp32_vec2, scale_recip_vec);
-        __m512 clamped_vec2 = _mm512_min_ps(_mm512_max_ps(scaled_vec2, neg_quant_max_vec), quant_max_vec);
-
-        __m128i fp8_vec1 = cvtfp32_fp8e4m3(clamped_vec1);
-        __m128i fp8_vec2 = cvtfp32_fp8e4m3(clamped_vec2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(quant_dst + i), fp8_vec1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(quant_dst + i + 16), fp8_vec2);
+      for (int64_t i = 0; i < elements_per_channel; i += Vec::size()) {
+        __m512 value = _mm512_mul_ps(load_float_vec(channel_src + i), scale_recip_vec);
+        value = _mm512_min_ps(_mm512_max_ps(value, neg_quant_max_vec), quant_max_vec);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(quant_dst + i), cvtfp32_fp8e4m3(value));
       }
     }
   });
-
   return std::make_tuple(quant_t, scale_tensor);
+}
+
+std::tuple<at::Tensor, at::Tensor> quantize_fp8e4m3_rows(
+    const at::Tensor& t) {
+  TORCH_CHECK(t.scalar_type() == at::kBFloat16 || t.scalar_type() == at::kFloat,
+      "Per-row FP8 E4M3 quantization supports BF16 and FP32 inputs");
+  if (t.scalar_type() == at::kFloat) {
+    return quantize_fp8e4m3_rows_impl<float>(t);
+  }
+  return quantize_fp8e4m3_rows_impl<at::BFloat16>(t);
 }
 
 std::tuple<at::Tensor, at::Tensor>
@@ -982,7 +1032,7 @@ _quantize_fp8e4m3_bf16_per_tensor_with_scale(const at::Tensor& t, at::Tensor& sc
 std::tuple<at::Tensor, at::Tensor>
 _quantize_fp8e4m3_vec(const at::Tensor& t, bool channelwise, c10::optional<at::Tensor> scale_opt) {
   if (channelwise) {
-    return _quantize_fp8e4m3_bf16_per_tensor_no_scale(t);
+    return quantize_fp8e4m3_rows(t);
   } else {
     assert(scale_opt.has_value());
     return _quantize_fp8e4m3_bf16_per_tensor_with_scale(t, scale_opt.value());
@@ -993,6 +1043,17 @@ _quantize_fp8e4m3_vec(const at::Tensor& t, bool channelwise, c10::optional<at::T
 std::tuple<at::Tensor, at::Tensor>
 quantize_fp8e4m3_vec(const at::Tensor& t, bool channelwise, c10::optional<at::Tensor> scale_opt) {
   return _quantize_fp8e4m3_vec(t, channelwise, scale_opt);
+}
+
+bool cpu_native_fp8_supported(at::ScalarType dtype) {
+  if (dtype != at::kFloat8_e4m3fn && dtype != at::kFloat8_e5m2) {
+    return false;
+  }
+#ifdef CPUBLAS_BRGEMM_F8F8F32
+  return cpu_has_amx_fp8() && at::native::cpublas::could_pack(dtype);
+#else
+  return false;
+#endif
 }
 
 at::Tensor fp8_scaled_mm_with_quant(

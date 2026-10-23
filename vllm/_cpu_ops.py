@@ -412,6 +412,7 @@ class CPUQuantMethod(IntEnum):
     INT4_W4A8 = 3
     MXFP4 = 4
     FP8_W8A8 = 5
+    MXFP4_W4A8 = 6
 
 
 if hasattr(torch.ops._C, "dynamic_4bit_int_moe"):
@@ -452,6 +453,8 @@ def fused_experts_cpu(
     is_vnni: bool = True,
     a1_scale: torch.Tensor | None = None,
     act_method: CPUActMethod = CPUActMethod.SILU_AND_MUL,
+    w1_channel_metadata: torch.Tensor | None = None,
+    w2_channel_metadata: torch.Tensor | None = None,
 ) -> None:
     torch.ops._C.fused_experts_cpu(
         out,
@@ -473,6 +476,8 @@ def fused_experts_cpu(
         limit,
         is_vnni,
         act_method,
+        w1_channel_metadata,
+        w2_channel_metadata,
     )
 
 
@@ -621,6 +626,29 @@ def cpu_has_amx_fp8() -> bool:
     if not hasattr(torch.ops._C, "cpu_has_amx_fp8"):
         return False
     return bool(torch.ops._C.cpu_has_amx_fp8())
+
+
+@cache
+def cpu_native_fp8_supported(dtype: torch.dtype) -> bool:
+    """Whether the CPU supports native AMX-FP8 for the requested dtype."""
+    if not hasattr(torch.ops._C, "cpu_native_fp8_supported"):
+        return False
+    return bool(torch.ops._C.cpu_native_fp8_supported(dtype))
+
+
+if hasattr(torch.ops._C, "quantize_fp8e4m3_vec"):
+
+    @register_fake("_C::quantize_fp8e4m3_vec")
+    def quantize_fp8e4m3_vec_fake(
+        input: torch.Tensor,
+        channelwise: bool,
+        scale_opt: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scale_shape = (input.size(0),) if channelwise else (1,)
+        return (
+            torch.empty(input.shape, dtype=torch.float8_e4m3fn, device=input.device),
+            torch.empty(scale_shape, dtype=torch.float32, device=input.device),
+        )
 
 
 if hasattr(torch.ops._C, "fp8_scaled_mm_with_quant"):

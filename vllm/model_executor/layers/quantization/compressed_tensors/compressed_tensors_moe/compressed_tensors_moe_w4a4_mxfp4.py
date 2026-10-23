@@ -168,7 +168,7 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
                 w2_scale=layer.w2_weight_scale,
             )
         else:
-            # b12x selects W4A8 or W4A16; XPU uses W4A4; CPU and Marlin use
+            # b12x and CPU select W4A8 or W4A16; XPU uses W4A4; Marlin uses
             # W4A16.
             return make_mxfp4_moe_quant_config(
                 mxfp4_backend=self.mxfp4_backend,
@@ -211,7 +211,8 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
             replace_parameter(layer, "w2_weight_scale", torch.stack(swizzled_w2))
         elif (
             self.mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4
-            or self.mxfp4_backend == Mxfp4MoeBackend.CPU
+            or self.mxfp4_backend
+            in (Mxfp4MoeBackend.CPU, Mxfp4MoeBackend.CPU_MXFP4_FP8)
             or self.mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS
         ):
             w13, w2, w13_scale, w2_scale, _, _ = (

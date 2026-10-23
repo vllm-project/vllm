@@ -56,6 +56,7 @@ from vllm.model_executor.utils import (
     replace_parameter,
     set_weight_attrs,
 )
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -380,8 +381,9 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             self.w13_precision_config = w13_scale
             self.w2_precision_config = w2_scale
 
-        if w13_bias is not None and w2_bias is not None:
+        if w13_bias is not None:
             replace_parameter(layer, "w13_bias", w13_bias)
+        if w2_bias is not None:
             replace_parameter(layer, "w2_bias", w2_bias)
 
         # Build quant config
@@ -524,7 +526,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.weight_dtype = "mxfp4"
         # Activation quantization the checkpoint declares or defaults to, with
         # any user override applied. Only backends that pick their activation
-        # format from the layer (Humming, AITER w4a16) consume it.
+        # format from the layer (Humming, AITER w4a16, CPU) consume it.
         self.activation_key = activation_key
         # A requantization source only dequantizes its weights.
         self.is_k3_situ_aiter = (
@@ -556,6 +558,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def _select_backend(
         self,
     ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        if current_platform.is_cpu():
+            return select_mxfp4_moe_backend(self.moe, self.activation_key)
         return select_deepseek_v4_mxfp4_moe_backend(self.moe)
 
     @property
@@ -817,8 +821,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self.w13_precision_config = w13_scale
             self.w2_precision_config = w2_scale
 
-        if w13_bias is not None and w2_bias is not None:
+        if w13_bias is not None:
             replace_parameter(layer, "w13_bias", w13_bias)
+        if w2_bias is not None:
             replace_parameter(layer, "w2_bias", w2_bias)
 
         # Build quant config
