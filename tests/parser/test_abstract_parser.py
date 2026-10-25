@@ -187,6 +187,7 @@ class TestToolChoice_Plus_ResponseFormat:
         assert out.response_format is not None
         assert out.structured_outputs is None
         mock_warn.assert_called_once()
+        assert "because no tool is strict" in mock_warn.call_args[0][0]
 
     def test_auto_without_strict_tools_with_parser_default_function_strict_level(self):
         """Regression test for #62483: a parser whose default_tool_strict_level
@@ -210,9 +211,11 @@ class TestToolChoice_Plus_ResponseFormat:
         with patch("vllm.parser.abstract_parser.logger.warning_once") as mock_warn:
             out = parser.adjust_request(request)
 
+        assert isinstance(out, ChatCompletionRequest)
         assert out.response_format is not None
         assert out.structured_outputs is None
         mock_warn.assert_called_once()
+        assert "because no tool is strict" in mock_warn.call_args[0][0]
 
         # When the operator explicitly configures tool_strict_level=FUNCTION,
         # or when a tool has strict=True, the combined OrFormat grammar is built.
@@ -224,6 +227,7 @@ class TestToolChoice_Plus_ResponseFormat:
         explicit_parser = TestGlm47Parser(MagicMock(), tools=tools)
         explicit_parser.tool_strict_level = ToolStrictLevel.FUNCTION
         explicit_out = explicit_parser.adjust_request(explicit_request)
+        assert isinstance(explicit_out, ChatCompletionRequest)
         assert explicit_out.response_format is None
         assert explicit_out.structured_outputs is not None
 
@@ -235,6 +239,7 @@ class TestToolChoice_Plus_ResponseFormat:
         )
         strict_parser = TestGlm47Parser(MagicMock(), tools=strict_tools)
         strict_out = strict_parser.adjust_request(strict_request)
+        assert isinstance(strict_out, ChatCompletionRequest)
         assert strict_out.response_format is None
         assert strict_out.structured_outputs is not None
 
@@ -271,6 +276,7 @@ class TestToolChoice_Plus_ResponseFormat:
         parser = ParamDefaultParser(MagicMock(), tools=tools)
         out = parser.adjust_request(request)
 
+        assert isinstance(out, ChatCompletionRequest)
         assert out.response_format is None
         assert out.structured_outputs is not None
         grammar = Grammar.from_structural_tag(out.structured_outputs.structural_tag)
@@ -307,6 +313,7 @@ class TestToolChoice_Plus_ResponseFormat:
         assert out.response_format is not None
         assert out.structured_outputs is None
         mock_warn.assert_called_once()
+        assert "because structural tags are unavailable" in mock_warn.call_args[0][0]
 
     def test_auto_with_xgrammar_unsupported_schema(self):
         """Conrer case based on Vadim's feedback in PR #56086
