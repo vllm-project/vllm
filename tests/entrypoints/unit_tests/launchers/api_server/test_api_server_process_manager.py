@@ -589,6 +589,7 @@ def test_rust_frontend_uses_pulled_object_storage_model(
 @pytest.mark.parametrize(
     ("runner_type", "architecture", "logprobs_mode", "knowline_config", "expected"),
     [
+        ("generate", "LlamaForCausalLM", "raw_logprobs", None, "NextTokenStrategy"),
         ("generate", "Qwen3ForCausalLM", "raw_logprobs", None, "NextTokenStrategy"),
         # Forwarded even though the Rust frontend refuses it at startup.
         (
@@ -602,7 +603,7 @@ def test_rust_frontend_uses_pulled_object_storage_model(
         ("pooling", "D3ForSequenceClassification", "raw_logits", None, "D3Strategy"),
         # Where Python answers 501, nothing is forwarded: architectures
         # without a read strategy, and the cases select_read_strategy refuses.
-        ("generate", "LlamaForCausalLM", "raw_logprobs", None, None),
+        ("generate", "UnknownForCausalLM", "raw_logprobs", None, None),
         ("generate", "Qwen3ForCausalLM", "raw_logits", None, None),
         ("pooling", "Qwen3ForCausalLM", "raw_logprobs", None, None),
         ("generate", "D3ForSequenceClassification", "raw_logprobs", None, None),
