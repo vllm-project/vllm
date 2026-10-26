@@ -141,6 +141,9 @@ class ROLE(Enum):
     NOTINIT = "notinit"
 
 
+MORIIO_HANDSHAKE_VERSION = 1
+
+
 class MoRIIOAgentMetadata(
     msgspec.Struct,
     omit_defaults=True,  # type: ignore[call-arg]
@@ -167,6 +170,11 @@ class MoRIIOAgentMetadata(
     dcp_size: int | None = None
     cp_kv_cache_interleave_size: int | None = None
     tp_size: int | None = None
+    # Handshake compatibility fields (Gap 12).
+    # 0 means legacy/unset (accepted with warning for rolling upgrades).
+    handshake_version: int = MORIIO_HANDSHAKE_VERSION
+    # "read" or "write" — the MoRIIOMode this agent is running in.
+    mode: str = ""
 
 
 class RoleManager:
