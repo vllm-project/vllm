@@ -13,6 +13,7 @@ import torch
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.multimodal.audio import resample_audio_pyav
+from vllm.multimodal.media_utils import validate_media_source
 from vllm.utils.import_utils import PlaceholderModule
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import MiB_bytes
@@ -134,6 +135,7 @@ def load_audio_pyav(
         NumPy array and *sample_rate* is the native sample rate in Hz.
 
     """
+    validate_media_source(path)
     max_duration_s, max_decode_bytes = _normalize_decode_limits(
         max_duration_s, max_decode_bytes
     )
@@ -317,6 +319,7 @@ def load_audio_torchcodec(
         sample rate in Hz.
 
     """
+    validate_media_source(path)
     max_duration_s, max_decode_bytes = _normalize_decode_limits(
         max_duration_s, max_decode_bytes
     )
@@ -476,6 +479,7 @@ def load_audio(
             backend with no fallback.
 
     """
+    validate_media_source(path)
     backend = backend or "auto"
     if backend not in AUDIO_BACKENDS:
         raise ValueError(
