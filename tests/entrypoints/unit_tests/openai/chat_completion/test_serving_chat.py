@@ -1637,8 +1637,8 @@ async def test_serving_chat_did_set_correct_cache_salt(
     orig_render_chat_request = serving_chat.render_chat_request
     captured_inputs = []
 
-    async def render_chat_request(request):
-        result = await orig_render_chat_request(request)
+    async def render_chat_request(request, *, session_id=None):
+        result = await orig_render_chat_request(request, session_id=session_id)
 
         assert isinstance(result, tuple)
         conversation, engine_inputs = result

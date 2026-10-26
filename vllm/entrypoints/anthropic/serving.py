@@ -1393,6 +1393,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         enforce_max_tokenize_tokens: bool = False,
         *,
         skip_mm_cache: bool = False,
+        session_id: str | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         if enforce_max_tokenize_tokens:
             try:
@@ -1403,5 +1404,8 @@ class AnthropicServingMessages(OpenAIServingChat):
             except VLLMValidationError as e:
                 return self.create_error_response(str(e))
         return await super().render_chat_request(
-            request, tok_params=tok_params, skip_mm_cache=skip_mm_cache
+            request,
+            tok_params=tok_params,
+            skip_mm_cache=skip_mm_cache,
+            session_id=session_id,
         )
