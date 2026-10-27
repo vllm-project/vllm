@@ -119,6 +119,7 @@ impl ChatEventStream {
                 ChatEvent::LogprobsDelta {
                     logprobs,
                     token_ids: delta_ids,
+                    ..
                 } => {
                     if let Some(logprobs) = logprobs {
                         output_logprobs
@@ -252,6 +253,7 @@ mod tests {
                     }),
                 }),
                 Ok(ChatEvent::LogprobsDelta {
+                    finish_reason: None,
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![DecodedPositionLogprobs {
                             entries: vec![DecodedTokenLogprob::from_text(0, "a", -0.2, 1)],

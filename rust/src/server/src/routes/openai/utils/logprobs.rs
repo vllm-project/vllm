@@ -3,9 +3,11 @@
 
 use indexmap::IndexMap;
 use itertools::Itertools as _;
+use vllm_engine_core_client::protocol::output::StopReason;
+use vllm_text::tokenizer::Tokenizer;
 use vllm_text::{
     CollectedTextOutput, DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs,
-    DecodedTokenLogprob,
+    DecodedTokenLogprob, FinishReason,
 };
 
 use super::types::{
@@ -13,20 +15,42 @@ use super::types::{
 };
 use crate::error::{ApiError, bail_server_error, server_error};
 
+/// Exclude a terminal stop token hidden from the OpenAI response text.
+pub fn visible_logprob_positions<'a>(
+    logprobs: &'a DecodedLogprobs,
+    finish_reason: Option<&FinishReason>,
+    include_stop_str_in_output: bool,
+    tokenizer: &dyn Tokenizer,
+) -> &'a [DecodedPositionLogprobs] {
+    let positions = &logprobs.positions;
+    if matches!(
+        finish_reason,
+        Some(FinishReason::Stop(None | Some(StopReason::TokenId(_))))
+    ) && let Some((last, rest)) = positions.split_last()
+        && (!include_stop_str_in_output
+            || last.entries.first().is_some_and(|token| {
+                tokenizer.is_special_id(token.token_id) && token.token.is_empty()
+            }))
+    {
+        return rest;
+    }
+    positions
+}
+
 /// Convert decoded token-position logprobs into the OpenAI completions
 /// `logprobs` shape.
 pub fn decoded_logprobs_to_openai(
-    logprobs: &DecodedLogprobs,
+    positions: &[DecodedPositionLogprobs],
     initial_text_offset: u32,
     return_tokens_as_token_ids: bool,
 ) -> Result<LogProbs, ApiError> {
-    let mut text_offset = Vec::with_capacity(logprobs.positions.len());
-    let mut token_logprobs = Vec::with_capacity(logprobs.positions.len());
-    let mut tokens = Vec::with_capacity(logprobs.positions.len());
-    let mut top_logprobs = Vec::with_capacity(logprobs.positions.len());
+    let mut text_offset = Vec::with_capacity(positions.len());
+    let mut token_logprobs = Vec::with_capacity(positions.len());
+    let mut tokens = Vec::with_capacity(positions.len());
+    let mut top_logprobs = Vec::with_capacity(positions.len());
     let mut current_offset = initial_text_offset;
 
-    for position in &logprobs.positions {
+    for position in positions {
         let chosen = position.entries.first().ok_or_else(|| {
             server_error!("decoded logprobs position unexpectedly had no token candidates")
         })?;
@@ -136,12 +160,11 @@ pub fn prompt_logprobs_to_maps(prompt_logprobs: Option<&DecodedPromptLogprobs>) 
 /// Convert decoded token-position logprobs into the OpenAI chat `logprobs`
 /// shape.
 pub fn decoded_logprobs_to_openai_chat(
-    logprobs: &DecodedLogprobs,
+    positions: &[DecodedPositionLogprobs],
     top_logprobs: i32,
     return_tokens_as_token_ids: bool,
 ) -> Result<ChatLogProbs, ApiError> {
-    let content = logprobs
-        .positions
+    let content = positions
         .iter()
         .map(|pos| position_to_chat_logprobs_content(pos, top_logprobs, return_tokens_as_token_ids))
         .try_collect()?;
@@ -186,11 +209,18 @@ pub fn collected_logprobs_to_openai(
     collected: &CollectedTextOutput,
     echoed_prompt_logprobs: Option<LogProbs>,
     return_tokens_as_token_ids: bool,
+    include_stop_str_in_output: bool,
+    tokenizer: &dyn Tokenizer,
 ) -> Result<LogProbs, ApiError> {
     let completion_start = echoed_prompt_logprobs.as_ref().and_then(text_end_offset).unwrap_or(0);
     let completion_logprobs = match collected.logprobs.as_ref() {
         Some(completion_logprobs) => decoded_logprobs_to_openai(
-            completion_logprobs,
+            visible_logprob_positions(
+                completion_logprobs,
+                Some(&collected.finish_reason),
+                include_stop_str_in_output,
+                tokenizer,
+            ),
             completion_start,
             return_tokens_as_token_ids,
         )?,
@@ -355,7 +385,8 @@ mod tests {
         logprobs.positions[0].entries.insert(0, sampled);
 
         let top_logprobs = |as_token_ids| {
-            let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
+            let logprobs =
+                decoded_logprobs_to_openai(&logprobs.positions, 0, as_token_ids).unwrap();
             serde_json::to_string(&logprobs.top_logprobs).unwrap()
         };
         expect_test::expect![[r#"[{"C":-2.0,"A":-0.10000000149011612,"B":-1.0}]"#]]
@@ -386,7 +417,8 @@ mod tests {
     fn completion_top_logprobs_keep_highest_on_string_collision() {
         let logprobs = colliding_logprobs();
         let top_logprobs = |as_token_ids| {
-            let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
+            let logprobs =
+                decoded_logprobs_to_openai(&logprobs.positions, 0, as_token_ids).unwrap();
             serde_json::to_string(&logprobs.top_logprobs).unwrap()
         };
         expect_test::expect![[r#"[{"":-0.10000000149011612,"D":-3.0}]"#]]
@@ -408,7 +440,7 @@ mod tests {
         let sampled = entries[0].clone();
         entries.insert(0, sampled);
 
-        let logprobs = decoded_logprobs_to_openai(&logprobs, 0, false).unwrap();
+        let logprobs = decoded_logprobs_to_openai(&logprobs.positions, 0, false).unwrap();
         assert_eq!(
             logprobs.top_logprobs[0].as_ref().unwrap()[""],
             logprobs.token_logprobs[0].unwrap()
@@ -433,7 +465,7 @@ mod tests {
 
     fn chat_top_logprobs_len(top_logprobs: i32) -> usize {
         let chat_logprobs =
-            decoded_logprobs_to_openai_chat(&sample_logprobs(), top_logprobs, false)
+            decoded_logprobs_to_openai_chat(&sample_logprobs().positions, top_logprobs, false)
                 .expect("chat logprobs");
         chat_logprobs.content.expect("content")[0].top_logprobs.len()
     }
@@ -454,7 +486,7 @@ mod tests {
 
         let top_tokens = |top_logprobs| {
             let chat_logprobs =
-                decoded_logprobs_to_openai_chat(&logprobs, top_logprobs, false).unwrap();
+                decoded_logprobs_to_openai_chat(&logprobs.positions, top_logprobs, false).unwrap();
             chat_logprobs.content.unwrap()[0]
                 .top_logprobs
                 .iter()
@@ -472,7 +504,7 @@ mod tests {
         logprobs.positions[0].entries[0].rank = 0;
         logprobs.positions[0].entries[1].logprob = f32::NEG_INFINITY;
 
-        let response = decoded_logprobs_to_openai_chat(&logprobs, -1, false).unwrap();
+        let response = decoded_logprobs_to_openai_chat(&logprobs.positions, -1, false).unwrap();
         let json = serde_json::to_string_pretty(&response).unwrap();
         expect_test::expect![[r#"
             {
@@ -543,7 +575,7 @@ mod tests {
             ],
         };
         let render = |as_token_ids| {
-            let content = decoded_logprobs_to_openai_chat(&logprobs, -1, as_token_ids)
+            let content = decoded_logprobs_to_openai_chat(&logprobs.positions, -1, as_token_ids)
                 .unwrap()
                 .content
                 .unwrap();
