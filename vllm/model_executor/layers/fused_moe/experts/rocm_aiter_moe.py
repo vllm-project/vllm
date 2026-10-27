@@ -612,7 +612,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return True
+        return False
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -982,6 +982,9 @@ class AiterMxfp4Experts(AiterExperts):
 
     @staticmethod
     def _supports_expert_bias() -> bool:
+        return True
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
         return True
 
     @staticmethod
