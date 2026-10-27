@@ -136,6 +136,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "dspark_draft_topk",
     "use_confidence_head",
     "draft_early_exit",
+    "dspark_fused_topk_walk",
     "draft_lm_head_quantization",
     "target_lm_head_quantization",
     "index_share_for_mtp_iteration",
@@ -745,6 +746,13 @@ class SpeculativeConfig:
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
 
+    dspark_fused_topk_walk: bool = False
+    """With `dspark_draft_topk`, run the sequential Markov walk over the
+    top-k candidates in one kernel and cache only those candidates' draft
+    logits. Falls back to the per-step loop with a quantized Markov head, a
+    reduced draft vocabulary, draft watermarking, the online acceptance
+    estimator, or `dspark_draft_topk` x Markov rank above 128 x 256."""
+
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C
     base-logit candidates. 0 disables the narrowing and scores the full
@@ -810,6 +818,7 @@ class SpeculativeConfig:
             "draft_temperature_scale",
             "dspark_draft_topk",
             "use_confidence_head",
+            "dspark_fused_topk_walk",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",
@@ -1599,8 +1608,10 @@ class SpeculativeConfig:
         config_cls = get_speculator_config_class(self)
 
         for option in _METHOD_SPECIFIC_OPTIONS:
+            value = getattr(self, option)
             if (
-                getattr(self, option) is not None
+                value is not None
+                and value is not False
                 and option not in config_cls.supported_options
             ):
                 raise ValueError(
