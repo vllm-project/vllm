@@ -77,6 +77,10 @@ DSA_TOL = {
     **FFN_TOL,
 }
 MOE_TOL = {**FFN_TOL, "MoE": Bound(1e-1, 1.25)}
+# an mxfp4_mla row is checked against vLLM's `store_mxfp4_mla` of the same normed
+# row (E2M1 is too coarse for an fp64 bound): bytes may differ only where a bf16
+# ulp of the norm crosses a rounding boundary
+DSA_MXFP4_TOL = {**DSA_TOL, "KV cache rows vs vLLM": Bound(1e-2)}
 
 
 def _ready(tp: int) -> None:
@@ -183,6 +187,18 @@ def test_dsa_layer_vs_fp64(
     _ready(tp)
     widths = M_DSA_TP2 if tp == 2 else M_LAYER
     check = _ffn._worker(_dsa._check, _dsa.FORMATS[fmt], kv_fp8, widths, DSA_TOL)
+    multi_process_parallel(monkeypatch, tp, 1, check)
+
+
+@pytest.mark.parametrize("tp, fmt", [(2, "mixed"), (4, "mixed"), (8, "mixed")])
+def test_dsa_layer_mxfp4_kv_cache(monkeypatch: pytest.MonkeyPatch, tp: int, fmt: str):
+    """An `mxfp4_mla` MLA cache (`--kv-cache-dtype mxfp4_mla`): rows written as
+    `store_mxfp4_mla` writes them, the attention over their unpacked values."""
+    _ready(tp)
+    widths = M_DSA_TP2 if tp == 2 else M_LAYER
+    check = _ffn._worker(
+        _dsa._check, _dsa.FORMATS[fmt], False, widths, DSA_MXFP4_TOL, True
+    )
     multi_process_parallel(monkeypatch, tp, 1, check)
 
 
