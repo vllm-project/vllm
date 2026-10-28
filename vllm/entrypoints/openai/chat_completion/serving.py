@@ -392,7 +392,7 @@ class OpenAIServingChat(GenerateBaseServing):
                         parser,
                         chat_params,
                         prompt_token_ids,
-                    )
+                    ),
                 )
 
             generators.append(generator)

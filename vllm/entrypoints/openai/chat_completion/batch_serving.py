@@ -213,7 +213,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                         parser,
                         chat_params,
                         prompt_token_ids,
-                    )
+                    ),
                 )
             )
 
