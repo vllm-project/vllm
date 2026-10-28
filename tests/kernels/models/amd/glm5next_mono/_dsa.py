@@ -543,6 +543,34 @@ def _check(
         num.add("residual", S, r2[:live], r64[:live], v_r[:live])
         add_ffn_half(num, S, lay, r2, p2, c2, y, rt, live)
 
+        # a non-finite padding row stays in its own row and writes no cache
+        bad = [t.clone() for t in (x, res, post, comb)]
+        for t, v in zip(bad, ("nan", "inf", "nan", "nan")):
+            t[-1] = float(v)
+        x_bad, res_bad, post_bad, comb_bad = bad
+        written = cache.clone()
+        dist.barrier(group)
+        rt.advance_step()
+        z = [
+            t.clone()
+            for t in op.launch(
+                x_bad,
+                res_bad,
+                post_bad,
+                comb_bad,
+                caches=cache.caches(),
+                rows=rows,
+                block_table=cache.bt,
+            )
+        ]
+        torch.accelerator.synchronize()
+        for got, want in zip(z, outs):
+            assert torch.equal(got[:-1], want[:-1]), f"S={S}: a NaN row leaked"
+        for name in ("kv", "idx", "tail"):
+            assert torch.equal(getattr(cache, name), getattr(written, name)), (
+                f"S={S}: a padding row wrote the {name} cache"
+            )
+
         # graph replays: the cache writes are idempotent, every replay bit-exact
         dist.barrier(group)
         graph = torch.cuda.CUDAGraph()

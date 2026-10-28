@@ -306,12 +306,17 @@ def _check(
         add_ffn_half(num, S, lay, r2, p2, c2, y, rt, live)
 
         # a non-finite padding row stays in its own row
-        bad = x.clone()
-        bad[-1] = float("nan")
+        bad = [t.clone() for t in (x, res, post, comb)]
+        for t, v in zip(bad, ("nan", "inf", "nan", "nan")):
+            t[-1] = float(v)
+        x_bad, res_bad, post_bad, comb_bad = bad
         state_bad = FlashKdaState(kda.conv0.clone(), kda.rec0.clone())
         dist.barrier(group)
         rt.advance_step()
-        z = [t.clone() for t in op.launch(bad, res, post, comb, state_bad, idx)]
+        z = [
+            t.clone()
+            for t in op.launch(x_bad, res_bad, post_bad, comb_bad, state_bad, idx)
+        ]
         torch.accelerator.synchronize()
         for got, want in zip(z, outs):
             assert torch.equal(got[:-1], want[:-1]), f"S={S}: a NaN row leaked"
