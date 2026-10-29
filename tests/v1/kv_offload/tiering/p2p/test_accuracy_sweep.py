@@ -6,8 +6,8 @@ The step's environment picks the config group, as the deleted
 config_sweep_accuracy_test.sh did:
 
   MLA / DP_EP / FEATURES  the MLA, DP-EP or cache-feature configs;
-                          otherwise the TP configs plus the decoder-first
-                          proxy ordering.
+                          FAULTS the source-fault configs; otherwise the TP
+                          configs plus the decoder-first proxy ordering.
   ATTENTION_BACKEND       --attention-backend for every config.
 
 Each test runs run_accuracy_test.sh with its config's environment and
@@ -211,6 +211,38 @@ FEATURE_CONFIGS = [
     ),
 ]
 
+# Two p2p sources, one decoder; prefiller 0 is the one faulted. Each case
+# asserts time bounds and recovery instead of accuracy (p2p_fault_check.py).
+FAULT_CONFIGS = [
+    pytest.param(
+        {
+            "FAULT_CASE": "stall",
+            "NUM_PREFILL_INSTANCES": "2",
+            "MODEL_NAMES": DENSE_MODEL,
+        },
+        (),
+        id="fault-stall",
+    ),
+    pytest.param(
+        {
+            "FAULT_CASE": "kill",
+            "NUM_PREFILL_INSTANCES": "2",
+            "MODEL_NAMES": DENSE_MODEL,
+        },
+        (),
+        id="fault-kill",
+    ),
+    pytest.param(
+        {
+            "FAULT_CASE": "remove",
+            "NUM_PREFILL_INSTANCES": "2",
+            "MODEL_NAMES": DENSE_MODEL,
+        },
+        (),
+        id="fault-remove",
+    ),
+]
+
 
 def serve_flags(env: dict[str, str]) -> list[str]:
     """The run_accuracy_test.sh flags the step's environment asks for.
@@ -243,12 +275,14 @@ def selected_configs(env: dict[str, str]) -> list:
         return DP_EP_CONFIGS
     if env.get("FEATURES"):
         return FEATURE_CONFIGS
+    if env.get("FAULTS"):
+        return FAULT_CONFIGS
     return TP_CONFIGS + [DECODER_FIRST_CONFIG]
 
 
 # The group selectors are consumed here, not by run_accuracy_test.sh; DP_EP is
 # also a knob there, set per config, so it must not leak from the step.
-SELECTORS = ("MLA", "DP_EP", "FEATURES")
+SELECTORS = ("MLA", "DP_EP", "FEATURES", "FAULTS")
 
 
 @pytest.mark.parametrize("config,flags", selected_configs(dict(os.environ)))
