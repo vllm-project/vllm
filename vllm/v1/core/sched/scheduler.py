@@ -1066,9 +1066,12 @@ class Scheduler(SchedulerInterface):
                                 # Restore encoder compute budget if the preempted
                                 # request had encoder inputs scheduled in this step.
                                 refunded_encoder_tokens = sum(
-                                    preempted_req.mm_features[
-                                        i
-                                    ].mm_position.get_num_encoder_tokens()
+                                    min(
+                                        preempted_req.mm_features[
+                                            i
+                                        ].mm_position.get_num_encoder_tokens(),
+                                        self.max_num_encoder_input_tokens,
+                                    )
                                     for i in preempted_encoder_inputs
                                 )
                                 encoder_compute_budget += refunded_encoder_tokens
@@ -2624,12 +2627,19 @@ class Scheduler(SchedulerInterface):
                 load_from_connector = result is ECLookupResult.HIT
                 defer = result is ECLookupResult.HIT_PENDING
 
-            # External loads need cache space but consume no encoder compute.
+            # External loads need no compute. A pruned item can exceed the
+            # budget only when the full, positive step budget is available.
             raw_cost = mm_feature.mm_position.get_num_encoder_tokens()
+            admission_budget = encoder_compute_budget
+            if load_from_connector or (
+                mm_feature.mm_position.num_encoder_tokens is not None
+                and encoder_compute_budget == self.max_num_encoder_input_tokens > 0
+            ):
+                admission_budget = raw_cost
             if defer or not self.encoder_cache_manager.can_allocate(
                 request,
                 i,
-                raw_cost if load_from_connector else encoder_compute_budget,
+                admission_budget,
                 num_embeds_to_schedule,
                 pending_evictions=pending_evictions,
             ):
@@ -2664,7 +2674,7 @@ class Scheduler(SchedulerInterface):
                 return [], 0, encoder_compute_budget, [], []
 
             num_embeds_to_schedule += num_encoder_embeds
-            encoder_compute_budget -= raw_cost
+            encoder_compute_budget -= min(raw_cost, self.max_num_encoder_input_tokens)
             mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
             encoder_inputs_to_schedule.append(i)
 

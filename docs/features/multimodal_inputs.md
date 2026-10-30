@@ -385,9 +385,11 @@ video, and `--video-pruning-method` to choose the training-free algorithm:
   video-level and frame-level feature centers and gives distinctive frames a
   larger share of the budget. At least one token per frame is retained.
 
-Pruning does not reduce the input processed by the vision encoder. The scheduler
-budgets encoder computation using the encoder output token count before pruning,
-while the encoder cache stores only the retained embeddings.
+For Qwen2.5-VL and Qwen3-VL, the scheduler budgets video encoding using the
+token count before pruning. Only retained embeddings occupy the encoder cache.
+If one video's unpruned cost exceeds the entire step budget, it can run alone
+in a step with a positive budget. It consumes that step's full budget, though
+the encoder call itself may exceed the profiled limit.
 
 ```bash
 vllm serve Qwen/Qwen3-VL-8B-Instruct \

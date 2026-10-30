@@ -289,8 +289,11 @@ def recompute_mrope_positions(
             seem_mm_tokens_before_last_vision_start = torch.count_nonzero(
                 media_mask[:last_vision_start_token]
             )
-            in_the_middle_of_media = (
-                seen_mm_tokens > seem_mm_tokens_before_last_vision_start
+            # A chunk can start just after VISION_START, before any media
+            # tokens. Combine both conditions on device before branching.
+            in_the_middle_of_media = torch.logical_or(
+                seen_mm_tokens > seem_mm_tokens_before_last_vision_start,
+                last_vision_start_token == num_computed_tokens - 1,
             )
             # For Qwen3 VL, we can be inside a media segment even before any
             # video tokens appear (timestamp tokens are text). If we've passed
