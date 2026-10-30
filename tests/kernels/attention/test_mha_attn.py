@@ -260,17 +260,20 @@ def test_mha_attn_varlen_forward(
     [torch.bfloat16, torch.half],
 )
 @pytest.mark.parametrize("device", CUDA_DEVICES)
+@pytest.mark.parametrize("separate_qkv", [False, True])
 def test_mha_attn_varlen_forward_flashinfer(
     default_vllm_config,
     var_seq_len: list[int],
     dtype: torch.dtype,
     device: str,
+    separate_qkv: bool,
 ):
     """Test MMEncoderAttention varlen forward with FLASHINFER backend (head_size=72).
 
     Exercises the path that uses --mm-encoder-attn-backend=FLASHINFER with
     recomputed cu_seqlens, max_seqlen, and sequence_lengths as in qwen3_vl
-    vision encoder.
+    vision encoder (fused QKV projection) and, with `separate_qkv`, as in
+    Gemma 4's (separate contiguous Q, K and V).
     """
     pytest.importorskip("flashinfer")
 
@@ -300,6 +303,8 @@ def test_mha_attn_varlen_forward_flashinfer(
         # after qkv rearrange and unbind: qkv shape (b, s, 3, head, head_dim)).
         qkv = torch.randn(1, total_len, 3, num_heads, head_size)
         q, k, v = qkv.unbind(dim=2)
+        if separate_qkv:
+            q, k, v = (t.contiguous() for t in (q, k, v))
 
         cu_seqlens_np = np.array(
             [0] + list(itertools.accumulate(var_seq_len)), dtype=np.int32
@@ -324,6 +329,7 @@ def test_mha_attn_varlen_forward_flashinfer(
             hidden_size,
             tp_size,
             device,
+            separate_qkv=separate_qkv,
         )
 
         scale = 1.0 / head_size**0.5
