@@ -121,14 +121,20 @@ class _CPUPaddedIntermediateMixin:
         if padded_size == intermediate_size:
             return
 
+        is_gated = self.moe_config.activation.is_gated
         num_experts, _, hidden_size = layer.w13_weight.shape
 
-        new_w13 = layer.w13_weight.new_zeros(num_experts, 2 * padded_size, hidden_size)
-        new_w13[:, :intermediate_size] = layer.w13_weight[:, :intermediate_size]
-        new_w13[:, padded_size : padded_size + intermediate_size] = layer.w13_weight[
-            :, intermediate_size:
-        ]
-        replace_parameter(layer, "w13_weight", new_w13)
+        def pad_w13(t: torch.Tensor, fill: float) -> torch.Tensor:
+            # Pads dim 1, which holds [gate | up] halves for gated activations.
+            new_t = t.new_full((num_experts, padded_size, *t.shape[2:]), fill)
+            new_t[:, :intermediate_size] = t[:, :intermediate_size]
+            if not is_gated:
+                return new_t
+            up = t.new_full(new_t.shape, fill)
+            up[:, :intermediate_size] = t[:, intermediate_size:]
+            return torch.cat([new_t, up], dim=1)
+
+        replace_parameter(layer, "w13_weight", pad_w13(layer.w13_weight, 0))
 
         new_w2 = layer.w2_weight.new_zeros(num_experts, hidden_size, padded_size)
         new_w2[:, :, :intermediate_size] = layer.w2_weight
@@ -138,23 +144,13 @@ class _CPUPaddedIntermediateMixin:
         # config is built before this runs and holds a reference to these very
         # objects, which is what feeds self.w1_bias / self.w1_scale in apply().
         if hasattr(layer, "w13_bias"):
-            new_bias = layer.w13_bias.new_zeros(num_experts, 2 * padded_size)
-            new_bias[:, :intermediate_size] = layer.w13_bias[:, :intermediate_size]
-            new_bias[:, padded_size : padded_size + intermediate_size] = layer.w13_bias[
-                :, intermediate_size:
-            ]
-            layer.w13_bias.data = new_bias
+            layer.w13_bias.data = pad_w13(layer.w13_bias, 0)
 
         for name in ("w13_weight_scale", "w13_scale"):
             scale = getattr(layer, name, None)
             if scale is None:
                 continue
-            new_scale = scale.new_ones(num_experts, 2 * padded_size, *scale.shape[2:])
-            new_scale[:, :intermediate_size] = scale[:, :intermediate_size]
-            new_scale[:, padded_size : padded_size + intermediate_size] = scale[
-                :, intermediate_size:
-            ]
-            scale.data = new_scale
+            scale.data = pad_w13(scale, 1)
 
 
 class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModular):
@@ -228,7 +224,7 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return False
+        return True
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -237,6 +233,7 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
             MoEActivation.SWIGLUOAI,
             MoEActivation.GELU,
             MoEActivation.GELU_TANH,
+            MoEActivation.RELU2_NO_MUL,
         )
 
     @staticmethod
