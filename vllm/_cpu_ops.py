@@ -390,6 +390,50 @@ def mamba_chunk_scan_fwd_cpu(
     )
 
 
+def mamba_chunk_scan_fwd_ssd_cpu(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_states: torch.Tensor | None,
+    cu_seqlens: torch.Tensor,
+    cu_chunk_seqlens: torch.Tensor,
+    chunk_size: int,
+    chunk_states: torch.Tensor | None,
+    final_states: torch.Tensor,
+    final_state_indices: torch.Tensor,
+    dt_softplus: bool,
+    dt_min: float,
+    dt_max: float,
+) -> None:
+    """Chunked SSD prefill on AMX. out, chunk_states (the state after each
+    chunk) and final_states[final_state_indices] are written in-place."""
+    torch.ops._C.mamba_chunk_scan_fwd_ssd_cpu(
+        out,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        initial_states,
+        cu_seqlens,
+        cu_chunk_seqlens,
+        chunk_size,
+        chunk_states,
+        final_states,
+        final_state_indices,
+        dt_softplus,
+        dt_min,
+        dt_max,
+    )
+
+
 def weight_packed_linear_cpu(
     x: torch.Tensor,
     packed_weight: torch.Tensor,

@@ -281,6 +281,17 @@ std::tuple<at::Tensor, at::Tensor> fused_gdn_gating_cpu(
     const at::Tensor& A_log, const at::Tensor& a, const at::Tensor& b,
     const at::Tensor& dt_bias);
 
+void mamba_chunk_scan_fwd_ssd_cpu(
+    at::Tensor& out, const at::Tensor& x, const at::Tensor& dt,
+    const at::Tensor& A, const at::Tensor& B, const at::Tensor& C,
+    const std::optional<at::Tensor>& D,
+    const std::optional<at::Tensor>& dt_bias,
+    const std::optional<at::Tensor>& initial_states,
+    const at::Tensor& cu_seqlens, const at::Tensor& cu_chunk_seqlens,
+    int64_t chunk_size, const std::optional<at::Tensor>& chunk_states,
+    at::Tensor& final_states, const at::Tensor& final_state_indices,
+    bool dt_softplus, double dt_min, double dt_max);
+
 // Adapted from sglang: casual_conv1d kernels
 at::Tensor causal_conv1d_weight_pack(const at::Tensor& weight);
 
@@ -640,6 +651,19 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "pad_slot_id, "
       "bool is_weight_packed) -> Tensor");
   ops.impl("causal_conv1d_update_cpu", torch::kCPU, &causal_conv1d_update_cpu);
+#endif
+
+#if defined(__AVX512BF16__) && defined(__AVX512F__) && defined(__AMX_BF16__)
+  // Chunked Mamba2 SSD prefill on AMX
+  ops.def(
+      "mamba_chunk_scan_fwd_ssd_cpu(Tensor(a0!) out, Tensor x, Tensor dt, "
+      "Tensor A, Tensor B, Tensor C, Tensor? D, Tensor? dt_bias, "
+      "Tensor? initial_states, Tensor cu_seqlens, Tensor cu_chunk_seqlens, "
+      "int chunk_size, Tensor(a1!)? chunk_states, Tensor(a2!) final_states, "
+      "Tensor final_state_indices, bool dt_softplus, float dt_min, "
+      "float dt_max) -> ()");
+  ops.impl("mamba_chunk_scan_fwd_ssd_cpu", torch::kCPU,
+           &mamba_chunk_scan_fwd_ssd_cpu);
 #endif
 
   // Layernorm

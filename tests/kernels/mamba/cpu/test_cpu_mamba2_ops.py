@@ -5,11 +5,17 @@ strided views of one in_proj output and the conv state is in the SD layout."""
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 import vllm._cpu_ops as ops
 from vllm.model_executor.layers.mamba.ops.cpu import causal_conv1d as cpu_conv
+from vllm.model_executor.layers.mamba.ops.cpu import mamba_ssm as cpu_ssm
+from vllm.model_executor.layers.mamba.ops.ssd_combined import (
+    mamba_chunk_scan_combined_varlen,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.attention.backends.mamba2_attn import compute_varlen_chunk_metadata
 
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
@@ -17,6 +23,10 @@ if not current_platform.is_cpu():
 requires_cpp_conv = pytest.mark.skipif(
     not cpu_conv._HAS_CPP_CONV,
     reason="C++ causal_conv1d requires AVX-512BF16 or Arm BF16 support",
+)
+requires_ssd_kernel = pytest.mark.skipif(
+    not cpu_ssm._HAS_SSD_KERNEL,
+    reason="The chunked SSD kernel requires AMX-BF16",
 )
 
 CONV_DIM = 192
@@ -122,3 +132,164 @@ def test_conv_update_dispatch_matches_reference(monkeypatch, batch, has_bias):
         torch.testing.assert_close(out_cpp, out_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(state_cpp, state_ref, atol=0, rtol=0)
     assert calls[0] == 3
+
+
+NHEADS, NGROUPS, HEADDIM, DSTATE = 8, 2, 64, 128
+CHUNK_SIZE = 128
+
+
+def _ssd_inputs(num_tokens: int):
+    """x/B/C/dt as strided views of one projection, like MambaMixer2."""
+    widths = [NHEADS * HEADDIM, NGROUPS * DSTATE, NGROUPS * DSTATE, NHEADS]
+    proj = torch.randn(num_tokens, sum(widths) + 16, dtype=torch.bfloat16)
+    x, B, C, dt = torch.split(proj[:, : sum(widths)], widths, dim=-1)
+    return (
+        x.view(num_tokens, NHEADS, HEADDIM),
+        B.view(num_tokens, NGROUPS, DSTATE),
+        C.view(num_tokens, NGROUPS, DSTATE),
+        dt,
+    )
+
+
+def _ssd_reference(x, dt, A, B, C, D, dt_bias, init, cu_seqlens, chunk_ends):
+    """Per-token fp32 recurrence. Returns the output, the final state of each
+    sequence, and the state after each token listed in chunk_ends."""
+    heads_per_group = NHEADS // NGROUPS
+    xf, Bf, Cf = x.float(), B.float(), C.float()
+    dtf = F.softplus(dt.float() + dt_bias.float())
+    out = torch.empty(x.shape, dtype=torch.float32)
+    finals, chunk_states = [], {}
+    for b in range(cu_seqlens.numel() - 1):
+        state = init[b].float().clone()
+        for t in range(int(cu_seqlens[b]), int(cu_seqlens[b + 1])):
+            Bh = Bf[t].repeat_interleave(heads_per_group, 0)
+            Ch = Cf[t].repeat_interleave(heads_per_group, 0)
+            dA = torch.exp(A * dtf[t])
+            state = (
+                state * dA[:, None, None]
+                + (dtf[t, :, None] * xf[t])[:, :, None] * Bh[:, None, :]
+            )
+            out[t] = (state * Ch[:, None, :]).sum(-1) + D.float()[:, None] * xf[t]
+            if t + 1 in chunk_ends:
+                chunk_states[t + 1] = state.clone()
+        finals.append(state)
+    return out, torch.stack(finals), chunk_states
+
+
+def _run_ssd(seq_lens, init, state_dtype, return_intermediate_states, indices=None):
+    num_tokens = sum(seq_lens)
+    x, B, C, dt = _ssd_inputs(num_tokens)
+    A = -torch.rand(NHEADS) * 2 - 0.1
+    D = torch.randn(NHEADS, dtype=torch.bfloat16)
+    dt_bias = torch.randn(NHEADS, dtype=torch.bfloat16) * 0.5 - 2
+    cu_seqlens = torch.tensor([0, *torch.tensor(seq_lens).cumsum(0)], dtype=torch.int32)
+    cu_chunk, last_chunk, seq_idx = compute_varlen_chunk_metadata(
+        cu_seqlens, CHUNK_SIZE
+    )
+    # A padded cache: slot stride is larger than one state.
+    cache = torch.zeros(10, NHEADS * HEADDIM * DSTATE + 64, dtype=state_dtype)
+    ssm_state = cache[:, : NHEADS * HEADDIM * DSTATE].view(10, NHEADS, HEADDIM, DSTATE)
+    if indices is None:
+        indices = torch.tensor([7, 2, 5, 9][: len(seq_lens)], dtype=torch.int32)
+    out = torch.empty(num_tokens, NHEADS, HEADDIM, dtype=torch.bfloat16)
+    chunk_states = mamba_chunk_scan_combined_varlen(
+        x,
+        dt,
+        A,
+        B,
+        C,
+        CHUNK_SIZE,
+        out=out,
+        D=D,
+        dt_bias=dt_bias,
+        seq_idx=seq_idx,
+        cu_seqlens=cu_seqlens,
+        cu_chunk_seqlens=cu_chunk,
+        last_chunk_indices=last_chunk,
+        initial_states=None if init is None else init.to(state_dtype),
+        return_intermediate_states=return_intermediate_states,
+        dt_softplus=True,
+        state_dtype=state_dtype,
+        final_states_out=None if return_intermediate_states else ssm_state,
+        final_state_indices=None if return_intermediate_states else indices,
+    )
+    init_ref = (
+        torch.zeros(len(seq_lens), NHEADS, HEADDIM, DSTATE)
+        if init is None
+        else init.to(state_dtype)
+    )
+    ref = _ssd_reference(
+        x, dt, A, B, C, D, dt_bias, init_ref, cu_seqlens, set(cu_chunk[1:].tolist())
+    )
+    return out, chunk_states, ssm_state, indices, cu_chunk, ref, cache
+
+
+@requires_ssd_kernel
+@pytest.mark.parametrize("bad_slot", [-1, 10])
+@torch.inference_mode()
+def test_ssd_kernel_rejects_out_of_range_slot(bad_slot):
+    """A bad final-state slot raises instead of writing outside the cache."""
+    set_random_seed(0)
+    with pytest.raises(RuntimeError, match="out of range"):
+        _run_ssd(
+            [40, 9],
+            None,
+            torch.float32,
+            False,
+            indices=torch.tensor([7, bad_slot], dtype=torch.int32),
+        )
+
+
+def _assert_close_rel(actual, expected, rel):
+    err = (actual.float() - expected).abs().max().item()
+    scale = expected.abs().max().item()
+    assert err <= rel * scale, f"max err {err:.3e} vs scale {scale:.3e}"
+
+
+@requires_ssd_kernel
+@pytest.mark.parametrize("seq_lens", [[1], [37], [128, 129], [300, 5, 256]])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("with_init", [False, True])
+@torch.inference_mode()
+def test_ssd_kernel_matches_recurrence(monkeypatch, seq_lens, state_dtype, with_init):
+    """The chunked SSD kernel matches the per-token recurrence, writes each
+    final state into its (padded) cache slot, and leaves other slots alone."""
+    set_random_seed(0)
+    calls = _count_calls(monkeypatch, "mamba_chunk_scan_fwd_ssd_cpu")
+    init = (
+        torch.randn(len(seq_lens), NHEADS, HEADDIM, DSTATE) * 0.5 if with_init else None
+    )
+    out, returned, ssm_state, indices, _, ref, cache = _run_ssd(
+        seq_lens, init, state_dtype, return_intermediate_states=False
+    )
+    out_ref, finals_ref, _ = ref
+
+    assert calls[0] == 1
+    assert returned is None
+    _assert_close_rel(out, out_ref, 1e-2)
+    _assert_close_rel(ssm_state[indices.long()], finals_ref, 1e-2)
+    untouched = torch.ones(cache.shape[0], dtype=torch.bool)
+    untouched[indices.long()] = False
+    assert not cache[untouched].any()
+    assert not cache[:, NHEADS * HEADDIM * DSTATE :].any()
+
+
+@requires_ssd_kernel
+@pytest.mark.parametrize("seq_lens", [[300], [130, 37]])
+@torch.inference_mode()
+def test_ssd_kernel_returns_chunk_states(monkeypatch, seq_lens):
+    """With return_intermediate_states, the kernel returns the state at every
+    chunk end, as align-mode prefix caching expects."""
+    set_random_seed(0)
+    calls = _count_calls(monkeypatch, "mamba_chunk_scan_fwd_ssd_cpu")
+    init = torch.randn(len(seq_lens), NHEADS, HEADDIM, DSTATE) * 0.5
+    out, chunk_states, _, _, cu_chunk, ref, _ = _run_ssd(
+        seq_lens, init, torch.float32, return_intermediate_states=True
+    )
+    out_ref, _, chunk_states_ref = ref
+
+    assert calls[0] == 1
+    _assert_close_rel(out, out_ref, 1e-2)
+    assert chunk_states.shape[0] == cu_chunk.numel() - 1
+    for c, end in enumerate(cu_chunk[1:].tolist()):
+        _assert_close_rel(chunk_states[c], chunk_states_ref[end], 1e-2)
