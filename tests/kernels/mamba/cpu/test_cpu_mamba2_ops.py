@@ -293,3 +293,136 @@ def test_ssd_kernel_returns_chunk_states(monkeypatch, seq_lens):
     assert chunk_states.shape[0] == cu_chunk.numel() - 1
     for c, end in enumerate(cu_chunk[1:].tolist()):
         _assert_close_rel(chunk_states[c], chunk_states_ref[end], 1e-2)
+
+
+def _ssu_reference(state, x, dt, A, B, C, D, dt_bias):
+    """One decode step for one sequence: returns (new_state, out)."""
+    heads_per_group = NHEADS // NGROUPS
+    dtf = F.softplus(dt.float() + dt_bias.float())
+    dA = torch.exp(A * dtf)
+    Bh = B.float().repeat_interleave(heads_per_group, 0)
+    Ch = C.float().repeat_interleave(heads_per_group, 0)
+    new_state = (
+        state.float() * dA[:, None, None]
+        + (dtf[:, None] * x.float())[:, :, None] * Bh[:, None, :]
+    )
+    out = (new_state * Ch[:, None, :]).sum(-1) + D.float()[:, None] * x.float()
+    return new_state, out
+
+
+def _ssu_call(state, x, dt, A, B, C, D, dt_bias, out, **kwargs):
+    # The argument layout MambaMixer2 passes for decode.
+    ops.selective_state_update_cpu(
+        state,
+        x,
+        dt[:, :, None].expand(-1, -1, HEADDIM),
+        A[:, None, None].expand(-1, HEADDIM, DSTATE),
+        B,
+        C,
+        D[:, None].expand(-1, HEADDIM),
+        None,
+        dt_bias[:, None].expand(-1, HEADDIM),
+        True,
+        kwargs.get("state_batch_indices"),
+        kwargs.get("dst_state_batch_indices"),
+        0,
+        out,
+        kwargs.get("num_accepted_tokens"),
+        kwargs.get("cu_seqlens"),
+    )
+
+
+def _ssu_params():
+    A = -torch.rand(NHEADS) * 2 - 0.1
+    D = torch.randn(NHEADS, dtype=torch.bfloat16)
+    dt_bias = torch.randn(NHEADS, dtype=torch.bfloat16) * 0.5 - 2
+    return A, D, dt_bias
+
+
+@pytest.mark.parametrize("batch", [1, 5])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_ssu_decode_matches_reference(batch, state_dtype):
+    """Decode reads each sequence's slot, writes the updated state to its
+    destination slot, and skips rows whose slot is the null block."""
+    set_random_seed(0)
+    x, B, C, dt = _ssd_inputs(batch)
+    A, D, dt_bias = _ssu_params()
+    state = torch.randn(12, NHEADS, HEADDIM, DSTATE).to(state_dtype)
+    src = torch.tensor([3, 0, 6, 8, 10][:batch], dtype=torch.int32)
+    dst = torch.tensor([4, 0, 6, 9, 11][:batch], dtype=torch.int32)
+    expected_state = state.clone().float()
+    out = torch.zeros(batch, NHEADS, HEADDIM, dtype=torch.bfloat16)
+    expected_out = torch.zeros(batch, NHEADS, HEADDIM)
+    for b in range(batch):
+        if src[b] == 0:
+            continue
+        new_state, o = _ssu_reference(
+            state[src[b]], x[b], dt[b], A, B[b], C[b], D, dt_bias
+        )
+        expected_state[src[b]] = new_state
+        expected_state[dst[b]] = new_state
+        expected_out[b] = o
+
+    _ssu_call(
+        state,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        out,
+        state_batch_indices=src,
+        dst_state_batch_indices=dst,
+    )
+
+    # out is bf16; the state keeps fp32 precision when stored in fp32.
+    _assert_close_rel(out, expected_out, 1e-2)
+    _assert_close_rel(
+        state, expected_state, 2e-3 if state_dtype == torch.float32 else 1e-2
+    )
+
+
+@torch.inference_mode()
+def test_ssu_spec_decode_writes_each_token_state():
+    """With num_accepted_tokens, every token's state lands in its own slot."""
+    set_random_seed(0)
+    batch, tokens = 2, 3
+    x, B, C, dt = _ssd_inputs(batch * tokens)
+    A, D, dt_bias = _ssu_params()
+    state = torch.randn(12, NHEADS, HEADDIM, DSTATE)
+    src = torch.tensor([1, 2], dtype=torch.int32)
+    dst = torch.tensor([[5, 6, 7], [8, 9, 10]], dtype=torch.int32)
+    expected_state = state.clone()
+    expected_out = torch.empty(batch * tokens, NHEADS, HEADDIM)
+    for b in range(batch):
+        s = state[src[b]]
+        for t in range(tokens):
+            i = b * tokens + t
+            s, expected_out[i] = _ssu_reference(
+                s, x[i], dt[i], A, B[i], C[i], D, dt_bias
+            )
+            expected_state[dst[b, t]] = s
+        expected_state[src[b]] = s
+    out = torch.empty(batch * tokens, NHEADS, HEADDIM, dtype=torch.bfloat16)
+
+    _ssu_call(
+        state,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        out,
+        state_batch_indices=src,
+        dst_state_batch_indices=dst,
+        num_accepted_tokens=torch.tensor([tokens, tokens], dtype=torch.int32),
+        cu_seqlens=torch.tensor([0, tokens, 2 * tokens], dtype=torch.int32),
+    )
+
+    _assert_close_rel(out, expected_out, 1e-2)
+    _assert_close_rel(state, expected_state, 2e-3)

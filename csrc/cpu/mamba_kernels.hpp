@@ -101,6 +101,26 @@ inline void causal_conv1d_update_kernel(
 // dt is accepted as a (N, nheads) scalar-per-head tensor, not as the
 // (N, nheads, head_dim) expansion, so no .contiguous() copy is needed.
 // ---------------------------------------------------------------------------
+template <typename T>
+struct Vec16;
+template <>
+struct Vec16<float> {
+  using type = vec_op::FP32Vec16;
+};
+template <>
+struct Vec16<c10::BFloat16> {
+  using type = vec_op::BF16Vec16;
+};
+template <>
+struct Vec16<c10::Half> {
+  using type = vec_op::FP16Vec16;
+};
+
+constexpr int64_t kSSUMaxDstate = 512;
+
+// Parallel over (sequence, head, block of rows_per_task head_dim rows): the
+// rows of a head's state evolve independently, so small batches can still
+// use every thread. Each task walks its sequence's tokens in order.
 template <typename state_t, typename input_t, typename out_t = float>
 inline void selective_state_update_kernel(
     state_t* __restrict__ state_ptr, int64_t stride_state_n,
@@ -122,14 +142,23 @@ inline void selective_state_update_kernel(
     const int32_t* __restrict__ dst_state_batch_indices, int32_t null_block_id,
     const int32_t* __restrict__ num_accepted_tokens,
     const int32_t* __restrict__ cu_seqlens, int64_t N, int64_t nheads,
-    int64_t ngroups, int64_t dim, int64_t dstate, bool dt_softplus) {
-  using state_vec_t = vec_op::vec_t<state_t>;
-  using input_vec_t = vec_op::vec_t<input_t>;
-  constexpr int VEC_ELEM_NUM = 8;
+    int64_t ngroups, int64_t dim, int64_t dstate, bool dt_softplus,
+    int64_t rows_per_task) {
+  using state_vec_t = typename Vec16<state_t>::type;
+  constexpr int64_t VEC_ELEM_NUM = 16;
 
-  int64_t nheads_per_group = nheads / ngroups;
+  const int64_t nheads_per_group = nheads / ngroups;
+  const int64_t row_blocks = (dim + rows_per_task - 1) / rows_per_task;
+  const int64_t num_tasks = N * nheads * row_blocks;
 
-  for (int64_t seq_idx = 0; seq_idx < N; ++seq_idx) {
+#pragma omp parallel for schedule(static)
+  for (int64_t task = 0; task < num_tasks; ++task) {
+    const int64_t seq_idx = task / (nheads * row_blocks);
+    const int64_t h = (task / row_blocks) % nheads;
+    const int64_t d_begin = (task % row_blocks) * rows_per_task;
+    const int64_t d_end = std::min(dim, d_begin + rows_per_task);
+    const int64_t g = h / nheads_per_group;
+
     int64_t bos, seq_len;
     if (cu_seqlens != nullptr) {
       bos = cu_seqlens[seq_idx];
@@ -139,117 +168,102 @@ inline void selective_state_update_kernel(
       seq_len = 1;
     }
 
-    int64_t state_read_idx = (state_batch_indices != nullptr)
-                                 ? state_batch_indices[seq_idx]
-                                 : seq_idx;
+    const int64_t state_read_idx = (state_batch_indices != nullptr)
+                                       ? state_batch_indices[seq_idx]
+                                       : seq_idx;
     if (state_read_idx == null_block_id) continue;
 
-    int64_t state_write_idx = (num_accepted_tokens == nullptr)
-                                  ? ((dst_state_batch_indices != nullptr)
-                                         ? dst_state_batch_indices[seq_idx]
-                                         : state_read_idx)
-                                  : -1;
+    const int64_t state_write_idx =
+        (num_accepted_tokens == nullptr)
+            ? ((dst_state_batch_indices != nullptr)
+                   ? dst_state_batch_indices[seq_idx]
+                   : state_read_idx)
+            : -1;
 
-    state_t* s = state_ptr + state_read_idx * stride_state_n;
+    // This task's rows of the state, and how to copy them to another slot.
+    const int64_t rows_offset = h * stride_state_h + d_begin * stride_state_d;
+    state_t* s_rows = state_ptr + state_read_idx * stride_state_n + rows_offset;
+    const int64_t rows_size = (d_end - d_begin) * stride_state_d;
+    auto copy_rows_to = [&](int64_t slot) {
+      std::memmove(state_ptr + slot * stride_state_n + rows_offset, s_rows,
+                   rows_size * sizeof(state_t));
+    };
+
+    alignas(64) float B_f[kSSUMaxDstate];
+    alignas(64) float C_f[kSSUMaxDstate];
 
     for (int64_t t = 0; t < seq_len; ++t) {
-      int64_t token_idx = bos + t;
-      const input_t* x_tok = x_ptr + token_idx * stride_x_n;
-      // dt: (N, nheads) — one float per head per token
-      const float* dt_tok = dt_ptr + token_idx * stride_dt_n;
-      const input_t* B_tok = B_ptr + token_idx * stride_BC_n;
-      const input_t* C_tok = C_ptr + token_idx * stride_BC_n;
-      out_t* out_tok = out_ptr + token_idx * stride_out_n;
-
-#pragma omp parallel for
-      for (int64_t h = 0; h < nheads; ++h) {
-        int64_t g = h / nheads_per_group;
-        const input_t* x_h = x_tok + h * stride_x_h;
-        const input_t* B_g = B_tok + g * stride_BC_g;
-        const input_t* C_g = C_tok + g * stride_BC_g;
-        out_t* out_h = out_tok + h * stride_out_h;
-        state_t* s_h = s + h * stride_state_h;
-
-        // Read scalars-per-head (A, dt, dt_bias, D) — no per-dim indexing
-        float dt_val = dt_tok[h];
-        if (dt_bias_ptr != nullptr) dt_val += dt_bias_ptr[h];
-        if (dt_softplus) {
-          dt_val = (dt_val <= 20.0f) ? std::log1p(std::exp(dt_val)) : dt_val;
-        }
-        const float A_val = A_ptr[h];  // scalar: same for all dim, dstate
-        const float D_val = (D_ptr != nullptr) ? D_ptr[h] : 0.0f;
-
-        const input_t* z_h =
-            (z_ptr != nullptr) ? z_ptr + token_idx * stride_x_n + h * stride_x_h
+      const int64_t token_idx = bos + t;
+      const input_t* x_h = x_ptr + token_idx * stride_x_n + h * stride_x_h;
+      const input_t* B_g = B_ptr + token_idx * stride_BC_n + g * stride_BC_g;
+      const input_t* C_g = C_ptr + token_idx * stride_BC_n + g * stride_BC_g;
+      out_t* out_h = out_ptr + token_idx * stride_out_n + h * stride_out_h;
+      const input_t* z_h = (z_ptr != nullptr)
+                               ? z_ptr + token_idx * stride_x_n + h * stride_x_h
                                : nullptr;
 
-        vec_op::FP32Vec8 dt_vec(dt_val);
-        // dA = exp(A * dt): A and dt are SCALARS per head, so compute once
-        // and broadcast.  This saves 7 redundant std::exp() calls that
-        // FP32Vec8::exp() would otherwise make on the broadcast vector.
-        const float dA_scalar = std::exp(A_val * dt_val);
-        vec_op::FP32Vec8 dA(dA_scalar);  // broadcast
+      float dt_val = dt_ptr[token_idx * stride_dt_n + h];
+      if (dt_bias_ptr != nullptr) dt_val += dt_bias_ptr[h];
+      if (dt_softplus) {
+        dt_val = (dt_val <= 20.0f) ? std::log1p(std::exp(dt_val)) : dt_val;
+      }
+      // A and dt are scalars per head, so dA is computed once and broadcast.
+      const float dA_scalar = std::exp(A_ptr[h] * dt_val);
+      const vec_op::FP32Vec16 dA(dA_scalar);
+      const float D_val = (D_ptr != nullptr) ? D_ptr[h] : 0.0f;
 
-        for (int64_t d = 0; d < dim; ++d) {
-          float x_val = static_cast<float>(x_h[d]);
+      for (int64_t n = 0; n < dstate; ++n) {
+        B_f[n] = static_cast<float>(B_g[n]);
+        C_f[n] = static_cast<float>(C_g[n]);
+      }
 
-          vec_op::FP32Vec8 out_vec(0.0f);
-          state_t* s_hd = s_h + d * stride_state_d;
-          const input_t* B_g_base = B_g;
-          const input_t* C_g_base = C_g;
+      for (int64_t d = d_begin; d < d_end; ++d) {
+        const float x_val = static_cast<float>(x_h[d]);
+        const vec_op::FP32Vec16 xdt_vec(x_val * dt_val);
+        state_t* s_hd = s_rows + (d - d_begin) * stride_state_d;
 
-          vec_op::FP32Vec8 x_vec(x_val);
-          // dBx = B * x * dt — same dA for all dstate (A is scalar)
-          // s_new = s * dA + B * x * dt
-
-          int64_t n = 0;
-          for (; n <= dstate - VEC_ELEM_NUM; n += VEC_ELEM_NUM) {
-            vec_op::FP32Vec8 B_v((input_vec_t(B_g_base + n)));
-            vec_op::FP32Vec8 C_v((input_vec_t(C_g_base + n)));
-            vec_op::FP32Vec8 s_v((state_vec_t(s_hd + n)));
-
-            vec_op::FP32Vec8 dBx = B_v * x_vec * dt_vec;
-            vec_op::FP32Vec8 s_new = s_v * dA + dBx;
-
-            state_vec_t(s_new).save(s_hd + n);
-            out_vec = out_vec + s_new * C_v;
-          }
-
-          float out_val = out_vec.reduce_sum();
-          for (; n < dstate; ++n) {
-            // Reuse dA_scalar computed once per head — no exp() re-call
-            float dBx = static_cast<float>(B_g[n]) * x_val * dt_val;
-            float s_new = static_cast<float>(s_hd[n]) * dA_scalar + dBx;
-            s_hd[n] = static_cast<state_t>(s_new);
-            out_val += s_new * static_cast<float>(C_g[n]);
-          }
-
-          if (D_ptr != nullptr) out_val += x_val * D_val;
-          if (z_h != nullptr) {
-            float z_val = static_cast<float>(z_h[d]);
-            float sigmoid = (z_val >= 0)
-                                ? 1.0f / (1.0f + std::exp(-z_val))
-                                : std::exp(z_val) / (1.0f + std::exp(z_val));
-            out_val *= z_val * sigmoid;
-          }
-          out_h[d] = static_cast<out_t>(out_val);
+        // s_new = s * dA + B * x * dt;  out = s_new . C
+        vec_op::FP32Vec16 out_vec(0.0f);
+        int64_t n = 0;
+        for (; n + VEC_ELEM_NUM <= dstate; n += VEC_ELEM_NUM) {
+          const vec_op::FP32Vec16 s_v(state_vec_t(s_hd + n));
+          const vec_op::FP32Vec16 s_new =
+              s_v * dA + vec_op::FP32Vec16(B_f + n) * xdt_vec;
+          state_vec_t(s_new).save(s_hd + n);
+          out_vec = out_vec + s_new * vec_op::FP32Vec16(C_f + n);
         }
+        float out_val = out_vec.reduce_sum();
+        for (; n < dstate; ++n) {
+          const float s_new =
+              static_cast<float>(s_hd[n]) * dA_scalar + B_f[n] * x_val * dt_val;
+          s_hd[n] = static_cast<state_t>(s_new);
+          out_val += s_new * C_f[n];
+        }
+
+        out_val += x_val * D_val;
+        if (z_h != nullptr) {
+          const float z_val = static_cast<float>(z_h[d]);
+          const float sigmoid =
+              (z_val >= 0) ? 1.0f / (1.0f + std::exp(-z_val))
+                           : std::exp(z_val) / (1.0f + std::exp(z_val));
+          out_val *= z_val * sigmoid;
+        }
+        out_h[d] = static_cast<out_t>(out_val);
       }
 
       if (num_accepted_tokens != nullptr &&
           dst_state_batch_indices != nullptr) {
-        int64_t token_dst_idx = dst_state_batch_indices[seq_idx * seq_len + t];
+        const int64_t token_dst_idx =
+            dst_state_batch_indices[seq_idx * seq_len + t];
         if (token_dst_idx != null_block_id && token_dst_idx != state_read_idx) {
-          state_t* dst_s = state_ptr + token_dst_idx * stride_state_n;
-          std::memmove(dst_s, s, nheads * stride_state_h * sizeof(state_t));
+          copy_rows_to(token_dst_idx);
         }
       }
     }
 
     if (num_accepted_tokens == nullptr && state_write_idx != null_block_id &&
         state_write_idx != state_read_idx) {
-      state_t* dst_s = state_ptr + state_write_idx * stride_state_n;
-      std::memmove(dst_s, s, nheads * stride_state_h * sizeof(state_t));
+      copy_rows_to(state_write_idx);
     }
   }
 }
