@@ -74,6 +74,13 @@ class ECCPUScheduler:
         self._is_producer: bool = ec_config.is_ec_producer
         self._is_consumer: bool = ec_config.is_ec_consumer
 
+        allowed_peers = ec_config.get_from_extra_config("ec_allowed_peers", [])
+        if not isinstance(allowed_peers, list) or any(
+            not isinstance(peer, str) for peer in allowed_peers
+        ):
+            raise ValueError("ec_allowed_peers must be a list of host:port strings")
+        self._allowed_peers = frozenset(allowed_peers)
+
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
         ec_events_config = vllm_config.ec_events_config
@@ -980,12 +987,21 @@ class ECCPUScheduler:
         it.
 
         Raises:
-            _RemoteUnavailable: The encoding can never fit the whole region.
+            _RemoteUnavailable: The peer is disallowed or the encoding cannot fit.
 
         """
         from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
             ConsumerSession,
         )
+
+        host, port = info.get("peer_host"), info.get("peer_port")
+        if (
+            not isinstance(host, str)
+            or type(port) is not int
+            or not 1 <= port <= 65535
+            or f"{host}:{port}" not in self._allowed_peers
+        ):
+            raise _RemoteUnavailable("the producer is not allowed")
 
         n_blocks = size_bytes // self._region.block_size_bytes
         if n_blocks > self._region.num_blocks:
@@ -993,7 +1009,7 @@ class ECCPUScheduler:
                 f"the encoding needs {n_blocks} blocks but the shared region "
                 f"holds only {self._region.num_blocks}"
             )
-        addr = (info["peer_host"], int(info["peer_port"]))
+        addr = (host, port)
         entry = self._cache.alloc(mm_hash, n_blocks, shape)
         if entry is None:
             logger.debug(
