@@ -1526,7 +1526,7 @@ def test_mamba_n1_p_side_truncation():
     """P-side truncates to N-1 before the scheduler's prefix-cache lookup.
 
     Also verifies idempotency (calling again is a no-op) which is
-    needed for preemption safety via the _p_side_truncated guard,
+    needed for preemption safety via the prefill_truncated guard,
     and that non-Mamba models skip truncation entirely.
     """
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
@@ -1540,7 +1540,7 @@ def test_mamba_n1_p_side_truncation():
     assert req.num_prompt_tokens == original_len - 1
     assert req.max_tokens == 1
     assert req.kv_transfer_params is not None
-    assert req.kv_transfer_params["_p_side_truncated"] is True
+    assert req.prefill_truncated is True
 
     count, is_async = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
 

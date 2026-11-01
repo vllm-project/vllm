@@ -494,8 +494,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
-        del self._req_status[req_id]
         self._events_tracker.on_request_removed(req_id)
+        del self._req_status[req_id]
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
 
