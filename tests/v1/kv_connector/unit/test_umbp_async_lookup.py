@@ -8,6 +8,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
+from vllm.platforms import current_platform
 
 from tests.v1.kv_connector.umbp_test_utils import (
     _kv_cache_config,
@@ -22,7 +23,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
     UMBPStoreConnectorScheduler,
 )
-from vllm.platforms import current_platform
 
 mori_available = importlib.util.find_spec("mori") is not None
 
