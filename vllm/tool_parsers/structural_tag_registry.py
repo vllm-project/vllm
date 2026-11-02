@@ -544,17 +544,17 @@ def get_lfm2_structural_tag(
 ) -> StructuralTag:
     """Build LFM2's native pythonic tool-call block.
 
-    LFM2 calls tools as ``<|tool_call_start|>[name(k=v), ...]<|tool_call_end|>``.
+    LFM2 calls tools as `<|tool_call_start|>[name(k=v), ...]<|tool_call_end|>`.
     The grammar forces the start sentinel and a known name for the first call,
     then leaves the pythonic arguments (and any further calls) free up to the
-    closing ``)]`` and end sentinel, for the lfm2 tool parser to read back. One
-    block can hold several calls, so ``parallel_tool_calls=false`` is enforced
-    after parsing.
+    closing `)]` and end sentinel, for the lfm2 tool parser to read back. One
+    block can hold several calls, so `parallel_tool_calls=false` and a named
+    tool_choice are reduced to the first call after parsing.
 
-    The sentinels are strings, not ``TokenFormat``: request validation compiles
+    The sentinels are strings, not `TokenFormat`: request validation compiles
     the tag without a tokenizer, which cannot resolve token names. The content
-    is ``AnyTextFormat`` because ``AnyTokensFormat`` only matches whole tokens
-    and rejects one that spans the end of ``[name(`` (e.g. ``(x``).
+    is `AnyTextFormat` because `AnyTokensFormat` only matches whole tokens
+    and rejects one that spans the end of `[name(` (e.g. `(x`).
     """
     del builtin_tools, reasoning, token_suffix
 
