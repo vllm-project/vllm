@@ -694,7 +694,7 @@ VOTES = {"connected": 2, "refused": 1, "failed": 0}
         ("connected", "connected", False, "read"),
         ("refused", "connected", False, "fail"),
         ("connected", "refused", False, "fail"),
-        ("failed", "connected", False, "raise"),
+        ("failed", "connected", False, "fail"),
         ("refused", "refused", True, "raise"),
     ],
 )
@@ -702,8 +702,9 @@ def test_read_refusal_fails_the_requests_on_every_tp_rank(
     monkeypatch, here, peer, has_mamba, outcome
 ):
     """A decode instance in READ mode fails the requests from a prefill
-    instance whose layout any TP rank refused, the same way on every rank,
-    and keeps running; any other handshake failure still fails the step."""
+    instance whose handshake any TP rank failed, refusals of its layout
+    included, the same way on every rank, and keeps running; with
+    recurrent state it still fails the step."""
 
     def handshake(*args):
         if here == "refused":
@@ -724,23 +725,27 @@ def test_read_refusal_fails_the_requests_on_every_tp_rank(
     )
     worker._await_reads_issued_this_step = lambda: None  # type: ignore[method-assign]
     worker._pop_done_transfers = set  # type: ignore[method-assign]
+    releases = []
+    worker._send_read_release = lambda transfer_id, host, ports: releases.append(  # type: ignore[method-assign]
+        (transfer_id, host)
+    )
     metadata = MoRIIOConnectorMetadata()
     metadata.reqs_to_recv["req"] = _req_meta("prefill", tp_size=2)
 
     if outcome == "raise":
-        with pytest.raises(HandshakeError, match="failing this step fast"):
+        with pytest.raises(HandshakeError, match="Eager MoRIIO handshake failed"):
             worker.start_load_kv(metadata)
     else:
         worker.start_load_kv(metadata)
     worker._handshake_initiation_executor.shutdown()
 
-    # A refused peer gets a read into no blocks, which only releases its blocks.
-    expected_reads = {"read": [("req", [[5, 6]])], "fail": [("req", [[]])]}
-    assert reads == expected_reads.get(outcome, [])
+    # A failed peer is not read; it is only asked to release its blocks.
+    assert reads == ([("req", [[5, 6]])] if outcome == "read" else [])
+    assert releases == ([("t", "prefill")] if outcome == "fail" else [])
     assert worker.get_block_ids_with_load_errors() == (
         {5, 6} if outcome == "fail" else set()
     )
-    # A refused peer is handshaked again for the next requests.
+    # Only a connected peer is marked as handshaked.
     assert worker._eager_handshaked_engines == (
         {"prefill:0"} if outcome == "read" else set()
     )
