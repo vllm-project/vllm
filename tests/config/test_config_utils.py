@@ -6,6 +6,7 @@ from enum import Enum
 
 import pytest
 
+from vllm import envs
 from vllm.config import (
     CacheConfig,
     FaultToleranceConfig,
@@ -484,6 +485,13 @@ print(hash_factors(envs.compile_factors()))
         "HOME relocation changed the compile-cache env hash - a "
         "location-only derived var is leaking into the key"
     )
+
+
+def test_shm_wait_backend_is_not_a_compile_factor(monkeypatch):
+    # The queue wait policy only changes how processes wait for messages, so
+    # switching it must reuse the same compile cache.
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "stock")
+    assert "VLLM_SHM_WAIT_BACKEND" not in envs.compile_factors()
 
 
 def test_get_attr_docs_rejects_non_class():
