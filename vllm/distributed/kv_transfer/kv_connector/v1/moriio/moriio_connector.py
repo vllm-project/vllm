@@ -1035,6 +1035,21 @@ class MoRIIOConnectorScheduler:
             )
         )
 
+    @staticmethod
+    def _has_prefill_address(request_id: ReqId, params: dict[str, Any]) -> bool:
+        """Whether add_new_req can resolve the prefill peer of a READ."""
+        if params.get("remote_host") and all(
+            params.get(key) is not None
+            for key in ("remote_handshake_port", "remote_notify_port")
+        ):
+            return True
+        try:
+            return (
+                get_peer_zmq_from_request_id(request_id, is_producer=False) is not None
+            )
+        except ValueError:
+            return False
+
     def _release_write_prefill_blocks(self, request_id: ReqId, params: dict[str, Any]):
         transfer_id = params.get("transfer_id")
         if transfer_id is None:
@@ -1844,22 +1859,14 @@ class MoRIIOConnectorScheduler:
                     self.is_producer,
                 )
                 self._release_write_prefill_blocks(request.request_id, params)
-            elif get_peer_zmq_from_request_id(
-                request.request_id, is_producer=False
-            ) is None and not all(
-                params.get(key)
-                for key in (
-                    "remote_host",
-                    "remote_handshake_port",
-                    "remote_notify_port",
-                )
-            ):
-                # E.g. the frontend's cleanup copy of a request whose KV load
-                # failed, under an id without the prefill address. The prefill
-                # instance frees the blocks after its defer_timeout.
+            elif not self._has_prefill_address(request.request_id, params):
+                # E.g. the pre-aborted request the serving layer submits after
+                # rejecting one, under its own request_id. Queueing it would
+                # fail in build_connector_meta and kill the engine; prefill
+                # frees the blocks after its deferred-send timeout instead.
                 logger.warning(
-                    "Cannot release the prefill blocks of request %s: no prefill "
-                    "address in its request id or kv_transfer_params",
+                    "Cannot release READ prefill blocks for request %s: "
+                    "missing remote notify address",
                     request.request_id,
                 )
             else:
