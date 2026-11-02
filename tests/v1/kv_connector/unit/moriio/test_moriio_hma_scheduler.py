@@ -1336,6 +1336,7 @@ def _mixed_precision_read_step(scheduler, local_block_ids):
 def _report_read_result(scheduler, meta, dst_block_ids, read_failed):
     worker = _FakeWorker(
         _has_mamba=False,
+        _single_kv_cache_group=True,
         _recving_local_blocks={"req": dst_block_ids},
         _invalid_block_ids=set(),
         _unzeroed_read_block_ids=meta.unzeroed_read_block_ids,
