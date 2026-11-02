@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import filelock
 import huggingface_hub.constants
@@ -1300,9 +1300,14 @@ def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None
         torch.distributed.destroy_process_group(pg)
 
 
+FastsafetensorsTransfer = Literal["auto", "buffered"]
+
+
 def fastsafetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
+    *,
+    transfer: FastsafetensorsTransfer = "auto",
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files
     using fastsafetensor library.
@@ -1310,7 +1315,16 @@ def fastsafetensors_weights_iterator(
     Uses ParallelLoader for pipelined loading: the producer thread
     prepares metadata for the next shard while the consumer yields
     tensors from the current shard.
+
+    Args:
+        hf_weights_files: The safetensors files to load.
+        use_tqdm_on_load: Whether to show a progress bar.
+        transfer: `"buffered"` never opens the GDS driver. `"auto"` is
+            `"buffered"` when the initialized world has more than one rank,
+            and GPUDirect Storage where the host supports it otherwise.
+
     """
+    from fastsafetensors.copier import GdsFileCopier
     from fastsafetensors.parallel_loader import ParallelLoader
 
     world_size = (
@@ -1322,13 +1336,14 @@ def fastsafetensors_weights_iterator(
     # Use nogds=True for TP > 1 to avoid cuFileDriverOpen() which
     # initializes the GDS DMA subsystem for all visible GPUs, creating
     # unwanted CUDA contexts on every device.
-    nogds = world_size > 1
+    nogds = transfer == "buffered" or world_size > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
+    visible_gpus = current_platform.device_count()
 
     def _make_loader(nogds: bool) -> "ParallelLoader":
-        return ParallelLoader(
+        pl = ParallelLoader(
             pg=pg,
             hf_weights_files=hf_weights_files,
             queue_size=queue_size,
@@ -1336,6 +1351,30 @@ def fastsafetensors_weights_iterator(
             device=str(device),
             nogds=nogds,
         )
+        # fastsafetensors may pick another copier than requested, e.g. when
+        # /dev/nvidia-fs0 is missing; only its GDS copier opens the GDS driver
+        # (cuFile, or hipFile on ROCm).
+        copier = pl.loader.copier_class
+        gds_driver = issubclass(copier, GdsFileCopier)
+        logger.info_once(
+            "fastsafetensors used %s transfer (requested %s, selected %s; "
+            "world size %d, visible GPUs %d; copier %s)",
+            "gds" if gds_driver else "buffered",
+            transfer,
+            "buffered" if nogds else "gds",
+            world_size,
+            visible_gpus,
+            copier.__name__,
+        )
+        if gds_driver and visible_gpus > 1:
+            logger.warning_once(
+                "fastsafetensors opened the GDS driver in a single-rank process "
+                "that sees %d GPUs, which can create a context on each of them. "
+                "Limit the visible GPUs to the load GPU or set "
+                "fastsafetensors_transfer to 'buffered' to avoid this.",
+                visible_gpus,
+            )
+        return pl
 
     # GDS can fail either at construction or lazily inside the producer
     # thread during iteration (e.g. cuFileHandleRegister returning

@@ -7,7 +7,7 @@ import glob
 import os
 import time
 from collections.abc import Callable, Generator, Iterable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, get_args
 
 import torch
 from torch import nn
@@ -25,6 +25,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_local_expert_ids,
 )
 from vllm.model_executor.model_loader.weight_utils import (
+    FastsafetensorsTransfer,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
@@ -108,6 +109,7 @@ class DefaultModelLoader(BaseModelLoader):
             "enable_multithread_load",
             "num_threads",
             "enable_weights_track",
+            "fastsafetensors_transfer",
         }
         unexpected_keys = set(extra_config.keys()) - allowed_keys
 
@@ -117,6 +119,18 @@ class DefaultModelLoader(BaseModelLoader):
                 f"{load_config.load_format}: "
                 f"{unexpected_keys}"
             )
+
+        if "fastsafetensors_transfer" in extra_config:
+            if load_config.load_format != "fastsafetensors":
+                raise ValueError(
+                    "fastsafetensors_transfer requires load_format=fastsafetensors"
+                )
+            transfer = extra_config["fastsafetensors_transfer"]
+            modes = get_args(FastsafetensorsTransfer)
+            if transfer not in modes:
+                raise ValueError(
+                    f"fastsafetensors_transfer must be one of {modes}, got {transfer!r}"
+                )
 
         enable_multithread_load = extra_config.get("enable_multithread_load", False)
         if not isinstance(enable_multithread_load, bool):
@@ -349,6 +363,7 @@ class DefaultModelLoader(BaseModelLoader):
                 weights_iterator = fastsafetensors_weights_iterator(
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
+                    transfer=extra_config.get("fastsafetensors_transfer", "auto"),
                 )
             elif self.load_config.load_format == "instanttensor":
                 vllm_config = get_current_vllm_config_or_none()
