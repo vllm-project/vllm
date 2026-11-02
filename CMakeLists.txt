@@ -135,6 +135,30 @@ else()
 endif()
 
 #
+# Linux shared-memory queue control (CPU C11, no Torch/CUDA link dependency):
+# the binding of NIQL's ring (csrc/niql, vendored from a pinned NIQL snapshot;
+# see csrc/niql/NIQL_VERSION). Keep this above the device-specific branches for
+# CPU-only builds too.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|aarch64|arm64)$")
+  enable_language(C)
+  define_extension_target(
+    _shm_wait
+    DESTINATION vllm
+    LANGUAGE C
+    SOURCES csrc/shm_wait.c
+            csrc/niql/src/niql_lib.c
+            csrc/niql/src/niql_os.c
+            csrc/niql/src/niql_ring.c
+    INCLUDE_DIRECTORIES csrc/niql/include
+    NO_TORCH
+    USE_SABI 3.11
+    WITH_SOABI)
+  set_target_properties(_shm_wait PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_VISIBILITY_PRESET hidden)
+  target_compile_definitions(_shm_wait PRIVATE NIQL_STATS=1 NIQL_STATS_TIME=0)
+endif()
+
 # spinloop extension (pure CXX; must stay above the non-CUDA device branch so
 # CPU builds define the target before the early return)
 # This extension requires SABI 3.11 since it relies on Py_buffer support.
