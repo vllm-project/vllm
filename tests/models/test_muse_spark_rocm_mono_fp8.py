@@ -110,6 +110,8 @@ class Rank:
         self.stream_in = rn(S, HID, dtype=torch.float32)
         self.part_in = rn(S, DM, scale=0.5)  # HM's output, HB's input
         self.kv_cache = torch.zeros(64, 16 // W, 16, 128, dtype=torch.bfloat16)
+        # k / v scale pointers of the launch signature; the bf16 cache ignores them
+        self.kv_scales = torch.ones(2, dtype=torch.float32, device=dev)
         self.kv_cache = self.kv_cache.to(dev)
         self.slots = (torch.arange(S, device=dev) * 3 + 5).to(torch.int64)
         self.pos = (torch.arange(S, device=dev) + 1000).to(torch.int64)
@@ -180,6 +182,7 @@ class Rank:
             self.slots.data_ptr(),
             self.cos_sin.data_ptr(),
             self.pos.data_ptr(),
+            *(self.kv_scales.data_ptr() + 4 * i for i in range(2)),
         )
         common = (
             self.scratch.data_ptr(),
