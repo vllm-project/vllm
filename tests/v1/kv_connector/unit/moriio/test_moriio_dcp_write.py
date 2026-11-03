@@ -547,6 +547,7 @@ def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:
     worker.load_ready_flag = {}
     worker._ready_requests = queue.Queue()
     worker._invalid_block_ids = set()
+    worker._failed_sync_recving = set()
     worker.tp_group = SimpleNamespace(cpu_group=None)
     worker.shutdown = lambda: None  # type: ignore[method-assign]
     return worker
@@ -697,7 +698,7 @@ VOTES = {"connected": 2, "refused": 1, "failed": 0}
         ("refused", "connected", False, "fail"),
         ("connected", "refused", False, "fail"),
         ("failed", "connected", False, "fail"),
-        ("refused", "refused", True, "raise"),
+        ("refused", "refused", True, "recover"),
     ],
 )
 def test_read_refusal_fails_the_requests_on_every_tp_rank(
@@ -743,7 +744,8 @@ def test_read_refusal_fails_the_requests_on_every_tp_rank(
 
     # A failed peer is not read; it is only asked to release its blocks.
     assert reads == ([("req", [[5, 6]])] if outcome == "read" else [])
-    assert releases == ([("t", "prefill")] if outcome == "fail" else [])
+    assert releases == ([("t", "prefill")] if outcome in ("fail", "recover") else [])
+    assert worker._failed_sync_recving == ({"req"} if outcome == "recover" else set())
     assert worker.get_block_ids_with_load_errors() == (
         {5, 6} if outcome == "fail" else set()
     )

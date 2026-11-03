@@ -101,6 +101,9 @@ class KVConnectorTransferResults:
     """Producer KV checksums of loads, reported once on receipt (before or
     with the load's `finished_recving`), by connectors that carry them in
     their own messages (see `SchedulerOutput.kv_checksums_to_send`)."""
+    # Requests whose synchronous load (load_kv_async=False) failed this step:
+    # the forward pass ran on incomplete KV.
+    failed_sync_recving: set[str] = field(default_factory=set)
 
 
 class SupportsHMA(ABC):
