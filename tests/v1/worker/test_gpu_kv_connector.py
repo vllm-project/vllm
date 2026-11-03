@@ -315,7 +315,7 @@ def test_sync_load_failures_stay_with_their_step(monkeypatch: pytest.MonkeyPatch
     nor anything collected after them."""
     connector = _polling_connector(
         monkeypatch,
-        KVConnectorTransferResults(),
+        KVConnectorTransferResults(failed_sync_recving={"sync"}),
         KVConnectorTransferResults(finished_recving={"async"}),
     )
     backend = connector.kv_connector
@@ -338,6 +338,7 @@ def test_sync_load_failures_stay_with_their_step(monkeypatch: pytest.MonkeyPatch
     output = _empty_output()
     take(output)
     assert output.kv_connector_output.invalid_block_ids == {7}
+    assert output.kv_connector_output.failed_sync_recving == {"sync"}
     assert output.kv_connector_output.finished_recving == {"async"}
 
 
