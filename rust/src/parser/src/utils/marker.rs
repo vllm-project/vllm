@@ -28,7 +28,7 @@ use std::ops::Range;
 
 use auto_impl::auto_impl;
 use educe::Educe;
-use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
+use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution, Tokenizer};
 use winnow::Parser;
 use winnow::error::{ContextError, ErrMode, ModalResult};
 use winnow::stream::{
@@ -293,6 +293,16 @@ impl Marker {
     /// A marker beginning with the marker token `token`.
     pub fn token(token: &MarkerToken) -> Self {
         Self::text(String::new()).then_token(token)
+    }
+
+    /// The marker of the token `tokenizer` spells `text`, or `None` when it
+    /// has no such token.
+    pub fn token_in(tokenizer: &dyn Tokenizer, text: &str) -> Option<Self> {
+        let id = tokenizer.token_to_id(text)?;
+        Some(Self::token(&MarkerToken {
+            text: text.to_string(),
+            id,
+        }))
     }
 
     /// Append ordinary text, matched by spelling.

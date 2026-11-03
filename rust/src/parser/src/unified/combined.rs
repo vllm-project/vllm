@@ -180,10 +180,10 @@ mod tests {
         full_format_from_builder_for_test,
     };
     use crate::reasoning::{
-        DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser, Glm45ReasoningParser,
-        Glm47ReasoningParser, KimiK2ReasoningParser, MiniMaxM2ReasoningParser,
-        NemotronV3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta, ReasoningParser,
-        ReasoningParserContext, Step3ReasoningParser,
+        DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser, DeepSeekV4ReasoningParser,
+        Glm45ReasoningParser, Glm47ReasoningParser, KimiK2ReasoningParser,
+        MiniMaxM2ReasoningParser, NemotronV3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta,
+        ReasoningParser, ReasoningParserContext, Step3ReasoningParser,
     };
     use crate::tool::{
         DeepSeekV3ToolParser, DeepSeekV4ToolParser, DeepSeekV31ToolParser, DeepSeekV32ToolParser,
@@ -197,6 +197,7 @@ mod tests {
             .with_regular_token("<think>", 256)
             .with_regular_token("</think>", 257)
             .with_regular_token("｜DSML｜", 258)
+            .with_regular_token("<tool_call>", 259)
     }
 
     fn test_tools() -> Vec<Tool> {
@@ -527,6 +528,48 @@ mod tests {
     }
 
     #[test]
+    fn combined_parser_emits_tool_calls_opened_inside_reasoning() {
+        let reasoning = Glm47ReasoningParser::create(ReasoningParserContext {
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let tool = Glm47MoeToolParser::create(ToolParserContext {
+            tools: &test_tools(),
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let mut parser = CombinedParser::new(Some(reasoning), Some(tool));
+        // The prompt opens reasoning; the model starts a call without `</think>`.
+        parser.initialize(&[256]).unwrap();
+
+        let output = collect(
+            &mut parser,
+            &[
+                "reason",
+                "<tool_call>get_weather<arg_key>location</arg_key>",
+                "<arg_value>Paris</arg_value></tool_call>",
+            ],
+        );
+
+        let mut reasoning = String::new();
+        let mut name = None;
+        let mut arguments = String::new();
+        for event in output.events {
+            match event {
+                UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
+                UnifiedParserEvent::ToolCall(call) => {
+                    name = name.or(call.name);
+                    arguments.push_str(&call.arguments);
+                }
+                UnifiedParserEvent::Text(text) => panic!("unexpected text {text:?}"),
+            }
+        }
+        assert_eq!(reasoning, "reason");
+        assert_eq!(name.as_deref(), Some("get_weather"));
+        assert_eq!(arguments, r#"{"location": "Paris"}"#);
+    }
+
+    #[test]
     fn combined_parser_preserves_tool_output_on_parse_error() {
         let mut parser = CombinedParser::new(None, Some(Box::new(PartialThenErrorToolParser)));
         let mut output = UnifiedParserOutput::default();
@@ -578,7 +621,7 @@ mod tests {
         );
         assert_builder_parity(
             "deepseek-v4",
-            DeepSeekV3ReasoningParser::create,
+            DeepSeekV4ReasoningParser::create,
             DeepSeekV4ToolParser::create,
         );
         assert_builder_parity(
