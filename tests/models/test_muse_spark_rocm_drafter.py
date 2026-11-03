@@ -356,7 +356,7 @@ class DraftStep:
 
 
 _DRAFT_PARAMS = "x_in out wtab dtab pos slot_tab scratch epoch health rank"
-_DESC_WORDS = 10
+_DESC_WORDS = 12
 
 
 class _StockDraftKernel:
