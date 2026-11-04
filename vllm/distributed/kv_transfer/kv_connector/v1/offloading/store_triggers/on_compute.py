@@ -104,7 +104,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._forget_drain(req_id)
 
     @override
-    def reset(self) -> None:
+    def reset(self, req_states: Mapping[ReqId, RequestOffloadState]) -> None:
         # Active requests store again from chunk 0.
         self._next_stored_chunk_idxs.clear()
         self._draining.clear()
