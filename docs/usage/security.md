@@ -285,6 +285,7 @@ These endpoints are **only available when the environment variable `VLLM_SERVER_
 - `/sleep` - Put engine to sleep (causes denial of service)
 - `/wake_up` - Wake engine from sleep
 - `/is_sleeping` - Check if engine is sleeping
+- `/set_log_level` - Change the `vllm` logger level (or a module logger) in the API process, every EngineCore, and every worker
 - `/collective_rpc` - Execute arbitrary RPC methods on the engine (extremely dangerous)
 - `/pause` - Pause generation (causes denial of service)
 - `/resume` - Resume generation

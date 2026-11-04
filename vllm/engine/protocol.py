@@ -221,6 +221,12 @@ class EngineClient(ABC):
         """Check whether the engine is sleeping."""
         ...
 
+    async def set_log_level(
+        self, level: str | int, logger_name: str | None = None
+    ) -> dict[str, str]:
+        """Set a logger level in this process and every EngineCore / worker."""
+        raise NotImplementedError
+
     @abstractmethod
     async def checkpoint_prepare(self, mode: "PauseMode" = "wait") -> str | None:
         """Drain with `mode`, then release what a checkpoint must not contain.
