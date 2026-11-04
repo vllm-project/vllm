@@ -150,6 +150,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `async_init` | no | `false` | single-tier | Pre-fault and pin the CPU buffer in the background; the engine serves without offloading until every worker is ready. CUDA and XPU only. |
 | `async_init_pin_pace` | no | `2.0` | single-tier | Pause after each background pin call, as a multiple of its duration. |
 | `store_sync_mode` | no | `blocking` | both | When a store copy may start, relative to the step that wrote its data. `lag` releases the copy once the engine has queued enough later steps that the writing step is known to be done. `blocking` makes every copy wait for the compute stream's current position. A model whose runner writes a block before a store copy reads it needs `blocking`: it zeroes a new block when the KV cache needs zeroing, and it copies a block on a prefix-cache hit that ends inside it. Any other mode is rejected at startup for such a model. |
+| `store_mode` | no | `eager` | single-tier | When blocks are offloaded. `eager` offloads each block when it is computed. `lazy` offloads a block only when the GPU gives the block to a new request. `lazy` is rejected with `store_threshold` ≥ 2, with `self_describing_kv_events: true`, and for multi-tier. |
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |
 | `tier_poll_interval_s` | no | `0.001` | multi-tier | Pause between tier-poll rounds for tiers that must be serviced between engine steps (currently `p2p`). See [Threading model](#threading-model). Set to `0` to disable the thread and service those tiers once per engine step instead. |
 | `offload_prompt_only` | no | `true` | both | If `true`, only prompt (prefill) blocks are offloaded; decode blocks are skipped. |
@@ -251,6 +252,10 @@ Custom policies must implement `insert(self, key, chunk, req_context)`. The requ
 context provides each key's token position through `get_offload_key_position(key)`
 so a policy can establish prefix ordering during insertion. Policies that do not
 use request-specific insertion ordering can accept and ignore `req_context`.
+
+With `store_mode: lazy`, `req_context` is `None` in `insert` and `on_store_miss`. A lazy
+store happens when the GPU gives a block away, often after its request finished, so no
+request owns it. A policy that reads `req_context` must check for `None` first.
 
 Custom policies must also implement `on_request_finished`, which receives the
 request's keys per KV cache group in head-to-tail order and applies the request's
