@@ -90,7 +90,12 @@ class ARCCachePolicy(CachePolicy):
             self._running_by_request[req_context.req_id] = state
         return state
 
-    def _track_running(self, key: OffloadKey, req_context: ReqContext) -> None:
+    def _track_running(
+        self, key: OffloadKey, req_context: ReqContext | None
+    ) -> None:
+        # A request-free store has no running position.
+        if req_context is None:
+            return
         position = req_context.get_offload_key_position(key)
         if position is None:
             return
@@ -114,7 +119,7 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext | None
     ) -> None:
         self.t1[key] = chunk
         self.b1.pop(key, None)
@@ -154,7 +159,7 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def on_store_miss(
-        self, keys: Iterable[OffloadKey], req_context: ReqContext
+        self, keys: Iterable[OffloadKey], req_context: ReqContext | None
     ) -> None:
         for key in reversed(list(keys)):
             self._adapt_to_ghost_hit(key)

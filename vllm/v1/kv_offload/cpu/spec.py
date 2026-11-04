@@ -268,7 +268,9 @@ class CPUOffloadingSpec(OffloadingSpec):
     def get_manager(self) -> OffloadingManager:
         if not self._manager:
             self._manager = CPUOffloadingManager(
-                num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
+                num_chunks=self.num_chunks,
+                store_mode=self.store_mode,
+                **self._cpu_manager_kwargs(),
             )
         return self._manager
 
