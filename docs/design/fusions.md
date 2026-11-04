@@ -29,6 +29,7 @@ or just on the low or high end.
 | [SiLU+Mul + Quant](#silumul--quantization-fuse_act_quant)                      | `fuse_act_quant`             | SiLU+Mul activation → FP8/FP4 quant            | O1 (conditional)               | 1-4%               | No        | Always       |
 | [RMSNorm + Padding](#rmsnorm--padding-fuse_act_padding)                        | `fuse_act_padding`           | Residual add + RMSNorm → padding               | O1 (ROCm/AITER only)           | TBD                | No        | Always       |
 | [MLA Dual RMSNorm](#mla-dual-rmsnorm-fuse_mla_dual_rms_norm)                   | `fuse_mla_dual_rms_norm`     | Paired Q + KV RMSNorm (+ FP8 quant) → 1 kernel | O1 (ROCm/AITER only)           | 1-2%               | No        | Always       |
+| [Gate/Up Linear + SiLU+Mul](#gateup-linear--silumul-fuse_zentorch_gated_act)   | `fuse_zentorch_gated_act`    | zentorch gate/up linear → SiLU+Mul             | O1 (AMD Zen CPU only)          | ~1%                | No        | Always       |
 
 ## Support Matrix
 
@@ -334,6 +335,21 @@ q_fp8, q_scale, kv_normed = fused_mla_dual_rms_norm_per_token_quant(
 - Pass: [`vllm/compilation/passes/fusion/rocm_aiter_fusion.py`](https://github.com/vllm-project/vllm/blob/main/vllm/compilation/passes/fusion/rocm_aiter_fusion.py) (`MLADualRMSNormFusionPass`, `MLADualRMSPerTokenQuantPattern`)
 - Custom op: [`vllm/_aiter_ops.py`](https://github.com/vllm-project/vllm/blob/main/vllm/_aiter_ops.py) (`fused_mla_dual_rms_norm`, `fused_mla_dual_rms_norm_per_token_quant`)
 - AITER kernels: [`fused_qk_rmsnorm`](https://github.com/ROCm/aiter/pull/2442), `fused_qk_rmsnorm_per_token_quant`
+
+### Gate/Up Linear + SiLU+Mul (`fuse_zentorch_gated_act`)
+
+!!! info
+    AMD Zen CPU only. Requires a zentorch build that provides `zentorch_linear_gated_act`.
+
+**What it fuses.** Fuses the bias-free gate/up projection of an MLP (bf16, DA8W8 or DA8W4)
+with the SiLU+Mul that follows it into one `zentorch_linear_gated_act` call, which applies
+the activation in the GEMM epilogue and writes only the `[M, I]` output instead of the
+`[M, 2I]` gate/up tensor. Requires 2-D bf16 activations. Enabled by default in O1 and above.
+
+**Code locations.**
+
+- Pass: [`vllm/compilation/passes/fusion/zentorch_gated_act_fusion.py`](https://github.com/vllm-project/vllm/blob/main/vllm/compilation/passes/fusion/zentorch_gated_act_fusion.py) (`ZentorchGatedActFusionPass`, `ZenCpuPostGradPass`)
+- Installation: [`vllm/platforms/zen_cpu.py`](https://github.com/vllm-project/vllm/blob/main/vllm/platforms/zen_cpu.py) (`ZenCpuPlatform.check_and_update_config`)
 
 ## See Also
 
