@@ -224,6 +224,11 @@ class EngineCoreClient(ABC):
     ) -> None:
         raise NotImplementedError
 
+    def set_log_level(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        raise NotImplementedError
+
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         raise NotImplementedError
 
@@ -338,6 +343,11 @@ class EngineCoreClient(ABC):
     async def sleep_async(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ) -> None:
+        raise NotImplementedError
+
+    async def set_log_level_async(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
         raise NotImplementedError
 
     async def release_kv_cache_memory_async(self, reset_connector: bool = True) -> None:
@@ -486,6 +496,16 @@ class InprocClient(EngineCoreClient):
             raise ValueError("'wait' pause mode is not supported in inproc-engine mode")
         result = self.engine_core.sleep(level, mode, reset_connector)
         assert result is None
+
+    def set_log_level(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        return [self.engine_core.set_log_level(level, logger_name)]
+
+    async def set_log_level_async(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        return self.set_log_level(level, logger_name)
 
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         self.engine_core.release_kv_cache_memory(reset_connector)
@@ -1155,6 +1175,12 @@ class SyncMPClient(MPClient):
     ) -> None:
         self.call_utility("sleep", level, mode, reset_connector)
 
+    def set_log_level(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        # Sync client manages a single EngineCore.
+        return [self.call_utility("set_log_level", level, logger_name)]
+
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         self.call_utility("release_kv_cache_memory", reset_connector)
 
@@ -1439,6 +1465,12 @@ class AsyncMPClient(MPClient):
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ) -> None:
         await self.call_utility_async("sleep", level, mode, reset_connector)
+
+    async def set_log_level_async(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        # Every EngineCore must apply: use all-engines utility like wake_up.
+        return await self.call_utility_all_async("set_log_level", level, logger_name)
 
     async def release_kv_cache_memory_async(self, reset_connector: bool = True) -> None:
         await self.call_utility_async("release_kv_cache_memory", reset_connector)
