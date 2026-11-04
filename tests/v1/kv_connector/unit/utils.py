@@ -74,6 +74,7 @@ def create_mock_connector() -> Mock:
     connector.get_external_cache_hit_sources.side_effect = lambda request, num_tokens: (
         {CacheHitSource.EXTERNAL_UNSPECIFIED: num_tokens} if num_tokens else {}
     )
+    connector.get_num_finished_retained_tokens.return_value = 0
     return connector
 
 
@@ -628,6 +629,7 @@ def make_nixl_scheduler(
     sched._has_mamba = has_mamba
     sched._bounded_replay = bounded_replay
     sched._mamba_checkpoint_backoff = False
+    sched._has_sliding_window = False
     sched._kv_cache_manager = SimpleNamespace(
         get_state_checkpoint_tokens=lambda num_tokens: 0
     )
@@ -709,6 +711,7 @@ def make_nixl_push_scheduler(
     sched._has_mamba = has_mamba
     sched._bounded_replay = False
     sched._mamba_checkpoint_backoff = False
+    sched._has_sliding_window = False
     sched._kv_cache_manager = SimpleNamespace(
         get_state_checkpoint_tokens=lambda num_tokens: 0
     )

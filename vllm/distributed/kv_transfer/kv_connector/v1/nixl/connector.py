@@ -261,6 +261,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.request_finished(request, block_ids)
 
+    def get_num_finished_retained_tokens(self, request: "Request") -> int:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_num_finished_retained_tokens(request)
+
     def set_xfer_handshake_metadata_pp_aware(
         self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
     ) -> None:
