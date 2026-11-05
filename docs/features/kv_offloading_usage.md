@@ -248,6 +248,15 @@ Request-level tiers such as P2P can receive these hits. The filesystem tier
 only receives newly computed chunks. This behavior is automatic and requires
 no additional setting.
 
+Self-describing `BlockStored.extra_keys` contains one entry per announced hash,
+using the GPU event format: LoRA names, multimodal identifiers and relative
+offsets, the cache salt on the first block, and prompt-embedding digests.
+These fields remain available when an asynchronous store completes after its
+request is released. Recurrent checkpoints carry only the final block's extra
+keys. Placeholder events have no token, parent-chain, or namespace metadata;
+consumers that need salted namespaces must enable `self_describing_kv_events`
+and ignore placeholder stores (including unsupported windowed groups).
+
 ## Canonical Layout
 
 By default, each worker copies its own GPU page to the CPU tier unchanged, so an offloaded block is stored in whatever form that worker happens to hold it.
