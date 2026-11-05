@@ -946,6 +946,7 @@ steps:
   commands:
   - pytest -v -s tests/reasoning
   - pytest -v -s tests/renderers
+  - pytest -v -s tests/tokenizers_/test_deepseek_v41.py
 
 - label: ":computer: (CPU) Tool Parsers"
   key: cpu-tool-parsers
