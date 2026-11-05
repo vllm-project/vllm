@@ -56,7 +56,7 @@ def _unmask_prompt_token(token, all_token_ids_row_ptr, position, prompt_len):
     return tl.where(in_prompt, prompt_token, token)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["key_0", "key_1"])
 def _repeated_context_mask_kernel(
     output_ptr,
     all_token_ids_ptr,
@@ -598,6 +598,8 @@ def _philox_context_state(
     key_1,
     CONTEXT_WIDTH: tl.constexpr,
 ):
+    key_0 = key_0.to(tl.uint32)
+    key_1 = key_1.to(tl.uint32)
     state_0 = tl.full((), _CONTEXT_DOMAIN, tl.uint32)
     state_1 = tl.full((), CONTEXT_WIDTH, tl.uint32)
     state_2 = tl.full((), 0, tl.uint32)
@@ -635,7 +637,7 @@ def _context_words(key: int, contexts: torch.Tensor) -> torch.Tensor:
     return state_0.to(torch.int32)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["key_0", "key_1"])
 def _append_uncommitted_contexts_kernel(
     ring_ptr,
     ring_stride,
@@ -1051,7 +1053,7 @@ def philox_gumbel_sample(
     return local_argmax.gather(dim=-1, index=max_block_index).view(-1)
 
 
-@triton.jit(do_not_specialize=["step"])
+@triton.jit(do_not_specialize=["step", "key_0", "key_1"])
 def _draft_step_kernel(
     sampled_ptr,
     sampled_stride,
