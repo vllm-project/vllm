@@ -14,7 +14,7 @@ import vllm.v1.worker.workspace as workspace
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.ubatch_utils import merge_ubatch_outputs
+from vllm.v1.worker.gpu.ubatch_runner import merge_ubatch_outputs
 
 
 def test_merge_tensors_concatenates_along_tokens():
