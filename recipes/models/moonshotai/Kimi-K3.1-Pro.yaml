@@ -30,8 +30,7 @@ model:
   # that doesn't exist.
   min_vllm_version: "0.35.0"
   platform_builds:
-    810e: { base_version: "0.32.0", build_type: custom }
-    m890: { base_version: "0.32.0", build_type: custom }
+    zhenwu: "0.32.0"
   nightly_required: true
   # NVIDIA's is the day-0 CUDA 13 (cu130) build only. AMD's is the ROCm 10.0
   # 020490a build (the amd_kernels bridge, vllm-project/vllm#69172), the one the
