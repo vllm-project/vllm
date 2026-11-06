@@ -3,6 +3,7 @@
 """Request-time validation of structured output requests."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from transformers import MistralCommonBackend, TokenizersBackend
@@ -16,7 +17,7 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
 )
 from vllm.tokenizers import mistral as mistral_tokenizers
-from vllm.v1.structured_output import backend_guidance
+from vllm.v1.structured_output import StructuredOutputManager, backend_guidance
 from vllm.v1.structured_output.backend_outlines import (
     validate_structured_output_request_outlines,
 )
@@ -434,3 +435,25 @@ class TestValidateStructuredOutputs:
                 )
             params = self._validate_guidance(self._make_tokenizer(tokenizer_id))
             assert params.structured_outputs._backend == "guidance"
+
+        def test_engine_rejects_unsupported_tokenizer(self):
+            # The Rust frontend does not validate the tokenizer, so the
+            # engine's grammar_init must return the same validation error.
+            manager = object.__new__(StructuredOutputManager)
+            manager.backends = {}
+            manager.vllm_config = SimpleNamespace(
+                model_config=SimpleNamespace(get_vocab_size=lambda: 128),
+                structured_outputs_config=StructuredOutputsConfig(backend="guidance"),
+            )
+            manager.tokenizer = self._StubSlowTokenizer()
+            request = SimpleNamespace(
+                request_id="req-guidance",
+                sampling_params=SimpleNamespace(
+                    structured_outputs=SimpleNamespace(_backend="guidance"),
+                ),
+                structured_output_request=SimpleNamespace(),
+            )
+
+            with pytest.raises(VLLMValidationError, match="only supports fast"):
+                manager.grammar_init(request)
+            assert not manager.backends
