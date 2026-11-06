@@ -738,56 +738,16 @@ def test_init_warmup_forward_is_exact_on_grid_inputs(
     distributed_run(_init_warmup_forward, world_size, geometry, backend)
 
 
-def _check_sm107_forward_is_exact(
-    adapter: FlashInferMoeEp,
-    geometry: Geometry,
-    rank: int,
-    num_local_experts: int,
-    device: torch.device,
-    h_signal: float,
-) -> None:
-    """Warm up, compare one forward bit for bit, check the EPLB views, and
-    destroy the adapter."""
-    try:
-        adapter.warmup()
-
-        topk_ids, topk_weights = _routing(geometry, rank, device)
-        output = adapter(_hidden_states(geometry, device), topk_ids, topk_weights)
-        torch.accelerator.synchronize()
-
-        expected = _expected_output(
-            geometry, topk_ids, topk_weights, h_signal, _sm107_expert_scale
-        )
-        assert output.dtype == expected.dtype and output.shape == expected.shape
-        assert torch.equal(output, expected), (
-            f"rank {rank}: max abs diff "
-            f"{(output.float() - expected.float()).abs().max().item()}"
-        )
-
-        _check_expert_views_alias_kernel_memory(
-            adapter,
-            geometry,
-            rank,
-            num_local_experts,
-            device,
-            h_signal=h_signal,
-            expert_scale=_sm107_expert_scale,
-        )
-    finally:
-        adapter.destroy()
-
-
-def _sm107_nvfp4_init_warmup_forward(
-    env: dict[str, str],
-    world_size: int,
-    geometry: Geometry,
-    routing_method: RoutingMethodType,
-) -> None:
+def _decode_workspace_forward(env: dict[str, str], world_size: int) -> None:
     set_env_vars_and_device(env)
+    geometry = Geometry("qwen3.8-flash-next", 2560, 640, 512, 10)
+    backend = FLASHINFER_MOE_EP_CUTEDSL
     vllm_config = VllmConfig()
     vllm_config.parallel_config.data_parallel_size = world_size
     vllm_config.parallel_config.enable_expert_parallel = True
-    vllm_config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+    vllm_config.kernel_config.moe_backend = backend
+    decode_tokens = NUM_TOKENS_PER_RANK // 2
+    vllm_config.scheduler_config.max_num_seqs = decode_tokens
 
     with set_current_vllm_config(vllm_config):
         ensure_model_parallel_initialized(
@@ -795,235 +755,50 @@ def _sm107_nvfp4_init_warmup_forward(
         )
         rank = torch.distributed.get_rank()
         device = torch.device(f"cuda:{rank}")
-        moe = _moe_config(
-            vllm_config,
-            geometry,
-            world_size,
-            device,
-            FLASHINFER_MOE_EP_CUTEDSL,
-            routing_method,
-        )
-        supported, reason = FlashInferMoeEpExperts.is_supported_config(
-            FlashInferMoeEpExperts,
-            moe,
-            kNvfp4Static,
-            kNvfp4Dynamic,
-            mk.FusedMoEActivationFormat.Standard,
-        )
-        assert supported, reason
-
-        num_local_experts = moe.num_local_experts
-        weights, g1, g2 = _local_expert_nvfp4_weights(
-            geometry, rank, num_local_experts, device
-        )
-        g1_orig, g2_orig = g1.clone(), g2.clone()
-        # Ranks disagree on the activation scales; the EP maximum wins.
-        epilogue = sm107_nvfp4_epilogue(
-            FlashInferMoeEpEpilogue(fc1_alpha=g1, fc2_alpha=g2),
-            torch.full((num_local_experts, 2), 2.0 ** -(3 + rank % 2), device=device),
-            torch.full((num_local_experts,), 2.0 ** -(4 + rank % 2), device=device),
-        )
-        assert epilogue.fc1_alpha is not None and epilogue.fc2_alpha is not None
-        assert epilogue.fc1_norm_const is not None
-        assert epilogue.fc1_alpha.data_ptr() == g1.data_ptr()
-        assert epilogue.fc2_alpha.data_ptr() == g2.data_ptr()
-        # Without the EP reduce only odd ranks fail; fail all ranks together.
-        reduced = torch.tensor(
-            float(
-                epilogue.input_norm_const == 8.0
-                and torch.equal(g1, g1_orig / 8)
-                and torch.equal(g2, g2_orig / 16)
-                and torch.equal(epilogue.fc1_norm_const, torch.full_like(g2, 16.0))
-            ),
-            device=device,
-        )
-        torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.MIN)
-        assert reduced.item() == 1.0, (
-            f"EP reduce of the activation scales failed on some rank; rank {rank} "
-            f"has input_norm_const={epilogue.input_norm_const}"
-        )
-
+        moe = _moe_config(vllm_config, geometry, world_size, device, backend)
         adapter = FlashInferMoeEp(
             moe,
-            weights,
-            epilogue,
+            _local_expert_weights(geometry, rank, moe.num_local_experts, device),
             apply_topk_in_fc1=apply_topk_in_fc1(moe),
-            weight_format="nvfp4",
         )
-        _check_sm107_forward_is_exact(
-            adapter, geometry, rank, num_local_experts, device, SM107_H_SIGNAL
-        )
+        try:
+            adapter.warmup()
+            topk_ids, topk_weights = _routing(geometry, rank, device)
+            hidden_states = _hidden_states(geometry, device)
+            expected = _expected_output(geometry, topk_ids, topk_weights)
+            # Fewer tokens than max_num_seqs take the decode workspace.
+            for num_tokens in (NUM_TOKENS_PER_RANK, decode_tokens):
+                output = torch.empty_like(expected[:num_tokens])
+                adapter(
+                    hidden_states[:num_tokens],
+                    topk_ids[:num_tokens],
+                    topk_weights[:num_tokens],
+                    output,
+                )
+                torch.accelerator.synchronize()
+                assert torch.equal(output, expected[:num_tokens]), (
+                    f"rank {rank}, {num_tokens} tokens: max abs diff "
+                    f"{(output.float() - expected[:num_tokens].float()).abs().max()}"
+                )
+        finally:
+            adapter.destroy()
 
 
 @pytest.mark.skipif(
-    not current_platform.is_device_capability(107),
-    reason="The SM107 NVFP4 MoE-EP megakernel requires SM107",
+    not current_platform.is_device_capability_family(100),
+    reason="The FlashInfer MoE-EP megakernels require SM100",
 )
-@pytest.mark.parametrize(
-    "geometry, routing_method",
-    SM107_CASES,
-    ids=[geometry.name for geometry, _ in SM107_CASES],
-)
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_sm107_nvfp4_init_warmup_forward_is_exact_on_grid_inputs(
-    monkeypatch: pytest.MonkeyPatch,
-    world_size: int,
-    geometry: Geometry,
-    routing_method: RoutingMethodType,
-):
-    """Checkpoint NVFP4 experts and the calibrated epilogue on SM107.
-
-    Covers the prequantized weight handoff, gate/up order, per-expert and
-    EP-local epilogue indexing, the EP reduce of the activation scales and
-    FlashInfer's owned-output forward.
-    """
+def test_decode_workspace_matches_full_workspace():
+    """Decode-sized steps run on a separate small-batch workspace profile."""
     pytest.importorskip("flashinfer.moe_ep")
+    world_size = 2
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs")
-    # Spawned workers inherit it before CuTe DSL picks a target.
-    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_107a")
-    distributed_run(
-        _sm107_nvfp4_init_warmup_forward, world_size, geometry, routing_method
-    )
+    distributed_run(_decode_workspace_forward, world_size)
 
 
-@pytest.mark.skipif(
-    not current_platform.is_device_capability(90),
-    reason="The Hopper FlashInfer MoE-EP megakernels require SM90",
-)
-@pytest.mark.parametrize(
-    "geometry", SM90_GEOMETRIES, ids=[g.name for g in SM90_GEOMETRIES]
-)
-@pytest.mark.parametrize("sm90_format", ["fp8_block", "mxfp4"])
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_sm90_init_warmup_forward_is_exact_on_grid_inputs(
-    world_size: int, sm90_format: str, geometry: Geometry
-):
-    pytest.importorskip("flashinfer.moe_ep")
-    pytest.importorskip("nvshmem.core")
-    if torch.accelerator.device_count() < world_size:
-        pytest.skip(f"Need at least {world_size} GPUs")
-    distributed_run(
-        _init_warmup_forward,
-        world_size,
-        geometry,
-        FLASHINFER_MOE_EP_CUTEDSL,
-        sm90_format,
-    )
-
-
-def _sm107_mxfp4_init_warmup_forward(
-    env: dict[str, str],
-    world_size: int,
-    geometry: Geometry,
-    routing_method: RoutingMethodType,
-    swiglu_limit: float | None,
-) -> None:
-    set_env_vars_and_device(env)
-    vllm_config = VllmConfig()
-    vllm_config.parallel_config.data_parallel_size = world_size
-    vllm_config.parallel_config.enable_expert_parallel = True
-    vllm_config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
-
-    with set_current_vllm_config(vllm_config):
-        ensure_model_parallel_initialized(
-            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
-        )
-        rank = torch.distributed.get_rank()
-        device = torch.device(f"cuda:{rank}")
-        moe = _moe_config(
-            vllm_config,
-            geometry,
-            world_size,
-            device,
-            FLASHINFER_MOE_EP_CUTEDSL,
-            routing_method,
-            swiglu_limit,
-        )
-        supported, reason = FlashInferMoeEpExperts.is_supported_config(
-            FlashInferMoeEpExperts,
-            moe,
-            kMxfp4Static,
-            None,
-            mk.FusedMoEActivationFormat.Standard,
-        )
-        assert supported, reason
-
-        num_local_experts = moe.num_local_experts
-        weights = mxfp4_moe_ep_weights(
-            FLASHINFER_MOE_EP_CUTEDSL,
-            *_local_expert_mxfp4_weights(geometry, rank, num_local_experts, device),
-        )
-        adapter = FlashInferMoeEp(
-            moe,
-            weights,
-            apply_topk_in_fc1=apply_topk_in_fc1(moe),
-            weight_format="mxfp4",
-        )
-        # The up rows give 1, so the clamped gate is h.
-        h_signal = SM107_H_SIGNAL if swiglu_limit is None else swiglu_limit
-        _check_sm107_forward_is_exact(
-            adapter, geometry, rank, num_local_experts, device, h_signal
-        )
-
-
-@pytest.mark.skipif(
-    not current_platform.is_device_capability(107),
-    reason="The SM107 MXFP4 MoE-EP megakernel requires SM107",
-)
-@pytest.mark.parametrize(
-    "geometry, routing_method, swiglu_limit",
-    SM107_MX_CASES,
-    ids=[geometry.name for geometry, _, _ in SM107_MX_CASES],
-)
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_sm107_mxfp4_init_warmup_forward_is_exact_on_grid_inputs(
-    monkeypatch: pytest.MonkeyPatch,
-    world_size: int,
-    geometry: Geometry,
-    routing_method: RoutingMethodType,
-    swiglu_limit: float | None,
-):
-    """Checkpoint MXFP4 experts on SM107's MXFP8-activation megakernel.
-
-    Covers the native weight handoff (E8M0 scale bytes reinterpreted, not
-    converted), gate/up order, per-expert and EP-local scale indexing, the
-    paired-warp scale exchange of MXFP8, the SwiGLU gate clamp, the EPLB weight
-    views and FlashInfer's owned-output forward.
-    """
-    pytest.importorskip("flashinfer.moe_ep")
-    if torch.accelerator.device_count() < world_size:
-        pytest.skip(f"Need at least {world_size} GPUs")
-    # Spawned workers inherit it before CuTe DSL picks a target.
-    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_107a")
-    distributed_run(
-        _sm107_mxfp4_init_warmup_forward,
-        world_size,
-        geometry,
-        routing_method,
-        swiglu_limit,
-    )
-
-
-@pytest.mark.parametrize(
-    "backend, capability, routing, weight_format",
-    [
-        (FLASHINFER_MOE_EP_CUTEDSL, (10, 0), RoutingMethodType.Default, "nvfp4"),
-        (FLASHINFER_MOE_EP_DEEP_GEMM, (10, 0), RoutingMethodType.DeepseekV4, "mxfp4"),
-        (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), RoutingMethodType.DeepseekV4, "nvfp4"),
-        (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), RoutingMethodType.Default, "nvfp4"),
-        (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), RoutingMethodType.DeepseekV4, "mxfp4"),
-        (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), RoutingMethodType.Default, "mxfp4"),
-    ],
-    ids=[
-        "cutedsl",
-        "deep_gemm",
-        "cutedsl-sm107",
-        "cutedsl-sm107-default",
-        "cutedsl-sm107-mxfp4",
-        "cutedsl-sm107-mxfp4-default",
-    ],
-)
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("backend", BACKENDS, ids=("cutedsl", "deep_gemm"))
 def test_adapter_kwargs_match_installed_flashinfer(
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
@@ -1403,4 +1178,5 @@ def _adapter_moe(backend: str, geometry: Geometry) -> SimpleNamespace:
         max_num_tokens=MAX_TOKENS_PER_RANK,
         swiglu_limit=10.0,
         routing_method=_routing_method(backend),
+        moe_parallel_config=SimpleNamespace(sp_size=1),
     )

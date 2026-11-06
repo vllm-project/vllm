@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import _import_deep_gemm
+from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import (
@@ -397,6 +398,21 @@ def _load_flashinfer_moe_ep_api() -> _FlashInferMoeEpApi:
     return _FlashInferMoeEpApi()
 
 
+def _decode_workspace_capacity(moe: FusedMoEConfig) -> int | None:
+    """Per-rank tokens of the largest decode step, if below the full capacity.
+
+    The CuTeDSL megakernel binds its tile and token-back knobs to the
+    workspace capacity, so a prefill-sized workspace runs decode steps on the
+    large-batch profile.
+    """
+    vllm_config = get_current_vllm_config()
+    num_tokens = vllm_config.scheduler_config.max_num_seqs
+    if vllm_config.speculative_config is not None:
+        num_tokens *= 1 + vllm_config.speculative_config.num_speculative_tokens
+    num_tokens = cdiv(num_tokens, moe.moe_parallel_config.sp_size)
+    return num_tokens if num_tokens < moe.max_num_tokens else None
+
+
 def _expose_deep_gemm_to_flashinfer() -> None:
     deep_gemm = _import_deep_gemm()
     if deep_gemm is None:
@@ -567,12 +583,22 @@ class FlashInferMoeEp:
         self._num_experts = moe.num_experts
         self._top_k = moe.experts_per_token
         self._epilogue: FlashInferMoeEpEpilogue | None = epilogue
-        # SM107 uses FlashInfer's owned output, which reduces only the live rows.
-        self._return_workspace_view = (
-            moe.routing_method is RoutingMethodType.DeepseekV4 and not sm107
+        self._return_workspace_view = moe.routing_method is RoutingMethodType.DeepseekV4
+        # Extra (capacity, workspace) profiles below the default one, ascending.
+        self._workspaces: list[tuple[int, Any]] = []
+        self._sp_size = 1
+        decode_capacity = (
+            _decode_workspace_capacity(moe) if spec.kernel == "cutedsl" else None
         )
-        self._sm90_format = sm90_format
-        logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
+        if decode_capacity is not None:
+            logger.info_once(
+                "FlashInfer MoE-EP: decode workspace for up to %d tokens per rank.",
+                decode_capacity,
+            )
+            self._sp_size = moe.moe_parallel_config.sp_size
+            self._workspaces.append(
+                (decode_capacity, self._mega_layer.create_workspace(decode_capacity))
+            )
 
     @property
     def can_overlap_shared_experts(self) -> bool:
@@ -596,6 +622,7 @@ class FlashInferMoeEp:
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        output: torch.Tensor | None = None,
     ) -> Any:
         epilogue = cast(FlashInferMoeEpEpilogue, self._epilogue)
         return self._moe_ep_tensors_cls(
@@ -605,47 +632,54 @@ class FlashInferMoeEp:
             fc1_alpha=epilogue.fc1_alpha,
             fc2_alpha=epilogue.fc2_alpha,
             fc1_norm_const=epilogue.fc1_norm_const,
+            output=output,
         )
+
+    def _select_workspace(self, num_tokens: int) -> Any | None:
+        """Smallest workspace that fits the step; ``None`` is the default one."""
+        if not self._workspaces:
+            return None
+        # Dispatch is collective, so every EP rank must pick the same workspace.
+        if is_forward_context_available():
+            dp_metadata = get_forward_context().dp_metadata
+            if dp_metadata is not None:
+                max_dp_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
+                num_tokens = max(num_tokens, cdiv(max_dp_tokens, self._sp_size))
+        for capacity, workspace in self._workspaces:
+            if num_tokens <= capacity:
+                return workspace
+        return None
 
     def __call__(
         self,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Run the megakernel, writing into ``output`` when it is given."""
         if self._mega_layer is None:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
-        if hidden_states.shape[0] > self._max_num_tokens:
+        num_tokens = hidden_states.shape[0]
+        if num_tokens > self._max_num_tokens:
             raise ValueError(
-                f"FlashInfer MoE-EP got {hidden_states.shape[0]} tokens, but "
+                f"FlashInfer MoE-EP got {num_tokens} tokens, but "
                 f"the workspace supports at most {self._max_num_tokens}"
             )
-        tensors = self._tensors(
-            hidden_states, topk_ids.to(self.topk_indices_dtype), topk_weights
-        )
+        workspace = self._select_workspace(num_tokens)
+        if self._return_workspace_view and getattr(
+            self._mega_layer, "supports_output_view", False
+        ):
+            view = self._mega_layer.forward(
+                self._tensors(hidden_states, topk_ids, topk_weights),
+                workspace=workspace,
+                return_workspace_view=True,
+            )
+            return view if output is None else output.copy_(view)
         return self._mega_layer.forward(
-            tensors,
-            workspace=self._workspace(),
-            return_workspace_view=self._return_workspace_view
-            and getattr(self._mega_layer, "supports_output_view", False),
+            self._tensors(hidden_states, topk_ids, topk_weights, output),
+            workspace=workspace,
         )
-
-    def _workspace(self) -> Any | None:
-        """The smallest workspace that fits the batch on every EP rank.
-
-        All ranks must use the same buffer, so without the DP-wide token
-        counts this falls back to the default workspace.
-        """
-        if not self._workspaces or not is_forward_context_available():
-            return None
-        dp_metadata = get_forward_context().dp_metadata
-        if dp_metadata is None:
-            return None
-        num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
-        for capacity, workspace in self._workspaces:
-            if num_tokens <= capacity:
-                return workspace
-        return None
 
     @torch.inference_mode()
     def warmup(self) -> None:
