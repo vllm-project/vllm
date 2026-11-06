@@ -106,7 +106,11 @@ def _extract_allowed_tools_from_mcp_requests(
 
 
 def _reused_prompt_token_ids(
-    request: Any, renderer: BaseRenderer, messages: list[Any] | None = None
+    request: Any,
+    renderer: BaseRenderer,
+    messages: list[Any] | None = None,
+    *,
+    enable_prompt_token_ids: bool = False,
 ) -> list[int] | None:
     """Pop prompt token ids forwarded for decode-side reuse, if any.
 
@@ -152,8 +156,8 @@ def _reused_prompt_token_ids(
     # truncate_prompt_tokens, and tokenization on any client-supplied text.
     # Render messages by default so aggregated routers keep working; an explicit
     # server opt-in preserves direct reuse for trusted pre-rendered requests.
-    if getattr(renderer.config, "kv_transfer_config", None) is None and not getattr(
-        renderer.config.model_config, "enable_prompt_token_ids", False
+    if getattr(renderer.config, "kv_transfer_config", None) is None and not (
+        enable_prompt_token_ids
     ):
         logger.debug(
             "Ignoring kv_transfer_params['prompt_token_ids']: "
@@ -184,6 +188,7 @@ class OnlineRenderer:
         renderer: BaseRenderer,
         *,
         request_logger: RequestLogger | None,
+        enable_prompt_token_ids: bool = False,
         enable_auto_tools: bool = False,
         exclude_tools_when_tool_choice_none: bool = False,
         tool_parser: str | None = None,
@@ -208,6 +213,7 @@ class OnlineRenderer:
             tokenizer=renderer.tokenizer,
         )
 
+        self.enable_prompt_token_ids = enable_prompt_token_ids
         self.log_error_stack = log_error_stack
         self.supports_browsing = False
         self.supports_code_interpreter = False
@@ -583,7 +589,11 @@ class OnlineRenderer:
         tok_params: TokenizeParams | None = None,
     ):
         """Build Harmony (GPT-OSS) messages and engine prompt from a chat request."""
-        reuse_ids = _reused_prompt_token_ids(request, self.renderer)
+        reuse_ids = _reused_prompt_token_ids(
+            request,
+            self.renderer,
+            enable_prompt_token_ids=self.enable_prompt_token_ids,
+        )
         if reuse_ids:
             # Decode-side token reuse: feed the forwarded ids straight to the
             # engine. Harmony has no adjust_request hook to preserve.
@@ -844,7 +854,12 @@ class OnlineRenderer:
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 
-        reuse_ids = _reused_prompt_token_ids(request, renderer, messages)
+        reuse_ids = _reused_prompt_token_ids(
+            request,
+            renderer,
+            messages,
+            enable_prompt_token_ids=self.enable_prompt_token_ids,
+        )
         if reuse_ids:
             # Decode-side token reuse: feed the forwarded ids straight to the
             # engine, skipping templating and tokenization. ``messages`` are not
