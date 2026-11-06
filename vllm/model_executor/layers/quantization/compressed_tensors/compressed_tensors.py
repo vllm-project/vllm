@@ -1405,6 +1405,11 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
             super().process_weights_after_loading(layer)
             return
 
+        # A layer whose KV cache is not quantized (for example one kept in BF16 by
+        # kv_cache_dtype_skip_layers) keeps the unit scales, as in BaseKVCacheMethod.
+        if not is_quantized_kv_cache(layer.kv_cache_dtype):
+            return
+
         # k/v scales default to 1.0, so only a configured scheme means they were loaded.
         fnuz_factor = (
             2.0
