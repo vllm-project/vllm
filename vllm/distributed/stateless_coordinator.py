@@ -169,8 +169,6 @@ class StatelessGroupCoordinator(GroupCoordinator):
                     use_all2all=use_all2all,
                 )
             elif device_comm_cls == XpuCommunicator:
-                # XPU has no raw-communicator rendezvous equivalent to
-                # PyNccl's tcp_store_group, so it is not forwarded here.
                 self.device_communicator = XpuCommunicator(
                     cpu_group=self.cpu_group,
                     device=self.device,
@@ -179,6 +177,7 @@ class StatelessGroupCoordinator(GroupCoordinator):
                     global_ranks=self.ranks,
                     global_world_size=global_world_size,
                     use_all2all=use_all2all,
+                    tcp_store_group=self.tcp_store_group,
                 )
             else:
                 raise NotImplementedError(

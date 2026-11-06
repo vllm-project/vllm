@@ -9,6 +9,7 @@ from torch.distributed import ProcessGroup
 import vllm.envs as envs
 from vllm.logger import init_logger
 
+from ..utils import StatelessProcessGroup
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
@@ -28,6 +29,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
         global_ranks: list[int] | None = None,
         global_world_size: int | None = None,
         use_all2all: bool = False,
+        tcp_store_group: StatelessProcessGroup | None = None,
     ):
         super().__init__(
             cpu_group,
@@ -49,7 +51,9 @@ class XpuCommunicator(DeviceCommunicatorBase):
 
                 # alltoall_batched dispatches via all_to_all_single directly and
                 # only needs this manager for group metadata.
-                self.all2all_manager = AgRsAll2AllManager(self.cpu_group)
+                self.all2all_manager = AgRsAll2AllManager(
+                    self.cpu_group, tcp_store_group
+                )
                 logger.info("Using AgRs manager on XPU device.")
 
             else:  # type: ignore[has-type]
@@ -61,7 +65,9 @@ class XpuCommunicator(DeviceCommunicatorBase):
                 )
                 from .all2all import AgRsAll2AllManager
 
-                self.all2all_manager = AgRsAll2AllManager(self.cpu_group)
+                self.all2all_manager = AgRsAll2AllManager(
+                    self.cpu_group, tcp_store_group
+                )
                 logger.info("Using AgRs manager on XPU device.")
 
     def _sum_gathered(self, gathered: torch.Tensor) -> torch.Tensor:

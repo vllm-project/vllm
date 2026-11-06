@@ -17,6 +17,7 @@ from torch.distributed import (
     ProcessGroup,
     batch_isend_irecv,
 )
+from torch.distributed.distributed_c10d import _coalescing_manager
 
 import vllm.distributed.nixl_utils as nixl_utils
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
@@ -311,26 +312,22 @@ class TorchDistXCCLStagedEplbCommunicator(EplbCommunicator):
         if not self._ops:
             return
 
-        p2p_ops: list[P2POp] = []
-        try:
-            for op, tensor, peer_rank in self._ops:
-                send_or_recv = (
-                    torch.distributed.isend if op == "send" else torch.distributed.irecv
-                )
-                p2p_ops.append(
-                    P2POp(
-                        send_or_recv,
-                        tensor,
-                        peer_rank,
-                        self._ep_group,
-                    )
-                )
-        finally:
-            self._ops.clear()
-
+        ops, self._ops = self._ops, []
+        device = ops[0][1].device
+        # Issue isend/irecv by group rank directly: stateless groups (elastic
+        # EP) are not in torch's group registry, which P2POp would consult.
         with device_stream(self._stream):
-            reqs = batch_isend_irecv(p2p_ops)
-            for req in reqs:
+            with _coalescing_manager(self._ep_group, device, async_ops=True) as cm:
+                for op, tensor, peer_rank in ops:
+                    if op == "send":
+                        torch.distributed.isend(
+                            tensor, group=self._ep_group, group_dst=peer_rank
+                        )
+                    else:
+                        torch.distributed.irecv(
+                            tensor, group=self._ep_group, group_src=peer_rank
+                        )
+            for req in cm.works:
                 req.wait()
 
 
