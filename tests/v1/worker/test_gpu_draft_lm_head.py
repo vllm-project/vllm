@@ -39,6 +39,7 @@ requires_cuda_w8a16 = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="FP8 W8A16 needs a CUDA kernel"
 )
 FP8_WEIGHT_ONLY = {"weight": "fp8_per_channel_static", "activation": None}
+INT4 = "int4_per_group_32_asym"
 
 
 def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
@@ -76,7 +77,7 @@ def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
         # Mixed-precision kernels, which need the copy's weight layout.
         ("int8_per_channel_static", 0.05, 0.9),
         ("int8_per_group_32", 0.05, 0.9),
-        ("int4_per_group_32_asym", 0.15, 0.75),
+        (INT4, 0.15, 0.75),
     ],
 )
 def test_tracks_bf16_head_through_logits_processor(
@@ -129,7 +130,26 @@ def test_dsv41_target_logits_run_on_the_draft_fp8_copy(
 
 
 @requires_cuda
-@pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4])
+def test_copy_runs_source_head_past_kernel_fast_rows(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """Past the rows its kernel serves fast, the copy computes with the source
+    head instead, so a large draft batch is never slower than without it."""
+    head = _target_head(monkeypatch)
+    draft_head = quantized_lm_head_copy(head, INT4)
+    max_rows: int | None = getattr(draft_head.quant_method, "max_rows", None)
+    if max_rows is None:
+        pytest.skip("this platform's int4 kernel has no row cutoff")
+    logits_processor = LogitsProcessor(VOCAB)
+    hidden = torch.randn(max_rows + 1, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ref = logits_processor(head, hidden)
+    assert torch.equal(logits_processor(draft_head, hidden), ref)
+    out = logits_processor(draft_head, hidden[:max_rows])
+    assert not torch.equal(out, ref[:max_rows])
+
+
+@requires_cuda
+@pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4, INT4])
 def test_refresh_follows_target_update(
     default_vllm_config, dist_init, monkeypatch, quantization
 ):
@@ -256,7 +276,7 @@ def test_draft_reset_recovers_quantized_head_without_loading_source(
 
 
 @requires_cuda
-@pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4])
+@pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4, INT4])
 def test_draft_weight_update_loads_lm_head(
     default_vllm_config, dist_init, monkeypatch, quantization
 ):

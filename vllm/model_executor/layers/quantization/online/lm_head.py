@@ -21,6 +21,7 @@ from vllm.model_executor.kernels.linear import (
     choose_mp_linear_kernel,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -316,6 +317,54 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
     return head
 
 
+def _fall_back_to_source_above_fast_rows(
+    head: ParallelLMHead, source: ParallelLMHead
+) -> None:
+    """Make `head` compute with `source` past its kernel's fast-row limit.
+
+    Only for a copy that is not re-derived, so not on the temporary heads built
+    by `refresh_quantized_lm_heads`.
+    """
+    method = head.quant_method
+    if isinstance(method, OnlineLMHeadMethodBase):
+        max_rows = method.kernel_cls.max_fast_rows(method.mp_config)
+        if max_rows is not None:
+            head.quant_method = _SourceAboveRowsMethod(method, source, max_rows)
+
+
+class _SourceAboveRowsMethod(QuantizeMethodBase):
+    """Runs the copy up to `max_rows` rows and the source head above them,
+    where the copy's kernel leaves its fast path (e.g. RDNA W4A16 past the
+    HIP skinny GEMM, which is slower than bf16 on a large vocab)."""
+
+    def __init__(
+        self, method: QuantizeMethodBase, source: ParallelLMHead, max_rows: int
+    ):
+        self.method = method
+        self.source = source
+        self.max_rows = max_rows
+        # QuantizeMethodBase defines it, so __getattr__ would not forward it.
+        self.uses_meta_device = method.uses_meta_device
+
+    def __getattr__(self, name: str):
+        if name == "method":
+            raise AttributeError(name)
+        return getattr(self.method, name)
+
+    def create_weights(self, *args, **kwargs):
+        raise NotImplementedError("wraps an already-built lm_head copy")
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        self.method.process_weights_after_loading(layer)
+
+    def apply(
+        self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if x.shape[0] > self.max_rows:
+            return self.source.quant_method.apply(self.source, x, bias)
+        return self.method.apply(layer, x, bias)
+
+
 # Each quantized copy maps to the head it is derived from. Weak keys, and no
 # module attribute, so the copy never owns the source as a submodule.
 _SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, QuantSpec]] = (
@@ -337,6 +386,7 @@ def quantized_lm_head_copy(
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
     _SOURCES[head] = (lm_head, quantization)
+    _fall_back_to_source_above_fast_rows(head, lm_head)
     logger.info(
         "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
         head.output_size_per_partition,
