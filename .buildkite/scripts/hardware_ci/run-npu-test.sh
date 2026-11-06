@@ -15,7 +15,7 @@ GH_PROXY_REWRITE="url.https://gh-proxy.test.osinfra.cn/https://github.com/.inste
 # Resolve vllm-ascend main to an exact commit so each run checks out one fixed
 # revision and the docker layer cache cannot reuse a checkout of another one.
 VLLM_ASCEND_SHA=$(git -c "${GH_PROXY_REWRITE}" ls-remote "${VLLM_ASCEND_REPO}" refs/heads/main | cut -f1)
-echo "vllm-ascend main @ ${VLLM_ASCEND_SHA}"
+echo "vllm-ascend @ ${VLLM_ASCEND_SHA}"
 
 image_name="npu/vllm-ci:${BUILDKITE_COMMIT}_${EPOCHSECONDS}"
 container_name="npu_${BUILDKITE_COMMIT}_$(tr -dc A-Za-z0-9 < /dev/urandom | head -c 10; echo)"
@@ -60,11 +60,12 @@ WORKDIR /workspace/vllm
 
 COPY . .
 
-# Install vllm-ascend, detached at the exact commit resolved above
+# Install vllm-ascend, fetched at the commit resolved above
 WORKDIR /workspace
 RUN git config --global url."https://gh-proxy.test.osinfra.cn/https://github.com/".insteadOf "https://github.com/" && \
-    git clone --depth 1 "${VLLM_ASCEND_REPO}" /workspace/vllm-ascend && \
-    git -C /workspace/vllm-ascend checkout --detach "${VLLM_ASCEND_SHA}"
+    git init -q /workspace/vllm-ascend && \
+    git -C /workspace/vllm-ascend fetch --depth 1 "${VLLM_ASCEND_REPO}" "${VLLM_ASCEND_SHA}" && \
+    git -C /workspace/vllm-ascend checkout --detach FETCH_HEAD
 
 ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
 ENV VLLM_USE_MODELSCOPE=True
