@@ -617,6 +617,10 @@ Supported models:
 
 Flags: `--tool-call-parser qwen3_xml`
 
+With `stream=true`, Qwen3-Coder and Qwen4 can send a string argument in several chunks.
+For example, a client can display the first lines of a file before the model finishes the tool call.
+Wait for the full call before you run the tool.
+
 ### Qwen4 Models (`qwen4`)
 
 Supported models:

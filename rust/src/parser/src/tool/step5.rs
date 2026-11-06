@@ -38,6 +38,10 @@ impl Step5ToolParser {
 }
 
 impl ToolParser for Step5ToolParser {
+    fn take_unfinished_tool_call(&mut self) -> Option<String> {
+        self.inner.take_unfinished_tool_call()
+    }
+
     fn build_call_format(
         &self,
         ctx: &OutputGrammarContext<'_>,

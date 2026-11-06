@@ -50,6 +50,7 @@ impl Parsed {
                     parsed.reasoning.push_str(&piece.text);
                     parsed.reasoning_tokens += piece.attributions.len();
                 }
+                UnifiedParserEvent::ToolCallEnd { .. } => panic!("unexpected tool-call end"),
                 UnifiedParserEvent::ToolCall(delta) => match &delta.name {
                     Some(name) => {
                         assert_eq!(delta.tool_index, parsed.calls.len());

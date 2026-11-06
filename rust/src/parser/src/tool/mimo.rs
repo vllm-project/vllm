@@ -38,6 +38,10 @@ impl MiMoToolParser {
 }
 
 impl ToolParser for MiMoToolParser {
+    fn take_unfinished_tool_call(&mut self) -> Option<String> {
+        self.inner.take_unfinished_tool_call()
+    }
+
     fn build_call_format(
         &self,
         ctx: &OutputGrammarContext<'_>,

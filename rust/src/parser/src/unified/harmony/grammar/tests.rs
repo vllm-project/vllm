@@ -417,6 +417,7 @@ fn parser_routes_every_header_the_grammar_admits() {
             None => "text".to_string(),
         };
         let actual = match output.events.first() {
+            Some(UnifiedParserEvent::ToolCallEnd { .. }) => "call end".to_string(),
             Some(UnifiedParserEvent::ToolCall(delta)) => {
                 format!("call {}", delta.name.as_deref().unwrap())
             }
