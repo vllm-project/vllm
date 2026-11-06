@@ -29,8 +29,6 @@ model:
   # the renderer reads "nightly" as 0.0.0 and would offer a `kimi-k31-cu129` tag
   # that doesn't exist.
   min_vllm_version: "0.35.0"
-  platform_builds:
-    zhenwu: "0.32.0"
   nightly_required: true
   # NVIDIA's is the day-0 CUDA 13 (cu130) build only. AMD's is the ROCm 10.0
   # 020490a build (the amd_kernels bridge, vllm-project/vllm#69172), the one the
@@ -164,14 +162,10 @@ variants:
     supported_hardware: [b300, gb300, gb200, vr200, mi355x, mi325x, 810e, m890, ironwood]
     description: "MXFP4 routed-expert weights (~1.56 TB on disk); attention, shared experts and the vision tower stay in BF16."
     hardware_overrides:
-      810e:
+      ppu:
         docker_image: "egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/inference-xpu-pytorch:kimi-k3.1-pro-vllm0.32.0-cuda13.0-pytorch2.13.0-20261103"
         docker_serve_command: "vllm serve"
-        install: { pip: false }
-      m890:
-        docker_image: "egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/inference-xpu-pytorch:kimi-k3.1-pro-vllm0.32.0-cuda13.0-pytorch2.13.0-20261103"
-        docker_serve_command: "vllm serve"
-        install: { pip: false }
+        install: { pip: false, docker: { vllm_version: "0.32.0" } }
       # The ROCm image's entrypoint is `vllm`, not `vllm serve`.
       mi355x:
         docker_serve_command: "serve"
@@ -2787,6 +2781,11 @@ strategy_overrides:
       tp: 1
 
 notes:
+  - when: { hardware: [810e], strategies: [multi_node_tep] }
+    body: >-
+      On each host, export `NCCL_IB_HCA` with that host's RDMA HCAs (for example,
+      `fic2,vsolar`). Set `IFACE_NAME` to the host's socket interface for
+      `NCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME`.
   # TPU serving is text-only: the command always carries --language-model-only
   # and zeroed mm limits, and the Text only feature toggle is gated off there.
   - title: "Text-only on TPU"
