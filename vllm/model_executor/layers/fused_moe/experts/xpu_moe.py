@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
@@ -42,7 +43,39 @@ if current_platform.is_xpu():
     from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
 
 
+_STAGED_FIELDS = ("w13", "w2", "gemm1_wei_scales", "gemm2_wei_scales")
+
+
+def staged_impl(impl: "XpuFusedMoe", num_tokens: int, slot: str) -> "XpuFusedMoe":
+    """`impl`, or a shallow copy that reads its UVA-offloaded weights and
+    scales from the offloader's staging buffers for this step
+    (`--cpu-offload-stage-min-tokens`). XpuFusedMoe holds its own weight
+    tensors, so the experts stage them here instead of through the w1/w2
+    arguments of the modular kernel."""
+    from vllm.model_executor.offloader.base import get_offloader
+
+    offloader = get_offloader()
+    staged: dict[str, torch.Tensor] = {}
+    for field in _STAGED_FIELDS:
+        tensor = getattr(impl, field, None)
+        if tensor is None:
+            continue
+        copy_ = offloader.maybe_stage(tensor, num_tokens, f"{slot}.{field}")
+        if copy_ is not tensor:
+            staged[field] = copy_
+    if not staged:
+        return impl
+    impl = copy.copy(impl)
+    for field, tensor in staged.items():
+        setattr(impl, field, tensor)
+    return impl
+
+
 class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
+    # apply() reads the weights of the XpuFusedMoe it builds on first use, and
+    # stages those itself (staged_impl).
+    reads_weight_args = False
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -240,7 +273,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids,
                 expert_map,
             )
-        self.fused_moe_impl.apply(
+        staged_impl(self.fused_moe_impl, hidden_states.size(0), "experts").apply(
             output=output,
             hidden_states=hidden_states,
             topk_weights=topk_weights,
