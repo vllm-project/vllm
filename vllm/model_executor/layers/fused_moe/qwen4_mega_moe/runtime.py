@@ -38,6 +38,7 @@ class GemmTactic:
     fc1_cluster_n: int = 1
     fc2_tile_n: int = 256
     fc2_cluster_n: int = 2
+    fc2_k_blocks: int = 4
 
 
 # Best FlashInfer cute_dsl tactics on the EP4 expert-rank workload
@@ -45,6 +46,7 @@ class GemmTactic:
 GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
     (64, GemmTactic(128, 1, 128, 2)),
     (256, GemmTactic(256, 1, 128, 2)),
+    (8192, GemmTactic(256, 1, 256, 2, 2)),
     (1 << 30, GemmTactic(256, 1, 256, 2)),
 )
 
@@ -252,6 +254,7 @@ class Qwen4MegaMoEWorkspace:
             out=self.acc,
             mma_tiler_mn=(TILE_M, tac.fc2_tile_n),
             cluster_shape_mn=(1, tac.fc2_cluster_n),
+            k_blocks=tac.fc2_k_blocks,
             direct=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
                 if direct

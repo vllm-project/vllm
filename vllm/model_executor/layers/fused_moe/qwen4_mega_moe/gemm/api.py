@@ -263,6 +263,7 @@ def fc2(
     max_active_clusters: int | None = None,
     sm_count: int | None = None,
     direct: tuple[int, tuple[int, int, int, int], int] | None = None,
+    k_blocks: int = 4,
 ) -> torch.Tensor:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -301,6 +302,8 @@ def fc2(
             are bulk-copied to ``dst_bases[r // rows_per_src] + (r %
             rows_per_src) * n * 2`` (e.g. a peer's combine slot) instead of
             being reduced into ``out``.
+        k_blocks: MMA instructions per K-tile (4: K-tile 256, 2: K-tile 128
+            with a deeper A/B pipeline).
 
     Returns:
         ``out``.
@@ -334,6 +337,7 @@ def fc2(
         use_fused_finalize,
         mac,
         direct is not None,
+        k_blocks,
     )
     if direct is not None and not use_fused_finalize:
         raise ValueError("direct requires use_fused_finalize")
@@ -393,6 +397,7 @@ def fc2(
                 enable_pdl=enable_pdl,
                 use_fused_finalize=use_fused_finalize,
                 direct_single=direct is not None,
+                k_blocks=k_blocks,
             )
             compiled = cute.compile(
                 gemm.wrapper,

@@ -219,6 +219,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         enable_pdl: bool = True,
         use_fused_finalize: bool = True,
         direct_single: bool = False,
+        k_blocks: int = 4,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel.
 
@@ -246,6 +247,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # combine slot (dst_base[src] + t * row_bytes) instead of reduced into
         # `out`. rlocal[row] holds the row's local expert count.
         self.direct_single = direct_single
+        # MMA instructions per K-tile; 2 (K-tile 128) halves the A/B stage so
+        # 5 stages fit next to the epilogue smem instead of 2.
+        self.k_blocks = k_blocks
         self.acc_dtype = cutlass.Float32
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
         self.cluster_shape_mn = cluster_shape_mn
@@ -352,7 +356,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
         # Compute mma/cluster/tile shapes
         mma_inst_shape_k = cute.size(tiled_mma.shape_mnk, mode=[2])
-        mma_inst_tile_k = 4
+        mma_inst_tile_k = self.k_blocks
         self.mma_tiler = (
             self.mma_tiler[0],
             self.mma_tiler[1],
