@@ -57,6 +57,7 @@ class DispatchSort:
         pdl: bool = False,
         single_sort: bool = False,
         dyn: bool = False,
+        direct: bool = False,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -69,6 +70,10 @@ class DispatchSort:
         # fixed stride, so CTAs that push faster take more of them.
         self.dyn = dyn
         self.chunk = 4 if dyn else 1
+        # Rows with a single local expert: DispatchSort counts each row's local
+        # pairs in rlocal, FC2 copies such rows straight to the home rank,
+        # Combine skips them and clears rlocal.
+        self.direct = direct
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
         self.threads = warps * 32
@@ -379,6 +384,9 @@ class DispatchSort:
                     )
                     ex = self._expanded(i + u * T, e1, e2, e3)
                     ptx.st_b32(lws + ll.perm + Int64(pos) * 4, ex)
+                    if cutlass.const_expr(self.direct):
+                        row = Int64(ex // SLOTS)
+                        ptx.red_relaxed_gpu_add(lws + ll.rlocal + row * 4, 1)
             i += 4 * T
         self._stamp(lws, 0, 6)
 
@@ -417,6 +425,7 @@ class Combine:
         pdl: bool = False,
         single_sort: bool = False,
         dyn: bool = False,
+        direct: bool = False,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -429,6 +438,10 @@ class Combine:
         # fixed stride, so CTAs that push faster take more of them.
         self.dyn = dyn
         self.chunk = 4 if dyn else 1
+        # Rows with a single local expert: DispatchSort counts each row's local
+        # pairs in rlocal, FC2 copies such rows straight to the home rank,
+        # Combine skips them and clears rlocal.
+        self.direct = direct
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
         self.threads = warps * 32
@@ -577,7 +590,14 @@ class Combine:
                 src = acc + tok * ROW_BYTES
                 vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
                 hit = _local_of(raw, lo_e) >= 0
-                if cute.arch.vote_any_sync(hit):
+                push = cute.arch.vote_any_sync(hit)
+                if cutlass.const_expr(self.direct):
+                    nloc = cute.arch.popc(Int32(cute.arch.vote_ballot_sync(hit)))
+                    if nloc > 0:
+                        if lane == 0:
+                            ptx.st_b32(lws + ll.rlocal + tok * 4, 0)
+                    push = nloc > 1
+                if push:
                     slot = self._push_row(
                         vals, src, s, t, slot, s_slots, warp, lane, rank, pb
                     )

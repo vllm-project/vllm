@@ -156,9 +156,14 @@ class LocalLayout:
         return self.tile_limit + _align(self.max_tiles * 4, 128)
 
     @property
+    def rlocal(self) -> int:
+        # [NUM_RANKS * cap] local expert count of each received token row
+        return self.perm + _align(self.max_perm * 4, 128)
+
+    @property
     def trace(self) -> int:
         # [2 kernels][256 CTAs][8] int64 phase timestamps (debug only)
-        return self.perm + _align(self.max_perm * 4, 128)
+        return self.rlocal + _align(NUM_RANKS * self.cap * 4, 128)
 
     @property
     def nbytes(self) -> int:

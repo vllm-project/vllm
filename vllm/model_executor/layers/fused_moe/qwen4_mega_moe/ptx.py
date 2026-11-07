@@ -135,6 +135,18 @@ def atom_add_acq_rel_gpu(addr, v, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def red_relaxed_gpu_add(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(v, loc, ip)],
+        "red.relaxed.gpu.global.add.u32 [$0], $1;",
+        "l,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
 def red_release_gpu_add(addr, v, *, loc=None, ip=None):
     _asm(
         None,

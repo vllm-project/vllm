@@ -22,6 +22,7 @@ from .layout import (
     INTER,
     LOCAL_EXPERTS,
     NUM_RANKS,
+    ROW_BYTES,
     SF_BYTES,
     SLOTS,
     TILE_M,
@@ -154,6 +155,14 @@ class Qwen4MegaMoEWorkspace:
         self.tiny_sort_tokens = int(os.environ.get("Q4MOE_TINY_SORT", "64"))
         small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "16"))
         self.dyn = os.environ.get("Q4MOE_DYN", "1") == "1"
+        # Above the small-dispatch range, rows with a single local expert go
+        # from the FC2 epilogue straight to the home rank (skip acc + push).
+        self.direct = os.environ.get("Q4MOE_DIRECT", "1") == "1"
+        ptrs = [int(p) for p in self.handle.buffer_ptrs]
+        # Combine slot of this rank on each home rank: comb[rank][t].
+        self._direct_bases = tuple(
+            p + sl.comb + self.rank * self.cap * ROW_BYTES for p in ptrs
+        )
         self._trace = trace
         self._small_ctas = small_ctas
         self._big_ctas = (dispatch_ctas, combine_ctas)
@@ -169,14 +178,14 @@ class Qwen4MegaMoEWorkspace:
         self.handle = None
         self.buf = None
 
-    def _kernels(self, mode_d: int, small_c: bool):
+    def _kernels(self, mode_d: int, small_c: bool, direct: bool):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
 
         from .comm import Combine, DispatchSort
 
         z64, z32 = self._I64(0), self._I32(0)
-        kd = (mode_d, self.dyn)
+        kd = (mode_d, self.dyn, direct)
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
@@ -185,11 +194,12 @@ class Qwen4MegaMoEWorkspace:
                 pdl=mode_d > 0,
                 single_sort=mode_d == 2,
                 dyn=self.dyn and mode_d == 0,
+                direct=direct,
             )
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
             )
-        kc = (small_c, self.dyn)
+        kc = (small_c, self.dyn, direct)
         if kc not in self._combine_fns:
             c = Combine(
                 self.cap,
@@ -197,6 +207,7 @@ class Qwen4MegaMoEWorkspace:
                 trace=self._trace,
                 pdl=small_c,
                 dyn=self.dyn and not small_c,
+                direct=direct,
             )
             self._combine_fns[kc] = cute.compile(
                 c, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -224,7 +235,7 @@ class Qwen4MegaMoEWorkspace:
             cluster_shape_mn=(1, tac.fc1_cluster_n),
         )
 
-    def _fc2(self, w: Qwen4MegaMoEWeights, tac: GemmTactic) -> None:
+    def _fc2(self, w: Qwen4MegaMoEWeights, tac: GemmTactic, direct: bool) -> None:
         from .gemm import api as gemm_api
 
         gemm_api.fc2(
@@ -241,6 +252,11 @@ class Qwen4MegaMoEWorkspace:
             out=self.acc,
             mma_tiler_mn=(TILE_M, tac.fc2_tile_n),
             cluster_shape_mn=(1, tac.fc2_cluster_n),
+            direct=(
+                (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
+                if direct
+                else None
+            ),
         )
 
     def run(
@@ -267,7 +283,8 @@ class Qwen4MegaMoEWorkspace:
             if hint <= self.tiny_sort_tokens
             else (1 if hint <= self.small_dispatch_tokens else 0)
         )
-        disp, comb = self._kernels(mode_d, hint <= self.small_combine_tokens)
+        direct = self.direct and mode_d == 0
+        disp, comb = self._kernels(mode_d, hint <= self.small_combine_tokens, direct)
         s = _stream()
         disp(
             I64(hs.data_ptr()),
@@ -281,7 +298,7 @@ class Qwen4MegaMoEWorkspace:
             s,
         )
         self._fc1(w, tac)
-        self._fc2(w, tac)
+        self._fc2(w, tac, direct)
         comb(
             I64(output.data_ptr()),
             I64(topk_ids.data_ptr()),

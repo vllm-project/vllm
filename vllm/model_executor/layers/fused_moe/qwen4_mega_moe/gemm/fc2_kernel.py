@@ -43,6 +43,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from .. import ptx
 from .utils import (
     blk_copy,
     blk_reduce_bf16,
@@ -217,6 +218,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         raster_along_m: bool = False,
         enable_pdl: bool = True,
         use_fused_finalize: bool = True,
+        direct_single: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel.
 
@@ -239,6 +241,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.sf_vec_size = sf_vec_size
         self.enable_pdl = enable_pdl
         self.use_fused_finalize = use_fused_finalize
+        # qwen4_mega_moe: a token row with a single local expert needs no
+        # pre-sum, so its tiles are bulk-copied straight into the home rank's
+        # combine slot (dst_base[src] + t * row_bytes) instead of reduced into
+        # `out`. rlocal[row] holds the row's local expert count.
+        self.direct_single = direct_single
         self.acc_dtype = cutlass.Float32
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
         self.cluster_shape_mn = cluster_shape_mn
@@ -495,6 +502,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         stream: cuda.CUstream,
         permuted_idx_to_expanded_idx: cute.Tensor,
         token_final_scales: cute.Tensor,
+        direct_args: Tuple,
         epilogue_op: cutlass.Constexpr = lambda x: x,
     ):
         """Execute the GEMM operation in steps:
@@ -798,6 +806,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             alpha,
             permuted_idx_to_expanded_idx,
             token_final_scales,
+            *direct_args,
             self.cluster_layout_vmnk,
             self.cluster_layout_sfb_vmnk,
             self.a_smem_layout_staged,
@@ -885,6 +894,12 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         alpha: cute.Tensor,
         permuted_idx_to_expanded_idx: cute.Tensor,
         token_final_scales: cute.Tensor,
+        rlocal_addr: cutlass.Int64,
+        dst_base0: cutlass.Int64,
+        dst_base1: cutlass.Int64,
+        dst_base2: cutlass.Int64,
+        dst_base3: cutlass.Int64,
+        rows_per_src: cutlass.Int32,
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1832,6 +1847,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     gather_tok = token_idx * is_valid_row
                     token_scale = token_final_scales[(gather_tok, topk_idx)]
                     output_idx = token_idx
+                    if cutlass.const_expr(self.direct_single):
+                        if is_valid_row != 0:
+                            rl = ptx.ld_b32(rlocal_addr + cutlass.Int64(token_idx) * 4)
+                            if rl == 1:
+                                output_idx = token_idx | (1 << 30)
                     if cutlass.const_expr(not self.use_fused_finalize):
                         token_scale = self.final_scale_dtype(1.0)
                         output_idx = safe_idx
@@ -2023,6 +2043,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         reduce_token_idx = sMetaTokenIdx[
                             (reduce_row, meta_consumer_state.index)
                         ]
+                        direct = cutlass.Int32(0)
+                        if cutlass.const_expr(self.direct_single):
+                            direct = (reduce_token_idx >> 30) & 1
+                            reduce_token_idx = reduce_token_idx & ((1 << 30) - 1)
                         scatter_out_offset = cute.domain_offset(
                             (reduce_token_idx, coord_n, 0), out
                         )
@@ -2039,11 +2063,30 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                 valid_copy_size,
                             )
                         elif cutlass.const_expr(self.out_dtype == cutlass.BFloat16):
-                            blk_reduce_bf16(
-                                scatter_out_offset,
-                                sC[reduce_row, None, 0],
-                                valid_copy_size,
-                            )
+                            if direct != 0:
+                                src_rank = reduce_token_idx // rows_per_src
+                                t_in_src = reduce_token_idx - src_rank * rows_per_src
+                                base = dst_base0
+                                if src_rank == 1:
+                                    base = dst_base1
+                                if src_rank == 2:
+                                    base = dst_base2
+                                if src_rank == 3:
+                                    base = dst_base3
+                                row_bytes = cutlass.Int64(out.shape[1]) * 2
+                                ptx.bulk_s2g(
+                                    base
+                                    + cutlass.Int64(t_in_src) * row_bytes
+                                    + cutlass.Int64(coord_n) * 2,
+                                    sC[reduce_row, None, 0].iterator.toint(),
+                                    valid_copy_size,
+                                )
+                            else:
+                                blk_reduce_bf16(
+                                    scatter_out_offset,
+                                    sC[reduce_row, None, 0],
+                                    valid_copy_size,
+                                )
                         elif cutlass.const_expr(self.out_dtype == cutlass.Float32):
                             blk_reduce_fp32(
                                 scatter_out_offset,
@@ -2677,6 +2720,12 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         l: cutlass.Int64,  # noqa: E741
         num_tokens: cutlass.Int64,
         top_k: cutlass.Int64,
+        rlocal_addr: cutlass.Int64,
+        dst_base0: cutlass.Int64,
+        dst_base1: cutlass.Int64,
+        dst_base2: cutlass.Int64,
+        dst_base3: cutlass.Int64,
+        rows_per_src: cutlass.Int32,
         tile_size: cutlass.Constexpr,
         scaling_vector_size: cutlass.Constexpr,
         max_active_clusters: cutlass.Constexpr,
@@ -2742,6 +2791,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             stream=stream,
             permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
             token_final_scales=token_final_scales,
+            direct_args=(
+                rlocal_addr, dst_base0, dst_base1, dst_base2, dst_base3, rows_per_src
+            ),
             epilogue_op=epilogue_op,
         )
 

@@ -262,6 +262,7 @@ def fc2(
     use_fused_finalize: bool = True,
     max_active_clusters: int | None = None,
     sm_count: int | None = None,
+    direct: tuple[int, tuple[int, int, int, int], int] | None = None,
 ) -> torch.Tensor:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -295,6 +296,11 @@ def fc2(
         max_active_clusters: Persistent grid size; derived from the device
             (and ``sm_count``) when None.
         sm_count: SMs available to this kernel (e.g. a green context).
+        direct: ``(rlocal, dst_bases, rows_per_src)``: token rows ``r`` with
+            int32 ``rlocal[r] == 1`` (a single contribution, so no reduction)
+            are bulk-copied to ``dst_bases[r // rows_per_src] + (r %
+            rows_per_src) * n * 2`` (e.g. a peer's combine slot) instead of
+            being reduced into ``out``.
 
     Returns:
         ``out``.
@@ -327,6 +333,15 @@ def fc2(
         enable_pdl,
         use_fused_finalize,
         mac,
+        direct is not None,
+    )
+    if direct is not None and not use_fused_finalize:
+        raise ValueError("direct requires use_fused_finalize")
+    rlocal, bases, rows_per_src = direct or (0, (0, 0, 0, 0), 1)
+    direct_args = (
+        cutlass.Int64(rlocal),
+        *(cutlass.Int64(x) for x in bases),
+        cutlass.Int32(rows_per_src),
     )
 
     ptrs = (
@@ -344,7 +359,7 @@ def fc2(
             cutlass.Float32, token_final_scales.data_ptr(), _GMEM, assumed_align=16
         ),
     )
-    dims = (permuted_m, n, k, num_experts, num_tokens, topk)
+    dims = (permuted_m, n, k, num_experts, num_tokens, topk, *direct_args)
     stream = _stream()
 
     shape = (permuted_m, n, k, num_experts)
@@ -377,6 +392,7 @@ def fc2(
                 raster_along_m=raster_along_m,
                 enable_pdl=enable_pdl,
                 use_fused_finalize=use_fused_finalize,
+                direct_single=direct is not None,
             )
             compiled = cute.compile(
                 gemm.wrapper,
