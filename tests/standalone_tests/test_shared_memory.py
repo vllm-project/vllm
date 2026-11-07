@@ -6,6 +6,7 @@
 import subprocess
 import sys
 from multiprocessing import resource_tracker, shared_memory
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,18 +87,22 @@ def resolve_on(
     return resolve_shm_wait_backend(mode)
 
 
+CURRENT = SimpleNamespace(Endpoint=object, Doorbell=object)
+OLDER = SimpleNamespace(Endpoint=object)  # built before the doorbell
 MISSING = ModuleNotFoundError(name="vllm._shm_wait")
 NOT_IMPORTED = AssertionError("the extension must not be imported")
 NOT_INSTALLED = "optional vllm._shm_wait extension is not installed"
+BUILT_FOR_OLDER = "vllm._shm_wait was built for an older vLLM"
 REQUIRES = "futex requires 64-bit Linux x86_64/aarch64 CPython with the GIL enabled"
 
 
 @pytest.mark.parametrize(
     "mode, extension, expected",
     [
-        pytest.param("auto", object(), ("futex", None), id="auto"),
+        pytest.param("auto", CURRENT, ("futex", None), id="auto"),
         pytest.param("stock", NOT_IMPORTED, ("stock", None), id="stock"),
         pytest.param("auto", MISSING, ("stock", NOT_INSTALLED), id="auto-missing"),
+        pytest.param("auto", OLDER, ("stock", BUILT_FOR_OLDER), id="auto-older"),
         pytest.param(
             "auto",
             ModuleNotFoundError(name="transitive_dependency"),
@@ -109,8 +114,8 @@ REQUIRES = "futex requires 64-bit Linux x86_64/aarch64 CPython with the GIL enab
     ],
 )
 def test_supported_runtime_selection(monkeypatch, mode, extension, expected):
-    """Only a missing optional extension falls back to stock: a broken installation
-    is never hidden."""
+    """Only a missing or older optional extension falls back to stock: a broken
+    installation is never hidden."""
     if isinstance(expected, type):
         with pytest.raises(expected):
             resolve_on(monkeypatch, mode, extension)

@@ -39,9 +39,14 @@ def resolve_shm_wait_backend(mode: str) -> tuple[str, str | None]:
         return "stock", reason
 
     try:
-        importlib.import_module("vllm._shm_wait")
+        module = importlib.import_module("vllm._shm_wait")
     except ModuleNotFoundError as error:
         if error.name != "vllm._shm_wait":
             raise
         return "stock", "optional vllm._shm_wait extension is not installed"
+    if not hasattr(module, "Doorbell"):
+        # Built before the doorbell and the read linger (an older precompiled
+        # wheel, say): its waits do not take this vLLM's arguments.
+        reason = "vllm._shm_wait was built for an older vLLM"
+        return "stock", reason
     return "futex", None
