@@ -1,0 +1,664 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Dispatch (+ local expert sort) and combine kernels of the Qwen4 MoE megakernel.
+
+Dispatch quantizes every local token to NVFP4 once and bulk-copies it to each
+rank that owns at least one of its top-k experts, into the receiver's
+``[src_rank][token]`` slab; routing rows go to every rank. After all sources
+have signalled, each rank sorts its local (token, expert) pairs into
+128-row expert tiles for the grouped GEMMs.
+
+Combine pushes the expert rank's pre-summed row of every received token back
+to the token's home rank, then each rank sums at most ``NUM_RANKS`` partial
+rows per token in fp32.
+"""
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+from cutlass import Float32, Int32, Int64
+
+from . import ptx
+from .layout import (
+    GEMM_EXPERTS,
+    LOCAL_EXPERTS,
+    NUM_RANKS,
+    ROW_BYTES,
+    SF_BYTES,
+    SLOTS,
+    SORT_EXPERTS,
+    TILE_M,
+    TOPK,
+    X_BYTES,
+    LocalLayout,
+    SymmLayout,
+)
+
+SLOT_BYTES = X_BYTES + SF_BYTES  # 1440
+BLOCKS_PER_LANE = SF_BYTES // 32  # 5 blocks of 16 elements per lane
+NO_EXPERT = -1
+EPL = SORT_EXPERTS // 32  # experts per lane in the warp-0 offset scan
+
+
+def _rank_of(expert_id):
+    return expert_id // LOCAL_EXPERTS
+
+
+class DispatchSort:
+    """One launch: quantize + push tokens, signal, wait, sort local pairs."""
+
+    def __init__(
+        self,
+        cap: int,
+        num_ctas: int,
+        warps: int = 8,
+        slots: int = 4,
+        trace: bool = False,
+        pdl: bool = False,
+        single_sort: bool = False,
+    ):
+        self.cap = cap
+        self.num_ctas = num_ctas
+        self.warps = warps
+        self.slots = slots
+        self.trace = trace
+        self.pdl = pdl
+        self.single_sort = single_sort
+        self.sl = SymmLayout(cap)
+        self.ll = LocalLayout(cap)
+        self.threads = warps * 32
+
+    @cute.jit
+    def _stamp(self, lws, kernel_id: int, slot: int):
+        if cutlass.const_expr(self.trace):
+            bidx, _, _ = cute.arch.block_idx()
+            tidx, _, _ = cute.arch.thread_idx()
+            if tidx == 0:
+                addr = (
+                    lws + self.ll.trace + Int64((kernel_id * 256 + bidx) * 8 + slot) * 8
+                )
+                ptx.st_b64(addr, ptx.globaltimer())
+
+    @cute.jit
+    def __call__(
+        self,
+        hs: Int64,
+        ids: Int64,
+        w: Int64,
+        m: Int32,
+        gs_ptr: Int64,
+        peers: Int64,
+        rank: Int32,
+        lws: Int64,
+        stream: cuda.CUstream,
+    ):
+        smem = self.warps * self.slots * SLOT_BYTES + 8 * SORT_EXPERTS * 4 + 256
+        self.kernel(hs, ids, w, m, gs_ptr, peers, rank, lws).launch(
+            grid=[self.num_ctas, 1, 1],
+            block=[self.threads, 1, 1],
+            smem=smem,
+            stream=stream,
+            use_pdl=self.pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        hs: Int64,
+        ids: Int64,
+        w: Int64,
+        m: Int32,
+        gs_ptr: Int64,
+        peers: Int64,
+        rank: Int32,
+        lws: Int64,
+    ):
+        sl, ll = self.sl, self.ll
+        cap = self.cap
+        G = self.num_ctas
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = tidx // 32
+        lane = tidx % 32
+
+        alloc = cutlass.utils.SmemAllocator()
+        slots_ptr = alloc.allocate_array(
+            cutlass.Uint8, self.warps * self.slots * SLOT_BYTES, byte_alignment=128
+        )
+        sort_ptr = alloc.allocate_array(Int32, 8 * SORT_EXPERTS + 64, byte_alignment=16)
+        s_slots = slots_ptr.toint()
+        s_sort = sort_ptr.toint()
+        s_hist = s_sort
+        s_base = s_sort + SORT_EXPERTS * 4
+        s_cur = s_sort + 2 * SORT_EXPERTS * 4
+        s_start = s_sort + 3 * SORT_EXPERTS * 4
+        s_cnt = s_sort + 4 * SORT_EXPERTS * 4
+        s_tstart = s_sort + 5 * SORT_EXPERTS * 4
+        s_misc = s_sort + 8 * SORT_EXPERTS * 4
+
+        if cutlass.const_expr(self.pdl):
+            cute.arch.griddepcontrol_wait()
+        ep = ptx.ld_volatile_b32(lws + ll.epoch)
+        self._stamp(lws, 0, 0)
+        par = ep & 1
+        local = ptx.ld_b64(peers + Int64(rank) * 8)
+
+        # zero sort scratch
+        i = tidx
+        while i < 3 * SORT_EXPERTS:
+            ptx.sts_b32(s_sort + i * 4, 0)
+            i += self.threads
+
+        # ------------------------------------------------------------------
+        # Phase 0: quantize and push local tokens
+        # ------------------------------------------------------------------
+        gs = ptx.as_f32(ptx.ld_b32(gs_ptr))
+        inv_gs = ptx.rcp(gs)
+        pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
+        slot = Int32(0)
+        t = bidx * self.warps + warp
+        while t < m:
+            my_id = Int32(-1)
+            my_w = Int32(0)
+            if lane < TOPK:
+                my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
+                my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
+            src = hs + Int64(t) * ROW_BYTES
+            raw = []
+            for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
+                b = lane + 32 * j
+                raw.append(ptx.ld_v4(src + b * 32))
+                raw.append(ptx.ld_v4(src + b * 32 + 16))
+            dst_rank = Int32(NUM_RANKS)
+            if lane < TOPK:
+                dst_rank = _rank_of(my_id)
+            mask = Int32(0)
+            for d in cutlass.range_constexpr(NUM_RANKS):
+                if cute.arch.vote_any_sync(dst_rank == d):
+                    mask = mask | (1 << d)
+
+            if lane == 0:
+                ptx.bulk_wait_read(self.slots - 1)
+            cute.arch.sync_warp()
+            s_row = s_slots + (warp * self.slots + slot) * SLOT_BYTES
+            for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
+                b = lane + 32 * j
+                q = raw[2 * j]
+                r = raw[2 * j + 1]
+                v = []
+                for x in (q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3]):
+                    v.append(ptx.bf16x2_lo(x))
+                    v.append(ptx.bf16x2_hi(x))
+                amax = Float32(0.0)
+                for e in v:
+                    amax = ptx.absmax(e, amax)
+                sf = ptx.f32_to_e4m3(gs * (amax * Float32(1.0 / 6.0)))
+                sff = ptx.e4m3_to_f32(sf)
+                scale = Float32(0.0)
+                if sff != Float32(0.0):
+                    scale = ptx.rcp(sff * inv_gs)
+                p0 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[:8]])
+                p1 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[8:]])
+                ptx.sts_v2(s_row + b * 8, p0, p1)
+                ptx.sts_u8(s_row + X_BYTES + b, sf)
+            if lane < SLOTS:
+                row = Int64(rank * cap + t) * SLOTS + lane
+                for d in cutlass.range_constexpr(NUM_RANKS):
+                    ptx.st_b32(pb[d] + sl.ids + row * 4, my_id)
+                    ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
+            ptx.fence_proxy_async_shared()
+            cute.arch.sync_warp()
+            if lane == 0:
+                tok = Int64(rank * cap + t)
+                for d in cutlass.range_constexpr(NUM_RANKS):
+                    if ((mask >> d) & 1) != 0:
+                        ptx.bulk_s2g(pb[d] + sl.x + tok * X_BYTES, s_row, X_BYTES)
+                        ptx.bulk_s2g(
+                            pb[d] + sl.sf + tok * SF_BYTES, s_row + X_BYTES, SF_BYTES
+                        )
+                ptx.bulk_commit()
+            slot = (slot + 1) % self.slots
+            t += G * self.warps
+
+        self._stamp(lws, 0, 1)
+        if lane == 0:
+            ptx.bulk_wait(0)
+            ptx.fence_proxy_async()
+        if bidx == 0:
+            if tidx == 0:
+                for d in cutlass.range_constexpr(NUM_RANKS):
+                    ptx.st_b32(pb[d] + sl.recv_m + rank * 4, m)
+        cute.arch.barrier()
+        self._stamp(lws, 0, 2)
+        _signal_peers_once(lws + ll.arrive0, G, pb, sl.disp_cnt, rank)
+
+        # ------------------------------------------------------------------
+        # Phase 1: wait for every source
+        # ------------------------------------------------------------------
+        _wait_flags(local + sl.disp_cnt, ep + 1)
+        if cutlass.const_expr(self.pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+        self._stamp(lws, 0, 3)
+
+        # ------------------------------------------------------------------
+        # Phase 2: sort local pairs by expert
+        # ------------------------------------------------------------------
+        m0 = ptx.ld_volatile_b32(local + sl.recv_m)
+        m1 = ptx.ld_volatile_b32(local + sl.recv_m + 4)
+        m2 = ptx.ld_volatile_b32(local + sl.recv_m + 8)
+        m3 = ptx.ld_volatile_b32(local + sl.recv_m + 12)
+        e1 = m0 * SLOTS
+        e2 = e1 + m1 * SLOTS
+        e3 = e2 + m2 * SLOTS
+        total = e3 + m3 * SLOTS
+        if cutlass.const_expr(self.single_sort):
+            # Tiny batches: CTA 0 sorts everything in smem, no grid barrier.
+            lo = Int32(0)
+            hi = total * Int32(bidx == 0)
+        else:
+            chunk = (total + G - 1) // G
+            lo = bidx * chunk
+            hi = lo + chunk
+            if hi > total:
+                hi = total
+        lo_e = rank * LOCAL_EXPERTS
+
+        T = self.threads
+        i = lo + tidx
+        while i < hi:
+            raw = [self._raw_id(i + u * T, hi, e1, e2, e3, local) for u in range(4)]
+            les = [_local_of(x, lo_e) for x in raw]
+            for u in cutlass.range_constexpr(4):
+                if les[u] >= 0:
+                    ptx.atom_add_shared(s_hist + les[u] * 4, 1)
+            i += 4 * T
+        cute.arch.barrier()
+        self._stamp(lws, 0, 4)
+        counts = lws + ll.counts + par * SORT_EXPERTS * 4
+        if cutlass.const_expr(not self.single_sort):
+            if tidx < SORT_EXPERTS:
+                h = ptx.lds_b32(s_hist + tidx * 4)
+                b0 = Int32(0)
+                if h > 0:
+                    b0 = ptx.atom_add_gpu(counts + tidx * 4, h)
+                ptx.sts_b32(s_base + tidx * 4, b0)
+            cute.arch.barrier()
+            _grid_barrier(lws + ll.gbar_cnt, lws + ll.gbar, G)
+        self._stamp(lws, 0, 5)
+
+        # per-expert padded starts (warp 0, 4 experts per lane)
+        if warp == 0:
+            c = []
+            nt = []
+            for k in cutlass.range_constexpr(EPL):
+                if cutlass.const_expr(self.single_sort):
+                    ck = ptx.lds_b32(s_hist + (lane * EPL + k) * 4)
+                else:
+                    ck = ptx.ld_volatile_b32(counts + (lane * EPL + k) * 4)
+                c.append(ck)
+                nt.append((ck + TILE_M - 1) // TILE_M)
+            s = nt[0]
+            for k in cutlass.range_constexpr(1, EPL):
+                s = s + nt[k]
+            incl = s
+            for off in cutlass.range_constexpr(5):
+                o = 1 << off
+                v = cute.arch.shuffle_sync(incl, lane - o)
+                if lane >= o:
+                    incl = incl + v
+            run = incl - s
+            for k in cutlass.range_constexpr(EPL):
+                e = lane * EPL + k
+                ptx.sts_b32(s_cnt + e * 4, c[k])
+                ptx.sts_b32(s_tstart + e * 4, run)
+                ptx.sts_b32(s_start + e * 4, run * TILE_M)
+                run = run + nt[k]
+            if lane == 31:
+                ptx.sts_b32(s_misc, incl)
+        cute.arch.barrier()
+
+        if bidx == 0:
+            if tidx == 0:
+                ptx.st_b32(lws + ll.ntiles, ptx.lds_b32(s_misc))
+            if tidx < GEMM_EXPERTS:
+                ce = ptx.lds_b32(s_cnt + tidx * 4)
+                ts = ptx.lds_b32(s_tstart + tidx * 4)
+                st0 = ptx.lds_b32(s_start + tidx * 4)
+                lim = st0 + ce
+                k = Int32(0)
+                while k * TILE_M < ce:
+                    ptx.st_b32(lws + ll.tile_expert + (ts + k) * 4, tidx)
+                    ptx.st_b32(lws + ll.tile_limit + (ts + k) * 4, lim)
+                    k += 1
+            if tidx < SORT_EXPERTS:
+                # counts of the other parity are free: clear for the next call
+                ptx.st_b32(lws + ll.counts + (1 - par) * SORT_EXPERTS * 4 + tidx * 4, 0)
+
+        i = lo + tidx
+        while i < hi:
+            raw = [self._raw_id(i + u * T, hi, e1, e2, e3, local) for u in range(4)]
+            les = [_local_of(x, lo_e) for x in raw]
+            for u in cutlass.range_constexpr(4):
+                le = les[u]
+                if le >= 0:
+                    pos = (
+                        ptx.lds_b32(s_start + le * 4)
+                        + ptx.lds_b32(s_base + le * 4)
+                        + ptx.atom_add_shared(s_cur + le * 4, 1)
+                    )
+                    ex = self._expanded(i + u * T, e1, e2, e3)
+                    ptx.st_b32(lws + ll.perm + Int64(pos) * 4, ex)
+            i += 4 * T
+        self._stamp(lws, 0, 6)
+
+    @cute.jit
+    def _raw_id(self, i, hi, e1, e2, e3, local):
+        res = Int32(NO_EXPERT)
+        if i < hi:
+            s, rem = _src_of(i, e1, e2, e3)
+            row = Int64(s * self.cap) * SLOTS + rem
+            res = ptx.ld_b32(local + self.sl.ids + row * 4)
+        return res
+
+    @cute.jit
+    def _expanded(self, i, e1, e2, e3):
+        s, rem = _src_of(i, e1, e2, e3)
+        return s * self.cap * SLOTS + rem
+
+
+class Combine:
+    """One launch: push pre-summed rows home, signal, wait, reduce, bump epoch.
+
+    ``acc`` is the expert rank's ``[NUM_RANKS * cap, HIDDEN]`` bf16 buffer that
+    the FC2 epilogue accumulates the routed outputs into; pushed rows are
+    cleared for the next call.
+    """
+
+    CHUNKS = ROW_BYTES // 16  # 320 x 16 B per row
+
+    def __init__(
+        self,
+        cap: int,
+        num_ctas: int,
+        warps: int = 8,
+        slots: int = 4,
+        trace: bool = False,
+        pdl: bool = False,
+        single_sort: bool = False,
+    ):
+        self.cap = cap
+        self.num_ctas = num_ctas
+        self.warps = warps
+        self.slots = slots
+        self.trace = trace
+        self.pdl = pdl
+        self.single_sort = single_sort
+        self.sl = SymmLayout(cap)
+        self.ll = LocalLayout(cap)
+        self.threads = warps * 32
+
+    @cute.jit
+    def _stamp(self, lws, kernel_id: int, slot: int):
+        if cutlass.const_expr(self.trace):
+            bidx, _, _ = cute.arch.block_idx()
+            tidx, _, _ = cute.arch.thread_idx()
+            if tidx == 0:
+                addr = (
+                    lws + self.ll.trace + Int64((kernel_id * 256 + bidx) * 8 + slot) * 8
+                )
+                ptx.st_b64(addr, ptx.globaltimer())
+
+    @cute.jit
+    def _push_row(self, vals, src, s, t, slot, s_slots, warp, lane, rank, pb):
+        """Stage one acc row in smem, clear it, bulk-copy it to its home rank."""
+        nchunk = self.CHUNKS // 32
+        if lane == 0:
+            ptx.bulk_wait_read(self.slots - 1)
+        cute.arch.sync_warp()
+        s_row = s_slots + (warp * self.slots + slot) * ROW_BYTES
+        for c in cutlass.range_constexpr(nchunk):
+            v = vals[c]
+            ptx.sts_v4(s_row + (lane + 32 * c) * 16, v[0], v[1], v[2], v[3])
+        for c in cutlass.range_constexpr(nchunk):
+            ptx.st_v4(src + (lane + 32 * c) * 16, 0, 0, 0, 0)
+        ptx.fence_proxy_async_shared()
+        cute.arch.sync_warp()
+        if lane == 0:
+            dst = Int64(rank * self.cap + t) * ROW_BYTES + self.sl.comb
+            base = pb[0]
+            for d in cutlass.range_constexpr(1, NUM_RANKS):
+                if s == d:
+                    base = pb[d]
+            ptx.bulk_s2g(base + dst, s_row, ROW_BYTES)
+            ptx.bulk_commit()
+        return (slot + 1) % self.slots
+
+    @cute.jit
+    def __call__(
+        self,
+        out: Int64,
+        ids: Int64,
+        m: Int32,
+        acc: Int64,
+        peers: Int64,
+        rank: Int32,
+        lws: Int64,
+        stream: cuda.CUstream,
+    ):
+        smem = self.warps * self.slots * ROW_BYTES + 128
+        self.kernel(out, ids, m, acc, peers, rank, lws).launch(
+            grid=[self.num_ctas, 1, 1],
+            block=[self.threads, 1, 1],
+            smem=smem,
+            stream=stream,
+            use_pdl=self.pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        out: Int64,
+        ids: Int64,
+        m: Int32,
+        acc: Int64,
+        peers: Int64,
+        rank: Int32,
+        lws: Int64,
+    ):
+        sl, ll = self.sl, self.ll
+        cap = self.cap
+        G = self.num_ctas
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = tidx // 32
+        lane = tidx % 32
+
+        alloc = cutlass.utils.SmemAllocator()
+        slots_ptr = alloc.allocate_array(
+            cutlass.Uint8, self.warps * self.slots * ROW_BYTES, byte_alignment=128
+        )
+        s_slots = slots_ptr.toint()
+
+        if cutlass.const_expr(self.pdl):
+            cute.arch.griddepcontrol_wait()
+        ep = ptx.ld_volatile_b32(lws + ll.epoch)
+        self._stamp(lws, 1, 0)
+        local = ptx.ld_b64(peers + Int64(rank) * 8)
+        lo_e = rank * LOCAL_EXPERTS
+
+        # ------------------------------------------------------------------
+        # Phase 0: push received tokens' partial sums home
+        # ------------------------------------------------------------------
+        m0 = ptx.ld_volatile_b32(local + sl.recv_m)
+        m1 = ptx.ld_volatile_b32(local + sl.recv_m + 4)
+        m2 = ptx.ld_volatile_b32(local + sl.recv_m + 8)
+        m3 = ptx.ld_volatile_b32(local + sl.recv_m + 12)
+        # Visit sources in the order rank+1, rank+2, rank+3, rank so that the
+        # ranks push to distinct destinations at any time (no incast).
+        mr = [m0, m1, m2, m3]
+        sel = [(rank + 1 + i) % NUM_RANKS for i in range(NUM_RANKS)]
+        rot = [
+            mr[0] * Int32(sel[i] == 0)
+            + mr[1] * Int32(sel[i] == 1)
+            + mr[2] * Int32(sel[i] == 2)
+            + mr[3] * Int32(sel[i] == 3)
+            for i in range(NUM_RANKS)
+        ]
+        e1 = rot[0]
+        e2 = e1 + rot[1]
+        e3 = e2 + rot[2]
+        total = e3 + rot[3]
+        pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
+        nchunk = self.CHUNKS // 32
+        slot = Int32(0)
+        j = bidx * self.warps + warp
+        while j < total:
+            si, t = _src_of(j, e1, e2, e3)
+            s = (rank + 1 + si) % NUM_RANKS
+            tok = Int64(s * cap + t)
+            raw = Int32(NO_EXPERT)
+            if lane < SLOTS:
+                raw = ptx.ld_b32(local + sl.ids + (tok * SLOTS + lane) * 4)
+            src = acc + tok * ROW_BYTES
+            vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
+            hit = _local_of(raw, lo_e) >= 0
+            if cute.arch.vote_any_sync(hit):
+                slot = self._push_row(
+                    vals, src, s, t, slot, s_slots, warp, lane, rank, pb
+                )
+            j += G * self.warps
+
+        self._stamp(lws, 1, 1)
+        if lane == 0:
+            ptx.bulk_wait(0)
+            ptx.fence_proxy_async()
+        cute.arch.barrier()
+        self._stamp(lws, 1, 2)
+        _signal_peers_once(lws + ll.arrive1, G, pb, sl.comb_cnt, rank)
+        _wait_flags(local + sl.comb_cnt, ep + 1)
+        self._stamp(lws, 1, 3)
+
+        # ------------------------------------------------------------------
+        # Phase 1: out[t] = sum of the partial rows of t's expert ranks
+        # ------------------------------------------------------------------
+        passes = 2
+        per_pass = nchunk // passes
+        t = bidx * self.warps + warp
+        while t < m:
+            r_of = Int32(NUM_RANKS)
+            if lane < TOPK:
+                r_of = _rank_of(ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4))
+            mask = Int32(0)
+            for q in cutlass.range_constexpr(NUM_RANKS):
+                if cute.arch.vote_any_sync(r_of == q):
+                    mask = mask | (1 << q)
+            for hh in cutlass.range_constexpr(passes):
+                cs = range(hh * per_pass, (hh + 1) * per_pass)
+                loaded = []
+                for q in cutlass.range_constexpr(NUM_RANKS):
+                    row = local + sl.comb + Int64(q * cap + t) * ROW_BYTES
+                    loaded.append([ptx.ld_v4(row + (lane + 32 * c) * 16) for c in cs])
+                keep = [Int32(0) - ((mask >> q) & 1) for q in range(NUM_RANKS)]
+                for ci, c in enumerate(cs):
+                    acc8 = [Float32(0.0)] * 8
+                    for q in cutlass.range_constexpr(NUM_RANKS):
+                        v = [x & keep[q] for x in loaded[q][ci]]
+                        for h in cutlass.range_constexpr(4):
+                            acc8[2 * h] = acc8[2 * h] + ptx.bf16x2_lo(v[h])
+                            acc8[2 * h + 1] = acc8[2 * h + 1] + ptx.bf16x2_hi(v[h])
+                    ptx.st_v4(
+                        out + Int64(t) * ROW_BYTES + (lane + 32 * c) * 16,
+                        ptx.pack_bf16x2(acc8[0], acc8[1]),
+                        ptx.pack_bf16x2(acc8[2], acc8[3]),
+                        ptx.pack_bf16x2(acc8[4], acc8[5]),
+                        ptx.pack_bf16x2(acc8[6], acc8[7]),
+                    )
+            t += G * self.warps
+
+        # ------------------------------------------------------------------
+        # Phase 2: the last CTA advances the epoch
+        # ------------------------------------------------------------------
+        cute.arch.barrier()
+        self._stamp(lws, 1, 4)
+        if tidx == 0:
+            ptx.fence_acq_rel_gpu()
+            old = ptx.atom_add_gpu(lws + ll.done, 1)
+            if old == G - 1:
+                ptx.st_b32(lws + ll.done, 0)
+                ptx.fence_acq_rel_gpu()
+                ptx.st_b32(lws + ll.epoch, ep + 1)
+
+
+@cute.jit
+def _signal_peers_once(ctr, G, pb, flag_off, rank):
+    """The last CTA to arrive bumps every peer's flag for this rank once.
+
+    Call after a CTA barrier that follows the CTA's (completed) remote writes.
+    """
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx == 0:
+        old = ptx.atom_add_acq_rel_gpu(ctr, 1)
+        if old == G - 1:
+            ptx.st_b32(ctr, 0)
+            # One release fence, then independent relaxed signals: chained
+            # red.release ops would each wait for the previous one's ack.
+            ptx.fence_acq_rel_sys()
+            for d in cutlass.range_constexpr(NUM_RANKS):
+                ptx.red_relaxed_sys_add(pb[d] + flag_off + rank * 4, 1)
+
+
+@cute.jit
+def _wait_flags(flags, target):
+    """Threads 0..NUM_RANKS-1 wait for one source each, then the CTA syncs."""
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx < NUM_RANKS:
+        addr = flags + tidx * 4
+        while ptx.ld_relaxed_sys(addr) - target < 0:
+            pass
+        ptx.ld_acquire_sys(addr)
+    cute.arch.barrier()
+
+
+@cute.jit
+def _grid_barrier(cnt, gen, G):
+    """Generation barrier over the G co-resident CTAs of one launch."""
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx == 0:
+        g0 = ptx.ld_volatile_b32(gen)
+        old = ptx.atom_add_acq_rel_gpu(cnt, 1)
+        if old == G - 1:
+            ptx.st_b32(cnt, 0)
+            ptx.red_release_gpu_add(gen, 1)
+        else:
+            while ptx.ld_acquire_gpu(gen) == g0:
+                pass
+    cute.arch.barrier()
+
+
+@cute.jit
+def _local_of(expert_id, lo_e):
+    """Local GEMM expert index of a routing slot, or -1."""
+    res = Int32(-1)
+    le = expert_id - lo_e
+    if expert_id >= 0:
+        if le >= 0:
+            if le < LOCAL_EXPERTS:
+                res = le
+    return res
+
+
+@cute.jit
+def _src_of(i, e1, e2, e3):
+    """Split a flat index over the four source slabs into (src, rem)."""
+    s = Int32(0)
+    base = Int32(0)
+    if i >= e1:
+        s = Int32(1)
+        base = e1
+    if i >= e2:
+        s = Int32(2)
+        base = e2
+    if i >= e3:
+        s = Int32(3)
+        base = e3
+    return s, i - base

@@ -57,6 +57,10 @@ include = ["vllm*"]
 # `vllm` is the only installed package; everything else is standalone scripts
 "!vllm/**" = ["INP"]
 "vllm/third_party/**" = ["ALL"]
+# Vendored FlashInfer CuTeDSL kernels (kept close to upstream for diffing).
+"vllm/model_executor/layers/fused_moe/qwen4_mega_moe/gemm/{fc1_kernel,fc2_kernel,custom_pipeline,utils}.py" = ["ALL"]
+# CuTeDSL kernels: `and` on dynamic values is not allowed in a device `if`.
+"vllm/model_executor/layers/fused_moe/qwen4_mega_moe/comm.py" = ["SIM102"]
 "vllm/version.py" = ["F401"]
 # packages re-export their submodules
 "vllm/**/__init__.py" = ["F403"]

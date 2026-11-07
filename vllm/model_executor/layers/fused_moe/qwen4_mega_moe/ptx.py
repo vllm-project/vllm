@@ -1,0 +1,495 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Inline-PTX helpers on raw 64-bit global and 32-bit shared addresses.
+
+The communication kernels address the symmetric buffers of all EP ranks
+through raw peer pointers, so they use explicit PTX instead of CuTe tensors.
+"""
+
+from cutlass import Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
+
+
+def _i32(x, loc, ip):
+    return Int32(x).ir_value(loc=loc, ip=ip)
+
+
+def _i64(x, loc, ip):
+    return Int64(x).ir_value(loc=loc, ip=ip)
+
+
+def _f32(x, loc, ip):
+    return Float32(x).ir_value(loc=loc, ip=ip)
+
+
+def _asm(ret, args, text, cons, loc, ip):
+    return llvm.inline_asm(
+        ret, args, text, cons, has_side_effects=True, asm_dialect=0, loc=loc, ip=ip
+    )
+
+
+def _unpack(res, n, loc, ip):
+    return [
+        Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(n)
+    ]
+
+
+# ----------------------------------------------------------------------------
+# Global memory
+# ----------------------------------------------------------------------------
+
+
+@dsl_user_op
+def ld_v4(addr, *, loc=None, ip=None):
+    res = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [_i64(addr, loc, ip)],
+        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        loc,
+        ip,
+    )
+    return _unpack(res, 4, loc, ip)
+
+
+@dsl_user_op
+def ld_b32(addr, *, loc=None, ip=None):
+    return Int32(
+        _asm(T.i32(), [_i64(addr, loc, ip)], "ld.global.b32 $0, [$1];", "=r,l", loc, ip)
+    )
+
+
+@dsl_user_op
+def ld_b64(addr, *, loc=None, ip=None):
+    return Int64(
+        _asm(T.i64(), [_i64(addr, loc, ip)], "ld.global.b64 $0, [$1];", "=l,l", loc, ip)
+    )
+
+
+@dsl_user_op
+def ld_volatile_b32(addr, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip)],
+            "ld.volatile.global.b32 $0, [$1];",
+            "=r,l,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_b32(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(v, loc, ip)],
+        "st.global.b32 [$0], $1;",
+        "l,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def st_v4(addr, a, b, c, d, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip)] + [_i32(x, loc, ip) for x in (a, b, c, d)],
+        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def atom_add_gpu(addr, v, *, loc=None, ip=None):
+    """Relaxed gpu-scope atomic add, returns the old value."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip), _i32(v, loc, ip)],
+            "atom.relaxed.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def atom_add_acq_rel_gpu(addr, v, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip), _i32(v, loc, ip)],
+            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def red_release_gpu_add(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(v, loc, ip)],
+        "red.release.gpu.global.add.u32 [$0], $1;",
+        "l,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def red_release_sys_add(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(v, loc, ip)],
+        "red.release.sys.global.add.u32 [$0], $1;",
+        "l,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def red_relaxed_sys_add(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(v, loc, ip)],
+        "red.relaxed.sys.global.add.u32 [$0], $1;",
+        "l,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def ld_acquire_gpu(addr, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip)],
+            "ld.acquire.gpu.global.b32 $0, [$1];",
+            "=r,l,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_acquire_sys(addr, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip)],
+            "ld.acquire.sys.global.b32 $0, [$1];",
+            "=r,l,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_relaxed_sys(addr, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip)],
+            "ld.relaxed.sys.global.b32 $0, [$1];",
+            "=r,l,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def fence_acq_rel_sys(*, loc=None, ip=None):
+    _asm(None, [], "fence.acq_rel.sys;", "~{memory}", loc, ip)
+
+
+@dsl_user_op
+def fence_acq_rel_gpu(*, loc=None, ip=None):
+    _asm(None, [], "fence.acq_rel.gpu;", "~{memory}", loc, ip)
+
+
+@dsl_user_op
+def fence_proxy_async(*, loc=None, ip=None):
+    _asm(None, [], "fence.proxy.async;", "~{memory}", loc, ip)
+
+
+@dsl_user_op
+def fence_proxy_async_shared(*, loc=None, ip=None):
+    _asm(None, [], "fence.proxy.async.shared::cta;", "~{memory}", loc, ip)
+
+
+# ----------------------------------------------------------------------------
+# Shared memory (32-bit shared-window addresses)
+# ----------------------------------------------------------------------------
+
+
+@dsl_user_op
+def sts_v4(addr, a, b, c, d, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i32(addr, loc, ip)] + [_i32(x, loc, ip) for x in (a, b, c, d)],
+        "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
+        "r,r,r,r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def sts_v2(addr, a, b, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i32(addr, loc, ip), _i32(a, loc, ip), _i32(b, loc, ip)],
+        "st.shared.v2.b32 [$0], {$1, $2};",
+        "r,r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def sts_b32(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i32(addr, loc, ip), _i32(v, loc, ip)],
+        "st.shared.b32 [$0], $1;",
+        "r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def sts_u8(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i32(addr, loc, ip), _i32(v, loc, ip)],
+        "st.shared.u8 [$0], $1;",
+        "r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def lds_b32(addr, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i32(addr, loc, ip)],
+            "ld.shared.b32 $0, [$1];",
+            "=r,r,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def lds_v4(addr, *, loc=None, ip=None):
+    res = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [_i32(addr, loc, ip)],
+        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r,~{memory}",
+        loc,
+        ip,
+    )
+    return _unpack(res, 4, loc, ip)
+
+
+@dsl_user_op
+def atom_add_shared(addr, v, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i32(addr, loc, ip), _i32(v, loc, ip)],
+            "atom.shared.add.u32 $0, [$1], $2;",
+            "=r,r,r,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
+# ----------------------------------------------------------------------------
+# Bulk async copies (TMA engine, non-tensor)
+# ----------------------------------------------------------------------------
+
+
+@dsl_user_op
+def bulk_s2g(dst, src_smem, nbytes, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(dst, loc, ip), _i32(src_smem, loc, ip), _i32(nbytes, loc, ip)],
+        "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2;",
+        "l,r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def bulk_commit(*, loc=None, ip=None):
+    _asm(None, [], "cp.async.bulk.commit_group;", "~{memory}", loc, ip)
+
+
+@dsl_user_op
+def bulk_wait_read(n: int, *, loc=None, ip=None):
+    _asm(None, [], f"cp.async.bulk.wait_group.read {n};", "~{memory}", loc, ip)
+
+
+@dsl_user_op
+def bulk_wait(n: int, *, loc=None, ip=None):
+    _asm(None, [], f"cp.async.bulk.wait_group {n};", "~{memory}", loc, ip)
+
+
+# ----------------------------------------------------------------------------
+# Conversions
+# ----------------------------------------------------------------------------
+
+
+@dsl_user_op
+def as_f32(x, *, loc=None, ip=None):
+    return Float32(
+        _asm(T.f32(), [_i32(x, loc, ip)], "mov.b32 $0, $1;", "=f,r", loc, ip)
+    )
+
+
+@dsl_user_op
+def as_i32(x, *, loc=None, ip=None):
+    return Int32(_asm(T.i32(), [_f32(x, loc, ip)], "mov.b32 $0, $1;", "=r,f", loc, ip))
+
+
+def bf16x2_lo(x):
+    return as_f32(x << 16)
+
+
+def bf16x2_hi(x):
+    return as_f32(x & Int32(-65536))
+
+
+@dsl_user_op
+def pack_bf16x2(lo, hi, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_f32(hi, loc, ip), _f32(lo, loc, ip)],
+            "cvt.rn.bf16x2.f32 $0, $1, $2;",
+            "=r,f,f",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def absmax(a, b, *, loc=None, ip=None):
+    """max(|a|, b) for b >= 0."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [_f32(a, loc, ip), _f32(b, loc, ip)],
+            "{ .reg .f32 t; abs.f32 t, $1; max.f32 $0, t, $2; }",
+            "=f,f,f",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def rcp(x, *, loc=None, ip=None):
+    return Float32(
+        _asm(T.f32(), [_f32(x, loc, ip)], "rcp.approx.ftz.f32 $0, $1;", "=f,f", loc, ip)
+    )
+
+
+@dsl_user_op
+def f32_to_e4m3(x, *, loc=None, ip=None):
+    """Saturating round-to-nearest E4M3 byte of x (in the low 8 bits)."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_f32(x, loc, ip)],
+            "{ .reg .b16 h; .reg .f32 z; mov.f32 z, 0f00000000;"
+            " cvt.rn.satfinite.e4m3x2.f32 h, z, $1; cvt.u32.u16 $0, h; }",
+            "=r,f",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def e4m3_to_f32(b, *, loc=None, ip=None):
+    return Float32(
+        _asm(
+            T.f32(),
+            [_i32(b, loc, ip)],
+            "{ .reg .b16 h; .reg .b32 r; .reg .f16 lo; .reg .f16 hi;"
+            " cvt.u16.u32 h, $1; cvt.rn.f16x2.e4m3x2 r, h; mov.b32 {lo, hi}, r;"
+            " cvt.f32.f16 $0, lo; }",
+            "=f,r",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def f32x8_to_e2m1x8(v0, v1, v2, v3, v4, v5, v6, v7, *, loc=None, ip=None):
+    """Pack 8 floats into 8 E2M1 nibbles; element 0 in the lowest nibble."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_f32(v, loc, ip) for v in (v0, v1, v2, v3, v4, v5, v6, v7)],
+            "{ .reg .b8 b0; .reg .b8 b1; .reg .b8 b2; .reg .b8 b3;"
+            " cvt.rn.satfinite.e2m1x2.f32 b0, $2, $1;"
+            " cvt.rn.satfinite.e2m1x2.f32 b1, $4, $3;"
+            " cvt.rn.satfinite.e2m1x2.f32 b2, $6, $5;"
+            " cvt.rn.satfinite.e2m1x2.f32 b3, $8, $7;"
+            " mov.b32 $0, {b0, b1, b2, b3}; }",
+            "=r,f,f,f,f,f,f,f,f",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def globaltimer(*, loc=None, ip=None):
+    return Int64(_asm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", loc, ip))
+
+
+@dsl_user_op
+def st_b64(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i64(v, loc, ip)],
+        "st.global.b64 [$0], $1;",
+        "l,l,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def ex2(x, *, loc=None, ip=None):
+    return Float32(
+        _asm(T.f32(), [_f32(x, loc, ip)], "ex2.approx.ftz.f32 $0, $1;", "=f,f", loc, ip)
+    )

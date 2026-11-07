@@ -70,9 +70,11 @@ def _config(
 
 
 def _self_dispatching_config(
-    draft_moe: str | None, draft_arch: str = "Qwen4ExpMTP"
+    draft_moe: str | None,
+    draft_arch: str = "Qwen4ExpMTP",
+    target_moe: str = "flashinfer_moe_ep_cutedsl",
 ) -> _VllmConfig:
-    cfg = _config("flashinfer_moe_ep_cutedsl", draft_moe, draft_arch)
+    cfg = _config(target_moe, draft_moe, draft_arch)
     cfg.parallel_config.all2all_backend = "passthrough"
     return cfg
 
@@ -115,15 +117,16 @@ def test_override_does_not_mutate_the_target_config():
     assert cfg.kernel_config.moe_backend == "flashinfer_b12x"
 
 
+@pytest.mark.parametrize("target_moe", ["flashinfer_moe_ep_cutedsl", "qwen4_mega_moe"])
 @pytest.mark.parametrize("draft_moe", [None, "flashinfer_trtllm"])
-def test_draft_leaves_self_dispatching_target_backend(draft_moe):
+def test_draft_leaves_self_dispatching_target_backend(draft_moe, target_moe):
     """A draft not validated with the target's self-dispatching backend (e.g.
     an FP8 MTP head of an NVFP4 target) needs a regular backend and all2all."""
-    cfg = _self_dispatching_config(draft_moe)
+    cfg = _self_dispatching_config(draft_moe, target_moe=target_moe)
     used = _capture_draft_config(cfg)
     assert used.kernel_config.moe_backend == (draft_moe or "auto")
     assert used.parallel_config.all2all_backend == "allgather_reducescatter"
-    assert cfg.kernel_config.moe_backend == "flashinfer_moe_ep_cutedsl"
+    assert cfg.kernel_config.moe_backend == target_moe
     assert cfg.parallel_config.all2all_backend == "passthrough"
 
 

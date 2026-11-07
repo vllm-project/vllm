@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Geometry and buffer layout of the Qwen4 MoE megakernel workspace."""
+
+from dataclasses import dataclass
+
+HIDDEN = 2560
+INTER = 640
+TOPK = 10
+# Routing slots per token in the exchanged tables.
+SLOTS = TOPK
+NUM_EXPERTS = 512
+NUM_RANKS = 4
+LOCAL_EXPERTS = NUM_EXPERTS // NUM_RANKS
+GEMM_EXPERTS = LOCAL_EXPERTS
+SF_VEC = 16
+X_BYTES = HIDDEN // 2
+SF_BYTES = HIDDEN // SF_VEC
+ROW_BYTES = HIDDEN * 2
+TILE_M = 128
+# Sort tables are sized for 32 lanes x 5 experts >= GEMM_EXPERTS.
+SORT_EXPERTS = 160
+
+
+def _align(x: int, a: int) -> int:
+    return (x + a - 1) // a * a
+
+
+def max_num_tiles(num_tokens: int, tile: int = TILE_M) -> int:
+    pairs = num_tokens * SLOTS
+    if pairs <= GEMM_EXPERTS:
+        return pairs
+    return (pairs + (tile - 1) * GEMM_EXPERTS) // tile
+
+
+@dataclass(frozen=True)
+class SymmLayout:
+    """Byte offsets inside one rank's symmetric buffer.
+
+    Slabs indexed ``[src_rank][token]`` are written by the source rank:
+    ``x``/``sf`` hold the NVFP4 token, ``ids``/``w`` its routing. ``comb`` is
+    indexed ``[expert_rank][token]`` and receives the expert rank's partial
+    sum of this rank's token. Counters are monotonic and compared to
+    ``(epoch + 1) * num_ctas``.
+    """
+
+    cap: int
+
+    @property
+    def x(self) -> int:
+        return 0
+
+    @property
+    def sf(self) -> int:
+        return self.x + NUM_RANKS * self.cap * X_BYTES
+
+    @property
+    def ids(self) -> int:
+        return self.sf + NUM_RANKS * self.cap * SF_BYTES
+
+    @property
+    def w(self) -> int:
+        return self.ids + NUM_RANKS * self.cap * SLOTS * 4
+
+    @property
+    def comb(self) -> int:
+        return _align(self.w + NUM_RANKS * self.cap * SLOTS * 4, 4096)
+
+    @property
+    def meta(self) -> int:
+        return self.comb + NUM_RANKS * self.cap * ROW_BYTES
+
+    @property
+    def recv_m(self) -> int:
+        return self.meta
+
+    @property
+    def disp_cnt(self) -> int:
+        return self.meta + 128
+
+    @property
+    def comb_cnt(self) -> int:
+        return self.meta + 256
+
+    @property
+    def nbytes(self) -> int:
+        return self.meta + 4096
+
+
+@dataclass(frozen=True)
+class LocalLayout:
+    """Byte offsets inside one rank's private int32 workspace."""
+
+    cap: int
+
+    @property
+    def max_tiles(self) -> int:
+        return max_num_tiles(NUM_RANKS * self.cap)
+
+    @property
+    def max_perm(self) -> int:
+        return self.max_tiles * TILE_M
+
+    @property
+    def epoch(self) -> int:
+        return 0
+
+    @property
+    def gbar(self) -> int:
+        return 128
+
+    @property
+    def done(self) -> int:
+        return 256
+
+    @property
+    def ntiles(self) -> int:
+        return 384
+
+    @property
+    def counts(self) -> int:
+        # [2][SORT_EXPERTS], indexed by epoch parity
+        return 512
+
+    @property
+    def arrive0(self) -> int:
+        return 512 + 2 * SORT_EXPERTS * 4
+
+    @property
+    def arrive1(self) -> int:
+        return self.arrive0 + 128
+
+    @property
+    def gbar_cnt(self) -> int:
+        return self.arrive0 + 256
+
+    @property
+    def tile_expert(self) -> int:
+        return self.arrive0 + 512
+
+    @property
+    def tile_limit(self) -> int:
+        return self.tile_expert + _align(self.max_tiles * 4, 128)
+
+    @property
+    def perm(self) -> int:
+        return self.tile_limit + _align(self.max_tiles * 4, 128)
+
+    @property
+    def trace(self) -> int:
+        # [2 kernels][256 CTAs][8] int64 phase timestamps (debug only)
+        return self.perm + _align(self.max_perm * 4, 128)
+
+    @property
+    def nbytes(self) -> int:
+        return self.trace + 2 * 256 * 8 * 8

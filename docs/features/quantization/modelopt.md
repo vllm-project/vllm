@@ -70,6 +70,16 @@ other dispatch paths retain their backend-specific behavior.
 Set `VLLM_MOE_SKIP_PADDING=0` before starting the engine to disable this
 optimization for comparisons.
 
+## Qwen3.8-Flash-Next NVFP4 MoE megakernel
+
+`--moe-backend qwen4_mega_moe` runs the routed experts of `nvidia/Qwen3.8-Flash-Next-NVFP4` on vLLM's CuTeDSL MoE megakernel, which dispatches the tokens, computes the NVFP4 experts and combines the outputs in one backend instead of the framework all-gather/reduce-scatter. It is opt-in only and never selected by `--moe-backend auto`. It requires SM100/SM103 GPUs, expert parallel size 4 and the model's MoE geometry (hidden size 2560, intermediate size 640, 512 experts, top-10); other deployments are rejected at load time. The intended deployment is DEP4:
+
+```bash
+vllm serve nvidia/Qwen3.8-Flash-Next-NVFP4 -dp 4 -tp 1 --enable-expert-parallel --moe-backend qwen4_mega_moe
+```
+
+Leave `--all2all-backend` unset: the backend binds the internal `passthrough` value. The shared expert still runs outside the kernel. An MTP draft (`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`) keeps the default MoE backend with `allgather_reducescatter` communication.
+
 ## Benchmarking with dummy weights
 
 For performance experiments with random weights, use `--load-format dummy`.

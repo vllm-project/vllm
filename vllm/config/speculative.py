@@ -14,8 +14,8 @@ from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
 from vllm.config.kernel import (
     FLASHINFER_MOE_EP_ARCHITECTURES,
-    FLASHINFER_MOE_EP_BACKENDS,
     PASSTHROUGH_ALL2ALL_BACKEND,
+    SELF_DISPATCHING_MOE_BACKENDS,
     MoEBackend,
 )
 from vllm.config.model import HfOverrides, ModelConfig
@@ -1951,7 +1951,7 @@ class SpeculativeConfig:
         """
         if (
             self.moe_backend is not None
-            or target_moe_backend not in FLASHINFER_MOE_EP_BACKENDS
+            or target_moe_backend not in SELF_DISPATCHING_MOE_BACKENDS
         ):
             return self.moe_backend
         architectures = set(
@@ -1979,8 +1979,8 @@ class SpeculativeConfig:
                 )
         if (
             moe_backend is not None
-            and moe_backend not in FLASHINFER_MOE_EP_BACKENDS
-            and target_moe_backend in FLASHINFER_MOE_EP_BACKENDS
+            and moe_backend not in SELF_DISPATCHING_MOE_BACKENDS
+            and target_moe_backend in SELF_DISPATCHING_MOE_BACKENDS
             and vllm_config.parallel_config.all2all_backend
             == PASSTHROUGH_ALL2ALL_BACKEND
         ):
