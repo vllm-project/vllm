@@ -150,6 +150,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
             csrc/niql/src/niql_lib.c
             csrc/niql/src/niql_os.c
             csrc/niql/src/niql_ring.c
+            csrc/niql/src/niql_doorbell.c
+            csrc/niql/src/niql_waitset.c
+            csrc/niql/src/niql_eventcount.c
+            csrc/niql/src/niql_wakeonly.c
+            csrc/niql/src/niql_slice.c
     INCLUDE_DIRECTORIES csrc/niql/include
     NO_TORCH
     USE_SABI 3.11

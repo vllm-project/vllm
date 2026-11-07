@@ -212,6 +212,12 @@ class SchedulerInterface(ABC):
         for an in-flight one."""
         return self.has_requests()
 
+    def is_idle_until_wakeup(self) -> bool:
+        """Returns True if no request can make progress until the engine core
+        is woken up through its input queue, so it need not step until then.
+        The default, False, keeps the engine core polling."""
+        return False
+
     @property
     @abstractmethod
     def pause_state(self) -> PauseState:

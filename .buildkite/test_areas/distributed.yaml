@@ -16,6 +16,7 @@ steps:
   - csrc/niql
   - csrc/shm_wait.c
   - csrc/shm_wait.map
+  - vllm/utils/wait_slice.py
   - tests/distributed
   commands:
   - pytest -v -s tests/distributed/test_localization.py
@@ -49,6 +50,7 @@ steps:
       - csrc/niql
       - csrc/shm_wait.c
       - csrc/shm_wait.map
+      - vllm/utils/wait_slice.py
       commands:
       - pytest -v -s tests/distributed/test_comm_ops.py
       - pytest -v -s tests/distributed/test_dspark_fc_columns.py
