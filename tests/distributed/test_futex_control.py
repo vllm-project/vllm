@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 """vllm._shm_wait's Endpoint: publication across processes, readable(), the
-control's geometry check, and the wait counters of stats() (a diagnostic)."""
+control's geometry check, a reader's linger, and the wait counters of stats() (a
+diagnostic)."""
 
+import math
 import multiprocessing
 import struct
 import threading
@@ -228,3 +230,53 @@ def test_a_deadline_counts_one_timeout_without_work(ring):
         reader.acquire(timeout=0.05)
     stats = reader.stats()
     assert (stats["timeouts"], stats["timeouts_with_work"]) == (1, 0)
+
+
+def test_linger_caps_only_its_first_parks(ring):
+    """Endpoint.acquire(linger=N, every=S): a reader caps its first N parks at S
+    seconds each, inside its own bounded wait. Two 20 ms slices here, then one
+    park to the caller's own deadline."""
+    _, reader = ring
+    with pytest.raises(TimeoutError):
+        reader.acquire(timeout=0.3, linger=2, every=0.02)
+    stats = reader.stats()
+    assert (stats["linger_slices"], stats["timeouts"]) == (2, 1)
+    assert stats["parks"] >= 3
+    assert reader.linger_left() == 0
+
+
+def test_each_linger_slice_lasts_every_seconds(ring):
+    # Slices end at about 40 and 80 ms. A third would end after the 110 ms
+    # deadline, so the reader parks to the deadline. Each slice lasts at least
+    # 40 ms, so at most 2 fit; a late timer can leave 1.
+    _, reader = ring
+    with pytest.raises(TimeoutError):
+        reader.acquire(timeout=0.11, linger=8, every=0.04)
+    stats = reader.stats()
+    assert stats["linger_slices"] in (1, 2)
+    assert stats["timeouts"] == 1
+    assert reader.linger_left() == 8 - stats["linger_slices"]
+
+
+def test_a_publication_ends_a_linger_slice_at_once(ring):
+    writer, reader = ring
+    thread, result = start(
+        lambda: (reader.acquire(timeout=30, linger=1, every=1.0), reader.release())
+    )
+    wait_until(lambda: reader.snapshot()["reader_waiters"] == 1, "the reader")
+    started = time.monotonic()
+    publish(writer)
+    thread.join(30)
+    assert result == [(0, None)]
+    assert time.monotonic() - started < 0.5  # Not the 1 s slice.
+    assert reader.stats()["linger_slices"] == 0
+
+
+def test_only_a_reader_lingers_and_its_arguments_are_checked(ring):
+    writer, reader = ring
+    with pytest.raises(RuntimeError, match="only a reader"):
+        writer.acquire(timeout=0, linger=1, every=0.01)
+    for linger, every in ((9, 0.01), (1, 0.0), (1, -0.01), (1, 1.5), (1, math.nan)):
+        with pytest.raises(ValueError):
+            reader.acquire(timeout=0, linger=linger, every=every)
+    assert reader.stats()["waits"] == 0  # Refused before waiting.

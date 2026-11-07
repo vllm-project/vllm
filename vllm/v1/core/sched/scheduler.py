@@ -3675,6 +3675,25 @@ class Scheduler(SchedulerInterface):
             )
         )
 
+    def is_idle_until_wakeup(self) -> bool:
+        # Every unfinished request waits for its grammar to compile or for more
+        # streaming input. Both arrive through the engine core's input queue
+        # (see StructuredOutputManager.grammar_ready_callback). Connectors,
+        # running and finished requests may need steps, so they never qualify.
+        if self.connector is not None or self.ec_connector is not None:
+            return False
+        if self.running or self.finished_req_ids:
+            return False
+        _, num_waiting = self.get_request_counts()
+        return 0 < num_waiting == len(self.deferred_waiting) and all(
+            request.status
+            in (
+                RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
+                RequestStatus.WAITING_FOR_STREAMING_REQ,
+            )
+            for request in self.deferred_waiting
+        )
+
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:

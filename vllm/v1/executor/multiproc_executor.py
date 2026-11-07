@@ -29,6 +29,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import destroy_distributed_environment, destroy_model_parallel
 from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
+from vllm.distributed.device_communicators.shm_event_queue import read_linger_for
 from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.parallel_state import (
@@ -97,7 +98,7 @@ class FutureWrapper(Future):
         get_response: Callable[[], Any],
         aggregate: Callable = lambda x: x,
         response_ready: Callable[[], bool] | None = None,
-        wait_for_response: Callable[[Sized, float], None] | None = None,
+        wait_for_response: Callable[[Sized, float, Any], None] | None = None,
     ):
         self.futures_queue = futures_queue
         self.get_response = get_response
@@ -105,8 +106,10 @@ class FutureWrapper(Future):
         # Non-blocking check for whether get_response() can return without
         # waiting. If None, poll() treats the response as ready (and blocks).
         self.response_ready = response_ready
-        # Spins until get_response() is ready, the given collection is non-empty
-        # or time.monotonic() reaches the given deadline.
+        # Waits until get_response() is ready, the given collection is non-empty
+        # or time.monotonic() reaches the given deadline; called as
+        # (pending, deadline, doorbell), where doorbell is None or rung after
+        # every append to pending (see shm_doorbell).
         self.wait_for_response = wait_for_response
         super().__init__()
         self.futures_queue.appendleft(self)
@@ -130,12 +133,16 @@ class FutureWrapper(Future):
             future._wait_for_response()
         return True
 
-    def wait_briefly(self, pending: Sized, deadline: float) -> None:
+    def wait_briefly(
+        self, pending: Sized, deadline: float, doorbell: Any = None
+    ) -> None:
         """Wait for the oldest uncollected response, until `pending` is non-empty
-        or time.monotonic() reaches `deadline`. Call after poll() returns False."""
+        or time.monotonic() reaches `deadline`. Call after poll() returns False.
+        `doorbell`, if given, is rung by the producer of `pending` after every
+        append (see MessageQueue.spin_until_readable)."""
         wait_for_response = self.futures_queue[-1].wait_for_response
         if wait_for_response is not None:
-            wait_for_response(pending, deadline)
+            wait_for_response(pending, deadline, doorbell)
 
     def _wait_for_response(self):
         try:
@@ -319,6 +326,15 @@ class MultiprocExecutor(Executor):
                 self._ensure_worker_termination([uw.proc for uw in unready_workers])
 
         self.output_rank = self._get_output_rank()
+
+    @property
+    def step_output_reader_is_remote(self) -> bool:
+        """Whether this process reads step outputs (output_rank's response queue)
+        from another node."""
+        mqs = getattr(self, "response_mqs", None)
+        if not mqs:
+            return False
+        return bool(getattr(mqs[self.output_rank], "is_remote_reader", False))
 
     def get_response_mqs(self, unique_reply_rank: int = -1) -> list[MessageQueue]:
         assert unique_reply_rank >= -1 and unique_reply_rank < self.world_size, (
@@ -640,10 +656,12 @@ class MultiprocExecutor(Executor):
 
             return responses[0] if output_rank is not None else responses
 
-        def wait_for_response(pending: Sized, deadline: float) -> None:
+        def wait_for_response(
+            pending: Sized, deadline: float, doorbell: Any = None
+        ) -> None:
             for i, mq in enumerate(response_mqs):
                 if received[i] is None and not mq.readable():
-                    mq.spin_until_readable(pending, deadline)
+                    mq.spin_until_readable(pending, deadline, doorbell)
                     return
 
         future = FutureWrapper(
@@ -821,6 +839,10 @@ class WorkerProc:
             self.rpc_broadcast_mq = MessageQueue.create_from_handle(
                 input_shm_handle, self.worker.rank
             )
+            # A KV-producing instance's workers (kv_producer or kv_both) linger
+            # on this step queue after each step (VLLM_SHM_READ_LINGER, default
+            # auto; 'off' opts out).
+            self.rpc_broadcast_mq.set_read_linger(read_linger_for(vllm_config))
 
             # Initializes a message queue for sending the model output
             self.worker_response_mq = MessageQueue(1, 1)

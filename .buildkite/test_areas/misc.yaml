@@ -421,6 +421,9 @@ steps:
     - csrc/shm_wait.c
     - csrc/shm_wait.map
     - tests/distributed/test_futex_control.py
+    - tests/distributed/test_shm_doorbell.py
+    - tests/distributed/test_kv_events_wakeup.py
+    - tests/distributed/test_events.py
     - tests/standalone_tests/test_shared_memory.py
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
     - rust/src/engine-core-client/src/tests/kv_event_batch_vector.json
@@ -441,6 +444,8 @@ steps:
     - >-
       pytest -v -s
       tests/distributed/test_futex_control.py
+      tests/distributed/test_shm_doorbell.py
+      tests/distributed/test_kv_events_wakeup.py
       tests/standalone_tests/test_shared_memory.py
 
 - label: ":nvidia: (H200 MIG 18GB) Extract Hidden States Integration"
@@ -686,6 +691,9 @@ steps:
   - tests/detokenizer
   - tests/multimodal
   - tests/utils_
+  - csrc/shm_wait.c
+  - csrc/shm_wait.map
+  - csrc/niql
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/detokenizer

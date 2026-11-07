@@ -3,10 +3,11 @@
 """Tests for non-blocking polling of multiproc executor futures."""
 
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
 
-from vllm.v1.executor.multiproc_executor import FutureWrapper
+from vllm.v1.executor.multiproc_executor import FutureWrapper, MultiprocExecutor
 
 
 class Response:
@@ -89,7 +90,7 @@ def test_wait_briefly_waits_for_oldest_response():
     waited: list[str] = []
 
     def waiter(name: str):
-        return lambda pending, deadline: waited.append(name)
+        return lambda pending, deadline, doorbell: waited.append(name)
 
     f1 = FutureWrapper(queue, lambda: "a", wait_for_response=waiter("first"))
     f2 = FutureWrapper(queue, lambda: "b", wait_for_response=waiter("second"))
@@ -100,3 +101,35 @@ def test_wait_briefly_waits_for_oldest_response():
     assert f1.poll()
     f2.wait_briefly([], 0.0)
     assert waited == ["first", "second"]
+
+
+def test_wait_briefly_passes_the_doorbell_or_none():
+    queue: deque[FutureWrapper] = deque()
+    calls: list[tuple] = []
+    future = FutureWrapper(
+        queue, lambda: "a", wait_for_response=lambda *args: calls.append(args)
+    )
+    doorbell = object()
+    future.wait_briefly([], 0.0)
+    future.wait_briefly([], 0.0, doorbell)
+    assert calls == [([], 0.0, None), ([], 0.0, doorbell)]
+
+
+@pytest.mark.parametrize(
+    ("remote", "output_rank", "expected"),
+    [([False, False], 0, False), ([False, True], 1, True), ([True, False], 1, False)],
+)
+def test_step_output_reader_is_remote(remote, output_rank, expected):
+    """The engine core reads step outputs from output_rank's response queue."""
+    executor = object.__new__(MultiprocExecutor)
+    executor.response_mqs = [SimpleNamespace(is_remote_reader=r) for r in remote]
+    executor.output_rank = output_rank
+    assert executor.step_output_reader_is_remote is expected
+
+
+def test_step_output_reader_without_response_queues():
+    """Nodes other than the leader have no response queues: nothing to slice."""
+    executor = object.__new__(MultiprocExecutor)
+    executor.response_mqs = []
+    executor.output_rank = 0
+    assert executor.step_output_reader_is_remote is False

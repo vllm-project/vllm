@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
+import errno
 import gc
 import io
 import pickle
@@ -20,7 +21,11 @@ import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
-from vllm.distributed.device_communicators import shm_broadcast, shm_tensor_arena
+from vllm.distributed.device_communicators import (
+    shm_broadcast,
+    shm_event_queue,
+    shm_tensor_arena,
+)
 from vllm.distributed.device_communicators.shm_broadcast import (
     MessageQueue,
     ShmRingBuffer,
@@ -35,6 +40,7 @@ from vllm.distributed.device_communicators.shm_tensor_arena import (
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
+from vllm.utils.wait_slice import CONSTANT_BOUNDS, SliceBounds
 
 
 @pytest.fixture
@@ -870,6 +876,131 @@ def test_readable_does_not_wait_on_remote_socket():
     reader.remote_socket.poll.assert_called_once_with(timeout=0)
 
 
+def doorbell_input_queue():
+    from vllm.distributed.device_communicators.shm_doorbell import (
+        DoorbellQueue,
+        new_doorbell,
+    )
+
+    doorbell = new_doorbell(fd=True)
+    assert doorbell is not None, "vllm._shm_wait without a doorbell"
+    return DoorbellQueue(doorbell)
+
+
+def test_futex_reader_parks_until_message_or_input_with_doorbell(monkeypatch):
+    """With a doorbell rung on every input, a futex-mode reader parks (no
+    spinning) until a message is published, an input arrives or the deadline."""
+    envs.disable_envs_cache()
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "futex")
+    writer = MessageQueue(
+        n_reader=1, n_local_reader=1, max_chunk_bytes=1024 * 1024, max_chunks=2
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    inputs = doorbell_input_queue()
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+        assert reader._event_queue is not None
+        endpoint = reader._event_queue.endpoint
+        far_future = time.monotonic() + 60
+
+        def when_parked(post, *args):
+            # Post only once the reader has announced its park.
+            def run():
+                deadline = time.monotonic() + 5
+                while endpoint.snapshot()["reader_waiters"] == 0:
+                    if time.monotonic() > deadline:
+                        break
+                    time.sleep(0.001)
+                post(*args)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            return thread
+
+        inputs.put("early")  # already pending: returns without parking
+        reader.spin_until_readable(inputs.queue, far_future, inputs.doorbell)
+        assert endpoint.stats()["parks"] == 0
+        assert inputs.get_nowait() == "early"
+
+        poster = when_parked(inputs.put, "input")
+        reader.spin_until_readable(inputs.queue, far_future, inputs.doorbell)
+        poster.join(5)
+        assert inputs.get_nowait() == "input"
+        assert not reader.readable()
+
+        poster = when_parked(writer.enqueue, "message")
+        reader.spin_until_readable(inputs.queue, far_future, inputs.doorbell)
+        poster.join(5)
+        assert reader.readable()
+        assert reader.dequeue(timeout=5) == "message"
+
+        reader.spin_until_readable(
+            inputs.queue, time.monotonic() + 0.05, inputs.doorbell
+        )
+        assert not reader.readable() and not inputs.queue
+        stats = endpoint.stats()
+        # At most one park per wait that had to sleep (a post can land between
+        # the announcement and the park); none spun or missed a wake.
+        assert 1 <= stats["parks"] - stats["spurious"] <= 3
+        assert stats["timeouts_with_work"] == 0
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
+def test_remote_reader_waits_for_message_or_input_with_doorbell():
+    """A remote reader polls its socket and the doorbell's eventfd together
+    until either is ready, instead of returning every REMOTE_POLL_WAIT_MS."""
+    envs.disable_envs_cache()
+    writer = MessageQueue(
+        1, 0, max_chunk_bytes=1024, max_chunks=1, connect_ip="127.0.0.1"
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    inputs = doorbell_input_queue()
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+        assert reader._is_remote_reader
+        far_future = time.monotonic() + 60
+
+        def when_polling(post, *args):
+            # Post 50 ms after the reader armed the doorbell's eventfd for its poll.
+            arms = inputs.doorbell.stats()["fd_arms"]
+
+            def run():
+                deadline = time.monotonic() + 5
+                while inputs.doorbell.stats()["fd_arms"] == arms:
+                    if time.monotonic() > deadline:
+                        break
+                    time.sleep(0.001)
+                time.sleep(0.05)
+                post(*args)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            return thread
+
+        poster = when_polling(inputs.put, "input")
+        start = time.monotonic()
+        reader.spin_until_readable(inputs.queue, far_future, inputs.doorbell)
+        assert time.monotonic() - start >= 0.04
+        poster.join(5)
+        assert inputs.get_nowait() == "input"
+
+        poster = when_polling(writer.enqueue, b"message")
+        start = time.monotonic()
+        reader.spin_until_readable(inputs.queue, far_future, inputs.doorbell)
+        assert time.monotonic() - start >= 0.04
+        poster.join(5)
+        assert reader.readable()
+        assert reader.dequeue(timeout=5) == b"message"
+        assert inputs.doorbell.stats()["fd_writes"] == 1
+    finally:
+        reader.shutdown()
+        writer.shutdown()
+
+
 @pytest.fixture
 def futex_queue_pair(monkeypatch, request):
     readers = request.param
@@ -1066,6 +1197,209 @@ def test_futex_timeouts_follow_the_stock_path(
         "No available shared memory broadcast block found" in record.message
         for record in caplog_vllm.records
     )
+
+
+@pytest.mark.parametrize(
+    ("code", "falls_back"),
+    [(errno.ENOSYS, True), (errno.EPERM, True), (errno.EINVAL, False)],
+    ids=["ENOSYS", "EPERM", "EINVAL"],
+)
+@pytest.mark.parametrize("futex_queue_pair", [1], indirect=True)
+def test_futex_waitv_unavailable_keeps_the_yielding_spin(
+    monkeypatch, futex_queue_pair, code, falls_back
+):
+    """Without futex_waitv (ENOSYS: a kernel before 5.16; EPERM: a seccomp
+    filter) an output wait falls back to the yielding spin, and later waits skip
+    the doorbell park. Another error is raised."""
+    _, (reader,) = futex_queue_pair
+    monkeypatch.setattr(shm_broadcast, "_FUTEX_WAITV_USABLE", True)
+    doorbell = mock.Mock()
+    doorbell.value.return_value = 0
+    endpoint = mock.Mock(wraps=reader._event_queue.endpoint)
+    endpoint.wait_readable.side_effect = OSError(code, "futex_waitv")
+    with mock.patch.object(reader._event_queue, "endpoint", endpoint):
+        if not falls_back:
+            with pytest.raises(OSError):
+                reader.spin_until_readable([], time.monotonic() + 5, doorbell)
+        else:
+            for _ in range(2):
+                reader.spin_until_readable([], time.monotonic() + 0.01, doorbell)
+    assert shm_broadcast._FUTEX_WAITV_USABLE is not falls_back
+    assert endpoint.wait_readable.call_count == 1
+
+
+@pytest.mark.parametrize("futex_queue_pair", [1], indirect=True)
+def test_owed_overflow_payload_is_awaited_on_the_local_socket(
+    monkeypatch, futex_queue_pair
+):
+    """A non-blocking dequeue can take an overflow marker before its payload
+    lands on the local socket. The output wait then polls that socket: the
+    doorbell park watches only the ring, which holds nothing more for it."""
+    writer, (reader,) = futex_queue_pair
+    monkeypatch.setattr(shm_broadcast, "_FUTEX_WAITV_USABLE", True)
+    payload = b"A" * (2 * 1024 * 1024)  # over max_chunk_bytes: an overflow
+    sends: list[tuple[Any, Any]] = []
+    real_send = writer.local_socket.send_multipart
+    writer.local_socket.send_multipart = lambda *a, **kw: sends.append((a, kw))
+    try:
+        writer.enqueue(payload)
+    finally:
+        writer.local_socket.send_multipart = real_send
+    with pytest.raises(TimeoutError):
+        reader.dequeue(timeout=0.0)
+    assert reader._pending_overflow and len(sends) == 1
+
+    doorbell = mock.Mock()
+    doorbell.value.return_value = 0
+    endpoint = mock.Mock(wraps=reader._event_queue.endpoint)
+    endpoint.wait_readable.side_effect = AssertionError("parked on the ring")
+    with mock.patch.object(reader._event_queue, "endpoint", endpoint):
+        reader.spin_until_readable([], time.monotonic() + 5, doorbell)
+        assert not reader.readable()
+        args, kwargs = sends.pop()
+        real_send(*args, **kwargs)
+        deadline = time.monotonic() + 5
+        while not reader.readable():
+            assert time.monotonic() < deadline, "the payload never became readable"
+            reader.spin_until_readable([], deadline, doorbell)
+    endpoint.wait_readable.assert_not_called()
+    assert reader.dequeue(timeout=5) == payload
+    assert not reader._pending_overflow
+
+
+@pytest.mark.parametrize(
+    ("kv_role", "linger", "backend", "expected"),
+    [
+        ("kv_producer", None, "futex", (8, 35.0)),
+        ("kv_both", None, "futex", (8, 35.0)),
+        ("kv_consumer", None, "futex", None),
+        (None, None, "futex", None),
+        ("kv_producer", "off", "futex", None),
+        ("kv_producer", None, "stock", None),
+    ],
+    ids=["producer", "both", "consumer", "no-kv", "opt-out", "stock-queue"],
+)
+def test_read_linger_default_on_only_for_kv_producer_or_kv_both_step_queue(
+    monkeypatch, kv_role, linger, backend, expected
+):
+    """The worker arms its step-queue reader's linger by default only on a
+    KV-producing instance (kv_producer or kv_both); kv_consumer and no-KV
+    workers, the opt-out, stock queues and the worker's own response queue (a
+    writer) keep the ordinary wait."""
+    from vllm.config import KVTransferConfig
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    envs.disable_envs_cache()
+    # The default, auto, takes its slice from the slice policy: pin its bounds,
+    # whatever this host's idle states are.
+    monkeypatch.setattr(
+        shm_event_queue, "default_slice_bounds", lambda: CONSTANT_BOUNDS
+    )
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
+    if linger is None:
+        monkeypatch.delenv("VLLM_SHM_READ_LINGER", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_SHM_READ_LINGER", linger)
+    kv = (
+        None
+        if kv_role is None
+        else KVTransferConfig(kv_connector="NixlConnector", kv_role=kv_role)
+    )
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=kv, parallel_config=SimpleNamespace(nnodes_within_dp=1)
+    )
+    step = MessageQueue(
+        n_reader=1, n_local_reader=1, max_chunk_bytes=1024, max_chunks=1
+    )
+    worker = SimpleNamespace(worker=SimpleNamespace(rank=0))
+    try:
+        WorkerProc._init_message_queues(worker, step.export_handle(), vllm_config)
+        assert worker.rpc_broadcast_mq._read_linger == expected
+        assert worker.worker_response_mq._read_linger is None
+    finally:
+        for queue in (
+            getattr(worker, "rpc_broadcast_mq", None),
+            getattr(worker, "worker_response_mq", None),
+            step,
+        ):
+            if queue is not None:
+                queue.shutdown()
+
+
+# Bounds a 16 ms deepest idle state with a 200 us exit would give.
+POLICY_16MS = SliceBounds(0.008, 0.014, "a 16 ms deepest idle state")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, (8, 14.0)), ("auto", (8, 14.0)), ("off", None)],
+    ids=["default", "auto", "off"],
+)
+def test_read_linger_auto_takes_the_slice_policy(monkeypatch, value, expected):
+    """The linger's default, auto, is 8 of the slice policy's linger slices; off
+    opts out."""
+    envs.disable_envs_cache()
+    monkeypatch.setattr(shm_event_queue, "default_slice_bounds", lambda: POLICY_16MS)
+    if value is None:
+        monkeypatch.delenv("VLLM_SHM_READ_LINGER", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_SHM_READ_LINGER", value)
+    assert shm_event_queue.parse_read_linger(envs.VLLM_SHM_READ_LINGER) == expected
+
+
+def test_read_linger_slice_is_at_most_one_second(monkeypatch):
+    """A deepest idle state long enough to give a linger slice over 1 s (7/8 of
+    a residency over about 1.14 s) gets 1 s, the most Endpoint.acquire() takes,
+    instead of every lingering read failing."""
+    monkeypatch.setattr(
+        shm_event_queue,
+        "default_slice_bounds",
+        lambda: SliceBounds(0.75, 1.75, "a 2 s deepest idle state"),
+    )
+    assert shm_event_queue.parse_read_linger("auto") == (8, 1000.0)
+
+
+@pytest.mark.parametrize("futex_queue_pair", [1], indirect=True)
+def test_futex_read_linger_ends_on_publication(futex_queue_pair):
+    """A publication ends a linger slice at once. With none, the slices expire
+    and the reader parks as before until the next publication wakes it."""
+    writer, (reader,) = futex_queue_pair
+    started = threading.Event()
+    result = {}
+
+    def consume():
+        started.set()
+        start = time.monotonic()
+        try:
+            result["value"] = reader.dequeue(timeout=5, indefinite=True)
+        except Exception as exc:
+            result["error"] = exc
+        result["elapsed"] = time.monotonic() - start
+
+    def read_after(delay_s: float, value: int):
+        started.clear()
+        result.clear()
+        thread = threading.Thread(target=consume, daemon=True)
+        thread.start()
+        assert started.wait(timeout=5)
+        time.sleep(delay_s)
+        writer.enqueue({"value": value}, timeout=5)
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert "error" not in result
+        assert result["value"] == {"value": value}
+
+    event_queue = reader._event_queue
+    assert event_queue is not None
+    # One 1 s slice: the publication at ~0.1 s wakes the reader inside it.
+    reader.set_read_linger((1, 1000.0))
+    read_after(0.1, 1)
+    assert result["elapsed"] < 0.9
+    assert event_queue.linger_timeouts == 0
+    # Two 20 ms slices expire first; the publication at ~0.3 s ends the park.
+    reader.set_read_linger((2, 20.0))
+    read_after(0.3, 2)
+    assert event_queue.linger_timeouts == 2
 
 
 @pytest.mark.parametrize(

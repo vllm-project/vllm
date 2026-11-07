@@ -57,6 +57,11 @@ steps:
     - vllm/v1/engine/
     - tests/v1/engine/
     - tests/v1/test_tensor_ipc_queue.py
+    - vllm/distributed/device_communicators/shm_doorbell.py
+    - vllm/utils/wait_slice.py
+    - csrc/shm_wait.c
+    - csrc/shm_wait.map
+    - csrc/niql
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/engine/test_preprocess_error_handling.py

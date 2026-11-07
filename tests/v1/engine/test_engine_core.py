@@ -3,6 +3,7 @@
 
 import copy
 import gc
+import queue
 import time
 import uuid
 from collections import deque
@@ -756,7 +757,12 @@ def _cadenced_dp_engine_core(
     core.step_counter = 0
     core.pending_pause = False
     core.ignore_start_dp_wave = False
-    core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
+    # No input waiting and an unpaused scheduler: the vote's last check finds nothing.
+    core.scheduler = MagicMock(
+        pause_state=PauseState.UNPAUSED, **{"collect_dp_state.return_value": None}
+    )
+    core._deferred_inputs = deque()
+    core.input_queue = queue.Queue()
     synced: list[int] = []
 
     def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
@@ -855,6 +861,62 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
     assert not core.ignore_start_dp_wave
     assert core.engines_running
     assert core._has_global_unfinished_reqs(False)
+
+
+@pytest.mark.parametrize(
+    "where,kinds,pending_pause,pause_state,voted",
+    [
+        pytest.param(
+            "queue", ["ADD"], False, PauseState.UNPAUSED, True, id="add-queued"
+        ),
+        pytest.param(
+            "deferred", ["ADD"], False, PauseState.UNPAUSED, True, id="add-deferred"
+        ),
+        pytest.param("queue", [], False, PauseState.UNPAUSED, False, id="empty"),
+        pytest.param(
+            "queue",
+            ["ABORT", "UTILITY", "START_DP_WAVE"],
+            False,
+            PauseState.UNPAUSED,
+            False,
+            id="no-add",
+        ),
+        pytest.param(
+            "queue", ["ADD"], True, PauseState.UNPAUSED, False, id="pause-pending"
+        ),
+        pytest.param(
+            "queue", ["ADD"], False, PauseState.PAUSED_NEW, False, id="paused"
+        ),
+    ],
+)
+def test_dp_idle_vote_counts_a_waiting_add(
+    monkeypatch, where, kinds, pending_pause, pause_state, voted
+):
+    """The wave-complete vote checks for new requests last, just before the
+    all-reduce: an ADD that arrived during the step or its dummy batch keeps
+    the wave running instead of ending it and restarting it through the
+    coordinator. Other inputs, a pending pause and a paused scheduler leave
+    the vote as it was."""
+    core, _ = _cadenced_dp_engine_core(monkeypatch, [])
+    votes: list[bool] = []
+
+    def record(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+        votes.append(has_unfinished)
+        return has_unfinished, False, None
+
+    monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(record))
+    core.pending_pause = pending_pause
+    core.scheduler.pause_state = pause_state
+    for kind in kinds:
+        item = (EngineCoreRequestType[kind], None)
+        if where == "queue":
+            core.input_queue.put(item)
+        else:
+            core._deferred_inputs.append(item)
+    assert DPEngineCoreProc._has_global_unfinished_reqs(core, False) is voted
+    assert votes == [voted]
+    # The vote reads the inputs; it consumes none.
+    assert core.input_queue.qsize() + len(core._deferred_inputs) == len(kinds)
 
 
 @pytest.mark.parametrize(
