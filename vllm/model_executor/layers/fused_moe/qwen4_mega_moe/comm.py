@@ -56,6 +56,7 @@ class DispatchSort:
         trace: bool = False,
         pdl: bool = False,
         single_sort: bool = False,
+        dyn: bool = False,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -64,6 +65,10 @@ class DispatchSort:
         self.trace = trace
         self.pdl = pdl
         self.single_sort = single_sort
+        # Rows/tokens are claimed in chunks from an atomic cursor instead of a
+        # fixed stride, so CTAs that push faster take more of them.
+        self.dyn = dyn
+        self.chunk = 4 if dyn else 1
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
         self.threads = warps * 32
@@ -78,6 +83,20 @@ class DispatchSort:
                     lws + self.ll.trace + Int64((kernel_id * 256 + bidx) * 8 + slot) * 8
                 )
                 ptx.st_b64(addr, ptx.globaltimer())
+
+    @cute.jit
+    def _first(self, cursor, lane, bidx, warp):
+        res = bidx * self.warps + warp
+        if cutlass.const_expr(self.dyn):
+            res = _claim(cursor, self.chunk, lane)
+        return res
+
+    @cute.jit
+    def _next(self, cursor, lane, cur):
+        res = cur + self.num_ctas * self.warps
+        if cutlass.const_expr(self.dyn):
+            res = _claim(cursor, self.chunk, lane)
+        return res
 
     @cute.jit
     def __call__(
@@ -156,69 +175,77 @@ class DispatchSort:
         inv_gs = ptx.rcp(gs)
         pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
         slot = Int32(0)
-        t = bidx * self.warps + warp
-        while t < m:
-            my_id = Int32(-1)
-            my_w = Int32(0)
-            if lane < TOPK:
-                my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
-                my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
-            src = hs + Int64(t) * ROW_BYTES
-            raw = []
-            for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
-                b = lane + 32 * j
-                raw.append(ptx.ld_v4(src + b * 32))
-                raw.append(ptx.ld_v4(src + b * 32 + 16))
-            dst_rank = Int32(NUM_RANKS)
-            if lane < TOPK:
-                dst_rank = _rank_of(my_id)
-            mask = Int32(0)
-            for d in cutlass.range_constexpr(NUM_RANKS):
-                if cute.arch.vote_any_sync(dst_rank == d):
-                    mask = mask | (1 << d)
+        base = self._first(lws + ll.disp_head, lane, bidx, warp)
+        while base < m:
+            t_end = base + self.chunk
+            if t_end > m:
+                t_end = m
+            t = base
+            while t < t_end:
+                my_id = Int32(-1)
+                my_w = Int32(0)
+                if lane < TOPK:
+                    my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
+                    my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
+                src = hs + Int64(t) * ROW_BYTES
+                raw = []
+                for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
+                    b = lane + 32 * j
+                    raw.append(ptx.ld_v4(src + b * 32))
+                    raw.append(ptx.ld_v4(src + b * 32 + 16))
+                dst_rank = Int32(NUM_RANKS)
+                if lane < TOPK:
+                    dst_rank = _rank_of(my_id)
+                mask = Int32(0)
+                for d in cutlass.range_constexpr(NUM_RANKS):
+                    if cute.arch.vote_any_sync(dst_rank == d):
+                        mask = mask | (1 << d)
 
-            if lane == 0:
-                ptx.bulk_wait_read(self.slots - 1)
-            cute.arch.sync_warp()
-            s_row = s_slots + (warp * self.slots + slot) * SLOT_BYTES
-            for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
-                b = lane + 32 * j
-                q = raw[2 * j]
-                r = raw[2 * j + 1]
-                v = []
-                for x in (q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3]):
-                    v.append(ptx.bf16x2_lo(x))
-                    v.append(ptx.bf16x2_hi(x))
-                amax = Float32(0.0)
-                for e in v:
-                    amax = ptx.absmax(e, amax)
-                sf = ptx.f32_to_e4m3(gs * (amax * Float32(1.0 / 6.0)))
-                sff = ptx.e4m3_to_f32(sf)
-                scale = Float32(0.0)
-                if sff != Float32(0.0):
-                    scale = ptx.rcp(sff * inv_gs)
-                p0 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[:8]])
-                p1 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[8:]])
-                ptx.sts_v2(s_row + b * 8, p0, p1)
-                ptx.sts_u8(s_row + X_BYTES + b, sf)
-            if lane < SLOTS:
-                row = Int64(rank * cap + t) * SLOTS + lane
-                for d in cutlass.range_constexpr(NUM_RANKS):
-                    ptx.st_b32(pb[d] + sl.ids + row * 4, my_id)
-                    ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
-            ptx.fence_proxy_async_shared()
-            cute.arch.sync_warp()
-            if lane == 0:
-                tok = Int64(rank * cap + t)
-                for d in cutlass.range_constexpr(NUM_RANKS):
-                    if ((mask >> d) & 1) != 0:
-                        ptx.bulk_s2g(pb[d] + sl.x + tok * X_BYTES, s_row, X_BYTES)
-                        ptx.bulk_s2g(
-                            pb[d] + sl.sf + tok * SF_BYTES, s_row + X_BYTES, SF_BYTES
-                        )
-                ptx.bulk_commit()
-            slot = (slot + 1) % self.slots
-            t += G * self.warps
+                if lane == 0:
+                    ptx.bulk_wait_read(self.slots - 1)
+                cute.arch.sync_warp()
+                s_row = s_slots + (warp * self.slots + slot) * SLOT_BYTES
+                for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
+                    b = lane + 32 * j
+                    q = raw[2 * j]
+                    r = raw[2 * j + 1]
+                    v = []
+                    for x in (q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3]):
+                        v.append(ptx.bf16x2_lo(x))
+                        v.append(ptx.bf16x2_hi(x))
+                    amax = Float32(0.0)
+                    for e in v:
+                        amax = ptx.absmax(e, amax)
+                    sf = ptx.f32_to_e4m3(gs * (amax * Float32(1.0 / 6.0)))
+                    sff = ptx.e4m3_to_f32(sf)
+                    scale = Float32(0.0)
+                    if sff != Float32(0.0):
+                        scale = ptx.rcp(sff * inv_gs)
+                    p0 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[:8]])
+                    p1 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[8:]])
+                    ptx.sts_v2(s_row + b * 8, p0, p1)
+                    ptx.sts_u8(s_row + X_BYTES + b, sf)
+                if lane < SLOTS:
+                    row = Int64(rank * cap + t) * SLOTS + lane
+                    for d in cutlass.range_constexpr(NUM_RANKS):
+                        ptx.st_b32(pb[d] + sl.ids + row * 4, my_id)
+                        ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
+                ptx.fence_proxy_async_shared()
+                cute.arch.sync_warp()
+                if lane == 0:
+                    tok = Int64(rank * cap + t)
+                    for d in cutlass.range_constexpr(NUM_RANKS):
+                        if ((mask >> d) & 1) != 0:
+                            ptx.bulk_s2g(pb[d] + sl.x + tok * X_BYTES, s_row, X_BYTES)
+                            ptx.bulk_s2g(
+                                pb[d] + sl.sf + tok * SF_BYTES,
+                                s_row + X_BYTES,
+                                SF_BYTES,
+                            )
+                    ptx.bulk_commit()
+                slot = (slot + 1) % self.slots
+                t += 1
+            base = self._next(lws + ll.disp_head, lane, base)
 
         self._stamp(lws, 0, 1)
         if lane == 0:
@@ -284,6 +311,10 @@ class DispatchSort:
                 ptx.sts_b32(s_base + tidx * 4, b0)
             cute.arch.barrier()
             _grid_barrier(lws + ll.gbar_cnt, lws + ll.gbar, G)
+            if cutlass.const_expr(self.dyn):
+                if bidx == 0:
+                    if tidx == 0:
+                        ptx.st_b32(lws + ll.disp_head, 0)
         self._stamp(lws, 0, 5)
 
         # per-expert padded starts (warp 0, 4 experts per lane)
@@ -385,6 +416,7 @@ class Combine:
         trace: bool = False,
         pdl: bool = False,
         single_sort: bool = False,
+        dyn: bool = False,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -393,6 +425,10 @@ class Combine:
         self.trace = trace
         self.pdl = pdl
         self.single_sort = single_sort
+        # Rows/tokens are claimed in chunks from an atomic cursor instead of a
+        # fixed stride, so CTAs that push faster take more of them.
+        self.dyn = dyn
+        self.chunk = 4 if dyn else 1
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
         self.threads = warps * 32
@@ -407,6 +443,20 @@ class Combine:
                     lws + self.ll.trace + Int64((kernel_id * 256 + bidx) * 8 + slot) * 8
                 )
                 ptx.st_b64(addr, ptx.globaltimer())
+
+    @cute.jit
+    def _first(self, cursor, lane, bidx, warp):
+        res = bidx * self.warps + warp
+        if cutlass.const_expr(self.dyn):
+            res = _claim(cursor, self.chunk, lane)
+        return res
+
+    @cute.jit
+    def _next(self, cursor, lane, cur):
+        res = cur + self.num_ctas * self.warps
+        if cutlass.const_expr(self.dyn):
+            res = _claim(cursor, self.chunk, lane)
+        return res
 
     @cute.jit
     def _push_row(self, vals, src, s, t, slot, s_slots, warp, lane, rank, pb):
@@ -511,22 +561,28 @@ class Combine:
         pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
         nchunk = self.CHUNKS // 32
         slot = Int32(0)
-        j = bidx * self.warps + warp
-        while j < total:
-            si, t = _src_of(j, e1, e2, e3)
-            s = (rank + 1 + si) % NUM_RANKS
-            tok = Int64(s * cap + t)
-            raw = Int32(NO_EXPERT)
-            if lane < SLOTS:
-                raw = ptx.ld_b32(local + sl.ids + (tok * SLOTS + lane) * 4)
-            src = acc + tok * ROW_BYTES
-            vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
-            hit = _local_of(raw, lo_e) >= 0
-            if cute.arch.vote_any_sync(hit):
-                slot = self._push_row(
-                    vals, src, s, t, slot, s_slots, warp, lane, rank, pb
-                )
-            j += G * self.warps
+        base = self._first(lws + ll.push_head, lane, bidx, warp)
+        while base < total:
+            j_end = base + self.chunk
+            if j_end > total:
+                j_end = total
+            j = base
+            while j < j_end:
+                si, t = _src_of(j, e1, e2, e3)
+                s = (rank + 1 + si) % NUM_RANKS
+                tok = Int64(s * cap + t)
+                raw = Int32(NO_EXPERT)
+                if lane < SLOTS:
+                    raw = ptx.ld_b32(local + sl.ids + (tok * SLOTS + lane) * 4)
+                src = acc + tok * ROW_BYTES
+                vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
+                hit = _local_of(raw, lo_e) >= 0
+                if cute.arch.vote_any_sync(hit):
+                    slot = self._push_row(
+                        vals, src, s, t, slot, s_slots, warp, lane, rank, pb
+                    )
+                j += 1
+            base = self._next(lws + ll.push_head, lane, base)
 
         self._stamp(lws, 1, 1)
         if lane == 0:
@@ -585,8 +641,19 @@ class Combine:
             old = ptx.atom_add_gpu(lws + ll.done, 1)
             if old == G - 1:
                 ptx.st_b32(lws + ll.done, 0)
+                if cutlass.const_expr(self.dyn):
+                    ptx.st_b32(lws + ll.push_head, 0)
                 ptx.fence_acq_rel_gpu()
                 ptx.st_b32(lws + ll.epoch, ep + 1)
+
+
+@cute.jit
+def _claim(cursor, n, lane):
+    """Lane 0 takes ``n`` items from an atomic cursor; broadcast the start."""
+    v = Int32(0)
+    if lane == 0:
+        v = ptx.atom_add_gpu(cursor, n)
+    return cute.arch.shuffle_sync(v, 0)
 
 
 @cute.jit

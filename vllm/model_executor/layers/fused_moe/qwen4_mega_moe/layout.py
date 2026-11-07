@@ -135,6 +135,15 @@ class LocalLayout:
         return self.arrive0 + 256
 
     @property
+    def disp_head(self) -> int:
+        # DispatchSort / Combine work cursors (chunked token / row claims)
+        return self.arrive0 + 384
+
+    @property
+    def push_head(self) -> int:
+        return self.arrive0 + 400
+
+    @property
     def tile_expert(self) -> int:
         return self.arrive0 + 512
 

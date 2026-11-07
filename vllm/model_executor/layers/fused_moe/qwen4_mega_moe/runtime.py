@@ -153,6 +153,7 @@ class Qwen4MegaMoEWorkspace:
         self.small_combine_tokens = int(os.environ.get("Q4MOE_SMALL_COMBINE", "64"))
         self.tiny_sort_tokens = int(os.environ.get("Q4MOE_TINY_SORT", "64"))
         small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "16"))
+        self.dyn = os.environ.get("Q4MOE_DYN", "1") == "1"
         self._trace = trace
         self._small_ctas = small_ctas
         self._big_ctas = (dispatch_ctas, combine_ctas)
@@ -175,7 +176,7 @@ class Qwen4MegaMoEWorkspace:
         from .comm import Combine, DispatchSort
 
         z64, z32 = self._I64(0), self._I32(0)
-        kd = mode_d
+        kd = (mode_d, self.dyn)
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
@@ -183,17 +184,19 @@ class Qwen4MegaMoEWorkspace:
                 trace=self._trace,
                 pdl=mode_d > 0,
                 single_sort=mode_d == 2,
+                dyn=self.dyn and mode_d == 0,
             )
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
             )
-        kc = small_c
+        kc = (small_c, self.dyn)
         if kc not in self._combine_fns:
             c = Combine(
                 self.cap,
                 self._small_ctas if small_c else self._big_ctas[1],
                 trace=self._trace,
                 pdl=small_c,
+                dyn=self.dyn and not small_c,
             )
             self._combine_fns[kc] = cute.compile(
                 c, z64, z64, z32, z64, z64, z32, z64, _stream()
