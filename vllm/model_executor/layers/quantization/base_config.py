@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
     )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.model_executor.models.utils import WeightsMapper
 else:
     QuantizationMethods = str
@@ -105,6 +106,17 @@ class QuantizeMethodBase(ABC):
             "dequantize_weight, so re-quantization from this checkpoint is "
             "not supported. Please open an issue."
         )
+
+    def requantization_source_key(self, layer: nn.Module) -> "QuantKey | None":
+        """Checkpoint weight key of `layer` for `requantize_from` matching.
+
+        Returns:
+            The weight key, or None if the layer cannot be re-quantized.
+
+        """
+        if type(self).dequantize_weight is QuantizeMethodBase.dequantize_weight:
+            return None
+        return getattr(self, "weight_quant_key", None)
 
 
 def method_has_implemented_embedding(method_class: type[QuantizeMethodBase]) -> bool:
@@ -412,6 +424,21 @@ def resolve_quant_method(
                 "supported for models converted to sequence classification."
             )
         return online_config.get_quant_method(layer, prefix)
+
+    requantize_from = online_config.args.requantize_from
+    if requantize_from is not None and online_target is not None:
+        source_key = (
+            base_quant_method.requantization_source_key(layer)
+            if base_quant_method is not None and checkpoint_is_quantized
+            # Unquantized layers are listed by dtype, e.g. "bfloat16".
+            else str(layer.params_dtype).removeprefix("torch.")
+        )
+        if source_key not in requantize_from:
+            # Only the listed checkpoint formats are re-quantized. The method
+            # above was built without a compute kernel; rebuild it as the
+            # layer's own method.
+            with layer_target_spec_scope(target_spec):
+                return quant_config.get_quant_method(layer, prefix)
 
     if checkpoint_is_quantized:
         if online_target[3].hadamard_size is not None:
