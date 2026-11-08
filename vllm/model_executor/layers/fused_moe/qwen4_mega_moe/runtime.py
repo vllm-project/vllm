@@ -151,10 +151,10 @@ class Qwen4MegaMoEWorkspace:
         dist.barrier(group=group)
 
         trace = os.environ.get("Q4MOE_TRACE", "0") == "1"
-        self.small_dispatch_tokens = int(os.environ.get("Q4MOE_SMALL_DISPATCH", "384"))
-        self.small_combine_tokens = int(os.environ.get("Q4MOE_SMALL_COMBINE", "128"))
+        self.small_dispatch_tokens = int(os.environ.get("Q4MOE_SMALL_DISPATCH", "704"))
+        self.small_combine_tokens = int(os.environ.get("Q4MOE_SMALL_COMBINE", "256"))
         self.tiny_sort_tokens = int(os.environ.get("Q4MOE_TINY_SORT", "64"))
-        small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "16"))
+        small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "48"))
         self.dyn = os.environ.get("Q4MOE_DYN", "1") == "1"
         # Above the small-dispatch range, rows with a single local expert go
         # from the FC2 epilogue straight to the home rank (skip acc + push).
