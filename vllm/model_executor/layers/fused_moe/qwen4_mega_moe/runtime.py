@@ -129,6 +129,7 @@ class Qwen4MegaMoEWorkspace:
         self.tile_limit = i32[ll.tile_limit // 4 : ll.tile_limit // 4 + ll.max_tiles]
         self.perm = i32[ll.perm // 4 : ll.perm // 4 + ll.max_perm]
         self.ntiles = i32[ll.ntiles // 4 : ll.ntiles // 4 + 1]
+        self.tile_order = i32[ll.tile_order // 4 : ll.tile_order // 4 + ll.max_tiles]
         self.trace_buf = (
             i32[ll.trace // 4 : ll.trace // 4 + 2 * 256 * 8 * 2]
             .view(torch.int64)
@@ -166,6 +167,9 @@ class Qwen4MegaMoEWorkspace:
         self.num_chunks = int(os.environ.get("Q4MOE_NCH", "8"))
         self.red_warps = int(os.environ.get("Q4MOE_RED_WARPS", "3"))
         self.red_unit = int(os.environ.get("Q4MOE_RED_UNIT", "2"))
+        # From this many tokens, FC2 walks its tiles in row blocks (see
+        # DispatchSort.order_blocks) so acc rows stay in L2.
+        self.order_min_tokens = int(os.environ.get("Q4MOE_ORDER_MIN", "12288"))
         ptrs = [int(p) for p in self.handle.buffer_ptrs]
         # Combine slot of this rank on each home rank: comb[rank][t].
         self._direct_bases = tuple(
@@ -195,17 +199,27 @@ class Qwen4MegaMoEWorkspace:
             self.small_dispatch_tokens,
             self.small_dispatch_tokens + 1,
             self.chunked_min_tokens,
+            self.order_min_tokens,
+            14336,
+            16384,
         }
         return sorted({min(b, self.cap) for b in bounds})
 
-    def _kernels(self, mode_d: int, small_c: bool, direct: bool, chunked: bool):
+    def order_blocks(self, hint: int) -> int:
+        if hint < self.order_min_tokens:
+            return 0
+        return 2 if hint < 14336 else (3 if hint < 16384 else 4)
+
+    def _kernels(
+        self, mode_d: int, small_c: bool, direct: bool, chunked: bool, order: int = 0
+    ):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
 
         from .comm import Combine, DispatchSort
 
         z64, z32 = self._I64(0), self._I32(0)
-        kd = (mode_d, self.dyn, direct)
+        kd = (mode_d, self.dyn, direct, order)
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
@@ -215,6 +229,7 @@ class Qwen4MegaMoEWorkspace:
                 single_sort=mode_d == 2,
                 dyn=self.dyn and mode_d == 0,
                 direct=direct,
+                order_blocks=order,
             )
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -268,7 +283,9 @@ class Qwen4MegaMoEWorkspace:
             cluster_shape_mn=(1, tac.fc1_cluster_n),
         )
 
-    def _fc2(self, w: Qwen4MegaMoEWeights, tac: GemmTactic, direct: bool) -> None:
+    def _fc2(
+        self, w: Qwen4MegaMoEWeights, tac: GemmTactic, direct: bool, order: int = 0
+    ) -> None:
         from .gemm import api as gemm_api
 
         gemm_api.fc2(
@@ -286,6 +303,7 @@ class Qwen4MegaMoEWorkspace:
             mma_tiler_mn=(TILE_M, tac.fc2_tile_n),
             cluster_shape_mn=(1, tac.fc2_cluster_n),
             k_blocks=tac.fc2_k_blocks,
+            tile_order=self.tile_order if order else None,
             direct=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
                 if direct
@@ -319,8 +337,9 @@ class Qwen4MegaMoEWorkspace:
         )
         direct = self.direct and mode_d == 0
         chunked = self.chunked and hint >= self.chunked_min_tokens
+        order = self.order_blocks(hint) if mode_d == 0 else 0
         disp, comb = self._kernels(
-            mode_d, hint <= self.small_combine_tokens, direct, chunked
+            mode_d, hint <= self.small_combine_tokens, direct, chunked, order
         )
         s = _stream()
         disp(
@@ -335,7 +354,7 @@ class Qwen4MegaMoEWorkspace:
             s,
         )
         self._fc1(w, tac)
-        self._fc2(w, tac, direct)
+        self._fc2(w, tac, direct, order)
         comb(
             I64(output.data_ptr()),
             I64(topk_ids.data_ptr()),

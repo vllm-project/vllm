@@ -54,6 +54,20 @@ def ld_v4(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_cg_v4(addr, *, loc=None, ip=None):
+    """ld.global.cg.v4.b32: bypasses L1 (data written by other SMs)."""
+    res = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [_i64(addr, loc, ip)],
+        "ld.global.cg.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        loc,
+        ip,
+    )
+    return _unpack(res, 4, loc, ip)
+
+
+@dsl_user_op
 def ld_b32(addr, *, loc=None, ip=None):
     return Int32(
         _asm(T.i32(), [_i64(addr, loc, ip)], "ld.global.b32 $0, [$1];", "=r,l", loc, ip)

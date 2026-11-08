@@ -220,6 +220,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         use_fused_finalize: bool = True,
         direct_single: bool = False,
         k_blocks: int = 4,
+        tile_order: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel.
 
@@ -250,6 +251,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # MMA instructions per K-tile; 2 (K-tile 128) halves the A/B stage so
         # 5 stages fit next to the epilogue smem instead of 2.
         self.k_blocks = k_blocks
+        # qwen4_mega_moe: process M tiles in the order of an int32 array
+        # (persistent linear tile i -> M tile order[i]).
+        self.tile_order = tile_order
         self.acc_dtype = cutlass.Float32
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
         self.cluster_shape_mn = cluster_shape_mn
@@ -904,6 +908,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         dst_base2: cutlass.Int64,
         dst_base3: cutlass.Int64,
         rows_per_src: cutlass.Int32,
+        tile_order_addr: cutlass.Int64,
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1271,11 +1276,15 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tile_idx = mma_tile_coord_m
 
                 if tile_idx < num_valid_tiles:
+                    if cutlass.const_expr(self.tile_order):
+                        tile_idx = ptx.ld_b32(tile_order_addr + cutlass.Int64(tile_idx) * 4)
                     tile_info_pipeline.producer_acquire(tile_info_producer_state)
                     expert_idx = tile_idx_to_expert_idx[tile_idx]
                     mn_limit = tile_idx_to_mn_limit[tile_idx]
                     with cute.arch.elect_one():
-                        sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[0]
+                        sInfo[(0, tile_info_producer_state.index)] = (
+                            tile_idx if self.tile_order else cur_tile_coord[0]
+                        )
                         sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[1]
                         sInfo[(2, tile_info_producer_state.index)] = expert_idx
                         sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(
@@ -1327,13 +1336,17 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     )
                     tile_idx = mma_tile_coord_m
                     if tile_idx < num_valid_tiles:
+                        if cutlass.const_expr(self.tile_order):
+                            tile_idx = ptx.ld_b32(
+                                tile_order_addr + cutlass.Int64(tile_idx) * 4
+                            )
                         tile_info_pipeline.producer_acquire(tile_info_producer_state)
                         expert_idx = tile_idx_to_expert_idx[tile_idx]
                         mn_limit = tile_idx_to_mn_limit[tile_idx]
                         with cute.arch.elect_one():
-                            sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[
-                                0
-                            ]
+                            sInfo[(0, tile_info_producer_state.index)] = (
+                                tile_idx if self.tile_order else cur_tile_coord[0]
+                            )
                             sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[
                                 1
                             ]
@@ -1362,13 +1375,17 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     )
                     tile_idx = mma_tile_coord_m
                     if tile_idx < num_valid_tiles:
+                        if cutlass.const_expr(self.tile_order):
+                            tile_idx = ptx.ld_b32(
+                                tile_order_addr + cutlass.Int64(tile_idx) * 4
+                            )
                         tile_info_pipeline.producer_acquire(tile_info_producer_state)
                         expert_idx = tile_idx_to_expert_idx[tile_idx]
                         mn_limit = tile_idx_to_mn_limit[tile_idx]
                         with cute.arch.elect_one():
-                            sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[
-                                0
-                            ]
+                            sInfo[(0, tile_info_producer_state.index)] = (
+                                tile_idx if self.tile_order else cur_tile_coord[0]
+                            )
                             sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[
                                 1
                             ]
@@ -2730,6 +2747,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         dst_base2: cutlass.Int64,
         dst_base3: cutlass.Int64,
         rows_per_src: cutlass.Int32,
+        tile_order_addr: cutlass.Int64,
         tile_size: cutlass.Constexpr,
         scaling_vector_size: cutlass.Constexpr,
         max_active_clusters: cutlass.Constexpr,
@@ -2796,7 +2814,13 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
             token_final_scales=token_final_scales,
             direct_args=(
-                rlocal_addr, dst_base0, dst_base1, dst_base2, dst_base3, rows_per_src
+                rlocal_addr,
+                dst_base0,
+                dst_base1,
+                dst_base2,
+                dst_base3,
+                rows_per_src,
+                tile_order_addr,
             ),
             epilogue_op=epilogue_op,
         )

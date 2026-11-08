@@ -189,5 +189,15 @@ class LocalLayout:
         return self.rlocal + _align(NUM_RANKS * self.cap * 4, 128)
 
     @property
-    def nbytes(self) -> int:
+    def hist_all(self) -> int:
+        # [<=256 CTAs][GEMM_EXPERTS] per-CTA expert histograms of the sort
         return self.trace + 2 * 256 * 8 * 8
+
+    @property
+    def tile_order(self) -> int:
+        # [max_tiles] FC2 processing order (row blocks, then experts)
+        return self.hist_all + 256 * GEMM_EXPERTS * 4
+
+    @property
+    def nbytes(self) -> int:
+        return self.tile_order + _align(self.max_tiles * 4, 128)

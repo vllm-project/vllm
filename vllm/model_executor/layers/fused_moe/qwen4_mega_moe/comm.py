@@ -59,6 +59,7 @@ class DispatchSort:
         single_sort: bool = False,
         dyn: bool = False,
         direct: bool = False,
+        order_blocks: int = 0,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -67,6 +68,12 @@ class DispatchSort:
         self.trace = trace
         self.pdl = pdl
         self.single_sort = single_sort
+        # > 0: each expert's rows are placed in CTA (= received row) order and
+        # tile_order lists the tiles by row block (tile j of n -> block
+        # j * order_blocks // n), then by expert, so FC2's reduce target rows
+        # stay in L2 for a block.
+        self.order_blocks = order_blocks
+        assert order_blocks <= 4 and not (order_blocks and single_sort)
         # Rows/tokens are claimed in chunks from an atomic cursor instead of a
         # fixed stride, so CTAs that push faster take more of them.
         self.dyn = dyn
@@ -118,6 +125,8 @@ class DispatchSort:
         stream: cuda.CUstream,
     ):
         smem = self.warps * self.slots * SLOT_BYTES + 8 * SORT_EXPERTS * 4 + 256
+        if cutlass.const_expr(self.order_blocks > 0):
+            smem += (self.num_ctas * GEMM_EXPERTS + 4 * SORT_EXPERTS + 64) * 4
         self.kernel(hs, ids, w, m, gs_ptr, peers, rank, lws).launch(
             grid=[self.num_ctas, 1, 1],
             block=[self.threads, 1, 1],
@@ -160,6 +169,15 @@ class DispatchSort:
         s_cnt = s_sort + 4 * SORT_EXPERTS * 4
         s_tstart = s_sort + 5 * SORT_EXPERTS * 4
         s_misc = s_sort + 8 * SORT_EXPERTS * 4
+        s_mat = Int32(0)
+        s_bpre = Int32(0)
+        if cutlass.const_expr(self.order_blocks > 0):
+            s_bpre = alloc.allocate_array(
+                Int32, 4 * SORT_EXPERTS + 64, byte_alignment=16
+            ).toint()
+            s_mat = alloc.allocate_array(
+                Int32, self.num_ctas * GEMM_EXPERTS, byte_alignment=16
+            ).toint()
 
         if cutlass.const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
@@ -315,8 +333,30 @@ class DispatchSort:
                 if h > 0:
                     b0 = ptx.atom_add_gpu(counts + tidx * 4, h)
                 ptx.sts_b32(s_base + tidx * 4, b0)
+                if cutlass.const_expr(self.order_blocks > 0):
+                    if tidx < GEMM_EXPERTS:
+                        ptx.st_b32(
+                            lws + ll.hist_all + (bidx * GEMM_EXPERTS + tidx) * 4, h
+                        )
             cute.arch.barrier()
             _grid_barrier(lws + ll.gbar_cnt, lws + ll.gbar, G)
+            if cutlass.const_expr(self.order_blocks > 0):
+                # base of this CTA in each expert = rows of lower CTAs
+                n4 = bidx * (GEMM_EXPERTS // 4)
+                q = tidx
+                while q < n4:
+                    v = ptx.ld_cg_v4(lws + ll.hist_all + Int64(q) * 16)
+                    ptx.sts_v4(s_mat + q * 16, v[0], v[1], v[2], v[3])
+                    q += self.threads
+                cute.arch.barrier()
+                if tidx < GEMM_EXPERTS:
+                    run = Int32(0)
+                    cc = Int32(0)
+                    while cc < bidx:
+                        run += ptx.lds_b32(s_mat + (cc * GEMM_EXPERTS + tidx) * 4)
+                        cc += 1
+                    ptx.sts_b32(s_base + tidx * 4, run)
+                cute.arch.barrier()
             if cutlass.const_expr(self.dyn):
                 if bidx == 0:
                     if tidx == 0:
@@ -352,6 +392,31 @@ class DispatchSort:
                 run = run + nt[k]
             if lane == 31:
                 ptx.sts_b32(s_misc, incl)
+            if cutlass.const_expr(self.order_blocks > 0):
+                # start of (block b, expert e) in tile_order
+                nb = self.order_blocks
+                blk_base = Int32(0)
+                for b in cutlass.range_constexpr(nb):
+                    cb = [
+                        (nt[k] * (b + 1) + nb - 1) // nb - (nt[k] * b + nb - 1) // nb
+                        for k in range(EPL)
+                    ]
+                    sb = cb[0]
+                    for k in cutlass.range_constexpr(1, EPL):
+                        sb = sb + cb[k]
+                    ib = sb
+                    for off in cutlass.range_constexpr(5):
+                        o = 1 << off
+                        v = cute.arch.shuffle_sync(ib, lane - o)
+                        if lane >= o:
+                            ib = ib + v
+                    rb = blk_base + ib - sb
+                    for k in cutlass.range_constexpr(EPL):
+                        ptx.sts_b32(
+                            s_bpre + (b * SORT_EXPERTS + lane * EPL + k) * 4, rb
+                        )
+                        rb = rb + cb[k]
+                    blk_base = blk_base + cute.arch.shuffle_sync(ib, 31)
         cute.arch.barrier()
 
         if bidx == 0:
@@ -367,6 +432,20 @@ class DispatchSort:
                     ptx.st_b32(lws + ll.tile_expert + (ts + k) * 4, tidx)
                     ptx.st_b32(lws + ll.tile_limit + (ts + k) * 4, lim)
                     k += 1
+                if cutlass.const_expr(self.order_blocks > 0):
+                    nb = self.order_blocks
+                    n_e = (ce + TILE_M - 1) // TILE_M
+                    k = Int32(0)
+                    while k < n_e:
+                        b = k * nb // n_e
+                        first = (b * n_e + nb - 1) // nb
+                        pos = (
+                            ptx.lds_b32(s_bpre + (b * SORT_EXPERTS + tidx) * 4)
+                            + k
+                            - first
+                        )
+                        ptx.st_b32(lws + ll.tile_order + pos * 4, ts + k)
+                        k += 1
             if tidx < SORT_EXPERTS:
                 # counts of the other parity are free: clear for the next call
                 ptx.st_b32(lws + ll.counts + (1 - par) * SORT_EXPERTS * 4 + tidx * 4, 0)
