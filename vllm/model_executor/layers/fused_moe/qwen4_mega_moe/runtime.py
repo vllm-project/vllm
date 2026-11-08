@@ -159,6 +159,13 @@ class Qwen4MegaMoEWorkspace:
         # Above the small-dispatch range, rows with a single local expert go
         # from the FC2 epilogue straight to the home rank (skip acc + push).
         self.direct = os.environ.get("Q4MOE_DIRECT", "1") == "1"
+        # From this many tokens, the combine reduces token chunks while later
+        # chunks are still being pushed.
+        self.chunked = os.environ.get("Q4MOE_CHUNKED", "1") == "1"
+        self.chunked_min_tokens = int(os.environ.get("Q4MOE_CHUNKED_MIN", "3328"))
+        self.num_chunks = int(os.environ.get("Q4MOE_NCH", "8"))
+        self.red_warps = int(os.environ.get("Q4MOE_RED_WARPS", "3"))
+        self.red_unit = int(os.environ.get("Q4MOE_RED_UNIT", "2"))
         ptrs = [int(p) for p in self.handle.buffer_ptrs]
         # Combine slot of this rank on each home rank: comb[rank][t].
         self._direct_bases = tuple(
@@ -179,7 +186,19 @@ class Qwen4MegaMoEWorkspace:
         self.handle = None
         self.buf = None
 
-    def _kernels(self, mode_d: int, small_c: bool, direct: bool):
+    def warmup_hints(self) -> list[int]:
+        """One token-count hint per distinct (GEMM tactic, kernel variant)."""
+        bounds = {b for b, _ in GEMM_TACTICS}
+        bounds |= {
+            self.tiny_sort_tokens,
+            self.small_combine_tokens,
+            self.small_dispatch_tokens,
+            self.small_dispatch_tokens + 1,
+            self.chunked_min_tokens,
+        }
+        return sorted({min(b, self.cap) for b in bounds})
+
+    def _kernels(self, mode_d: int, small_c: bool, direct: bool, chunked: bool):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
 
@@ -200,7 +219,16 @@ class Qwen4MegaMoEWorkspace:
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
             )
-        kc = (small_c, self.dyn, direct)
+        chunked = chunked and self.dyn and not small_c
+        kc = (
+            small_c,
+            self.dyn,
+            direct,
+            chunked,
+            self.num_chunks,
+            self.red_warps,
+            self.red_unit,
+        )
         if kc not in self._combine_fns:
             c = Combine(
                 self.cap,
@@ -209,6 +237,10 @@ class Qwen4MegaMoEWorkspace:
                 pdl=small_c,
                 dyn=self.dyn and not small_c,
                 direct=direct,
+                chunked=chunked,
+                num_chunks=self.num_chunks,
+                red_warps=self.red_warps,
+                red_unit=self.red_unit,
             )
             self._combine_fns[kc] = cute.compile(
                 c, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -286,7 +318,10 @@ class Qwen4MegaMoEWorkspace:
             else (1 if hint <= self.small_dispatch_tokens else 0)
         )
         direct = self.direct and mode_d == 0
-        disp, comb = self._kernels(mode_d, hint <= self.small_combine_tokens, direct)
+        chunked = self.chunked and hint >= self.chunked_min_tokens
+        disp, comb = self._kernels(
+            mode_d, hint <= self.small_combine_tokens, direct, chunked
+        )
         s = _stream()
         disp(
             I64(hs.data_ptr()),

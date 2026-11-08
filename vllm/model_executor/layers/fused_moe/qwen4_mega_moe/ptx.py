@@ -183,6 +183,18 @@ def red_relaxed_sys_add(addr, v, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def st_relaxed_sys(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(v, loc, ip)],
+        "st.relaxed.sys.global.b32 [$0], $1;",
+        "l,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
 def ld_acquire_gpu(addr, *, loc=None, ip=None):
     return Int32(
         _asm(

@@ -201,13 +201,11 @@ class Qwen4MegaMoELayer:
 
     @torch.inference_mode()
     def warmup(self) -> None:
-        """Compile every GEMM tactic before CUDA graph capture.
+        """Compile every GEMM tactic and kernel variant before graph capture.
 
         A collective call, made once per workspace: the FlashInfer GEMMs
         compile on first use per tactic, independently of the layer weights.
         """
-        from .runtime import GEMM_TACTICS
-
         workspace = self._workspace
         if workspace in _warmed_up:
             return
@@ -222,7 +220,7 @@ class Qwen4MegaMoELayer:
             (1, TOPK), 1.0 / TOPK, dtype=torch.float32, device=device
         )
         output = torch.empty_like(hidden_states)
-        for hint in sorted({min(bound, workspace.cap) for bound, _ in GEMM_TACTICS}):
+        for hint in workspace.warmup_hints():
             self(hidden_states, topk_ids, topk_weights, output, num_tokens_hint=hint)
         torch.accelerator.synchronize()
         _warmed_up.add(workspace)

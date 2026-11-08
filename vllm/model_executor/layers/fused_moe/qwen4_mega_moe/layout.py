@@ -20,6 +20,8 @@ ROW_BYTES = HIDDEN * 2
 TILE_M = 128
 # Sort tables are sized for 32 lanes x 5 experts >= GEMM_EXPERTS.
 SORT_EXPERTS = 160
+# Token chunks of the chunked combine (push and reduce overlap per chunk).
+MAX_CHUNKS = 16
 
 
 def _align(x: int, a: int) -> int:
@@ -83,6 +85,12 @@ class SymmLayout:
         return self.meta + 256
 
     @property
+    def chunk_flag(self) -> int:
+        # [MAX_CHUNKS][NUM_RANKS]: epoch + 1 once the source rank's combine
+        # rows of a token chunk have landed
+        return self.meta + 512
+
+    @property
     def nbytes(self) -> int:
         return self.meta + 4096
 
@@ -143,9 +151,24 @@ class LocalLayout:
     def push_head(self) -> int:
         return self.arrive0 + 400
 
+    # Chunked-combine counters, one 128 B line each: they take atomics from
+    # every warp at once.
+    @property
+    def red_head(self) -> int:
+        return self.arrive0 + 512
+
+    @property
+    def chunks_done(self) -> int:
+        return self.arrive0 + 640
+
+    @property
+    def chunk_cnt(self) -> int:
+        # [MAX_CHUNKS] completed push units per token chunk, 128 B apart
+        return self.arrive0 + 768
+
     @property
     def tile_expert(self) -> int:
-        return self.arrive0 + 512
+        return self.chunk_cnt + MAX_CHUNKS * 128
 
     @property
     def tile_limit(self) -> int:

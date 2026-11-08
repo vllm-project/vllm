@@ -22,6 +22,7 @@ from . import ptx
 from .layout import (
     GEMM_EXPERTS,
     LOCAL_EXPERTS,
+    MAX_CHUNKS,
     NUM_RANKS,
     ROW_BYTES,
     SF_BYTES,
@@ -426,6 +427,10 @@ class Combine:
         single_sort: bool = False,
         dyn: bool = False,
         direct: bool = False,
+        chunked: bool = False,
+        num_chunks: int = 8,
+        red_warps: int = 3,
+        red_unit: int = 2,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -442,6 +447,15 @@ class Combine:
         # pairs in rlocal, FC2 copies such rows straight to the home rank,
         # Combine skips them and clears rlocal.
         self.direct = direct
+        # Push and reduce overlap per token chunk: rows go out chunk by chunk,
+        # each chunk is signalled to its home rank once all its rows landed,
+        # and ``red_warps`` warps per CTA (all warps after the push) reduce
+        # chunks as they complete, ``red_unit`` tokens per claim.
+        self.chunked = chunked
+        self.num_chunks = num_chunks
+        self.red_warps = red_warps
+        self.red_unit = red_unit
+        assert not chunked or (dyn and num_chunks <= MAX_CHUNKS)
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
         self.threads = warps * 32
@@ -465,8 +479,8 @@ class Combine:
         return res
 
     @cute.jit
-    def _next(self, cursor, lane, cur):
-        res = cur + self.num_ctas * self.warps
+    def _next(self, cursor, lane, cur, G):
+        res = cur + G * self.warps
         if cutlass.const_expr(self.dyn):
             res = _claim(cursor, self.chunk, lane)
         return res
@@ -528,19 +542,28 @@ class Combine:
         rank: Int32,
         lws: Int64,
     ):
-        sl, ll = self.sl, self.ll
-        cap = self.cap
-        G = self.num_ctas
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        warp = tidx // 32
-        lane = tidx % 32
-
         alloc = cutlass.utils.SmemAllocator()
         slots_ptr = alloc.allocate_array(
             cutlass.Uint8, self.warps * self.slots * ROW_BYTES, byte_alignment=128
         )
-        s_slots = slots_ptr.toint()
+        self.body(out, ids, m, acc, peers, rank, lws, slots_ptr.toint(), self.num_ctas)
+
+    @cute.jit
+    def body(
+        self,
+        out: Int64,
+        ids: Int64,
+        m: Int32,
+        acc: Int64,
+        peers: Int64,
+        rank: Int32,
+        lws: Int64,
+        s_slots: Int32,
+        G: Int32,
+    ):
+        """Combine on G co-resident CTAs; ``s_slots`` holds the push slots."""
+        sl, ll = self.sl, self.ll
+        tidx, _, _ = cute.arch.thread_idx()
 
         if cutlass.const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
@@ -572,6 +595,74 @@ class Combine:
         e3 = e2 + rot[2]
         total = e3 + rot[3]
         pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
+        if cutlass.const_expr(self.chunked):
+            self._combine_chunked(
+                out, ids, m, acc, rank, lws, s_slots, local, ep, pb, mr, lo_e
+            )
+        else:
+            self._combine_flat(
+                out,
+                ids,
+                m,
+                acc,
+                rank,
+                lws,
+                s_slots,
+                G,
+                local,
+                ep,
+                pb,
+                e1,
+                e2,
+                e3,
+                total,
+                lo_e,
+            )
+
+        # ------------------------------------------------------------------
+        # Phase 2: the last CTA advances the epoch
+        # ------------------------------------------------------------------
+        cute.arch.barrier()
+        self._stamp(lws, 1, 4)
+        if tidx == 0:
+            ptx.fence_acq_rel_gpu()
+            old = ptx.atom_add_gpu(lws + ll.done, 1)
+            if old == G - 1:
+                ptx.st_b32(lws + ll.done, 0)
+                if cutlass.const_expr(self.dyn):
+                    ptx.st_b32(lws + ll.push_head, 0)
+                if cutlass.const_expr(self.chunked):
+                    ptx.st_b32(lws + ll.red_head, 0)
+                ptx.fence_acq_rel_gpu()
+                ptx.st_b32(lws + ll.epoch, ep + 1)
+
+    @cute.jit
+    def _combine_flat(
+        self,
+        out,
+        ids,
+        m,
+        acc,
+        rank,
+        lws,
+        s_slots,
+        G,
+        local,
+        ep,
+        pb,
+        e1,
+        e2,
+        e3,
+        total,
+        lo_e,
+    ):
+        """Push all rows, one signal per peer, then reduce all tokens."""
+        sl, ll = self.sl, self.ll
+        cap = self.cap
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = tidx // 32
+        lane = tidx % 32
         nchunk = self.CHUNKS // 32
         slot = Int32(0)
         base = self._first(lws + ll.push_head, lane, bidx, warp)
@@ -602,7 +693,7 @@ class Combine:
                         vals, src, s, t, slot, s_slots, warp, lane, rank, pb
                     )
                 j += 1
-            base = self._next(lws + ll.push_head, lane, base)
+            base = self._next(lws + ll.push_head, lane, base, G)
 
         self._stamp(lws, 1, 1)
         if lane == 0:
@@ -617,54 +708,221 @@ class Combine:
         # ------------------------------------------------------------------
         # Phase 1: out[t] = sum of the partial rows of t's expert ranks
         # ------------------------------------------------------------------
-        passes = 2
-        per_pass = nchunk // passes
         t = bidx * self.warps + warp
         while t < m:
-            r_of = Int32(NUM_RANKS)
-            if lane < TOPK:
-                r_of = _rank_of(ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4))
-            mask = Int32(0)
-            for q in cutlass.range_constexpr(NUM_RANKS):
-                if cute.arch.vote_any_sync(r_of == q):
-                    mask = mask | (1 << q)
-            for hh in cutlass.range_constexpr(passes):
-                cs = range(hh * per_pass, (hh + 1) * per_pass)
-                loaded = []
-                for q in cutlass.range_constexpr(NUM_RANKS):
-                    row = local + sl.comb + Int64(q * cap + t) * ROW_BYTES
-                    loaded.append([ptx.ld_v4(row + (lane + 32 * c) * 16) for c in cs])
-                keep = [Int32(0) - ((mask >> q) & 1) for q in range(NUM_RANKS)]
-                for ci, c in enumerate(cs):
-                    acc8 = [Float32(0.0)] * 8
-                    for q in cutlass.range_constexpr(NUM_RANKS):
-                        v = [x & keep[q] for x in loaded[q][ci]]
-                        for h in cutlass.range_constexpr(4):
-                            acc8[2 * h] = acc8[2 * h] + ptx.bf16x2_lo(v[h])
-                            acc8[2 * h + 1] = acc8[2 * h + 1] + ptx.bf16x2_hi(v[h])
-                    ptx.st_v4(
-                        out + Int64(t) * ROW_BYTES + (lane + 32 * c) * 16,
-                        ptx.pack_bf16x2(acc8[0], acc8[1]),
-                        ptx.pack_bf16x2(acc8[2], acc8[3]),
-                        ptx.pack_bf16x2(acc8[4], acc8[5]),
-                        ptx.pack_bf16x2(acc8[6], acc8[7]),
-                    )
+            self._reduce_token(out, ids, local, t, lane)
             t += G * self.warps
 
-        # ------------------------------------------------------------------
-        # Phase 2: the last CTA advances the epoch
-        # ------------------------------------------------------------------
-        cute.arch.barrier()
-        self._stamp(lws, 1, 4)
-        if tidx == 0:
-            ptx.fence_acq_rel_gpu()
-            old = ptx.atom_add_gpu(lws + ll.done, 1)
-            if old == G - 1:
-                ptx.st_b32(lws + ll.done, 0)
-                if cutlass.const_expr(self.dyn):
-                    ptx.st_b32(lws + ll.push_head, 0)
-                ptx.fence_acq_rel_gpu()
-                ptx.st_b32(lws + ll.epoch, ep + 1)
+    @cute.jit
+    def _reduce_token(self, out, ids, local, t, lane):
+        """out[t] = fp32 sum of the comb slots of t's expert ranks (one warp)."""
+        sl, cap = self.sl, self.cap
+        nchunk = self.CHUNKS // 32
+        passes = 2
+        per_pass = nchunk // passes
+        r_of = Int32(NUM_RANKS)
+        if lane < TOPK:
+            r_of = _rank_of(ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4))
+        mask = Int32(0)
+        for q in cutlass.range_constexpr(NUM_RANKS):
+            if cute.arch.vote_any_sync(r_of == q):
+                mask = mask | (1 << q)
+        for hh in cutlass.range_constexpr(passes):
+            cs = range(hh * per_pass, (hh + 1) * per_pass)
+            loaded = []
+            for q in cutlass.range_constexpr(NUM_RANKS):
+                row = local + sl.comb + Int64(q * cap + t) * ROW_BYTES
+                loaded.append([ptx.ld_v4(row + (lane + 32 * c) * 16) for c in cs])
+            keep = [Int32(0) - ((mask >> q) & 1) for q in range(NUM_RANKS)]
+            for ci, c in enumerate(cs):
+                acc8 = [Float32(0.0)] * 8
+                for q in cutlass.range_constexpr(NUM_RANKS):
+                    v = [x & keep[q] for x in loaded[q][ci]]
+                    for h in cutlass.range_constexpr(4):
+                        acc8[2 * h] = acc8[2 * h] + ptx.bf16x2_lo(v[h])
+                        acc8[2 * h + 1] = acc8[2 * h + 1] + ptx.bf16x2_hi(v[h])
+                ptx.st_v4(
+                    out + Int64(t) * ROW_BYTES + (lane + 32 * c) * 16,
+                    ptx.pack_bf16x2(acc8[0], acc8[1]),
+                    ptx.pack_bf16x2(acc8[2], acc8[3]),
+                    ptx.pack_bf16x2(acc8[4], acc8[5]),
+                    ptx.pack_bf16x2(acc8[6], acc8[7]),
+                )
+
+    @cute.jit
+    def _push_one(
+        self, acc, local, s, t, lo_e, slot, s_slots, warp, lane, rank, pb, lws
+    ):
+        """Push row (s, t) home if this rank pre-summed it; returns the slot."""
+        sl, ll = self.sl, self.ll
+        nchunk = self.CHUNKS // 32
+        tok = Int64(s * self.cap + t)
+        raw = Int32(NO_EXPERT)
+        if lane < SLOTS:
+            raw = ptx.ld_b32(local + sl.ids + (tok * SLOTS + lane) * 4)
+        hit = _local_of(raw, lo_e) >= 0
+        push = cute.arch.vote_any_sync(hit)
+        if cutlass.const_expr(self.direct):
+            nloc = cute.arch.popc(Int32(cute.arch.vote_ballot_sync(hit)))
+            if nloc > 0:
+                if lane == 0:
+                    ptx.st_b32(lws + ll.rlocal + tok * 4, 0)
+            push = nloc > 1
+        res = slot
+        if push:
+            src = acc + tok * ROW_BYTES
+            vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
+            res = self._push_row(vals, src, s, t, slot, s_slots, warp, lane, rank, pb)
+        return res
+
+    @cute.jit
+    def _chunk_done(self, lws, pb, rank, ep, cw, nu, units, lane, lag: int):
+        """Count this warp's completed units of chunk cw.
+
+        The warp completing a chunk stores ``ep + 1`` into the chunk's flag on
+        every home rank; the one completing the last chunk also bumps the flat
+        ``comb_cnt`` counter, so flat-combine receivers work too.
+        """
+        sl, ll = self.sl, self.ll
+        if lane == 0:
+            ptx.bulk_wait(lag)
+            ptx.fence_proxy_async()
+            ctr = lws + ll.chunk_cnt + cw * 128
+            old = ptx.atom_add_acq_rel_gpu(ctr, nu)
+            if old + nu == units:
+                ptx.st_b32(ctr, 0)
+                ptx.fence_acq_rel_sys()
+                for d in cutlass.range_constexpr(NUM_RANKS):
+                    ptx.st_relaxed_sys(
+                        pb[d] + sl.chunk_flag + (cw * NUM_RANKS + rank) * 4, ep + 1
+                    )
+                old = ptx.atom_add_acq_rel_gpu(lws + ll.chunks_done, 1)
+                if old == self.num_chunks - 1:
+                    ptx.st_b32(lws + ll.chunks_done, 0)
+                    ptx.fence_acq_rel_sys()
+                    for d in cutlass.range_constexpr(NUM_RANKS):
+                        ptx.red_relaxed_sys_add(pb[d] + sl.comb_cnt + rank * 4, 1)
+        cute.arch.sync_warp()
+
+    @cute.jit
+    def _wait_chunk(self, local, c, target, lane):
+        """Lanes 0..NUM_RANKS-1 wait for chunk c from one source each.
+
+        A source running the flat combine only bumps ``comb_cnt`` after all
+        its rows, which also releases every chunk.
+        """
+        if lane < NUM_RANKS:
+            flag = local + self.sl.chunk_flag + (c * NUM_RANKS + lane) * 4
+            cnt = local + self.sl.comb_cnt + lane * 4
+            pend = Int32(1)
+            while pend != 0:
+                pend = Int32(ptx.ld_relaxed_sys(flag) - target < 0) * Int32(
+                    ptx.ld_relaxed_sys(cnt) - target < 0
+                )
+            ptx.ld_acquire_sys(flag)
+            ptx.ld_acquire_sys(cnt)
+        cute.arch.sync_warp()
+
+    @cute.jit
+    def _combine_chunked(
+        self, out, ids, m, acc, rank, lws, s_slots, local, ep, pb, mr, lo_e
+    ):
+        ll = self.ll
+        tidx, _, _ = cute.arch.thread_idx()
+        warp = tidx // 32
+        lane = tidx % 32
+        nch = self.num_chunks
+        mx = mr[0]
+        for q in cutlass.range_constexpr(1, NUM_RANKS):
+            if mr[q] > mx:
+                mx = mr[q]
+        # Tokens per chunk (same on every rank: all see the same m per source),
+        # in quads; push unit = 4 rows of one (chunk, source).
+        csz = ((mx + nch - 1) // nch + 3) // 4 * 4
+        if csz < 4:
+            csz = Int32(4)
+        quads = csz // 4
+        units = csz
+        slot = Int32(0)
+        lag = 2
+        if warp < self.warps - self.red_warps:
+            # A chunk's units are accounted once `lag` newer bulk groups were
+            # committed (wait_group lag), so warps do not all drain NVLink at
+            # the chunk boundary.
+            cw = Int32(-1)
+            nu = Int32(0)
+            pc = Int32(-1)
+            pn = Int32(0)
+            g = Int32(0)
+            u = _claim(lws + ll.push_head, 1, lane)
+            while u < nch * units:
+                c = u // units
+                if c != cw:
+                    if pc >= 0:
+                        self._chunk_done(lws, pb, rank, ep, pc, pn, units, lane, 0)
+                        pc = Int32(-1)
+                    if nu > 0:
+                        pc = cw
+                        pn = nu
+                        g = Int32(0)
+                    cw = c
+                    nu = Int32(0)
+                r = u - c * units
+                si = r // quads
+                s = (rank + 1 + si) % NUM_RANKS
+                ms = (
+                    mr[0] * Int32(s == 0)
+                    + mr[1] * Int32(s == 1)
+                    + mr[2] * Int32(s == 2)
+                    + mr[3] * Int32(s == 3)
+                )
+                t0 = c * csz + (r - si * quads) * 4
+                t_end = cutlass.min(t0 + 4, ms)
+                t = t0
+                while t < t_end:
+                    nslot = self._push_one(
+                        acc,
+                        local,
+                        s,
+                        t,
+                        lo_e,
+                        slot,
+                        s_slots,
+                        warp,
+                        lane,
+                        rank,
+                        pb,
+                        lws,
+                    )
+                    g += Int32(nslot != slot)
+                    slot = nslot
+                    t += 1
+                if pc >= 0:
+                    if g >= lag:
+                        self._chunk_done(lws, pb, rank, ep, pc, pn, units, lane, lag)
+                        pc = Int32(-1)
+                nu += 1
+                u = _claim(lws + ll.push_head, 1, lane)
+            if pc >= 0:
+                self._chunk_done(lws, pb, rank, ep, pc, pn, units, lane, 0)
+            if nu > 0:
+                self._chunk_done(lws, pb, rank, ep, cw, nu, units, lane, 0)
+        self._stamp(lws, 1, 1)
+
+        ru = self.red_unit
+        waited = Int32(-1)
+        t0 = _claim(lws + ll.red_head, ru, lane)
+        while t0 < nch * csz:
+            c = t0 // csz
+            if c != waited:
+                self._wait_chunk(local, c, ep + 1, lane)
+                waited = c
+            t_end = cutlass.min(t0 + ru, m)
+            t = t0
+            while t < t_end:
+                self._reduce_token(out, ids, local, t, lane)
+                t += 1
+            t0 = _claim(lws + ll.red_head, ru, lane)
 
 
 @cute.jit
