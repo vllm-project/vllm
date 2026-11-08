@@ -44,8 +44,8 @@ class GemmTactic:
 # Best FlashInfer cute_dsl tactics on the EP4 expert-rank workload
 # (upper bound on tokens per rank -> tactic).
 GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
-    (64, GemmTactic(128, 1, 128, 2)),
-    (256, GemmTactic(256, 1, 128, 2)),
+    (256, GemmTactic(128, 1, 128, 2)),
+    (1152, GemmTactic(128, 1, 256, 2, 2)),
     (1 << 30, GemmTactic(256, 1, 256, 2, 2)),
 )
 
