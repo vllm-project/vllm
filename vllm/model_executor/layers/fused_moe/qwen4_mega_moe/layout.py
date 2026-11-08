@@ -22,6 +22,10 @@ TILE_M = 128
 SORT_EXPERTS = 160
 # Token chunks of the chunked combine (push and reduce overlap per chunk).
 MAX_CHUNKS = 16
+# Streaming dispatch: local-expert groups with their own arrival flag; push
+# segments are (group, remote destination) pairs.
+MAX_GROUPS = 64
+MAX_SEGS = MAX_GROUPS * (NUM_RANKS - 1)
 
 
 def _align(x: int, a: int) -> int:
@@ -85,10 +89,22 @@ class SymmLayout:
         return self.meta + 256
 
     @property
+    def rout_flag(self) -> int:
+        # [NUM_RANKS]: epoch + 1 once the source rank's routing rows landed
+        # (streaming dispatch; token rows follow per expert group)
+        return self.meta + 384
+
+    @property
     def chunk_flag(self) -> int:
         # [MAX_CHUNKS][NUM_RANKS]: epoch + 1 once the source rank's combine
         # rows of a token chunk have landed
         return self.meta + 512
+
+    @property
+    def grp_flag(self) -> int:
+        # [MAX_GROUPS][NUM_RANKS]: epoch + 1 once the source rank's token rows
+        # whose lowest local expert here is in the group have landed
+        return self.meta + 1024
 
     @property
     def nbytes(self) -> int:
@@ -198,6 +214,44 @@ class LocalLayout:
         # [max_tiles] FC2 processing order (row blocks, then experts)
         return self.hist_all + 256 * GEMM_EXPERTS * 4
 
+    # Streaming dispatch (sender side).
+    @property
+    def push_ctl(self) -> int:
+        # push cursor at +0, push CTA arrivals at +128
+        return self.tile_order + _align(self.max_tiles * 4, 128)
+
+    @property
+    def tkey(self) -> int:
+        # [cap] lowest-local-expert group per remote destination, 8 bits each
+        return self.push_ctl + 256
+
+    @property
+    def seg_cnt(self) -> int:
+        # [2][MAX_SEGS] rows per push segment, indexed by epoch parity
+        return self.tkey + _align(self.cap * 4, 128)
+
+    @property
+    def seg_cur(self) -> int:
+        # [2][MAX_SEGS] scatter cursors, indexed by epoch parity
+        return self.seg_cnt + 2 * MAX_SEGS * 4
+
+    @property
+    def seg_done(self) -> int:
+        # [MAX_SEGS] pushed units per segment, 128 B apart
+        return self.seg_cur + 2 * MAX_SEGS * 4
+
+    @property
+    def push_list(self) -> int:
+        # (token << 9 | segment) per pushed row, segments padded to 4 rows
+        return self.seg_done + MAX_SEGS * 128
+
+    @property
+    def stage(self) -> int:
+        # [cap] this rank's quantized rows (x then scales), DispatchPush source
+        return self.push_list + _align(
+            ((NUM_RANKS - 1) * self.cap + 4 * MAX_SEGS) * 4, 128
+        )
+
     @property
     def nbytes(self) -> int:
-        return self.tile_order + _align(self.max_tiles * 4, 128)
+        return self.stage + self.cap * (X_BYTES + SF_BYTES)

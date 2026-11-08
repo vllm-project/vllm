@@ -23,6 +23,8 @@ from .layout import (
     GEMM_EXPERTS,
     LOCAL_EXPERTS,
     MAX_CHUNKS,
+    MAX_GROUPS,
+    MAX_SEGS,
     NUM_RANKS,
     ROW_BYTES,
     SF_BYTES,
@@ -60,6 +62,8 @@ class DispatchSort:
         dyn: bool = False,
         direct: bool = False,
         order_blocks: int = 0,
+        stream_group: int = 0,
+        early_groups: int = 0,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -82,6 +86,21 @@ class DispatchSort:
         # pairs in rlocal, FC2 copies such rows straight to the home rank,
         # Combine skips them and clears rlocal.
         self.direct = direct
+        # > 0: streaming dispatch with groups of this many local experts. Only
+        # routing is exchanged here; every token row goes to this rank's own
+        # slab and into the push list of each remote destination, ordered by
+        # the group of its lowest local expert there (DispatchPush sends them
+        # while FC1 runs and flags each group).
+        self.stream_group = stream_group
+        # Rows whose group is below this go out here as when not streaming:
+        # FC1's first tiles need them at once.
+        self.early_groups = early_groups
+        self.num_segs = (
+            (LOCAL_EXPERTS // stream_group) * (NUM_RANKS - 1) if stream_group else 0
+        )
+        assert not stream_group or (
+            LOCAL_EXPERTS // stream_group <= MAX_GROUPS and not single_sort
+        )
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
         self.threads = warps * 32
@@ -125,6 +144,7 @@ class DispatchSort:
         stream: cuda.CUstream,
     ):
         smem = self.warps * self.slots * SLOT_BYTES + 8 * SORT_EXPERTS * 4 + 256
+        smem += 2 * MAX_SEGS * 4 + 16
         if cutlass.const_expr(self.order_blocks > 0):
             smem += (self.num_ctas * GEMM_EXPERTS + 4 * SORT_EXPERTS + 64) * 4
         self.kernel(hs, ids, w, m, gs_ptr, peers, rank, lws).launch(
@@ -169,6 +189,8 @@ class DispatchSort:
         s_cnt = s_sort + 4 * SORT_EXPERTS * 4
         s_tstart = s_sort + 5 * SORT_EXPERTS * 4
         s_misc = s_sort + 8 * SORT_EXPERTS * 4
+        s_seg = alloc.allocate_array(Int32, 2 * MAX_SEGS, byte_alignment=16).toint()
+        s_sstart = s_seg + MAX_SEGS * 4
         s_mat = Int32(0)
         s_bpre = Int32(0)
         if cutlass.const_expr(self.order_blocks > 0):
@@ -190,6 +212,10 @@ class DispatchSort:
         i = tidx
         while i < 3 * SORT_EXPERTS:
             ptx.sts_b32(s_sort + i * 4, 0)
+            i += self.threads
+        i = tidx
+        while i < MAX_SEGS:
+            ptx.sts_b32(s_seg + i * 4, 0)
             i += self.threads
 
         # ------------------------------------------------------------------
@@ -249,6 +275,9 @@ class DispatchSort:
                     p1 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[8:]])
                     ptx.sts_v2(s_row + b * 8, p0, p1)
                     ptx.sts_u8(s_row + X_BYTES + b, sf)
+                pgs = [Int32(255)] * (NUM_RANKS - 1)
+                if cutlass.const_expr(self.stream_group > 0):
+                    pgs = self._push_keys(lws, t, rank, dst_rank, my_id, lane, s_seg)
                 if lane < SLOTS:
                     row = Int64(rank * cap + t) * SLOTS + lane
                     for d in cutlass.range_constexpr(NUM_RANKS):
@@ -258,14 +287,24 @@ class DispatchSort:
                 cute.arch.sync_warp()
                 if lane == 0:
                     tok = Int64(rank * cap + t)
-                    for d in cutlass.range_constexpr(NUM_RANKS):
-                        if ((mask >> d) & 1) != 0:
-                            ptx.bulk_s2g(pb[d] + sl.x + tok * X_BYTES, s_row, X_BYTES)
-                            ptx.bulk_s2g(
-                                pb[d] + sl.sf + tok * SF_BYTES,
-                                s_row + X_BYTES,
-                                SF_BYTES,
-                            )
+                    if cutlass.const_expr(self.stream_group > 0):
+                        _push_token(local, sl, tok, s_row)
+                        ptx.bulk_s2g(
+                            lws + ll.stage + Int64(t) * SLOT_BYTES, s_row, SLOT_BYTES
+                        )
+                        if cutlass.const_expr(self.early_groups > 0):
+                            for di in cutlass.range_constexpr(NUM_RANKS - 1):
+                                if pgs[di] < self.early_groups:
+                                    dd = (rank + 1 + di) % NUM_RANKS
+                                    pdst = pb[0]
+                                    for rq in cutlass.range_constexpr(1, NUM_RANKS):
+                                        if dd == rq:
+                                            pdst = pb[rq]
+                                    _push_token(pdst, sl, tok, s_row)
+                    else:
+                        for d in cutlass.range_constexpr(NUM_RANKS):
+                            if ((mask >> d) & 1) != 0:
+                                _push_token(pb[d], sl, tok, s_row)
                     ptx.bulk_commit()
                 slot = (slot + 1) % self.slots
                 t += 1
@@ -281,12 +320,24 @@ class DispatchSort:
                     ptx.st_b32(pb[d] + sl.recv_m + rank * 4, m)
         cute.arch.barrier()
         self._stamp(lws, 0, 2)
-        _signal_peers_once(lws + ll.arrive0, G, pb, sl.disp_cnt, rank)
+        if cutlass.const_expr(self.stream_group > 0):
+            i = tidx
+            while i < self.num_segs:
+                h = ptx.lds_b32(s_seg + i * 4)
+                if h > 0:
+                    ptx.atom_add_gpu(lws + ll.seg_cnt + (par * MAX_SEGS + i) * 4, h)
+                i += self.threads
+            _signal_flag_once(lws + ll.arrive0, G, pb, sl.rout_flag, rank, ep + 1)
+        else:
+            _signal_peers_once(lws + ll.arrive0, G, pb, sl.disp_cnt, rank)
 
         # ------------------------------------------------------------------
         # Phase 1: wait for every source
         # ------------------------------------------------------------------
-        _wait_flags(local + sl.disp_cnt, ep + 1)
+        if cutlass.const_expr(self.stream_group > 0):
+            _wait_flags_or(local + sl.rout_flag, local + sl.disp_cnt, ep + 1)
+        else:
+            _wait_flags(local + sl.disp_cnt, ep + 1)
         if cutlass.const_expr(self.pdl):
             cute.arch.griddepcontrol_launch_dependents()
         self._stamp(lws, 0, 3)
@@ -449,6 +500,26 @@ class DispatchSort:
             if tidx < SORT_EXPERTS:
                 # counts of the other parity are free: clear for the next call
                 ptx.st_b32(lws + ll.counts + (1 - par) * SORT_EXPERTS * 4 + tidx * 4, 0)
+            i = tidx
+            while i < MAX_SEGS:
+                ptx.st_b32(lws + ll.seg_cnt + ((1 - par) * MAX_SEGS + i) * 4, 0)
+                ptx.st_b32(lws + ll.seg_cur + ((1 - par) * MAX_SEGS + i) * 4, 0)
+                i += self.threads
+        if cutlass.const_expr(self.stream_group > 0):
+            # FC1 still issues (predicated-off) scale loads for a tile's padding
+            # rows from their perm entries; point them at a row that is already
+            # in place (own token 0) so no line of a row still in flight is
+            # cached early.
+            pe = bidx
+            while pe < GEMM_EXPERTS:
+                pc = ptx.lds_b32(s_cnt + pe * 4)
+                ps = ptx.lds_b32(s_start + pe * 4)
+                pad_end = ps + (pc + TILE_M - 1) // TILE_M * TILE_M
+                pq = ps + pc + tidx
+                while pq < pad_end:
+                    ptx.st_b32(lws + ll.perm + Int64(pq) * 4, rank * cap * SLOTS)
+                    pq += self.threads
+                pe += G
 
         i = lo + tidx
         while i < hi:
@@ -468,7 +539,86 @@ class DispatchSort:
                         row = Int64(ex // SLOTS)
                         ptx.red_relaxed_gpu_add(lws + ll.rlocal + row * 4, 1)
             i += 4 * T
+        if cutlass.const_expr(self.stream_group > 0):
+            self._scatter_push_list(lws, m, par, s_sstart)
         self._stamp(lws, 0, 6)
+
+    @cute.jit
+    def _push_keys(self, lws, t, rank, dst_rank, my_id, lane, s_seg):
+        """Group of t's lowest local expert per remote destination (255 =
+        none); tkey[t] keeps only the groups left for DispatchPush."""
+        key = Int32(0)
+        gs = []
+        for di in cutlass.range_constexpr(NUM_RANKS - 1):
+            d = (rank + 1 + di) % NUM_RANKS
+            cand = Int32(LOCAL_EXPERTS)
+            if dst_rank == d:
+                cand = my_id - d * LOCAL_EXPERTS
+            lo = cute.arch.warp_redux_sync(cand, "min")
+            g = Int32(255)
+            if lo < LOCAL_EXPERTS:
+                g = lo // self.stream_group
+            gs.append(g)
+            gk = g
+            if g < self.early_groups:
+                gk = Int32(255)
+            key = key | (gk << (8 * di))
+        if lane == 0:
+            ptx.st_b32(lws + self.ll.tkey + Int64(t) * 4, key)
+            for di in cutlass.range_constexpr(NUM_RANKS - 1):
+                g = gs[di]
+                if g != 255:
+                    if g >= self.early_groups:
+                        ptx.atom_add_shared(s_seg + (g * (NUM_RANKS - 1) + di) * 4, 1)
+        return gs
+
+    @cute.jit
+    def _scatter_push_list(self, lws, m, par, s_sstart):
+        """After the grid barrier: segment starts, then each token's entries."""
+        ll = self.ll
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = tidx // 32
+        lane = tidx % 32
+        spl = (self.num_segs + 31) // 32
+        if warp == 0:
+            u = []
+            for k in cutlass.range_constexpr(spl):
+                sg = lane * spl + k
+                c = Int32(0)
+                if sg < self.num_segs:
+                    c = ptx.ld_volatile_b32(
+                        lws + ll.seg_cnt + (par * MAX_SEGS + sg) * 4
+                    )
+                u.append((c + 3) // 4)
+            tot = u[0]
+            for k in cutlass.range_constexpr(1, spl):
+                tot = tot + u[k]
+            incl = tot
+            for off in cutlass.range_constexpr(5):
+                o = 1 << off
+                v = cute.arch.shuffle_sync(incl, lane - o)
+                if lane >= o:
+                    incl = incl + v
+            run = incl - tot
+            for k in cutlass.range_constexpr(spl):
+                sg = lane * spl + k
+                if sg < self.num_segs:
+                    ptx.sts_b32(s_sstart + sg * 4, run * 4)
+                run = run + u[k]
+        cute.arch.barrier()
+        t = bidx * self.threads + tidx
+        while t < m:
+            key = ptx.ld_volatile_b32(lws + ll.tkey + Int64(t) * 4)
+            for di in cutlass.range_constexpr(NUM_RANKS - 1):
+                g = (key >> (8 * di)) & 255
+                if g != 255:
+                    sg = g * (NUM_RANKS - 1) + di
+                    pos = ptx.lds_b32(s_sstart + sg * 4) + ptx.atom_add_gpu(
+                        lws + ll.seg_cur + (par * MAX_SEGS + sg) * 4, 1
+                    )
+                    ptx.st_b32(lws + ll.push_list + Int64(pos) * 4, (t << 9) | sg)
+            t += self.num_ctas * self.threads
 
     @cute.jit
     def _raw_id(self, i, hi, e1, e2, e3, local):
@@ -483,6 +633,255 @@ class DispatchSort:
     def _expanded(self, i, e1, e2, e3):
         s, rem = _src_of(i, e1, e2, e3)
         return s * self.cap * SLOTS + rem
+
+
+class DispatchPush:
+    """Streaming dispatch, second launch (side stream, few CTAs, beside FC1).
+
+    Sends the rows of DispatchSort's push list (segments of (expert group,
+    remote destination) in group order, 4-row units) from this rank's own slab
+    to the destinations' slabs. Once all units of a segment have landed, the
+    destination's group flag of this rank gets ``epoch + 1``. This rank's own
+    rows are already in place, so its own group flags are set up front; at the
+    end ``disp_cnt`` is bumped on every rank as by a non-streaming dispatch.
+    """
+
+    LAG = 2  # units accounted once this many newer ones were committed
+
+    def __init__(
+        self,
+        cap: int,
+        num_ctas: int,
+        stream_group: int,
+        warps: int = 8,
+        ring: int = 3,
+    ):
+        self.cap = cap
+        self.num_ctas = num_ctas
+        self.warps = warps
+        # 4-row units per warp being loaded / sent (>= 2)
+        self.ring = ring
+        self.num_groups = LOCAL_EXPERTS // stream_group
+        self.num_segs = self.num_groups * (NUM_RANKS - 1)
+        assert self.num_groups <= MAX_GROUPS
+        self.sl = SymmLayout(cap)
+        self.ll = LocalLayout(cap)
+        self.threads = warps * 32
+
+    @cute.jit
+    def __call__(self, peers: Int64, rank: Int32, lws: Int64, stream: cuda.CUstream):
+        smem = (
+            self.warps * self.ring * 4 * SLOT_BYTES
+            + self.warps * self.ring * 8
+            + (2 * MAX_SEGS + 32) * 4
+            + self.warps * self.LAG * 4
+            + 512
+        )
+        self.kernel(peers, rank, lws).launch(
+            grid=[self.num_ctas, 1, 1],
+            block=[self.threads, 1, 1],
+            smem=smem,
+            stream=stream,
+        )
+
+    @cute.jit
+    def _dest_base(self, pb, rank, sg):
+        di = sg % (NUM_RANKS - 1)
+        d = (rank + 1 + di) % NUM_RANKS
+        base = pb[0]
+        for q in cutlass.range_constexpr(1, NUM_RANKS):
+            if d == q:
+                base = pb[q]
+        return base
+
+    @cute.jit
+    def _unit_rows(self, lws, u, s_ustart, s_cnt):
+        """Segment of unit u and its number of valid rows."""
+        sg = ptx.ld_b32(lws + self.ll.push_list + Int64(4 * u) * 4) & 511
+        end = ptx.lds_b32(s_ustart + sg * 4) * 4 + ptx.lds_b32(s_cnt + sg * 4)
+        return sg, cutlass.min(end - 4 * u, 4)
+
+    @cute.jit
+    def _seg_done(self, lws, pb, rank, ep, sg, s_ustart):
+        """Count one landed unit of segment sg; flag the segment when complete."""
+        ptx.fence_proxy_async()
+        ctr = lws + self.ll.seg_done + sg * 128
+        units = ptx.lds_b32(s_ustart + (sg + 1) * 4) - ptx.lds_b32(s_ustart + sg * 4)
+        old = ptx.atom_add_acq_rel_gpu(ctr, 1)
+        if old + 1 == units:
+            ptx.st_b32(ctr, 0)
+            ptx.fence_acq_rel_sys()
+            g = sg // (NUM_RANKS - 1)
+            ptx.st_relaxed_sys(
+                self._dest_base(pb, rank, sg)
+                + self.sl.grp_flag
+                + (g * NUM_RANKS + rank) * 4,
+                ep + 1,
+            )
+
+    @cute.kernel
+    def kernel(self, peers: Int64, rank: Int32, lws: Int64):
+        sl, ll = self.sl, self.ll
+        cap = self.cap
+        G = self.num_ctas
+        R = self.ring
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = tidx // 32
+        lane = tidx % 32
+        alloc = cutlass.utils.SmemAllocator()
+        s_rows = alloc.allocate_array(
+            cutlass.Uint8, self.warps * R * 4 * SLOT_BYTES, byte_alignment=128
+        ).toint()
+        s_mbar = alloc.allocate_array(Int64, self.warps * R, byte_alignment=8).toint()
+        s_ustart = alloc.allocate_array(Int32, MAX_SEGS + 32, byte_alignment=16).toint()
+        s_cnt = alloc.allocate_array(Int32, MAX_SEGS, byte_alignment=16).toint()
+        s_lag = alloc.allocate_array(
+            Int32, self.warps * self.LAG, byte_alignment=16
+        ).toint()
+
+        ep = ptx.ld_volatile_b32(lws + ll.epoch)
+        par = ep & 1
+        local = ptx.ld_b64(peers + Int64(rank) * 8)
+        pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
+
+        if tidx < self.warps * R:
+            ptx.mbar_init(s_mbar + tidx * 8, 1)
+        ptx.mbar_fence_init()
+        spl = (self.num_segs + 31) // 32
+        if warp == 0:
+            u = []
+            for k in cutlass.range_constexpr(spl):
+                sg = lane * spl + k
+                c = Int32(0)
+                if sg < self.num_segs:
+                    c = ptx.ld_volatile_b32(
+                        lws + ll.seg_cnt + (par * MAX_SEGS + sg) * 4
+                    )
+                    ptx.sts_b32(s_cnt + sg * 4, c)
+                u.append((c + 3) // 4)
+            tot = u[0]
+            for k in cutlass.range_constexpr(1, spl):
+                tot = tot + u[k]
+            incl = tot
+            for off in cutlass.range_constexpr(5):
+                o = 1 << off
+                v = cute.arch.shuffle_sync(incl, lane - o)
+                if lane >= o:
+                    incl = incl + v
+            run = incl - tot
+            for k in cutlass.range_constexpr(spl):
+                sg = lane * spl + k
+                if sg < self.num_segs:
+                    ptx.sts_b32(s_ustart + sg * 4, run)
+                run = run + u[k]
+            if lane == 31:
+                ptx.sts_b32(s_ustart + self.num_segs * 4, incl)
+        cute.arch.barrier()
+        total = ptx.lds_b32(s_ustart + self.num_segs * 4)
+
+        if bidx == 0:
+            if warp == 1:
+                # empty segments and this rank's own rows: nothing to wait for
+                i = lane
+                while i < self.num_segs:
+                    if ptx.lds_b32(s_cnt + i * 4) == 0:
+                        g = i // (NUM_RANKS - 1)
+                        ptx.st_relaxed_sys(
+                            self._dest_base(pb, rank, i)
+                            + sl.grp_flag
+                            + (g * NUM_RANKS + rank) * 4,
+                            ep + 1,
+                        )
+                    i += 32
+                i = lane
+                while i < self.num_groups:
+                    ptx.st_relaxed_sys(
+                        local + sl.grp_flag + (i * NUM_RANKS + rank) * 4, ep + 1
+                    )
+                    i += 32
+
+        if lane == 0:
+            rows = s_rows + warp * R * 4 * SLOT_BYTES
+            mbars = s_mbar + warp * R * 8
+            lagq = s_lag + warp * self.LAG * 4
+            it = Int32(0)
+            prev = Int32(-1)
+            psg = Int32(0)
+            pnv = Int32(0)
+            pe = [Int32(0)] * 4
+            sent = Int32(0)
+            u = ptx.atom_add_gpu(lws + ll.push_ctl, 1)
+            while u < total or prev >= 0:
+                nxt = total
+                cur = [Int32(0)] * 4
+                sgl = Int32(0)
+                nvl = Int32(0)
+                if u < total:
+                    bl = it % R
+                    ptx.bulk_wait_read(R - 2)
+                    sgl, nvl = self._unit_rows(lws, u, s_ustart, s_cnt)
+                    mb = mbars + bl * 8
+                    ptx.mbar_expect_tx(mb, nvl * SLOT_BYTES)
+                    for k in cutlass.range_constexpr(4):
+                        if k < nvl:
+                            cur[k] = ptx.ld_b32(
+                                lws + ll.push_list + Int64(4 * u + k) * 4
+                            )
+                            ptx.bulk_g2s(
+                                rows + (bl * 4 + k) * SLOT_BYTES,
+                                lws + ll.stage + Int64(cur[k] >> 9) * SLOT_BYTES,
+                                SLOT_BYTES,
+                                mb,
+                            )
+                    nxt = ptx.atom_add_gpu(lws + ll.push_ctl, 1)
+                if prev >= 0:
+                    bs = (it - 1) % R
+                    phase = ((it - 1) // R) & 1
+                    while ptx.mbar_try_wait(mbars + bs * 8, phase) == 0:
+                        pass
+                    dst = self._dest_base(pb, rank, psg)
+                    for k in cutlass.range_constexpr(4):
+                        if k < pnv:
+                            _push_token(
+                                dst,
+                                sl,
+                                Int64(rank * cap + (pe[k] >> 9)),
+                                rows + (bs * 4 + k) * SLOT_BYTES,
+                            )
+                    ptx.bulk_commit()
+                    slot_q = lagq + (sent % self.LAG) * 4
+                    if sent >= self.LAG:
+                        ptx.bulk_wait(self.LAG)
+                        self._seg_done(lws, pb, rank, ep, ptx.lds_b32(slot_q), s_ustart)
+                    ptx.sts_b32(slot_q, psg)
+                    sent += 1
+                prev = Int32(-1)
+                if u < total:
+                    prev = u
+                    psg = sgl
+                    pnv = nvl
+                    for k in cutlass.range_constexpr(4):
+                        pe[k] = cur[k]
+                u = nxt
+                it += 1
+            ptx.bulk_wait(0)
+            k = cutlass.max(sent - self.LAG, Int32(0))
+            while k < sent:
+                self._seg_done(
+                    lws, pb, rank, ep, ptx.lds_b32(lagq + (k % self.LAG) * 4), s_ustart
+                )
+                k += 1
+        cute.arch.barrier()
+        if tidx == 0:
+            arrive = lws + ll.push_ctl + 128
+            old = ptx.atom_add_acq_rel_gpu(arrive, 1)
+            if old == G - 1:
+                ptx.st_b32(arrive, 0)
+                ptx.st_b32(lws + ll.push_ctl, 0)
+                ptx.fence_acq_rel_sys()
+                for d in cutlass.range_constexpr(NUM_RANKS):
+                    ptx.red_relaxed_sys_add(pb[d] + sl.disp_cnt + rank * 4, 1)
 
 
 class Combine:
@@ -1005,6 +1404,13 @@ class Combine:
 
 
 @cute.jit
+def _push_token(base, sl, tok, s_row):
+    """Bulk-copy one staged token row (x, then scales) into a rank's slabs."""
+    ptx.bulk_s2g(base + sl.x + tok * X_BYTES, s_row, X_BYTES)
+    ptx.bulk_s2g(base + sl.sf + tok * SF_BYTES, s_row + X_BYTES, SF_BYTES)
+
+
+@cute.jit
 def _claim(cursor, n, lane):
     """Lane 0 takes ``n`` items from an atomic cursor; broadcast the start."""
     v = Int32(0)
@@ -1029,6 +1435,38 @@ def _signal_peers_once(ctr, G, pb, flag_off, rank):
             ptx.fence_acq_rel_sys()
             for d in cutlass.range_constexpr(NUM_RANKS):
                 ptx.red_relaxed_sys_add(pb[d] + flag_off + rank * 4, 1)
+
+
+@cute.jit
+def _signal_flag_once(ctr, G, pb, flag_off, rank, val):
+    """Like ``_signal_peers_once``, but stores ``val`` into every peer's flag."""
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx == 0:
+        old = ptx.atom_add_acq_rel_gpu(ctr, 1)
+        if old == G - 1:
+            ptx.st_b32(ctr, 0)
+            ptx.fence_acq_rel_sys()
+            for d in cutlass.range_constexpr(NUM_RANKS):
+                ptx.st_relaxed_sys(pb[d] + flag_off + rank * 4, val)
+
+
+@cute.jit
+def _wait_flags_or(flags, cnts, target):
+    """Like ``_wait_flags``; a source counts as arrived once either its flag
+    or its counter reaches ``target`` (the counter is bumped by sources that
+    send everything before signalling)."""
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx < NUM_RANKS:
+        flag = flags + tidx * 4
+        cnt = cnts + tidx * 4
+        pend = Int32(1)
+        while pend != 0:
+            pend = Int32(ptx.ld_relaxed_sys(flag) - target < 0) * Int32(
+                ptx.ld_relaxed_sys(cnt) - target < 0
+            )
+        ptx.ld_acquire_sys(flag)
+        ptx.ld_acquire_sys(cnt)
+    cute.arch.barrier()
 
 
 @cute.jit

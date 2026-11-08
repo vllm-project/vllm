@@ -105,6 +105,8 @@ def fc1(
     enable_pdl: bool = True,
     max_active_clusters: int | None = None,
     sm_count: int | None = None,
+    stream_group: int = 0,
+    stream_wait: tuple[int, int, int] = (0, 0, 0),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
 
@@ -137,6 +139,11 @@ def fc1(
         max_active_clusters: Persistent grid size; derived from the device
             (and ``sm_count``) when None.
         sm_count: SMs available to this kernel (e.g. a green context).
+        stream_group: A rows arrive while FC1 runs: a tile of expert ``e``
+            waits for groups ``<= e // stream_group`` (0 = rows are ready).
+        stream_wait: ``(flags, counters, epoch)`` addresses: int32 flags
+            ``[group][source]``, per-source counters and the epoch word; a
+            source is ready once its flag or counter reaches epoch + 1.
 
     Returns:
         ``(out, out_scale)``.
@@ -177,6 +184,7 @@ def fc1(
         raster_along_m,
         enable_pdl,
         mac,
+        stream_group,
     )
 
     ptrs = (
@@ -193,7 +201,14 @@ def fc1(
         make_ptr(cutlass.Int32, num_non_exiting_tiles.data_ptr(), _GMEM),
         make_ptr(cutlass.Float32, global_scale.data_ptr(), _GMEM),
     )
-    dims = (orig_m, permuted_m, n, k, num_experts)
+    dims = (
+        orig_m,
+        permuted_m,
+        n,
+        k,
+        num_experts,
+        *(cutlass.Int64(x) for x in stream_wait),
+    )
     stream = _stream()
 
     shape = (permuted_m, n, k, num_experts)
@@ -226,6 +241,7 @@ def fc1(
                 topk=topk,
                 raster_along_m=raster_along_m,
                 enable_pdl=enable_pdl,
+                stream_group=stream_group,
             )
             compiled = cute.compile(
                 gemm.wrapper,

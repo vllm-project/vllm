@@ -170,6 +170,21 @@ class Qwen4MegaMoEWorkspace:
         # From this many tokens, FC2 walks its tiles in row blocks (see
         # DispatchSort.order_blocks) so acc rows stay in L2.
         self.order_min_tokens = int(os.environ.get("Q4MOE_ORDER_MIN", "12288"))
+        # From this many tokens, DispatchSort only exchanges routing and sorts;
+        # DispatchPush sends the token rows on push_ctas SMs beside FC1, whose
+        # tiles wait for their expert group (stream_group local experts).
+        self.stream_min_tokens = int(os.environ.get("Q4MOE_STREAM_MIN", "12288"))
+        self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
+        self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "16"))
+        # Local experts whose rows DispatchSort still sends itself.
+        self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
+        self.push_warps = int(os.environ.get("Q4MOE_PUSH_WARPS", "16"))
+        self.push_ring = int(os.environ.get("Q4MOE_PUSH_RING", "2"))
+        self._num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        self._side = torch.cuda.Stream(device=device)
+        self._ev_disp = torch.cuda.Event()
+        self._ev_push = torch.cuda.Event()
+        self._push_fns: dict = {}
         ptrs = [int(p) for p in self.handle.buffer_ptrs]
         # Combine slot of this rank on each home rank: comb[rank][t].
         self._direct_bases = tuple(
@@ -200,6 +215,7 @@ class Qwen4MegaMoEWorkspace:
             self.small_dispatch_tokens + 1,
             self.chunked_min_tokens,
             self.order_min_tokens,
+            self.stream_min_tokens,
             14336,
             16384,
         }
@@ -211,15 +227,22 @@ class Qwen4MegaMoEWorkspace:
         return 2 if hint < 14336 else (3 if hint < 16384 else 4)
 
     def _kernels(
-        self, mode_d: int, small_c: bool, direct: bool, chunked: bool, order: int = 0
+        self,
+        mode_d: int,
+        small_c: bool,
+        direct: bool,
+        chunked: bool,
+        order: int = 0,
+        stream_group: int = 0,
     ):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
 
-        from .comm import Combine, DispatchSort
+        from .comm import Combine, DispatchPush, DispatchSort
 
         z64, z32 = self._I64(0), self._I32(0)
-        kd = (mode_d, self.dyn, direct, order)
+        early = self.stream_early // stream_group if stream_group else 0
+        kd = (mode_d, self.dyn, direct, order, stream_group, early)
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
@@ -230,6 +253,8 @@ class Qwen4MegaMoEWorkspace:
                 dyn=self.dyn and mode_d == 0,
                 direct=direct,
                 order_blocks=order,
+                stream_group=stream_group,
+                early_groups=early,
             )
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -260,10 +285,39 @@ class Qwen4MegaMoEWorkspace:
             self._combine_fns[kc] = cute.compile(
                 c, z64, z64, z32, z64, z64, z32, z64, _stream()
             )
-        return self._dispatch_fns[kd], self._combine_fns[kc]
+        push = None
+        if stream_group:
+            kp = (self.push_ctas, stream_group, self.push_warps, self.push_ring)
+            if kp not in self._push_fns:
+                self._push_fns[kp] = cute.compile(
+                    DispatchPush(
+                        self.cap,
+                        self.push_ctas,
+                        stream_group,
+                        self.push_warps,
+                        self.push_ring,
+                    ),
+                    z64,
+                    z32,
+                    z64,
+                    _stream(),
+                )
+            push = self._push_fns[kp]
+        return self._dispatch_fns[kd], self._combine_fns[kc], push
 
-    def _fc1(self, w: Qwen4MegaMoEWeights, tac: GemmTactic) -> None:
+    def _fc1(
+        self, w: Qwen4MegaMoEWeights, tac: GemmTactic, stream_group: int = 0
+    ) -> None:
         from .gemm import api as gemm_api
+
+        wait = (0, 0, 0)
+        if stream_group:
+            local = self.buf.data_ptr()
+            wait = (
+                local + self.sl.grp_flag,
+                local + self.sl.disp_cnt,
+                self.lws.data_ptr() + self.ll.epoch,
+            )
 
         gemm_api.fc1(
             a=self.recv_x,
@@ -281,10 +335,18 @@ class Qwen4MegaMoEWorkspace:
             topk=SLOTS,
             mma_tiler_mn=(TILE_M, tac.fc1_tile_n),
             cluster_shape_mn=(1, tac.fc1_cluster_n),
+            sm_count=self._num_sms - self.push_ctas if stream_group else None,
+            stream_group=stream_group,
+            stream_wait=wait,
         )
 
     def _fc2(
-        self, w: Qwen4MegaMoEWeights, tac: GemmTactic, direct: bool, order: int = 0
+        self,
+        w: Qwen4MegaMoEWeights,
+        tac: GemmTactic,
+        direct: bool,
+        order: int = 0,
+        pdl: bool = True,
     ) -> None:
         from .gemm import api as gemm_api
 
@@ -303,6 +365,7 @@ class Qwen4MegaMoEWorkspace:
             mma_tiler_mn=(TILE_M, tac.fc2_tile_n),
             cluster_shape_mn=(1, tac.fc2_cluster_n),
             k_blocks=tac.fc2_k_blocks,
+            enable_pdl=pdl,
             tile_order=self.tile_order if order else None,
             direct=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
@@ -338,8 +401,9 @@ class Qwen4MegaMoEWorkspace:
         direct = self.direct and mode_d == 0
         chunked = self.chunked and hint >= self.chunked_min_tokens
         order = self.order_blocks(hint) if mode_d == 0 else 0
-        disp, comb = self._kernels(
-            mode_d, hint <= self.small_combine_tokens, direct, chunked, order
+        sg = self.stream_group if mode_d == 0 and hint >= self.stream_min_tokens else 0
+        disp, comb, push = self._kernels(
+            mode_d, hint <= self.small_combine_tokens, direct, chunked, order, sg
         )
         s = _stream()
         disp(
@@ -353,8 +417,24 @@ class Qwen4MegaMoEWorkspace:
             I64(self.lws.data_ptr()),
             s,
         )
-        self._fc1(w, tac)
-        self._fc2(w, tac, direct, order)
+        if sg:
+            main = torch.cuda.current_stream()
+            self._ev_disp.record(main)
+            self._side.wait_event(self._ev_disp)
+            with torch.cuda.stream(self._side):
+                push(
+                    I64(self.peers.data_ptr()),
+                    I32(self.rank),
+                    I64(self.lws.data_ptr()),
+                    _stream(),
+                )
+                self._ev_push.record(self._side)
+        self._fc1(w, tac, sg)
+        # Streaming: FC2's persistent CTAs must not take DispatchPush's SMs
+        # while waiting for FC1 (FC1 waits for the push), so no early launch.
+        self._fc2(w, tac, direct, order, pdl=not sg)
+        if sg:
+            torch.cuda.current_stream().wait_event(self._ev_push)
         comb(
             I64(output.data_ptr()),
             I64(topk_ids.data_ptr()),

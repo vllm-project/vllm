@@ -461,6 +461,17 @@ def _dep4_layers_match_reference(env: dict[str, str], world_size: int, port: int
         assert rel_l2 < MAX_REL_L2, f"rank {rank}, after EPLB swap: rel-L2 {rel_l2}"
 
 
+def _dep4_streaming_dispatch_matches_reference(
+    env: dict[str, str], world_size: int, port: int
+):
+    streaming = {
+        "Q4MOE_STREAM_MIN": "0",
+        "Q4MOE_SMALL_DISPATCH": "0",
+        "Q4MOE_TINY_SORT": "0",
+    }
+    _dep4_layers_match_reference({**env, **streaming}, world_size, port)
+
+
 @requires_sm100
 def test_dep4_layers_match_flashinfer_cutedsl_reference():
     """Two layers share one workspace; eager steps with different token counts
@@ -469,3 +480,15 @@ def test_dep4_layers_match_flashinfer_cutedsl_reference():
     if torch.accelerator.device_count() < EP_SIZE:
         pytest.skip(f"Need at least {EP_SIZE} GPUs")
     distributed_run(_dep4_layers_match_reference, EP_SIZE, get_open_port())
+
+
+@requires_sm100
+def test_dep4_streaming_dispatch_matches_flashinfer_cutedsl_reference():
+    """Same steps with every call on the streaming dispatch (token rows sent
+    beside FC1, whose tiles wait for their expert group): FC1 must never read
+    a row before it has landed."""
+    if torch.accelerator.device_count() < EP_SIZE:
+        pytest.skip(f"Need at least {EP_SIZE} GPUs")
+    distributed_run(
+        _dep4_streaming_dispatch_matches_reference, EP_SIZE, get_open_port()
+    )

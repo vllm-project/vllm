@@ -396,6 +396,67 @@ def bulk_wait(n: int, *, loc=None, ip=None):
     _asm(None, [], f"cp.async.bulk.wait_group {n};", "~{memory}", loc, ip)
 
 
+@dsl_user_op
+def bulk_g2s(dst_smem, src, nbytes, mbar, *, loc=None, ip=None):
+    """Bulk copy global -> own smem, completing ``nbytes`` tx on ``mbar``."""
+    _asm(
+        None,
+        [_i32(dst_smem, loc, ip), _i64(src, loc, ip), _i32(nbytes, loc, ip)]
+        + [_i32(mbar, loc, ip)],
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+        "[$0], [$1], $2, [$3];",
+        "r,l,r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def mbar_init(addr, count, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i32(addr, loc, ip), _i32(count, loc, ip)],
+        "mbarrier.init.shared::cta.b64 [$0], $1;",
+        "r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def mbar_fence_init(*, loc=None, ip=None):
+    _asm(None, [], "fence.mbarrier_init.release.cluster;", "~{memory}", loc, ip)
+
+
+@dsl_user_op
+def mbar_expect_tx(addr, nbytes, *, loc=None, ip=None):
+    """Arrive once on ``addr`` and expect ``nbytes`` of transactions."""
+    _asm(
+        None,
+        [_i32(addr, loc, ip), _i32(nbytes, loc, ip)],
+        "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1;",
+        "r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def mbar_try_wait(addr, parity, *, loc=None, ip=None):
+    """1 once the phase with ``parity`` of ``addr`` has completed."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i32(addr, loc, ip), _i32(parity, loc, ip)],
+            "{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [$1], $2; "
+            "selp.b32 $0, 1, 0, p; }",
+            "=r,r,r,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
 # ----------------------------------------------------------------------------
 # Conversions
 # ----------------------------------------------------------------------------

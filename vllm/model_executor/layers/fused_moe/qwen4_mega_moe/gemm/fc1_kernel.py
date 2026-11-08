@@ -44,6 +44,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass._mlir.dialects import math
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from .. import ptx
 from .custom_pipeline import PipelineCpAsyncUmma
 from .utils import (
     DEFAULT_SWIGLU_ALPHA,
@@ -256,6 +257,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         swiglu_alpha: float = DEFAULT_SWIGLU_ALPHA,
         swiglu_beta: float = DEFAULT_SWIGLU_BETA,
         swiglu_limit: float = DEFAULT_SWIGLU_LIMIT,
+        stream_group: int = 0,
+        stream_sources: int = 4,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
         gather operation and FC1 activation fusion.
@@ -306,6 +309,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self.sf_vec_size = sf_vec_size
         self.enable_pdl = enable_pdl
         self.topk = topk
+        # qwen4_mega_moe streaming dispatch: A rows arrive while FC1 runs. A
+        # tile of expert e starts once every source has flagged all groups
+        # g <= e // stream_group (int32 flag [g][source] == epoch + 1, or the
+        # source's whole-dispatch counter reached epoch + 1). 0 = off.
+        self.stream_group = stream_group
+        self.stream_sources = stream_sources
         # GEMM1 output is split into interleaved up/gate halves.
         self.out_n_factor = 2
         self.acc_dtype = cutlass.Float32
@@ -608,6 +617,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         token_id_mapping_tensor: cute.Tensor,
         num_non_exiting_tiles: cute.Tensor,
         alpha: cute.Tensor,
+        wait_flags: cutlass.Int64,
+        wait_cnt: cutlass.Int64,
+        wait_epoch: cutlass.Int64,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
@@ -944,6 +956,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             token_id_mapping_tensor,
             num_non_exiting_tiles,
             alpha,
+            wait_flags,
+            wait_cnt,
+            wait_epoch,
             self.cluster_layout_vmnk,
             self.cluster_layout_sfb_vmnk,
             self.a_smem_layout_staged,
@@ -964,6 +979,30 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             use_pdl=self.enable_pdl,
         )
         return
+
+    @cute.jit
+    def _stream_wait(self, expert_idx, mark, wait_flags, wait_cnt, target):
+        """Lane s < stream_sources waits until source s flagged groups up to
+        expert_idx's; ``mark`` is the next unchecked group (per lane)."""
+        lane = cute.arch.lane_idx()
+        g = expert_idx // self.stream_group
+        res = mark
+        if lane < self.stream_sources:
+            cnt = wait_cnt + cutlass.Int64(lane) * 4
+            while res <= g:
+                flag = wait_flags + cutlass.Int64(res * self.stream_sources + lane) * 4
+                st = cutlass.Int32(0)
+                while st == 0:
+                    if ptx.ld_acquire_sys(flag) - target >= 0:
+                        st = cutlass.Int32(1)
+                    if ptx.ld_acquire_sys(cnt) - target >= 0:
+                        st = cutlass.Int32(2)
+                if st == 2:
+                    res = cutlass.Int32(1 << 20)
+                else:
+                    res = res + 1
+        cute.arch.sync_warp()
+        return res
 
     def mainloop_s2t_copy_and_partition(
         self,
@@ -1030,6 +1069,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         token_id_mapping_tensor: cute.Tensor,
         num_non_exiting_tiles: cute.Tensor,
         alpha: cute.Tensor,
+        wait_flags: cutlass.Int64,
+        wait_cnt: cutlass.Int64,
+        wait_epoch: cutlass.Int64,
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1366,6 +1408,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             )
 
             num_non_exiting_tiles_value = num_non_exiting_tiles[0]
+            wait_target = cutlass.Int32(0)
+            if cutlass.const_expr(self.stream_group > 0):
+                wait_target = ptx.ld_volatile_b32(wait_epoch) + 1
+            wait_mark = cutlass.Int32(0)
 
             if cutlass.const_expr(self.raster_along_m):
                 while work_tile.is_valid_tile:
@@ -1374,6 +1420,14 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         tiled_mma.thr_id.shape
                     )
                     if mma_tile_coord_m < num_non_exiting_tiles_value:
+                        if cutlass.const_expr(self.stream_group > 0):
+                            wait_mark = self._stream_wait(
+                                tile_idx_to_expert_idx[mma_tile_coord_m],
+                                wait_mark,
+                                wait_flags,
+                                wait_cnt,
+                                wait_target,
+                            )
                         tile_info_pipeline.producer_acquire(tile_info_producer_state)
                         cur_tile_coord = work_tile.tile_idx
                         expert_idx = tile_idx_to_expert_idx[mma_tile_coord_m]
@@ -1410,6 +1464,14 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         tiled_mma.thr_id.shape
                     )
                     if mma_tile_coord_m < num_non_exiting_tiles_value:
+                        if cutlass.const_expr(self.stream_group > 0):
+                            wait_mark = self._stream_wait(
+                                tile_idx_to_expert_idx[mma_tile_coord_m],
+                                wait_mark,
+                                wait_flags,
+                                wait_cnt,
+                                wait_target,
+                            )
                         tile_info_pipeline.producer_acquire(tile_info_producer_state)
                         cur_tile_coord = work_tile.tile_idx
                         expert_idx = tile_idx_to_expert_idx[mma_tile_coord_m]
@@ -3498,6 +3560,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         n: cutlass.Int64,
         k: cutlass.Int64,
         l: cutlass.Int64,  # noqa: E741
+        wait_flags: cutlass.Int64,
+        wait_cnt: cutlass.Int64,
+        wait_epoch: cutlass.Int64,
         tile_size: cutlass.Constexpr,
         scaling_vector_size: cutlass.Constexpr,
         max_active_clusters: cutlass.Constexpr,
@@ -3510,12 +3575,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         a = cute.make_tensor(
             a_ptr, layout=cute.make_ordered_layout((orig_m, k, 1), order=(1, 0, 2))
         )
-        b = cute.make_tensor(
-            b_ptr, layout=cute.make_ordered_layout((n, k, l), order=(1, 0, 2))
-        )
         a_sf = cute.make_tensor(
             a_sf_ptr,
             layout=cute.make_ordered_layout((orig_m, scale_k, 1), order=(1, 0, 2)),
+        )
+        b = cute.make_tensor(
+            b_ptr, layout=cute.make_ordered_layout((n, k, l), order=(1, 0, 2))
         )
         b_sf = cute.make_tensor(
             b_sf_ptr,
@@ -3577,6 +3642,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             token_id_mapping,
             num_non_exiting_tiles,
             alpha,
+            wait_flags,
+            wait_cnt,
+            wait_epoch,
             max_active_clusters=max_active_clusters,
             stream=stream,
             epilogue_op=epilogue_op,
