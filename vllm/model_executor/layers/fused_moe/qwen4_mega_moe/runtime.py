@@ -46,8 +46,7 @@ class GemmTactic:
 GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
     (64, GemmTactic(128, 1, 128, 2)),
     (256, GemmTactic(256, 1, 128, 2)),
-    (8192, GemmTactic(256, 1, 256, 2, 2)),
-    (1 << 30, GemmTactic(256, 1, 256, 2)),
+    (1 << 30, GemmTactic(256, 1, 256, 2, 2)),
 )
 
 
