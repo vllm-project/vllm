@@ -1293,7 +1293,7 @@ class ParserEngine(Parser):
         return safe_json[len(prev) :] or None
 
     def _flush_arg_converter(self, idx: int) -> str | None:
-        """Return the argument text still owed to the client when tool ``idx`` ends."""
+        """Return the argument text still owed to the client when tool `idx` ends."""
         converter = self._arg_converter
         if converter is None:
             return None
@@ -1340,12 +1340,12 @@ class ParserEngine(Parser):
     def _close_streamed_json(self, slot: ToolCallSlot, prev: str) -> str | None:
         """Terminate an argument prefix the flush cannot extend.
 
-        ``_safe_arg_prefix`` deliberately streams unterminated string values for
+        `_safe_arg_prefix` deliberately streams unterminated string values for
         prefix-stable keys, on the understanding that the flush completes them.
         If the model never closes a parameter, the non-partial re-derivation
         drops that parameter entirely, so it is neither longer than nor a prefix
-        of what was already sent. Returning ``None`` there ends the stream with
-        ``finish_reason`` set while the client holds a half-written string, which
+        of what was already sent. Returning `None` there ends the stream with
+        `finish_reason` set while the client holds a half-written string, which
         no JSON parser accepts. Close what was already sent instead: the client
         gets the truncated value rather than an unparsable message.
         """
@@ -1357,7 +1357,7 @@ class ParserEngine(Parser):
 
     @staticmethod
     def _json_prefix_terminator(prefix: str) -> str:
-        """Return the shortest suffix that makes ``prefix`` parse, or ``""``."""
+        """Return the shortest suffix that makes `prefix` parse, or `""`."""
         in_string = False
         escape = False
         stack: list[str] = []
