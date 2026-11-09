@@ -59,7 +59,6 @@ class DispatchSort:
         trace: bool = False,
         pdl: bool = False,
         single_sort: bool = False,
-        dyn: bool = False,
         direct_write_home_rank: bool = False,
         order_blocks: int = 0,
         stream_group: int = 0,
@@ -78,12 +77,6 @@ class DispatchSort:
         # stay in L2 for a block.
         self.order_blocks = order_blocks
         assert order_blocks <= 4 and not (order_blocks and single_sort)
-        # the token cursor is reset after the grid barrier
-        assert not (dyn and single_sort)
-        # Rows/tokens are claimed in chunks from an atomic cursor instead of a
-        # fixed stride, so CTAs that push faster take more of them.
-        self.dyn = dyn
-        self.chunk = 4 if dyn else 1
         # Rows with a single local expert: DispatchSort counts each row's local
         # pairs in rlocal, FC2 copies such rows straight to the home rank,
         # Combine skips them and clears rlocal.
@@ -117,20 +110,6 @@ class DispatchSort:
                     lws + self.ll.trace + Int64((kernel_id * 256 + bidx) * 8 + slot) * 8
                 )
                 ptx.st_b64(addr, ptx.globaltimer())
-
-    @cute.jit
-    def _first(self, cursor, lane, bidx, warp):
-        res = bidx * self.warps + warp
-        if cutlass.const_expr(self.dyn):
-            res = _claim(cursor, self.chunk, lane)
-        return res
-
-    @cute.jit
-    def _next(self, cursor, lane, cur):
-        res = cur + self.num_ctas * self.warps
-        if cutlass.const_expr(self.dyn):
-            res = _claim(cursor, self.chunk, lane)
-        return res
 
     @cute.jit
     def __call__(
@@ -227,90 +206,84 @@ class DispatchSort:
         inv_gs = ptx.rcp(gs)
         pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
         slot = Int32(0)
-        base = self._first(lws + ll.disp_head, lane, bidx, warp)
-        while base < m:
-            t_end = base + self.chunk
-            if t_end > m:
-                t_end = m
-            t = base
-            while t < t_end:
-                my_id = Int32(-1)
-                my_w = Int32(0)
-                if lane < TOPK:
-                    my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
-                    my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
-                src = hs + Int64(t) * ROW_BYTES
-                raw = []
-                for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
-                    b = lane + 32 * j
-                    raw.append(ptx.ld_v4(src + b * 32))
-                    raw.append(ptx.ld_v4(src + b * 32 + 16))
-                dst_rank = Int32(NUM_RANKS)
-                if lane < TOPK:
-                    dst_rank = _rank_of(my_id)
-                mask = Int32(0)
-                for d in cutlass.range_constexpr(NUM_RANKS):
-                    if cute.arch.vote_any_sync(dst_rank == d):
-                        mask = mask | (1 << d)
+        t = bidx * self.warps + warp
+        while t < m:
+            my_id = Int32(-1)
+            my_w = Int32(0)
+            if lane < TOPK:
+                my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
+                my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
+            src = hs + Int64(t) * ROW_BYTES
+            raw = []
+            for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
+                b = lane + 32 * j
+                raw.append(ptx.ld_v4(src + b * 32))
+                raw.append(ptx.ld_v4(src + b * 32 + 16))
+            dst_rank = Int32(NUM_RANKS)
+            if lane < TOPK:
+                dst_rank = _rank_of(my_id)
+            mask = Int32(0)
+            for d in cutlass.range_constexpr(NUM_RANKS):
+                if cute.arch.vote_any_sync(dst_rank == d):
+                    mask = mask | (1 << d)
 
-                if lane == 0:
-                    ptx.bulk_wait_read(self.slots - 1)
-                cute.arch.sync_warp()
-                s_row = s_slots + (warp * self.slots + slot) * SLOT_BYTES
-                for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
-                    b = lane + 32 * j
-                    q = raw[2 * j]
-                    r = raw[2 * j + 1]
-                    v = []
-                    for x in (q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3]):
-                        v.append(ptx.bf16x2_lo(x))
-                        v.append(ptx.bf16x2_hi(x))
-                    amax = Float32(0.0)
-                    for e in v:
-                        amax = ptx.absmax(e, amax)
-                    sf = ptx.f32_to_e4m3(gs * (amax * Float32(1.0 / 6.0)))
-                    sff = ptx.e4m3_to_f32(sf)
-                    scale = Float32(0.0)
-                    if sff != Float32(0.0):
-                        scale = ptx.rcp(sff * inv_gs)
-                    p0 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[:8]])
-                    p1 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[8:]])
-                    ptx.sts_v2(s_row + b * 8, p0, p1)
-                    ptx.sts_u8(s_row + X_BYTES + b, sf)
-                pgs = [Int32(255)] * (NUM_RANKS - 1)
+            if lane == 0:
+                ptx.bulk_wait_read(self.slots - 1)
+            cute.arch.sync_warp()
+            s_row = s_slots + (warp * self.slots + slot) * SLOT_BYTES
+            for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
+                b = lane + 32 * j
+                q = raw[2 * j]
+                r = raw[2 * j + 1]
+                v = []
+                for x in (q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3]):
+                    v.append(ptx.bf16x2_lo(x))
+                    v.append(ptx.bf16x2_hi(x))
+                amax = Float32(0.0)
+                for e in v:
+                    amax = ptx.absmax(e, amax)
+                sf = ptx.f32_to_e4m3(gs * (amax * Float32(1.0 / 6.0)))
+                sff = ptx.e4m3_to_f32(sf)
+                scale = Float32(0.0)
+                if sff != Float32(0.0):
+                    scale = ptx.rcp(sff * inv_gs)
+                p0 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[:8]])
+                p1 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[8:]])
+                ptx.sts_v2(s_row + b * 8, p0, p1)
+                ptx.sts_u8(s_row + X_BYTES + b, sf)
+            pgs = [Int32(255)] * (NUM_RANKS - 1)
+            if cutlass.const_expr(self.stream_group > 0):
+                pgs = self._push_keys(lws, t, rank, dst_rank, my_id, lane, s_seg)
+            if lane < SLOTS:
+                row = Int64(rank * cap + t) * SLOTS + lane
+                for d in cutlass.range_constexpr(NUM_RANKS):
+                    ptx.st_b32(pb[d] + sl.ids + row * 4, my_id)
+                    ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
+            ptx.fence_proxy_async_shared()
+            cute.arch.sync_warp()
+            if lane == 0:
+                tok = Int64(rank * cap + t)
                 if cutlass.const_expr(self.stream_group > 0):
-                    pgs = self._push_keys(lws, t, rank, dst_rank, my_id, lane, s_seg)
-                if lane < SLOTS:
-                    row = Int64(rank * cap + t) * SLOTS + lane
+                    _push_token(local, sl, tok, s_row)
+                    ptx.bulk_s2g(
+                        lws + ll.stage + Int64(t) * SLOT_BYTES, s_row, SLOT_BYTES
+                    )
+                    if cutlass.const_expr(self.early_groups > 0):
+                        for di in cutlass.range_constexpr(NUM_RANKS - 1):
+                            if pgs[di] < self.early_groups:
+                                dd = (rank + 1 + di) % NUM_RANKS
+                                pdst = pb[0]
+                                for rq in cutlass.range_constexpr(1, NUM_RANKS):
+                                    if dd == rq:
+                                        pdst = pb[rq]
+                                _push_token(pdst, sl, tok, s_row)
+                else:
                     for d in cutlass.range_constexpr(NUM_RANKS):
-                        ptx.st_b32(pb[d] + sl.ids + row * 4, my_id)
-                        ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
-                ptx.fence_proxy_async_shared()
-                cute.arch.sync_warp()
-                if lane == 0:
-                    tok = Int64(rank * cap + t)
-                    if cutlass.const_expr(self.stream_group > 0):
-                        _push_token(local, sl, tok, s_row)
-                        ptx.bulk_s2g(
-                            lws + ll.stage + Int64(t) * SLOT_BYTES, s_row, SLOT_BYTES
-                        )
-                        if cutlass.const_expr(self.early_groups > 0):
-                            for di in cutlass.range_constexpr(NUM_RANKS - 1):
-                                if pgs[di] < self.early_groups:
-                                    dd = (rank + 1 + di) % NUM_RANKS
-                                    pdst = pb[0]
-                                    for rq in cutlass.range_constexpr(1, NUM_RANKS):
-                                        if dd == rq:
-                                            pdst = pb[rq]
-                                    _push_token(pdst, sl, tok, s_row)
-                    else:
-                        for d in cutlass.range_constexpr(NUM_RANKS):
-                            if ((mask >> d) & 1) != 0:
-                                _push_token(pb[d], sl, tok, s_row)
-                    ptx.bulk_commit()
-                slot = (slot + 1) % self.slots
-                t += 1
-            base = self._next(lws + ll.disp_head, lane, base)
+                        if ((mask >> d) & 1) != 0:
+                            _push_token(pb[d], sl, tok, s_row)
+                ptx.bulk_commit()
+            slot = (slot + 1) % self.slots
+            t += self.num_ctas * self.warps
 
         self._stamp(lws, 0, 1)
         if lane == 0:
@@ -413,10 +386,6 @@ class DispatchSort:
                         cc += 1
                     ptx.sts_b32(s_base + tidx * 4, run)
                 cute.arch.barrier()
-            if cutlass.const_expr(self.dyn):
-                if bidx == 0:
-                    if tidx == 0:
-                        ptx.st_b32(lws + ll.disp_head, 0)
         self._stamp(lws, 0, 5)
 
         # per-expert padded starts (warp 0, 4 experts per lane)

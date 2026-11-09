@@ -159,12 +159,8 @@ class LocalLayout:
         return self.arrive0 + 256
 
     @property
-    def disp_head(self) -> int:
-        # DispatchSort / Combine work cursors (chunked token / row claims)
-        return self.arrive0 + 384
-
-    @property
     def push_head(self) -> int:
+        # Combine work cursor (chunked row claims)
         return self.arrive0 + 400
 
     # Chunked-combine counters, one 128 B line each: they take atomics from
