@@ -13,6 +13,7 @@ steps:
   - vllm/distributed
   - vllm/v1/attention/ops/cp_common.py
   - "!vllm/distributed/kv_transfer/"
+  - vllm/triton_utils/tp_synced_autotune.py
   - tests/distributed
   commands:
   - pytest -v -s tests/distributed/test_localization.py
@@ -26,6 +27,7 @@ steps:
   - pytest -v -s tests/distributed/test_pipeline_partition.py
   - pytest -v -s tests/distributed/aux_output_connector/test_object_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_store.py
+  - pytest -v -s tests/distributed/test_tp_synced_autotune.py
   mirror:
     amd:
       automatic_shard: true
