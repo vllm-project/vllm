@@ -259,6 +259,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         swiglu_limit: float = DEFAULT_SWIGLU_LIMIT,
         stream_group: int = 0,
         stream_sources: int = 4,
+        pusher=None,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
         gather operation and FC1 activation fusion.
@@ -315,6 +316,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # source's whole-dispatch counter reached epoch + 1). 0 = off.
         self.stream_group = stream_group
         self.stream_sources = stream_sources
+        # qwen4_mega_moe: object with ``num_ctas``, ``warps``, ``ring``,
+        # ``smem_bytes()`` and ``run(peers, rank, lws, cta, smem, mbars)``. Its
+        # first ``num_ctas`` CTAs run it (staging in the B stages) before
+        # their roles; tiles are then claimed from a counter, so these CTAs
+        # join the GEMM once done.
+        self.pusher = pusher
         # GEMM1 output is split into interleaved up/gate halves.
         self.out_n_factor = 2
         self.acc_dtype = cutlass.Float32
@@ -620,6 +627,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         wait_flags: cutlass.Int64,
         wait_cnt: cutlass.Int64,
         wait_epoch: cutlass.Int64,
+        push_peers: cutlass.Int64,
+        push_rank: cutlass.Int32,
+        tile_ctr: cutlass.Int64,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
@@ -818,6 +828,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self.buffer_align_bytes = 1024
 
         # Define shared storage for kernel
+        num_push_mbar = 1
+        if cutlass.const_expr(self.pusher is not None):
+            assert not self.use_2cta_instrs and not self.raster_along_m
+            num_push_mbar = self.pusher.warps * self.pusher.ring
+            b_bytes = (
+                cute.cosize(self.b_smem_layout_staged.outer) * self.b_dtype.width // 8
+            )
+            assert b_bytes >= self.pusher.smem_bytes(), (b_bytes, self.pusher)
+
         @cute.struct
         class SharedStorage1cta:
             # (bidx, bidy, bidz, valid, mn_limit)
@@ -834,6 +853,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             ]
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
+            push_mbar: cute.struct.MemRange[cutlass.Int64, num_push_mbar]
             # (EPI_TILE_M, EPI_TILE_N, STAGE)
             sC: cute.struct.Align[
                 cute.struct.MemRange[
@@ -892,6 +912,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             ]
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
+            push_mbar: cute.struct.MemRange[cutlass.Int64, num_push_mbar]
             # (EPI_TILE_M, EPI_TILE_N, STAGE)
             sC: cute.struct.Align[
                 cute.struct.MemRange[
@@ -959,6 +980,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             wait_flags,
             wait_cnt,
             wait_epoch,
+            push_peers,
+            push_rank,
+            tile_ctr,
             self.cluster_layout_vmnk,
             self.cluster_layout_sfb_vmnk,
             self.a_smem_layout_staged,
@@ -979,6 +1003,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             use_pdl=self.enable_pdl,
         )
         return
+
+    @cute.jit
+    def _claim_tile(self, tile_sched, tile_ctr):
+        """Next linear tile from a global counter (same order as static)."""
+        idx = cutlass.Int32(0)
+        if cute.arch.lane_idx() == 0:
+            idx = ptx.atom_add_gpu(tile_ctr, 1)
+        idx = cute.arch.shuffle_sync(idx, 0)
+        return tile_sched._get_current_work_for_linear_idx(idx)
 
     @cute.jit
     def _stream_wait(self, expert_idx, mark, wait_flags, wait_cnt, target):
@@ -1072,6 +1105,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         wait_flags: cutlass.Int64,
         wait_cnt: cutlass.Int64,
         wait_epoch: cutlass.Int64,
+        push_peers: cutlass.Int64,
+        push_rank: cutlass.Int32,
+        tile_ctr: cutlass.Int64,
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1390,6 +1426,19 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
         griddepcontrol_wait()
 
+        if cutlass.const_expr(self.pusher is not None):
+            # persistent CTA index (the scheduler's linear start) is bidz
+            if bidz < self.pusher.num_ctas:
+                # wait_epoch is the pusher's workspace (its epoch word is at 0)
+                self.pusher.run(
+                    push_peers,
+                    push_rank,
+                    wait_epoch,
+                    bidz,
+                    storage.sB.data_ptr().toint(),
+                    storage.push_mbar.data_ptr().toint(),
+                )
+
         #
         # Specialized Schedule Warp
         #
@@ -1457,6 +1506,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
             else:
+                if cutlass.const_expr(self.pusher is not None):
+                    work_tile = self._claim_tile(tile_sched, tile_ctr)
                 is_continue = cutlass.Boolean(1)
                 while work_tile.is_valid_tile and is_continue:
                     cur_tile_coord = work_tile.tile_idx
@@ -1500,8 +1551,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     else:
                         is_continue = cutlass.Boolean(0)
 
-                    tile_sched.advance_to_next_work()
-                    work_tile = tile_sched.get_current_work()
+                    if cutlass.const_expr(self.pusher is not None):
+                        work_tile = self._claim_tile(tile_sched, tile_ctr)
+                    else:
+                        tile_sched.advance_to_next_work()
+                        work_tile = tile_sched.get_current_work()
 
             tile_info_pipeline.producer_acquire(tile_info_producer_state)
             with cute.arch.elect_one():
@@ -3563,6 +3617,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         wait_flags: cutlass.Int64,
         wait_cnt: cutlass.Int64,
         wait_epoch: cutlass.Int64,
+        push_peers: cutlass.Int64,
+        push_rank: cutlass.Int32,
+        tile_ctr: cutlass.Int64,
         tile_size: cutlass.Constexpr,
         scaling_vector_size: cutlass.Constexpr,
         max_active_clusters: cutlass.Constexpr,
@@ -3645,6 +3702,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             wait_flags,
             wait_cnt,
             wait_epoch,
+            push_peers,
+            push_rank,
+            tile_ctr,
             max_active_clusters=max_active_clusters,
             stream=stream,
             epilogue_op=epilogue_op,

@@ -107,6 +107,8 @@ def fc1(
     sm_count: int | None = None,
     stream_group: int = 0,
     stream_wait: tuple[int, int, int] = (0, 0, 0),
+    pusher=None,
+    push_args: tuple[int, int, int] = (0, 0, 0),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
 
@@ -144,6 +146,10 @@ def fc1(
         stream_wait: ``(flags, counters, epoch)`` addresses: int32 flags
             ``[group][source]``, per-source counters and the epoch word; a
             source is ready once its flag or counter reaches epoch + 1.
+        pusher: work run first by FC1's leading CTAs (see the kernel); tiles
+            are then claimed dynamically.
+        push_args: ``(peers, rank, tile_counter)`` for ``pusher``: peer
+            pointer table, EP rank, int32 tile counter (zero at launch).
 
     Returns:
         ``(out, out_scale)``.
@@ -185,6 +191,7 @@ def fc1(
         enable_pdl,
         mac,
         stream_group,
+        None if pusher is None else pusher.key(),
     )
 
     ptrs = (
@@ -208,6 +215,9 @@ def fc1(
         k,
         num_experts,
         *(cutlass.Int64(x) for x in stream_wait),
+        cutlass.Int64(push_args[0]),
+        cutlass.Int32(push_args[1]),
+        cutlass.Int64(push_args[2]),
     )
     stream = _stream()
 
@@ -242,6 +252,7 @@ def fc1(
                 raster_along_m=raster_along_m,
                 enable_pdl=enable_pdl,
                 stream_group=stream_group,
+                pusher=pusher,
             )
             compiled = cute.compile(
                 gemm.wrapper,

@@ -221,9 +221,14 @@ class LocalLayout:
         return self.tile_order + _align(self.max_tiles * 4, 128)
 
     @property
+    def fc1_ctr(self) -> int:
+        # next FC1 tile when the push runs in FC1's first CTAs
+        return self.push_ctl + 256
+
+    @property
     def tkey(self) -> int:
         # [cap] lowest-local-expert group per remote destination, 8 bits each
-        return self.push_ctl + 256
+        return self.push_ctl + 384
 
     @property
     def seg_cnt(self) -> int:
