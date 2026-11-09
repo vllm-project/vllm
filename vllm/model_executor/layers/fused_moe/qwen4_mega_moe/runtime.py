@@ -153,12 +153,15 @@ class Qwen4MegaMoEWorkspace:
 
         trace = os.environ.get("Q4MOE_TRACE", "0") == "1"
         self.small_dispatch_tokens = int(os.environ.get("Q4MOE_SMALL_DISPATCH", "704"))
-        self.small_combine_tokens = int(os.environ.get("Q4MOE_SMALL_COMBINE", "256"))
+        self.small_combine_tokens = int(os.environ.get("Q4MOE_SMALL_COMBINE", "48"))
         self.tiny_sort_tokens = int(os.environ.get("Q4MOE_TINY_SORT", "64"))
         small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "48"))
-        # Combine claims rows from an atomic cursor instead of a fixed stride
-        # (required by the chunked combine).
+        # From this many tokens, Combine claims rows from an atomic cursor
+        # instead of a fixed stride (the chunked combine always does).
         self.dyn = os.environ.get("Q4MOE_DYN", "1") == "1"
+        self.combine_dyn_min_tokens = int(
+            os.environ.get("Q4MOE_COMBINE_DYN_MIN", "640")
+        )
         # From this many tokens, rows with a single local expert go from the
         # FC2 epilogue straight to the home rank's combine slot (skip acc and
         # the Combine push).
@@ -213,6 +216,7 @@ class Qwen4MegaMoEWorkspace:
         bounds |= {
             self.tiny_sort_tokens,
             self.small_combine_tokens,
+            self.combine_dyn_min_tokens,
             self.small_dispatch_tokens,
             self.small_dispatch_tokens + 1,
             self.direct_min_tokens,
@@ -238,6 +242,7 @@ class Qwen4MegaMoEWorkspace:
         chunked: bool,
         order: int = 0,
         stream_group: int = 0,
+        combine_dyn: bool = False,
     ):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
@@ -263,9 +268,10 @@ class Qwen4MegaMoEWorkspace:
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
             )
         chunked = chunked and self.dyn and not small_c
+        c_dyn = combine_dyn or chunked
         kc = (
             small_c,
-            self.dyn,
+            c_dyn,
             direct,
             chunked,
             self.num_chunks,
@@ -277,8 +283,8 @@ class Qwen4MegaMoEWorkspace:
                 self.cap,
                 self._small_ctas if small_c else self._big_ctas[1],
                 trace=self._trace,
-                pdl=small_c,
-                dyn=self.dyn and not small_c,
+                pdl=True,
+                dyn=c_dyn,
                 direct_write_home_rank=direct,
                 chunked=chunked,
                 num_chunks=self.num_chunks,
@@ -410,6 +416,7 @@ class Qwen4MegaMoEWorkspace:
             chunked,
             order,
             sg,
+            self.dyn and hint >= self.combine_dyn_min_tokens,
         )
         s = _stream()
         disp(
