@@ -60,7 +60,7 @@ class DispatchSort:
         pdl: bool = False,
         single_sort: bool = False,
         dyn: bool = False,
-        direct: bool = False,
+        direct_write_home_rank: bool = False,
         order_blocks: int = 0,
         stream_group: int = 0,
         early_groups: int = 0,
@@ -78,6 +78,8 @@ class DispatchSort:
         # stay in L2 for a block.
         self.order_blocks = order_blocks
         assert order_blocks <= 4 and not (order_blocks and single_sort)
+        # the token cursor is reset after the grid barrier
+        assert not (dyn and single_sort)
         # Rows/tokens are claimed in chunks from an atomic cursor instead of a
         # fixed stride, so CTAs that push faster take more of them.
         self.dyn = dyn
@@ -85,7 +87,7 @@ class DispatchSort:
         # Rows with a single local expert: DispatchSort counts each row's local
         # pairs in rlocal, FC2 copies such rows straight to the home rank,
         # Combine skips them and clears rlocal.
-        self.direct = direct
+        self.direct_write_home_rank = direct_write_home_rank
         # > 0: streaming dispatch with groups of this many local experts. Only
         # routing is exchanged here; every token row goes to this rank's own
         # slab and into the push list of each remote destination, ordered by
@@ -538,7 +540,7 @@ class DispatchSort:
                     )
                     ex = self._expanded(i + u * T, e1, e2, e3)
                     ptx.st_b32(lws + ll.perm + Int64(pos) * 4, ex)
-                    if cutlass.const_expr(self.direct):
+                    if cutlass.const_expr(self.direct_write_home_rank):
                         row = Int64(ex // SLOTS)
                         ptx.red_relaxed_gpu_add(lws + ll.rlocal + row * 4, 1)
             i += 4 * T
@@ -908,7 +910,7 @@ class Combine:
         pdl: bool = False,
         single_sort: bool = False,
         dyn: bool = False,
-        direct: bool = False,
+        direct_write_home_rank: bool = False,
         chunked: bool = False,
         num_chunks: int = 8,
         red_warps: int = 3,
@@ -928,7 +930,7 @@ class Combine:
         # Rows with a single local expert: DispatchSort counts each row's local
         # pairs in rlocal, FC2 copies such rows straight to the home rank,
         # Combine skips them and clears rlocal.
-        self.direct = direct
+        self.direct_write_home_rank = direct_write_home_rank
         # Push and reduce overlap per token chunk: rows go out chunk by chunk,
         # each chunk is signalled to its home rank once all its rows landed,
         # and ``red_warps`` warps per CTA (all warps after the push) reduce
@@ -1164,7 +1166,7 @@ class Combine:
                 vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
                 hit = _local_of(raw, lo_e) >= 0
                 push = cute.arch.vote_any_sync(hit)
-                if cutlass.const_expr(self.direct):
+                if cutlass.const_expr(self.direct_write_home_rank):
                     nloc = cute.arch.popc(Int32(cute.arch.vote_ballot_sync(hit)))
                     if nloc > 0:
                         if lane == 0:
@@ -1244,7 +1246,7 @@ class Combine:
             raw = ptx.ld_b32(local + sl.ids + (tok * SLOTS + lane) * 4)
         hit = _local_of(raw, lo_e) >= 0
         push = cute.arch.vote_any_sync(hit)
-        if cutlass.const_expr(self.direct):
+        if cutlass.const_expr(self.direct_write_home_rank):
             nloc = cute.arch.popc(Int32(cute.arch.vote_ballot_sync(hit)))
             if nloc > 0:
                 if lane == 0:

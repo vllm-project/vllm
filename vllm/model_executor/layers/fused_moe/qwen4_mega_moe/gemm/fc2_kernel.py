@@ -218,7 +218,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         raster_along_m: bool = False,
         enable_pdl: bool = True,
         use_fused_finalize: bool = True,
-        direct_single: bool = False,
+        direct_write_home_rank: bool = False,
         k_blocks: int = 4,
         tile_order: bool = False,
     ):
@@ -247,7 +247,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # pre-sum, so its tiles are bulk-copied straight into the home rank's
         # combine slot (dst_base[src] + t * row_bytes) instead of reduced into
         # `out`. rlocal[row] holds the row's local expert count.
-        self.direct_single = direct_single
+        self.direct_write_home_rank = direct_write_home_rank
         # MMA instructions per K-tile; 2 (K-tile 128) halves the A/B stage so
         # 5 stages fit next to the epilogue smem instead of 2.
         self.k_blocks = k_blocks
@@ -1868,7 +1868,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     gather_tok = token_idx * is_valid_row
                     token_scale = token_final_scales[(gather_tok, topk_idx)]
                     output_idx = token_idx
-                    if cutlass.const_expr(self.direct_single):
+                    if cutlass.const_expr(self.direct_write_home_rank):
                         if is_valid_row != 0:
                             rl = ptx.ld_b32(rlocal_addr + cutlass.Int64(token_idx) * 4)
                             if rl == 1:
@@ -2065,7 +2065,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                             (reduce_row, meta_consumer_state.index)
                         ]
                         direct = cutlass.Int32(0)
-                        if cutlass.const_expr(self.direct_single):
+                        if cutlass.const_expr(self.direct_write_home_rank):
                             direct = (reduce_token_idx >> 30) & 1
                             reduce_token_idx = reduce_token_idx & ((1 << 30) - 1)
                         scatter_out_offset = cute.domain_offset(

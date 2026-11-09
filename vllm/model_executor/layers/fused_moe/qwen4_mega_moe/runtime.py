@@ -156,10 +156,15 @@ class Qwen4MegaMoEWorkspace:
         self.small_combine_tokens = int(os.environ.get("Q4MOE_SMALL_COMBINE", "256"))
         self.tiny_sort_tokens = int(os.environ.get("Q4MOE_TINY_SORT", "64"))
         small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "48"))
+        # From this many tokens, DispatchSort claims tokens from an atomic
+        # cursor instead of a fixed stride (not with the 1-CTA sort).
         self.dyn = os.environ.get("Q4MOE_DYN", "1") == "1"
-        # Above the small-dispatch range, rows with a single local expert go
-        # from the FC2 epilogue straight to the home rank (skip acc + push).
-        self.direct = os.environ.get("Q4MOE_DIRECT", "1") == "1"
+        self.dyn_min_tokens = int(os.environ.get("Q4MOE_DYN_MIN", "705"))
+        # From this many tokens, rows with a single local expert go from the
+        # FC2 epilogue straight to the home rank's combine slot (skip acc and
+        # the Combine push).
+        self.direct_write_home_rank = os.environ.get("Q4MOE_DIRECT", "1") == "1"
+        self.direct_min_tokens = int(os.environ.get("Q4MOE_DIRECT_MIN", "257"))
         # From this many tokens, the combine reduces token chunks while later
         # chunks are still being pushed.
         self.chunked = os.environ.get("Q4MOE_CHUNKED", "1") == "1"
@@ -211,6 +216,8 @@ class Qwen4MegaMoEWorkspace:
             self.small_combine_tokens,
             self.small_dispatch_tokens,
             self.small_dispatch_tokens + 1,
+            self.dyn_min_tokens,
+            self.direct_min_tokens,
             self.chunked_min_tokens,
             self.order_min_tokens,
             self.stream_min_tokens,
@@ -233,6 +240,7 @@ class Qwen4MegaMoEWorkspace:
         chunked: bool,
         order: int = 0,
         stream_group: int = 0,
+        dyn_d: bool = False,
     ):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
@@ -241,7 +249,7 @@ class Qwen4MegaMoEWorkspace:
 
         z64, z32 = self._I64(0), self._I32(0)
         early = self.stream_early // stream_group if stream_group else 0
-        kd = (mode_d, self.dyn, direct, order, stream_group, early)
+        kd = (mode_d, dyn_d, direct, order, stream_group, early)
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
@@ -249,8 +257,8 @@ class Qwen4MegaMoEWorkspace:
                 trace=self._trace,
                 pdl=mode_d > 0,
                 single_sort=mode_d == 2,
-                dyn=self.dyn and mode_d == 0,
-                direct=direct,
+                dyn=dyn_d,
+                direct_write_home_rank=direct,
                 order_blocks=order,
                 stream_group=stream_group,
                 early_groups=early,
@@ -275,7 +283,7 @@ class Qwen4MegaMoEWorkspace:
                 trace=self._trace,
                 pdl=small_c,
                 dyn=self.dyn and not small_c,
-                direct=direct,
+                direct_write_home_rank=direct,
                 chunked=chunked,
                 num_chunks=self.num_chunks,
                 red_warps=self.red_warps,
@@ -364,7 +372,7 @@ class Qwen4MegaMoEWorkspace:
             cluster_shape_mn=(1, tac.fc2_cluster_n),
             k_blocks=tac.fc2_k_blocks,
             tile_order=self.tile_order if order else None,
-            direct=(
+            direct_write_home_rank=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
                 if direct
                 else None
@@ -395,12 +403,19 @@ class Qwen4MegaMoEWorkspace:
             if hint <= self.tiny_sort_tokens
             else (1 if hint <= self.small_dispatch_tokens else 0)
         )
-        direct = self.direct and mode_d == 0
+        direct = self.direct_write_home_rank and hint >= self.direct_min_tokens
+        dyn_d = self.dyn and mode_d != 2 and hint >= self.dyn_min_tokens
         chunked = self.chunked and hint >= self.chunked_min_tokens
         order = self.order_blocks(hint) if mode_d == 0 else 0
         sg = self.stream_group if mode_d == 0 and hint >= self.stream_min_tokens else 0
         disp, comb = self._kernels(
-            mode_d, hint <= self.small_combine_tokens, direct, chunked, order, sg
+            mode_d,
+            hint <= self.small_combine_tokens,
+            direct,
+            chunked,
+            order,
+            sg,
+            dyn_d,
         )
         s = _stream()
         disp(
