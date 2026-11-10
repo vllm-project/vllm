@@ -230,6 +230,9 @@ class SingleTypeKVCacheManager(ABC):
         self.enable_caching = enable_caching
         self.retention_interval = retention_interval
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
+        # {req_id: tighter admission cap} for requests whose prefill chunks the
+        # scheduler capped (see `SchedulerConfig.prefill_chunk_backoff`).
+        self.admission_cap_overrides: dict[str, int] = {}
         # Record newly allocated block ids only when worker-side zeroing will
         # consume them and this manager's blocks get zeroed.
         self._record_new_block_ids = needs_kv_cache_zeroing and self.zeroes_new_blocks
@@ -374,10 +377,13 @@ class SingleTypeKVCacheManager(ABC):
 
         """
         num_required_blocks = cdiv(num_tokens, self.block_size)
+        cap = self.max_admission_blocks_per_request
+        if cap is not None and request_id in self.admission_cap_overrides:
+            cap = min(cap, self.admission_cap_overrides[request_id])
         # req_to_blocks is positional: a skipped external-load prefix is null
         # padding, so len() is not the number of blocks this request can recycle.
         blocks = self.req_to_blocks.get(request_id)
-        if apply_admission_cap and self.max_admission_blocks_per_request is not None:
+        if apply_admission_cap and cap is not None:
             # Also when the request holds nothing yet (`held == 0`). A long
             # prefix hit is null-padded in `new_computed_blocks`; subtracting
             # that length on the path below collapses the estimate to 0. Hit
@@ -401,7 +407,7 @@ class SingleTypeKVCacheManager(ABC):
                 apply_admission_cap=False,
                 prefill_end=prefill_end,
             )
-            return min(uncapped, max(0, self.max_admission_blocks_per_request - held))
+            return min(uncapped, max(0, cap - held))
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
 
@@ -790,6 +796,7 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
+        self.admission_cap_overrides.pop(request_id, None)
         return trim_null_head(req_blocks)
 
     def free(self, request_id: str) -> None:
