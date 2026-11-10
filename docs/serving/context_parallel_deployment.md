@@ -81,6 +81,11 @@ dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
 `--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
 constraints described above.
 
+With the FlashInfer backend (`--attention-config.backend FLASHINFER`),
+DCP prefill queries remain in the model dtype (BF16 or FP16), including when
+`--kv-cache-dtype fp8` is enabled. The cached keys and values still use FP8.
+When output quantization is needed, DCP runs it separately from attention.
+
 ## Technical Discussions
 
 The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).
