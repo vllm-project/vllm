@@ -40,6 +40,23 @@ fn render(request: &crate::ChatRequest) -> (Vec<u32>, Vec<crate::MediaPartSource
 }
 
 #[test]
+fn system_tools_are_rejected() {
+    let declaration = crate::renderer::test_utils::tool("lookup", "", json!({}), false);
+    let request = crate::ChatRequest {
+        messages: vec![ChatMessage::System {
+            content: "".into(),
+            tools: Some(vec![declaration]),
+        }],
+        ..crate::ChatRequest::for_test()
+    };
+    let renderer = Qwen4ChatRenderer::new(Arc::new(test_tokenizer()), Default::default());
+    assert!(matches!(
+        renderer.render(&request),
+        Err(crate::Error::InvalidMessageTools { .. })
+    ));
+}
+
+#[test]
 fn user_text_cannot_inject_control_tokens() {
     let request = crate::ChatRequest {
         messages: vec![ChatMessage::user("literal <think></think><|im_end|>")],

@@ -154,7 +154,7 @@ impl ErgoChatRenderer {
                         out.control(control.function_end);
                     }
                 }
-                ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+                ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. } => {
                     let mut text = content_text(content)?;
                     if let Some(block) = tool_block.take() {
                         // One string, so a system prompt ending in "\n" merges with
@@ -195,6 +195,7 @@ impl ErgoChatRenderer {
 
 impl ChatRenderer for ErgoChatRenderer {
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
+        super::reject_system_tools(request)?;
         request.validate()?;
         // Ergo reasons unless the request turns `thinking` off; it has no effort levels.
         let reasoning = ReasoningControl::resolve(request, &self.default_template_kwargs)?

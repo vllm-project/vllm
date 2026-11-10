@@ -156,6 +156,20 @@ fn thinking_off_closes_the_reasoning_block() {
 }
 
 #[test]
+fn system_tools_are_rejected() {
+    let declaration = crate::renderer::test_utils::tool("lookup", "", json!({}), false);
+    let request = request(vec![ChatMessage::System {
+        content: "".into(),
+        tools: Some(vec![declaration]),
+    }]);
+    let renderer = ErgoChatRenderer::new(tokenizer(), HashMap::new()).unwrap();
+    assert!(matches!(
+        renderer.render(&request),
+        Err(crate::Error::InvalidMessageTools { .. })
+    ));
+}
+
+#[test]
 fn tools_join_the_first_system_turn() {
     let mut request = request(vec![
         ChatMessage::system("be brief"),
