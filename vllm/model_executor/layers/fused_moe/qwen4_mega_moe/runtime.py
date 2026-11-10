@@ -186,8 +186,9 @@ class Qwen4MegaMoEWorkspace:
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
-        self.push_ctas_big = int(os.environ.get("Q4MOE_PUSH_CTAS_BIG", "32"))
-        self.push_big_min_tokens = int(os.environ.get("Q4MOE_PUSH_BIG_MIN", "12288"))
+        # Optional push CTA count from push_big_min_tokens on (0 = off).
+        self.push_ctas_big = self.push_ctas
+        self.push_big_min_tokens = 0
         self.push_warps = int(os.environ.get("Q4MOE_PUSH_WARPS", "11"))
         self._pushers: dict = {}
         ptrs = [int(p) for p in self.handle.buffer_ptrs]
@@ -223,10 +224,11 @@ class Qwen4MegaMoEWorkspace:
             self.chunked_min_tokens,
             self.order_min_tokens,
             self.stream_min_tokens,
-            self.push_big_min_tokens,
             14336,
             16384,
         }
+        if self.push_big_min_tokens:
+            bounds.add(self.push_big_min_tokens)
         return sorted({min(b, self.cap) for b in bounds})
 
     def order_blocks(self, hint: int) -> int:
@@ -299,9 +301,8 @@ class Qwen4MegaMoEWorkspace:
     def _pusher(self, hint: int, stream_group: int, tac: GemmTactic):
         from .comm import DispatchPush
 
-        ctas = (
-            self.push_ctas_big if hint >= self.push_big_min_tokens else self.push_ctas
-        )
+        big = self.push_big_min_tokens and hint >= self.push_big_min_tokens
+        ctas = self.push_ctas_big if big else self.push_ctas
         # the push stages its rows in FC1's B stages, smaller with N-tile 128
         warps = self.push_warps if tac.fc1_tile_n == 256 else min(self.push_warps, 8)
         key = (ctas, stream_group, warps)
