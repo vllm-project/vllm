@@ -53,6 +53,8 @@ pub enum Error {
     UntrustedRequestChatTemplate,
     #[error("chat_template is not supported by this chat renderer")]
     UnsupportedRequestChatTemplate,
+    #[error("reasoning history selection is not supported by this chat renderer")]
+    UnsupportedReasoningHistory,
     #[error(
         "--chat-template is not supported by the `{renderer}` renderer; use --tokenizer-mode hf to render a Jinja chat template"
     )]
@@ -226,6 +228,7 @@ impl Error {
             }
             Self::ChatTemplateRender { .. }
             | Self::InvalidReasoningControl { .. }
+            | Self::UnsupportedReasoningHistory
             | Self::ParserUnavailableForModel { .. }
             | Self::ParserDisabled { .. }
             | Self::UnsupportedMultimodalRenderer
