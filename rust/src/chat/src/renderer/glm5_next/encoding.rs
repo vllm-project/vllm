@@ -495,7 +495,7 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
                 || !matches!(message, ChatMessage::Developer { content, .. } if content.is_empty()))
     };
     let mut values: Vec<Value> = messages.iter().enumerate().filter(writes_turn).map(|(index, message)| match message {
-        ChatMessage::System { content: value } | ChatMessage::Developer { content: value, .. } => json!({"role": "system", "content": content(value, index)}),
+        ChatMessage::System { content: value, .. } | ChatMessage::Developer { content: value, .. } => json!({"role": "system", "content": content(value, index)}),
         ChatMessage::User { content: value } => json!({"role": "user", "content": content(value, index)}),
         ChatMessage::Custom { role, content: value } => json!({"role": role, "content": content(value, index)}),
         ChatMessage::ToolResponse { content: value, tool_call_id, .. } => {
@@ -531,7 +531,7 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
             .filter(|(message, _)| {
                 !matches!(
                     message,
-                    ChatMessage::System { content } | ChatMessage::Developer { content, .. }
+                    ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. }
                         if content.is_empty()
                 )
             })

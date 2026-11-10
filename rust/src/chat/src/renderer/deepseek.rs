@@ -163,6 +163,7 @@ pub(super) fn render_request_with_media_order(
     reasoning: &ReasoningControl,
     tokenizer: Option<&SpecialTokenizer>,
 ) -> Result<(Prompt, Vec<MediaPartSource>)> {
+    super::reject_system_tools(request)?;
     let thinking_mode = if reasoning.is_enabled() {
         ThinkingMode::Thinking
     } else {
@@ -234,7 +235,7 @@ pub(super) fn render_request_with_media_order(
         render_index += 1;
 
         match message {
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+            ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. } => {
                 // As deepseek-recipe, V4.1 renders a developer message as a
                 // system turn (V4 has none left: `v4_messages`). One that
                 // opens the conversation takes the request tools; otherwise

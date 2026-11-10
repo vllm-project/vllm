@@ -18,9 +18,12 @@ use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::renderer::kimi_k3::encoding::{CLOSE, END_OF_MSG, IMAGE_PLACEHOLDER, OPEN, SEP};
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureRequestOptions, fixture_chat_request, loaded_tool_search_request, tool,
+    tool_search_request,
 };
-use crate::request::{ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode};
+use crate::request::{
+    ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
 const OPEN_ID: u32 = 256;
@@ -624,4 +627,54 @@ fn tool_references_render_as_schema_lines() {
     expect![[r#"
          tool="tool_search" index="1"<|sep|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
         {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}<|close|>message<|sep|>"#]].assert_eq(result);
+}
+
+#[test]
+fn system_declarations_and_search_results_keep_their_scopes() {
+    let mut request = loaded_tool_search_request(true);
+    let initial = request.initial_tools().to_vec();
+    let time = tool(
+        "get_time",
+        "Declared time",
+        json!({"type": "object"}),
+        false,
+    );
+    let ChatMessage::ToolResponse {
+        content,
+        tools: Some(loaded),
+        ..
+    } = &mut request.messages[2]
+    else {
+        panic!("expected tool search result");
+    };
+    loaded.push(ChatTool {
+        description: Some("Search time".into()),
+        ..time.clone()
+    });
+    *content = vec![
+        ChatContentPart::tool_reference("get_time"),
+        ChatContentPart::tool_reference("get_weather"),
+    ]
+    .into();
+    request.messages.insert(
+        1,
+        ChatMessage::System {
+            content: "".into(),
+            tools: Some(vec![time]),
+        },
+    );
+    request.tool_context =
+        ResolvedToolContext::new(&request.messages, initial, None, true).unwrap();
+
+    let prompt = render_request(&request);
+    let (initial, rest) = prompt.split_once("weather in Paris?").unwrap();
+    let (dynamic, result) = rest.split_once("role=\"tool\"").unwrap();
+    assert!(initial.contains("tool_search"));
+    assert!(!initial.contains("get_time") && !initial.contains("get_weather"));
+    assert!(dynamic.contains("## New Tools Available") && dynamic.contains("Declared time"));
+    assert!(!dynamic.contains("get_weather"));
+    let result = result.split_once(END_OF_MSG).unwrap().0;
+    expect![[r#"
+         tool="tool_search" index="1"<|sep|>{"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Declared time"}
+        {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}<|close|>message<|sep|>"#]].assert_eq(result);
 }
