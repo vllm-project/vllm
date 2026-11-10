@@ -168,6 +168,10 @@ def prompt_lookup(
             was verified.
         num_rejected: [num_reqs] int32, its rejected draft slots.
         stats: [len(STATS)] int64 counters, added to.
+        mtp_steps: the draft slots MTP filled.
+        min_n: the shortest tail to look up.
+        max_n: the longest tail to look up.
+
     """
     num_reqs, k = draft.shape
     if num_reqs == 0:
@@ -198,6 +202,9 @@ def prompt_lookup(
 class Gemma4PromptLookupSpeculator(Gemma4Speculator):
     """Gemma 4 MTP drafting the first slots of each draft, prompt lookup the
     rest."""
+
+    # Set from MALLOW_PROMPT_LOOKUP_MAX in __init__.
+    lookup_enabled = True
 
     def __init__(self, vllm_config, device: torch.device, req_states=None):
         super().__init__(vllm_config, device)
@@ -394,6 +401,8 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                     return out
                 if (
                     np.any(skip_draft)
+                    # A Q-only drafter already drafts one token per request.
+                    and not getattr(self, "q_only_draft", False)
                     and can_compact_gemma4_prefill(
                         getattr(self, "model_state", None),
                         self.vllm_config.model_config,
@@ -422,7 +431,10 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                         0, self.prefill_req_indices[: len(prefill_indices)], 0
                     )
         if draft is None:
-            if explicit_prefill:
+            # A Q-only drafter decodes one token per request from its last
+            # accepted token, so warm-up rows need no draft prefill; the
+            # scheduler drops their drafts.
+            if explicit_prefill and not getattr(self, "q_only_draft", False):
                 raise RuntimeError("prefill_only requests cannot enter draft proposal")
             draft = super().propose(
                 input_batch,
