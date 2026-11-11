@@ -157,6 +157,9 @@ REGION_IDS = {
 }
 
 
+KV_BLOCKS = (16, 32)  # tokens a KV cache block the insert supports
+
+
 @dataclass(frozen=True, slots=True)
 class Build:
     S: int = 32  # rows (32 / 64 / 96 / 128)
@@ -164,6 +167,7 @@ class Build:
     # this layer's verify attention fused at the HA head ("swa" / "full")
     attn: str = ""
     kv_fp8: bool = False  # e4m3 KV cache (HB insert, HA fused attention); else bf16
+    kv_block: int = 16  # tokens a KV cache block (16 or 32; fused attention: 16)
 
     @property
     def bnd(self):
@@ -260,6 +264,8 @@ def build(key: Build):
     _KEYSTR = repr(key)  # FlyDSL disk-cache key (see k3.build)
     S = key.S
     assert S in (32, 64, 96, 128), S
+    KVB = key.kv_block  # tokens a KV cache block
+    KVB_SHIFT = KVB.bit_length() - 1
     NT = S // 16
     TS = S // W  # tokens a rank owns in the token-owner boundaries
     CO = OK_K // KCH // WAVES  # o_proj chunks a wave
@@ -336,7 +342,7 @@ def build(key: Build):
         red4: fx.Array[fx.Float32, 32, 16]
 
     name_a = f"muse_k5a_s{S}" + (f"_fa{key.attn}" if key.attn else "")
-    name_b = f"muse_k5b_s{S}_r{int(key.next_rope)}"
+    name_b = f"muse_k5b_s{S}_r{int(key.next_rope)}" + (f"_b{KVB}" if KVB != 16 else "")
 
     # ------------------------------------------------------------ shared helpers
     def red_at(red, base_tile, rr, tt):
@@ -1852,7 +1858,7 @@ def build(key: Build):
         """The finish of head hh (uniform), token tt (lanes 0-31 / 32-63 of a wave: two tokens): q / k as
         vLLM's fused_muse_spark_qknorm_rope_kv_insert (weightless qk-norm, GPT-J RoPE with fp32 cos / sin,
         all fp32, one RNE bf16 rounding; no qk_scale); K / V as one bf16 dword a lane into the LBHNC cache,
-        element (slot >> 4) * bstride + (kv * 16 + (slot & 15)) * 128 + 64 isv + 2p, bstride = v_cache (a
+        element (slot // B) * bstride + (kv * B + slot % B) * 128 + 64 isv + 2p, B = key.kv_block, bstride = v_cache (a
         value); each half wave stores with its own wave-uniform 64-bit block base (readlane of its slot);
         slot < 0 and tt >= nrows skipped. Rows tt >= nrows are not real rows (their q is written, their KV
         is not). kv_fp8: e4m3 bytes (element = byte) scaled by 1 / *k_scale or *v_scale, one dword a lane
@@ -1894,8 +1900,8 @@ def build(key: Build):
                 tl_ = readlane(tt, 32 * half)
                 mine = ((tid % 64) >= 32) if half == 1 else ((tid % 64) < 32)
                 if (sl >= 0) & (tl_ < nrows):
-                    eoff = fx.Int64(sl >> 4) * v_cache + fx.Int64(
-                        (kv * 16 + (sl & 15)) * 128
+                    eoff = fx.Int64(sl >> KVB_SHIFT) * v_cache + fx.Int64(
+                        (kv * KVB + (sl & (KVB - 1))) * 128
                         + isv.select(fx.Int32(HD), fx.Int32(0))
                     )
                     if const_expr(key.kv_fp8):
@@ -2403,9 +2409,17 @@ def build(key: Build):
     return _BUILDS[key]
 
 
-def build_vllm(S=32, W=8, next_rope=True, attn="", kv_fp8=False):
+def build_vllm(S=32, W=8, next_rope=True, attn="", kv_fp8=False, kv_block=16):
     """The HA / HB build vLLM launches for S rows (32 / 64 / 96 / 128) of a TP = EP = 8 group;
     next_rope: the next layer has RoPE (HB); attn = "swa" / "full": this layer's verify attention
-    fused at the HA head; kv_fp8: e4m3 KV cache."""
+    fused at the HA head; kv_fp8: e4m3 KV cache; kv_block: tokens a KV cache block (16 / 32;
+    the fused attention reads 16)."""
     assert W == 8 and S in (32, 64, 96, 128), (S, W)
-    return Build(S=S, next_rope=bool(next_rope), attn=attn, kv_fp8=bool(kv_fp8))
+    assert kv_block in KV_BLOCKS and (not attn or kv_block == 16), (kv_block, attn)
+    return Build(
+        S=S,
+        next_rope=bool(next_rope),
+        attn=attn,
+        kv_fp8=bool(kv_fp8),
+        kv_block=kv_block,
+    )

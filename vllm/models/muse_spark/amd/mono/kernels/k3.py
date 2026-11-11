@@ -404,12 +404,16 @@ REGION_IDS.update(
 )
 
 
+KV_BLOCKS = (16, 32)  # tokens a KV cache block the insert supports
+
+
 @dataclass(frozen=True, slots=True)
 class Build:
     S: int = 8  # rows (8 or 16)
     next_rope: bool = True  # the next layer has RoPE (SWA) or not (full, NoPE)
     attn: str = ""  # this layer's verify attention fused at the head ("swa" / "full"); "" = run before the launch
     kv_fp8: bool = False  # e4m3 KV cache (insert and fused attention); else bf16
+    kv_block: int = 16  # tokens a KV cache block (16 or 32; fused attention: 16)
 
 
 def _lay(items):
@@ -492,6 +496,8 @@ def build(key: Build):
     S = key.S
     assert S in (8, 16), S
     XQROW = XQ + XPAD
+    KVB = key.kv_block  # tokens a KV cache block
+    KVB_SHIFT = KVB.bit_length() - 1
     CA = XQ // KCH // WAVES  # stage-A pre-proj chunks a wave
     CO = OK_K // KCH // WAVES  # o_proj chunks a wave
     QPF = 4  # qkvg tiles issued before stage G (of NQT)
@@ -613,8 +619,10 @@ def build(key: Build):
         pad: fx.Array[fx.Int64, TL_POINTS, 16]
 
     UNR = S == 8  # gate_up / down task loops as a ring (unroll 3, fixed slots)
-    name = f"muse_k3_s{S}_r{int(key.next_rope)}" + (
-        f"_fa{key.attn}" if key.attn else ""
+    name = (
+        f"muse_k3_s{S}_r{int(key.next_rope)}"
+        + (f"_fa{key.attn}" if key.attn else "")
+        + (f"_b{KVB}" if KVB != 16 else "")
     )
     CPRX = BLOCKS // W  # CTA blocks a rank owns (owner of block b = b // CPRX)
 
@@ -1921,7 +1929,7 @@ def build(key: Build):
         q / k as vLLM's fused_muse_spark_qknorm_rope_kv_insert: weightless qk-norm, then GPT-J RoPE in
         fp32 with the fp32 cos / sin, one RNE bf16 rounding (bf16_pair); q without qk_scale. V passes
         through (the bf16 GEMV). K / V pairs go as one bf16 dword into the LBHNC cache, element
-        ((slot >> 4) * bstride + (kv * 16 + (slot & 15)) * 128 + 64 isv + 2p), bstride = v_cache (the
+        ((slot // B) * bstride + (kv * B + slot % B) * 128 + 64 isv + 2p), B = key.kv_block, bstride = v_cache (the
         block stride in elements, a value, not a pointer); slot < 0 (padded rows) skipped. The block
         base is 64-bit and wave-uniform (one buffer resource a wave). kv_fp8: e4m3 bytes (element =
         byte) scaled by 1 / *k_scale or *v_scale, one dword a lane pair (e4m3_dword)."""
@@ -1953,8 +1961,8 @@ def build(key: Build):
             if const_expr(key.kv_fp8):
                 w8 = e4m3_dword(o0, o1, inv_kv_scale(isv.select(v_scale, k_scale)))
             if slot >= 0:
-                eoff = fx.Int64(slot >> 4) * v_cache + fx.Int64(
-                    (kv * 16 + (slot & 15)) * 128
+                eoff = fx.Int64(slot >> KVB_SHIFT) * v_cache + fx.Int64(
+                    (kv * KVB + (slot & (KVB - 1))) * 128
                     + isv.select(fx.Int32(HD), fx.Int32(0))
                 )
                 if const_expr(key.kv_fp8):
@@ -2550,9 +2558,17 @@ def build(key: Build):
     return _BUILDS[key]
 
 
-def build_vllm(S=8, W=8, next_rope=True, attn="", kv_fp8=False):
+def build_vllm(S=8, W=8, next_rope=True, attn="", kv_fp8=False, kv_block=16):
     """The K3 build vLLM launches for S rows (8 / 16) of a TP = EP = 8 group; next_rope: the next
     layer has RoPE; attn = "swa" / "full": this layer's verify attention fused at the head;
-    kv_fp8: e4m3 KV cache."""
+    kv_fp8: e4m3 KV cache; kv_block: tokens a KV cache block (16 / 32; the fused attention
+    reads 16)."""
     assert W == 8 and S in (8, 16), (S, W)
-    return Build(S=S, next_rope=bool(next_rope), attn=attn, kv_fp8=bool(kv_fp8))
+    assert kv_block in KV_BLOCKS and (not attn or kv_block == 16), (kv_block, attn)
+    return Build(
+        S=S,
+        next_rope=bool(next_rope),
+        attn=attn,
+        kv_fp8=bool(kv_fp8),
+        kv_block=kv_block,
+    )
