@@ -47,7 +47,7 @@ _OFF = 1 << 30
 # rank -> tactic).
 _GEMM_TACTICS: dict[int, tuple[tuple[int, GemmTactic], ...]] = {
     4: (
-        (256, GemmTactic(128, 1, 128, 2)),
+        (20, GemmTactic(128, 1, 128, 2)),
         (1344, GemmTactic(128, 1, 256, 2, 2)),
         (_OFF, GemmTactic(256, 1, 256, 2, 2)),
     ),
