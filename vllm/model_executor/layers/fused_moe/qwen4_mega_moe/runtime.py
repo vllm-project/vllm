@@ -64,6 +64,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "CHUNKED_MIN": 3456,
     # The streaming dispatch does not pay off with a single peer.
     "STREAM_MIN": _OFF if NUM_RANKS == 2 else 5120,
+    "EVICT_FIRST_MAX": 4096,
 }
 
 
@@ -205,6 +206,9 @@ class Qwen4MegaMoEWorkspace:
         # then take GEMM tiles, which wait for their group of stream_group
         # local experts.
         self.stream_min_tokens = _switch_point("STREAM_MIN")
+        # Up to this many tokens, the GEMMs load their weights L2 evict-first
+        # so the weight stream does not push FC1's output out of L2.
+        self.evict_first_max_tokens = _switch_point("EVICT_FIRST_MAX")
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -248,6 +252,8 @@ class Qwen4MegaMoEWorkspace:
         }
         if self.push_big_min_tokens:
             bounds.add(self.push_big_min_tokens)
+        if self.evict_first_max_tokens:
+            bounds |= {self.evict_first_max_tokens, self.evict_first_max_tokens + 1}
         return sorted({min(b, self.cap) for b in bounds})
 
     def _kernels(
@@ -328,6 +334,7 @@ class Qwen4MegaMoEWorkspace:
         tac: GemmTactic,
         stream_group: int = 0,
         pusher=None,
+        evict_first: bool = False,
     ) -> None:
         from .gemm import api as gemm_api
 
@@ -364,9 +371,16 @@ class Qwen4MegaMoEWorkspace:
                 self.rank,
                 self.lws.data_ptr() + self.ll.fc1_ctr,
             ),
+            evict_first_b=evict_first,
         )
 
-    def _fc2(self, w: Qwen4MegaMoEWeights, tac: GemmTactic, direct: bool) -> None:
+    def _fc2(
+        self,
+        w: Qwen4MegaMoEWeights,
+        tac: GemmTactic,
+        direct: bool,
+        evict_first: bool = False,
+    ) -> None:
         from .gemm import api as gemm_api
 
         gemm_api.fc2(
@@ -389,6 +403,7 @@ class Qwen4MegaMoEWorkspace:
                 if direct
                 else None
             ),
+            evict_first_b=evict_first,
         )
 
     def run(
@@ -438,8 +453,9 @@ class Qwen4MegaMoEWorkspace:
             I64(self.lws.data_ptr()),
             s,
         )
-        self._fc1(w, tac, sg, self._pusher(hint, sg, tac) if sg else None)
-        self._fc2(w, tac, direct)
+        ef = hint <= self.evict_first_max_tokens
+        self._fc1(w, tac, sg, self._pusher(hint, sg, tac) if sg else None, ef)
+        self._fc2(w, tac, direct, ef)
         comb(
             I64(output.data_ptr()),
             I64(topk_ids.data_ptr()),

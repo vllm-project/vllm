@@ -50,6 +50,7 @@ from .utils import (
     blk_reduce_fp16,
     blk_reduce_fp32,
     griddepcontrol_launch_dependents,
+    L2_EVICT_FIRST,
     griddepcontrol_wait,
     is_power_of_2,
 )
@@ -220,6 +221,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         use_fused_finalize: bool = True,
         direct_write_home_rank: bool = False,
         k_blocks: int = 4,
+        evict_first_b: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel.
 
@@ -250,6 +252,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # MMA instructions per K-tile; 2 (K-tile 128) halves the A/B stage so
         # 5 stages fit next to the epilogue smem instead of 2.
         self.k_blocks = k_blocks
+        # B (weight) tiles are read once per call: load them evict-first.
+        self.evict_first_b = evict_first_b
         self.acc_dtype = cutlass.Float32
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
         self.cluster_shape_mn = cluster_shape_mn
@@ -1501,12 +1505,18 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         tma_bar_ptr=tma_bar,
                         mcast_mask=a_full_mcast_mask,
                     )
+                    b_policy = (
+                        cutlass.Int64(L2_EVICT_FIRST)
+                        if cutlass.const_expr(self.evict_first_b)
+                        else None
+                    )
                     cute.copy(
                         tma_atom_b,
                         tBgB_k,
                         tBsB_pipe,
                         tma_bar_ptr=tma_bar,
                         mcast_mask=b_full_mcast_mask,
+                        cache_policy=b_policy,
                     )
 
                     cute.copy(
@@ -1522,6 +1532,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         tBsSFB_pipe,
                         tma_bar_ptr=tma_bar,
                         mcast_mask=sfb_full_mcast_mask,
+                        cache_policy=b_policy,
                     )
 
                     # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt + k_tile + 1

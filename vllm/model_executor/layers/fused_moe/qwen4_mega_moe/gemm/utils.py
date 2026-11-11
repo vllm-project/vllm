@@ -69,6 +69,9 @@ DEFAULT_SWIGLU_ALPHA = 1.0
 DEFAULT_SWIGLU_BETA = 0.0
 DEFAULT_SWIGLU_LIMIT = 3.4028234663852886e38  # torch.finfo(torch.float32).max
 
+# TMA L2 cache-policy operand (cute::TMA::CacheHintSm90::EVICT_FIRST).
+L2_EVICT_FIRST = 0x12F0000000000000
+
 
 class _Pointer(Pointer):
     """Runtime pointer that interoperates with numpy arrays and device memory.

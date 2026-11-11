@@ -50,6 +50,7 @@ from .utils import (
     DEFAULT_SWIGLU_ALPHA,
     DEFAULT_SWIGLU_BETA,
     DEFAULT_SWIGLU_LIMIT,
+    L2_EVICT_FIRST,
     fmin,
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
@@ -260,6 +261,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         stream_group: int = 0,
         stream_sources: int = 4,
         pusher=None,
+        evict_first_b: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
         gather operation and FC1 activation fusion.
@@ -322,6 +324,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # their roles; tiles are then claimed from a counter, so these CTAs
         # join the GEMM once done.
         self.pusher = pusher
+        # B (weight) tiles are read once per call: load them evict-first so
+        # they do not push the FC1 output out of L2 before FC2 reads it.
+        self.evict_first_b = evict_first_b
         # GEMM1 output is split into interleaved up/gate halves.
         self.out_n_factor = 2
         self.acc_dtype = cutlass.Float32
@@ -2039,6 +2044,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     tBsSFB_pipe = tBsSFB[(None, b_producer_state.index)]
 
                     tma_bar = b_pipeline.producer_get_barrier(b_producer_state)
+                    b_policy = (
+                        cutlass.Int64(L2_EVICT_FIRST)
+                        if cutlass.const_expr(self.evict_first_b)
+                        else None
+                    )
 
                     # TMA load B
                     cute.copy(
@@ -2047,6 +2057,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         tBsB_pipe,
                         tma_bar_ptr=tma_bar,
                         mcast_mask=b_full_mcast_mask,
+                        cache_policy=b_policy,
                     )
 
                     # TMA load SFB
@@ -2056,6 +2067,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         tBsSFB_pipe,
                         tma_bar_ptr=tma_bar,
                         mcast_mask=sfb_full_mcast_mask,
+                        cache_policy=b_policy,
                     )
 
                     # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt + k_tile + 1

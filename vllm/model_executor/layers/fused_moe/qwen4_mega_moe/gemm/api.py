@@ -110,6 +110,7 @@ def fc1(
     stream_wait: tuple[int, int, int] = (0, 0, 0),
     pusher=None,
     push_args: tuple[int, int, int] = (0, 0, 0),
+    evict_first_b: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
 
@@ -151,6 +152,7 @@ def fc1(
             are then claimed dynamically.
         push_args: ``(peers, rank, tile_counter)`` for ``pusher``: peer
             pointer table, EP rank, int32 tile counter (zero at launch).
+        evict_first_b: Load B and its scales with an L2 evict-first hint.
 
     Returns:
         ``(out, out_scale)``.
@@ -193,6 +195,7 @@ def fc1(
         mac,
         stream_group,
         None if pusher is None else pusher.key(),
+        evict_first_b,
     )
 
     ptrs = (
@@ -255,6 +258,7 @@ def fc1(
                 stream_group=stream_group,
                 stream_sources=NUM_RANKS,
                 pusher=pusher,
+                evict_first_b=evict_first_b,
             )
             compiled = cute.compile(
                 gemm.wrapper,
@@ -293,6 +297,7 @@ def fc2(
     sm_count: int | None = None,
     direct_write_home_rank: tuple[int, tuple[int, int, int, int], int] | None = None,
     k_blocks: int = 4,
+    evict_first_b: bool = False,
 ) -> torch.Tensor:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -333,6 +338,7 @@ def fc2(
             instead of being reduced into ``out``.
         k_blocks: MMA instructions per K-tile (4: K-tile 256, 2: K-tile 128
             with a deeper A/B pipeline).
+        evict_first_b: Load B and its scales with an L2 evict-first hint.
 
     Returns:
         ``out``.
@@ -367,6 +373,7 @@ def fc2(
         mac,
         direct_write_home_rank is not None,
         k_blocks,
+        evict_first_b,
     )
     if direct_write_home_rank is not None and not use_fused_finalize:
         raise ValueError("direct_write_home_rank requires use_fused_finalize")
@@ -427,6 +434,7 @@ def fc2(
                 use_fused_finalize=use_fused_finalize,
                 direct_write_home_rank=direct_write_home_rank is not None,
                 k_blocks=k_blocks,
+                evict_first_b=evict_first_b,
             )
             compiled = cute.compile(
                 gemm.wrapper,
