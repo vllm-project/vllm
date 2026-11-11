@@ -59,9 +59,10 @@ _SWITCH_POINTS: dict[str, int] = {
     "COMBINE_DYN_MIN": 1024,
     "DIRECT_MIN": 257,
     "CHUNKED_MIN": 3456,
-    # The FC2 row-block order and the streaming dispatch do not pay off with
-    # a single peer.
-    "ORDER_MIN": _OFF if NUM_RANKS == 2 else 12288,
+    # The streaming dispatch does not pay off with a single peer. The FC2
+    # row-block order makes every rank's direct writes hit the same home ranks
+    # at once; it only pays off on DEP4.
+    "ORDER_MIN": 12288 if NUM_RANKS == 4 else _OFF,
     "STREAM_MIN": _OFF if NUM_RANKS == 2 else 5120,
 }
 
