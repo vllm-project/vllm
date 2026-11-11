@@ -1042,7 +1042,7 @@ class Combine:
             + mr[2] * Int32(sel[i] == 2)
             + mr[3] * Int32(sel[i] == 3)
             for i in range(NUM_RANKS)
-        ]
+        ] + [Int32(0)] * (4 - NUM_RANKS)
         e1 = rot[0]
         e2 = e1 + rot[1]
         e3 = e2 + rot[2]
@@ -1295,7 +1295,7 @@ class Combine:
         if csz < 4:
             csz = Int32(4)
         quads = csz // 4
-        units = csz
+        units = NUM_RANKS * quads
         slot = Int32(0)
         lag = 2
         if warp < self.warps - self.red_warps:

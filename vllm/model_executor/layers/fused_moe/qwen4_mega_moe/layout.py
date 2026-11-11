@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Geometry and buffer layout of the Qwen4 MoE megakernel workspace."""
 
+import os
 from dataclasses import dataclass
 
 HIDDEN = 2560
@@ -10,7 +11,9 @@ TOPK = 10
 # Routing slots per token in the exchanged tables.
 SLOTS = TOPK
 NUM_EXPERTS = 512
-NUM_RANKS = 4
+# EP size the kernels are built for; the combine and FC2 tables hold 4 sources.
+NUM_RANKS = int(os.environ.get("Q4MOE_NUM_RANKS", "4"))
+assert NUM_RANKS in (2, 4), NUM_RANKS
 LOCAL_EXPERTS = NUM_EXPERTS // NUM_RANKS
 GEMM_EXPERTS = LOCAL_EXPERTS
 SF_VEC = 16
@@ -18,8 +21,9 @@ X_BYTES = HIDDEN // 2
 SF_BYTES = HIDDEN // SF_VEC
 ROW_BYTES = HIDDEN * 2
 TILE_M = 128
-# Sort tables are sized for 32 lanes x 5 experts >= GEMM_EXPERTS.
-SORT_EXPERTS = 160
+# Sort tables are sized for 32 lanes x (SORT_EXPERTS // 32) experts >=
+# GEMM_EXPERTS; DispatchSort and Combine need at least SORT_EXPERTS threads.
+SORT_EXPERTS = max(160, (GEMM_EXPERTS + 31) // 32 * 32)
 # Token chunks of the chunked combine (push and reduce overlap per chunk).
 MAX_CHUNKS = 16
 # Streaming dispatch: local-expert groups with their own arrival flag; push

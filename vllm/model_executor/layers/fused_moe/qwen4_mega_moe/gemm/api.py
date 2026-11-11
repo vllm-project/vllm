@@ -21,6 +21,7 @@ import torch
 
 from vllm.logger import init_logger
 
+from ..layout import NUM_RANKS
 from .fc1_kernel import BlockScaledContiguousGatherGroupedGemmKernel
 from .fc2_kernel import Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel
 from .utils import make_ptr
@@ -252,6 +253,7 @@ def fc1(
                 raster_along_m=raster_along_m,
                 enable_pdl=enable_pdl,
                 stream_group=stream_group,
+                stream_sources=NUM_RANKS,
                 pusher=pusher,
             )
             compiled = cute.compile(

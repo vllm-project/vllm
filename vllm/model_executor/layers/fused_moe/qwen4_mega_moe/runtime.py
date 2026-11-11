@@ -41,13 +41,52 @@ class GemmTactic:
     fc2_k_blocks: int = 4
 
 
-# Best FlashInfer cute_dsl tactics on the EP4 expert-rank workload
-# (upper bound on tokens per rank -> tactic).
-GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
-    (256, GemmTactic(128, 1, 128, 2)),
-    (1344, GemmTactic(128, 1, 256, 2, 2)),
-    (1 << 30, GemmTactic(256, 1, 256, 2, 2)),
-)
+_OFF = 1 << 30
+
+# Best FlashInfer cute_dsl tactics per EP size (upper bound on tokens per
+# rank -> tactic).
+_GEMM_TACTICS: dict[int, tuple[tuple[int, GemmTactic], ...]] = {
+    4: (
+        (256, GemmTactic(128, 1, 128, 2)),
+        (1344, GemmTactic(128, 1, 256, 2, 2)),
+        (_OFF, GemmTactic(256, 1, 256, 2, 2)),
+    ),
+    2: (
+        (20, GemmTactic(128, 1, 128, 2)),
+        (1024, GemmTactic(128, 1, 256, 2, 2)),
+        (_OFF, GemmTactic(256, 1, 256, 2, 2)),
+    ),
+}
+GEMM_TACTICS = _GEMM_TACTICS[NUM_RANKS]
+
+# Kernel variant switch points in tokens per rank per EP size; the Q4MOE_*
+# environment variables of the same names override them.
+_SWITCH_POINTS: dict[int, dict[str, int]] = {
+    4: {
+        "SMALL_DISPATCH": 704,
+        "SMALL_COMBINE": 48,
+        "TINY_SORT": 64,
+        "COMBINE_DYN_MIN": 640,
+        "DIRECT_MIN": 257,
+        "CHUNKED_MIN": 3328,
+        "ORDER_MIN": 12288,
+        "STREAM_MIN": 5120,
+    },
+    2: {
+        "SMALL_DISPATCH": 1344,
+        "SMALL_COMBINE": 48,
+        "TINY_SORT": 96,
+        "COMBINE_DYN_MIN": 1024,
+        "DIRECT_MIN": 257,
+        "CHUNKED_MIN": 3584,
+        "ORDER_MIN": _OFF,
+        "STREAM_MIN": _OFF,
+    },
+}
+
+
+def _switch_point(name: str) -> int:
+    return int(os.environ.get(f"Q4MOE_{name}", _SWITCH_POINTS[NUM_RANKS][name]))
 
 
 def gemm_tactic(num_tokens: int) -> GemmTactic:
@@ -152,37 +191,35 @@ class Qwen4MegaMoEWorkspace:
         dist.barrier(group=group)
 
         trace = os.environ.get("Q4MOE_TRACE", "0") == "1"
-        self.small_dispatch_tokens = int(os.environ.get("Q4MOE_SMALL_DISPATCH", "704"))
-        self.small_combine_tokens = int(os.environ.get("Q4MOE_SMALL_COMBINE", "48"))
-        self.tiny_sort_tokens = int(os.environ.get("Q4MOE_TINY_SORT", "64"))
+        self.small_dispatch_tokens = _switch_point("SMALL_DISPATCH")
+        self.small_combine_tokens = _switch_point("SMALL_COMBINE")
+        self.tiny_sort_tokens = _switch_point("TINY_SORT")
         small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "48"))
         # From this many tokens, Combine claims rows from an atomic cursor
         # instead of a fixed stride (the chunked combine always does).
         self.dyn = os.environ.get("Q4MOE_DYN", "1") == "1"
-        self.combine_dyn_min_tokens = int(
-            os.environ.get("Q4MOE_COMBINE_DYN_MIN", "640")
-        )
+        self.combine_dyn_min_tokens = _switch_point("COMBINE_DYN_MIN")
         # From this many tokens, rows with a single local expert go from the
         # FC2 epilogue straight to the home rank's combine slot (skip acc and
         # the Combine push).
         self.direct_write_home_rank = os.environ.get("Q4MOE_DIRECT", "1") == "1"
-        self.direct_min_tokens = int(os.environ.get("Q4MOE_DIRECT_MIN", "257"))
+        self.direct_min_tokens = _switch_point("DIRECT_MIN")
         # From this many tokens, the combine reduces token chunks while later
         # chunks are still being pushed.
         self.chunked = os.environ.get("Q4MOE_CHUNKED", "1") == "1"
-        self.chunked_min_tokens = int(os.environ.get("Q4MOE_CHUNKED_MIN", "3328"))
+        self.chunked_min_tokens = _switch_point("CHUNKED_MIN")
         self.num_chunks = int(os.environ.get("Q4MOE_NCH", "8"))
         self.red_warps = int(os.environ.get("Q4MOE_RED_WARPS", "3"))
         self.red_unit = int(os.environ.get("Q4MOE_RED_UNIT", "2"))
         # From this many tokens, FC2 walks its tiles in row blocks (see
         # DispatchSort.order_blocks) so acc rows stay in L2.
-        self.order_min_tokens = int(os.environ.get("Q4MOE_ORDER_MIN", "12288"))
+        self.order_min_tokens = _switch_point("ORDER_MIN")
         # From this many tokens, DispatchSort only exchanges routing and sorts
         # (and still sends the rows of the first stream_early local experts);
         # FC1's first push_ctas CTAs send the other rows (DispatchPush) and
         # then take GEMM tiles, which wait for their group of stream_group
         # local experts.
-        self.stream_min_tokens = int(os.environ.get("Q4MOE_STREAM_MIN", "5120"))
+        self.stream_min_tokens = _switch_point("STREAM_MIN")
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -195,7 +232,7 @@ class Qwen4MegaMoEWorkspace:
         # Combine slot of this rank on each home rank: comb[rank][t].
         self._direct_bases = tuple(
             p + sl.comb + self.rank * self.cap * ROW_BYTES for p in ptrs
-        )
+        ) + (0,) * (4 - NUM_RANKS)
         self._trace = trace
         self._small_ctas = small_ctas
         self._big_ctas = (dispatch_ctas, combine_ctas)
