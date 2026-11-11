@@ -43,11 +43,14 @@ class GemmTactic:
 
 _OFF = 1 << 30
 
-# Best FlashInfer cute_dsl tactics on DEP2 and DEP4 (upper bound on tokens
-# per rank -> tactic).
+# The FC1 N-tile 256 wins once the FC1 tiles fill the 148 SMs in balanced
+# waves; that depends on the local expert count, not linearly on NUM_RANKS.
+_FC1_N128_MAX = {2: 896, 4: 1152, 8: 736}[NUM_RANKS]
+
+# Best FlashInfer cute_dsl tactics (upper bound on tokens per rank -> tactic).
 GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
     (20, GemmTactic(128, 1, 128, 2)),
-    (1152, GemmTactic(128, 1, 256, 2, 2)),
+    (_FC1_N128_MAX, GemmTactic(128, 1, 256, 2, 2)),
     (_OFF, GemmTactic(256, 1, 256, 2, 2)),
 )
 
