@@ -56,7 +56,6 @@ GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
 _SWITCH_POINTS: dict[str, int] = {
     "SMALL_DISPATCH": 1344,
     "SMALL_COMBINE": 48,
-    "TINY_SORT": 96,
     "COMBINE_DYN_MIN": 1024,
     "DIRECT_MIN": 257,
     "CHUNKED_MIN": 3456,
@@ -65,6 +64,9 @@ _SWITCH_POINTS: dict[str, int] = {
     "ORDER_MIN": _OFF if NUM_RANKS == 2 else 12288,
     "STREAM_MIN": _OFF if NUM_RANKS == 2 else 5120,
 }
+
+
+TINY_SORT_RECV_TOKENS = 256
 
 
 def _switch_point(name: str) -> int:
@@ -175,7 +177,11 @@ class Qwen4MegaMoEWorkspace:
         trace = os.environ.get("Q4MOE_TRACE", "0") == "1"
         self.small_dispatch_tokens = _switch_point("SMALL_DISPATCH")
         self.small_combine_tokens = _switch_point("SMALL_COMBINE")
-        self.tiny_sort_tokens = _switch_point("TINY_SORT")
+        # The 1-CTA sort scans the routing rows of every received token
+        # (NUM_RANKS x hint) and wins up to about 256 of them.
+        self.tiny_sort_tokens = int(
+            os.environ.get("Q4MOE_TINY_SORT", TINY_SORT_RECV_TOKENS // NUM_RANKS)
+        )
         small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "48"))
         # From this many tokens, Combine claims rows from an atomic cursor
         # instead of a fixed stride (the chunked combine always does).
