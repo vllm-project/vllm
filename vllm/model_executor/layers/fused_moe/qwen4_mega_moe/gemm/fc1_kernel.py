@@ -55,6 +55,7 @@ from .utils import (
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
     is_power_of_2,
+    prefetch_b_tile,
 )
 
 """
@@ -261,6 +262,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         stream_group: int = 0,
         stream_sources: int = 4,
         pusher=None,
+        prefetch_ids: bool = False,
         evict_first_b: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
@@ -324,6 +326,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # their roles; tiles are then claimed from a counter, so these CTAs
         # join the GEMM once done.
         self.pusher = pusher
+        # qwen4_mega_moe: at launch the scheduler warps L2-prefetch the B rows
+        # (and block scales) of the experts in an int32 routing-id list,
+        # 128-row tiles spread over the CTAs. The ids must be complete when
+        # FC1 launches, the tile lists need not be.
+        self.prefetch_ids = prefetch_ids
         # B (weight) tiles are read once per call: load them evict-first so
         # they do not push the FC1 output out of L2 before FC2 reads it.
         self.evict_first_b = evict_first_b
@@ -635,6 +642,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         push_peers: cutlass.Int64,
         push_rank: cutlass.Int32,
         tile_ctr: cutlass.Int64,
+        pf_ids: cutlass.Int64,
+        pf_pairs: cutlass.Int32,
+        pf_b: cutlass.Int64,
+        pf_sfb: cutlass.Int64,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
@@ -988,6 +999,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             push_peers,
             push_rank,
             tile_ctr,
+            pf_ids,
+            pf_pairs,
+            pf_b,
+            pf_sfb,
             self.cluster_layout_vmnk,
             self.cluster_layout_sfb_vmnk,
             self.a_smem_layout_staged,
@@ -1008,6 +1023,30 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             use_pdl=self.enable_pdl,
         )
         return
+
+    @cute.jit
+    def _prefetch_routed_b(self, ids, pairs, b_raw, sfb_raw, mB_nkl):
+        n_dim = cute.size(mB_nkl, mode=[0])
+        k_dim = cute.size(mB_nkl, mode=[1])
+        last = cute.size(mB_nkl, mode=[2]) - 1
+        n_tiles = n_dim // 128
+        bidx, bidy, bidz = cute.arch.block_idx()
+        gdx, gdy, gdz = cute.arch.grid_dim()
+        u = (bidz * gdy + bidy) * gdx + bidx
+        while u < pairs * n_tiles:
+            expert = ptx.ld_b32(ids + cutlass.Int64(u % pairs) * 4)
+            expert = cutlass.max(cutlass.min(expert, last), 0)
+            prefetch_b_tile(
+                b_raw,
+                sfb_raw,
+                expert,
+                u // pairs,
+                128,
+                n_dim,
+                k_dim,
+                self.sf_vec_size,
+            )
+            u += gdx * gdy * gdz
 
     @cute.jit
     def _claim_tile(self, tile_sched, tile_ctr):
@@ -1113,6 +1152,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         push_peers: cutlass.Int64,
         push_rank: cutlass.Int32,
         tile_ctr: cutlass.Int64,
+        pf_ids: cutlass.Int64,
+        pf_pairs: cutlass.Int32,
+        pf_b: cutlass.Int64,
+        pf_sfb: cutlass.Int64,
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1137,6 +1180,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             cpasync.prefetch_descriptor(tma_atom_b)
             cpasync.prefetch_descriptor(tma_atom_sfb)
             cpasync.prefetch_descriptor(tma_atom_c)
+        if cutlass.const_expr(self.prefetch_ids):
+            if warp_idx == self.sched_warp_id:
+                with cute.arch.elect_one():
+                    self._prefetch_routed_b(pf_ids, pf_pairs, pf_b, pf_sfb, mB_nkl)
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
 
@@ -3632,6 +3679,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         push_peers: cutlass.Int64,
         push_rank: cutlass.Int32,
         tile_ctr: cutlass.Int64,
+        pf_ids: cutlass.Int64,
+        pf_pairs: cutlass.Int32,
+        pf_b: cutlass.Int64,
+        pf_sfb: cutlass.Int64,
         tile_size: cutlass.Constexpr,
         scaling_vector_size: cutlass.Constexpr,
         max_active_clusters: cutlass.Constexpr,
@@ -3717,6 +3768,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             push_peers,
             push_rank,
             tile_ctr,
+            pf_ids,
+            pf_pairs,
+            pf_b,
+            pf_sfb,
             max_active_clusters=max_active_clusters,
             stream=stream,
             epilogue_op=epilogue_op,

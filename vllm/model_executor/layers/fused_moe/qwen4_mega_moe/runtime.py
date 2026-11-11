@@ -65,6 +65,9 @@ _SWITCH_POINTS: dict[str, int] = {
     # The streaming dispatch does not pay off with a single peer.
     "STREAM_MIN": _OFF if NUM_RANKS == 2 else 5120,
     "EVICT_FIRST_MAX": 4096,
+    "FC2_PREFETCH_MAX": 2048,
+    "FC2_WAVES_MIN": 24,
+    "FC2_WAVES_MAX": 1024,
 }
 
 
@@ -209,6 +212,13 @@ class Qwen4MegaMoEWorkspace:
         # Up to this many tokens, the GEMMs load their weights L2 evict-first
         # so the weight stream does not push FC1's output out of L2.
         self.evict_first_max_tokens = _switch_point("EVICT_FIRST_MAX")
+        # Up to this many tokens, FC2's CTAs L2-prefetch the weights of their
+        # first tile while FC1 finishes; from fc2_waves_min_tokens to
+        # fc2_waves_max_tokens those of their first fc2_prefetch_waves tiles.
+        self.fc2_prefetch_max_tokens = _switch_point("FC2_PREFETCH_MAX")
+        self.fc2_waves_min_tokens = _switch_point("FC2_WAVES_MIN")
+        self.fc2_waves_max_tokens = _switch_point("FC2_WAVES_MAX")
+        self.fc2_prefetch_waves = 2
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -254,6 +264,10 @@ class Qwen4MegaMoEWorkspace:
             bounds.add(self.push_big_min_tokens)
         if self.evict_first_max_tokens:
             bounds |= {self.evict_first_max_tokens, self.evict_first_max_tokens + 1}
+        if self.fc2_prefetch_max_tokens:
+            bounds |= {self.fc2_prefetch_max_tokens, self.fc2_prefetch_max_tokens + 1}
+            for b in (self.fc2_waves_min_tokens, self.fc2_waves_max_tokens):
+                bounds |= {max(b - 1, 1), b, b + 1}
         return sorted({min(b, self.cap) for b in bounds})
 
     def _kernels(
@@ -380,6 +394,7 @@ class Qwen4MegaMoEWorkspace:
         tac: GemmTactic,
         direct: bool,
         evict_first: bool = False,
+        prefetch_waves: int = 0,
     ) -> None:
         from .gemm import api as gemm_api
 
@@ -403,8 +418,17 @@ class Qwen4MegaMoEWorkspace:
                 if direct
                 else None
             ),
+            prefetch_b=prefetch_waves > 0,
             evict_first_b=evict_first,
+            prefetch_b_waves=max(prefetch_waves, 1),
         )
+
+    def _fc2_prefetch_waves(self, hint: int) -> int:
+        if hint > self.fc2_prefetch_max_tokens:
+            return 0
+        if self.fc2_waves_min_tokens <= hint <= self.fc2_waves_max_tokens:
+            return self.fc2_prefetch_waves
+        return 1
 
     def run(
         self,
@@ -455,7 +479,7 @@ class Qwen4MegaMoEWorkspace:
         )
         ef = hint <= self.evict_first_max_tokens
         self._fc1(w, tac, sg, self._pusher(hint, sg, tac) if sg else None, ef)
-        self._fc2(w, tac, direct, ef)
+        self._fc2(w, tac, direct, ef, self._fc2_prefetch_waves(hint))
         comb(
             I64(output.data_ptr()),
             I64(topk_ids.data_ptr()),

@@ -412,6 +412,19 @@ def bulk_g2s(dst_smem, src, nbytes, mbar, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def bulk_prefetch_l2(addr, nbytes, *, loc=None, ip=None):
+    """L2 prefetch hint for ``nbytes`` (a multiple of 16) from ``addr``."""
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(nbytes, loc, ip)],
+        "cp.async.bulk.prefetch.L2.global [$0], $1;",
+        "l,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
 def mbar_init(addr, count, *, loc=None, ip=None):
     _asm(
         None,

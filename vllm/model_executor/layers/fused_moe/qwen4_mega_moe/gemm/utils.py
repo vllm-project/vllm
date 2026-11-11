@@ -59,10 +59,13 @@ from typing import Union
 
 import cutlass
 import cutlass._mlir.dialects.cute as _cute_ir
+import cutlass.cute as cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from .. import ptx
 
 # flashinfer.tllm_enums: plain SwiGLU (no OAI alpha/beta, no clamp).
 DEFAULT_SWIGLU_ALPHA = 1.0
@@ -302,4 +305,27 @@ def blk_reduce_fp16(dst_gemm, src_smem, size, loc=None, ip=None):
         has_side_effects=True,
         loc=loc,
         ip=ip,
+    )
+
+
+_PREFETCH_CHUNK = 64 * 1024
+
+
+@cute.jit
+def _prefetch_l2_range(addr, nbytes):
+    off = cutlass.Int64(0)
+    while off < nbytes:
+        ptx.bulk_prefetch_l2(addr + off, cutlass.min(nbytes - off, _PREFETCH_CHUNK))
+        off += _PREFETCH_CHUNK
+
+
+@cute.jit
+def prefetch_b_tile(b_raw, sfb_raw, expert, n_tile, rows: int, n_dim, k_dim, sf_vec: int):
+    """qwen4_mega_moe: L2 prefetch of B rows ``[n_tile * rows, +rows)`` of one
+    expert and their block scales (K-major rows; scales in 128-row blocks, so
+    both ranges are contiguous)."""
+    row0 = cutlass.Int64(expert) * n_dim + cutlass.Int64(n_tile) * rows
+    _prefetch_l2_range(b_raw + row0 * (k_dim // 2), cutlass.Int64(rows) * (k_dim // 2))
+    _prefetch_l2_range(
+        sfb_raw + row0 * (k_dim // sf_vec), cutlass.Int64(rows) * (k_dim // sf_vec)
     )

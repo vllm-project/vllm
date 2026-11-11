@@ -53,6 +53,7 @@ from .utils import (
     L2_EVICT_FIRST,
     griddepcontrol_wait,
     is_power_of_2,
+    prefetch_b_tile,
 )
 
 """
@@ -221,7 +222,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         use_fused_finalize: bool = True,
         direct_write_home_rank: bool = False,
         k_blocks: int = 4,
+        prefetch_b: bool = False,
         evict_first_b: bool = False,
+        prefetch_b_waves: int = 1,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel.
 
@@ -252,8 +255,17 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # MMA instructions per K-tile; 2 (K-tile 128) halves the A/B stage so
         # 5 stages fit next to the epilogue smem instead of 2.
         self.k_blocks = k_blocks
+        # qwen4_mega_moe: the scheduler warp L2-prefetches the B rows (and
+        # block scales) of its first tile before the grid dependency wait.
+        # That early read of the tile lists needs them complete at launch:
+        # the preceding kernel may only trigger its dependents after its own
+        # grid dependency wait.
+        self.prefetch_b = prefetch_b
+        assert not (prefetch_b and mma_tiler_mn[0] == 256)
         # B (weight) tiles are read once per call: load them evict-first.
         self.evict_first_b = evict_first_b
+        # Persistent tiles per CTA whose B rows ``prefetch_b`` prefetches.
+        self.prefetch_b_waves = prefetch_b_waves
         self.acc_dtype = cutlass.Float32
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
         self.cluster_shape_mn = cluster_shape_mn
@@ -912,6 +924,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         dst_base6: cutlass.Int64,
         dst_base7: cutlass.Int64,
         rows_per_src: cutlass.Int32,
+        pf_b: cutlass.Int64,
+        pf_sfb: cutlass.Int64,
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1251,6 +1265,29 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # lists earlier picked up a stale group index and faulted in the
         # scheduler warp (about 1 in 30 graph replays in CI).
         #
+        if cutlass.const_expr(self.prefetch_b):
+            if warp_idx == self.sched_warp_id:
+                pf_sched = utils.StaticPersistentTileScheduler.create(
+                    tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
+                )
+                pf_tile = pf_sched.initial_work_tile_info()
+                for w in cutlass.range_constexpr(self.prefetch_b_waves):
+                    if cutlass.const_expr(w > 0):
+                        pf_sched.advance_to_next_work()
+                        pf_tile = pf_sched.get_current_work()
+                    pf_m = pf_tile.tile_idx[0] // cute.size(tiled_mma.thr_id.shape)
+                    if pf_tile.is_valid_tile and pf_m < num_non_exiting_tiles[0]:
+                        with cute.arch.elect_one():
+                            prefetch_b_tile(
+                                pf_b,
+                                pf_sfb,
+                                tile_idx_to_expert_idx[pf_m],
+                                pf_tile.tile_idx[1],
+                                self.mma_tiler[1],
+                                cute.size(mB_nkl, mode=[0]),
+                                cute.size(mB_nkl, mode=[1]),
+                                self.sf_vec_size,
+                            )
         griddepcontrol_wait()
 
         #
@@ -2757,6 +2794,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         dst_base6: cutlass.Int64,
         dst_base7: cutlass.Int64,
         rows_per_src: cutlass.Int32,
+        pf_b: cutlass.Int64,
+        pf_sfb: cutlass.Int64,
         tile_size: cutlass.Constexpr,
         scaling_vector_size: cutlass.Constexpr,
         max_active_clusters: cutlass.Constexpr,
@@ -2833,6 +2872,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 dst_base6,
                 dst_base7,
                 rows_per_src,
+                pf_b,
+                pf_sfb,
             ),
             epilogue_op=epilogue_op,
         )

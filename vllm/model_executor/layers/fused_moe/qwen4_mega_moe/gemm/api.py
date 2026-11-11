@@ -110,6 +110,7 @@ def fc1(
     stream_wait: tuple[int, int, int] = (0, 0, 0),
     pusher=None,
     push_args: tuple[int, int, int] = (0, 0, 0),
+    prefetch_ids: torch.Tensor | None = None,
     evict_first_b: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
@@ -152,6 +153,9 @@ def fc1(
             are then claimed dynamically.
         push_args: ``(peers, rank, tile_counter)`` for ``pusher``: peer
             pointer table, EP rank, int32 tile counter (zero at launch).
+        prefetch_ids: int32 routing ids, complete when FC1 launches (the
+            tile lists need not be): the B rows and scales of these experts
+            are L2-prefetched before the grid dependency wait.
         evict_first_b: Load B and its scales with an L2 evict-first hint.
 
     Returns:
@@ -195,6 +199,7 @@ def fc1(
         mac,
         stream_group,
         None if pusher is None else pusher.key(),
+        prefetch_ids is not None,
         evict_first_b,
     )
 
@@ -222,6 +227,10 @@ def fc1(
         cutlass.Int64(push_args[0]),
         cutlass.Int32(push_args[1]),
         cutlass.Int64(push_args[2]),
+        cutlass.Int64(0 if prefetch_ids is None else prefetch_ids.data_ptr()),
+        cutlass.Int32(0 if prefetch_ids is None else prefetch_ids.numel()),
+        cutlass.Int64(b.data_ptr()),
+        cutlass.Int64(b_scale.data_ptr()),
     )
     stream = _stream()
 
@@ -258,6 +267,7 @@ def fc1(
                 stream_group=stream_group,
                 stream_sources=NUM_RANKS,
                 pusher=pusher,
+                prefetch_ids=prefetch_ids is not None,
                 evict_first_b=evict_first_b,
             )
             compiled = cute.compile(
@@ -297,7 +307,9 @@ def fc2(
     sm_count: int | None = None,
     direct_write_home_rank: tuple[int, tuple[int, int, int, int], int] | None = None,
     k_blocks: int = 4,
+    prefetch_b: bool = False,
     evict_first_b: bool = False,
+    prefetch_b_waves: int = 1,
 ) -> torch.Tensor:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -338,7 +350,11 @@ def fc2(
             instead of being reduced into ``out``.
         k_blocks: MMA instructions per K-tile (4: K-tile 256, 2: K-tile 128
             with a deeper A/B pipeline).
+        prefetch_b: L2-prefetch the B rows and scales of each CTA's first
+            tile before the grid dependency wait (the tile lists must be
+            complete when FC2 launches).
         evict_first_b: Load B and its scales with an L2 evict-first hint.
+        prefetch_b_waves: Persistent tiles per CTA that ``prefetch_b`` covers.
 
     Returns:
         ``out``.
@@ -373,7 +389,9 @@ def fc2(
         mac,
         direct_write_home_rank is not None,
         k_blocks,
+        prefetch_b,
         evict_first_b,
+        prefetch_b_waves,
     )
     if direct_write_home_rank is not None and not use_fused_finalize:
         raise ValueError("direct_write_home_rank requires use_fused_finalize")
@@ -382,6 +400,8 @@ def fc2(
         cutlass.Int64(rlocal),
         *(cutlass.Int64(x) for x in bases),
         cutlass.Int32(rows_per_src),
+        cutlass.Int64(b.data_ptr()),
+        cutlass.Int64(b_scale.data_ptr()),
     )
 
     ptrs = (
@@ -434,7 +454,9 @@ def fc2(
                 use_fused_finalize=use_fused_finalize,
                 direct_write_home_rank=direct_write_home_rank is not None,
                 k_blocks=k_blocks,
+                prefetch_b=prefetch_b,
                 evict_first_b=evict_first_b,
+                prefetch_b_waves=prefetch_b_waves,
             )
             compiled = cute.compile(
                 gemm.wrapper,
