@@ -4,7 +4,7 @@
 
 Reads directly from non-contiguous QKV views using 3D strides and pads
 head_dim to a multiple of `pad_to`: 16 for cuDNN, 128 for AITER's asm FP8
-kernel on ROCm.
+kernel on ROCm, the kernel's head_dim tile for FlashInfer's SM120 FP8 FMHA.
 """
 
 import torch
