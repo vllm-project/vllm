@@ -204,21 +204,11 @@ class LocalLayout:
         # [2 kernels][256 CTAs][8] int64 phase timestamps (debug only)
         return self.rlocal + _align(NUM_RANKS * self.cap * 4, 128)
 
-    @property
-    def hist_all(self) -> int:
-        # [<=256 CTAs][GEMM_EXPERTS] per-CTA expert histograms of the sort
-        return self.trace + 2 * 256 * 8 * 8
-
-    @property
-    def tile_order(self) -> int:
-        # [max_tiles] FC2 processing order (row blocks, then experts)
-        return self.hist_all + 256 * GEMM_EXPERTS * 4
-
     # Streaming dispatch (sender side).
     @property
     def push_ctl(self) -> int:
         # push cursor at +0, push CTA arrivals at +128
-        return self.tile_order + _align(self.max_tiles * 4, 128)
+        return self.trace + 2 * 256 * 8 * 8
 
     @property
     def fc1_ctr(self) -> int:

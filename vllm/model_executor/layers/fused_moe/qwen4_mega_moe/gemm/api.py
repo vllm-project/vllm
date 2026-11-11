@@ -293,7 +293,6 @@ def fc2(
     sm_count: int | None = None,
     direct_write_home_rank: tuple[int, tuple[int, int, int, int], int] | None = None,
     k_blocks: int = 4,
-    tile_order: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -334,8 +333,6 @@ def fc2(
             instead of being reduced into ``out``.
         k_blocks: MMA instructions per K-tile (4: K-tile 256, 2: K-tile 128
             with a deeper A/B pipeline).
-        tile_order: int32 permutation of the M tiles: persistent tile ``i``
-            computes M tile ``tile_order[i]``.
 
     Returns:
         ``out``.
@@ -370,7 +367,6 @@ def fc2(
         mac,
         direct_write_home_rank is not None,
         k_blocks,
-        tile_order is not None,
     )
     if direct_write_home_rank is not None and not use_fused_finalize:
         raise ValueError("direct_write_home_rank requires use_fused_finalize")
@@ -379,7 +375,6 @@ def fc2(
         cutlass.Int64(rlocal),
         *(cutlass.Int64(x) for x in bases),
         cutlass.Int32(rows_per_src),
-        cutlass.Int64(tile_order.data_ptr() if tile_order is not None else 0),
     )
 
     ptrs = (
@@ -432,7 +427,6 @@ def fc2(
                 use_fused_finalize=use_fused_finalize,
                 direct_write_home_rank=direct_write_home_rank is not None,
                 k_blocks=k_blocks,
-                tile_order=tile_order is not None,
             )
             compiled = cute.compile(
                 gemm.wrapper,
