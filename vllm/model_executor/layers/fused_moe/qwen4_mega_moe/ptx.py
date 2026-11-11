@@ -96,6 +96,20 @@ def ld_volatile_b32(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_volatile_b64(addr, *, loc=None, ip=None):
+    return Int64(
+        _asm(
+            T.i64(),
+            [_i64(addr, loc, ip)],
+            "ld.volatile.global.b64 $0, [$1];",
+            "=l,l,~{memory}",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
 def st_b32(addr, v, *, loc=None, ip=None):
     _asm(
         None,

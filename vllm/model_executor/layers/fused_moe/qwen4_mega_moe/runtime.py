@@ -60,10 +60,10 @@ _SWITCH_POINTS: dict[str, int] = {
     "COMBINE_DYN_MIN": 1024,
     "DIRECT_MIN": 257,
     "CHUNKED_MIN": 3456,
-    # The FC2 row-block order and the streaming dispatch only pay off with
-    # three peers.
-    "ORDER_MIN": 12288 if NUM_RANKS == 4 else _OFF,
-    "STREAM_MIN": 5120 if NUM_RANKS == 4 else _OFF,
+    # The FC2 row-block order and the streaming dispatch do not pay off with
+    # a single peer.
+    "ORDER_MIN": _OFF if NUM_RANKS == 2 else 12288,
+    "STREAM_MIN": _OFF if NUM_RANKS == 2 else 5120,
 }
 
 
@@ -214,7 +214,7 @@ class Qwen4MegaMoEWorkspace:
         # Combine slot of this rank on each home rank: comb[rank][t].
         self._direct_bases = tuple(
             p + sl.comb + self.rank * self.cap * ROW_BYTES for p in ptrs
-        ) + (0,) * (4 - NUM_RANKS)
+        ) + (0,) * (8 - NUM_RANKS)
         self._trace = trace
         self._small_ctas = small_ctas
         self._big_ctas = (dispatch_ctas, combine_ctas)

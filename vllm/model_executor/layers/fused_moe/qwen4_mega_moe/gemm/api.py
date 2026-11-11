@@ -374,7 +374,7 @@ def fc2(
     )
     if direct_write_home_rank is not None and not use_fused_finalize:
         raise ValueError("direct_write_home_rank requires use_fused_finalize")
-    rlocal, bases, rows_per_src = direct_write_home_rank or (0, (0, 0, 0, 0), 1)
+    rlocal, bases, rows_per_src = direct_write_home_rank or (0, (0,) * 8, 1)
     direct_args = (
         cutlass.Int64(rlocal),
         *(cutlass.Int64(x) for x in bases),

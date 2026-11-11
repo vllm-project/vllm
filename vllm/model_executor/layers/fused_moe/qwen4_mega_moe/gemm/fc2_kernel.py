@@ -907,6 +907,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         dst_base1: cutlass.Int64,
         dst_base2: cutlass.Int64,
         dst_base3: cutlass.Int64,
+        dst_base4: cutlass.Int64,
+        dst_base5: cutlass.Int64,
+        dst_base6: cutlass.Int64,
+        dst_base7: cutlass.Int64,
         rows_per_src: cutlass.Int32,
         tile_order_addr: cutlass.Int64,
         cluster_layout_vmnk: cute.Layout,
@@ -2094,6 +2098,14 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                     base = dst_base2
                                 if src_rank == 3:
                                     base = dst_base3
+                                if src_rank == 4:
+                                    base = dst_base4
+                                if src_rank == 5:
+                                    base = dst_base5
+                                if src_rank == 6:
+                                    base = dst_base6
+                                if src_rank == 7:
+                                    base = dst_base7
                                 row_bytes = cutlass.Int64(out.shape[1]) * 2
                                 ptx.bulk_s2g(
                                     base
@@ -2746,6 +2758,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         dst_base1: cutlass.Int64,
         dst_base2: cutlass.Int64,
         dst_base3: cutlass.Int64,
+        dst_base4: cutlass.Int64,
+        dst_base5: cutlass.Int64,
+        dst_base6: cutlass.Int64,
+        dst_base7: cutlass.Int64,
         rows_per_src: cutlass.Int32,
         tile_order_addr: cutlass.Int64,
         tile_size: cutlass.Constexpr,
@@ -2819,6 +2835,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 dst_base1,
                 dst_base2,
                 dst_base3,
+                dst_base4,
+                dst_base5,
+                dst_base6,
+                dst_base7,
                 rows_per_src,
                 tile_order_addr,
             ),

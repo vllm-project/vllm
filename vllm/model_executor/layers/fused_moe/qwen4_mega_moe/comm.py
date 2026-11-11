@@ -323,14 +323,11 @@ class DispatchSort:
         # ------------------------------------------------------------------
         # Phase 2: sort local pairs by expert
         # ------------------------------------------------------------------
-        m0 = ptx.ld_volatile_b32(local + sl.recv_m)
-        m1 = ptx.ld_volatile_b32(local + sl.recv_m + 4)
-        m2 = ptx.ld_volatile_b32(local + sl.recv_m + 8)
-        m3 = ptx.ld_volatile_b32(local + sl.recv_m + 12)
-        e1 = m0 * SLOTS
-        e2 = e1 + m1 * SLOTS
-        e3 = e2 + m2 * SLOTS
-        total = e3 + m3 * SLOTS
+        ms = [ptx.ld_volatile_b32(local + sl.recv_m + q * 4) for q in range(NUM_RANKS)]
+        es = [ms[0] * SLOTS]
+        for q in cutlass.range_constexpr(1, NUM_RANKS):
+            es.append(es[-1] + ms[q] * SLOTS)
+        total = es.pop()
         if cutlass.const_expr(self.single_sort):
             # Tiny batches: CTA 0 sorts everything in smem, no grid barrier.
             lo = Int32(0)
@@ -346,7 +343,7 @@ class DispatchSort:
         T = self.threads
         i = lo + tidx
         while i < hi:
-            raw = [self._raw_id(i + u * T, hi, e1, e2, e3, local) for u in range(4)]
+            raw = [self._raw_id(i + u * T, hi, es, local) for u in range(4)]
             les = [_local_of(x, lo_e) for x in raw]
             for u in cutlass.range_constexpr(4):
                 if les[u] >= 0:
@@ -497,7 +494,7 @@ class DispatchSort:
 
         i = lo + tidx
         while i < hi:
-            raw = [self._raw_id(i + u * T, hi, e1, e2, e3, local) for u in range(4)]
+            raw = [self._raw_id(i + u * T, hi, es, local) for u in range(4)]
             les = [_local_of(x, lo_e) for x in raw]
             for u in cutlass.range_constexpr(4):
                 le = les[u]
@@ -507,7 +504,7 @@ class DispatchSort:
                         + ptx.lds_b32(s_base + le * 4)
                         + ptx.atom_add_shared(s_cur + le * 4, 1)
                     )
-                    ex = self._expanded(i + u * T, e1, e2, e3)
+                    ex = self._expanded(i + u * T, es)
                     ptx.st_b32(lws + ll.perm + Int64(pos) * 4, ex)
                     if cutlass.const_expr(self.direct_write_home_rank):
                         row = Int64(ex // SLOTS)
@@ -521,7 +518,7 @@ class DispatchSort:
     def _push_keys(self, lws, t, rank, dst_rank, my_id, lane, s_seg):
         """Group of t's lowest local expert per remote destination (255 =
         none); tkey[t] keeps only the groups left for DispatchPush."""
-        key = Int32(0)
+        key = Int64(0)
         gs = []
         for di in cutlass.range_constexpr(NUM_RANKS - 1):
             d = (rank + 1 + di) % NUM_RANKS
@@ -536,9 +533,9 @@ class DispatchSort:
             gk = g
             if g < self.early_groups:
                 gk = Int32(255)
-            key = key | (gk << (8 * di))
+            key = key | (Int64(gk) << (8 * di))
         if lane == 0:
-            ptx.st_b32(lws + self.ll.tkey + Int64(t) * 4, key)
+            ptx.st_b64(lws + self.ll.tkey + Int64(t) * 8, key)
             for di in cutlass.range_constexpr(NUM_RANKS - 1):
                 g = gs[di]
                 if g != 255:
@@ -583,9 +580,9 @@ class DispatchSort:
         cute.arch.barrier()
         t = bidx * self.threads + tidx
         while t < m:
-            key = ptx.ld_volatile_b32(lws + ll.tkey + Int64(t) * 4)
+            key = ptx.ld_volatile_b64(lws + ll.tkey + Int64(t) * 8)
             for di in cutlass.range_constexpr(NUM_RANKS - 1):
-                g = (key >> (8 * di)) & 255
+                g = Int32((key >> (8 * di)) & 255)
                 if g != 255:
                     sg = g * (NUM_RANKS - 1) + di
                     pos = ptx.lds_b32(s_sstart + sg * 4) + ptx.atom_add_gpu(
@@ -595,17 +592,17 @@ class DispatchSort:
             t += self.num_ctas * self.threads
 
     @cute.jit
-    def _raw_id(self, i, hi, e1, e2, e3, local):
+    def _raw_id(self, i, hi, es, local):
         res = Int32(NO_EXPERT)
         if i < hi:
-            s, rem = _src_of(i, e1, e2, e3)
+            s, rem = _src_of(i, es)
             row = Int64(s * self.cap) * SLOTS + rem
             res = ptx.ld_b32(local + self.sl.ids + row * 4)
         return res
 
     @cute.jit
-    def _expanded(self, i, e1, e2, e3):
-        s, rem = _src_of(i, e1, e2, e3)
+    def _expanded(self, i, es):
+        s, rem = _src_of(i, es)
         return s * self.cap * SLOTS + rem
 
 
@@ -645,7 +642,8 @@ class DispatchPush:
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
 
-    TABLE_BYTES = 2048  # segment unit starts, counts, per-warp lag queues
+    # segment unit starts, counts, per-warp lag queues (up to 16 warps)
+    TABLE_BYTES = max(2048, (2 * MAX_SEGS + 32 + 16 * LAG) * 4 + 127) // 128 * 128
 
     def key(self):
         return (self.cap, self.num_ctas, self.num_groups, self.warps, self.ring)
@@ -1028,25 +1026,15 @@ class Combine:
         # ------------------------------------------------------------------
         # Phase 0: push received tokens' partial sums home
         # ------------------------------------------------------------------
-        m0 = ptx.ld_volatile_b32(local + sl.recv_m)
-        m1 = ptx.ld_volatile_b32(local + sl.recv_m + 4)
-        m2 = ptx.ld_volatile_b32(local + sl.recv_m + 8)
-        m3 = ptx.ld_volatile_b32(local + sl.recv_m + 12)
-        # Visit sources in the order rank+1, rank+2, rank+3, rank so that the
+        mr = [ptx.ld_volatile_b32(local + sl.recv_m + q * 4) for q in range(NUM_RANKS)]
+        # Visit sources in the order rank+1, rank+2, ..., rank so that the
         # ranks push to distinct destinations at any time (no incast).
-        mr = [m0, m1, m2, m3]
         sel = [(rank + 1 + i) % NUM_RANKS for i in range(NUM_RANKS)]
-        rot = [
-            mr[0] * Int32(sel[i] == 0)
-            + mr[1] * Int32(sel[i] == 1)
-            + mr[2] * Int32(sel[i] == 2)
-            + mr[3] * Int32(sel[i] == 3)
-            for i in range(NUM_RANKS)
-        ] + [Int32(0)] * (4 - NUM_RANKS)
-        e1 = rot[0]
-        e2 = e1 + rot[1]
-        e3 = e2 + rot[2]
-        total = e3 + rot[3]
+        rot = [_pick(mr, sel[i]) for i in range(NUM_RANKS)]
+        es = [rot[0]]
+        for q in cutlass.range_constexpr(1, NUM_RANKS):
+            es.append(es[-1] + rot[q])
+        total = es.pop()
         pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
         if cutlass.const_expr(self.chunked):
             self._combine_chunked(
@@ -1065,9 +1053,7 @@ class Combine:
                 local,
                 ep,
                 pb,
-                e1,
-                e2,
-                e3,
+                es,
                 total,
                 lo_e,
             )
@@ -1103,9 +1089,7 @@ class Combine:
         local,
         ep,
         pb,
-        e1,
-        e2,
-        e3,
+        es,
         total,
         lo_e,
     ):
@@ -1125,7 +1109,7 @@ class Combine:
                 j_end = total
             j = base
             while j < j_end:
-                si, t = _src_of(j, e1, e2, e3)
+                si, t = _src_of(j, es)
                 s = (rank + 1 + si) % NUM_RANKS
                 tok = Int64(s * cap + t)
                 raw = Int32(NO_EXPERT)
@@ -1323,12 +1307,7 @@ class Combine:
                 r = u - c * units
                 si = r // quads
                 s = (rank + 1 + si) % NUM_RANKS
-                ms = (
-                    mr[0] * Int32(s == 0)
-                    + mr[1] * Int32(s == 1)
-                    + mr[2] * Int32(s == 2)
-                    + mr[3] * Int32(s == 3)
-                )
+                ms = _pick(mr, s)
                 t0 = c * csz + (r - si * quads) * 4
                 t_end = cutlass.min(t0 + 4, ms)
                 t = t0
@@ -1485,17 +1464,22 @@ def _local_of(expert_id, lo_e):
 
 
 @cute.jit
-def _src_of(i, e1, e2, e3):
-    """Split a flat index over the four source slabs into (src, rem)."""
+def _pick(vals, q):
+    """``vals[q]`` for a dynamic index ``q`` into a short list."""
+    res = vals[0] * Int32(q == 0)
+    for k in cutlass.range_constexpr(1, len(vals)):
+        res = res + vals[k] * Int32(q == k)
+    return res
+
+
+@cute.jit
+def _src_of(i, es):
+    """Split a flat index over the source slabs (starts ``es`` of sources
+    1..NUM_RANKS-1) into (src, rem)."""
     s = Int32(0)
     base = Int32(0)
-    if i >= e1:
-        s = Int32(1)
-        base = e1
-    if i >= e2:
-        s = Int32(2)
-        base = e2
-    if i >= e3:
-        s = Int32(3)
-        base = e3
+    for q in cutlass.range_constexpr(NUM_RANKS - 1):
+        if i >= es[q]:
+            s = Int32(q + 1)
+            base = es[q]
     return s, i - base

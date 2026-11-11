@@ -11,9 +11,9 @@ TOPK = 10
 # Routing slots per token in the exchanged tables.
 SLOTS = TOPK
 NUM_EXPERTS = 512
-# EP size the kernels are built for; the combine and FC2 tables hold 4 sources.
+# EP size the kernels are built for; FC2 direct-write bases hold 8 sources.
 NUM_RANKS = int(os.environ.get("Q4MOE_NUM_RANKS", "4"))
-assert NUM_RANKS in (2, 4), NUM_RANKS
+assert NUM_RANKS in (2, 4, 8), NUM_RANKS
 LOCAL_EXPERTS = NUM_EXPERTS // NUM_RANKS
 GEMM_EXPERTS = LOCAL_EXPERTS
 SF_VEC = 16
@@ -227,13 +227,14 @@ class LocalLayout:
 
     @property
     def tkey(self) -> int:
-        # [cap] lowest-local-expert group per remote destination, 8 bits each
+        # [cap] int64: lowest-local-expert group per remote destination, 8 bits
+        # each
         return self.push_ctl + 384
 
     @property
     def seg_cnt(self) -> int:
         # [2][MAX_SEGS] rows per push segment, indexed by epoch parity
-        return self.tkey + _align(self.cap * 4, 128)
+        return self.tkey + _align(self.cap * 8, 128)
 
     @property
     def seg_cur(self) -> int:
