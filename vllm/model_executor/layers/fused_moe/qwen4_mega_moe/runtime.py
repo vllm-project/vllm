@@ -43,50 +43,32 @@ class GemmTactic:
 
 _OFF = 1 << 30
 
-# Best FlashInfer cute_dsl tactics per EP size (upper bound on tokens per
-# rank -> tactic).
-_GEMM_TACTICS: dict[int, tuple[tuple[int, GemmTactic], ...]] = {
-    4: (
-        (20, GemmTactic(128, 1, 128, 2)),
-        (1344, GemmTactic(128, 1, 256, 2, 2)),
-        (_OFF, GemmTactic(256, 1, 256, 2, 2)),
-    ),
-    2: (
-        (20, GemmTactic(128, 1, 128, 2)),
-        (1024, GemmTactic(128, 1, 256, 2, 2)),
-        (_OFF, GemmTactic(256, 1, 256, 2, 2)),
-    ),
-}
-GEMM_TACTICS = _GEMM_TACTICS[NUM_RANKS]
+# Best FlashInfer cute_dsl tactics on DEP2 and DEP4 (upper bound on tokens
+# per rank -> tactic).
+GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
+    (20, GemmTactic(128, 1, 128, 2)),
+    (1152, GemmTactic(128, 1, 256, 2, 2)),
+    (_OFF, GemmTactic(256, 1, 256, 2, 2)),
+)
 
-# Kernel variant switch points in tokens per rank per EP size; the Q4MOE_*
-# environment variables of the same names override them.
-_SWITCH_POINTS: dict[int, dict[str, int]] = {
-    4: {
-        "SMALL_DISPATCH": 704,
-        "SMALL_COMBINE": 48,
-        "TINY_SORT": 64,
-        "COMBINE_DYN_MIN": 640,
-        "DIRECT_MIN": 257,
-        "CHUNKED_MIN": 3328,
-        "ORDER_MIN": 12288,
-        "STREAM_MIN": 5120,
-    },
-    2: {
-        "SMALL_DISPATCH": 1344,
-        "SMALL_COMBINE": 48,
-        "TINY_SORT": 96,
-        "COMBINE_DYN_MIN": 1024,
-        "DIRECT_MIN": 257,
-        "CHUNKED_MIN": 3584,
-        "ORDER_MIN": _OFF,
-        "STREAM_MIN": _OFF,
-    },
+# Kernel variant switch points in tokens per rank; the Q4MOE_* environment
+# variables of the same names override them.
+_SWITCH_POINTS: dict[str, int] = {
+    "SMALL_DISPATCH": 1344,
+    "SMALL_COMBINE": 48,
+    "TINY_SORT": 96,
+    "COMBINE_DYN_MIN": 1024,
+    "DIRECT_MIN": 257,
+    "CHUNKED_MIN": 3456,
+    # The FC2 row-block order and the streaming dispatch only pay off with
+    # three peers.
+    "ORDER_MIN": 12288 if NUM_RANKS == 4 else _OFF,
+    "STREAM_MIN": 5120 if NUM_RANKS == 4 else _OFF,
 }
 
 
 def _switch_point(name: str) -> int:
-    return int(os.environ.get(f"Q4MOE_{name}", _SWITCH_POINTS[NUM_RANKS][name]))
+    return int(os.environ.get(f"Q4MOE_{name}", _SWITCH_POINTS[name]))
 
 
 def gemm_tactic(num_tokens: int) -> GemmTactic:
