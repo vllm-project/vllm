@@ -112,6 +112,7 @@ def fc1(
     push_args: tuple[int, int, int] = (0, 0, 0),
     prefetch_ids: torch.Tensor | None = None,
     evict_first_b: bool = False,
+    prefetch_first_tiles: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
 
@@ -157,6 +158,9 @@ def fc1(
             tile lists need not be): the B rows and scales of these experts
             are L2-prefetched before the grid dependency wait.
         evict_first_b: Load B and its scales with an L2 evict-first hint.
+        prefetch_first_tiles: L2-prefetch the B rows and scales of each CTA's
+            first this many persistent tiles before the grid dependency wait,
+            taking M-tile ``m`` as expert ``m`` (the tile lists are not read).
 
     Returns:
         ``(out, out_scale)``.
@@ -201,6 +205,7 @@ def fc1(
         None if pusher is None else pusher.key(),
         prefetch_ids is not None,
         evict_first_b,
+        prefetch_first_tiles,
     )
 
     ptrs = (
@@ -269,6 +274,7 @@ def fc1(
                 pusher=pusher,
                 prefetch_ids=prefetch_ids is not None,
                 evict_first_b=evict_first_b,
+                prefetch_first_tiles=prefetch_first_tiles,
             )
             compiled = cute.compile(
                 gemm.wrapper,

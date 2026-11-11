@@ -264,6 +264,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         pusher=None,
         prefetch_ids: bool = False,
         evict_first_b: bool = False,
+        prefetch_first_tiles: int = 0,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
         gather operation and FC1 activation fusion.
@@ -334,6 +335,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # B (weight) tiles are read once per call: load them evict-first so
         # they do not push the FC1 output out of L2 before FC2 reads it.
         self.evict_first_b = evict_first_b
+        # qwen4_mega_moe: the scheduler warps L2-prefetch the B rows (and
+        # block scales) of their first persistent tiles before the grid
+        # dependency wait, without reading the tile lists: M-tile m is taken
+        # as expert m (true while every expert has exactly one M-tile).
+        self.prefetch_first_tiles = prefetch_first_tiles
         # GEMM1 output is split into interleaved up/gate halves.
         self.out_n_factor = 2
         self.acc_dtype = cutlass.Float32
@@ -1184,6 +1190,29 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             if warp_idx == self.sched_warp_id:
                 with cute.arch.elect_one():
                     self._prefetch_routed_b(pf_ids, pf_pairs, pf_b, pf_sfb, mB_nkl)
+        if cutlass.const_expr(self.prefetch_first_tiles > 0):
+            if warp_idx == self.sched_warp_id:
+                pf_sched = utils.StaticPersistentTileScheduler.create(
+                    tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
+                )
+                pf_tile = pf_sched.initial_work_tile_info()
+                for w in cutlass.range_constexpr(self.prefetch_first_tiles):
+                    if cutlass.const_expr(w > 0):
+                        pf_sched.advance_to_next_work()
+                        pf_tile = pf_sched.get_current_work()
+                    pf_m = pf_tile.tile_idx[0] // cute.size(tiled_mma.thr_id.shape)
+                    if pf_tile.is_valid_tile and pf_m < cute.size(mB_nkl, mode=[2]):
+                        with cute.arch.elect_one():
+                            prefetch_b_tile(
+                                pf_b,
+                                pf_sfb,
+                                pf_m,
+                                pf_tile.tile_idx[1],
+                                self.mma_tiler[1],
+                                cute.size(mB_nkl, mode=[0]),
+                                cute.size(mB_nkl, mode=[1]),
+                                self.sf_vec_size,
+                            )
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
 

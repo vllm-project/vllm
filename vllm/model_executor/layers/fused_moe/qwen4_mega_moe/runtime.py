@@ -72,6 +72,11 @@ _SWITCH_POINTS: dict[str, int] = {
 
 
 TINY_SORT_RECV_TOKENS = 256
+# FC1's first-tile prefetch runs while DispatchSort sorts the received tokens
+# and takes M-tile m as local expert m. Below the first bound the sort is too
+# short to pay for it; above the second the experts get a second M-tile
+# (about 105 rows each on average) and the guess fails.
+FC1_PREFETCH_RECV_TOKENS = (256, 5376)
 
 
 def _switch_point(name: str) -> int:
@@ -219,6 +224,15 @@ class Qwen4MegaMoEWorkspace:
         self.fc2_waves_min_tokens = _switch_point("FC2_WAVES_MIN")
         self.fc2_waves_max_tokens = _switch_point("FC2_WAVES_MAX")
         self.fc2_prefetch_waves = 2
+        # From fc1_prefetch_min_tokens to fc1_prefetch_max_tokens, while
+        # DispatchSort triggers FC1 before sorting (PDL), FC1's CTAs
+        # L2-prefetch the weights of their first fc1_prefetch_tiles tiles
+        # during the sort.
+        self.fc1_prefetch_min_tokens, self.fc1_prefetch_max_tokens = (
+            int(os.environ.get(f"Q4MOE_FC1_PREFETCH_{k}", recv // NUM_RANKS))
+            for k, recv in zip(("MIN", "MAX"), FC1_PREFETCH_RECV_TOKENS)
+        )
+        self.fc1_prefetch_tiles = 2
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -267,6 +281,9 @@ class Qwen4MegaMoEWorkspace:
         if self.fc2_prefetch_max_tokens:
             bounds |= {self.fc2_prefetch_max_tokens, self.fc2_prefetch_max_tokens + 1}
             for b in (self.fc2_waves_min_tokens, self.fc2_waves_max_tokens):
+                bounds |= {max(b - 1, 1), b, b + 1}
+        if self.fc1_prefetch_min_tokens <= self.fc1_prefetch_max_tokens:
+            for b in (self.fc1_prefetch_min_tokens, self.fc1_prefetch_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
         return sorted({min(b, self.cap) for b in bounds})
 
@@ -349,6 +366,7 @@ class Qwen4MegaMoEWorkspace:
         stream_group: int = 0,
         pusher=None,
         evict_first: bool = False,
+        prefetch_tiles: int = 0,
     ) -> None:
         from .gemm import api as gemm_api
 
@@ -386,6 +404,7 @@ class Qwen4MegaMoEWorkspace:
                 self.lws.data_ptr() + self.ll.fc1_ctr,
             ),
             evict_first_b=evict_first,
+            prefetch_first_tiles=prefetch_tiles,
         )
 
     def _fc2(
@@ -478,7 +497,17 @@ class Qwen4MegaMoEWorkspace:
             s,
         )
         ef = hint <= self.evict_first_max_tokens
-        self._fc1(w, tac, sg, self._pusher(hint, sg, tac) if sg else None, ef)
+        fc1_pf = mode_d > 0 and (
+            self.fc1_prefetch_min_tokens <= hint <= self.fc1_prefetch_max_tokens
+        )
+        self._fc1(
+            w,
+            tac,
+            sg,
+            self._pusher(hint, sg, tac) if sg else None,
+            ef,
+            self.fc1_prefetch_tiles if fc1_pf else 0,
+        )
         self._fc2(w, tac, direct, ef, self._fc2_prefetch_waves(hint))
         comb(
             I64(output.data_ptr()),
