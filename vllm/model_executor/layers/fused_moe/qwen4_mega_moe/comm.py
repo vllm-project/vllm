@@ -62,6 +62,7 @@ class DispatchSort:
         direct_write_home_rank: bool = False,
         stream_group: int = 0,
         early_groups: int = 0,
+        early_trigger: bool = False,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -70,6 +71,10 @@ class DispatchSort:
         self.trace = trace
         self.pdl = pdl
         self.single_sort = single_sort
+        # With PDL: launch FC1 right after this kernel's own grid dependency
+        # wait instead of after the exchange, so FC1's weight prefetch
+        # overlaps the exchange too.
+        self.early_trigger = early_trigger
         # Rows with a single local expert: DispatchSort counts each row's local
         # pairs in rlocal, FC2 copies such rows straight to the home rank,
         # Combine skips them and clears rlocal.
@@ -166,6 +171,8 @@ class DispatchSort:
 
         if cutlass.const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.early_trigger):
+                cute.arch.griddepcontrol_launch_dependents()
         ep = ptx.ld_volatile_b32(lws + ll.epoch)
         self._stamp(lws, 0, 0)
         par = ep & 1
@@ -298,7 +305,7 @@ class DispatchSort:
             _wait_flags_or(local + sl.rout_flag, local + sl.disp_cnt, ep + 1)
         else:
             _wait_flags(local + sl.disp_cnt, ep + 1)
-        if cutlass.const_expr(self.pdl):
+        if cutlass.const_expr(self.pdl and not self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()
         self._stamp(lws, 0, 3)
 

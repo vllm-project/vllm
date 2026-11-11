@@ -68,6 +68,8 @@ _SWITCH_POINTS: dict[str, int] = {
     "FC2_PREFETCH_MAX": 2048,
     "FC2_WAVES_MIN": 24,
     "FC2_WAVES_MAX": 1024,
+    "EARLY_TRIGGER_MIN": 64,
+    "EARLY_TRIGGER_MAX": 256,
 }
 
 
@@ -233,6 +235,10 @@ class Qwen4MegaMoEWorkspace:
             for k, recv in zip(("MIN", "MAX"), FC1_PREFETCH_RECV_TOKENS)
         )
         self.fc1_prefetch_tiles = 2
+        # In this range, DispatchSort (with PDL) launches FC1 right after its
+        # own grid dependency wait instead of after the exchange.
+        self.early_trigger_min_tokens = _switch_point("EARLY_TRIGGER_MIN")
+        self.early_trigger_max_tokens = _switch_point("EARLY_TRIGGER_MAX")
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -285,6 +291,9 @@ class Qwen4MegaMoEWorkspace:
         if self.fc1_prefetch_min_tokens <= self.fc1_prefetch_max_tokens:
             for b in (self.fc1_prefetch_min_tokens, self.fc1_prefetch_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
+        if self.early_trigger_min_tokens <= self.early_trigger_max_tokens:
+            for b in (self.early_trigger_min_tokens, self.early_trigger_max_tokens):
+                bounds |= {max(b - 1, 1), b, b + 1}
         return sorted({min(b, self.cap) for b in bounds})
 
     def _kernels(
@@ -295,6 +304,7 @@ class Qwen4MegaMoEWorkspace:
         chunked: bool,
         stream_group: int = 0,
         combine_dyn: bool = False,
+        early_trigger: bool = False,
     ):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
@@ -303,7 +313,8 @@ class Qwen4MegaMoEWorkspace:
 
         z64, z32 = self._I64(0), self._I32(0)
         early = self.stream_early // stream_group if stream_group else 0
-        kd = (mode_d, direct, stream_group, early)
+        early_trigger = early_trigger and mode_d > 0
+        kd = (mode_d, direct, stream_group, early, early_trigger)
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
@@ -314,6 +325,7 @@ class Qwen4MegaMoEWorkspace:
                 direct_write_home_rank=direct,
                 stream_group=stream_group,
                 early_groups=early,
+                early_trigger=early_trigger,
             )
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -483,6 +495,7 @@ class Qwen4MegaMoEWorkspace:
             chunked,
             sg,
             self.dyn and hint >= self.combine_dyn_min_tokens,
+            self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens,
         )
         s = _stream()
         disp(
