@@ -393,21 +393,26 @@ The exception is the non-cryptographic `xxhash` and `xxhash_cbor` values of `--p
 PYTHONHASHSEED=<shared-value> vllm serve ...
 ```
 
-### Object Store (OBJ)
+### Object Store
 
-The object-store tier (`type: "obj"`) offloads blocks to an S3-compatible object store through the NIXL OBJ backend.
+Set `type: "obj"` to use the object-storage tier. The `backend` field selects the NIXL storage backend: `OBJ` (the default) for S3-compatible storage or `AZURE_BLOB` for Azure Blob Storage.
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `obj`. |
+| `backend` | no | `"OBJ"` | NIXL backend: `OBJ` for S3-compatible storage or `AZURE_BLOB` for Azure Blob Storage. |
 | `store_config` | yes | — | Object store connection parameters (see below). |
 | `prefix` | no | `""` | Key prefix prepended to all object keys. |
-| `io_threads` | no | `4` | Number of NIXL OBJ backend I/O threads. |
+| `io_threads` | no | `4` | Number of storage backend I/O threads. |
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
 
-`store_config` fields:
+Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
+
+#### S3-Compatible Storage
+
+`store_config` fields for the default `OBJ` backend:
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
@@ -431,7 +436,33 @@ For example, to enable the accelerated (S3-over-RDMA) object-store engine of a s
 
 `type` selects the vendor-specific accelerated engine registered in the NIXL OBJ plugin; which values are available depends on the installed NIXL release (`dell` is the engine shipped in NIXL 1.5.2). `accelerated` without a `type` initializes an accelerated client that still transfers over plain S3 on that release.
 
-Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
+#### Azure Blob Storage
+
+Set `backend: "AZURE_BLOB"`. The NIXL installation must include the
+`AZURE_BLOB` plugin. Its `store_config` fields are:
+
+| Key | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `container_name` | yes | — | Existing Azure Storage container. |
+| `account_url` | conditional | `""` | Account URL, e.g. `https://<account>.blob.core.windows.net`. Required unless `connection_string` is supplied. |
+| `connection_string` | conditional | `""` | Alternative connection configuration, primarily for local Azurite testing. Takes precedence over `account_url`. Treat this value as a secret. |
+| `ca_bundle` | no | `""` | Path to a custom TLS CA bundle. |
+
+For example, add this entry to `secondary_tiers`:
+
+```json
+{
+  "type": "obj",
+  "backend": "AZURE_BLOB",
+  "store_config": {
+    "account_url": "https://<account>.blob.core.windows.net",
+    "container_name": "kv-cache"
+  },
+  "prefix": "vllm"
+}
+```
+
+For more details, see the [NIXL Azure Blob documentation](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/azure_blob/README.md).
 
 ### P2P (Including P/D)
 
