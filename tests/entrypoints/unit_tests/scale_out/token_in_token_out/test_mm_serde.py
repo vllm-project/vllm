@@ -10,6 +10,8 @@ from pydantic import ValidationError
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import (
+    Mistral3Config,
+    PixtralVisionConfig,
     PreTrainedConfig,
     Qwen2_5_VLConfig,
     Qwen2VLConfig,
@@ -199,6 +201,89 @@ def test_qwen_derived_processor_keeps_its_own_feature_rules(tmp_path):
         metadata_only=True,
         allow_metadata_only=False,
     )
+
+
+@pytest.fixture(scope="module")
+def pixtral_processor(tmp_path_factory):
+    config = Mistral3Config(
+        architectures=["PixtralForConditionalGeneration"],
+        vision_config=PixtralVisionConfig(image_size=1024, patch_size=16),
+    )
+    return _build_processor(tmp_path_factory.mktemp("pixtral"), config)
+
+
+@pytest.mark.parametrize("metadata_override", [False, True])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (3, 1024, 1024),
+        (3, 16, 1024),
+        (3, 1040, 1040),
+        (3, 1040, 16),
+        (3, 16, 1040),
+        (3, 0, 16),
+        (3, 17, 16),
+        (1, 16, 16),
+        (3, 16),
+    ],
+)
+def test_pixtral_feature_geometry_rejected_before_engine_admission(
+    pixtral_processor, shape, metadata_override
+):
+    """Matching placeholders cannot make oversized Pixtral tensors valid."""
+    image = MultiModalKwargsItem(
+        {"images": MultiModalFieldElem(torch.zeros(shape), MultiModalBatchedField())}
+    )
+    features = MultiModalFeatures(
+        mm_hashes={"image": ["image"]},
+        mm_placeholders={
+            "image": [
+                PlaceholderRangeInfo(
+                    offset=0, length=max(1, shape[-2] // 16 * (shape[-1] // 16))
+                )
+            ]
+        },
+        kwargs_data={"image": [encode_mm_kwargs_item(image)]},
+    )
+    if metadata_override:
+        features.mm_metadata = features.kwargs_data
+        features.kwargs_data = {
+            "image": [
+                encode_mm_kwargs_item(
+                    MultiModalKwargsItem(
+                        {
+                            "images": MultiModalFieldElem(
+                                torch.zeros(3, 16, 16), MultiModalBatchedField()
+                            )
+                        }
+                    )
+                )
+            ]
+        }
+    (item,) = mm_kwargs_from_features(features)["image"]
+    assert item is not None
+    options = dict(
+        placeholder_length=features.mm_placeholders["image"][0].length,
+        metadata_only=False,
+        allow_metadata_only=False,
+    )
+    if shape in ((3, 1024, 1024), (3, 16, 1024)):
+        pixtral_processor.validate_preprocessed_item("image", item, **options)
+    else:
+        with pytest.raises(ValueError, match="Pixtral"):
+            pixtral_processor.validate_preprocessed_item("image", item, **options)
+
+
+def test_pixtral_metadata_only_requires_transfer(pixtral_processor):
+    item = MultiModalKwargsItem({})
+    options = dict(placeholder_length=1, metadata_only=True)
+    pixtral_processor.validate_preprocessed_item(
+        "image", item, **options, allow_metadata_only=True
+    )
+    with pytest.raises(ValueError, match="Pixtral"):
+        pixtral_processor.validate_preprocessed_item(
+            "image", item, **options, allow_metadata_only=False
+        )
 
 
 @pytest.mark.parametrize("modality", ["image", "video", "audio"])
