@@ -396,7 +396,6 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         AiterFlyDSLMxfp8LinearKernel,
         AiterTritonMxfp8LinearKernel,
         AiterMxfp4LinearKernel,
-        AiterW4A16LinearKernel,
     },
     "machete": {
         MacheteLinearKernel,
