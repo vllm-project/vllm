@@ -99,3 +99,50 @@ def test_kernel_config_hash_tracks_aiter_w4a16(monkeypatch):
         )
         hashes[enabled] = KernelConfig().compile_factors()
     assert hashes[True] != hashes[False]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@pytest.mark.parametrize("aiter_w4a16_enabled", [True, False])
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_auto_awq_rocm_selects_aiter_w4a16(
+    monkeypatch, aiter_w4a16_enabled, batch_invariant
+):
+    """On ROCm, asymmetric AWQ routes through AutoAWQMarlinLinearMethod
+    (unless VLLM_BATCH_INVARIANT is set), which selects AiterW4A16LinearKernel
+    on non-RDNA GPUs when AITER W4A16 is enabled."""
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization import auto_awq
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if batch_invariant else "0")
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "is_linear_w4a16_enabled",
+        classmethod(lambda cls: aiter_w4a16_enabled),
+    )
+    config = auto_awq.AutoAWQConfig(
+        weight_bits=4, group_size=128, zero_point=True, lm_head_quantized=False
+    )
+    layer = object.__new__(ReplicatedLinear)
+    layer.input_size = layer.input_size_per_partition = 1024
+    layer.output_size = layer.output_size_per_partition = 2048
+    method = config.get_quant_method(layer, "model.layers.0.mlp.down_proj")
+    expected_method = (
+        auto_awq.AutoAWQLinearMethod
+        if batch_invariant
+        else auto_awq.AutoAWQMarlinLinearMethod
+    )
+    assert type(method) is expected_method
+
+    if not batch_invariant:
+        mp_cfg = MPLinearLayerConfig(
+            full_weight_shape=(1024, 2048),
+            partition_weight_shape=(1024, 2048),
+            weight_type=config.quant_type,
+            act_type=torch.float16,
+            group_size=config.group_size,
+            zero_points=config.zero_point,
+        )
+        kernel_type = choose_mp_linear_kernel(mp_cfg)
+        assert kernel_type.__name__ == _expected_rocm_kernel(
+            config.quant_type, config.group_size
+        )
