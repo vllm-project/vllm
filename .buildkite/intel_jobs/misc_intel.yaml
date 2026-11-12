@@ -235,13 +235,17 @@ steps:
   source_file_dependencies:
     - vllm/
     - vllm/v1/kv_offload/
+    - vllm/v1/simple_kv_offload/
+    - vllm/utils/host_memory.py
     - tests/v1/kv_offload/
+    - tests/v1/simple_kv_offload/
     - tests/v1/kv_connector/unit/test_offloading_connector.py
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       pytest -v -s tests/v1/kv_offload &&
+      pytest -v -s tests/v1/simple_kv_offload &&
       pytest -v -s tests/v1/kv_connector/unit/test_offloading_connector.py'
   retry:
     automatic:
