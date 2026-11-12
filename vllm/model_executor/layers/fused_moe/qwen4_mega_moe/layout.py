@@ -111,8 +111,14 @@ class SymmLayout:
         return self.meta + 1024
 
     @property
-    def nbytes(self) -> int:
+    def rhist(self) -> int:
+        # [NUM_RANKS][LOCAL_EXPERTS]: the source rank's pairs per local expert
+        # here (DispatchSort with send_counts)
         return self.meta + 4096
+
+    @property
+    def nbytes(self) -> int:
+        return self.rhist + NUM_EXPERTS * 4
 
 
 @dataclass(frozen=True)
@@ -145,6 +151,11 @@ class LocalLayout:
     @property
     def ntiles(self) -> int:
         return 384
+
+    @property
+    def tables_ready(self) -> int:
+        # epoch + 1 once DispatchSort (send_counts) wrote the tile tables
+        return 448
 
     @property
     def counts(self) -> int:
@@ -250,5 +261,16 @@ class LocalLayout:
         )
 
     @property
+    def send_hist(self) -> int:
+        # [NUM_EXPERTS] this rank's pairs per expert (DispatchSort with
+        # send_counts; cleared by the warp that forwards them)
+        return _align(self.stage + self.cap * (X_BYTES + SF_BYTES), 128)
+
+    @property
+    def hist_arrive(self) -> int:
+        # DispatchSort CTAs whose pairs are in send_hist
+        return self.send_hist + NUM_EXPERTS * 4
+
+    @property
     def nbytes(self) -> int:
-        return self.stage + self.cap * (X_BYTES + SF_BYTES)
+        return self.hist_arrive + 128

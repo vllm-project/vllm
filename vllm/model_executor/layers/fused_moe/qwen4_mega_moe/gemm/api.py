@@ -121,6 +121,7 @@ def fc1(
     sfa_ahead: int = 3,
     mcast_tiles: int = 0,
     early_acc_release: bool = False,
+    prefetch_tables: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
 
@@ -186,6 +187,10 @@ def fc1(
         early_acc_release: With N-tile 256 the epilogue frees the overlapped
             accumulator after the first subtile pair it reads (on every
             other tile that is earlier than after column pair 0).
+        prefetch_tables: ``(flag, epoch)`` addresses: ``prefetch_first_tiles``
+            first waits until the int32 flag reaches the epoch word + 1 (the
+            preceding kernel stores it once the tile lists are complete) and
+            then prefetches the listed experts' tiles.
 
     Returns:
         ``(out, out_scale)``.
@@ -236,6 +241,7 @@ def fc1(
         sfa_ahead,
         mcast_tiles,
         early_acc_release,
+        prefetch_tables is not None,
     )
     if mcast_tiles and (
         permuted_m % (128 * mcast_tiles)
@@ -273,6 +279,7 @@ def fc1(
         n,
         k,
         num_experts,
+        *(cutlass.Int64(x) for x in (prefetch_tables or (0, 0))),
         *(cutlass.Int64(x) for x in stream_wait),
         cutlass.Int64(push_args[0]),
         cutlass.Int32(push_args[1]),
@@ -330,6 +337,7 @@ def fc1(
                 sfa_ahead=sfa_ahead,
                 mcast_tiles=mcast_tiles,
                 early_acc_release=early_acc_release,
+                prefetch_tables=prefetch_tables is not None,
             )
             compiled = cute.compile(
                 gemm.wrapper,

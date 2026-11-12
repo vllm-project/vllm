@@ -78,6 +78,9 @@ _SWITCH_POINTS: dict[str, int] = {
     "FC1_PAIR_MIN": 1536,
     "FC2_ASTAT_MIN": _FC2_ASTAT[0],
     "FC2_ASTAT_MAX": _FC2_ASTAT[1],
+    "SEND_COUNTS_MIN": 1,
+    "SEND_COUNTS_MAX": _OFF,
+    "DISPATCH_PDL_MAX": _OFF,
 }
 
 
@@ -275,6 +278,18 @@ class Qwen4MegaMoEWorkspace:
         self.fc2_astat_max_tokens = _switch_point("FC2_ASTAT_MAX")
         self.fc2_astat_evict = 3
         self.fc2_astat_red_warps = 4
+        # In this range (without the 1-CTA sort, the early trigger and the
+        # streaming dispatch), the sources send their pairs per expert with
+        # the exchange, so DispatchSort writes the tile tables before it scans
+        # the routing (no grid barrier), and FC1's first-tile prefetch waits
+        # for them and takes the real experts instead of guessing:
+        # fc1_exact_tiles 128-column tiles' worth of weights per CTA. Up to
+        # dispatch_pdl_max_tokens the 148-CTA DispatchSort also uses PDL, so
+        # that prefetch overlaps its sort too.
+        self.send_counts_min_tokens = _switch_point("SEND_COUNTS_MIN")
+        self.send_counts_max_tokens = _switch_point("SEND_COUNTS_MAX")
+        self.fc1_exact_tiles = 2
+        self.dispatch_pdl_max_tokens = _switch_point("DISPATCH_PDL_MAX")
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -330,6 +345,13 @@ class Qwen4MegaMoEWorkspace:
         if self.early_trigger_min_tokens <= self.early_trigger_max_tokens:
             for b in (self.early_trigger_min_tokens, self.early_trigger_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
+        for b in (
+            self.tiny_sort_tokens,
+            self.send_counts_min_tokens,
+            self.send_counts_max_tokens,
+            self.dispatch_pdl_max_tokens,
+        ):
+            bounds |= {max(b - 1, 1), b, b + 1}
         bounds |= {
             self.fc1_early_acc_min_tokens,
             self.fc1_pair_min_tokens,
@@ -349,6 +371,8 @@ class Qwen4MegaMoEWorkspace:
         combine_dyn: bool = False,
         early_trigger: bool = False,
         pair_order: bool = False,
+        send_counts: bool = False,
+        pdl: bool = False,
     ):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
@@ -358,19 +382,30 @@ class Qwen4MegaMoEWorkspace:
         z64, z32 = self._I64(0), self._I32(0)
         early = self.stream_early // stream_group if stream_group else 0
         early_trigger = early_trigger and mode_d > 0
-        kd = (mode_d, direct, stream_group, early, early_trigger, pair_order)
+        pdl = pdl or mode_d > 0
+        kd = (
+            mode_d,
+            direct,
+            stream_group,
+            early,
+            early_trigger,
+            pair_order,
+            send_counts,
+            pdl,
+        )
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
                 self._small_ctas if mode_d else self._big_ctas[0],
                 trace=self._trace,
-                pdl=mode_d > 0,
+                pdl=pdl,
                 single_sort=mode_d == 2,
                 direct_write_home_rank=direct,
                 stream_group=stream_group,
                 early_groups=early,
                 early_trigger=early_trigger,
                 pair_order=pair_order,
+                send_counts=send_counts,
             )
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -427,6 +462,7 @@ class Qwen4MegaMoEWorkspace:
         early_acc_release: bool = False,
         pair: bool = False,
         sfa_warp: bool = False,
+        prefetch_tables: bool = False,
     ) -> None:
         from .gemm import api as gemm_api
 
@@ -468,6 +504,14 @@ class Qwen4MegaMoEWorkspace:
             early_acc_release=early_acc_release,
             mcast_tiles=2 if pair else 0,
             sfa_warp=sfa_warp,
+            prefetch_tables=(
+                (
+                    self.lws.data_ptr() + self.ll.tables_ready,
+                    self.lws.data_ptr() + self.ll.epoch,
+                )
+                if prefetch_tables
+                else None
+            ),
         )
 
     def _fc2(
@@ -551,6 +595,16 @@ class Qwen4MegaMoEWorkspace:
         chunked = self.chunked and hint >= self.chunked_min_tokens
         sg = self.stream_group if mode_d == 0 and hint >= self.stream_min_tokens else 0
         pair = sg == 0 and hint >= self.fc1_pair_min_tokens
+        early = self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens
+        # With the early trigger FC1's guessed prefetch already overlaps the
+        # exchange, and the new sort does not pay without the exact one.
+        send = (
+            mode_d != 2
+            and sg == 0
+            and not early
+            and self.send_counts_min_tokens <= hint <= self.send_counts_max_tokens
+        )
+        pdl = mode_d > 0 or (send and hint <= self.dispatch_pdl_max_tokens)
         disp, comb = self._kernels(
             mode_d,
             hint <= self.small_combine_tokens,
@@ -558,8 +612,10 @@ class Qwen4MegaMoEWorkspace:
             chunked,
             sg,
             self.dyn and hint >= self.combine_dyn_min_tokens,
-            self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens,
+            early,
             pair and bool(self.fc1_pair_order),
+            send,
+            pdl,
         )
         s = _stream()
         disp(
@@ -574,19 +630,25 @@ class Qwen4MegaMoEWorkspace:
             s,
         )
         ef = hint <= self.evict_first_max_tokens
-        fc1_pf = mode_d > 0 and (
+        exact = send and pdl and hint >= self.fc1_prefetch_min_tokens
+        fc1_pf = 0
+        if exact:
+            fc1_pf = max(self.fc1_exact_tiles * 128 // tac.fc1_tile_n, 1)
+        elif mode_d > 0 and (
             self.fc1_prefetch_min_tokens <= hint <= self.fc1_prefetch_max_tokens
-        )
+        ):
+            fc1_pf = self.fc1_prefetch_tiles
         self._fc1(
             w,
             tac,
             sg,
             self._pusher(hint, sg, tac) if sg else None,
             ef,
-            self.fc1_prefetch_tiles if fc1_pf else 0,
+            fc1_pf,
             tac.fc1_tile_n == 256 and hint >= self.fc1_early_acc_min_tokens,
             pair,
             sg == 0 and hint >= self.fc1_sfa_warp_min_tokens,
+            exact,
         )
         self._fc2(
             w,

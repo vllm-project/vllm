@@ -25,6 +25,7 @@ from .layout import (
     MAX_CHUNKS,
     MAX_GROUPS,
     MAX_SEGS,
+    NUM_EXPERTS,
     NUM_RANKS,
     ROW_BYTES,
     SF_BYTES,
@@ -64,6 +65,7 @@ class DispatchSort:
         early_groups: int = 0,
         early_trigger: bool = False,
         pair_order: bool = False,
+        send_counts: bool = False,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -72,6 +74,15 @@ class DispatchSort:
         self.trace = trace
         self.pdl = pdl
         self.single_sort = single_sort
+        # An extra warp per CTA counts its share of this rank's pairs per
+        # expert while the others push (into send_hist); the last one forwards
+        # each rank its slice (rhist) before the signal. The tile tables are
+        # then written right after the exchange, before the routing is
+        # scanned, the expert segments need no grid barrier, and tables_ready
+        # tells FC1 when its first tiles' experts are known. Every rank must
+        # run this variant (the hint is EP-wide).
+        self.send_counts = send_counts
+        assert not send_counts or not (single_sort or stream_group)
         # The local experts with an even tile count come first in the tile
         # list, so FC1's tile pairs (2i, 2i + 1) span two experts only at
         # odd-expert seams.
@@ -101,7 +112,7 @@ class DispatchSort:
         )
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
-        self.threads = warps * 32
+        self.threads = (warps + int(send_counts)) * 32
 
     @cute.jit
     def _stamp(self, lws, kernel_id: int, slot: int):
@@ -129,6 +140,8 @@ class DispatchSort:
     ):
         smem = self.warps * self.slots * SLOT_BYTES + 8 * SORT_EXPERTS * 4 + 256
         smem += 2 * MAX_SEGS * 4 + 16
+        if cutlass.const_expr(self.send_counts):
+            smem += NUM_EXPERTS * 4 + 16
         self.kernel(hs, ids, w, m, gs_ptr, peers, rank, lws).launch(
             grid=[self.num_ctas, 1, 1],
             block=[self.threads, 1, 1],
@@ -173,6 +186,9 @@ class DispatchSort:
         s_misc = s_sort + 8 * SORT_EXPERTS * 4
         s_seg = alloc.allocate_array(Int32, 2 * MAX_SEGS, byte_alignment=16).toint()
         s_sstart = s_seg + MAX_SEGS * 4
+        s_send = s_seg
+        if cutlass.const_expr(self.send_counts):
+            s_send = alloc.allocate_array(Int32, NUM_EXPERTS, byte_alignment=16).toint()
 
         if cutlass.const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
@@ -201,6 +217,10 @@ class DispatchSort:
         pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
         slot = Int32(0)
         t = bidx * self.warps + warp
+        if cutlass.const_expr(self.send_counts):
+            if warp == self.warps:
+                self._send_counts(ids, m, lws, pb, rank, s_send)
+                t = m
         while t < m:
             my_id = Int32(-1)
             my_w = Int32(0)
@@ -335,26 +355,11 @@ class DispatchSort:
         lo_e = rank * LOCAL_EXPERTS
 
         T = self.threads
-        i = lo + tidx
-        while i < hi:
-            raw = [self._raw_id(i + u * T, hi, es, local) for u in range(4)]
-            les = [_local_of(x, lo_e) for x in raw]
-            for u in cutlass.range_constexpr(4):
-                if les[u] >= 0:
-                    ptx.atom_add_shared(s_hist + les[u] * 4, 1)
-            i += 4 * T
-        cute.arch.barrier()
-        self._stamp(lws, 0, 4)
         counts = lws + ll.counts + par * SORT_EXPERTS * 4
-        if cutlass.const_expr(not self.single_sort):
-            if tidx < SORT_EXPERTS:
-                h = ptx.lds_b32(s_hist + tidx * 4)
-                b0 = Int32(0)
-                if h > 0:
-                    b0 = ptx.atom_add_gpu(counts + tidx * 4, h)
-                ptx.sts_b32(s_base + tidx * 4, b0)
-            cute.arch.barrier()
-            _grid_barrier(lws + ll.gbar_cnt, lws + ll.gbar, G)
+        if cutlass.const_expr(not self.send_counts):
+            self._count_local(lws, lo, hi, es, local, lo_e, s_hist, s_base, counts)
+            if cutlass.const_expr(not self.single_sort):
+                _grid_barrier(lws + ll.gbar_cnt, lws + ll.gbar, G)
         self._stamp(lws, 0, 5)
 
         # per-expert padded starts (warp 0, 4 experts per lane)
@@ -364,6 +369,15 @@ class DispatchSort:
             for k in cutlass.range_constexpr(EPL):
                 if cutlass.const_expr(self.single_sort):
                     ck = ptx.lds_b32(s_hist + (lane * EPL + k) * 4)
+                elif cutlass.const_expr(self.send_counts):
+                    ck = Int32(0)
+                    if lane * EPL + k < LOCAL_EXPERTS:
+                        for q in cutlass.range_constexpr(NUM_RANKS):
+                            ck = ck + ptx.ld_volatile_b32(
+                                local
+                                + sl.rhist
+                                + (q * LOCAL_EXPERTS + lane * EPL + k) * 4
+                            )
                 else:
                     ck = ptx.ld_volatile_b32(counts + (lane * EPL + k) * 4)
                 c.append(ck)
@@ -427,6 +441,13 @@ class DispatchSort:
                 ptx.st_b32(lws + ll.seg_cnt + ((1 - par) * MAX_SEGS + i) * 4, 0)
                 ptx.st_b32(lws + ll.seg_cur + ((1 - par) * MAX_SEGS + i) * 4, 0)
                 i += self.threads
+            if cutlass.const_expr(self.send_counts):
+                cute.arch.barrier()
+                if tidx == 0:
+                    ptx.fence_acq_rel_gpu()
+                    ptx.st_relaxed_sys(lws + ll.tables_ready, ep + 1)
+        if cutlass.const_expr(self.send_counts):
+            self._count_local(lws, lo, hi, es, local, lo_e, s_hist, s_base, counts)
         if cutlass.const_expr(self.stream_group > 0):
             # FC1 still issues (predicated-off) scale loads for a tile's padding
             # rows from their perm entries; point them at a row that is already
@@ -464,6 +485,91 @@ class DispatchSort:
         if cutlass.const_expr(self.stream_group > 0):
             self._scatter_push_list(lws, m, par, s_sstart)
         self._stamp(lws, 0, 6)
+
+    @cute.jit
+    def _send_counts(self, ids, m, lws, pb, rank, s_send):
+        """Counting warp: this CTA's chunk of this rank's pairs per expert into
+        send_hist; the last CTA's counting warp forwards each rank its slice
+        into rhist[rank] there and clears send_hist."""
+        sl, ll = self.sl, self.ll
+        bidx, _, _ = cute.arch.block_idx()
+        lane = cute.arch.lane_idx()
+        G = self.num_ctas
+        i = lane
+        while i < NUM_EXPERTS:
+            ptx.sts_b32(s_send + i * 4, 0)
+            i += 32
+        cute.arch.sync_warp()
+        pairs = m * TOPK
+        chunk = (pairs + G - 1) // G
+        lo = bidx * chunk
+        hi = cutlass.min(lo + chunk, pairs)
+        i = lo + lane
+        while i < hi:
+            e = [self._id_at(ids, i + u * 32, hi) for u in range(4)]
+            for u in cutlass.range_constexpr(4):
+                if e[u] >= 0:
+                    ptx.atom_add_shared(s_send + e[u] * 4, 1)
+            i += 4 * 32
+        cute.arch.sync_warp()
+        i = lane
+        while i < NUM_EXPERTS:
+            h = ptx.lds_b32(s_send + i * 4)
+            if h > 0:
+                ptx.red_relaxed_gpu_add(lws + ll.send_hist + i * 4, h)
+            i += 32
+        cute.arch.sync_warp()
+        last = Int32(0)
+        if lane == 0:
+            old = ptx.atom_add_acq_rel_gpu(lws + ll.hist_arrive, 1)
+            last = Int32(old == G - 1)
+        last = cute.arch.shuffle_sync(last, 0)
+        cute.arch.sync_warp()
+        if last != 0:
+            vals = [
+                ptx.ld_volatile_b32(lws + ll.send_hist + (j * 32 + lane) * 4)
+                for j in range(NUM_EXPERTS // 32)
+            ]
+            for j in cutlass.range_constexpr(NUM_EXPERTS // 32):
+                d = j * 32 // LOCAL_EXPERTS
+                e = j * 32 - d * LOCAL_EXPERTS + lane
+                ptx.st_b32(lws + ll.send_hist + (j * 32 + lane) * 4, 0)
+                ptx.st_b32(pb[d] + sl.rhist + (rank * LOCAL_EXPERTS + e) * 4, vals[j])
+            cute.arch.sync_warp()
+            if lane == 0:
+                ptx.st_b32(lws + ll.hist_arrive, 0)
+
+    @cute.jit
+    def _id_at(self, ids, i, hi):
+        res = Int32(NO_EXPERT)
+        if i < hi:
+            res = ptx.ld_b32(ids + Int64(i) * 4)
+        return res
+
+    @cute.jit
+    def _count_local(self, lws, lo, hi, es, local, lo_e, s_hist, s_base, counts):
+        """This CTA's local pairs per expert in s_hist; unless sorting alone,
+        its base in each expert segment from the counts cursor in s_base."""
+        tidx, _, _ = cute.arch.thread_idx()
+        T = self.threads
+        i = lo + tidx
+        while i < hi:
+            raw = [self._raw_id(i + u * T, hi, es, local) for u in range(4)]
+            les = [_local_of(x, lo_e) for x in raw]
+            for u in cutlass.range_constexpr(4):
+                if les[u] >= 0:
+                    ptx.atom_add_shared(s_hist + les[u] * 4, 1)
+            i += 4 * T
+        cute.arch.barrier()
+        self._stamp(lws, 0, 4)
+        if cutlass.const_expr(not self.single_sort):
+            if tidx < SORT_EXPERTS:
+                h = ptx.lds_b32(s_hist + tidx * 4)
+                b0 = Int32(0)
+                if h > 0:
+                    b0 = ptx.atom_add_gpu(counts + tidx * 4, h)
+                ptx.sts_b32(s_base + tidx * 4, b0)
+            cute.arch.barrier()
 
     @cute.jit
     def _push_keys(self, lws, t, rank, dst_rank, my_id, lane, s_seg):

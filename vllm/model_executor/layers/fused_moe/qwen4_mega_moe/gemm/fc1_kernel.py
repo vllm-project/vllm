@@ -270,6 +270,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         sfa_ahead: int = 3,
         mcast_tiles: int = 0,
         early_acc_release: bool = False,
+        prefetch_tables: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
         gather operation and FC1 activation fusion.
@@ -345,6 +346,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # dependency wait, without reading the tile lists: M-tile m is taken
         # as expert m (true while every expert has exactly one M-tile).
         self.prefetch_first_tiles = prefetch_first_tiles
+        # With prefetch_first_tiles: first wait until the int32 at pf_flag
+        # reaches the epoch word at pf_epoch + 1 (the preceding kernel stores
+        # it once the tile lists are complete), then prefetch the listed
+        # experts.
+        self.prefetch_tables = prefetch_tables
         # qwen4_mega_moe: the epilogue warps zero ``zero_bytes`` from
         # ``zero_ptr`` (16 B aligned), each CTA its own slice, this many bytes
         # after every tile (the rest after the last one). 0 = off.
@@ -679,6 +685,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         token_id_mapping_tensor: cute.Tensor,
         num_non_exiting_tiles: cute.Tensor,
         alpha: cute.Tensor,
+        pf_flag: cutlass.Int64,
+        pf_epoch: cutlass.Int64,
         wait_flags: cutlass.Int64,
         wait_cnt: cutlass.Int64,
         wait_epoch: cutlass.Int64,
@@ -1040,6 +1048,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             token_id_mapping_tensor,
             num_non_exiting_tiles,
             alpha,
+            pf_flag,
+            pf_epoch,
             wait_flags,
             wait_cnt,
             wait_epoch,
@@ -1275,6 +1285,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         token_id_mapping_tensor: cute.Tensor,
         num_non_exiting_tiles: cute.Tensor,
         alpha: cute.Tensor,
+        pf_flag: cutlass.Int64,
+        pf_epoch: cutlass.Int64,
         wait_flags: cutlass.Int64,
         wait_cnt: cutlass.Int64,
         wait_epoch: cutlass.Int64,
@@ -1321,17 +1333,26 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
                 )
                 pf_tile = pf_sched.initial_work_tile_info()
+                pf_valid = cute.size(mB_nkl, mode=[2])
+                if cutlass.const_expr(self.prefetch_tables):
+                    pf_target = ptx.ld_volatile_b32(pf_epoch) + 1
+                    while ptx.ld_acquire_gpu(pf_flag) - pf_target < 0:
+                        pass
+                    pf_valid = num_non_exiting_tiles[0]
                 for w in cutlass.range_constexpr(self.prefetch_first_tiles):
                     if cutlass.const_expr(w > 0):
                         pf_sched.advance_to_next_work()
                         pf_tile = pf_sched.get_current_work()
                     pf_m = pf_tile.tile_idx[0] // cute.size(tiled_mma.thr_id.shape)
-                    if pf_tile.is_valid_tile and pf_m < cute.size(mB_nkl, mode=[2]):
+                    if pf_tile.is_valid_tile and pf_m < pf_valid:
+                        pf_e = pf_m
+                        if cutlass.const_expr(self.prefetch_tables):
+                            pf_e = tile_idx_to_expert_idx[pf_m]
                         with cute.arch.elect_one():
                             prefetch_b_tile(
                                 pf_b,
                                 pf_sfb,
-                                pf_m,
+                                pf_e,
                                 pf_tile.tile_idx[1],
                                 self.mma_tiler[1],
                                 cute.size(mB_nkl, mode=[0]),
@@ -3976,6 +3997,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         n: cutlass.Int64,
         k: cutlass.Int64,
         l: cutlass.Int64,  # noqa: E741
+        pf_flag: cutlass.Int64,
+        pf_epoch: cutlass.Int64,
         wait_flags: cutlass.Int64,
         wait_cnt: cutlass.Int64,
         wait_epoch: cutlass.Int64,
@@ -4067,6 +4090,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             token_id_mapping,
             num_non_exiting_tiles,
             alpha,
+            pf_flag,
+            pf_epoch,
             wait_flags,
             wait_cnt,
             wait_epoch,
