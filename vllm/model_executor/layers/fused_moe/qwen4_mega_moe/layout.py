@@ -123,7 +123,8 @@ class LocalLayout:
 
     @property
     def max_tiles(self) -> int:
-        return max_num_tiles(NUM_RANKS * self.cap)
+        # even: FC1's tile pairs write a row-less tile past an odd last one
+        return _align(max_num_tiles(NUM_RANKS * self.cap), 2)
 
     @property
     def max_perm(self) -> int:

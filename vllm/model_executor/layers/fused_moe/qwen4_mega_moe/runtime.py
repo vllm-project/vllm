@@ -71,6 +71,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "EARLY_TRIGGER_MIN": 64,
     "EARLY_TRIGGER_MAX": 256,
     "FC1_EARLY_ACC_MIN": 1,
+    "FC1_PAIR_MIN": 1536,
 }
 
 
@@ -243,6 +244,13 @@ class Qwen4MegaMoEWorkspace:
         # From this many tokens (FC1 N-tile 256), FC1's epilogue frees the
         # overlapped accumulator after the first subtile pair it reads.
         self.fc1_early_acc_min_tokens = _switch_point("FC1_EARLY_ACC_MIN")
+        # From this many tokens (without the streaming dispatch), FC1 runs on
+        # (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
+        # weight stages of same-expert pairs by TMA multicast; with
+        # fc1_pair_order DispatchSort lists the experts with an even tile
+        # count first.
+        self.fc1_pair_min_tokens = _switch_point("FC1_PAIR_MIN")
+        self.fc1_pair_order = 1
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -298,7 +306,7 @@ class Qwen4MegaMoEWorkspace:
         if self.early_trigger_min_tokens <= self.early_trigger_max_tokens:
             for b in (self.early_trigger_min_tokens, self.early_trigger_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
-        bounds.add(self.fc1_early_acc_min_tokens)
+        bounds |= {self.fc1_early_acc_min_tokens, self.fc1_pair_min_tokens}
         return sorted({min(b, self.cap) for b in bounds})
 
     def _kernels(
@@ -310,6 +318,7 @@ class Qwen4MegaMoEWorkspace:
         stream_group: int = 0,
         combine_dyn: bool = False,
         early_trigger: bool = False,
+        pair_order: bool = False,
     ):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
@@ -319,7 +328,7 @@ class Qwen4MegaMoEWorkspace:
         z64, z32 = self._I64(0), self._I32(0)
         early = self.stream_early // stream_group if stream_group else 0
         early_trigger = early_trigger and mode_d > 0
-        kd = (mode_d, direct, stream_group, early, early_trigger)
+        kd = (mode_d, direct, stream_group, early, early_trigger, pair_order)
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
@@ -331,6 +340,7 @@ class Qwen4MegaMoEWorkspace:
                 stream_group=stream_group,
                 early_groups=early,
                 early_trigger=early_trigger,
+                pair_order=pair_order,
             )
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -385,6 +395,7 @@ class Qwen4MegaMoEWorkspace:
         evict_first: bool = False,
         prefetch_tiles: int = 0,
         early_acc_release: bool = False,
+        pair: bool = False,
     ) -> None:
         from .gemm import api as gemm_api
 
@@ -412,7 +423,7 @@ class Qwen4MegaMoEWorkspace:
             global_scale=w.a2_gscale,
             topk=SLOTS,
             mma_tiler_mn=(TILE_M, tac.fc1_tile_n),
-            cluster_shape_mn=(1, tac.fc1_cluster_n),
+            cluster_shape_mn=(2, 1) if pair else (1, tac.fc1_cluster_n),
             stream_group=stream_group,
             stream_wait=wait,
             pusher=pusher,
@@ -424,6 +435,7 @@ class Qwen4MegaMoEWorkspace:
             evict_first_b=evict_first,
             prefetch_first_tiles=prefetch_tiles,
             early_acc_release=early_acc_release,
+            mcast_tiles=2 if pair else 0,
         )
 
     def _fc2(
@@ -495,6 +507,7 @@ class Qwen4MegaMoEWorkspace:
         direct = self.direct_write_home_rank and hint >= self.direct_min_tokens
         chunked = self.chunked and hint >= self.chunked_min_tokens
         sg = self.stream_group if mode_d == 0 and hint >= self.stream_min_tokens else 0
+        pair = sg == 0 and hint >= self.fc1_pair_min_tokens
         disp, comb = self._kernels(
             mode_d,
             hint <= self.small_combine_tokens,
@@ -503,6 +516,7 @@ class Qwen4MegaMoEWorkspace:
             sg,
             self.dyn and hint >= self.combine_dyn_min_tokens,
             self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens,
+            pair and bool(self.fc1_pair_order),
         )
         s = _stream()
         disp(
@@ -528,6 +542,7 @@ class Qwen4MegaMoEWorkspace:
             ef,
             self.fc1_prefetch_tiles if fc1_pf else 0,
             tac.fc1_tile_n == 256 and hint >= self.fc1_early_acc_min_tokens,
+            pair,
         )
         self._fc2(w, tac, direct, ef, self._fc2_prefetch_waves(hint))
         comb(

@@ -63,6 +63,7 @@ class DispatchSort:
         stream_group: int = 0,
         early_groups: int = 0,
         early_trigger: bool = False,
+        pair_order: bool = False,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -71,6 +72,10 @@ class DispatchSort:
         self.trace = trace
         self.pdl = pdl
         self.single_sort = single_sort
+        # The local experts with an even tile count come first in the tile
+        # list, so FC1's tile pairs (2i, 2i + 1) span two experts only at
+        # odd-expert seams.
+        self.pair_order = pair_order
         # With PDL: launch FC1 right after this kernel's own grid dependency
         # wait instead of after the exchange, so FC1's weight prefetch
         # overlaps the exchange too.
@@ -363,24 +368,42 @@ class DispatchSort:
                     ck = ptx.ld_volatile_b32(counts + (lane * EPL + k) * 4)
                 c.append(ck)
                 nt.append((ck + TILE_M - 1) // TILE_M)
-            s = nt[0]
-            for k in cutlass.range_constexpr(1, EPL):
-                s = s + nt[k]
-            incl = s
-            for off in cutlass.range_constexpr(5):
-                o = 1 << off
-                v = cute.arch.shuffle_sync(incl, lane - o)
-                if lane >= o:
-                    incl = incl + v
-            run = incl - s
-            for k in cutlass.range_constexpr(EPL):
-                e = lane * EPL + k
-                ptx.sts_b32(s_cnt + e * 4, c[k])
-                ptx.sts_b32(s_tstart + e * 4, run)
-                ptx.sts_b32(s_start + e * 4, run * TILE_M)
-                run = run + nt[k]
-            if lane == 31:
-                ptx.sts_b32(s_misc, incl)
+            if cutlass.const_expr(self.pair_order):
+                tot_e = Int32(0)
+                tot_o = Int32(0)
+                for k in cutlass.range_constexpr(EPL):
+                    odd = nt[k] % 2
+                    tot_o = tot_o + nt[k] * odd
+                    tot_e = tot_e + nt[k] * (1 - odd)
+                incl_e = _warp_incl_scan(lane, tot_e)
+                incl_o = _warp_incl_scan(lane, tot_o)
+                run_e = incl_e - tot_e
+                run_o = cute.arch.shuffle_sync(incl_e, 31) + incl_o - tot_o
+                for k in cutlass.range_constexpr(EPL):
+                    e = lane * EPL + k
+                    odd = nt[k] % 2
+                    run = run_e + odd * (run_o - run_e)
+                    ptx.sts_b32(s_cnt + e * 4, c[k])
+                    ptx.sts_b32(s_tstart + e * 4, run)
+                    ptx.sts_b32(s_start + e * 4, run * TILE_M)
+                    run_o = run_o + nt[k] * odd
+                    run_e = run_e + nt[k] * (1 - odd)
+                if lane == 31:
+                    ptx.sts_b32(s_misc, incl_e + incl_o)
+            else:
+                s = nt[0]
+                for k in cutlass.range_constexpr(1, EPL):
+                    s = s + nt[k]
+                incl = _warp_incl_scan(lane, s)
+                run = incl - s
+                for k in cutlass.range_constexpr(EPL):
+                    e = lane * EPL + k
+                    ptx.sts_b32(s_cnt + e * 4, c[k])
+                    ptx.sts_b32(s_tstart + e * 4, run)
+                    ptx.sts_b32(s_start + e * 4, run * TILE_M)
+                    run = run + nt[k]
+                if lane == 31:
+                    ptx.sts_b32(s_misc, incl)
         cute.arch.barrier()
 
         if bidx == 0:
@@ -1377,6 +1400,17 @@ def _grid_barrier(cnt, gen, G):
             while ptx.ld_acquire_gpu(gen) == g0:
                 pass
     cute.arch.barrier()
+
+
+@cute.jit
+def _warp_incl_scan(lane, v):
+    incl = v
+    for off in cutlass.range_constexpr(5):
+        o = 1 << off
+        sh = cute.arch.shuffle_sync(incl, lane - o)
+        if lane >= o:
+            incl = incl + sh
+    return incl
 
 
 @cute.jit
