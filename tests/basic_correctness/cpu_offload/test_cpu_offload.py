@@ -42,26 +42,47 @@ def test_cpu_offload(disable_pin_memory, disable_uva):
     )
 
 
-def test_cpu_offload_online_quantization():
+_PREFETCH_ARGS = [
+    "--offload-group-size", "1", "--offload-num-in-group", "1",
+    "--offload-prefetch-step", "1",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "offload_args", [["--cpu-offload-gb", "1"], _PREFETCH_ARGS], ids=["uva", "prefetch"]
+)
+def test_cpu_offload_online_quantization(offload_args):
     """Serving with online quantization and CPU offloading must not raise.
 
     Online quantization creates its weights on the meta device, which the
     offloader leaves for the online method to materialize: online-quantized
-    weights are not offloaded (see `test_uva_offloader_skips_meta_weights`).
+    weights are not offloaded (see `test_offloader_skips_meta_weights`).
     """
     compare_two_settings(
         model="hmellor/tiny-random-LlamaForCausalLM",
         arg1=["--quantization", "fp8_per_tensor"],
-        arg2=["--quantization", "fp8_per_tensor", "--cpu-offload-gb", "1"],
+        arg2=["--quantization", "fp8_per_tensor", *offload_args],
     )
 
 
-def test_uva_offloader_skips_meta_weights():
+@pytest.mark.parametrize(
+    "offloader",
+    [
+        lambda: UVAOffloader(cpu_offload_max_bytes=1 << 30),
+        lambda: PrefetchOffloader(group_size=1, num_in_group=1, prefetch_step=1),
+    ],
+    ids=["uva", "prefetch"],
+)
+def test_offloader_skips_meta_weights(offloader):
     """Weights online quantization will create are not offloaded."""
-    offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
+    offloader = offloader()
     layer = nn.Linear(8, 8, device="meta")
     offloader.wrap_modules(iter([layer]))
-    assert layer.weight.is_meta and offloader.cpu_offload_bytes == 0
+    assert layer.weight.is_meta
+    if isinstance(offloader, UVAOffloader):
+        assert offloader.cpu_offload_bytes == 0
+    else:
+        assert not offloader.module_offloaders
 
 
 @pytest.mark.parametrize(

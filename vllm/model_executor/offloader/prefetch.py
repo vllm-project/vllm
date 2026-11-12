@@ -198,16 +198,11 @@ class PrefetchOffloader(BaseOffloader):
             # Select layers to offload based on group pattern
             # Offload last num_in_group layers of each group_size
             if module_index % self.group_size >= self.group_size - self.num_in_group:
-                if self.offload_params:
-                    whitelist = [
-                        name
-                        for name, _ in module.named_parameters()
-                        if any(
-                            f".{p}." in f".{prefix}{name}." for p in self.offload_params
-                        )
-                    ]
-                else:
-                    whitelist = [name for name, _ in module.named_parameters()]
+                whitelist = [
+                    name
+                    for name, p in module.named_parameters()
+                    if self.should_offload(f"{prefix}{name}", p)
+                ]
 
                 if not whitelist:
                     continue  # skip layers with no matching params
@@ -407,7 +402,8 @@ class _ModuleOffloader:
     ):
         self.mode = mode
         self.module = module
-        self.device = next(module.parameters()).device
+        # Not the first parameter: online quantization leaves some on meta.
+        self.device = module.get_parameter(whitelist_param_names[0]).device
         self.copy_stream = copy_stream
         self.layer_idx = layer_idx
         self.offloaded_bytes = 0

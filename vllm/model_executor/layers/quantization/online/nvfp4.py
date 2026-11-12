@@ -267,8 +267,8 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         # UVA offloading of the experts means device memory is short: stage the
         # full-precision experts on the CPU and quantize one at a time on the
         # device.
-        # TODO: move this decision to OnlineMoEMethodBase.create_weights, for
-        # the other online MoE methods, once their quantizers take CPU input.
+        # TODO(#67290): quantize experts one at a time during loading for all
+        # online MoE methods, which makes this staging unnecessary.
         offloader = get_offloader()
         if (
             self.requantization_source is None

@@ -46,7 +46,7 @@ class UVAOffloader(BaseOffloader):
     ):
         self.cpu_offload_max_bytes = cpu_offload_max_bytes
         self.cpu_offload_bytes = 0
-        self.cpu_offload_params = cpu_offload_params or set()
+        self.offload_params = cpu_offload_params or set()
 
         self.pin_memory = should_pin_memory()
         self.uva_offloading = (
@@ -70,14 +70,6 @@ class UVAOffloader(BaseOffloader):
                 format_gib(self.cpu_offload_bytes),
             )
         return modules
-
-    def targets(self, param_name: str) -> bool:
-        """Whether `cpu_offload_params` selects the parameter `param_name`."""
-        # Dots match full segments only: "experts.w2_weight" matches
-        # "mlp.experts.w2_weight" but not "mlp.experts.w2_weight_scale".
-        return not self.cpu_offload_params or any(
-            f".{param}." in f".{param_name}." for param in self.cpu_offload_params
-        )
 
     def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
         """Offload module parameters to CPU using UVA if budget allows."""
@@ -106,16 +98,7 @@ class UVAOffloader(BaseOffloader):
             # memory), so the marker is the only way to recognize those.
             if p.device.type == "cpu" or getattr(p, "_vllm_is_uva_offloaded", False):
                 continue
-            if not self.targets(f"{prefix}{name}"):
-                continue
-            # Online quantization creates meta weights and replaces them after
-            # loading; they have no data to offload.
-            # TODO: offload the quantized weights once they exist.
-            if p.is_meta:
-                logger.warning_once(
-                    "CPU offloading skips weights that online quantization "
-                    "creates at load time: they stay in GPU memory."
-                )
+            if not self.should_offload(f"{prefix}{name}", p):
                 continue
 
             cpu_data = p.data.to(device="cpu")
