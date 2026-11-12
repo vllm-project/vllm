@@ -19,7 +19,7 @@ from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.serial_utils import tensor2base64
 from vllm.utils.sparse_utils import load_torch_payload
 
-from .base import MediaDecodedBudget, MediaIO
+from .base import MediaDecodedBudget, MediaDecodedSizeExceededError, MediaIO
 
 logger = init_logger(__name__)
 
@@ -660,7 +660,7 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
                 if (
                     max_audio_decode_bytes is None or reserved < max_audio_decode_bytes
                 ) and "VLLM_MAX_AUDIO_DECODE_BYTES" in str(exc):
-                    raise ValueError(
+                    raise MediaDecodedSizeExceededError(
                         "Request decoded media exceeds "
                         "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES."
                     ) from exc
