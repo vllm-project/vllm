@@ -540,6 +540,7 @@ def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:
     worker._handshake_initiation_executor = ThreadPoolExecutor(1)
     worker._handshake_futures = {}
     worker._eager_handshaked_engines = set()
+    worker._handshake_cooldowns = {}
     worker._remote_agents = {}
     worker.remote_moriio_metadata = {}
     worker.write_ready_flags = {}
