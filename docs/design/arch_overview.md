@@ -145,13 +145,23 @@ single loop handles chunked prefill, prefix caching and speculative decoding.
 
 ### Scheduling Policies
 
-Two policies are supported via `--scheduling-policy`:
+Policies are selected via `--scheduling-policy`:
 
 - **FCFS** (default): requests are scheduled first-come, first-served. When
     the KV cache is exhausted, the last-admitted running request is preempted.
 - **Priority**: requests carry an integer `priority` field. When the KV cache
     is exhausted, the running request with the lowest priority (highest
     `priority` value, then latest arrival time) is preempted.
+- **shortest-prefill-first** (experimental, opt-in): with a
+    `SimpleCPUOffloadConnector`, estimate the uncached tokens in ready waiting
+    requests from GPU and CPU prefix hits, then order each waiting queue by
+    that estimate and arrival time. Estimates do not pin blocks or update LRU;
+    admission performs the authoritative lookup again. KV-holding requests
+    retain precedence over the ordinary waiting queue. Running long prefills
+    reserve page-aligned token budget for shorter waiting work when admission
+    slots exist; a lone long prefill keeps the full budget. There is no fixed
+    4096-token cap and no starvation bound. Other external stores are not
+    supported by this experimental policy. FCFS remains the default.
 
 ### Preemption
 
