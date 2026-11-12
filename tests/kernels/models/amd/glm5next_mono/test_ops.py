@@ -35,6 +35,12 @@ M_KDA = (2, 4) if GFX942 else M_LAYER
 M_DSA_TP2 = (2, 4)
 M_DSA = (2, 4) if GFX942 else M_LAYER
 
+
+def _m_verify(tpr: int) -> tuple[int, ...]:
+    """Widths of an MTP verify step: 1, 2 or 4 requests of `tpr` tokens, up to 8."""
+    return tuple(r * tpr for r in (1, 2, 4) if r * tpr <= 8)
+
+
 # Bounds, relative L2 to fp64 on the stage's own input. One bf16 rounding of a
 # tensor is ~1.6e-3 of it, so a bf16 stage that rounds a few times sits at a few
 # 1e-3: `ref` is 1e-2 unless noted. `vllm` is the most the
@@ -59,6 +65,10 @@ KDA_TOL = {
     "KDA output": Bound(1e-2, 1.1),
     "conv state": Bound(1e-2, 1.1),
     "recurrent state": Bound(1e-2, 1.1),
+    # an MTP verify step, against vLLM's spec-decode ops (no fp64 model of it)
+    "KDA output vs vLLM": Bound(2e-2),
+    "conv state vs vLLM": Bound(1e-2),
+    "recurrent state vs vLLM": Bound(1e-3),
     **FFN_TOL,
 }
 KDA_STEPS = (64, 1024)
@@ -94,8 +104,8 @@ DSA_TOL = {
 MOE_TOL = {**FFN_TOL, "MoE": Bound(1e-1, 1.1 if GFX942 else 1.25)}
 
 
-def _ready(tp: int) -> None:
-    if GFX942 and tp == 2:
+def _ready(tp: int, tpr: int = 1) -> None:
+    if GFX942 and (tp == 2 or tpr > 1):
         pytest.skip("not built for gfx942")
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
@@ -156,25 +166,34 @@ def test_sparse_attention_selects_through_tied_scores(
 
 
 @pytest.mark.parametrize(
-    "tp, dim_first, saturate",
+    "tp, dim_first, saturate, tpr",
     [
-        (2, False, False),
-        (4, False, False),
-        (4, True, False),
-        (8, False, False),
-        (4, False, True),
+        (2, False, False, 1),
+        (4, False, False, 1),
+        (4, True, False, 1),
+        (8, False, False, 1),
+        (4, False, True, 1),
+        (4, False, False, 2),
+        (4, True, False, 4),
+        (8, False, False, 6),
     ],
 )
 def test_kda_layer_vs_fp64(
-    monkeypatch: pytest.MonkeyPatch, tp: int, dim_first: bool, saturate: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tp: int,
+    dim_first: bool,
+    saturate: bool,
+    tpr: int,
 ):
     """The whole KDA layer (attention-side mHC, in-projection, gates, short conv,
     gated delta rule, gated RMSNorm, both state updates, o_proj TP reduce) and
     the FFN half against fp64 and vLLM's ops (`KDA_TOL`), the conv state
-    `dim_first` or width-first, `saturate`: gates far past the sigmoid's range."""
-    _ready(tp)
-    widths = M_KDA
-    check = _ffn._worker(_kda._check, dim_first, saturate, widths, KDA_TOL)
+    `dim_first` or width-first, `saturate`: gates far past the sigmoid's range.
+    `tpr` > 1: an MTP verify step, `tpr` tokens a request, its short conv, delta
+    rule, gated RMSNorm and states against vLLM's spec-decode ops."""
+    _ready(tp, tpr)
+    widths = M_KDA if tpr == 1 else _m_verify(tpr)
+    check = _ffn._worker(_kda._check, dim_first, saturate, tpr, widths, KDA_TOL)
     multi_process_parallel(monkeypatch, tp, 1, check)
 
 
@@ -185,33 +204,40 @@ def test_kda_state_over_many_steps(monkeypatch: pytest.MonkeyPatch):
     multi_process_parallel(monkeypatch, 4, 1, check)
 
 
-# gfx942 serves bf16 projections and a bf16 KV cache
+# gfx942 serves bf16 projections and a bf16 KV cache, and no verify steps
 DSA_CASES = (
-    [(4, "bf16", False), (8, "bf16", False)]
+    [(4, "bf16", 1, False), (8, "bf16", 1, False)]
     if GFX942
     else [
-        (2, "mixed", False),
-        (4, "fp8", False),
-        (4, "bf16", False),
-        (8, "mixed", False),
-        (4, "mixed", True),
-        (8, "mixed", True),
+        (2, "mixed", 1, False),
+        (4, "fp8", 1, False),
+        (4, "bf16", 1, False),
+        (8, "mixed", 1, False),
+        (4, "mixed", 1, True),
+        (8, "mixed", 1, True),
+        (4, "fp8", 2, False),
+        (4, "mixed", 4, False),
+        (8, "mixed", 6, False),
+        (8, "mixed", 6, True),
     ]
 )
 
 
-@pytest.mark.parametrize("tp, fmt, kv_fp8", DSA_CASES)
+@pytest.mark.parametrize("tp, fmt, tpr, kv_fp8", DSA_CASES)
 def test_dsa_layer_vs_fp64(
-    monkeypatch: pytest.MonkeyPatch, tp: int, fmt: str, kv_fp8: bool
+    monkeypatch: pytest.MonkeyPatch, tp: int, fmt: str, tpr: int, kv_fp8: bool
 ):
     """The whole sparse-attention layer (projections, norms, MLA and kpool index
     caches, index query, pool scores, top-512 selection, sparse attention, o_proj
     TP reduce) and the FFN half against fp64 (`DSA_TOL`; kpool and the FWHT index
     query against vLLM's kernels), weights `fmt`, `kv_fp8`: an e4m3 MLA cache as
-    `--kv-cache-dtype fp8_e4m3` gives. The selection is checked exactly."""
+    `--kv-cache-dtype fp8_e4m3` gives. The selection is checked exactly. `tpr` >
+    1: an MTP verify step, `tpr` tokens a request."""
     _ready(tp)
     widths = M_DSA_TP2 if tp == 2 else M_DSA
-    check = _ffn._worker(_dsa._check, _dsa.FORMATS[fmt], kv_fp8, widths, DSA_TOL)
+    if tpr > 1:
+        widths = _m_verify(tpr)
+    check = _ffn._worker(_dsa._check, _dsa.FORMATS[fmt], tpr, kv_fp8, widths, DSA_TOL)
     multi_process_parallel(monkeypatch, tp, 1, check)
 
 
@@ -219,7 +245,7 @@ def test_dsa_layer_long_rows(monkeypatch: pytest.MonkeyPatch):
     """As above at histories of 128k tokens (no tail, a 1-token tail) and 200k."""
     _ready(4)
     fmt = _dsa.FORMATS["bf16" if GFX942 else "mixed"]
-    check = _ffn._worker(_dsa._check, fmt, False, M_DSA, DSA_TOL, _dsa.LONG_LENS)
+    check = _ffn._worker(_dsa._check, fmt, 1, False, M_DSA, DSA_TOL, _dsa.LONG_LENS)
     multi_process_parallel(monkeypatch, 4, 1, check)
 
 

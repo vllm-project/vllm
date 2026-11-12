@@ -210,6 +210,15 @@ def test_decode_config_takes_the_archs_widths(monkeypatch, name):
     assert (cfg.widths, cfg.tokens) == (arch.widths, arch.tokens)
 
 
+@pytest.mark.parametrize("name", ARCHS)
+def test_mtp_per_arch(monkeypatch, name):
+    """gfx950 runs MTP as verify steps; gfx942 builds none and refuses MTP."""
+    _on(monkeypatch, name)
+    mtp = SimpleNamespace(method="mtp", num_speculative_tokens=5)
+    reasons = _reasons(kit.make_vllm_config(speculative_config=mtp))
+    assert reasons == ([] if name == "gfx950" else ["MTP verify steps on gfx942"])
+
+
 def test_fp8_max_is_the_archs_fp8_format():
     assert spec.ARCHS["gfx950"].fp8_max == torch.finfo(torch.float8_e4m3fn).max
     assert spec.ARCHS["gfx942"].fp8_max == torch.finfo(torch.float8_e4m3fnuz).max
@@ -527,3 +536,27 @@ def test_fault_spec_needs_a_stall():
     assert abi.FaultSpec(1, 5, 2000).us == 2000
     with pytest.raises(ValueError, match="us > 0"):
         abi.FaultSpec(0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "tokens, max_query_len, runs",
+    [
+        (8, 4, True),  # two requests, each its token and three drafts
+        (4, 4, True),
+        (6, 4, False),  # not whole requests
+        (8, 5, False),  # a query longer than a request's rows
+    ],
+)
+def test_verify_steps_route_by_whole_requests(tokens, max_query_len, runs):
+    from vllm.models.glm5next.amd.specialized_decode.runtime import routing
+
+    cfg = spec.DecodeConfig(
+        tp_size=4,
+        vllm_config=kit.make_vllm_config(),
+        widths=(4, 8),
+        tokens=(4, 8),
+        tpr=4,
+    )
+    md = kit.decode_metadata(["a", "b"], max_query_len=max_query_len)
+    reason = routing.step_reason(kit.forward_context(md), tokens, cfg, ["a", "b"])
+    assert (reason is None) == runs, reason
