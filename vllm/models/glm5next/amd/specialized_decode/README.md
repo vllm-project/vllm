@@ -29,6 +29,9 @@ post contracts the streams) run vLLM's code.
 - gfx942 (MI325X): `zai-org/GLM-5.3-Flash`, block-FP8 experts on the `AITER`
   MoE backend; TP 4; decode of 1, 2 or 4 rows (widths 2/4); KV cache and
   attention projections bf16.
+- MTP (`--speculative-config '{"method": "mtp", "num_speculative_tokens": k}'`):
+  uniform verify steps of whole requests, 1 + k rows each, at most 8 rows (4 at
+  TP2); wider verify steps run vLLM's layers.
 
 ## Layout
 
@@ -51,11 +54,12 @@ the decode after load and binds it to every KV cache vLLM allocates.
 
 Unsupported deployments are refused with every reason at once: the config
 before load (platform, PP, DP, EP, EPLB, DCP, PCP, LoRA, KV connectors,
-routed-expert capture, speculative decoding, sleep mode, CPU weight offload,
-weight updates, prompt embeds, online quantization, graph modes and capture
-sizes, geometry, TP size, sequence-parallel MoE, cache dtypes), the model after
-load (MoE backend, layer kinds, FlyDSL, compute units) and the caches at every
-bind (dtype, shape, strides).
+routed-expert capture, speculative decoding other than MTP (and MTP with
+adaptive verification, dynamic speculation or KDA RecoverSSM), sleep mode, CPU
+weight offload, weight updates, prompt embeds, online quantization, graph modes
+and capture sizes, geometry, TP size, sequence-parallel MoE, cache dtypes), the
+model after load (MoE backend, layer kinds, FlyDSL, compute units) and the
+caches at every bind (dtype, shape, strides).
 
 ## Fail-stop
 

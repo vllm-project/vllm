@@ -155,26 +155,44 @@ def test_sparse_attention_selects_through_tied_scores(
     multi_process_parallel(monkeypatch, 4, 1, _ffn._worker(_dsa._check_ties, live))
 
 
+def _verify_widths(widths: tuple[int, ...], tpr: int) -> tuple[int, ...]:
+    if tpr == 1:
+        return widths
+    out = tuple(r * tpr for r in (1, 2, 4) if r * tpr <= max(widths))
+    if not out:
+        pytest.skip(f"no step width holds {tpr} rows a request")
+    return out
+
+
 @pytest.mark.parametrize(
-    "tp, dim_first, saturate",
+    "tp, dim_first, saturate, tpr",
     [
-        (2, False, False),
-        (4, False, False),
-        (4, True, False),
-        (8, False, False),
-        (4, False, True),
+        (2, False, False, 1),
+        (4, False, False, 1),
+        (4, True, False, 1),
+        (8, False, False, 1),
+        (4, False, True, 1),
+        (4, False, False, 2),
+        (4, True, False, 4),
+        (8, False, False, 2),
+        (8, False, False, 6),
     ],
 )
 def test_kda_layer_vs_fp64(
-    monkeypatch: pytest.MonkeyPatch, tp: int, dim_first: bool, saturate: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tp: int,
+    dim_first: bool,
+    saturate: bool,
+    tpr: int,
 ):
     """The whole KDA layer (attention-side mHC, in-projection, gates, short conv,
     gated delta rule, gated RMSNorm, both state updates, o_proj TP reduce) and
     the FFN half against fp64 and vLLM's ops (`KDA_TOL`), the conv state
-    `dim_first` or width-first, `saturate`: gates far past the sigmoid's range."""
+    `dim_first` or width-first, `saturate`: gates far past the sigmoid's range,
+    `tpr` > 1: an MTP verify step, `tpr` rows a request."""
     _ready(tp)
-    widths = M_KDA
-    check = _ffn._worker(_kda._check, dim_first, saturate, widths, KDA_TOL)
+    widths = _verify_widths(M_KDA, tpr)
+    check = _ffn._worker(_kda._check, dim_first, saturate, widths, KDA_TOL, tpr)
     multi_process_parallel(monkeypatch, tp, 1, check)
 
 
@@ -187,31 +205,43 @@ def test_kda_state_over_many_steps(monkeypatch: pytest.MonkeyPatch):
 
 # gfx942 serves bf16 projections and a bf16 KV cache
 DSA_CASES = (
-    [(4, "bf16", False), (8, "bf16", False)]
+    [
+        (4, "bf16", False, 1),
+        (8, "bf16", False, 1),
+        (4, "bf16", False, 2),
+        (4, "bf16", False, 4),
+        (8, "bf16", False, 2),
+    ]
     if GFX942
     else [
-        (2, "mixed", False),
-        (4, "fp8", False),
-        (4, "bf16", False),
-        (8, "mixed", False),
-        (4, "mixed", True),
-        (8, "mixed", True),
+        (2, "mixed", False, 1),
+        (4, "fp8", False, 1),
+        (4, "bf16", False, 1),
+        (8, "mixed", False, 1),
+        (4, "mixed", True, 1),
+        (8, "mixed", True, 1),
+        (4, "fp8", False, 2),
+        (4, "mixed", False, 4),
+        (8, "mixed", False, 6),
+        (8, "mixed", True, 6),
     ]
 )
 
 
-@pytest.mark.parametrize("tp, fmt, kv_fp8", DSA_CASES)
+@pytest.mark.parametrize("tp, fmt, kv_fp8, tpr", DSA_CASES)
 def test_dsa_layer_vs_fp64(
-    monkeypatch: pytest.MonkeyPatch, tp: int, fmt: str, kv_fp8: bool
+    monkeypatch: pytest.MonkeyPatch, tp: int, fmt: str, kv_fp8: bool, tpr: int
 ):
     """The whole sparse-attention layer (projections, norms, MLA and kpool index
     caches, index query, pool scores, top-512 selection, sparse attention, o_proj
     TP reduce) and the FFN half against fp64 (`DSA_TOL`; kpool and the FWHT index
     query against vLLM's kernels), weights `fmt`, `kv_fp8`: an e4m3 MLA cache as
-    `--kv-cache-dtype fp8_e4m3` gives. The selection is checked exactly."""
+    `--kv-cache-dtype fp8_e4m3` gives, `tpr` > 1: an MTP verify step. The
+    selection is checked exactly."""
     _ready(tp)
-    widths = M_DSA_TP2 if tp == 2 else M_DSA
-    check = _ffn._worker(_dsa._check, _dsa.FORMATS[fmt], kv_fp8, widths, DSA_TOL)
+    widths = _verify_widths(M_DSA_TP2 if tp == 2 else M_DSA, tpr)
+    fmt_ = _dsa.FORMATS[fmt]
+    check = _ffn._worker(_dsa._check, fmt_, kv_fp8, widths, DSA_TOL, _dsa.LENS, tpr)
     multi_process_parallel(monkeypatch, tp, 1, check)
 
 

@@ -26,7 +26,7 @@ class _Kda:
     """One KDA layer's random attention weights (every rank builds the same) and
     this rank's shard, in vLLM's post-load layouts."""
 
-    def __init__(self, rank: int, tp: int, device) -> None:
+    def __init__(self, rank: int, tp: int, device, tpr: int = 1) -> None:
         from vllm.models.glm5next.amd.specialized_decode.mono.config import (
             HC_MULT,
             HIDDEN,
@@ -71,7 +71,8 @@ class _Kda:
         self.conv_w = torch.cat([sh(conv[i], P) for i in range(3)]).contiguous()
         self.a_log = sh(self.a_log_full, H).contiguous()
         self.dt_bias = sh(self.dt_full, P).contiguous()
-        self.conv0 = rnd(SLOTS, 3 * P, 3).bfloat16()
+        # a verify step's conv state keeps one more column a draft token
+        self.conv0 = rnd(SLOTS, 3 * P, 2 + tpr).bfloat16()
         self.rec0 = rnd(SLOTS, H, D, D, scale=0.05)
 
     def weights(self):
@@ -102,10 +103,12 @@ def _seam(k: _Kda, x, res, post, comb):
     return _vllm_seam(lay, x, res, post, comb)
 
 
-def _kda_vllm(k: _Kda, proj, gates, conv, rec, idx, dim_first):
+def _kda_vllm(k: _Kda, proj, gates, conv, rec, idx, dim_first, tpr=1, acc=None):
     """The decode ops of vLLM (causal_conv1d_update, fused_recurrent_kda,
     FusedRMSNormGated) on the given projection and gate rows; update `conv` and
-    `rec` in place and return the gated-RMSNorm output [S, P]."""
+    `rec` in place and return the gated-RMSNorm output [S, P]. With `tpr` > 1
+    they are vLLM's spec-decode calls: `idx` [S] is the requests' state slots row
+    by row, `acc` their accepted-token counts."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
         causal_conv1d_update,
@@ -118,18 +121,24 @@ def _kda_vllm(k: _Kda, proj, gates, conv, rec, idx, dim_first):
     from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
     S, P, H, D = proj.shape[0], k.P, k.H, KDA_DIM
+    cu = torch.arange(0, S + 1, tpr, dtype=torch.int32, device=proj.device)
+    spec = dict(
+        conv_state_indices=idx.view(-1, tpr)[:, 0].contiguous(),
+        num_accepted_tokens=acc,
+        query_start_loc=cu,
+        max_query_len=tpr,
+    )
     qkv = causal_conv1d_update(
         proj[:, : 3 * P].contiguous(),
         conv if dim_first else conv.transpose(-1, -2),
         k.conv_w,
         None,
         "silu",
-        conv_state_indices=idx,
+        **(spec if tpr > 1 else dict(conv_state_indices=idx)),
     )
     q, kk, v = (t.reshape(1, S, H, D) for t in qkv.split(P, dim=-1))
     beta = proj[:, 3 * P : 3 * P + H].reshape(1, S, H).contiguous()
     g1 = gates[:, :P].reshape(1, S, H, D).contiguous()
-    cu = torch.arange(S + 1, dtype=torch.int32, device=proj.device)
     o, _ = fused_recurrent_kda(
         q=q.contiguous(),
         k=kk.contiguous(),
@@ -139,7 +148,8 @@ def _kda_vllm(k: _Kda, proj, gates, conv, rec, idx, dim_first):
         initial_state=rec,
         use_qk_l2norm_in_kernel=True,
         cu_seqlens=cu,
-        ssm_state_indices=idx,
+        ssm_state_indices=idx.view(-1, tpr) if tpr > 1 else idx,
+        num_accepted_tokens=acc,
         sigmoid_beta=True,
         a_log=k.a_log.view(1, 1, H, 1),
         g_bias=k.dt_bias,
@@ -169,9 +179,11 @@ def _check(
     saturate: bool,
     widths: tuple[int, ...],
     bounds: dict[str, Bound],
+    tpr: int = 1,
 ) -> None:
     """`saturate` drives half the gate channels far below the sigmoid's range
-    (amp * g < -88.7), where exp(-amp * g) is inf and the gate divides by it."""
+    (amp * g < -88.7), where exp(-amp * g) is inf and the gate divides by it.
+    `tpr` > 1: an MTP verify step, `tpr` rows a request."""
     import torch.distributed as dist
 
     from vllm.distributed import get_tp_group
@@ -186,7 +198,7 @@ def _check(
         FlashKdaState,
     )
 
-    lay, kda = _Layer(rank, tp, device), _Kda(rank, tp, device)
+    lay, kda = _Layer(rank, tp, device), _Kda(rank, tp, device, tpr)
     if not dim_first:
         kda.conv0 = kda.conv0.transpose(1, 2).contiguous()
     if saturate:
@@ -196,6 +208,7 @@ def _check(
     group = get_tp_group().cpu_group
     layout = "dim-first" if dim_first else "width-first"
     title = f"KDA layer, TP{tp}, conv state {layout}" + (", saturated gates" * saturate)
+    title += f", {tpr} rows a request" * (tpr > 1)
     num = Numerics(title, bounds, rank)
     for S in widths:
         rt = FlashFfnRuntime(
@@ -209,6 +222,7 @@ def _check(
             False,
             kda=True,
             conv_dim_first=dim_first,
+            tpr=tpr,
         )
         op = FlashFfnOp(rt, lay.weights(), 0, kda.weights())
         g = lay.g
@@ -218,14 +232,24 @@ def _check(
         comb = torch.softmax(
             torch.randn(S, HC_MULT, HC_MULT, generator=g, device=device), -1
         )
-        # the last row is padding (state index -1); the rest decode one token each
+        # the last request is padding (state index -1) unless it is the only one
         idx = torch.arange(1, S + 1, dtype=torch.int32, device=device)
-        idx[-1] = -1
-        live = S - 1
+        nreq = S // tpr
+        pad = nreq > 1 or tpr == 1
+        if pad:
+            idx[S - tpr :] = -1
+        live = S - tpr if pad else S
         slots = idx[:live].long()
+        conv_slots = idx[:live:tpr].long()
+        acc = None
+        if tpr > 1:
+            acc = torch.randint(
+                1, tpr + 1, (nreq,), generator=g, device=device, dtype=torch.int32
+            )
+        kidx = idx if tpr == 1 else torch.cat([idx, acc])
         state = FlashKdaState(kda.conv0.clone(), kda.rec0.clone())
         dist.barrier(group)
-        outs = [t.clone() for t in op.launch(x, res, post, comb, state, idx)]
+        outs = [t.clone() for t in op.launch(x, res, post, comb, state, kidx)]
         torch.accelerator.synchronize()
         assert not rt.words.any(), f"S={S}: expired waits {rt.words.tolist()}"
         assert state.rec_state.isfinite().all(), f"S={S}: non-finite state"
@@ -269,25 +293,34 @@ def _check(
         # projection GEMM gives them
         conv64, rec64 = kda.conv0.to(F64), kda.rec0.to(F64)
         kw = (kda.conv_w, kda.a_log, kda.dt_bias, kda.w_on)
-        o64 = kda_decode(proj, gates, conv64, rec64, idx, kw, dim_first)
+        o64 = kda_decode(proj, gates, conv64, rec64, idx, kw, dim_first, tpr, acc)
         conv_v, rec_v = kda.conv0.clone(), kda.rec0.clone()
         o_v = _kda_vllm(
-            kda, proj.bfloat16(), gates.bfloat16(), conv_v, rec_v, idx, dim_first
+            kda,
+            proj.bfloat16(),
+            gates.bfloat16(),
+            conv_v,
+            rec_v,
+            idx,
+            dim_first,
+            tpr,
+            acc,
         )
         o_in = _box(rt, "o_in", S * P, packed=True).view(S, P)
         num.add("KDA output", S, o_in[:live], o64[:live], o_v[:live])
         num.add(
             "conv state",
             S,
-            state.conv_state[slots],
-            conv64[slots],
-            conv_v[slots],
+            state.conv_state[conv_slots],
+            conv64[conv_slots],
+            conv_v[conv_slots],
         )
         num.add(
             "recurrent state", S, state.rec_state[slots], rec64[slots], rec_v[slots]
         )
-        assert torch.equal(state.rec_state[S:], kda.rec0[S:]), "untouched slots"
-        assert torch.equal(state.conv_state[S:], kda.conv0[S:]), "untouched slots"
+        top = int(idx.max()) + 1
+        assert torch.equal(state.rec_state[top:], kda.rec0[top:]), "untouched slots"
+        assert torch.equal(state.conv_state[top:], kda.conv0[top:]), "untouched slots"
 
         # R'' on the TP sum of every rank's o_proj partial: fp64 over the fp64
         # attention-side streams, vLLM's sum of bf16 partials (its all-reduce) over
@@ -306,16 +339,17 @@ def _check(
         add_ffn_half(num, S, lay, r2, p2, c2, y, rt, live)
 
         # a non-finite padding row stays in its own row
-        bad = x.clone()
-        bad[-1] = float("nan")
-        state_bad = FlashKdaState(kda.conv0.clone(), kda.rec0.clone())
-        dist.barrier(group)
-        rt.advance_step()
-        z = [t.clone() for t in op.launch(bad, res, post, comb, state_bad, idx)]
-        torch.accelerator.synchronize()
-        for got, want in zip(z, outs):
-            assert torch.equal(got[:-1], want[:-1]), f"S={S}: a NaN row leaked"
-        assert torch.equal(state_bad.rec_state, state.rec_state)
+        if pad:
+            bad = x.clone()
+            bad[-1] = float("nan")
+            state_bad = FlashKdaState(kda.conv0.clone(), kda.rec0.clone())
+            dist.barrier(group)
+            rt.advance_step()
+            z = [t.clone() for t in op.launch(bad, res, post, comb, state_bad, kidx)]
+            torch.accelerator.synchronize()
+            for got, want in zip(z, outs):
+                assert torch.equal(got[:-1], want[:-1]), f"S={S}: a NaN row leaked"
+            assert torch.equal(state_bad.rec_state, state.rec_state)
 
         # graph replays from the same state, every one bit for bit the first
         dist.barrier(group)
@@ -324,7 +358,7 @@ def _check(
             state.conv_state.copy_(kda.conv0)
             state.rec_state.copy_(kda.rec0)
             rt.advance_step()
-            res_g = op.launch(x, res, post, comb, state, idx)
+            res_g = op.launch(x, res, post, comb, state, kidx)
         for i in range(REPLAYS):
             graph.replay()
             if i % 100 == 99 or i == REPLAYS - 1:

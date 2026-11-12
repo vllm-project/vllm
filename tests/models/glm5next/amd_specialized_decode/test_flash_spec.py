@@ -239,3 +239,71 @@ def test_dsa_row_table_clears_graph_padding_positions():
     rows = w.dsa_rows(step, ("mla", "ic", "tail"))
     assert rows[:, ROW_POS].tolist() == [71, 9, 40, -1]
     assert rows[:, ROW_SLOT].tolist() == [70, 9, 33, -1]
+
+
+def _mtp_config(tp: int, k: int | None, method: str = "mtp", **sc):
+    from types import SimpleNamespace
+
+    from .kit import make_vllm_config
+
+    spec_cfg = None
+    if k is not None:
+        spec_cfg = SimpleNamespace(method=method, num_speculative_tokens=k, **sc)
+    return make_vllm_config(
+        parallel={"tensor_parallel_size": tp}, speculative_config=spec_cfg
+    )
+
+
+@pytest.mark.parametrize(
+    "tp, k, widths",
+    [(8, 5, (6,)), (4, 3, (4, 8)), (4, 1, (2, 4, 8)), (2, 1, (2, 4)), (8, 7, (8,))],
+)
+def test_mtp_verify_widths(tp, k, widths, monkeypatch):
+    monkeypatch.setattr(spec, "refusal_reasons", lambda cfg: [])
+    cfg = spec.specialized_decode_config(_mtp_config(tp, k))
+    assert cfg is not None
+    assert (cfg.widths, cfg.tokens, cfg.tpr) == (widths, widths, k + 1)
+    reasons = spec.speculative_reasons(_mtp_config(tp, k))
+    assert not [r for r in reasons if "drafts" in r], reasons
+
+
+def test_mtp_refusals():
+    # a TP2 verify step of one request is wider than its 4-row cap
+    assert any("drafts" in r for r in spec.speculative_reasons(_mtp_config(2, 5)))
+    eagle = spec.features_in_use(_mtp_config(8, 3, "eagle"))
+    assert spec.Feature.SPECULATIVE_DECODING in eagle
+    assert spec.Feature.SPECULATIVE_DECODING not in spec.features_in_use(
+        _mtp_config(8, 3)
+    )
+    adaptive = _mtp_config(8, 3, enable_adaptive_verification=True)
+    assert any("adaptive" in r for r in spec.speculative_reasons(adaptive))
+    assert spec.mtp_tokens(_mtp_config(8, None)) == 1
+
+
+@pytest.mark.parametrize("tpr, ring", [(1, 4), (2, 8), (5, 8), (6, 16), (8, 16)])
+def test_tail_ring_matches_vllm(tpr, ring):
+    assert spec.tail_ring(tpr) == ring
+
+
+@pytest.mark.parametrize("tp", spec.TP_SIZES)
+@pytest.mark.parametrize("k", range(1, 8))
+def test_kda_split_fits_one_grid_pass(tp, k):
+    # a head's first KDA task waits for its siblings, so all must run at once
+    from vllm.models.glm5next.amd.specialized_decode.mono.config import (
+        KDA_DIM,
+        FlashShard,
+    )
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import (
+        kda_split,
+    )
+    from vllm.models.glm5next.amd.specialized_decode.mono.layout import BLOCKS
+
+    tpr = k + 1
+    heads = FlashShard(tp).kda_heads
+    for width in spec.WIDTHS:
+        assert kda_split(tp, width, 1) == 1
+        if width % tpr:
+            continue
+        split = kda_split(tp, width, tpr)
+        assert split > 1 and KDA_DIM % split == 0
+        assert width // tpr * heads * split <= BLOCKS

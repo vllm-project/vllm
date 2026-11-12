@@ -171,14 +171,23 @@ def moe(
     return out, out8, order
 
 
-def kda_decode(proj, gates, conv, rec, idx, weights, dim_first: bool):
+def kda_decode(
+    proj, gates, conv, rec, idx, weights, dim_first: bool, tpr: int = 1, acc=None
+):
     """One decode token a row through the short conv, the gated delta rule and the
     gated RMSNorm, on the projection rows proj [N, 3P + H + ...] and the f_b | g_b
-    gate rows gates [N, 2P]. Updates the fp64 states `conv` (slot, 3P, 3), or
-    (slot, 3, 3P) when not `dim_first`, and `rec` (slot, H, D, D) in place and
-    returns the normed output [N, P]. A row of state index < 0 is padding: no
-    output, no state write. `weights`: conv_w [3P, 4], a_log [H], dt_bias [P],
-    w_on [D] of this rank."""
+    gate rows gates [N, 2P]. Updates the fp64 states `conv` (slot, 3P, 2 + tpr),
+    or (slot, 2 + tpr, 3P) when not `dim_first`, and `rec` (slot, H, D, D) in
+    place and returns the normed output [N, P]. A row of state index < 0 is
+    padding: no output, no state write. `weights`: conv_w [3P, 4], a_log [H],
+    dt_bias [P], w_on [D] of this rank.
+
+    `tpr` > 1: an MTP verify step, as vLLM's spec-decode ops. Request q owns rows
+    and slots q * tpr + j; with `acc[q]` tokens accepted last step it convolves
+    columns acc - 1 .. acc + 1 of its first slot's conv state, starts from slot
+    acc - 1's recurrent state and writes every row's state to that row's slot."""
+    if tpr > 1:
+        return _kda_verify(proj, gates, conv, rec, idx, weights, dim_first, tpr, acc)
     from vllm.models.glm5next.amd.specialized_decode.mono.config import (
         KDA_DIM,
         KDA_LOWER_BOUND,
@@ -212,6 +221,52 @@ def kda_decode(proj, gates, conv, rec, idx, weights, dim_first: bool):
         o = (h * q[:, None, :]).sum(-1)  # [H, V]
         o = o * torch.rsqrt(o.square().mean(-1, keepdim=True) + O_NORM_EPS)
         out[n] = (o * w_on * torch.sigmoid(gates[n, P:].view(H, D))).reshape(P)
+    return out
+
+
+def _kda_verify(proj, gates, conv, rec, idx, weights, dim_first, tpr, acc):
+    from vllm.models.glm5next.amd.specialized_decode.mono.config import (
+        KDA_DIM,
+        KDA_LOWER_BOUND,
+        O_NORM_EPS,
+    )
+
+    conv_w, a_log, dt_bias, w_on = (t.to(F64) for t in weights)
+    D, H = KDA_DIM, a_log.shape[0]
+    P = H * D
+    proj, gates = proj.to(F64), gates.to(F64)
+    states = conv if dim_first else conv.transpose(-1, -2)
+    out = torch.zeros(proj.shape[0], P, dtype=F64, device=proj.device)
+    slots, accepted = idx.tolist(), acc.tolist()
+    for q in range(proj.shape[0] // tpr):
+        rows = range(q * tpr, (q + 1) * tpr)
+        mine = [slots[n] for n in rows]
+        if mine[0] < 0:
+            continue
+        a = accepted[q]
+        st = states[mine[0]]
+        x = proj[rows.start : rows.stop, : 3 * P].T  # [3P, tpr]
+        window = torch.cat([st[:, a - 1 : a + 2], x], -1)
+        st.copy_(torch.cat([st[:, a : a + 2], x], -1))
+        if mine[a - 1] <= 0:  # vLLM's null block: the recurrence skips it
+            continue
+        h = rec[mine[a - 1]].clone()
+        for j, n in enumerate(rows):
+            y = (conv_w * window[:, j : j + 4]).sum(-1)
+            q_, k, v = torch.nn.functional.silu(y).view(3, H, D)
+            q_ = q_ / torch.sqrt(q_.square().sum(-1, keepdim=True) + 1e-6) * D**-0.5
+            k = k / torch.sqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+            g = gates[n, :P].view(H, D) + dt_bias.view(H, D)
+            g = KDA_LOWER_BOUND / (1 + torch.exp(-(torch.exp(a_log)[:, None] * g)))
+            beta = torch.sigmoid(proj[n, 3 * P : 3 * P + H])
+            h = h * torch.exp(g)[:, None, :]
+            v = (v - (h * k[:, None, :]).sum(-1)) * beta[:, None]
+            h = h + v[:, :, None] * k[:, None, :]
+            if mine[j] > 0:
+                rec[mine[j]] = h
+            o = (h * q_[:, None, :]).sum(-1)
+            o = o * torch.rsqrt(o.square().mean(-1, keepdim=True) + O_NORM_EPS)
+            out[n] = (o * w_on * torch.sigmoid(gates[n, P:].view(H, D))).reshape(P)
     return out
 
 
