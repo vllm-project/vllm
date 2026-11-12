@@ -154,6 +154,9 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     )
     # FLASHINFER on FlashInfer's Cake FMHA kernels (see AttentionConfig).
     CAKE = "vllm.v1.attention.backends.flashinfer.CakeBackend"
+    BEAM_DFLASH2_SPLIT_KV = (
+        "vllm.models.beam.amd.dflash2_attention.BeamDFlash2AttentionBackend"
+    )
     KIMI_K3_KV_BALANCED_MLA = (
         "vllm.models.kimi_k3.nvidia.kv_balanced_mla.backend.KimiK3KvBalancedMLABackend"
     )
