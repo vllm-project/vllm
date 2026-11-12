@@ -899,6 +899,7 @@ class VllmConfig:
             or model.dtype != torch.bfloat16
             or model.quantization not in (None, "gpt_oss_mxfp4")
             or not current_platform.is_cuda()
+            or bi.supports_hopper_native_dispatch()
         ):
             return False
         quant_cfg = getattr(model, "quantization_config", None)
