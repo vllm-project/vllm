@@ -187,6 +187,33 @@ Hopper (`SM90`). TorchInductor uses deterministic candidate selection. The
 shipped H200 unquantized expert table for Qwen3-30B-A3B (`E=128, N=768`) can
 select its tiles at runtime with one K partition.
 
+### Fixed-stride FA3 split-KV (`prefill == decode`)
+
+On Hopper (`SM90`), set `--deterministic-attention-split-stride 512` (or `1024`,
+`2048`) with `VLLM_BATCH_INVARIANT=1` to partition KV blocks into fixed
+`ceil_div(stride, kBlockN)` spans across both prefill and decode. The default
+keeps single-pass (`num_splits=1`) attention. When sequence lengths do not
+exceed the stride, execution stays unsplit (`num_splits=1`); when they exceed
+the stride, both prefill and decode use identical fixed KV split boundaries
+and a bit-exact single-valid-split combine pass-through (`-0.0f`), making
+prefill, chunked prefill, prefix-cached continuation, decode, and preemption
+recomputation bitwise identical. Full CUDA graphs capture paired unsplit
+(`kv_len <= stride`) and fixed-split (`kv_len > stride`) graph sets.
+
+This option requires a decoder-only BF16 model with causal full FA3
+attention, head size 128 or 256, KV pages of 16, 32, 64, or 128 tokens, and at
+most 992 padded requests (when `--max-num-seqs` is omitted, vLLM caps the
+default to 992). It supports tensor parallelism. It requires the updated FA3
+extension and does not support speculative decoding, KV transfer, fast prefill,
+pipeline, context or data parallelism, or dual-batch overlap.
+
+When full CUDA graphs are enabled and `max_model_len > stride`, the worker
+preallocates FP32 partial-output and log-sum-exp scratch buffers sized to the
+CUDA graph capture token budget (`max_cudagraph_capture_size` or `max_num_seqs`)
+rather than `max_num_batched_tokens` (for example, `< 0.1 GiB` peak memory
+overhead on `Qwen/Qwen3-8B` and `Qwen/Qwen3-30B-A3B` at `max_model_len=16384`).
+Larger eager prefills fall back to transient FA3 workspace allocation.
+
 ## Future Improvements
 
 The batch invariance feature is under active development. Planned improvements include:

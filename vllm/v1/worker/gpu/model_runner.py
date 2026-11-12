@@ -1094,6 +1094,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
+        attn_cfg = getattr(self.vllm_config, "attention_config", None)
+        if getattr(attn_cfg, "deterministic_attention_split_stride", None):
+            from vllm.v1.attention.backends.fa3_split import (
+                prepare_deterministic_split_workspace,
+            )
+            from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+            if type(self.model_state) is not DefaultModelState:
+                raise ValueError("Fixed-stride FA3 requires the default model state.")
+            prepare_deterministic_split_workspace(self.vllm_config)
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
@@ -1928,6 +1938,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        split_stride = (
+            self.vllm_config.attention_config.deterministic_attention_split_stride
+        )
+        split_attention = False
+        if envs.VLLM_BATCH_INVARIANT and split_stride is not None:
+            if (
+                not dummy_run
+                and batch_req_state is not None
+                and len(batch_req_state.idx_mapping_np) > 0
+            ):
+                actual_max_seq_len = int(
+                    (
+                        self.req_states.num_computed_tokens_np[
+                            batch_req_state.idx_mapping_np
+                        ]
+                        + batch_req_state.num_scheduled_tokens
+                    ).max()
+                )
+                split_attention = actual_max_seq_len > split_stride
+            elif dummy_run and context_len > split_stride:
+                split_attention = True
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1944,6 +1976,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            split_attention=split_attention,
         )
 
         if batch_desc.num_tokens == 0:
@@ -2067,6 +2100,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc,
                 dp_sync_state,
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                split_attention=batch_desc.split_attention,
             )
         elif not (dummy_run and skip_attn_for_dummy_run):
             assert slot_mappings is not None
@@ -2095,6 +2129,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # from the zeroed dummy block tables instead of retaining state
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                split_attention=batch_desc.split_attention,
             )
 
         input_ids = input_batch.input_ids

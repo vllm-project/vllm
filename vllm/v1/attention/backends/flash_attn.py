@@ -27,6 +27,10 @@ from vllm.v1.attention.backend import (
     AttentionType,
     MultipleOf,
 )
+from vllm.v1.attention.backends.fa3_split import (
+    FA3_MAX_DETERMINISTIC_SPLITS,
+    get_split_workspace,
+)
 from vllm.v1.attention.backends.fa_utils import (
     flash_attn_supports_kv_cache_dtype,
     flash_attn_supports_quant_query_input,
@@ -642,6 +646,8 @@ class FlashAttentionMetadata:
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
     max_num_splits: int = 0
+    fixed_split_size: int = 0
+    split_workspace: tuple[torch.Tensor, torch.Tensor] | None = None
 
     causal: bool | torch.Tensor = True
 
@@ -738,6 +744,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         max_seq_len: int,
         causal: bool | torch.Tensor,
         max_num_splits: int,
+        fixed_split_size: int = 0,
     ) -> torch.Tensor | None:
         if not aot_schedule:
             return None
@@ -761,6 +768,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             causal=causal,
             window_size=_maybe_symmetrize_window(self.aot_sliding_window, causal),
             num_splits=max_num_splits,
+            fixed_split_size=fixed_split_size,
         )
 
     def _store_scheduler_metadata(
@@ -866,6 +874,29 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 self.attention_config.flash_attn_max_num_splits_for_cuda_graph
             )
 
+        self.head_size_v = getattr(kv_cache_spec, "head_size_v", None) or self.headdim
+        self._bi_max_num_splits: int = 0
+        self._bi_token_cap: int = 0
+        stride = self.attention_config.deterministic_attention_split_stride
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and stride is not None
+            and self.use_full_cuda_graph
+            and self.aot_schedule
+            and self.model_config.max_model_len > stride
+        ):
+            bi_max_splits = max(2, cdiv(self.model_config.max_model_len, stride))
+            assert bi_max_splits <= FA3_MAX_DETERMINISTIC_SPLITS, (
+                f"deterministic_attention_split_stride={stride} with max_model_len="
+                f"{self.model_config.max_model_len} requires "
+                f"{bi_max_splits} > {FA3_MAX_DETERMINISTIC_SPLITS} splits"
+            )
+            self._bi_max_num_splits = bi_max_splits
+            self._bi_token_cap = max(
+                1,
+                self.max_cudagraph_size or vllm_config.scheduler_config.max_num_seqs,
+            )
+
         if self.dcp_world_size > 1:
             max_num_reqs = vllm_config.scheduler_config.max_num_seqs
             self._dcp_context_kv_lens = torch.zeros(
@@ -939,7 +970,13 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # constant for all layers to. We have to populate this on the first
             # build() call so the layers are constructed (cannot populate)
             # in __init__.
-            if aot_schedule:
+            if aot_schedule or (
+                envs.VLLM_BATCH_INVARIANT
+                and self.attention_config.deterministic_attention_split_stride
+                is not None
+                and self.aot_schedule
+                and not fast_build
+            ):
                 sliding_window_configs = _get_sliding_window_configs(self.vllm_config)
                 if len(sliding_window_configs) == 1:
                     sliding_window_config = sliding_window_configs.pop()
@@ -961,8 +998,58 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # we only set num_splits when using cuda graphs.
             max_num_splits = self.max_num_splits
 
+        fixed_split_size = 0
+        split_workspace: tuple[torch.Tensor, torch.Tensor] | None = None
         if envs.VLLM_BATCH_INVARIANT:
-            max_num_splits = 1
+            actual_max_seq_len = common_attn_metadata.max_seq_len
+            stride = self.attention_config.deterministic_attention_split_stride
+            if stride is not None and self.aot_schedule:
+                if not (
+                    causal is True
+                    and self.aot_sliding_window == (-1, -1)
+                    and self.dcp_world_size == 1
+                    and self.headdim in (128, 256)
+                    and self.head_size_v == self.headdim
+                    and self.block_size in (16, 32, 64, 128)
+                    and self.kv_cache_dtype == torch.bfloat16
+                ):
+                    raise ValueError(
+                        "Fixed-stride splits require causal BF16 paged FA3."
+                    )
+                fixed_split_size = stride
+                if actual_max_seq_len > stride:
+                    if (
+                        self.use_full_cuda_graph
+                        and self._bi_max_num_splits > 0
+                        and num_actual_tokens <= self._bi_token_cap
+                        and not fast_build
+                    ):
+                        max_seq_len = self.model_config.max_model_len
+                        max_num_splits = self._bi_max_num_splits
+                        aot_schedule = True
+                        split_workspace = get_split_workspace(
+                            self._bi_max_num_splits,
+                            self._bi_token_cap,
+                            self.num_heads_q,
+                            self.head_size_v,
+                        )
+                    else:
+                        max_seq_len = actual_max_seq_len
+                        needed = max(2, cdiv(actual_max_seq_len, stride))
+                        assert needed <= FA3_MAX_DETERMINISTIC_SPLITS, (
+                            f"FA3 supports <= {FA3_MAX_DETERMINISTIC_SPLITS} splits, "
+                            f"got {needed}"
+                        )
+                        max_num_splits = needed
+                        aot_schedule = False
+                else:
+                    max_seq_len = min(self.model_config.max_model_len, stride)
+                    max_num_splits = 1
+                    aot_schedule = False
+            else:
+                max_seq_len = self.model_config.max_model_len
+                max_num_splits = 1
+                aot_schedule = False
 
         max_dcp_context_kv_len = 0
         dcp_context_kv_lens = None
@@ -1044,6 +1131,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 max_seq_len=max_seq_len,
                 causal=causal,
                 max_num_splits=max_num_splits,
+                fixed_split_size=fixed_split_size,
             )
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
@@ -1070,6 +1158,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             num_prefill_tokens=num_prefill_tokens,
             scheduler_metadata=scheduler_metadata,
             max_num_splits=max_num_splits,
+            fixed_split_size=fixed_split_size,
+            split_workspace=split_workspace,
             causal=causal,
         )
 
@@ -1518,6 +1608,8 @@ class FlashAttentionImpl(AttentionImpl):
                 s_aux=self.sinks,
                 mask_mod=rswa_mask_mod_fn or mm_mask_mod,
                 aux_tensors=rswa_aux or mm_aux,
+                split_workspace=attn_metadata.split_workspace,
+                fixed_split_size=attn_metadata.fixed_split_size,
             )
             return output
 
