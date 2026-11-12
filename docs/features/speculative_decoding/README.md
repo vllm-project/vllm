@@ -229,6 +229,24 @@ can occur due to following factors:
 
 For mitigation strategies, please refer to the FAQ entry *Can the output of a prompt vary across runs in vLLM?* in the [FAQs](../../usage/faq.md).
 
+## Experimental ROCm Kimi-K3 RecoverSSM
+
+For ROCm Kimi-K3 and Kimi-K3.1 with speculative decoding, `--use-replayssm`
+enables the existing KDA RecoverSSM verify/commit protocol. It is disabled by
+default. The verifier records compact per-token corrections instead of keeping
+a full recurrent-state slot for every speculative token, and commits only the
+accepted prefix after sampling. Convolution history remains in the ordinary
+KV page; the correction records are separate from the transferable KV state.
+
+Use Model Runner V2, pipeline parallelism 1, and `--mamba-backend triton`.
+Aligned prefix caching (`--mamba-cache-mode align`) and KV connectors retain
+their ordinary conv/SSM state format. On a disaggregated deployment the decode
+instance can opt in while the prefill instance keeps its default path.
+This ROCm implementation uses the portable Triton verifier instead of AITER's
+fused speculative kernel, so lower state residency does not by itself imply a
+throughput gain. End-to-end model accuracy and performance qualification remain
+necessary before production use.
+
 ## Known Feature Incompatibility
 
 1. Pipeline parallelism is not composable with speculative decoding as of `vllm<=0.15.0`

@@ -572,6 +572,229 @@ class SpecBatch:
         self.max_query_len = slots_per_seq
 
 
+@pytest.fixture
+def recoverssm_layout(request, monkeypatch):
+    from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", request.param)
+    get_conv_state_layout.cache_clear()
+    yield request.param
+    get_conv_state_layout.cache_clear()
+
+
+@pytest.mark.parametrize("recoverssm_layout", ["SD", "DS"], indirect=True)
+@pytest.mark.parametrize("accepted", [[1, 1, 1], [3, 2, 1], [5, 3, 1]])
+@pytest.mark.parametrize("align", [False, True])
+@pytest.mark.parametrize("capture", [False, True])
+def test_recoverssm_verifies_and_commits_accepted_prefix(
+    dist_init, tmp_path, monkeypatch, accepted, align, capture, recoverssm_layout
+):
+    """Real ROCm layer verify must preserve the checkpoint until acceptance.
+
+    Compare outputs and each accepted checkpoint with the existing native
+    multi-state path, including graph replay and a 16-token block boundary.
+    """
+    from transformers import OPTConfig
+
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_vllm_config,
+    )
+    from vllm.config import SpeculativeConfig, set_current_vllm_config
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.forward_context import set_forward_context
+    from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
+    from vllm.models.kimi_k3.amd.kda_recoverssm import (
+        KimiK3ROCmRecoverSSMMetadataBuilder,
+    )
+    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+
+    OPTConfig(
+        hidden_size=256,
+        ffn_dim=512,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        max_position_embeddings=256,
+        vocab_size=128,
+        architectures=["OPTForCausalLM"],
+    ).save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model_name=str(tmp_path),
+        dtype=DTYPE,
+        max_model_len=256,
+        max_num_seqs=8,
+        max_num_batched_tokens=128,
+    )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=4
+    )
+    config.cache_config.mamba_cache_mode = "none"
+    config.cache_config.mamba_block_size = 16
+    config.cache_config.mamba_ssm_cache_dtype = "float32"
+    config.cache_config.use_replayssm = True
+    config.cache_config.use_kda_recoverssm = True
+    model_config = KimiLinearConfig(
+        hidden_size=256,
+        linear_attn_config={
+            "kda_layers": [1],
+            "full_attn_layers": [],
+            "head_dim": HEAD_DIM,
+            "num_heads": 12,
+            "short_conv_kernel_size": CONV_WIDTH,
+            "use_full_rank_gate": True,
+            "gate_lower_bound": GATE_LOWER_BOUND,
+        },
+    )
+    with set_current_vllm_config(config), torch.device("cuda"):
+        layer = KimiK3DeltaAttention(model_config, config, prefix="model.layers.0")
+    assert layer.use_recoverssm and not layer.use_aiter_decode
+    sb = SpecBatch([5, 3, 1], [1, 1, 1], num_heads=12, num_spec=4, seed=42)
+    inp = sb.inp
+    with torch.no_grad():
+        layer.conv1d.weight.copy_(inp.conv_weights.unsqueeze(1))
+        layer.A_log.copy_(inp.A_log)
+        layer.dt_bias.copy_(inp.dt_bias)
+        layer.o_norm.weight.copy_(inp.norm_weight_bf16)
+    initial_conv = inp.conv_state
+    if recoverssm_layout == "DS":
+        initial_conv = initial_conv.transpose(-1, -2).contiguous()
+    layer.kv_cache = (initial_conv.clone(), inp.recurrent_state.clone())
+    spec = layer.get_kv_cache_spec(config)
+    assert spec.num_speculative_blocks == 0
+    builder = KimiK3ROCmRecoverSSMMetadataBuilder(
+        spec, [layer.prefix], config, torch.device("cuda")
+    )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[19, 17, 15], query_lens=[5, 3, 1]),
+        16,
+        torch.device("cuda"),
+    ).replace(
+        block_table_tensor=sb.state_indices,
+        is_prefilling=torch.zeros(3, dtype=torch.bool),
+    )
+    meta = builder.build(0, common, sb.num_accepted_tokens, torch.tensor([4, 2, 0]))
+    assert meta.num_spec_decodes == 3 and meta.spec_state_indices_tensor.shape == (3, 1)
+    expected_out, expected_conv, expected_states = _run_spec_triton_chain(sb)
+    output = inp.empty_out()
+
+    def forward():
+        with set_forward_context({layer.prefix: meta}, config, num_tokens=9):
+            layer._forward(inp.mixed_qkv, inp.g1, inp.g2, inp.beta, output)
+
+    def reset():
+        layer.kv_cache[0].copy_(initial_conv)
+        layer.kv_cache[1].copy_(inp.recurrent_state)
+
+    with torch.no_grad():
+        forward()
+        reset()
+        if capture:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                forward()
+            reset()
+            graph.replay()
+        else:
+            forward()
+        torch.testing.assert_close(output, expected_out, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(
+            layer.kv_cache[1], inp.recurrent_state, atol=0, rtol=0
+        )
+        context = meta.recoverssm_context
+        assert context is not None
+        kwargs = {}
+        if align:
+            kwargs = dict(
+                block_table=sb.state_indices,
+                num_computed_tokens=torch.full(
+                    (3,), 14, dtype=torch.int32, device="cuda"
+                ),
+                mamba_block_size=16,
+            )
+        context.commit(
+            torch.tensor(accepted, dtype=torch.int32, device="cuda"),
+            sb.state_indices[:, 0],
+            sb.query_start_loc,
+            **kwargs,
+        )
+        written = set()
+        for row, count in enumerate(accepted):
+            source = int(sb.state_indices[row, 0])
+            target_col = (14 + count - 1) // 16 if align else 0
+            target = int(sb.state_indices[row, target_col])
+            expected = expected_states[sb.state_indices[row, count - 1]]
+            torch.testing.assert_close(
+                layer.kv_cache[1][target], expected, atol=2e-3, rtol=2e-3
+            )
+            actual_conv = layer.kv_cache[0][target]
+            if recoverssm_layout == "DS":
+                actual_conv = actual_conv.transpose(-1, -2)
+            torch.testing.assert_close(
+                actual_conv[:3],
+                expected_conv[source, count - 1 : count + 2],
+                atol=0,
+                rtol=0,
+            )
+            written.add(target)
+            if align and count >= 2:
+                torch.testing.assert_close(
+                    layer.kv_cache[1][source],
+                    expected_states[sb.state_indices[row, 1]],
+                    atol=2e-3,
+                    rtol=2e-3,
+                )
+                written.add(source)
+        untouched = [i for i in range(inp.recurrent_state.shape[0]) if i not in written]
+        torch.testing.assert_close(
+            layer.kv_cache[1][untouched],
+            inp.recurrent_state[untouched],
+            atol=0,
+            rtol=0,
+        )
+
+        if accepted == [5, 3, 1] and not align and not capture:
+            # Interleaved prefill must preserve the request-to-record mapping.
+            reset()
+            mixed_common = common.replace(
+                is_prefilling=torch.tensor([False, True, False])
+            )
+            meta = builder.build(
+                0, mixed_common, sb.num_accepted_tokens, torch.tensor([4, -1, 0])
+            )
+            assert meta.num_spec_decodes == 2 and meta.num_prefills == 1
+            forward()
+            torch.testing.assert_close(output, expected_out, atol=3e-2, rtol=3e-2)
+            meta.commit_recoverssm_state(
+                torch.tensor(accepted, dtype=torch.int32, device="cuda")
+            )
+            for row, count in enumerate(accepted):
+                source = int(sb.state_indices[row, 0])
+                torch.testing.assert_close(
+                    layer.kv_cache[1][source],
+                    expected_states[sb.state_indices[row, count - 1]],
+                    atol=2e-3,
+                    rtol=2e-3,
+                )
+
+            # Wide capture dummies take the non-spec path, excluding empty rows.
+            wide = create_common_attn_metadata(
+                BatchSpec(seq_lens=[9, 0, 0], query_lens=[9, 0, 0]),
+                16,
+                torch.device("cuda"),
+            ).replace(
+                block_table_tensor=sb.state_indices,
+                is_prefilling=torch.zeros(3, dtype=torch.bool),
+            )
+            wide_meta = builder.build(
+                0, wide, sb.num_accepted_tokens, torch.tensor([4, -1, -1])
+            )
+            assert wide_meta.num_spec_decodes == 0
+            assert wide_meta.num_prefills == 1
+            assert wide_meta.num_prefill_tokens == 9
+
+
 def _run_spec_triton_chain(
     sb: SpecBatch,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
