@@ -68,7 +68,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "CHUNKED_MIN": 3456,
     # The streaming dispatch does not pay off with a single peer.
     "STREAM_MIN": _OFF if NUM_RANKS == 2 else 5120,
-    "EVICT_FIRST_MAX": 4096,
+    "EVICT_FIRST_MAX": 12288,
     "FC2_PREFETCH_MAX": 2048,
     "FC2_WAVES_MIN": 24,
     "FC2_WAVES_MAX": 1024,
