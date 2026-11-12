@@ -69,6 +69,8 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     StepEndContext,
     StepResult,
+    StoreMode,
+    StoreTrigger,
     TransferResult,
     make_offload_key,
 )
@@ -279,6 +281,15 @@ class MockOffloadingSpec(OffloadingSpec):
             return result
 
         _cm.resolve_device_pointers = _tracking_resolve
+        # Like the CPU manager: the store mode selects the trigger, and the
+        # store_triggers key sets the triggers directly.
+        default_trigger = (
+            "ON_OVERWRITE" if self.store_mode is StoreMode.LAZY else "ON_COMPUTE"
+        )
+        self.manager.store_triggers = tuple(
+            StoreTrigger[name]
+            for name in self.extra_config.get("store_triggers", [default_trigger])
+        )
 
     def get_manager(self) -> OffloadingManager:
         return self.manager
