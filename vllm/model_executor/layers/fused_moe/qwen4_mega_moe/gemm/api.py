@@ -23,6 +23,7 @@ from vllm.logger import init_logger
 
 from ..layout import NUM_RANKS
 from .fc1_kernel import BlockScaledContiguousGatherGroupedGemmKernel
+from .fc2_astat_kernel import Fc2AStationaryKernel
 from .fc2_kernel import Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel
 from .utils import make_ptr
 
@@ -36,6 +37,7 @@ _GMEM = cute.AddressSpace.gmem
 # Values are (compiled kernel, set of validated (m, n, k, l) problem shapes).
 _fc1_cache: dict[tuple, tuple[Any, set[tuple[int, ...]]]] = {}
 _fc2_cache: dict[tuple, tuple[Any, set[tuple[int, ...]]]] = {}
+_fc2_astat_cache: dict[tuple, Any] = {}
 
 
 @functools.cache
@@ -113,6 +115,12 @@ def fc1(
     prefetch_ids: torch.Tensor | None = None,
     evict_first_b: bool = False,
     prefetch_first_tiles: int = 0,
+    zero_out: torch.Tensor | None = None,
+    zero_quantum: int = 16384,
+    sfa_warp: bool = False,
+    sfa_ahead: int = 3,
+    mcast_tiles: int = 0,
+    early_acc_release: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
 
@@ -161,6 +169,23 @@ def fc1(
         prefetch_first_tiles: L2-prefetch the B rows and scales of each CTA's
             first this many persistent tiles before the grid dependency wait,
             taking M-tile ``m`` as expert ``m`` (the tile lists are not read).
+        zero_out: Contiguous tensor (16 B aligned, a multiple of 16 B) the
+            epilogue warps zero, ``zero_quantum`` bytes per CTA after every
+            tile.
+        zero_quantum: Bytes per CTA and tile for ``zero_out``.
+        sfa_warp: One warp loads the A scales (16 B per row and K-tile)
+            instead of 4 B LDGSTS per row and scale atom; K must be a multiple
+            of 256.
+        sfa_ahead: K-tiles the ``sfa_warp`` loads ahead.
+        mcast_tiles: 2 or 4 (0: off): 128-row tiles on
+            ``cluster_shape_mn=(mcast_tiles, 1)`` clusters that take
+            consecutive tiles; CTAs whose tiles belong to one expert share
+            each B stage by TMA multicast. The tiles past the last one of a
+            cluster write rows that no one reads (``permuted_m`` a multiple
+            of ``128 * mcast_tiles``).
+        early_acc_release: With N-tile 256 the epilogue frees the overlapped
+            accumulator after the first subtile pair it reads (on every
+            other tile that is earlier than after column pair 0).
 
     Returns:
         ``(out, out_scale)``.
@@ -206,7 +231,27 @@ def fc1(
         prefetch_ids is not None,
         evict_first_b,
         prefetch_first_tiles,
+        0 if zero_out is None else zero_quantum,
+        sfa_warp,
+        sfa_ahead,
+        mcast_tiles,
+        early_acc_release,
     )
+    if mcast_tiles and (
+        permuted_m % (128 * mcast_tiles)
+        or tuple(cluster_shape_mn) != (mcast_tiles, 1)
+        or mma_tiler_mn[0] != 128
+    ):
+        raise ValueError(
+            f"mcast_tiles={mcast_tiles} needs 128-row tiles, cluster "
+            f"({mcast_tiles}, 1) and permuted_m % {128 * mcast_tiles} == 0"
+        )
+    if sfa_warp and k % 256:
+        raise ValueError(f"sfa_warp needs K divisible by 256, got {k}")
+    if zero_out is not None and (
+        zero_out.data_ptr() % 16 or zero_out.numel() * zero_out.element_size() % 16
+    ):
+        raise ValueError("zero_out must be 16 B aligned and a multiple of 16 B")
 
     ptrs = (
         make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),
@@ -236,6 +281,10 @@ def fc1(
         cutlass.Int32(0 if prefetch_ids is None else prefetch_ids.numel()),
         cutlass.Int64(b.data_ptr()),
         cutlass.Int64(b_scale.data_ptr()),
+        cutlass.Int64(0 if zero_out is None else zero_out.data_ptr()),
+        cutlass.Int64(
+            0 if zero_out is None else zero_out.numel() * zero_out.element_size()
+        ),
     )
     stream = _stream()
 
@@ -254,6 +303,7 @@ def fc1(
             a_major="k",
             b_major="k",
             c_major="n",
+            mcast_tiles=mcast_tiles,
         ):
             raise ValueError(
                 f"Unsupported FC1 config: mma_tiler_mn={mma_tiler_mn}, "
@@ -275,6 +325,11 @@ def fc1(
                 prefetch_ids=prefetch_ids is not None,
                 evict_first_b=evict_first_b,
                 prefetch_first_tiles=prefetch_first_tiles,
+                zero_quantum=0 if zero_out is None else zero_quantum,
+                sfa_warp_k=k if sfa_warp else 0,
+                sfa_ahead=sfa_ahead,
+                mcast_tiles=mcast_tiles,
+                early_acc_release=early_acc_release,
             )
             compiled = cute.compile(
                 gemm.wrapper,
@@ -476,4 +531,154 @@ def fc2(
             entry = _fc2_cache[key] = (compiled, set())
         entry[1].add(shape)
     entry[0](*ptrs, *dims, stream=stream)
+    return out
+
+
+def fc2_astat(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    alpha: torch.Tensor,
+    tile_idx_to_expert_idx: torch.Tensor,
+    num_non_exiting_tiles: torch.Tensor,
+    tile_idx_to_mn_limit: torch.Tensor,
+    permuted_idx_to_expanded_idx: torch.Tensor,
+    token_final_scales: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    mma_tiler_mn: tuple[int, int],
+    cluster_shape_mn: tuple[int, int],
+    enable_pdl: bool = True,
+    max_active_clusters: int | None = None,
+    k_blocks: int = 2,
+    a_stages: int = 0,
+    b_stages: int = 0,
+    evict_first: int = 0,
+    red_warps: int = 0,
+) -> torch.Tensor:
+    """FC2 with fused finalize, A-stationary schedule.
+
+    Same result as ``fc2`` with fused finalize, but each cluster keeps the A
+    rows of an M tile in shared memory while it walks all N tiles of it (see
+    ``fc2_astat_kernel``).
+
+    Args:
+        a: (permuted_m, k // 2) packed NVFP4 activations (FC1 output).
+        b: (num_experts, n, k // 2) packed NVFP4 weights.
+        a_scale: E4M3 block scales of A, MMA layout.
+        b_scale: E4M3 block scales of B, MMA layout.
+        alpha: (num_experts,) float32 GEMM scale.
+        tile_idx_to_expert_idx: (num_tiles,) int32.
+        num_non_exiting_tiles: (1,) int32.
+        tile_idx_to_mn_limit: (num_tiles,) int32.
+        permuted_idx_to_expanded_idx: (permuted_m,) int32.
+        token_final_scales: (num_tokens, topk) float32 router weights.
+        out: (num_tokens, n) bf16, accumulated into.
+        mma_tiler_mn: MMA tile (M, N).
+        cluster_shape_mn: Cluster shape (M, N).
+        enable_pdl: Launch with programmatic dependent launch.
+        max_active_clusters: Persistent grid size; derived from the device
+            when None.
+        k_blocks: MMA instructions per K-tile.
+        a_stages: K-tile slots of the A ring (0: K-tiles per M tile + 1).
+        b_stages: B pipeline stages (0: what fits).
+        evict_first: L2 evict-first loads: bit 0 B and its scales, bit 1 A
+            and its scales.
+        red_warps: Warps dedicated to the bulk reduces (0: the epilogue warps
+            issue them). They take one column half of the output tile at a
+            time while the epilogue warps convert the next half.
+
+    Returns:
+        ``out``.
+
+    """
+    permuted_m = a.shape[0]
+    num_experts, n, b_k = b.shape
+    k = a.shape[1] * 2
+    num_tokens, topk = token_final_scales.shape
+    if b_k * 2 != k:
+        raise ValueError(f"A and B logical K dimensions must match: {k} vs {b_k * 2}")
+    if token_final_scales.dtype != torch.float32:
+        raise TypeError("token_final_scales must be float32")
+    if tuple(out.shape) != (num_tokens, n):
+        raise ValueError(f"out shape {tuple(out.shape)} != {(num_tokens, n)}")
+    if out.dtype != torch.bfloat16 or not out.is_contiguous():
+        raise ValueError("out must be a contiguous bfloat16 tensor")
+    mma_tiler_mn = (mma_tiler_mn[0], mma_tiler_mn[1])
+    cluster_shape_mn = (cluster_shape_mn[0], cluster_shape_mn[1])
+    if not Fc2AStationaryKernel.can_implement(
+        mma_tiler_mn, cluster_shape_mn, n, k, k_blocks
+    ):
+        raise ValueError(
+            f"Unsupported A-stationary FC2 config: mma_tiler_mn={mma_tiler_mn}, "
+            f"cluster_shape_mn={cluster_shape_mn}, n={n}, k={k}"
+        )
+    mac = _resolve_max_active_clusters(
+        cluster_shape_mn, a.device, max_active_clusters, None
+    )
+    key = (
+        mma_tiler_mn,
+        cluster_shape_mn,
+        n,
+        k,
+        enable_pdl,
+        mac,
+        k_blocks,
+        a_stages,
+        b_stages,
+        evict_first,
+        red_warps,
+    )
+    ptrs = (
+        make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),
+        make_ptr(_AB_DTYPE, b.data_ptr(), _GMEM, assumed_align=32),
+        make_ptr(_SF_DTYPE, a_scale.data_ptr(), _GMEM, assumed_align=16),
+        make_ptr(_SF_DTYPE, b_scale.data_ptr(), _GMEM, assumed_align=16),
+        make_ptr(cutlass.BFloat16, out.data_ptr(), _GMEM, assumed_align=32),
+        make_ptr(cutlass.Float32, alpha.data_ptr(), _GMEM),
+        make_ptr(cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), _GMEM),
+        make_ptr(cutlass.Int32, tile_idx_to_mn_limit.data_ptr(), _GMEM),
+        make_ptr(cutlass.Int32, permuted_idx_to_expanded_idx.data_ptr(), _GMEM),
+        make_ptr(cutlass.Int32, num_non_exiting_tiles.data_ptr(), _GMEM),
+        make_ptr(
+            cutlass.Float32, token_final_scales.data_ptr(), _GMEM, assumed_align=16
+        ),
+    )
+    dims = (
+        cutlass.Int64(permuted_m),
+        cutlass.Int64(num_experts),
+        cutlass.Int64(num_tokens),
+        cutlass.Int64(topk),
+        cutlass.Int64(0),
+        *(cutlass.Int64(0) for _ in range(8)),
+        cutlass.Int32(1),
+    )
+    stream = _stream()
+    compiled = _fc2_astat_cache.get(key)
+    if compiled is None:
+        _check_sm100(a.device)
+        gemm = Fc2AStationaryKernel(
+            sf_vec_size=SF_VEC_SIZE,
+            mma_tiler_mn=mma_tiler_mn,
+            cluster_shape_mn=cluster_shape_mn,
+            n=n,
+            k=k,
+            enable_pdl=enable_pdl,
+            k_blocks=k_blocks,
+            a_stages=a_stages,
+            b_stages=b_stages,
+            evict_first=evict_first,
+            red_warps=red_warps,
+        )
+        compiled = _fc2_astat_cache[key] = cute.compile(
+            gemm.wrapper,
+            *ptrs,
+            *dims,
+            tile_size=mma_tiler_mn[0],
+            scaling_vector_size=SF_VEC_SIZE,
+            max_active_clusters=mac,
+            stream=stream,
+        )
+    compiled(*ptrs, *dims, stream=stream)
     return out

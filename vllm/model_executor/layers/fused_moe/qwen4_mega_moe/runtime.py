@@ -70,6 +70,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "FC2_WAVES_MAX": 1024,
     "EARLY_TRIGGER_MIN": 64,
     "EARLY_TRIGGER_MAX": 256,
+    "FC1_EARLY_ACC_MIN": 1,
 }
 
 
@@ -239,6 +240,9 @@ class Qwen4MegaMoEWorkspace:
         # own grid dependency wait instead of after the exchange.
         self.early_trigger_min_tokens = _switch_point("EARLY_TRIGGER_MIN")
         self.early_trigger_max_tokens = _switch_point("EARLY_TRIGGER_MAX")
+        # From this many tokens (FC1 N-tile 256), FC1's epilogue frees the
+        # overlapped accumulator after the first subtile pair it reads.
+        self.fc1_early_acc_min_tokens = _switch_point("FC1_EARLY_ACC_MIN")
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -294,6 +298,7 @@ class Qwen4MegaMoEWorkspace:
         if self.early_trigger_min_tokens <= self.early_trigger_max_tokens:
             for b in (self.early_trigger_min_tokens, self.early_trigger_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
+        bounds.add(self.fc1_early_acc_min_tokens)
         return sorted({min(b, self.cap) for b in bounds})
 
     def _kernels(
@@ -379,6 +384,7 @@ class Qwen4MegaMoEWorkspace:
         pusher=None,
         evict_first: bool = False,
         prefetch_tiles: int = 0,
+        early_acc_release: bool = False,
     ) -> None:
         from .gemm import api as gemm_api
 
@@ -417,6 +423,7 @@ class Qwen4MegaMoEWorkspace:
             ),
             evict_first_b=evict_first,
             prefetch_first_tiles=prefetch_tiles,
+            early_acc_release=early_acc_release,
         )
 
     def _fc2(
@@ -520,6 +527,7 @@ class Qwen4MegaMoEWorkspace:
             self._pusher(hint, sg, tac) if sg else None,
             ef,
             self.fc1_prefetch_tiles if fc1_pf else 0,
+            tac.fc1_tile_n == 256 and hint >= self.fc1_early_acc_min_tokens,
         )
         self._fc2(w, tac, direct, ef, self._fc2_prefetch_waves(hint))
         comb(
