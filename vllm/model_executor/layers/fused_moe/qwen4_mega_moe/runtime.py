@@ -81,6 +81,8 @@ TINY_SORT_RECV_TOKENS = 256
 # short to pay for it; above the second the experts get a second M-tile
 # (about 105 rows each on average) and the guess fails.
 FC1_PREFETCH_RECV_TOKENS = (256, 5376)
+# FC1's A-scale warp pays once the experts get about 160 rows each.
+FC1_SFA_WARP_RECV_TOKENS = 8192
 
 
 def _switch_point(name: str) -> int:
@@ -251,6 +253,14 @@ class Qwen4MegaMoEWorkspace:
         # count first.
         self.fc1_pair_min_tokens = _switch_point("FC1_PAIR_MIN")
         self.fc1_pair_order = 1
+        # From this many tokens (without the streaming dispatch), one FC1
+        # warp loads the A scales with 16 B loads instead of 4 B LDGSTS per
+        # scale atom.
+        self.fc1_sfa_warp_min_tokens = int(
+            os.environ.get(
+                "Q4MOE_FC1_SFA_WARP_MIN", FC1_SFA_WARP_RECV_TOKENS // NUM_RANKS
+            )
+        )
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -306,7 +316,11 @@ class Qwen4MegaMoEWorkspace:
         if self.early_trigger_min_tokens <= self.early_trigger_max_tokens:
             for b in (self.early_trigger_min_tokens, self.early_trigger_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
-        bounds |= {self.fc1_early_acc_min_tokens, self.fc1_pair_min_tokens}
+        bounds |= {
+            self.fc1_early_acc_min_tokens,
+            self.fc1_pair_min_tokens,
+            self.fc1_sfa_warp_min_tokens,
+        }
         return sorted({min(b, self.cap) for b in bounds})
 
     def _kernels(
@@ -396,6 +410,7 @@ class Qwen4MegaMoEWorkspace:
         prefetch_tiles: int = 0,
         early_acc_release: bool = False,
         pair: bool = False,
+        sfa_warp: bool = False,
     ) -> None:
         from .gemm import api as gemm_api
 
@@ -436,6 +451,7 @@ class Qwen4MegaMoEWorkspace:
             prefetch_first_tiles=prefetch_tiles,
             early_acc_release=early_acc_release,
             mcast_tiles=2 if pair else 0,
+            sfa_warp=sfa_warp,
         )
 
     def _fc2(
@@ -543,6 +559,7 @@ class Qwen4MegaMoEWorkspace:
             self.fc1_prefetch_tiles if fc1_pf else 0,
             tac.fc1_tile_n == 256 and hint >= self.fc1_early_acc_min_tokens,
             pair,
+            sg == 0 and hint >= self.fc1_sfa_warp_min_tokens,
         )
         self._fc2(w, tac, direct, ef, self._fc2_prefetch_waves(hint))
         comb(
