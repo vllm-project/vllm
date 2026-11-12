@@ -130,7 +130,6 @@ class Fc2AStationaryKernel:
         self.evict_first = evict_first
         self.red_warps = red_warps
         self.red_warp = red_warps > 0
-        assert not (self.red_warp and direct_write_home_rank)
         self.enable_pdl = enable_pdl
         self.direct_write_home_rank = direct_write_home_rank
         self.k_blocks = k_blocks
@@ -554,6 +553,25 @@ class Fc2AStationaryKernel:
         )
         tCtSF_compact_s2t = thr_copy_s2t.partition_D(tCtSF_compact)
         return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
+
+    @cute.jit
+    def _home_base(self, src_rank, b0, b1, b2, b3, b4, b5, b6, b7):
+        base = b0
+        if src_rank == 1:
+            base = b1
+        if src_rank == 2:
+            base = b2
+        if src_rank == 3:
+            base = b3
+        if src_rank == 4:
+            base = b4
+        if src_rank == 5:
+            base = b5
+        if src_rank == 6:
+            base = b6
+        if src_rank == 7:
+            base = b7
+        return base
 
     @cute.jit
     def _unit_tile(self, i, cluster_id, nclusters, rounds):
@@ -1431,13 +1449,42 @@ class Fc2AStationaryKernel:
                         )
                         r = lane
                         while r < nrows:
-                            blk_reduce_bf16(
-                                cute.domain_offset(
-                                    (sMetaTokenIdx[(r, meta_idx)], n_start, 0), out
-                                ),
-                                cute.domain_offset((r, q * half_n, 0), sC),
-                                half_bytes,
-                            )
+                            token = sMetaTokenIdx[(r, meta_idx)]
+                            src = cute.domain_offset((r, q * half_n, 0), sC)
+                            if cutlass.const_expr(self.direct_write_home_rank):
+                                if (token >> 30) & 1 != 0:
+                                    token = token & ((1 << 30) - 1)
+                                    src_rank = token // rows_per_src
+                                    ptx.bulk_s2g(
+                                        self._home_base(
+                                            src_rank,
+                                            dst_base0,
+                                            dst_base1,
+                                            dst_base2,
+                                            dst_base3,
+                                            dst_base4,
+                                            dst_base5,
+                                            dst_base6,
+                                            dst_base7,
+                                        )
+                                        + cutlass.Int64(token - src_rank * rows_per_src)
+                                        * (self.n_dim * 2)
+                                        + cutlass.Int64(n_start) * 2,
+                                        src.iterator.toint(),
+                                        half_bytes,
+                                    )
+                                else:
+                                    blk_reduce_bf16(
+                                        cute.domain_offset((token, n_start, 0), out),
+                                        src,
+                                        half_bytes,
+                                    )
+                            else:
+                                blk_reduce_bf16(
+                                    cute.domain_offset((token, n_start, 0), out),
+                                    src,
+                                    half_bytes,
+                                )
                             r += self.threads_per_warp * self.red_warps
                         cute.arch.cp_async_bulk_commit_group()
                         cute.arch.cp_async_bulk_wait_group(0, read=True)

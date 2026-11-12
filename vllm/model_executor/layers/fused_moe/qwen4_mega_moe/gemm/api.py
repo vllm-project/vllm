@@ -556,6 +556,7 @@ def fc2_astat(
     b_stages: int = 0,
     evict_first: int = 0,
     red_warps: int = 0,
+    direct_write_home_rank: tuple[int, tuple[int, ...], int] | None = None,
 ) -> torch.Tensor:
     """FC2 with fused finalize, A-stationary schedule.
 
@@ -588,6 +589,7 @@ def fc2_astat(
         red_warps: Warps dedicated to the bulk reduces (0: the epilogue warps
             issue them). They take one column half of the output tile at a
             time while the epilogue warps convert the next half.
+        direct_write_home_rank: See ``fc2``.
 
     Returns:
         ``out``.
@@ -629,7 +631,9 @@ def fc2_astat(
         b_stages,
         evict_first,
         red_warps,
+        direct_write_home_rank is not None,
     )
+    rlocal, bases, rows_per_src = direct_write_home_rank or (0, (0,) * 8, 1)
     ptrs = (
         make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),
         make_ptr(_AB_DTYPE, b.data_ptr(), _GMEM, assumed_align=32),
@@ -650,9 +654,9 @@ def fc2_astat(
         cutlass.Int64(num_experts),
         cutlass.Int64(num_tokens),
         cutlass.Int64(topk),
-        cutlass.Int64(0),
-        *(cutlass.Int64(0) for _ in range(8)),
-        cutlass.Int32(1),
+        cutlass.Int64(rlocal),
+        *(cutlass.Int64(x) for x in bases),
+        cutlass.Int32(rows_per_src),
     )
     stream = _stream()
     compiled = _fc2_astat_cache.get(key)
@@ -665,6 +669,7 @@ def fc2_astat(
             n=n,
             k=k,
             enable_pdl=enable_pdl,
+            direct_write_home_rank=direct_write_home_rank is not None,
             k_blocks=k_blocks,
             a_stages=a_stages,
             b_stages=b_stages,

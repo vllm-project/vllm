@@ -47,6 +47,10 @@ _OFF = 1 << 30
 # waves; that depends on the local expert count, not linearly on NUM_RANKS.
 _FC1_N128_MAX = {2: 896, 4: 1152, 8: 736}[NUM_RANKS]
 
+# The A-stationary FC2 pays only in these ranges; on DEP4 it loses at every
+# size, also with the direct writes off.
+_FC2_ASTAT = {2: (4096, 12288), 4: (_OFF, _OFF), 8: (12288, _OFF)}[NUM_RANKS]
+
 # Best FlashInfer cute_dsl tactics (upper bound on tokens per rank -> tactic).
 GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
     (20, GemmTactic(128, 1, 128, 2)),
@@ -72,6 +76,8 @@ _SWITCH_POINTS: dict[str, int] = {
     "EARLY_TRIGGER_MAX": 256,
     "FC1_EARLY_ACC_MIN": 1,
     "FC1_PAIR_MIN": 1536,
+    "FC2_ASTAT_MIN": _FC2_ASTAT[0],
+    "FC2_ASTAT_MAX": _FC2_ASTAT[1],
 }
 
 
@@ -261,6 +267,14 @@ class Qwen4MegaMoEWorkspace:
                 "Q4MOE_FC1_SFA_WARP_MIN", FC1_SFA_WARP_RECV_TOKENS // NUM_RANKS
             )
         )
+        # In this range, FC2 keeps each M tile's A rows in shared memory while
+        # it walks the tile's N tiles (``gemm.api.fc2_astat``), loads A and B
+        # L2 evict-first (bits 1 and 0 of fc2_astat_evict), and
+        # fc2_astat_red_warps warps issue its bulk reduces and direct writes.
+        self.fc2_astat_min_tokens = _switch_point("FC2_ASTAT_MIN")
+        self.fc2_astat_max_tokens = _switch_point("FC2_ASTAT_MAX")
+        self.fc2_astat_evict = 3
+        self.fc2_astat_red_warps = 4
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -320,6 +334,8 @@ class Qwen4MegaMoEWorkspace:
             self.fc1_early_acc_min_tokens,
             self.fc1_pair_min_tokens,
             self.fc1_sfa_warp_min_tokens,
+            self.fc2_astat_min_tokens,
+            self.fc2_astat_max_tokens + 1,
         }
         return sorted({min(b, self.cap) for b in bounds})
 
@@ -461,10 +477,11 @@ class Qwen4MegaMoEWorkspace:
         direct: bool,
         evict_first: bool = False,
         prefetch_waves: int = 0,
+        astat: bool = False,
     ) -> None:
         from .gemm import api as gemm_api
 
-        gemm_api.fc2(
+        args = dict(
             a=self.inter,
             b=w.w2,
             a_scale=self.inter_sf,
@@ -484,10 +501,20 @@ class Qwen4MegaMoEWorkspace:
                 if direct
                 else None
             ),
-            prefetch_b=prefetch_waves > 0,
-            evict_first_b=evict_first,
-            prefetch_b_waves=max(prefetch_waves, 1),
         )
+        if astat:
+            gemm_api.fc2_astat(
+                **args,
+                evict_first=self.fc2_astat_evict,
+                red_warps=self.fc2_astat_red_warps,
+            )
+        else:
+            gemm_api.fc2(
+                **args,
+                prefetch_b=prefetch_waves > 0,
+                evict_first_b=evict_first,
+                prefetch_b_waves=max(prefetch_waves, 1),
+            )
 
     def _fc2_prefetch_waves(self, hint: int) -> int:
         if hint > self.fc2_prefetch_max_tokens:
@@ -561,7 +588,14 @@ class Qwen4MegaMoEWorkspace:
             pair,
             sg == 0 and hint >= self.fc1_sfa_warp_min_tokens,
         )
-        self._fc2(w, tac, direct, ef, self._fc2_prefetch_waves(hint))
+        self._fc2(
+            w,
+            tac,
+            direct,
+            ef,
+            self._fc2_prefetch_waves(hint),
+            self.fc2_astat_min_tokens <= hint <= self.fc2_astat_max_tokens,
+        )
         comb(
             I64(output.data_ptr()),
             I64(topk_ids.data_ptr()),
