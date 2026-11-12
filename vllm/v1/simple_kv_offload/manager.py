@@ -366,6 +366,33 @@ class SimpleCPUOffloadScheduler:
         Called by Scheduler after kv_cache_manager is ready."""
         self._gpu_block_pool = gpu_block_pool
 
+    def preview_num_matched_tokens(self, request, num_computed_tokens: int) -> int:
+        """Read-only CPU suffix estimate; admission must look up and pin again.
+
+        This does not touch LRU/refcounts, publish pending hits or submit copies.
+        A hit can disappear between this estimate and actual admission.
+        """
+        if request.skip_reading_external_kv:
+            return 0
+        if num_computed_tokens % self.block_size:
+            return 0
+        for group_id in self.prefix_cacheable_group_ids:
+            spec = self.cpu_kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
+            if isinstance(spec, ChunkedLocalAttentionSpec) and (
+                num_computed_tokens % spec.attention_chunk_size
+            ):
+                return 0
+        remaining = request.block_hashes[
+            num_computed_tokens // self.hash_block_size:
+        ]
+        limit = request.num_tokens - 1 - num_computed_tokens
+        if not remaining or limit <= 0:
+            return 0
+        _, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(
+            remaining, limit
+        )
+        return hit_length
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
