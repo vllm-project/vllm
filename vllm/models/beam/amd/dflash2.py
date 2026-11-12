@@ -14,6 +14,8 @@ the context K/V precompute runs eagerly as a few fused kernels.
 
 from collections.abc import Iterable
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -46,6 +48,8 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.utils import refill_derived
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+
+from .dflash2_attention import BeamDFlash2AttentionBackend
 
 logger = init_logger(__name__)
 
@@ -108,6 +112,11 @@ class DFlash2BeamAttention(nn.Module):
             cache_config=cache_config,
             per_layer_sliding_window=config.sliding_window,
             prefix=f"{prefix}.attn",
+            attn_backend=(
+                None
+                if os.environ.get("VLLM_BEAM_DFLASH2_SPLIT_KV", "1") == "0"
+                else BeamDFlash2AttentionBackend
+            ),
         )
         backend = self.attn.attn_backend
         self.fuse_kv_insert = (
