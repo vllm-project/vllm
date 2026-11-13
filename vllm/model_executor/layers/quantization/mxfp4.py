@@ -474,6 +474,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        routing_replay_out: torch.Tensor | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.is_monolithic
         assert self.moe_kernel is not None
@@ -493,6 +494,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             routing_sink=layer.routing_sink,
             input_ids=input_ids,
             hash_indices_table=layer.hash_indices_table,
+            routing_replay_out=routing_replay_out,
         )
 
 
@@ -954,6 +956,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        routing_replay_out: torch.Tensor | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.is_monolithic
         assert self.moe_kernel is not None
@@ -973,6 +976,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             routing_sink=layer.routing_sink,
             input_ids=input_ids,
             hash_indices_table=layer.hash_indices_table,
+            routing_replay_out=routing_replay_out,
         )
 
 
@@ -981,6 +985,10 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
 
     # Processed weights no longer match the registered checkpoint names.
     supports_pre_processed_weights = False
+
+    @property
+    def supports_expert_substitution(self) -> bool:
+        return True
 
     def _select_backend(
         self,

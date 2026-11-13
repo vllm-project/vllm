@@ -434,7 +434,7 @@ def test_require_decomposed_backend_rejects_monolithic_kernels(
     mock_supports_current_device,
     require_decomposed_backend,
 ):
-    """Expert substitution adjusts routes, so the kernel must not route itself."""
+    """Route rewriting requires routing to run before the expert kernel."""
     from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
         TrtLlmBf16ExpertsMonolithic,
     )
