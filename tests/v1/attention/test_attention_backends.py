@@ -3006,7 +3006,7 @@ def test_flashinfer_prims_customize_spec_splits_fp8_planes(
     platform = _prims_platform_stub(arch)
     monkeypatch.setenv(_PRIMS_ENV, env)
     monkeypatch.setattr(flashinfer_backend, "current_platform", platform)
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=1600,
         num_kv_heads=4,
         head_size=256,
@@ -3029,15 +3029,18 @@ def test_flashinfer_prims_customize_spec_splits_fp8_planes(
     ("env", "expected"),
     [
         pytest.param("cute-dsl-prims", (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC), id="prims"),
-        pytest.param("auto", None, id="auto"),
+        pytest.param("auto", None, id="auto-delegates"),
     ],
 )
 def test_flashinfer_prims_supported_kv_cache_layouts(monkeypatch, env, expected):
     from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+    from vllm.v1.attention.backends.utils import get_flashinfer_kv_cache_layouts
 
     platform = _prims_platform_stub((12, 0))
     monkeypatch.setenv(_PRIMS_ENV, env)
     monkeypatch.setattr(flashinfer_backend, "current_platform", platform)
+    if expected is None:
+        expected = get_flashinfer_kv_cache_layouts()
     assert flashinfer_backend.FlashInferBackend.supported_kv_cache_layouts() == expected
 
 
@@ -3086,7 +3089,7 @@ def test_flashinfer_prims_prefill_correctness():
     block_table = (starts[:, None] + torch.arange(max_pages)).int().to(device)
 
     spec = fi.FlashInferBackend.customize_spec(
-        FullAttentionSpec(
+        AttentionSpec(
             block_size=bs,
             num_kv_heads=num_kv_heads,
             head_size=d,
