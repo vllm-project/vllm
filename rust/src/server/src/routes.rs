@@ -11,6 +11,7 @@ mod generative_scoring;
 mod health;
 mod inference;
 mod kv_event_sources;
+mod kv_identity;
 mod load;
 mod lora;
 mod metrics;
@@ -290,7 +291,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     }
 
     if has_engine_core {
-        router = router.route("/kv_event_sources", get(kv_event_sources::kv_event_sources));
+        router = router
+            .route("/kv_event_sources", get(kv_event_sources::kv_event_sources))
+            .route("/kv_identity", get(kv_identity::kv_identity));
     }
 
     if let Some(profiler) = &state.profiler {
