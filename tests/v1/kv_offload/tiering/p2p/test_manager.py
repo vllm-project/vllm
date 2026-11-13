@@ -8,6 +8,7 @@ using fake transport and session objects.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import mmap
 import threading
@@ -3965,6 +3966,49 @@ def test_p2p_registration_only_enables_new_requests(drain_peers):
     assert warming.lookup(key, new) is LookupResult.HIT
     warming.on_request_finished(new)
     ready.on_request_finished(old)
+
+
+def test_kv_identity_change_waits_for_background_setup(monkeypatch, manager_lock):
+    """A KV identity change while background setup creates the transport must
+    reach that transport, or peers with the previous weights would match."""
+
+    class _FieldsData(_FakeData):
+        def set_config_fields(self, config_fields):
+            self.kv_identity = config_fields["kv_identity"]
+
+    data = _FieldsData("A:1")
+    creating, release = threading.Event(), threading.Event()
+
+    def create_transport(*_, config_fields, **__):
+        data.set_config_fields(config_fields)
+        creating.set()
+        release.wait(5)
+        return data
+
+    monkeypatch.setattr(manager_module, "NixlTransport", create_transport)
+    monkeypatch.setattr(
+        manager_module, "ZmqTransport", lambda local_id, *_: _LoopbackControl(local_id)
+    )
+    config = make_offloading_config()
+    spec = CPUOffloadingSpec(
+        dataclasses.replace(
+            config, model=dataclasses.replace(config.model, kv_identity="old")
+        )
+    )
+    spec.async_init = True
+    tier = P2PSecondaryTierManager(
+        spec, _parent_ctx(memoryview(bytearray(65536)), manager_lock), host="A", port=1
+    )
+    try:
+        tier.start_background_init()
+        assert creating.wait(5)
+        change = threading.Thread(target=tier.set_kv_identity, args=("new",))
+        change.start()
+        release.set()
+        change.join(5)
+        assert data.kv_identity == "new"
+    finally:
+        tier.shutdown()
 
 
 @pytest.mark.parametrize("bound", [False, True])
