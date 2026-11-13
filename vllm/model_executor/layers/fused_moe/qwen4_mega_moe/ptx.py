@@ -54,6 +54,22 @@ def ld_v4(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_v4_pred(addr, pred, *, loc=None, ip=None):
+    """``ld_v4`` if ``pred`` != 0, else zeros without a memory access."""
+    res = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [_i64(addr, loc, ip), _i32(pred, loc, ip)],
+        "{ .reg .pred p; setp.ne.b32 p, $5, 0; "
+        "mov.b32 $0, 0; mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0; "
+        "@p ld.global.v4.b32 {$0, $1, $2, $3}, [$4]; }",
+        "=r,=r,=r,=r,l,r",
+        loc,
+        ip,
+    )
+    return _unpack(res, 4, loc, ip)
+
+
+@dsl_user_op
 def ld_b32(addr, *, loc=None, ip=None):
     return Int32(
         _asm(T.i32(), [_i64(addr, loc, ip)], "ld.global.b32 $0, [$1];", "=r,l", loc, ip)

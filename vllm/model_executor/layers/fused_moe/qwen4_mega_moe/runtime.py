@@ -262,9 +262,8 @@ class Qwen4MegaMoEWorkspace:
         # count first.
         self.fc1_pair_min_tokens = _switch_point("FC1_PAIR_MIN")
         self.fc1_pair_order = 1
-        # From this many tokens (without the streaming dispatch), one FC1
-        # warp loads the A scales with 16 B loads instead of 4 B LDGSTS per
-        # scale atom.
+        # From this many tokens, one FC1 warp loads the A scales with 16 B
+        # loads instead of 4 B LDGSTS per scale atom.
         self.fc1_sfa_warp_min_tokens = int(
             os.environ.get(
                 "Q4MOE_FC1_SFA_WARP_MIN", FC1_SFA_WARP_RECV_TOKENS // NUM_RANKS
@@ -647,7 +646,7 @@ class Qwen4MegaMoEWorkspace:
             fc1_pf,
             tac.fc1_tile_n == 256 and hint >= self.fc1_early_acc_min_tokens,
             pair,
-            sg == 0 and hint >= self.fc1_sfa_warp_min_tokens,
+            hint >= self.fc1_sfa_warp_min_tokens,
             exact,
         )
         self._fc2(

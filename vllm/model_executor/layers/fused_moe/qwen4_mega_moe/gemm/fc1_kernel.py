@@ -362,7 +362,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self.sfa_warp = sfa_warp_k > 0
         self.sfa_k_tiles = sfa_warp_k // 256
         self.sfa_ahead = sfa_ahead
-        assert not (self.sfa_warp and pusher is not None)
         # qwen4_mega_moe: 1-CTA MMAs on a (mcast_tiles, 1) cluster that takes
         # consecutive tiles. The CTAs whose tiles belong to one expert split
         # every B (and SFB) stage into cluster-size slices, each issued by one
@@ -1156,7 +1155,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         rows in one scale atom as one 16 B line of the atom. Then it arrives
         on the A stage, or with 2-CTA MMAs waits for the LDGSTS of the stage
         and forwards it to the leader CTA. Padding rows take token 0's scales
-        (their A rows are zero-filled)."""
+        (their A rows are zero-filled); with the streaming dispatch, where
+        token 0 may still be in flight, zeros without a load."""
         lane = cute.arch.lane_idx()
         tile_m = self.cta_tile_shape_mnk[0]
         sf_ktile_bytes = self.mma_tiler[2] // self.sf_vec_size
@@ -1171,6 +1171,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         )
         tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
         srcs = cute.make_rmem_tensor((4,), cutlass.Int64)
+        valid = cute.make_rmem_tensor((4,), cutlass.Int32)
         tile_info_pipeline.consumer_wait(info_state)
         tile_info[0] = sInfo[(0, info_state.index)]
         tile_info[3] = sInfo[(3, info_state.index)]
@@ -1183,15 +1184,24 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             for j in cutlass.range_constexpr(4):
                 r = tile_info[0] * tile_m + 32 * j + lane
                 tok = cutlass.Int32(0)
+                valid[j] = cutlass.Int32(0)
                 if r < tile_info[4]:
                     tok = token_ids[r] // self.topk
+                    valid[j] = cutlass.Int32(1)
                 srcs[j] = sf_base + cutlass.Int64(tok) * sf_row_bytes
             w = [None] * self.sfa_k_tiles
             for k_tile in cutlass.range_constexpr(self.sfa_k_tiles + self.sfa_ahead):
                 if cutlass.const_expr(k_tile < self.sfa_k_tiles):
-                    w[k_tile] = [
-                        ptx.ld_v4(srcs[j] + k_tile * sf_ktile_bytes) for j in range(4)
-                    ]
+                    if cutlass.const_expr(self.stream_group > 0):
+                        w[k_tile] = [
+                            ptx.ld_v4_pred(srcs[j] + k_tile * sf_ktile_bytes, valid[j])
+                            for j in range(4)
+                        ]
+                    else:
+                        w[k_tile] = [
+                            ptx.ld_v4(srcs[j] + k_tile * sf_ktile_bytes)
+                            for j in range(4)
+                        ]
                 kt = k_tile - self.sfa_ahead
                 if cutlass.const_expr(kt >= 0):
                     a_pipeline.sync_object_empty.wait(st.index, st.phase)
