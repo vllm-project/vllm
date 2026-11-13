@@ -975,6 +975,10 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
     # Processed weights no longer match the registered checkpoint names.
     supports_pre_processed_weights = False
 
+    @property
+    def supports_expert_substitution(self) -> bool:
+        return True
+
     def _select_backend(
         self,
     ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:

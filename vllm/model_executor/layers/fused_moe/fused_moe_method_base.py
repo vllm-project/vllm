@@ -33,10 +33,12 @@ class FusedMoEMethodBase(QuantizeMethodBase):
 
     @property
     def supports_expert_substitution(self) -> bool:
-        """Whether collapsed (constant-output) experts can replace rows of the
-        expert weights. Requires every per-expert tensor (weights and scales)
+        """Whether constant novice experts can replace expert weight rows.
+
+        Requires every per-expert tensor (weights and scales)
         to load through the expert-ID mapping so compact physical rows stay
-        consistent, and a decomposed ``apply`` path."""
+        consistent. Execution backend capabilities are checked separately.
+        """
         return False
 
     @property

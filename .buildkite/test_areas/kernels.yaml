@@ -1388,6 +1388,7 @@ steps:
     - pytest -v -s tests/kernels/moe/test_moe_layer.py
     - pytest -v -s tests/kernels/moe/test_deepep_v2_moe.py
     - pytest -v -s tests/kernels/moe/test_deepep_v2_async_finalize.py
+    - pytest -v -s tests/kernels/moe/test_expert_substitution.py
   mirror:
     amd:
       automatic_shard: true

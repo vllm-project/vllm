@@ -1,16 +1,63 @@
 # Expert substitution (MoNE)
 
 [Mixture of Novices and Experts (MoNE)](https://arxiv.org/abs/2507.00390)
-prunes MoE layers by replacing low-importance experts with "novices" that
-return a constant vector. vLLM loads the retained experts into compact weights
-and adds the novices' output separately, so pruned experts use no MLP weight
-memory and no MoE backend needs to know about them.
+replaces low-importance MoE experts with "novices" that return constant vectors.
+vLLM stores only retained expert MLPs and novice vectors, and combines their
+outputs using the model's router weights.
+
+## Loading a MoNE checkpoint
+
+Load a compatible llmcompressor `MoNePruningModifier` export normally, such as
+[Qwen3.6-35B-A3B-MoNe-20](https://huggingface.co/inference-optimization/Qwen3.6-35B-A3B-MoNe-20):
+
+```python
+from vllm import LLM
+
+llm = LLM(model="inference-optimization/Qwen3.6-35B-A3B-MoNe-20")
+```
+
+The same checkpoint works with `vllm serve`. Metadata enables MoNE
+automatically; unpruned layers use their normal implementation.
+
+Request TRT-LLM with `kernel_config={"moe_backend": "flashinfer_trtllm"}`
+in `LLM`, or `--kernel-config '{"moe_backend": "flashinfer_trtllm"}'` when
+serving. MXFP4 requires explicit selection; INT4 also requires
+`VLLM_USE_FLASHINFER_MOE_INT4=1`. Automatic selection can fall back to a
+compatible decomposed backend.
+
+## Supported formats and limitations
+
+Both decomposed and TRT-LLM monolithic execution support unquantized experts
+and compressed-tensors FP8 (per-tensor or block-scaled), NVFP4, MXFP4, and
+symmetric group-32 INT4. Other quantization formats are not enabled for MoNE.
+
+MoNE's monolithic path reconstructs novice weights only for ungrouped,
+renormalized softmax routing (`Renormalize` or `RenormalizeNaive`). Other routing
+methods need a compatible decomposed backend.
+
+Tensor parallelism is supported. Loading handles pipeline-stage and MTP
+ownership; full distributed generation is not validated. Models must use
+`FusedMoEFactory` with default `RoutedExperts`, one substituted MoE per decoder
+layer, and exactly one layer index in its prefix. Paths bypassing the factory,
+such as native MegaMoE, are not supported.
+
+Expert, data, prefill context, and sequence parallelism, EPLB, MoE LoRA, fused
+shared experts, router weighting on expert inputs, custom `RoutedExperts`
+classes, and routed input/output transforms are rejected at initialization.
+Deferred MoE finalize and layerwise weight reloads are also unsupported.
+
+Grouped-routing exports must preserve expert groups. Globally moving retained
+experts before novices can change routing when `n_group > 1` and
+`topk_group < n_group`. Affected exports need correction in llm-compressor;
+vLLM does not detect or repair this. Single-group routing is unaffected.
 
 ## Checkpoint format
 
-The checkpoint keeps the original architecture and is produced by
-llmcompressor's `MoNePruningModifier`. `config.json` declares the per-layer
-retained expert count in `quantization_config.moe_sparsity_config`:
+Let `E` be the original expert count, including novices, and `R` the retained
+count.
+
+Keep the original architecture and declare retained counts in
+`quantization_config.moe_sparsity_config`:
 
 ```json
 {
@@ -29,21 +76,18 @@ retained expert count in `quantization_config.moe_sparsity_config`:
 }
 ```
 
-The `num_experts` list is indexed by decoder layer; `null` entries denote
-layers that keep all of their experts (including dense layers). For VLMs the
-`quantization_config` may live on the text config.
+Index the list by decoder layer, including dense layers. Use `null` or `E` for
+unpruned layers; other counts must satisfy `1 <= R < E`. Keep the architecture's
+expert count at `E`. VLM metadata may be on the text or outer model config.
 
-Each MoE layer stores:
+In each pruned layer:
 
-* the router (`mlp.gate.weight`) at its full original width, with rows
-  reordered so the retained experts occupy the leading rows and the collapsed
-  experts the trailing rows;
-* the retained experts left-shifted into compact stacked tensors
-  `mlp.experts.gate_up_proj` (`[retained, 2 * intermediate, hidden]`) and
-  `mlp.experts.down_proj` (`[retained, hidden, intermediate]`), so physical
-  row `r` holds the expert of router row `r`;
-* one `mlp.experts.novices` tensor of shape
-  `[num_collapsed, hidden_size]` whose rows match the trailing router rows.
+* Router rows `[0, R)` name retained experts; rows `[R, E)` name novices.
+* Compact expert tensors contain only the `R` retained MLPs, in router order.
+* A floating-point `mlp.experts.novices` tensor has shape `[E - R, hidden_size]`,
+  with row `j - R` holding the constant for logical expert `j`.
+
+The first layer above uses these unquantized stacked tensors:
 
 ```text
 model.layers.0.mlp.gate.weight            # [128, hidden]
@@ -52,52 +96,47 @@ model.layers.0.mlp.experts.down_proj      # [109, hidden, intermediate]
 model.layers.0.mlp.experts.novices        # [19, hidden]
 ```
 
-## Semantics
+Keep the model's existing layout and projection names. Per-expert exports use
+IDs `0` through `R - 1`, for example `mlp.experts.0.gate_proj.weight`.
+DeepSeek V3.2 NVIDIA and GLM-5-Next require this per-expert layout.
 
-For a collapsed expert `j` with constant `v_j` and router weight `w_j(x)`, the
-expert contributes `w_j(x) v_j`. Routing is unchanged: the router scores all
-of its rows and router weights are neither renormalized nor redistributed to
-retained experts.
+Loading fails if a local novice tensor is missing, has the wrong shape, or
+contains NaNs. Direct `load_weights` calls can update individual novice tensors.
 
-## Execution
+Metadata alone cannot convert a checkpoint: router rows, retained weights, and
+novices must agree. Legacy `approximate_experts` / `.approx_value` and
+transform-based substitution formats are not supported.
 
-`FusedMoEFactory` matches each MoE layer to `moe_sparsity_config` by the layer
-index in its prefix and, for a match, builds `SubstitutedRoutedExperts`, which:
+Quantized weights and per-expert scales retain their format with leading
+dimension `R`; novices remain floating point. Unlike the unquantized example,
+`config_groups` must describe the quantized projections, including stacked
+targets such as `mlp.experts.gate_up_proj`.
 
-1. allocates weights only for retained experts, one per leading router row;
-2. after routing, sums `w_j(x) v_j` over collapsed routes in FP32;
-3. rewrites collapsed routes as zero-weight routes to physical expert 0 and
-   retained routes as compact physical IDs, preserving the
-   `[num_tokens, top_k]` contract of every decomposed backend;
-4. adds the constant output on one tensor-parallel rank, before the partial
-   outputs are all-reduced.
+## Semantics and execution
 
-Zero-weight routes may schedule some unnecessary GEMM work; the memory savings
-are unaffected. Monolithic backends route internally and are not selected.
+A novice contributes its constant vector times its routing weight, retaining
+the model's top-k, normalization, and scaling rules. Novice weights are not
+redistributed to retained experts. For example:
 
-## Weight loading
+```text
+0.25 * expert_0(x) + 0.75 * novice_3
+```
 
-Retained experts are loaded from the compact stacked tensors through the
-standard fused expert mapping; the stacked rows already match the compact
-physical rows. `novices` tensors are consumed at the model's `load_weights`
-boundary, so initial loading and direct weight updates share one path.
-`novices` tensors of layers that the model does not build (other pipeline
-stages, MTP layers) are passed through to the model's loader, which skips them
-like any other weight it does not own. Loading fails if a local collapsed
-expert layer has no `novices` tensor.
+Both paths store only `R` MLPs and add novice output once, on TP rank 0 before
+scaling and reduction. Novice calculation uses dense weights in the vectors'
+dtype even when no novices are selected, with temporary memory proportional
+to `num_tokens * (E - R)`.
 
-Direct `load_weights` updates may replace a layer's `novices` tensor.
-Layerwise reloads (`reload_weights` in checkpoint format) are rejected, and
-the model keeps its previous weights.
+* **Decomposed execution** changes novice selections into zero-weight routes
+  to retained expert 0. The backend still receives `top_k` slots per token,
+  so those selections can schedule redundant expert GEMMs.
+* **Monolithic execution** routes over all `E` experts but executes only
+  `[0, R)`, capturing selected IDs through the existing `routing_sink` to
+  reconstruct novice weights. Novice selections require no expert GEMMs or
+  dummy MLP weights.
 
-## Supported configurations
+Ordinary checkpoints request no internal MoNE routing capture and run no
+novice accumulation.
 
-- Models whose MoE layers use `FusedMoEFactory` with the default
-  `RoutedExperts`, and whose MoE prefix contains exactly one layer index.
-- Unquantized experts.
-- Tensor and pipeline parallelism, including MTP draft models.
-- Any decomposed MoE backend.
-
-Expert and data parallelism, EPLB, MoE LoRA, fused shared experts, quantized
-experts, and routed input/output transforms are rejected at initialization.
-Deferred MoE finalize and layerwise weight reloads are rejected when used.
+Fewer stored weights do not guarantee lower latency; measure the backend and
+token counts relevant to the workload.
