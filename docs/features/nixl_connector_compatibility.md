@@ -85,7 +85,7 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - EAGLE/MTP-style speculative method and draft-model configuration
 - NIXL transfer mode (push vs pull) — a push (WRITE) connector and a pull (READ)
   connector use incompatible transfer protocols and must never be paired
-- The [KV identity](kv_identity.md): checkpoint, KV-relevant configuration
+- The [KV identity](kv_identity.md): checkpoint content, KV-relevant configuration
   and code. Compare `GET /kv_identity` on both instances to find a mismatch.
 
 !!! warning
