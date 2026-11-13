@@ -14,8 +14,6 @@ the context K/V precompute runs eagerly as a few fused kernels.
 
 from collections.abc import Iterable
 
-import os
-
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -114,7 +112,7 @@ class DFlash2BeamAttention(nn.Module):
             prefix=f"{prefix}.attn",
             attn_backend=(
                 None
-                if os.environ.get("VLLM_BEAM_DFLASH2_SPLIT_KV", "1") == "0"
+                if get_current_vllm_config().attention_config.backend is not None
                 else BeamDFlash2AttentionBackend
             ),
         )
