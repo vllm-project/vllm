@@ -66,6 +66,7 @@ class DispatchSort:
         early_trigger: bool = False,
         pair_order: bool = False,
         send_counts: bool = False,
+        sort: bool = True,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -74,6 +75,10 @@ class DispatchSort:
         self.trace = trace
         self.pdl = pdl
         self.single_sort = single_sort
+        # Without sort (1-CTA sort only) the tile tables stay empty: TcGemm
+        # builds its own from the received routing.
+        self.sort = sort
+        assert sort or single_sort
         # An extra warp per CTA counts its share of this rank's pairs per
         # expert while the others push (into send_hist); the last one forwards
         # each rank its slice (rhist) before the signal. The tile tables are
@@ -345,7 +350,7 @@ class DispatchSort:
         if cutlass.const_expr(self.single_sort):
             # Tiny batches: CTA 0 sorts everything in smem, no grid barrier.
             lo = Int32(0)
-            hi = total * Int32(bidx == 0)
+            hi = total * Int32(bidx == 0) * Int32(self.sort)
         else:
             chunk = (total + G - 1) // G
             lo = bidx * chunk

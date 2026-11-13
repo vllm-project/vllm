@@ -63,6 +63,14 @@ GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
     (_OFF, GemmTactic(256, 1, 256, 2, 2)),
 )
 
+# One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) replaces FC1
+# and FC2 up to this many tokens per rank: past about 20 rows per local
+# expert its jobs of up to 32 tokens start reading the weights twice, hot
+# experts much earlier. The bounds hold with skewed routing (max / mean expert
+# load 19); with uniform routing it wins up to 512 on DEP2 (also against
+# direct writes) and 288 on DEP4.
+_TC_MAX = {2: 384, 4: 192, 8: 96}[NUM_RANKS]
+
 # Kernel variant switch points in tokens per rank; the Q4MOE_* environment
 # variables of the same names override them.
 _SWITCH_POINTS: dict[str, int] = {
@@ -87,7 +95,14 @@ _SWITCH_POINTS: dict[str, int] = {
     "SEND_COUNTS_MAX": _OFF,
     "DISPATCH_PDL_MAX": _OFF,
     "PUSH_BIG_MIN": 12288,
+    "TC_MAX": _TC_MAX,
+    "TC_OWN_MAX": 128,
 }
+
+# TcGemm is built for up to this many tokens per rank, its own tables for up
+# to these many tokens per source.
+TC_BUILD_MAX = 512
+_TC_OWN_HINTS = (8, 16, 32, 64, 128)
 
 
 TINY_SORT_RECV_TOKENS = 256
@@ -149,6 +164,8 @@ class Qwen4MegaMoEWorkspace:
         from cutlass import Int32, Int64
 
         from .comm import Combine, DispatchSort
+        from .tc_gemm import FLAG_WORDS as TC_FLAG_WORDS
+        from .tc_gemm import job_flag_words
 
         assert group.size() == NUM_RANKS
         self.group = group
@@ -298,6 +315,20 @@ class Qwen4MegaMoEWorkspace:
         self.send_counts_max_tokens = _switch_point("SEND_COUNTS_MAX")
         self.fc1_exact_tiles = 2
         self.dispatch_pdl_max_tokens = _switch_point("DISPATCH_PDL_MAX")
+        # Up to this many tokens one TcGemm launch replaces FC1 and FC2 (no
+        # direct writes); up to tc_own_max_tokens (with the 1-CTA sort) it
+        # builds its tables from the received routing and DispatchSort does
+        # not sort.
+        self.tc_max_tokens = min(_switch_point("TC_MAX"), TC_BUILD_MAX)
+        self.tc_own_max_tokens = min(_switch_point("TC_OWN_MAX"), _TC_OWN_HINTS[-1])
+        self._tc_recv = NUM_RANKS * min(self.cap, TC_BUILD_MAX)
+        self.tc_flags = torch.zeros(TC_FLAG_WORDS, dtype=torch.int32, device=device)
+        self.tc_job_flags = torch.zeros(
+            job_flag_words(self._tc_recv), dtype=torch.int32, device=device
+        )
+        self._num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        self._tc_fns: dict = {}
+        self._tc_tmaps: dict = {}
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "8"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
@@ -369,6 +400,8 @@ class Qwen4MegaMoEWorkspace:
             self.fc2_astat_split_max_tokens,
             self.fc2_astat_split_max_tokens + 1,
         }
+        bounds |= {self.tc_max_tokens, self.tc_max_tokens + 1}
+        bounds |= {b + d for b in _TC_OWN_HINTS for d in (0, 1)}
         return sorted({min(b, self.cap) for b in bounds})
 
     def _kernels(
@@ -383,6 +416,7 @@ class Qwen4MegaMoEWorkspace:
         pair_order: bool = False,
         send_counts: bool = False,
         pdl: bool = False,
+        sort: bool = True,
     ):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
@@ -402,6 +436,7 @@ class Qwen4MegaMoEWorkspace:
             pair_order,
             send_counts,
             pdl,
+            sort,
         )
         if kd not in self._dispatch_fns:
             d = DispatchSort(
@@ -416,6 +451,7 @@ class Qwen4MegaMoEWorkspace:
                 early_trigger=early_trigger,
                 pair_order=pair_order,
                 send_counts=send_counts,
+                sort=sort,
             )
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -572,6 +608,56 @@ class Qwen4MegaMoEWorkspace:
                 prefetch_b_waves=max(prefetch_waves, 1),
             )
 
+    def tc_tensor_maps(self, w: Qwen4MegaMoEWeights):
+        """TMA descriptors of a layer's w13 and w2 for ``TcGemm``; build them
+        before graph capture."""
+        from .tc_gemm import tensor_maps
+
+        maps = self._tc_tmaps.get(w.w13.data_ptr())
+        if maps is None:
+            maps = self._tc_tmaps[w.w13.data_ptr()] = tensor_maps(w.w13, w.w2)
+        return maps
+
+    def _tc(
+        self, w: Qwen4MegaMoEWeights, evict_first: bool, hint: int, own: bool
+    ) -> None:
+        import cutlass.cute as cute
+
+        from .tc_gemm import TcGemm
+
+        I32, I64 = self._I32, self._I64
+        tmap13, tmap2 = self.tc_tensor_maps(w)
+        args = [
+            I64(self.buf.data_ptr()),
+            I32(self.rank),
+            I64(self.lws.data_ptr()),
+            I64(tmap13.data_ptr()),
+            I64(w.w13_sf.data_ptr()),
+            I64(tmap2.data_ptr()),
+            I64(w.w2_sf.data_ptr()),
+            I64(w.fc1_alpha.data_ptr()),
+            I64(w.fc2_alpha.data_ptr()),
+            I64(w.a2_gscale.data_ptr()),
+            I64(self.acc.data_ptr()),
+            I64(self.inter.data_ptr()),
+            I64(self.inter_sf.data_ptr()),
+            I64(self.tc_job_flags.data_ptr()),
+            I64(self.tc_flags.data_ptr()),
+        ]
+        own_hint = next(b for b in _TC_OWN_HINTS if hint <= b) if own else 0
+        key = (evict_first, own_hint)
+        fn = self._tc_fns.get(key)
+        if fn is None:
+            k = TcGemm(
+                self._num_sms,
+                self.cap,
+                self._tc_recv,
+                own_hint=min(own_hint, self.cap),
+                evict_first=evict_first,
+            )
+            fn = self._tc_fns[key] = cute.compile(k, *args, _stream())
+        fn(*args, _stream())
+
     def _fc2_prefetch_waves(self, hint: int) -> int:
         if hint > self.fc2_prefetch_max_tokens:
             return 0
@@ -603,9 +689,13 @@ class Qwen4MegaMoEWorkspace:
             if hint <= self.tiny_sort_tokens
             else (1 if hint <= self.small_dispatch_tokens else 0)
         )
-        direct = self.direct_write_home_rank and hint >= self.direct_min_tokens
         chunked = self.chunked and hint >= self.chunked_min_tokens
         sg = self.stream_group if mode_d == 0 and hint >= self.stream_min_tokens else 0
+        # TcGemm does not push the streaming dispatch's rows.
+        tc = sg == 0 and hint <= self.tc_max_tokens
+        direct = (
+            self.direct_write_home_rank and hint >= self.direct_min_tokens and not tc
+        )
         pair = sg == 0 and hint >= self.fc1_pair_min_tokens
         early = self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens
         # With the early trigger FC1's guessed prefetch already overlaps the
@@ -617,6 +707,7 @@ class Qwen4MegaMoEWorkspace:
             and self.send_counts_min_tokens <= hint <= self.send_counts_max_tokens
         )
         pdl = mode_d > 0 or (send and hint <= self.dispatch_pdl_max_tokens)
+        own = tc and mode_d == 2 and hint <= self.tc_own_max_tokens
         disp, comb = self._kernels(
             mode_d,
             hint <= self.small_combine_tokens,
@@ -628,6 +719,7 @@ class Qwen4MegaMoEWorkspace:
             pair and bool(self.fc1_pair_order),
             send,
             pdl,
+            not own,
         )
         s = _stream()
         disp(
@@ -642,6 +734,9 @@ class Qwen4MegaMoEWorkspace:
             s,
         )
         ef = hint <= self.evict_first_max_tokens
+        if tc:
+            self._tc(w, ef, hint, own)
+            return self._combine_into(comb, output, topk_ids, m)
         exact = send and pdl and hint >= self.fc1_prefetch_min_tokens
         fc1_pf = 0
         if exact:
@@ -671,6 +766,10 @@ class Qwen4MegaMoEWorkspace:
             self.fc2_astat_min_tokens <= hint <= self.fc2_astat_max_tokens,
             hint <= self.fc2_astat_split_max_tokens,
         )
+        return self._combine_into(comb, output, topk_ids, m)
+
+    def _combine_into(self, comb, output, topk_ids, m: int) -> torch.Tensor:
+        I32, I64 = self._I32, self._I64
         comb(
             I64(output.data_ptr()),
             I64(topk_ids.data_ptr()),
@@ -679,7 +778,7 @@ class Qwen4MegaMoEWorkspace:
             I64(self.peers.data_ptr()),
             I32(self.rank),
             I64(self.lws.data_ptr()),
-            s,
+            _stream(),
         )
         return output
 
@@ -729,6 +828,7 @@ class Qwen4MegaMoE:
             a1_gscale=a1_gscale.float().reshape(1).contiguous(),
             a2_gscale=a2_gscale.float().reshape(1).contiguous(),
         )
+        self.ws.tc_tensor_maps(self.weights)
 
     @property
     def trace_buf(self) -> torch.Tensor:
