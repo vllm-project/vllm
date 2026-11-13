@@ -191,6 +191,10 @@ class DataTransport(ABC):
         """
         return self._config_fingerprint
 
+    def set_config_fields(self, config_fields: dict) -> None:
+        """Change the fingerprint new peers are checked against."""
+        self._config_fingerprint = self._compute_fingerprint(config_fields)
+
     @property
     def connect_compat_fields(self) -> dict[str, ConnectCompatField]:
         """Values peers must agree on, keyed by their wire name.
