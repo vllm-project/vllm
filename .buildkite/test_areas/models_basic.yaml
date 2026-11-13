@@ -610,7 +610,8 @@ steps:
   - tests/models/qwen3_5/
   working_dir: "/vllm-workspace/"
   commands:
-  - pytest -v -s tests/models/qwen3_5/
+  # amd_specialized_decode/ needs 8 gfx950 GPUs; the Monokernels step runs it.
+  - pytest -v -s tests/models/qwen3_5/ --ignore=tests/models/qwen3_5/amd_specialized_decode
   mirror:
     amd:
       automatic_shard: true
@@ -634,7 +635,9 @@ steps:
       - tests/models/qwen3_5/
       - tests/kernels/mamba/test_gdn_output_projection.py
       commands:
-      - pytest -v -s tests/models/qwen3_5/ tests/kernels/mamba/test_gdn_output_projection.py
+      - >-
+        pytest -v -s tests/models/qwen3_5/ tests/kernels/mamba/test_gdn_output_projection.py
+        --ignore=tests/models/qwen3_5/amd_specialized_decode
 
 - label: ":nvidia: (B200) Nemotron Shortcut"
   key: nemotron-shortcut-unit-tests-b200
