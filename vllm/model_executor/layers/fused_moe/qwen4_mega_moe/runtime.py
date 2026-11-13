@@ -326,6 +326,9 @@ class Qwen4MegaMoEWorkspace:
         self.tc_max_tokens = min(_switch_point("TC_MAX"), TC_BUILD_MAX)
         self.tc_own_max_tokens = min(_switch_point("TC_OWN_MAX"), _TC_OWN_HINTS[-1])
         self._tc_recv = NUM_RANKS * min(self.cap, TC_BUILD_MAX)
+        # With own tables DispatchSort launches TcGemm at its start, and
+        # TcGemm waits for the exchange flags itself.
+        self.tc_early = 1
         self.tc_flags = torch.zeros(TC_FLAG_WORDS, dtype=torch.int32, device=device)
         self.tc_job_flags = torch.zeros(
             job_flag_words(self._tc_recv), dtype=torch.int32, device=device
@@ -628,7 +631,12 @@ class Qwen4MegaMoEWorkspace:
         return maps
 
     def _tc(
-        self, w: Qwen4MegaMoEWeights, evict_first: bool, hint: int, own: bool
+        self,
+        w: Qwen4MegaMoEWeights,
+        evict_first: bool,
+        hint: int,
+        own: bool,
+        early: bool,
     ) -> None:
         import cutlass.cute as cute
 
@@ -654,7 +662,7 @@ class Qwen4MegaMoEWorkspace:
             I64(self.tc_flags.data_ptr()),
         ]
         own_hint = next(b for b in _TC_OWN_HINTS if hint <= b) if own else 0
-        key = (evict_first, own_hint)
+        key = (evict_first, own_hint, early)
         fn = self._tc_fns.get(key)
         if fn is None:
             k = TcGemm(
@@ -662,6 +670,7 @@ class Qwen4MegaMoEWorkspace:
                 self.cap,
                 self._tc_recv,
                 own_hint=min(own_hint, self.cap),
+                early=early,
                 evict_first=evict_first,
             )
             fn = self._tc_fns[key] = cute.compile(k, *args, _stream())
@@ -717,6 +726,7 @@ class Qwen4MegaMoEWorkspace:
         )
         pdl = mode_d > 0 or (send and hint <= self.dispatch_pdl_max_tokens)
         own = tc and mode_d == 2 and hint <= self.tc_own_max_tokens
+        tc_early = own and bool(self.tc_early)
         disp, comb = self._kernels(
             mode_d,
             hint <= self.small_combine_tokens,
@@ -724,7 +734,7 @@ class Qwen4MegaMoEWorkspace:
             chunked,
             sg,
             self.dyn and hint >= self.combine_dyn_min_tokens,
-            early,
+            early or tc_early,
             pair and bool(self.fc1_pair_order),
             send,
             pdl,
@@ -745,7 +755,7 @@ class Qwen4MegaMoEWorkspace:
         )
         ef = hint <= self.evict_first_max_tokens
         if tc:
-            self._tc(w, ef, hint, own)
+            self._tc(w, ef, hint, own, tc_early)
             return self._combine_into(comb, output, topk_ids, m)
         exact = send and pdl and hint >= self.fc1_prefetch_min_tokens
         fc1_pf = 0

@@ -506,16 +506,21 @@ class TcGemm:
         max_recv: int,
         nb: int = 32,
         own_hint: int = 0,
+        early: bool = False,
         evict_first: bool = True,
     ):
         """``own_hint`` > 0: the tables come from the received routing of up
         to that many tokens per source instead of DispatchSort's tile tables
-        (which may then be empty); ``evict_first``: the weight copies are L2
+        (which may then be empty); ``early`` (own tables only): launched at
+        DispatchSort's start, it waits for the exchange flags itself instead
+        of for DispatchSort; ``evict_first``: the weight copies are L2
         evict-first."""
         self.G = num_ctas
         self.cap = cap
         self.nb = nb
         self.own_hint = own_hint
+        self.early = early
+        assert own_hint or not early
         self.evict_first = evict_first
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
@@ -661,7 +666,10 @@ class TcGemm:
         umma.fence_before()
         cute.arch.barrier()
         umma.fence_after()
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.early):
+            self._wait_exchange(local, lws)
+        else:
+            cute.arch.griddepcontrol_wait()
 
         for k in cutlass.range_constexpr(len(alphas)):
             i = tidx + THREADS * k
@@ -685,6 +693,22 @@ class TcGemm:
         if warp == MMA_WARP:
             umma.fence_after()
             umma.tmem_dealloc(ptx.lds_b32(base + L.misc), TMEM_COLS)
+        if cutlass.const_expr(self.early):
+            # complete only after DispatchSort, as Combine's wait assumes
+            cute.arch.griddepcontrol_wait()
+
+    @cute.jit
+    def _wait_exchange(self, local, lws):
+        """Threads 0..NUM_RANKS-1 wait for one source's rows and routing each
+        (as DispatchSort does), then the CTA syncs."""
+        tidx, _, _ = cute.arch.thread_idx()
+        if tidx < NUM_RANKS:
+            target = ptx.ld_volatile_b32(lws + self.ll.epoch) + 1
+            addr = local + self.sl.disp_cnt + tidx * 4
+            while ptx.ld_relaxed_sys(addr) - target < 0:
+                pass
+            ptx.ld_acquire_sys(addr)
+        cute.arch.barrier()
 
     @cute.jit
     def _tables(self, lws, flags, base):
