@@ -94,7 +94,6 @@ async def test_check_health(server: RemoteOpenAIServer):
     assert response.status_code == HTTPStatus.OK
 
 
-@pytest.mark.skip_rust_frontend("does not serve /kv_identity")
 @pytest.mark.asyncio
 async def test_kv_identity(server: RemoteOpenAIServer):
     """Routers read the identity per DP rank, and the metric labels it."""
