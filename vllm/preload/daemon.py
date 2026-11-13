@@ -118,6 +118,7 @@ from vllm.logger import configure_logging, init_logger
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.platforms import current_platform
+from vllm.plugins import load_general_plugins
 from vllm.preload.ipc_backends.base import StorageEntry, StorageRecord
 from vllm.preload.ipc_backends.memfd_storage import collect_shared_host_entries
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
@@ -616,6 +617,8 @@ def _run_daemon(
     # Spawned daemons start with logging unconfigured, like engine workers.
     if logging_config := getattr(vllm_config, "logging_config", None):
         configure_logging(logging_config)
+    # As in engine workers, so models and compile cache keys match theirs.
+    load_general_plugins()
     daemon = WeightCacheDaemon(
         vllm_config,
         global_rank,
