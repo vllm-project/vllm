@@ -73,20 +73,20 @@ class ModelExpressModelLoader(BaseModelLoader):
         model: nn.Module,
         *,
         is_checkpoint_format: bool = True,
-    ) -> None:
+    ) -> set[str] | None:
         if not hasattr(self._loader, "reload_model"):
-            super().reload_model(
+            return super().reload_model(
                 vllm_config,
                 model_config,
                 model,
                 is_checkpoint_format=is_checkpoint_format,
             )
-            return
         self._loader.reload_model(
             vllm_config=vllm_config,
             model_config=model_config,
             model=model,
         )
+        return None
 
     @instrument(span_name="Load model")
     def load_model(
