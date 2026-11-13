@@ -73,6 +73,7 @@ def region_pull_worker():
     worker._disconnected_remote_engines = set()
     worker._invalid_remote_engines = set()
     worker._remote_registration_generations = {}
+    worker._stale_remote_engines = set()
     worker.use_mla, worker._has_mamba = True, False
     worker.dcp_size = 1
     worker.dcp_rank = 0
@@ -807,6 +808,7 @@ def test_read_blocks_for_req_expands_remote_ids(
     worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
     worker._invalid_remote_engines = set()
     worker._remote_registration_generations = {}
+    worker._stale_remote_engines = set()
     worker._remote_agents = {"remote-engine": {}}
     worker._engine_last_active = {}
     worker._engine_clock_offset = {}
