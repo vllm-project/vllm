@@ -28,6 +28,7 @@ from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    DCPGroupColumnParallelLinear,
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -1070,7 +1071,7 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
     def __init__(self, *args, ms_comm=None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         assert self.q_lora_rank is not None and self.g_proj is not None
-        assert self.rotary_emb is None and not self.dcp_q_replicate
+        assert self.rotary_emb is None
         assert not self.fuse_qkv_rmsnorm and not self.skip_topk
         self.ms_comm = ms_comm
         self.ms_state = _MSState()
@@ -1107,12 +1108,21 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         k_pe = k_pe.unsqueeze(1)
         gate = torch.ops.vllm.kimi_dsa_ms_indexer(hidden_states, q_c, token, name)
         self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
-        q = self.q_b_proj(q_c)[0].view(-1, self.num_heads, self.qk_head_dim)
+        heads = self.num_heads
+        if self.dcp_q_replicate:
+            heads *= self.q_b_proj.group_size
+        q = self.q_b_proj(q_c)[0].view(-1, heads, self.qk_head_dim)
+        q_dcp_replicated = None
+        if self.dcp_q_replicate:
+            # Preserve the local output/gate contract while letting decode
+            # consume group-wide Q without a query all-gather.
+            q_dcp_replicated, q = q, self.q_b_proj._local_view(q)
         attn_out = self.mla_attn(
             q,
             kv_c_normed,
             k_pe,
             output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
+            q_dcp_replicated=q_dcp_replicated,
         )
         attn_out = torch.ops.vllm.kimi_dsa_ms_join(
             attn_out, gate, hidden_states, q_c, name
@@ -1177,6 +1187,19 @@ class KimiK3DSAAttention(nn.Module):
 
         self.scaling = self.qk_head_dim**-0.5
 
+        # Match the existing MLA opt-in: an explicitly set environment value
+        # overrides the parallel config. DCP1 retains ordinary TP sharding.
+        qrep_requested = (
+            envs.VLLM_DCP_Q_REPLICATE
+            if envs.is_set("VLLM_DCP_Q_REPLICATE")
+            else bool(parallel_config.dcp_q_replicate)
+        )
+        q_proj_cls = (
+            DCPGroupColumnParallelLinear
+            if qrep_requested and parallel_config.decode_context_parallel_size > 1
+            else ColumnParallelLinear
+        )
+
         if self.q_lora_rank is not None:
             self.fused_qkv_a_proj = MergedColumnParallelLinear(
                 self.hidden_size,
@@ -1187,7 +1210,7 @@ class KimiK3DSAAttention(nn.Module):
                 disable_tp=True,
             )
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = ColumnParallelLinear(
+            self.q_b_proj = q_proj_cls(
                 self.q_lora_rank,
                 self.num_heads * self.qk_head_dim,
                 bias=False,
@@ -1202,7 +1225,7 @@ class KimiK3DSAAttention(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.kv_a_proj_with_mqa",
             )
-            self.q_proj = ColumnParallelLinear(
+            self.q_proj = q_proj_cls(
                 self.hidden_size,
                 self.num_heads * self.qk_head_dim,
                 bias=False,
