@@ -51,6 +51,11 @@ _FC1_N128_MAX = {2: 896, 4: 1152, 8: 736}[NUM_RANKS]
 # size, also with the direct writes off.
 _FC2_ASTAT = {2: (4096, 12288), 4: (_OFF, _OFF), 8: (12288, _OFF)}[NUM_RANKS]
 
+# The streaming dispatch does not pay off with a single peer; below these
+# sizes the non-streaming path (send counts, tile pairs, exact FC1 prefetch)
+# wins.
+_STREAM_MIN = {2: _OFF, 4: 7168, 8: 5120}[NUM_RANKS]
+
 # Best FlashInfer cute_dsl tactics (upper bound on tokens per rank -> tactic).
 GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
     (20, GemmTactic(128, 1, 128, 2)),
@@ -66,8 +71,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "COMBINE_DYN_MIN": 1024,
     "DIRECT_MIN": 257,
     "CHUNKED_MIN": 3456,
-    # The streaming dispatch does not pay off with a single peer.
-    "STREAM_MIN": _OFF if NUM_RANKS == 2 else 5120,
+    "STREAM_MIN": _STREAM_MIN,
     "EVICT_FIRST_MAX": 12288,
     "FC2_PREFETCH_MAX": 2048,
     "FC2_WAVES_MIN": 24,
@@ -81,6 +85,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "SEND_COUNTS_MIN": 1,
     "SEND_COUNTS_MAX": _OFF,
     "DISPATCH_PDL_MAX": _OFF,
+    "PUSH_BIG_MIN": 12288,
 }
 
 
@@ -289,12 +294,12 @@ class Qwen4MegaMoEWorkspace:
         self.send_counts_max_tokens = _switch_point("SEND_COUNTS_MAX")
         self.fc1_exact_tiles = 2
         self.dispatch_pdl_max_tokens = _switch_point("DISPATCH_PDL_MAX")
-        self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "4"))
+        self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "8"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
-        # Optional push CTA count from push_big_min_tokens on (0 = off).
-        self.push_ctas_big = self.push_ctas
-        self.push_big_min_tokens = 0
+        # From push_big_min_tokens on, push_ctas_big CTAs push (0 = off).
+        self.push_ctas_big = int(os.environ.get("Q4MOE_PUSH_CTAS_BIG", "32"))
+        self.push_big_min_tokens = _switch_point("PUSH_BIG_MIN")
         self.push_warps = int(os.environ.get("Q4MOE_PUSH_WARPS", "11"))
         self._pushers: dict = {}
         ptrs = [int(p) for p in self.handle.buffer_ptrs]
