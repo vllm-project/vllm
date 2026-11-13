@@ -80,7 +80,7 @@ class BaseModelLoader(ABC):
         model: nn.Module,
         *,
         is_checkpoint_format: bool = True,
-    ) -> None:
+    ) -> set[str] | None:
         """Reload `model`'s weights in place from this loader's source.
 
         Used by `reload_weights()` when no weights are provided. After a
@@ -89,12 +89,17 @@ class BaseModelLoader(ABC):
         reload. Loaders that write final weights into the model themselves
         override it; the instance that loaded `model` is then reused, so
         state it keeps across `on_sleep`/`on_wake_up` sees the reload.
+
+        Returns:
+            The names of the weights that were not reloaded, or None when the
+            loader does not report them.
+
         """
         from vllm.model_executor.model_loader.reload.inplace import (
             reload_weights_from_iterator,
         )
 
-        reload_weights_from_iterator(
+        return reload_weights_from_iterator(
             vllm_config,
             model,
             self.get_all_weights(model_config, model),
