@@ -9,6 +9,7 @@ session is active. These tests verify that delegation and the session guard.
 
 import threading
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -84,6 +85,10 @@ class _RecordingModelRunner:
 def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker = object.__new__(Worker)
     worker.vllm_config = VllmConfig()
+    worker.model_config = SimpleNamespace(model="test-model")
+    worker.cache_config = worker.vllm_config.cache_config
+    worker.load_config = worker.vllm_config.load_config
+    worker.rank = 0
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
