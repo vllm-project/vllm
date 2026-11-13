@@ -18,6 +18,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.engine.arg_utils import EngineArgs
+from vllm.transformers_utils.repo_utils import hf_api
 from vllm.v1.kv_identity import (
     ATTENTION_FACTORS_OUTSIDE_KV,
     CACHE_FACTORS_OUTSIDE_KV,
@@ -28,6 +29,7 @@ from vllm.v1.kv_identity import (
 
 MODEL = "facebook/opt-125m"
 MM_MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
+WEIGHTS = {"weights": "0" * 64, "weights_source": "hf_cache"}
 
 
 def _identity(model: str = MODEL, **cache_kwargs) -> str:
@@ -38,7 +40,9 @@ def _identity(model: str = MODEL, **cache_kwargs) -> str:
         cache_config=CacheConfig(**cache_kwargs),
         attention_config=AttentionConfig(**attention_kwargs),
     )
-    return compute_kv_identity(config, kv_config_digest(config)).digest
+    return compute_kv_identity(
+        config, kv_config_digest(config), [WEIGHTS, WEIGHTS]
+    ).digest
 
 
 def test_factors_outside_kv_name_config_fields():
@@ -132,7 +136,7 @@ def test_moving_branch_identifies_weights_by_commit():
     weights = set()
     for commit in ("a" * 40, "b" * 40):
         config.model_config.revision = ResolvedRevision(commit, initial="main")
-        weights.add(compute_kv_identity(config, "").components["weights"])
+        weights.add(compute_kv_identity(config, "", [None]).components["weights"])
     assert len(weights) == 2
 
 
@@ -146,7 +150,7 @@ def test_tensorizer_identifies_weights_by_uri():
             load_format="tensorizer",
             model_loader_extra_config={"tensorizer_uri": uri},
         ).create_load_config()
-        weights.add(compute_kv_identity(config, "").components["weights"])
+        weights.add(compute_kv_identity(config, "", [None]).components["weights"])
     assert len(weights) == 2
 
 
@@ -182,16 +186,24 @@ def test_only_local_weight_paths_name_the_launch_directory(
             model_config=args.create_model_config(),
             load_config=args.create_load_config(),
         )
-        weights.add(compute_kv_identity(config, "").components["weights"])
+        weights.add(compute_kv_identity(config, "", [None]).components["weights"])
     assert len(weights) == checkpoints
 
 
+def test_local_snapshot_matches_hub_id():
+    """The checkpoint is identified by content: serving the same files from a
+    local path keeps the identity."""
+    snapshot = hf_api().snapshot_download(MODEL, allow_patterns=["*.json"])
+
+    assert _identity(snapshot) == _identity()
+
+
 def test_engine_reports_identity(vllm_runner):
-    """The engine reports the identity to the frontend and on
-    `vllm:cache_config_info`."""
+    """The engine identifies Hub weights by content and reports the identity
+    to the frontend and on `vllm:cache_config_info`."""
     with vllm_runner(MODEL, max_model_len=256, enforce_eager=True) as runner:
         cache_config = runner.llm.llm_engine.vllm_config.cache_config
 
         assert cache_config.kv_identity is not None
-        assert cache_config.kv_identity_components["weights_source"] == "path"
+        assert cache_config.kv_identity_components["weights_source"] == "hf_cache"
         assert cache_config.metrics_info()["kv_identity"] == cache_config.kv_identity
