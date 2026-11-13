@@ -241,3 +241,16 @@ For mitigation strategies, please refer to the FAQ entry *Can the output of a pr
 - [What is Lookahead Scheduling in vLLM?](https://docs.google.com/document/d/1Z9TvqzzBPnh5WHcRwjvK2UEeFeq5zMZb5mFE8jR0HCs/edit#heading=h.1fjfb0donq5a)
 - [Information on batch expansion](https://docs.google.com/document/d/1T-JaS2T1NRfdP51qzqpyakoCXxSXTtORppiwaj5asxA/edit#heading=h.kk7dq05lc6q8)
 - [Dynamic speculative decoding](https://github.com/vllm-project/vllm/issues/4565)
+
+## Experimental K3.1 DSA query replication on ROCm
+
+For the AMD K3.1 sparse-MLA path, `VLLM_DCP_Q_REPLICATE=1` selects
+DCP-group query projection and skips the decode query all-gather. The existing
+parallel configuration also applies when the environment variable is unset.
+DCP1 retains normal TP sharding. Sparse mixed/prefill batches keep their
+original KV-gather route, and the gate/output projection keep local heads.
+
+Validated scope is TP8/DCP8, PCP1, K3.1 BF16 query projection and AITER
+multistream decode. Replicated weights cost about 1.39 GiB per GPU in this
+configuration. Other quantized projection and PCP configurations need validation.
+This does not change speculative acceptance settings.
