@@ -944,6 +944,7 @@ class Combine:
         num_chunks: int = 8,
         red_warps: int = 3,
         red_unit: int = 2,
+        red_split: bool = False,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
@@ -952,6 +953,9 @@ class Combine:
         self.trace = trace
         self.pdl = pdl
         self.single_sort = single_sort
+        # The flat combine reduces each token's two column halves on two
+        # warps (one round of loads instead of two).
+        self.red_split = red_split
         # Rows/tokens are claimed in chunks from an atomic cursor instead of a
         # fixed stride, so CTAs that push faster take more of them.
         self.dyn = dyn
@@ -1208,17 +1212,23 @@ class Combine:
         # Phase 1: out[t] = sum of the partial rows of t's expert ranks
         # ------------------------------------------------------------------
         t = bidx * self.warps + warp
-        while t < m:
-            self._reduce_token(out, ids, local, t, lane)
-            t += G * self.warps
+        if cutlass.const_expr(self.red_split):
+            while t < 2 * m:
+                self._reduce_token(out, ids, local, t // 2, lane, t % 2, 1)
+                t += G * self.warps
+        else:
+            while t < m:
+                self._reduce_token(out, ids, local, t, lane)
+                t += G * self.warps
 
     @cute.jit
-    def _reduce_token(self, out, ids, local, t, lane):
-        """out[t] = fp32 sum of the comb slots of t's expert ranks (one warp)."""
+    def _reduce_token(self, out, ids, local, t, lane, hh0=0, npass: int = 2):
+        """out[t] = fp32 sum of the comb slots of t's expert ranks (one warp;
+        column halves ``hh0 .. hh0 + npass - 1``)."""
         sl, cap = self.sl, self.cap
         nchunk = self.CHUNKS // 32
-        passes = 2
-        per_pass = nchunk // passes
+        passes = npass
+        per_pass = nchunk // 2
         r_of = Int32(NUM_RANKS)
         if lane < TOPK:
             r_of = _rank_of(ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4))
@@ -1227,7 +1237,8 @@ class Combine:
             if cute.arch.vote_any_sync(r_of == q):
                 mask = mask | (1 << q)
         for hh in cutlass.range_constexpr(passes):
-            cs = range(hh * per_pass, (hh + 1) * per_pass)
+            c0 = (hh0 + hh) * per_pass
+            cs = [c0 + ci for ci in range(per_pass)]
             loaded = []
             for q in cutlass.range_constexpr(NUM_RANKS):
                 row = local + sl.comb + Int64(q * cap + t) * ROW_BYTES

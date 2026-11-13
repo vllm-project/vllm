@@ -97,6 +97,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "PUSH_BIG_MIN": 12288,
     "TC_MAX": _TC_MAX,
     "TC_OWN_MAX": 128,
+    "RED_SPLIT_MAX": 512,
 }
 
 # TcGemm is built for up to this many tokens per rank, its own tables for up
@@ -246,6 +247,9 @@ class Qwen4MegaMoEWorkspace:
         self.num_chunks = int(os.environ.get("Q4MOE_NCH", "8"))
         self.red_warps = int(os.environ.get("Q4MOE_RED_WARPS", "3"))
         self.red_unit = int(os.environ.get("Q4MOE_RED_UNIT", "2"))
+        # Up to this many tokens, the flat combine reduces each token on two
+        # warps (column halves): one round of loads instead of two.
+        self.red_split_max_tokens = _switch_point("RED_SPLIT_MAX")
         # From this many tokens, DispatchSort only exchanges routing and sorts
         # (and still sends the rows of the first stream_early local experts);
         # FC1's first push_ctas CTAs send the other rows (DispatchPush) and
@@ -401,6 +405,7 @@ class Qwen4MegaMoEWorkspace:
             self.fc2_astat_split_max_tokens + 1,
         }
         bounds |= {self.tc_max_tokens, self.tc_max_tokens + 1}
+        bounds |= {self.red_split_max_tokens, self.red_split_max_tokens + 1}
         bounds |= {b + d for b in _TC_OWN_HINTS for d in (0, 1)}
         return sorted({min(b, self.cap) for b in bounds})
 
@@ -417,6 +422,7 @@ class Qwen4MegaMoEWorkspace:
         send_counts: bool = False,
         pdl: bool = False,
         sort: bool = True,
+        red_split: bool = False,
     ):
         """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
         import cutlass.cute as cute
@@ -457,6 +463,7 @@ class Qwen4MegaMoEWorkspace:
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
             )
         chunked = chunked and self.dyn and not small_c
+        red_split = red_split and not chunked
         c_dyn = combine_dyn or chunked
         kc = (
             small_c,
@@ -466,6 +473,7 @@ class Qwen4MegaMoEWorkspace:
             self.num_chunks,
             self.red_warps,
             self.red_unit,
+            red_split,
         )
         if kc not in self._combine_fns:
             c = Combine(
@@ -479,6 +487,7 @@ class Qwen4MegaMoEWorkspace:
                 num_chunks=self.num_chunks,
                 red_warps=self.red_warps,
                 red_unit=self.red_unit,
+                red_split=red_split,
             )
             self._combine_fns[kc] = cute.compile(
                 c, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -720,6 +729,7 @@ class Qwen4MegaMoEWorkspace:
             send,
             pdl,
             not own,
+            hint <= self.red_split_max_tokens,
         )
         s = _stream()
         disp(
