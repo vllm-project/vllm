@@ -125,11 +125,16 @@ class Fc2AStationaryKernel:
         b_stages: int = 0,
         evict_first: int = 0,
         red_warps: int = 0,
+        red_groups: int = 1,
     ):
         self.sf_vec_size = sf_vec_size
         self.evict_first = evict_first
         self.red_warps = red_warps
         self.red_warp = red_warps > 0
+        # 2: the first half of the reduce warps takes column half 0 of every
+        # tile, the second half column half 1, so both halves reduce at once.
+        self.red_groups = red_groups
+        assert red_groups in (1, 2) and red_warps % red_groups == 0
         self.enable_pdl = enable_pdl
         self.direct_write_home_rank = direct_write_home_rank
         self.k_blocks = k_blocks
@@ -724,7 +729,9 @@ class Fc2AStationaryKernel:
                             red_mbar + h * 8,
                             self.threads_per_warp * len(self.epilog_warp_id),
                         )
-                        ptx.mbar_init(red_mbar + 16 + h * 8, self.red_warps)
+                        ptx.mbar_init(
+                            red_mbar + 16 + h * 8, self.red_warps // self.red_groups
+                        )
                     ptx.mbar_fence_init()
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf.ptr,
@@ -1412,11 +1419,15 @@ class Fc2AStationaryKernel:
                 tile_info_consumer_state.advance()
             if cutlass.const_expr(self.red_warp):
                 # Stop marker for the reduce warps.
-                while ptx.mbar_try_wait(red_mbar + 16, (epi_cnt & 1) ^ 1) == 0:
-                    pass
-                if epi_tidx == 0:
-                    sRedInfo[(3, 0)] = cutlass.Int32(-1)
-                ptx.mbar_expect_tx(red_mbar, 0)
+                for h in cutlass.range_constexpr(self.red_groups):
+                    while (
+                        ptx.mbar_try_wait(red_mbar + 16 + h * 8, (epi_cnt & 1) ^ 1)
+                        == 0
+                    ):
+                        pass
+                    if epi_tidx == 0:
+                        sRedInfo[(3, h)] = cutlass.Int32(-1)
+                    ptx.mbar_expect_tx(red_mbar + h * 8, 0)
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
@@ -1428,18 +1439,25 @@ class Fc2AStationaryKernel:
         if cutlass.const_expr(self.red_warp):
             if warp_idx >= self.red_warp_id:
                 lane = tidx - self.red_warp_id * self.threads_per_warp
+                group_warps = self.red_warps // self.red_groups
+                # this group's first column half
+                q0 = cutlass.Int32(0)
+                if cutlass.const_expr(self.red_groups == 2):
+                    q0 = lane // (self.threads_per_warp * group_warps)
+                    lane = lane % (self.threads_per_warp * group_warps)
                 meta_release_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.num_meta_stage
                 )
                 half_n = self.cta_tile_shape_mnk[1] // 2
                 half_bytes = cutlass.Int32(half_n * (self.out_dtype.width // 8))
                 red_cnt = cutlass.Int32(0)
-                while ptx.mbar_try_wait(red_mbar, 0) == 0:
+                while ptx.mbar_try_wait(red_mbar + q0 * 8, 0) == 0:
                     pass
-                meta_idx = sRedInfo[(3, 0)]
+                meta_idx = sRedInfo[(3, q0)]
                 while meta_idx >= 0:
-                    for q in cutlass.range_constexpr(2):
-                        if cutlass.const_expr(q == 1):
+                    for qi in cutlass.range_constexpr(3 - self.red_groups):
+                        q = q0 + qi
+                        if cutlass.const_expr(qi == 1):
                             while ptx.mbar_try_wait(red_mbar + 8, red_cnt & 1) == 0:
                                 pass
                         m_start = sRedInfo[(0, q)]
@@ -1485,7 +1503,7 @@ class Fc2AStationaryKernel:
                                     src,
                                     half_bytes,
                                 )
-                            r += self.threads_per_warp * self.red_warps
+                            r += self.threads_per_warp * group_warps
                         cute.arch.cp_async_bulk_commit_group()
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
                         cute.arch.sync_warp()
@@ -1494,9 +1512,9 @@ class Fc2AStationaryKernel:
                     meta_pipeline.consumer_release(meta_release_state)
                     meta_release_state.advance()
                     red_cnt += 1
-                    while ptx.mbar_try_wait(red_mbar, red_cnt & 1) == 0:
+                    while ptx.mbar_try_wait(red_mbar + q0 * 8, red_cnt & 1) == 0:
                         pass
-                    meta_idx = sRedInfo[(3, 0)]
+                    meta_idx = sRedInfo[(3, q0)]
 
         griddepcontrol_launch_dependents()
 

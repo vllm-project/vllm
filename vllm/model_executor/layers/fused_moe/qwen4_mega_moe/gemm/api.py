@@ -564,6 +564,7 @@ def fc2_astat(
     b_stages: int = 0,
     evict_first: int = 0,
     red_warps: int = 0,
+    red_groups: int = 1,
     direct_write_home_rank: tuple[int, tuple[int, ...], int] | None = None,
 ) -> torch.Tensor:
     """FC2 with fused finalize, A-stationary schedule.
@@ -597,6 +598,8 @@ def fc2_astat(
         red_warps: Warps dedicated to the bulk reduces (0: the epilogue warps
             issue them). They take one column half of the output tile at a
             time while the epilogue warps convert the next half.
+        red_groups: 2: half of the ``red_warps`` take column half 0, the
+            other half column half 1, so both halves are reduced at once.
         direct_write_home_rank: See ``fc2``.
 
     Returns:
@@ -639,6 +642,7 @@ def fc2_astat(
         b_stages,
         evict_first,
         red_warps,
+        red_groups,
         direct_write_home_rank is not None,
     )
     rlocal, bases, rows_per_src = direct_write_home_rank or (0, (0,) * 8, 1)
@@ -683,6 +687,7 @@ def fc2_astat(
             b_stages=b_stages,
             evict_first=evict_first,
             red_warps=red_warps,
+            red_groups=red_groups,
         )
         compiled = _fc2_astat_cache[key] = cute.compile(
             gemm.wrapper,

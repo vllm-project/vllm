@@ -47,9 +47,9 @@ _OFF = 1 << 30
 # waves; that depends on the local expert count, not linearly on NUM_RANKS.
 _FC1_N128_MAX = {2: 896, 4: 1152, 8: 736}[NUM_RANKS]
 
-# The A-stationary FC2 pays only in these ranges; on DEP4 it loses at every
-# size, also with the direct writes off.
-_FC2_ASTAT = {2: (4096, 12288), 4: (_OFF, _OFF), 8: (12288, _OFF)}[NUM_RANKS]
+# The A-stationary FC2 pays only in these ranges; on DEP4 from 3584 on it
+# loses whatever its reduce warps.
+_FC2_ASTAT = {2: (3072, 12288), 4: (2560, 3072), 8: (12288, _OFF)}[NUM_RANKS]
 
 # The streaming dispatch does not pay off with a single peer; below these
 # sizes the non-streaming path (send counts, tile pairs, exact FC1 prefetch)
@@ -82,6 +82,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "FC1_PAIR_MIN": 1536,
     "FC2_ASTAT_MIN": _FC2_ASTAT[0],
     "FC2_ASTAT_MAX": _FC2_ASTAT[1],
+    "FC2_ASTAT_SPLIT_MAX": 8192,
     "SEND_COUNTS_MIN": 1,
     "SEND_COUNTS_MAX": _OFF,
     "DISPATCH_PDL_MAX": _OFF,
@@ -277,9 +278,12 @@ class Qwen4MegaMoEWorkspace:
         # In this range, FC2 keeps each M tile's A rows in shared memory while
         # it walks the tile's N tiles (``gemm.api.fc2_astat``), loads A and B
         # L2 evict-first (bits 1 and 0 of fc2_astat_evict), and
-        # fc2_astat_red_warps warps issue its bulk reduces and direct writes.
+        # fc2_astat_red_warps warps issue its bulk reduces and direct writes;
+        # up to fc2_astat_split_max_tokens twice as many, one group per column
+        # half of the tile, so both halves are reduced at once.
         self.fc2_astat_min_tokens = _switch_point("FC2_ASTAT_MIN")
         self.fc2_astat_max_tokens = _switch_point("FC2_ASTAT_MAX")
+        self.fc2_astat_split_max_tokens = _switch_point("FC2_ASTAT_SPLIT_MAX")
         self.fc2_astat_evict = 3
         self.fc2_astat_red_warps = 4
         # In this range (without the 1-CTA sort, the early trigger and the
@@ -362,6 +366,8 @@ class Qwen4MegaMoEWorkspace:
             self.fc1_sfa_warp_min_tokens,
             self.fc2_astat_min_tokens,
             self.fc2_astat_max_tokens + 1,
+            self.fc2_astat_split_max_tokens,
+            self.fc2_astat_split_max_tokens + 1,
         }
         return sorted({min(b, self.cap) for b in bounds})
 
@@ -526,6 +532,7 @@ class Qwen4MegaMoEWorkspace:
         evict_first: bool = False,
         prefetch_waves: int = 0,
         astat: bool = False,
+        astat_split: bool = False,
     ) -> None:
         from .gemm import api as gemm_api
 
@@ -554,7 +561,8 @@ class Qwen4MegaMoEWorkspace:
             gemm_api.fc2_astat(
                 **args,
                 evict_first=self.fc2_astat_evict,
-                red_warps=self.fc2_astat_red_warps,
+                red_warps=self.fc2_astat_red_warps * (2 if astat_split else 1),
+                red_groups=2 if astat_split else 1,
             )
         else:
             gemm_api.fc2(
@@ -661,6 +669,7 @@ class Qwen4MegaMoEWorkspace:
             ef,
             self._fc2_prefetch_waves(hint),
             self.fc2_astat_min_tokens <= hint <= self.fc2_astat_max_tokens,
+            hint <= self.fc2_astat_split_max_tokens,
         )
         comb(
             I64(output.data_ptr()),
