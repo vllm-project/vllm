@@ -216,7 +216,10 @@ EngineCore prefers its shard's nodes with `--preferred-many=<nodes>` when the
 shard spans multiple NUMA nodes, or `--preferred=<node>` for a single-node shard.
 Explicit `--numa-bind` or binding lists retain strict `--membind=<nodes>`.
 When you need a custom CPU policy, add `--numa-bind-cpus` and vLLM will switch
-to `--physcpubind=<cpu-list>`.
+to `--physcpubind=<cpu-list>`. A single-GPU `uni` EngineCore runs its worker
+in-process and is bound to that GPU's `--numa-bind-cpus` entry, so the entry
+must also leave room for the EngineCore's scheduler and I/O threads; lists
+without an entry for that GPU are a startup error.
 
 Automatic eligibility and topology validation happen in each local launcher
 before starting its first bound subprocess, using freshly discovered topology.

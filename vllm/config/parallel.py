@@ -519,6 +519,10 @@ class ParallelConfig:
     for custom policies such as binding to PCT or other high-frequency cores.
     Each entry must use `numactl --physcpubind` CPU-list syntax, for example
     `"0-3"` or `"0,2,4-7"`.
+
+    With one GPU and the `uni` executor, the EngineCore runs the worker
+    in-process and is bound to that GPU's entry, so the entry must also leave
+    room for the EngineCore's scheduler and I/O threads.
     """
     assigned_physical_gpu_ids: list[int] | None = None
     """Mapping from vLLM-local logical GPU IDs to physical GPU IDs.

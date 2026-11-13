@@ -460,6 +460,23 @@ def _get_enginecore_numa_nodes(
     return sorted({numa_nodes[i] for i in shard_indices})
 
 
+def _hosts_its_worker(parallel_config) -> bool:
+    """Whether the EngineCore runs its only worker in-process: a world size of
+    1 and an executor class that is a `UniProcExecutor`, as the launcher checks
+    it, with the backend resolved as `Executor.get_class` resolves it."""
+    if parallel_config.world_size != 1:
+        return False
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    backend = parallel_config.distributed_executor_backend
+    if backend == "uni":
+        return True
+    if isinstance(backend, str) and "." in backend:
+        backend = resolve_obj_by_qualname(backend)
+    return isinstance(backend, type) and issubclass(backend, UniProcExecutor)
+
+
 def _get_numactl_enginecore_args(
     parallel_config, local_rank: int, dp_local_rank: int | None = None
 ) -> str:
@@ -473,7 +490,14 @@ def _get_numactl_enginecore_args(
     superset. PCT auto-detection still applies when the user did not pass
     `--numa-bind-cpus` (its priority-core union across the shard nodes
     is also a safe superset by construction).
+
+    The exception is an EngineCore that runs its only worker in-process (see
+    `_hosts_its_worker`): it spawns none, so it is bound exactly like that
+    worker, including its `--numa-bind-cpus` entry.
     """
+    if _hosts_its_worker(parallel_config):
+        return _get_numactl_worker_args(parallel_config, local_rank, dp_local_rank)
+
     shard_nodes = _get_enginecore_numa_nodes(parallel_config, dp_local_rank)
     node_binding = ",".join(str(n) for n in shard_nodes)
     memory_policy = "membind"
