@@ -147,7 +147,7 @@ def get_top_tokens_test_worker(
     torch.accelerator.set_device_index(device)
     init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
     gen = torch.Generator(device=device).manual_seed(0)
-    # Integer logits tie across shards; vocab 9990 also masks real head rows.
+    # Integer logits tie across shards; vocab 9990 masks head rows.
     for vocab_size in (10000, 9990):
         with set_current_vllm_config(VllmConfig()), torch.device(device):
             lm_head = ParallelLMHead(10000, 64, params_dtype=torch.bfloat16)
