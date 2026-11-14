@@ -75,7 +75,7 @@ def post_load(model, draft: bool) -> None:
     for experts in model.modules():
         if not isinstance(experts, DeepseekV4AiterMegaMoEExperts):
             continue
-        if not experts._runtimes:
+        if not experts._capacities:
             why = "not finalized"
         elif experts.fuse_shared_expert:
             why = "the shared expert is fused into the routed experts"
