@@ -497,6 +497,9 @@ class Attention(nn.Module, AttentionLayerBase):
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         # Set by models that write KV before calling attention with key=None.
         self.kv_cache_update_bypass = False
+        # Set by models that pass `output_gate` (impls with
+        # `supports_output_norm_gate`).
+        self.output_norm_gate_eps = 0.0
         # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window
         # (read by the Triton backend impl). Default False for all other models.
         self.mm_prefix_clamp_sliding_window = mm_prefix_clamp_sliding_window
@@ -544,9 +547,15 @@ class Attention(nn.Module, AttentionLayerBase):
         # definition specify the output tensor shape.
         output_shape: torch.Size | None = None,
         output_dtype: torch.dtype | None = None,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The KV cache is stored inside this class and is accessed via
         `self.kv_cache`.
+
+        `output_gate` (`[num_tokens, num_heads * head_size]`, impls with
+        `supports_output_norm_gate` only) makes the output RMSNorm(o) *
+        sigmoid(output_gate) per head, with no norm weight and
+        `output_norm_gate_eps`.
 
         Attention metadata (`attn_metadata`) is set using a context manager in
         the model runner's `execute_model` method. It is accessed via forward
@@ -588,6 +597,11 @@ class Attention(nn.Module, AttentionLayerBase):
             key = key.view(-1, self.num_kv_heads, self.head_size)
         if value is not None:
             value = value.view(-1, self.num_kv_heads, self.head_size_v)
+        gate_kwargs = {}
+        if output_gate is not None:
+            gate_kwargs["output_gate"] = output_gate.view(
+                -1, self.num_heads, self.head_size_v
+            )
         kv_cache_dummy_dep = None
         if self.use_direct_call:
             # Skip this if sharing KV cache with an earlier attention layer.
@@ -607,6 +621,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 output,
                 self.layer_name,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
+                **gate_kwargs,
             )
         else:
             # Skip this if sharing KV cache with an earlier attention layer.
@@ -627,6 +642,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 output,
                 encoded,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
+                **gate_kwargs,
             )
         return output.view(-1, hidden_size)
 
@@ -854,6 +870,7 @@ def unified_attention_with_output(
     output_scale: torch.Tensor | None = None,
     output_block_scale: torch.Tensor | None = None,
     kv_cache_dummy_dep: torch.Tensor | None = None,
+    output_gate: torch.Tensor | None = None,
 ) -> None:
     # kv_cache_dummy_dep is not used but accepting it creates a data dependency
     # that ensures torch.compile preserves ordering between KV cache update and
@@ -862,6 +879,7 @@ def unified_attention_with_output(
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
 
+    gate_kwargs = {} if output_gate is None else {"output_gate": output_gate}
     self.impl.forward(
         self,
         query,
@@ -872,6 +890,7 @@ def unified_attention_with_output(
         output=output,
         output_scale=output_scale,
         output_block_scale=output_block_scale,
+        **gate_kwargs,
     )
 
 
