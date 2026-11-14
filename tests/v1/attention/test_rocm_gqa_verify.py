@@ -5,7 +5,8 @@ KV) for the AITER FA backend (gfx950).
 
 The layout, gate and fallback tests run anywhere. The kernel tests need a gfx950
 GPU with FlyDSL and compare `fast_verify` against a float32 reference on
-bf16 queries and an FP8 e4m3 KV cache, for 1 to 8 query tokens per request.
+bf16 queries and an FP8 e4m3 KV cache, for 1 to 8 query tokens per request, with
+and without the output gate (per-head RMSNorm x sigmoid(gate) epilogue).
 """
 
 import importlib.util
@@ -25,6 +26,7 @@ HD = rocm_gqa_verify.HEAD_SIZE
 PAGES = list(rocm_gqa_verify.BLOCK_SIZES)
 K_SCALE = 0.75
 V_SCALE = 1.25
+EPS = 1e-5
 
 
 def _on_gfx950_with_flydsl() -> bool:
@@ -120,16 +122,21 @@ class _Layer:
     _v_scale: torch.Tensor
 
 
-def _reference(q, k, v, lens, table, heads, kv_heads, window, scale, ql):
+def _reference(q, k, v, lens, table, heads, kv_heads, window, scale, ql, gate=None):
+    """Float32 attention (then RMSNorm x sigmoid(gate) per head with a `gate`); `ql`
+    is the query length of every request, or a list of them."""
     out = torch.zeros(q.shape, dtype=torch.float32, device=q.device)
     group, page = heads // kv_heads, k.shape[1]
-    for i, n in enumerate(lens):
+    qls = ql if isinstance(ql, list) else [ql] * len(lens)
+    starts = [0, *accumulate(qls)]
+    for i, (n, ql) in enumerate(zip(lens, qls)):
         if n == 0:
             continue
+        rows = slice(starts[i], starts[i] + ql)
         pages = table[i, : (n + page - 1) // page].long()
         kk = k[pages].float().reshape(-1, kv_heads, HD)[:n] * K_SCALE
         vv = v[pages].float().reshape(-1, kv_heads, HD)[:n].nan_to_num()
-        qq = q[i * ql : (i + 1) * ql].float()
+        qq = q[rows].float()
         s = torch.einsum("thd,lhd->htl", qq, kk.repeat_interleave(group, dim=1)) * scale
         pos = torch.arange(n, device=q.device)
         qpos = n - ql + torch.arange(ql, device=q.device)
@@ -137,10 +144,12 @@ def _reference(q, k, v, lens, table, heads, kv_heads, window, scale, ql):
         if window > 0:
             hidden |= qpos[None, :, None] - pos[None, None, :] >= window
         p = torch.softmax(s.masked_fill(hidden, float("-inf")), dim=-1)
-        out[i * ql : (i + 1) * ql] = torch.einsum(
-            "htl,lhd->thd", p, vv.repeat_interleave(group, dim=1)
-        )
-    return out * V_SCALE
+        out[rows] = torch.einsum("htl,lhd->thd", p, vv.repeat_interleave(group, dim=1))
+    out = out * V_SCALE
+    if gate is not None:
+        rms = out.square().mean(-1, keepdim=True).add(EPS).rsqrt()
+        out = out * rms * gate.float().sigmoid()
+    return out
 
 
 @dataclass
@@ -155,6 +164,7 @@ class _Case:
     kv_heads: int
     window: int
     ql: int
+    gate: torch.Tensor | None
 
     def run(self) -> bool:
         n = self.meta.seq_lens.numel()
@@ -170,6 +180,8 @@ class _Case:
             HD**-0.5,
             self.window,
             self.layer,
+            gate=self.gate,
+            eps=EPS,
         )
 
     def reference(self, lens) -> torch.Tensor:
@@ -184,6 +196,7 @@ class _Case:
             self.window,
             HD**-0.5,
             self.ql,
+            self.gate,
         )
 
 
@@ -197,6 +210,7 @@ def _make_case(
     seed=0,
     page=PAGES[0],
     pin_last_page=False,
+    gated=False,
 ) -> _Case:
     device = "cuda"
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -220,9 +234,11 @@ def _make_case(
             last = table[i, n // page].long()
             k[last, n % page :] = float("nan")
             v[last, n % page :] = float("nan")
-    q = (torch.randn((len(lens) * ql, heads, HD), device=device, generator=gen) * 2).to(
-        torch.bfloat16
-    )
+    # query and gate are column slices of one buffer, like a fused QKV + gate GEMM
+    qg = (
+        torch.randn((len(lens) * ql, 2, heads, HD), device=device, generator=gen) * 2
+    ).to(torch.bfloat16)
+    q, gate = qg[:, 0], qg[:, 1] if gated else None
     meta = _Meta(
         query_start_loc=torch.arange(len(lens) + 1, device=device, dtype=torch.int32)
         * ql,
@@ -233,7 +249,7 @@ def _make_case(
         torch.tensor(K_SCALE, device=device), torch.tensor(V_SCALE, device=device)
     )
     out = torch.full(q.shape, float("nan"), dtype=torch.bfloat16, device=device)
-    return _Case(q, k, v, out, meta, layer, heads, kv_heads, window, ql)
+    return _Case(q, k, v, out, meta, layer, heads, kv_heads, window, ql, gate)
 
 
 def _rel_l2(got: torch.Tensor, ref: torch.Tensor) -> float:
@@ -275,6 +291,8 @@ LENGTH_CASES = [
 @pytest.mark.parametrize("ql", QUERY_LENS)
 @pytest.mark.parametrize("page", PAGES)
 def test_fast_verify_matches_float32_reference(page, ql, lens, heads, kv_heads, window):
+    """The output gate (an epilogue independent of lengths, pages and heads) is
+    covered by the CUDA-graph, 32-bit offset and KV-heads tests below."""
     lens = [max(n, ql) if n else 0 for n in lens]
     case = _make_case(lens, heads, kv_heads, window, ql, page=page)
     if window > 0:
@@ -301,7 +319,15 @@ def test_fast_verify_with_a_pool_beyond_32_bit_offsets(page, ql, window):
     pages = 2**31 // (page * kv_heads * 2 * HD) + 4096
     lens = [40000, 9000, 70]
     case = _make_case(
-        lens, 32, kv_heads, window, ql, num_pages=pages, page=page, pin_last_page=True
+        lens,
+        32,
+        kv_heads,
+        window,
+        ql,
+        num_pages=pages,
+        page=page,
+        pin_last_page=True,
+        gated=True,
     )
     assert case.run()
     torch.accelerator.synchronize()
@@ -310,17 +336,40 @@ def test_fast_verify_with_a_pool_beyond_32_bit_offsets(page, ql, window):
 
 @requires_gfx950
 @pytest.mark.parametrize("window", [0, 2048], ids=["full", "swa"])
+def test_fast_verify_declines_a_gate_with_padded_heads(window):
+    """The merge epilogue reads a token's gate heads 64 elements apart: a gate with
+    padded heads is left to the caller with the output untouched, and the same
+    case with packed heads matches the reference."""
+    lens = [5000, 70, 2049]
+    case = _make_case(lens, 32, 4, window, gated=True)
+    packed = case.gate
+    assert packed is not None
+    padded = torch.zeros((*packed.shape[:2], 2 * HD), dtype=packed.dtype, device="cuda")
+    case.gate = padded[..., :HD]
+    case.gate.copy_(packed)
+    assert not case.run()
+    torch.accelerator.synchronize()
+    assert case.out.isnan().all()
+    case.gate = packed
+    assert case.run()
+    torch.accelerator.synchronize()
+    _check(case.out, case.reference(lens), lens, QL)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("gated", [False, True], ids=["plain", "gated"])
+@pytest.mark.parametrize("window", [0, 2048], ids=["full", "swa"])
 @pytest.mark.parametrize("n", [16, 24, 130])
 @pytest.mark.parametrize("ql", QUERY_LENS)
 @pytest.mark.parametrize("page", PAGES)
-def test_fast_verify_cudagraph_replay_follows_new_lengths(page, ql, n, window):
+def test_fast_verify_cudagraph_replay_follows_new_lengths(page, ql, n, window, gated):
     """The grid and the balance map are fixed per batch size (16 and 24 requests
     take one and two workgroups per CU): a captured graph must follow `seq_lens`
     written into the same buffer afterwards."""
     if not _fits(n, window):
         pytest.skip("too many requests for the full-attention grid on this device")
     longest = 40000 if n <= 24 else 3000
-    case = _make_case([longest] * n, 32, 4, window, ql, page=page)
+    case = _make_case([longest] * n, 32, 4, window, ql, page=page, gated=gated)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -349,19 +398,28 @@ def test_fast_verify_cudagraph_replay_follows_new_lengths(page, ql, n, window):
 @pytest.mark.parametrize("ql", [1, 3, QL])
 def test_fast_verify_other_kv_heads_per_rank(ql, kv_heads, lens, window):
     """KV heads per rank set the workgroup size (one wave each)."""
-    case = _make_case(lens, rocm_gqa_verify.GQA * kv_heads, kv_heads, window, ql)
+    heads = rocm_gqa_verify.GQA * kv_heads
+    case = _make_case(lens, heads, kv_heads, window, ql, gated=True)
     assert case.run()
     torch.accelerator.synchronize()
     _check(case.out, case.reference(lens), lens, ql)
 
 
-@requires_gfx950
-@pytest.mark.parametrize("window", [None, 100], ids=["full", "swa"])
-@pytest.mark.parametrize("ql", [1, 4], ids=["decode", "verify"])
-def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, window):
-    """Through the AITER FA backend: a head-64, GQA-8 layer with an FP8 cache takes
-    the kernels for a uniform decode batch, plain (no speculative config) or verify
-    (builder map, forward hook), and matches the float32 reference."""
+@dataclass
+class _Backend:
+    """An `Attention` layer on the AITER FA backend with an FP8 cache, a built
+    decode batch and its bf16 query and gate."""
+
+    layer: torch.nn.Module
+    config: object
+    metadata: object
+    kv_cache: torch.Tensor
+    query: torch.Tensor
+    gate: torch.Tensor | None
+    expected: torch.Tensor
+
+
+def _backend(query_lens, window, gated) -> _Backend:
     from tests.v1.attention.utils import (
         BatchSpec,
         create_common_attn_metadata,
@@ -376,6 +434,7 @@ def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, win
         AiterFlashAttentionMetadataBuilder,
     )
 
+    ql = max(query_lens)
     page, num_blocks = PAGES[-1], 512
     config = create_vllm_config(
         model_name="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
@@ -408,39 +467,30 @@ def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, win
             config,
             torch.device("cuda"),
         )
-    impl = layer.impl
-    assert isinstance(impl, AiterFlashAttentionImpl) and impl._fast_verify
+    assert isinstance(layer.impl, AiterFlashAttentionImpl) and layer.impl._fast_verify
     layer._k_scale.fill_(K_SCALE)
     layer._v_scale.fill_(V_SCALE)
+    layer.output_norm_gate_eps = EPS
     lens = [2000, 70, 1100, 9]
-    batch = BatchSpec(seq_lens=lens, query_lens=[ql] * len(lens))
+    batch = BatchSpec(seq_lens=lens, query_lens=query_lens)
     common = create_common_attn_metadata(
         batch, page, torch.device("cuda"), max_block_idx=num_blocks
     )
     metadata = builder.build(0, common)
     decode = metadata.decode_metadata
     assert metadata.num_decodes == len(lens) and decode is not None
-    assert (decode.verify_map is None) == (window is not None)
+    uniform = len(set(query_lens)) == 1
+    assert (decode.verify_map is None) == (window is not None or not uniform)
     # The kernel applies the window itself: no trimmed block tables.
     assert decode.swa_block_table is None
     kv_cache, k, v = _cache(num_blocks, kv_heads, "cuda", page)
     gen = torch.Generator("cuda").manual_seed(0)
     _fill(kv_cache, torch.arange(num_blocks, device="cuda"), gen)
-    query = torch.randn(
-        (len(lens) * ql, heads, head_size), device="cuda", generator=gen
+    # query and gate are column slices of one buffer, like a fused QKV + gate GEMM
+    qg = torch.randn(
+        (sum(query_lens), 2, heads, head_size), device="cuda", generator=gen
     ).to(torch.bfloat16)
-
-    ran = []
-    fast_verify = rocm_gqa_verify.fast_verify
-
-    def spy(*args):
-        ran.append(fast_verify(*args))
-        return ran[-1]
-
-    monkeypatch.setattr(rocm_gqa_verify, "fast_verify", spy)
-    out = torch.full_like(query, float("nan"))
-    impl.forward(layer, query, None, None, kv_cache, metadata, out)
-    assert ran == [True]
+    query, gate = qg[:, 0], qg[:, 1] if gated else None
     expected = _reference(
         query,
         k,
@@ -451,8 +501,69 @@ def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, win
         kv_heads,
         window or 0,
         head_size**-0.5,
-        ql,
+        query_lens,
+        gate,
     )
+    return _Backend(layer, config, metadata, kv_cache, query, gate, expected)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("gated", [False, True], ids=["plain", "gated"])
+@pytest.mark.parametrize("window", [None, 100], ids=["full", "swa"])
+@pytest.mark.parametrize(
+    "query_lens", [[1] * 4, [4] * 4, [4, 3, 4, 4]], ids=["decode", "verify", "mixed"]
+)
+def test_backend_output_matches_reference_with_and_without_gate(
+    monkeypatch, query_lens, window, gated
+):
+    """Through the AITER FA backend: a head-64, GQA-8 layer with an FP8 cache, plain
+    (no speculative config) or verify (builder map, forward hook), matches the
+    float32 reference. Uniform decode batches take the kernels; a batch with mixed
+    query lengths falls back to the AITER kernels, and with an output gate the
+    backend then applies the norm and gate itself."""
+    case = _backend(query_lens, window, gated)
+    ran = []
+    fast_verify = rocm_gqa_verify.fast_verify
+
+    def spy(*args):
+        ran.append(fast_verify(*args))
+        return ran[-1]
+
+    monkeypatch.setattr(rocm_gqa_verify, "fast_verify", spy)
+    out = torch.full_like(case.query, float("nan"))
+    case.layer.impl.forward(
+        case.layer,
+        case.query,
+        None,
+        None,
+        case.kv_cache,
+        case.metadata,
+        out,
+        output_gate=case.gate,
+    )
+    if len(set(query_lens)) == 1:
+        # Non-vacuity guard: uniform batches are the kernels' output.
+        assert ran == [True]
     # A window off by one key or a missed KV chunk does not fit this bound.
-    rel_l2 = _rel_l2(out, expected)
+    rel_l2 = _rel_l2(out, case.expected)
+    assert rel_l2 < 5e-3, f"relative L2 error {rel_l2:.2e}"
+
+
+@requires_gfx950
+@pytest.mark.parametrize("direct_call", [False, True], ids=["custom-op", "direct"])
+def test_attention_forward_applies_output_gate(direct_call):
+    """`Attention.forward(..., output_gate=...)`, through the custom op or the direct
+    call, with 2-D query and gate column slices as a model passes them: the layer
+    output is the gated float32 reference."""
+    from vllm.forward_context import set_forward_context
+
+    case = _backend([QL] * 4, None, gated=True)
+    assert case.gate is not None
+    case.layer.use_direct_call = direct_call
+    case.layer.kv_cache = case.kv_cache
+    with set_forward_context({"layer": case.metadata}, case.config):
+        out = case.layer(
+            case.query.flatten(1), None, None, output_gate=case.gate.flatten(1)
+        )
+    rel_l2 = _rel_l2(out.view_as(case.expected), case.expected)
     assert rel_l2 < 5e-3, f"relative L2 error {rel_l2:.2e}"

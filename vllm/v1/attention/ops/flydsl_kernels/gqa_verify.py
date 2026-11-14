@@ -706,6 +706,29 @@ def _partials(
 
 
 @triton.jit
+def _store_output(
+    OUT,
+    o,
+    token,
+    head,
+    o_stride_0,
+    o_stride_1,
+    GATE,
+    g_stride_0,
+    EPS,
+    GATED: tl.constexpr,
+):
+    # a row's 64 dims, optionally through RMSNorm (no weight) x sigmoid(gate)
+    d = tl.arange(0, 64)
+    if GATED:
+        # the norm sees the attention output in the output dtype, as unfused
+        o = o.to(OUT.dtype.element_ty).to(tl.float32)
+        gate = tl.load(GATE + token * g_stride_0 + head * 64 + d).to(tl.float32)
+        o = o * (1 / tl.sqrt(tl.sum(o * o, axis=0) / 64 + EPS)) * tl.sigmoid(gate)
+    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, o)
+
+
+@triton.jit
 def _reduce_splits(
     PARTIAL,
     MAXIMUM,
@@ -716,6 +739,10 @@ def _reduce_splits(
     SPLITS: tl.constexpr,
     o_stride_0,
     o_stride_1,
+    GATE,
+    g_stride_0,
+    EPS,
+    GATED: tl.constexpr,
 ):
     # log2-domain merge of a row's equal splits
     token, head = tl.program_id(0), tl.program_id(1)
@@ -731,7 +758,18 @@ def _reduce_splits(
     partial = tl.load(PARTIAL + index[:, None] * 64 + d[None, :])
     accum = tl.sum(partial * weights[:, None], axis=0)
     inverse = tl.where(total > 0, 1.0 / total, 0.0) * tl.load(V_SCALE)
-    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, accum * inverse)
+    _store_output(
+        OUT,
+        accum * inverse,
+        token,
+        head,
+        o_stride_0,
+        o_stride_1,
+        GATE,
+        g_stride_0,
+        EPS,
+        GATED,
+    )
 
 
 def pick_window_splits(num_seqs: int, kv_heads: int, num_cus: int) -> int:
@@ -760,8 +798,11 @@ def gqa_verify_window(
     query_len,
     window,
     num_cus,
+    gate=None,
+    eps=0.0,
 ):
-    """Sliding-window verify with equal splits per request, merged into `out`."""
+    """Sliding-window verify with equal splits per request, merged into `out` (with a
+    `gate`: through RMSNorm (no weight, `eps`) x sigmoid(gate) per head)."""
     splits = pick_window_splits(seq_lens.numel(), k.shape[2], num_cus)
     partial, maximum, denom = _partials(
         q,
@@ -787,6 +828,10 @@ def gqa_verify_window(
         splits,
         out.stride(0),
         out.stride(1),
+        out if gate is None else gate,
+        0 if gate is None else gate.stride(0),
+        eps,
+        gate is not None,
         num_warps=2,
     )
 
@@ -875,6 +920,10 @@ def _reduce_balanced(
     o_stride_0,
     o_stride_1,
     QLEN: tl.constexpr,
+    GATE,
+    g_stride_0,
+    EPS,
+    GATED: tl.constexpr,
 ):
     # log2-domain merge, online over the request's variable workgroup range
     token, head = tl.program_id(0), tl.program_id(1)
@@ -903,7 +952,18 @@ def _reduce_balanced(
         total = total * alpha + tl.sum(denom * weights, axis=0)
         m_run = m_new
     inverse = tl.where(total > 0, 1.0 / total, 0.0) * tl.load(V_SCALE)
-    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, accum * inverse)
+    _store_output(
+        OUT,
+        accum * inverse,
+        token,
+        head,
+        o_stride_0,
+        o_stride_1,
+        GATE,
+        g_stride_0,
+        EPS,
+        GATED,
+    )
 
 
 MAP_BLOCK_G = 16
@@ -976,8 +1036,11 @@ def gqa_verify_balanced(
     query_len,
     grid,
     maps,
+    gate=None,
+    eps=0.0,
 ):
-    """Full-attention verify on the length-balanced grid, merged into `out`.
+    """Full-attention verify on the length-balanced grid, merged into `out` (with
+    a `gate`: through RMSNorm (no weight, `eps`) x sigmoid(gate) per head).
 
     `grid` is `pick_balanced`'s (groups, wg_per_cu, waves_per_eu); `maps` the
     `balance_map` of `seq_lens` for those groups.
@@ -1010,5 +1073,9 @@ def gqa_verify_balanced(
         out.stride(0),
         out.stride(1),
         query_len,
+        out if gate is None else gate,
+        0 if gate is None else gate.stride(0),
+        eps,
+        gate is not None,
         num_warps=2,
     )
