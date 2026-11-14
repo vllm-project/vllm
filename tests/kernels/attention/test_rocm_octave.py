@@ -4,10 +4,12 @@
 vllm/v1/attention/ops/rocm_octave.py."""
 
 import math
+from contextlib import nullcontext
 
 import pytest
 import torch
 
+from tests.utils import spawn_new_process_for_each_test
 from tests.v1.attention.utils import dense_kv_cache_views
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.rocm_octave_attn import RocmOctaveAttentionBackend
@@ -463,6 +465,66 @@ def test_prefill_matches_reference(cache_dtype, query_lens, dtype, group, path, 
     assert _rel(out, ref) < (1e-3 if path != "packed" else 2e-2)
     if path != "packed":
         assert _rel(out[0, 0], ref[0, 0]) < 1e-3
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops._C, "octave_prefill"),
+    reason="Octave prefill op requires a ROCm build with Octave support",
+)
+@spawn_new_process_for_each_test
+def test_prefill_query_device_dispatch():
+    """Check guard order, then reject an unsupported query despite a prior call.
+
+    Empty inputs reach target validation without launching a kernel. A fresh
+    process prevents earlier tests from populating the original static cache.
+    """
+    supported, unsupported = [], []
+    for device in range(torch.accelerator.device_count()):
+        name = torch.cuda.get_device_properties(device).gcnArchName
+        if name.startswith(("gfx1100", "gfx1151", "gfx942")):
+            supported.append(device)
+        else:
+            unsupported.append(device)
+    if not supported or not unsupported:
+        pytest.skip("Requires an Octave-supported GPU and an unsupported GPU")
+
+    fmt = _format("octave_k3v3")
+    for query_device, caller_device in (
+        (supported[0], unsupported[0]),
+        (unsupported[0], supported[0]),
+    ):
+        with torch.accelerator.device_index(caller_device):
+            dev = f"cuda:{query_device}"
+            q = torch.empty(0, 6, HEAD, dtype=torch.float16, device=dev)
+            kv = torch.empty(0, 1, HEAD, dtype=torch.float16, device=dev)
+            cache = torch.empty(
+                0, 1, BLOCK, fmt.slot_bytes, dtype=torch.uint8, device=dev
+            )
+            block_table = torch.empty(0, 0, dtype=torch.int32, device=dev)
+            qsl = torch.empty(1, dtype=torch.int32, device=dev)
+            seq_lens = torch.empty(0, dtype=torch.int32, device=dev)
+            expected = (
+                nullcontext()
+                if query_device == supported[0]
+                else pytest.raises(
+                    RuntimeError, match="gfx1100, gfx1151 or gfx942 only"
+                )
+            )
+            with expected:
+                torch.ops._C.octave_prefill(
+                    torch.empty_like(q),
+                    q,
+                    kv,
+                    kv,
+                    cache,
+                    block_table,
+                    qsl,
+                    seq_lens,
+                    0,
+                    1 / 16,
+                    fmt.kernel_code,
+                )
+            assert torch.accelerator.current_device_index() == caller_device
 
 
 @pytest.mark.skipif(ARCH != "rdna4", reason="RDNA4 cached prefill")
