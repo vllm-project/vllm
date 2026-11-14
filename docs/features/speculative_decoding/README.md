@@ -241,3 +241,17 @@ For mitigation strategies, please refer to the FAQ entry *Can the output of a pr
 - [What is Lookahead Scheduling in vLLM?](https://docs.google.com/document/d/1Z9TvqzzBPnh5WHcRwjvK2UEeFeq5zMZb5mFE8jR0HCs/edit#heading=h.1fjfb0donq5a)
 - [Information on batch expansion](https://docs.google.com/document/d/1T-JaS2T1NRfdP51qzqpyakoCXxSXTtORppiwaj5asxA/edit#heading=h.kk7dq05lc6q8)
 - [Dynamic speculative decoding](https://github.com/vllm-project/vllm/issues/4565)
+
+### Native 96-head CPRR on ROCm
+
+`VLLM_K31_CPRR_NATIVE96=1` opts into AITER's native 96-head CPRR path
+for FP8-KV DCP verification with a configured maximum query length of 3 or 4.
+The installed AITER capability API must report native 96-head decode and
+reduction support. Otherwise, vLLM keeps its existing padded-head path.
+The flag defaults to off and must not be combined with the experimental
+`VLLM_K31_CPRR_SPLIT96` flag. Metadata and runtime head counts change together;
+attention coverage, speculative acceptance and model semantics do not change.
+
+AITER owns the temporary partial-output allocation. A compact-workspace AITER
+build can additionally reduce that allocation; this vLLM switch alone does
+not change AITER's workspace allocator.
