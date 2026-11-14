@@ -43,13 +43,20 @@ class GemmTactic:
 
 _OFF = 1 << 30
 
-# The FC1 N-tile 256 wins once the FC1 tiles fill the 148 SMs in balanced
-# waves; that depends on the local expert count, not linearly on NUM_RANKS.
-_FC1_N128_MAX = {2: 896, 4: 1152, 8: 736}[NUM_RANKS]
+# One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) replaces FC1
+# and FC2 up to this many tokens per rank: past about 20 rows per local
+# expert its jobs of up to 32 tokens start reading the weights twice, hot
+# experts much earlier. The bounds hold with skewed routing (max / mean expert
+# load 19); with uniform routing it wins up to 448 on DEP2 and ties up to 208
+# on DEP4.
+_TC_MAX = {2: 384, 4: 176, 8: 96}[NUM_RANKS]
+
+# Above TcGemm the FC1 N-tile 256 wins on every EP: it reads A half as often.
+_FC1_N128_MAX = _TC_MAX
 
 # The A-stationary FC2 pays only in these ranges; on DEP4 from 3584 on it
 # loses whatever its reduce warps.
-_FC2_ASTAT = {2: (3072, 12288), 4: (2560, 3072), 8: (12288, _OFF)}[NUM_RANKS]
+_FC2_ASTAT = {2: (1280, 14336), 4: (2560, 3072), 8: (12288, _OFF)}[NUM_RANKS]
 
 # The streaming dispatch does not pay off with a single peer; below these
 # sizes the non-streaming path (send counts, tile pairs, exact FC1 prefetch)
@@ -63,31 +70,24 @@ GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
     (_OFF, GemmTactic(256, 1, 256, 2, 2)),
 )
 
-# One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) replaces FC1
-# and FC2 up to this many tokens per rank: past about 20 rows per local
-# expert its jobs of up to 32 tokens start reading the weights twice, hot
-# experts much earlier. The bounds hold with skewed routing (max / mean expert
-# load 19); with uniform routing it wins up to 512 on DEP2 (also against
-# direct writes) and 288 on DEP4.
-_TC_MAX = {2: 384, 4: 192, 8: 96}[NUM_RANKS]
-
 # Kernel variant switch points in tokens per rank; the Q4MOE_* environment
 # variables of the same names override them.
 _SWITCH_POINTS: dict[str, int] = {
-    "SMALL_DISPATCH": 1344,
+    "SMALL_DISPATCH": {2: 1536, 4: 1536, 8: 1344}[NUM_RANKS],
     "SMALL_COMBINE": 48,
     "COMBINE_DYN_MIN": 1024,
-    "DIRECT_MIN": 257,
-    "CHUNKED_MIN": 3456,
+    # Never together with TcGemm, so it starts right after TcGemm on every EP.
+    "DIRECT_MIN": 97,
+    "CHUNKED_MIN": {2: 3776, 4: 3456, 8: 2560}[NUM_RANKS],
     "STREAM_MIN": _STREAM_MIN,
-    "EVICT_FIRST_MAX": 12288,
+    "EVICT_FIRST_MAX": {2: 12288, 4: 6144, 8: 12288}[NUM_RANKS],
     "FC2_PREFETCH_MAX": 2048,
     "FC2_WAVES_MIN": 24,
     "FC2_WAVES_MAX": 1024,
     "EARLY_TRIGGER_MIN": 64,
     "EARLY_TRIGGER_MAX": 256,
     "FC1_EARLY_ACC_MIN": 1,
-    "FC1_PAIR_MIN": 1536,
+    "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 1024}[NUM_RANKS],
     "FC2_ASTAT_MIN": _FC2_ASTAT[0],
     "FC2_ASTAT_MAX": _FC2_ASTAT[1],
     "FC2_ASTAT_SPLIT_MAX": 8192,
@@ -112,8 +112,8 @@ TINY_SORT_RECV_TOKENS = 256
 # short to pay for it; above the second the experts get a second M-tile
 # (about 105 rows each on average) and the guess fails.
 FC1_PREFETCH_RECV_TOKENS = (256, 5376)
-# FC1's A-scale warp pays once the experts get about 160 rows each.
-FC1_SFA_WARP_RECV_TOKENS = 8192
+# FC1's A-scale warp pays once the experts get about 140 rows each.
+FC1_SFA_WARP_RECV_TOKENS = 7168
 
 
 def _switch_point(name: str) -> int:
