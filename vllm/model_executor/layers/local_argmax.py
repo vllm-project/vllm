@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton kernels for the vocab-parallel argmax in `LogitsProcessor.get_top_tokens`.
-
-`pack_top` reduces each rank's vocab shard to one (value, global id) pair per
-row, the caller all-gathers the pairs along dim 0, and `select_top` picks the
-winner. The result equals `torch.argmax` over the full vocabulary: the first
-NaN wins, otherwise the largest value, and ties go to the lowest id.
-"""
+"""Vocab-parallel argmax for `get_top_tokens`; matches `torch.argmax`, NaN included."""
 
 import torch
 
@@ -66,18 +60,7 @@ def _select_top_kernel(
 
 
 def pack_top(logits: torch.Tensor, vocab_start: int) -> torch.Tensor:
-    """Row-wise argmax of a vocab shard.
-
-    Args:
-        logits: `[num_rows, shard_size]` CUDA tensor of any float dtype and
-            strides; masked entries must already be -inf.
-        vocab_start: Global id of the shard's first column.
-
-    Returns:
-        `[num_rows, 2]` contiguous float32 (value, global id). float32 holds
-        ids exactly below 2**24.
-
-    """
+    """Per-row `(max, global id)` of a -inf-masked shard, as `[rows, 2]` float32."""
     assert logits.ndim == 2
     out = torch.empty(logits.shape[0], 2, dtype=torch.float32, device=logits.device)
     if logits.shape[0]:
@@ -94,16 +77,7 @@ def pack_top(logits: torch.Tensor, vocab_start: int) -> torch.Tensor:
 
 
 def select_top(pairs: torch.Tensor, tp_size: int) -> torch.Tensor:
-    """Global argmax from the dim-0 all-gather of every rank's `pack_top`.
-
-    Args:
-        pairs: Contiguous `[tp_size * num_rows, 2]` float32, rank-major.
-        tp_size: Number of ranks gathered.
-
-    Returns:
-        `[num_rows]` int64 token ids.
-
-    """
+    """Token ids from the dim-0 all-gather of every rank's `pack_top`."""
     assert pairs.is_contiguous() and pairs.shape[0] % tp_size == 0
     out = torch.empty(pairs.shape[0] // tp_size, dtype=torch.int64, device=pairs.device)
     if out.shape[0]:

@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Benchmark `LogitsProcessor.get_top_tokens` at TP > 1.
+"""Time `get_top_tokens` at TP > 1: full-vocab argmax, torch fallback, fused.
 
-Arms, in one process: `full` (argmax over all-gathered logits), `torch` (the
-torch reduction that other platforms run) and `fused` (the Triton kernels).
-`--graph` replays every arm from a CUDA graph, as the drafter does, and
-`--breakdown` also times the GEMM prefix and the fused tail's three steps.
-
-    torchrun --nproc-per-node=8 benchmarks/kernels/benchmark_local_argmax.py --graph
+torchrun --nproc-per-node=8 benchmarks/kernels/benchmark_local_argmax.py --graph
 """
 
 import argparse

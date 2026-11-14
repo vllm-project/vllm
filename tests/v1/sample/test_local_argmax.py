@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The vocab-parallel argmax of `LogitsProcessor.get_top_tokens` against
-`torch.argmax` over the full vocabulary."""
+"""`get_top_tokens`' vocab-parallel argmax against full-vocab `torch.argmax`."""
 
 from unittest import mock
 
@@ -20,7 +19,7 @@ requires_gpu = pytest.mark.skipif(
 
 
 def _sharded_argmax(logits: torch.Tensor, tp_size: int) -> torch.Tensor:
-    """`select_top` over shard pairs laid out as the dim-0 all-gather leaves them."""
+    """`select_top` over shard pairs in dim-0 all-gather order."""
     shard = -(-logits.shape[1] // tp_size)
     pairs = [
         pack_top(logits[:, r * shard : (r + 1) * shard], r * shard)
@@ -52,7 +51,7 @@ def test_kernels_match_torch_argmax(tp_size, dtype, cols):
 
 @requires_gpu
 def test_pack_top_breaks_ties_at_lowest_index():
-    # Equal maxima in different BLOCK-wide tiles: the earliest must win.
+    # Ties span BLOCK tiles.
     logits = torch.full((3, 2 * BLOCK), -5.0, device="cuda")
     for row, cols in enumerate(
         [(7, BLOCK + 7), (BLOCK - 1, BLOCK), (0, 2 * BLOCK - 1)]
