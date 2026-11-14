@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from enum import Enum
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Union
 
 import torch
 
@@ -2476,6 +2476,17 @@ def _validate_mxfp4_experts_config(
         )
 
 
+def mxfp4_backend_supports_csf_scales(
+    backend: Mxfp4MoeBackend, config: FusedMoEConfig
+) -> bool:
+    """Whether the selected MXFP4 backend can keep scales compressed."""
+    if backend != Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
+        return False
+    from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
+
+    return B12xExperts.supports_mxfp4_csf_scales(config)
+
+
 def make_mxfp4_moe_kernel(
     moe_quant_config: FusedMoEQuantConfig,
     moe_config: FusedMoEConfig,
@@ -2492,6 +2503,23 @@ def make_mxfp4_moe_kernel(
 
         expert_input_alignment = get_mk_alignment_for_contiguous_layout()[0]
 
+    experts_kwargs: dict[str, Any] = {}
+    vllm_config = get_current_vllm_config_or_none()
+    if (
+        vllm_config is not None
+        and vllm_config.kernel_config.b12x_moe_mxfp4_compressed_scales
+        and mxfp4_backend in B12X_BACKENDS
+    ):
+        if mxfp4_backend_supports_csf_scales(mxfp4_backend, moe_config):
+            experts_kwargs["csf_scales"] = True
+        else:
+            logger.warning_once(
+                "--kernel-config.b12x_moe_mxfp4_compressed_scales is enabled, "
+                "but the selected b12x backend, layer geometry or installed "
+                "package does not support compressed MXFP4 scales. Keeping "
+                "uncompressed scales."
+            )
+
     return make_moe_kernel(
         moe_quant_config,
         moe_config,
@@ -2501,4 +2529,5 @@ def make_mxfp4_moe_kernel(
             "expert_input_alignment": expert_input_alignment,
         },
         experts_log="Using %s",
+        experts_kwargs=experts_kwargs,
     )
