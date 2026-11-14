@@ -3,10 +3,10 @@
 """Qwen4Exp specialized decode on MI355X (`--monokernel`).
 
 Two implementations live here:
-- `wide` (TP2, Qwen3.8-Flash-Next): `hooks` holds the model's entry points,
+- `wide` (Qwen3.8-Flash-Next): `hooks` holds the model's entry points,
   `runtime` the refusals, step plan, and executor, and `wide` the persistent
-  kernels for decode steps of 1 to 192 rows (one launch per GDN layer, two
-  around the QSA attention on a QSA layer).
+  kernels for decode steps of 1 to 192 rows at TP2, 1 to 64 at TP1 (one
+  launch per GDN layer, two around the QSA attention on a QSA layer).
 - `mono` (TP1, Qwen4-35B-A3B): GDN decoder layers as persistent FlyDSL
   launches, bound to vLLM by `runtime.mono`.
 
