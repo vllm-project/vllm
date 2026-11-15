@@ -398,9 +398,11 @@ def test_decode_weights_staged_after_loading(
         assert layer.decode_norm_weight is None
         return
     assert layer.decode_conv1d_weight is not None
-    # The AITER Gluon decode path takes o_norm.weight directly, so only the HIP
-    # kernel gets an fp32 norm copy.
-    assert (layer.decode_norm_weight is None) == layer.use_aiter_decode
+    # Gluon reads o_norm directly, but a build without strided-state support
+    # must also stage the HIP fallback's FP32 norm for packed cache slots.
+    assert (layer.decode_norm_weight is None) == (
+        layer.use_aiter_decode and layer.aiter_supports_strided_state
+    )
     with torch.no_grad():
         for param in layer.parameters():
             param.normal_()
@@ -583,7 +585,15 @@ def recoverssm_layout(request, monkeypatch):
 
 
 @pytest.mark.parametrize("recoverssm_layout", ["SD", "DS"], indirect=True)
-@pytest.mark.parametrize("accepted", [[1, 1, 1], [3, 2, 1], [5, 3, 1]])
+@pytest.mark.parametrize(
+    "accepted",
+    [
+        [1, 1, 1],
+        [3, 2, 1],
+        [5, 3, 1],
+        pytest.param([4, 3, 2, 1] * 8, id="k3-batch32-bv64"),
+    ],
+)
 @pytest.mark.parametrize("align", [False, True])
 @pytest.mark.parametrize("capture", [False, True])
 def test_recoverssm_verifies_and_commits_accepted_prefix(
@@ -610,6 +620,11 @@ def test_recoverssm_verifies_and_commits_accepted_prefix(
     )
     from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
+    batch = len(accepted)
+    # Preserve the ragged K4 cases; the production K3/B32 shape enters BV64.
+    query_lens = [4] * batch if batch == 32 else [5, 3, 1]
+    num_spec = max(query_lens) - 1
+
     OPTConfig(
         hidden_size=256,
         ffn_dim=512,
@@ -623,12 +638,12 @@ def test_recoverssm_verifies_and_commits_accepted_prefix(
         model_name=str(tmp_path),
         dtype=DTYPE,
         max_model_len=256,
-        max_num_seqs=8,
+        max_num_seqs=max(8, batch),
         max_num_batched_tokens=128,
     )
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     config.speculative_config = SpeculativeConfig(
-        method="ngram", num_speculative_tokens=4
+        method="ngram", num_speculative_tokens=num_spec
     )
     config.cache_config.mamba_cache_mode = "none"
     config.cache_config.mamba_block_size = 16
@@ -650,7 +665,7 @@ def test_recoverssm_verifies_and_commits_accepted_prefix(
     with set_current_vllm_config(config), torch.device("cuda"):
         layer = KimiK3DeltaAttention(model_config, config, prefix="model.layers.0")
     assert layer.use_recoverssm and not layer.use_aiter_decode
-    sb = SpecBatch([5, 3, 1], [1, 1, 1], num_heads=12, num_spec=4, seed=42)
+    sb = SpecBatch(query_lens, [1] * batch, num_heads=12, num_spec=num_spec, seed=42)
     inp = sb.inp
     with torch.no_grad():
         layer.conv1d.weight.copy_(inp.conv_weights.unsqueeze(1))
@@ -667,20 +682,28 @@ def test_recoverssm_verifies_and_commits_accepted_prefix(
         spec, [layer.prefix], config, torch.device("cuda")
     )
     common = create_common_attn_metadata(
-        BatchSpec(seq_lens=[19, 17, 15], query_lens=[5, 3, 1]),
+        BatchSpec(
+            seq_lens=[14 + length for length in query_lens], query_lens=query_lens
+        ),
         16,
         torch.device("cuda"),
     ).replace(
         block_table_tensor=sb.state_indices,
-        is_prefilling=torch.zeros(3, dtype=torch.bool),
+        is_prefilling=torch.zeros(batch, dtype=torch.bool),
     )
-    meta = builder.build(0, common, sb.num_accepted_tokens, torch.tensor([4, 2, 0]))
-    assert meta.num_spec_decodes == 3 and meta.spec_state_indices_tensor.shape == (3, 1)
+    meta = builder.build(
+        0, common, sb.num_accepted_tokens, torch.tensor(query_lens) - 1
+    )
+    assert meta.num_spec_decodes == batch
+    assert meta.spec_state_indices_tensor is not None
+    assert meta.spec_state_indices_tensor.shape == (batch, 1)
     expected_out, expected_conv, expected_states = _run_spec_triton_chain(sb)
     output = inp.empty_out()
 
     def forward():
-        with set_forward_context({layer.prefix: meta}, config, num_tokens=9):
+        with set_forward_context(
+            {layer.prefix: meta}, config, num_tokens=sum(query_lens)
+        ):
             layer._forward(inp.mixed_qkv, inp.g1, inp.g2, inp.beta, output)
 
     def reset():
@@ -709,7 +732,7 @@ def test_recoverssm_verifies_and_commits_accepted_prefix(
             kwargs = dict(
                 block_table=sb.state_indices,
                 num_computed_tokens=torch.full(
-                    (3,), 14, dtype=torch.int32, device="cuda"
+                    (batch,), 14, dtype=torch.int32, device="cuda"
                 ),
                 mamba_block_size=16,
             )
