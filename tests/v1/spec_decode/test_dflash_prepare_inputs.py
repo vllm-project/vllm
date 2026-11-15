@@ -242,6 +242,18 @@ def test_prepare_dflash_inputs_never_writes_the_null_block():
     ]
 
 
+def test_prepare_dflash_inputs_never_writes_past_the_context_limit():
+    # The block table ends at the 128-token context limit. The last query row
+    # is at position 128; a clamped block lookup would give it slot 160, which
+    # holds the KV of position 124.
+    out = _run_prepare(
+        target_positions=[124, 125, 126, 127],
+        block_table_values=list(range(9, 41)),
+    )
+
+    assert out.query_slot_mapping[:3].tolist() == [162, 163, PAD_SLOT_ID]
+
+
 def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():
     def compiled_variants() -> set:
         return {
