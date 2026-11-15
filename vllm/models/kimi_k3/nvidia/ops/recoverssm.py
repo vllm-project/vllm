@@ -10,6 +10,7 @@ import torch
 
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.kimi_k3.nvidia.recoverssm.kernels import cute_recoverssm_commit
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -689,7 +690,22 @@ def kda_recoverssm_verify(
         return out
 
     block_k = triton.next_power_of_2(key_dim)
-    block_v = min(triton.next_power_of_2(value_dim), 32)
+    on_tested_gpu = False
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950
+
+        on_tested_gpu = on_gfx950()
+    # Only the value-axis tiling changes; other shapes retain the old launch.
+    use_wider_value_tile = (
+        on_tested_gpu
+        and batch >= 32
+        and spec_query_len == 4
+        and num_heads == 12
+        and key_dim == value_dim == 128
+        and q.dtype == v.dtype == torch.bfloat16
+        and checkpoint_state.dtype == torch.float32
+    )
+    block_v = min(triton.next_power_of_2(value_dim), 64 if use_wider_value_tile else 32)
     grid = (triton.cdiv(value_dim, block_v), batch, num_heads)
     _kda_recoverssm_verify_kernel[grid](
         q,
