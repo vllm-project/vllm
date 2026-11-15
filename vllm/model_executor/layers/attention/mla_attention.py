@@ -1113,6 +1113,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
             )
 
+            # A packed query must retain the original nonrotary columns too.
+            # NoPE disables rotation; it does not imply a zero-width tail.
+            mqa_q_packed = False
             # Convert from (B, N, P) to (N, B, P)
             mqa_q_nope = mqa_q_nope.transpose(0, 1)
 
@@ -1170,10 +1173,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     # Convert from (N, B, L) to (B, N, L)
                     mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
                 elif (
-                    fp8_attention
-                    and self.impl.supports_quant_query_input
-                    and mqa_q_pe.shape[-1] > 0
-                ):
+                    (fp8_attention and self.impl.supports_quant_query_input)
+                    or (
+                        current_platform.is_rocm()
+                        and qrep_decode
+                        and self.impl.is_sparse
+                        and self.kv_cache_dtype == "fp8_ds_mla"
+                    )
+                ) and mqa_q_pe.shape[-1] > 0:
                     # Concatenate in place: the bmm writes the NoPE columns of
                     # the token-major (B, N, L + R) query and the RoPE part is
                     # copied beside it, so the FP8 query op quantizes one
@@ -1186,6 +1193,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     )
                     mqa_q_cat[..., L:].copy_(mqa_q_pe)
                     mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
+                    mqa_q_packed = True
                 else:
                     # Write the (N, B, L) bmm result straight into a
                     # token-major (B, N, L) buffer so the MQA query is already
@@ -1200,6 +1208,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_q = self._decode_concat_quant_fp8_op(
                     mqa_ql_nope, mqa_q_pe, self._q_scale
                 )
+            elif mqa_q_packed:
+                # The BF16 sparse DCP consumer already accepts this complete,
+                # contiguous query. Avoid copying it again via cat(Q, empty).
+                mqa_q = mqa_ql_nope
             else:
                 mqa_q = (mqa_ql_nope, mqa_q_pe)
             kvgather_rows = 0

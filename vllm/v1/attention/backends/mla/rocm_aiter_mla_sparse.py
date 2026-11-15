@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig, get_current_vllm_config
@@ -1653,7 +1654,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
                     compact_valid_to_front=False,
                 )
-                compact = attn_metadata.num_prefills == 0
+                compact = attn_metadata.num_prefills == 0 or (
+                    envs.VLLM_K31_DCP_PREFILL_PACK_QUERY and num_actual_toks >= 64
+                )
                 if compact:
                     indptr, packed = _compact_dcp_indices(indices)
                 else:

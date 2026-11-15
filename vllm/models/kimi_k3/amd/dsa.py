@@ -864,6 +864,7 @@ def _ms_active(layer: "KimiK3DSAMultiStreamMLAWrapper") -> bool:
 
     comm = layer.ms_comm
     ind = layer.indexer
+    assert ind is not None
     if comm is None or BreakableCUDAGraphCapture.is_active():
         return False
     if not is_forward_context_available():
@@ -899,11 +900,16 @@ def _ms_fork(x: torch.Tensor, layer_name: str) -> torch.Tensor:
     st.kv = None
     if _ms_active(layer):
         ind = layer.indexer
+        assert ind is not None
         aux = layer.aux_stream
         st.ev_fork.record()
         with torch.cuda.stream(aux):
             aux.wait_event(st.ev_fork)
-            ik = ind.k_index_norm(ind.wk_index(x)[0])
+            ik = ind.wk_index(x)[0]
+            if not (
+                ind.fused_prep and isinstance(ind.k_index_norm, KimiK3DSAIndexerKNorm)
+            ):
+                ik = ind.k_index_norm(ik)
             iv = ind.wv_index(x)[0]
         st.kv = (ik, iv)
         st.stage = 1
@@ -920,6 +926,7 @@ def _ms_indexer(
     layer = _MS_LAYERS[layer_name]
     st = layer.ms_state
     ind = layer.indexer
+    assert ind is not None
     if st.stage != 1:
         # Serial reference path (prefill, mixed, PIECEWISE, profile runs).
         ind(x, q_c)
@@ -953,6 +960,9 @@ def _ms_indexer(
     with torch.cuda.stream(aux):
         aux.wait_event(st.ev_q)
         index_q = ind.wq_index(q_c)[0].view(-1, ind.index_num_heads, ind.index_head_dim)
+        fuse_norm = ind.fused_prep and isinstance(
+            ind.k_index_norm, KimiK3DSAIndexerKNorm
+        )
         _fp4_indexer(
             index_q,
             ik,
@@ -966,6 +976,10 @@ def _ms_indexer(
             ind.cp_interleave,
             ind.indexer_weight_scale * ind.index_softmax_scale,
             scores,
+            ind.fused_prep,
+            ind.k_index_norm.weight if fuse_norm else None,
+            ind.k_index_norm.bias if fuse_norm else None,
+            ind.k_index_norm.eps if fuse_norm else 0.0,
         )
         gathered = layer.ms_comm.custom_all_gather(
             scores[:rows].view(torch.int32), dim=1
@@ -987,8 +1001,9 @@ def _ms_indexer(
     st.joined = False
     logger.info_once(
         "VLLM_ROCM_DSA_MULTISTREAM: DSA indexer + DCP score all-gather/merge "
-        "+ gate run on the aux stream (decode, %d rows).",
+        "+ gate run on the aux stream (decode, %d rows, fused_prep=%s).",
         rows,
+        ind.fused_prep,
     )
     return gate
 
@@ -1072,7 +1087,7 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         super().__init__(*args, **kwargs)
         assert self.q_lora_rank is not None and self.g_proj is not None
         assert self.rotary_emb is None
-        assert not self.fuse_qkv_rmsnorm and not self.skip_topk
+        assert not self.skip_topk
         self.ms_comm = ms_comm
         self.ms_state = _MSState()
         self._aux_stream = None
@@ -1102,9 +1117,21 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         q_c, kv_lora = qkv_lora.split(
             [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
         )
-        q_c = self.q_a_layernorm(q_c)
         kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        kv_c_normed = self.kv_a_layernorm(kv_c)
+        if self.fuse_qkv_rmsnorm:
+            assert self.q_a_layernorm is not None
+            assert self.kv_a_layernorm is not None
+            q_c, kv_c_normed = torch.ops.vllm.mla_bounded_q_kv_rmsnorm(
+                q_c,
+                kv_c,
+                self.q_a_layernorm.weight.data,
+                self.kv_a_layernorm.weight.data,
+                self.q_a_layernorm.variance_epsilon,
+                self.fuse_qkv_rmsnorm_max_tokens,
+            )
+        else:
+            q_c = self.q_a_layernorm(q_c)
+            kv_c_normed = self.kv_a_layernorm(kv_c)
         k_pe = k_pe.unsqueeze(1)
         gate = torch.ops.vllm.kimi_dsa_ms_indexer(hidden_states, q_c, token, name)
         self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
@@ -1357,8 +1384,8 @@ class KimiK3DSAAttention(nn.Module):
         # launch and the output gate into one sigmoid-multiply; kv_c_normed and
         # the KV cache write are unchanged. The fused norm (one row per program)
         # loses to the AITER norms on large prefill chunks, so those keep them.
-        # The multi-stream wrapper has its own forward (and fused gate), so it
-        # takes neither.
+        # Multi-stream decode shares these norm and indexer-prep fusions;
+        # its output gate remains fused in the stream-join operation.
         fuse_norm_gate = envs.VLLM_K3_DSA_FUSED_NORM_GATE
         wrapper_cls: type[MultiHeadLatentAttentionWrapper] = (
             MultiHeadLatentAttentionWrapper
@@ -1378,7 +1405,7 @@ class KimiK3DSAAttention(nn.Module):
             ms_comm = _dsa_ms_comm(*self.dsa_indexer.dcp_scores.shape)
             if ms_comm is not None:
                 wrapper_cls = KimiK3DSAMultiStreamMLAWrapper
-                wrapper_kwargs = {"ms_comm": ms_comm}
+                wrapper_kwargs["ms_comm"] = ms_comm
         self.mla_attn = wrapper_cls(
             self.hidden_size,
             self.num_local_heads,

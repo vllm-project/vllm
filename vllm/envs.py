@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     VLLM_K31_BEAT_MARKOV: bool = True
     VLLM_K31_BEAT_DRAFTMETA: bool = True
     VLLM_K31_BEAT_K2SYNC: bool = True
+    VLLM_K31_DCP_PREFILL_PACK_QUERY: bool = False
     VLLM_K31_BEAT_EAGERPREP: bool = True
     VLLM_K31_BEAT_KDAK1: bool = True
     VLLM_KIMI_SD_DSA: Literal["off", "split", "fused", "auto"] = "auto"
@@ -1833,6 +1834,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # single uniform-qo request's AITER MLA work plan comes from a closed-form
     # kernel (checked against get_mla_metadata_v1 once per shape) instead of
     # AITER's one-wavefront serial planner. Under
+    # Pack valid sparse DCP indices for K3 prefill batches of at least 64 rows.
+    "VLLM_K31_DCP_PREFILL_PACK_QUERY": lambda: bool(
+        int(os.getenv("VLLM_K31_DCP_PREFILL_PACK_QUERY", "0"))
+    ),
     # decode_backend=latency_specialized only.
     "VLLM_K31_BEAT_DRAFTMETA": lambda: bool(
         int(os.getenv("VLLM_K31_BEAT_DRAFTMETA", "1"))
@@ -1847,7 +1852,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # spec-decode staging, the sparse-MLA indptr, the num_accepted gather each
     # as one launch, and a slice for the logits rows when logits_indices is
     # the identity (a pure verify batch). Under
-    # decode_backend=latency_specialized only.
+    # decode_backend=latency_specialized or opt-in k31_pd_preparation.
     "VLLM_K31_BEAT_EAGERPREP": lambda: bool(
         int(os.getenv("VLLM_K31_BEAT_EAGERPREP", "1"))
     ),
