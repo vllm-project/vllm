@@ -1427,6 +1427,144 @@ def test_flashinfer_xqa_query_lens_require_exact_uniform_product():
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",
 )
+def test_flashinfer_trtllm_gen_non_causal_rows_are_decode_requests():
+    """trtllm-gen decode takes no mask, so each row of a non-causal block runs
+    as a request with the block table and the sequence length of its block. The
+    repeated tables keep their address, which a captured CUDA graph reads."""
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+
+    builder = object.__new__(flashinfer_backend.FlashInferMetadataBuilder)
+    builder._row_block_tables = None
+    builder._row_seq_lens = None
+    builder.max_num_reqs = 4
+    builder._max_draft_block_len = 3
+    block_tables = torch.arange(12, dtype=torch.int32).view(3, 4)
+    seq_lens = torch.tensor([9, 5, 7], dtype=torch.int32)
+
+    tables, lens = builder._rows_as_requests(block_tables, seq_lens, 2, 3)
+
+    assert tables.tolist() == [[0, 1, 2, 3]] * 3 + [[4, 5, 6, 7]] * 3
+    assert lens.tolist() == [9, 9, 9, 5, 5, 5]
+    address = tables.data_ptr()
+    tables, lens = builder._rows_as_requests(block_tables, seq_lens, 3, 3)
+    assert tables.data_ptr() == address
+    assert tables[6:].tolist() == [[8, 9, 10, 11]] * 3
+    assert lens.tolist() == [9] * 3 + [5] * 3 + [7] * 3
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not current_platform.is_device_capability_family(100),
+    reason="The trtllm-gen kernels need FlashInfer on an SM100 GPU.",
+)
+@pytest.mark.parametrize(
+    "block_size,sliding_window,speculative,cache_dtype,quantize_query,graphs",
+    [
+        # Draft blocks run as decode requests at any page size.
+        (16, False, True, "auto", True, True),
+        # A sliding window keeps them a prefill: on FlashInfer's own kernel at
+        # pages of 16 tokens, on the trtllm-gen prefill kernel at 128.
+        (16, True, True, "auto", True, False),
+        (128, True, True, "auto", True, True),
+        # That kernel reads an FP8 cache with e4m3 queries in place, and copies
+        # the block tables for BF16 or e5m2 queries.
+        (128, True, True, "fp8", True, True),
+        (128, True, True, "fp8", False, False),
+        (128, True, True, "fp8_e5m2", True, False),
+        # Without speculative decoding, no batch is a draft block.
+        (16, False, False, "auto", True, False),
+    ],
+)
+def test_flashinfer_trtllm_gen_non_causal_cudagraph_support(
+    block_size, sliding_window, speculative, cache_dtype, quantize_query, graphs
+):
+    """On SM100, FlashInfer reports full CUDA graphs for uniform non-causal
+    batches only where `build` plans them with buffers that keep their
+    address. The window comes from the model's attention layer."""
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends import flashinfer as fi
+
+    config = create_vllm_config(block_size=block_size)
+    config.attention_config.use_non_causal = True
+    config.attention_config.disable_flashinfer_q_quantization = not quantize_query
+    config.cache_config.cache_dtype = cache_dtype
+    if speculative:
+        config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=7
+        )
+    fp8_cache = cache_dtype != "auto"
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=8,
+        head_size=128,
+        dtype=torch.uint8 if fp8_cache else torch.bfloat16,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR if fp8_cache else KVQuantMode.NONE,
+    )
+    with set_current_vllm_config(config):
+        Attention(
+            16,
+            128,
+            128**-0.5,
+            num_kv_heads=8,
+            cache_config=config.cache_config,
+            per_layer_sliding_window=128 if sliding_window else None,
+            prefix="model.layers.0.self_attn.attn",
+            attn_backend=fi.FlashInferBackend,
+        )
+        support = fi.FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
+    assert support == (
+        AttentionCGSupport.UNIFORM_BATCH
+        if graphs
+        else AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    )
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not current_platform.is_device_capability_family(100),
+    reason="The trtllm-gen decode kernel needs FlashInfer on an SM100 GPU.",
+)
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+def test_flashinfer_trtllm_gen_non_causal_draft_block_matches_reference(
+    default_vllm_config, monkeypatch, use_cuda_graph
+):
+    """A uniform batch of non-causal draft blocks (the pending token and 7
+    draft tokens each) runs its rows as single-token decode requests, in pages
+    of 16 tokens, eager and replayed. Each row must see its whole block and the
+    context before it."""
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+
+    rows_as_requests = flashinfer_backend.FlashInferMetadataBuilder._rows_as_requests
+    calls = []
+
+    def counted(self, *args):
+        calls.append(args[2:])
+        return rows_as_requests(self, *args)
+
+    monkeypatch.setattr(
+        flashinfer_backend.FlashInferMetadataBuilder, "_rows_as_requests", counted
+    )
+
+    def block_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return q_idx >= 0
+
+    _test_backend_correctness(
+        BatchSpec(seq_lens=[600, 1000, 1500], query_lens=[8, 8, 8]),
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.FLASHINFER],
+        block_mask_mod,
+        causal=False,
+        use_cuda_graph=use_cuda_graph,
+        num_speculative_tokens=7,
+    )
+    # The builder can plan more than once; every plan takes the route.
+    assert calls and set(calls) == {(3, 8)}
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
+    reason="FlashInfer is not available.",
+)
 @pytest.mark.parametrize(
     ("qo_indptr_values", "num_decode_tokens", "expected_q_len"),
     [
