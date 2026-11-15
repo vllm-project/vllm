@@ -6,7 +6,7 @@ The scheduler supplies current, read-only hit estimates. Admission must repeat
 the authoritative lookup: an estimate neither pins blocks nor promises a hit.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from typing import Any
 
 
@@ -14,19 +14,6 @@ def remaining_work(request: Any, matched_tokens: int) -> int:
     if matched_tokens < 0:
         raise ValueError("matched_tokens must be non-negative")
     return max(1, request.num_tokens - matched_tokens)
-
-
-def ordered_requests(
-    requests: Iterable[Any], estimate: Callable[[Any], int]
-) -> list[Any]:
-    # Stable ties retain queue order when arrival timestamps are equal.
-    return sorted(
-        requests,
-        key=lambda request: (
-            remaining_work(request, estimate(request)),
-            request.arrival_time,
-        ),
-    )
 
 
 def reserve_for_shorter(
@@ -96,9 +83,10 @@ def refresh_prefill_order(scheduler: Any) -> None:
                 _, local, _ = cache.coordinator.find_longest_cache_hit(
                     request.block_hashes, request.get_max_cache_hit_length()
                 )
-                aligned = local - local % manager.block_size
-                external = manager.preview_num_matched_tokens(request, aligned)
-                matched = max(local, aligned + external)
+                # Admission cannot load a CPU suffix after an unaligned GPU
+                # hit. Preview the same boundary rather than rounding it down.
+                external = manager.preview_num_matched_tokens(request, local)
+                matched = local + external
             estimates[request.request_id] = remaining_work(request, matched)
             ready.append(request)
         ready.sort(key=lambda req: (estimates[req.request_id], req.arrival_time))
