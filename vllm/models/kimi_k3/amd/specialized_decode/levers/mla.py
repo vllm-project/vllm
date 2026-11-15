@@ -23,6 +23,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.levers import (
     DRAFTMETA,
     EAGERPREP,
     lever_on,
+    preparation_on,
     wrap,
 )
 from vllm.triton_utils import tl, triton
@@ -243,7 +244,7 @@ def _wrap_sparse_build(build):
     def sparse_build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         # DCP attention builds its own CSR indices: no paged indptr to write.
         if (
-            not lever_on(EAGERPREP)
+            not preparation_on(EAGERPREP)
             or self.vllm_config.parallel_config.decode_context_parallel_size > 1
         ):
             return build(
