@@ -11,6 +11,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointBuilder,
     MambaPrefillCheckpointMetadata,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -21,6 +22,7 @@ from vllm.v1.attention.backends.mamba_attn import (
     BaseMambaAttentionMetadata,
     BaseMambaAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 
@@ -159,6 +161,11 @@ class Mamba2AttentionMetadataBuilder(
         self.checkpoint_builder = MambaPrefillCheckpointBuilder(
             vllm_config, kv_cache_spec, self.checkpoint_alignment
         )
+        # MambaMixer2 honors `dst_state_indices_tensor_d` (see
+        # read_only_metadata); the CPU kernels store their state regardless.
+        self.supports_read_only_pass = not current_platform.is_cpu()
+        # Destinations of `read_only_metadata`, made at its first call.
+        self._null_state_indices_d: torch.Tensor | None = None
 
     def build(
         self,
@@ -227,6 +234,32 @@ class Mamba2AttentionMetadataBuilder(
             last_chunk_indices_p=last_chunk_indices_p,
             checkpoint_chunk_idx=checkpoint_chunk_idx,
             checkpoint_meta=checkpoint_meta,
+        )
+
+    def read_only_metadata(
+        self, metadata: Mamba2AttentionMetadata
+    ) -> Mamba2AttentionMetadata:
+        """The same decode rows, reading the committed state and storing none:
+        every row stores to the null block. A drafter that runs the target's
+        own layers over a draft block uses this, so that the next verification
+        starts from the state that the draft started from."""
+        assert metadata.num_prefills == 0, "a read-only pass has decode rows only"
+        indices = metadata.state_indices_tensor_d
+        assert indices is not None
+        if self._null_state_indices_d is None:
+            # Persistent, so that a full CUDA graph keeps reading one address.
+            self._null_state_indices_d = torch.full(
+                (
+                    self.vllm_config.scheduler_config.max_num_seqs,
+                    1 + self.num_spec_tokens,
+                ),
+                NULL_BLOCK_ID,
+                dtype=indices.dtype,
+                device=indices.device,
+            )
+        return replace(
+            metadata,
+            dst_state_indices_tensor_d=self._null_state_indices_d[: indices.shape[0]],
         )
 
     def update_block_table(

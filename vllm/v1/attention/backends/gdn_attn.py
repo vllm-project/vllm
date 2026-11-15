@@ -24,6 +24,7 @@ from vllm.model_executor.layers.mamba.kda_checkpoint import (
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     get_replayssm_align_block_size,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -176,6 +177,10 @@ class GDNAttentionMetadata:
 
     num_accepted_tokens: torch.Tensor | None = None  # shape: [batch,]
     uniform_spec_sequence_length: int | None = None  # None for ragged batches
+    # Whether spec-decode rows store their conv and recurrent state. With
+    # False the pass reads the committed state and stores nothing, which only
+    # QwenGatedDeltaNetAttention's Triton kernels support.
+    update_state: bool = True
 
     # ReplaySSM standard decode: per-row ring cursor and flush flag. The first
     # layer of each cache group fills them on the GPU from per-slot ring
@@ -265,6 +270,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         else:
             self.num_spec = 0
         self.use_spec_decode: bool = self.num_spec > 0
+        # The Triton decode kernels can skip their stores (see
+        # read_only_metadata); the CPU and XPU kernels always store.
+        self.supports_read_only_pass = current_platform.is_cuda_alike()
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
 
         self.use_full_cuda_graph: bool = (
@@ -421,6 +429,22 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 device=device,
             ),
         )
+
+    # Speculative rows are the rows with a draft count, so a read-only pass
+    # gives each row one.
+    read_only_pass_needs_draft_counts: bool = True
+
+    def read_only_metadata(
+        self, metadata: GDNAttentionMetadata
+    ) -> GDNAttentionMetadata:
+        """The same speculative rows, reading the committed state and storing
+        none. A drafter that runs the target's own layers over a draft block
+        uses this, so that the next verification starts from the state that
+        the draft started from. Only speculative rows can skip the store."""
+        assert metadata.num_prefills == 0 and metadata.num_decodes == 0, (
+            "a read-only pass has speculative decode rows only"
+        )
+        return replace(metadata, update_state=False)
 
     def build(  # type: ignore[override]
         self,

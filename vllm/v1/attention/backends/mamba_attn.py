@@ -89,6 +89,9 @@ class BaseMambaAttentionMetadata:
     replayssm_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     # Contiguous cache-slot indices shared by all ReplaySSM tracker layers.
     replayssm_state_indices_d: torch.Tensor | None = None
+    # Where decode rows store their state: in place when None. A pass that
+    # points every row at the null block reads the state and stores nothing.
+    dst_state_indices_tensor_d: torch.Tensor | None = None
 
 
 class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):

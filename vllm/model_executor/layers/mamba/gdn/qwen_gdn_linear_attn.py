@@ -712,6 +712,10 @@ class ChunkGatedDeltaRule(CustomOp):
 
 @PluggableLayer.register("qwen_gated_delta_net_attention")
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+    # Speculative rows honor `update_state` (see the GDN builder's
+    # read_only_metadata).
+    supports_read_only_pass = True
+
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], ...]:
@@ -2071,6 +2075,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 query_start_loc=spec_query_start_loc,
                 max_query_len=spec_state_indices_tensor.size(-1),
                 validate_data=False,
+                update_state=attn_metadata.update_state,
             )
 
         # 1.2: Process the remaining part
@@ -2226,6 +2231,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     num_accepted_tokens=num_accepted_tokens,
                     use_qk_l2norm_in_kernel=True,
                     beta_scale=self.beta_scale,
+                    update_state=attn_metadata.update_state,
                 )
             )
         else:
@@ -2881,6 +2887,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         return (
             self.beta_scale == 1.0
             and attn_metadata.spec_sequence_masks is not None
+            # The fused kernel always stores the state of each token.
+            and attn_metadata.update_state
             and attn_metadata.num_decodes == 0
             and attn_metadata.num_spec_decodes > 0
             and self.kv_cache[1].dtype in FUSED_GDN_STATE_DTYPES

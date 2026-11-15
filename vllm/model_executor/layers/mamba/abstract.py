@@ -29,6 +29,10 @@ class MambaBase(AttentionLayerBase):
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
     requires_grid_checkpoint_alignment: bool = False
+    # Whether the layer honors its builder's `read_only_metadata`: it then
+    # reads its committed state and stores none. A layer that sets this needs
+    # a builder with `supports_read_only_pass` too.
+    supports_read_only_pass: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """Unpack a raw `[B, 1, 1, C]` int8 page view into per-state views.
