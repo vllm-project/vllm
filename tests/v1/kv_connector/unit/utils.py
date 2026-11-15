@@ -681,6 +681,8 @@ def make_moriio_writer(fake_worker: Any) -> Any:
     writer._worker_ref = lambda: fake_worker
     writer._write_task_q = Queue()
     writer._write_state_lock = threading.Lock()
+    writer._write_error = None
+    writer._cancel_requested = set()
     writer._scheduled_writes = defaultdict(int)
     writer._scheduled_layers = defaultdict(set)
     writer._sealed_writes = {}

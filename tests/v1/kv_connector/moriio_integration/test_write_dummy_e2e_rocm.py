@@ -13,7 +13,8 @@ Cases marked ``HMA_off`` run every server with
 ``--disable-hybrid-kv-cache-manager``, so all layers, sliding-window ones
 included, share a single cache group.
 
-Prefill runs on one GPU, decode on another, and MoRI moves the KV over xGMI:
+Prefill runs on one GPU, decode on another, and MoRI moves the KV over xGMI
+(or RDMA with ``MORIIO_DUMMY_E2E_BACKEND=rdma``):
 prefill pushes it in WRITE mode, and decode pulls it in READ mode (cases
 marked ``READ``). The proxy runs a READ request's prefill to completion before
 it sends the request to decode.
@@ -56,6 +57,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -774,7 +776,7 @@ def _wait_for_prefill_blocks_freed(prefill: RemoteOpenAIServer) -> None:
         if usage == 0:
             return
         assert time.monotonic() < deadline, (
-            f"prefill still holds {usage:.2%} of its KV cache "
+            f"server {prefill.url_root} still holds {usage:.2%} of its KV cache "
             f"{PREFILL_FREE_TIMEOUT_S} s after the last request finished"
         )
         time.sleep(0.5)
@@ -903,6 +905,56 @@ def test_write_matches_direct_serve(case: Case):
     _check_matches_direct_serve(case)
 
 
+def test_write_submission_failure_stops_producer(tmp_path, monkeypatch):
+    """An unfenced native submission must fail the engine, not silently ACK it.
+
+    Only the external MoRI session is fault-injected. Scheduler, writer thread,
+    get_finished polling, server health and both model workers remain real.
+    """
+    monkeypatch.setenv("MORIIO_TEST_WRITE_FAULT_DIR", str(tmp_path))
+    case = next(c for c in CASES if c.arch == "kimi_linear")
+    arch = ARCHS[case.arch]
+    overrides = _arch_overrides(arch)
+    with _pd_pair(arch, overrides, overrides, case) as (proxy_url, prefill, _):
+        # Registration is a real successful transfer; arm only after its fence.
+        _wait_for_prefill_blocks_freed(prefill)
+        (tmp_path / "armed").touch()
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(
+                requests.post,
+                f"{proxy_url}/v1/completions",
+                json={
+                    "model": arch.model,
+                    "prompt": _prompts([SHORT_PROMPT_LEN])[0],
+                    "max_tokens": MAX_TOKENS,
+                    "temperature": 0,
+                },
+                timeout=60,
+            )
+            deadline = time.monotonic() + 45
+            while True:
+                try:
+                    healthy = (
+                        requests.get(prefill.url_for("health"), timeout=2).status_code
+                        == 200
+                    )
+                except requests.RequestException:
+                    healthy = False
+                if not healthy:
+                    break
+                assert time.monotonic() < deadline, (
+                    "producer stayed healthy after native WRITE submission failed"
+                )
+                time.sleep(0.1)
+            assert (tmp_path / "posted").is_file(), "no native WRITE was submitted"
+            try:
+                response = pending.result()
+            except requests.RequestException:
+                pass  # A closed stream/connection is also an explicit failure.
+            else:
+                assert response.status_code != 200, response.text
+
+
 @pytest.mark.parametrize("case", READ_CASES, ids=lambda c: c.id)
 def test_read_matches_direct_serve(case: Case):
     _check_matches_direct_serve(case)
@@ -982,3 +1034,165 @@ def _check_corrupted_prefill_state_is_detected(arch_name: str, read_mode: bool) 
         f"reference (distances {distances}); the comparison cannot detect "
         "transfer corruption"
     )
+
+
+def _poll_cancel_condition(
+    condition: Callable[[], bool], message: str, timeout: float = 25
+) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, message
+        time.sleep(0.1)
+
+
+def _metric_value(server: RemoteOpenAIServer, name: str) -> float:
+    return sum(sample.value for sample in _metric(server, name))
+
+
+def test_receiver_abort_holds_blocks_until_sender_terminal(tmp_path, monkeypatch):
+    """Cancel through the public API after native posting, before notification.
+
+    No scheduler/writer state is mocked. Destination blocks must survive abort,
+    then be released on the delayed terminal event and remain reusable. This
+    does not claim that the native transfer is still physically in flight.
+    """
+    monkeypatch.setenv("MORIIO_TEST_WRITE_HOLD_DIR", str(tmp_path))
+    arch = ARCHS["kimi_linear"]
+    overrides = _arch_overrides(arch)
+    case = next(c for c in CASES if c.arch == "kimi_linear")
+    reference = _reference(arch, overrides, case)
+    prompt = reference.prompts[-1]
+    expected = reference.logprobs[-1]
+    selector, devices = _visible_devices()
+    p_port, d_port, ping_port = (_open_port() for _ in range(3))
+    configs = [
+        _moriio_config(role, port, ping_port)
+        for role, port in [("kv_producer", p_port), ("kv_consumer", d_port)]
+    ]
+    with _proxy(ping_port) as proxy, contextlib.ExitStack() as stack:
+        servers: list[RemoteOpenAIServer] = []
+        stack.callback(RemoteOpenAIServer.shutdown_many, servers)
+        with ThreadPoolExecutor(2) as setup:
+            futures = [
+                setup.submit(
+                    _server,
+                    arch,
+                    overrides,
+                    case.attention_backend,
+                    case.prefill_graph,
+                    [device],
+                    selector,
+                    port=port,
+                    extra_args=("--enable-scale-out",),
+                    kv_transfer_config=config,
+                )
+                for device, port, config in zip(devices[:2], [p_port, d_port], configs)
+            ]
+            servers.extend(future.result() for future in futures)
+        p, d = servers
+        _wait_for_registration(proxy, arch.model)
+        _wait_for_prefill_blocks_freed(p)
+        _wait_for_prefill_blocks_freed(d)
+        extra = [c["kv_connector_extra_config"] for c in configs]
+        transfer_id = "tx-" + uuid.uuid4().hex
+        request_id = "cancel-" + uuid.uuid4().hex
+        p_params = dict(
+            do_remote_decode=True,
+            do_remote_prefill=False,
+            transfer_id=transfer_id,
+            remote_host="127.0.0.1",
+            remote_notify_port=int(extra[1]["notify_port"]),
+            remote_handshake_port=int(extra[1]["handshake_port"]),
+            remote_dp_size=1,
+            remote_tp_size=1,
+            remote_engine_id=None,
+            remote_block_ids=None,
+        )
+        d_params = dict(
+            do_remote_decode=False,
+            do_remote_prefill=True,
+            transfer_id=transfer_id,
+            remote_host="127.0.0.1",
+            remote_notify_port=int(extra[0]["notify_port"]),
+            remote_handshake_port=int(extra[0]["handshake_port"]),
+            remote_dp_size=1,
+            remote_tp_size=1,
+            remote_engine_id=None,
+            remote_block_ids=None,
+        )
+        (tmp_path / "armed").touch()
+
+        def request(server, params, max_tokens):
+            return requests.post(
+                server.url_for("v1/completions"),
+                json={
+                    "model": arch.model,
+                    "prompt": prompt,
+                    "max_tokens": max_tokens,
+                    "temperature": 0,
+                    "request_id": request_id,
+                    "kv_transfer_params": params,
+                },
+                timeout=100,
+            )
+
+        with ThreadPoolExecutor(2) as clients:
+            p_result = clients.submit(request, p, p_params, 1)
+            d_result = clients.submit(request, d, d_params, MAX_TOKENS)
+            try:
+                _poll_cancel_condition(
+                    lambda: (tmp_path / "posted").exists(), "No actual RDMA post"
+                )
+                _poll_cancel_condition(
+                    lambda: _metric_value(d, "vllm:num_requests_waiting") >= 1,
+                    "Decode never reached waiting-for-KV state",
+                )
+                held = _metric_value(d, "vllm:kv_cache_usage_perc")
+                assert held > 0, "Decode never owned destination blocks"
+                response = requests.post(
+                    d.url_for("inference/v1/abort_requests"),
+                    json={"request_ids": [f"cmpl-{request_id}-0"]},
+                    timeout=10,
+                )
+                response.raise_for_status()
+                aborted = d_result.result(timeout=25)
+                aborted.raise_for_status()
+                assert aborted.json()["choices"][0]["finish_reason"] == "abort", (
+                    aborted.text
+                )
+                _poll_cancel_condition(
+                    lambda: _metric_value(d, "vllm:num_requests_waiting") == 0,
+                    "Scheduler did not remove the canceled receiver",
+                )
+                after_abort = _metric_value(d, "vllm:kv_cache_usage_perc")
+                assert after_abort >= held, (
+                    "Destination blocks freed before sender terminal"
+                )
+                print(
+                    json.dumps(
+                        {
+                            "held_before": held,
+                            "held_after_abort": after_abort,
+                            "transfer": transfer_id,
+                        }
+                    ),
+                    flush=True,
+                )
+            finally:
+                (tmp_path / "release").touch()
+                if not d_result.done():
+                    requests.post(
+                        d.url_for("inference/v1/abort_requests"),
+                        json={"request_ids": [f"cmpl-{request_id}-0"]},
+                        timeout=5,
+                    ).raise_for_status()
+            p_result.result(timeout=25).raise_for_status()
+        _wait_for_prefill_blocks_freed(p)
+        _wait_for_prefill_blocks_freed(d)
+        (tmp_path / "armed").unlink()
+        got = _first_step(proxy, arch.model, prompt)
+        assert _distance(expected, got) < TOLERANCE
+        _wait_for_prefill_blocks_freed(p)
+        _wait_for_prefill_blocks_freed(d)
+        for server in servers:
+            requests.get(server.url_for("health"), timeout=5).raise_for_status()
