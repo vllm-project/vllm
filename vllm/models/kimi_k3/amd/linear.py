@@ -313,6 +313,17 @@ class KimiMoE(nn.Module):
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_shared_experts = config.num_shared_experts
         self.layer_idx = layer_idx
+        additional = get_current_vllm_config().additional_config
+        requested = (
+            additional.get("k31_moe_front_pair", False)
+            if isinstance(additional, dict)
+            else False
+        )
+        if type(requested) is not bool:
+            raise ValueError("k31_moe_front_pair must be a boolean")
+        self._front_pair_requested = requested
+        self._front_pair_enabled = False
+        self.register_buffer("_front_pair_weight", None, persistent=False)
         self.padded_moe_intermediate_size = moe_intermediate_size
         min_moe_intermediate_per_partition = getattr(
             config, "min_moe_intermediate_per_partition", 256
@@ -469,13 +480,32 @@ class KimiMoE(nn.Module):
                 moe_intermediate_size // self.tp_size
             )
 
+    def prepare_front_pair(self) -> None:
+        self._front_pair_enabled = False
+        if not self._front_pair_requested:
+            return
+        from vllm.models.kimi_k3.amd.ops.moe_front import prepare_front_pair
+
+        self._front_pair_enabled = prepare_front_pair(self)
+        logger.info_once("K3 MoE front pair enabled=%s", self._front_pair_enabled)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
-        router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=router_logits
-        )
+        if self._front_pair_enabled:
+            router_logits, routed_input = torch.ops.vllm.k3_moe_front_pair(
+                hidden_states, self._front_pair_weight, self.gate.output_size
+            )
+            final_hidden_states = self.experts(
+                hidden_states=routed_input,
+                router_logits=router_logits,
+                shared_experts_input=hidden_states,
+            )
+        else:
+            router_logits, _ = self.gate(hidden_states)
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
         return final_hidden_states.view(num_tokens, hidden_size)
 
 
@@ -1365,6 +1395,8 @@ class KimiLinearForCausalLM(
         for module in self.modules():
             if isinstance(module, KimiK3MultiHeadLatentAttentionWrapper):
                 module.process_weights_after_loading()
+            elif isinstance(module, KimiMoE):
+                module.prepare_front_pair()
 
     def compute_logits(
         self,

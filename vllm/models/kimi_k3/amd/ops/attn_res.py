@@ -362,9 +362,30 @@ def attn_res(
             num_warps=8 if block_r >= 8 else 4,
         )
         if block_r > 4:
+            two_source_rows = 0
+            if (
+                hidden_size == 7168
+                and prefix.dtype == torch.bfloat16
+                and quant_dtype is None
+            ):
+                # Two-source tiles improve the BF16 large-bank decode path.
+                # FP8 output and larger prefill batches retain the old kernel.
+                # Keep row gating symbolic: a Python branch on num_tokens can
+                # freeze the dispatch at torch.compile's tracing shape.
+                above_range = torch.sym_min(
+                    fallback_rows, (num_tokens // 513) * num_tokens
+                )
+                two_source_rows = fallback_rows - above_range
+                _launch_attn_res(
+                    *launch_args,
+                    num_rows=two_source_rows,
+                    regtile=False,
+                    block_l=2,
+                    num_warps=4,
+                )
             _launch_attn_res(
                 *launch_args,
-                num_rows=fallback_rows,
+                num_rows=fallback_rows - two_source_rows,
                 regtile=False,
                 block_l=1,
                 num_warps=4,
