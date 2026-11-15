@@ -399,7 +399,12 @@ def FusedMoEFactory(
         routing_method=router.kernel_routing_method_type,
         has_hash_routing=hash_indices_table is not None,
         require_decomposed_backend=(
-            expert_substitution is not None or not router.supports_monolithic_kernels
+            expert_substitution is not None
+            or not router.supports_monolithic_kernels
+            or (
+                (speculative_config := vllm_config.speculative_config) is not None
+                and speculative_config.speculator_config.routes_moe_in_draft(router)
+            )
         ),
         swiglu_limit=swiglu_limit,
         swiglu_alpha=swiglu_alpha,
