@@ -2,6 +2,47 @@
 
 `MoRIIOConnector` is a high-performance KV connector used for KV cache transfer in PD disaggregated deployments, built on ROCm's [MoRI-IO](https://github.com/rocm/mori) communication library for point-to-point communication with ultra-low overhead.
 
+## WRITE completion and cancellation
+
+Both peers must use compatible WRITE lifecycle handling. Terminal messages
+identify contributing writers; the new cancellation messages are not a
+mixed-version rolling-upgrade protocol.
+
+1. D allocates destination blocks; P loads/prefills and posts writes.
+2. P serializes cancellation on its writer thread, suppresses queued writes,
+   and waits for already-posted work before sending terminal notifications.
+3. D preserves the transfer mapping until all writers report completion or
+   cancellation. A cancelled P request with both a CPU receive and an outgoing
+   transfer retains its blocks until both directions complete.
+
+If posting, fencing or notification fails, worker polling raises the recorded
+error. It does not send a successful ACK for unfenced writes. This is fail-stop,
+not a transparent request retry: a dead peer can leave blocks held until
+coordinated restart. Heartbeats and timeouts do not fence WRITE operations.
+Restart both peers together after replacing a worker; retained connections do
+not provide transparent peer recovery.
+
+Check `/proc/<worker-pid>/limits` for the actual process's memlock allowance,
+and use node-local, version-specific AITER JIT caches on both peers. The tested
+setup used unlimited worker memlock and unmodified vLLM Router0.1.17. No private
+Router patch is required.
+
+The configured two-GPU ROCm RDMA contract suite is:
+
+```sh
+MORIIO_DUMMY_E2E_BACKEND=rdma MORI_DISABLE_AUTO_XGMI=1 MORI_RDMA_TC=104 \
+  .venv/bin/python -m pytest -v -s \
+  tests/v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py
+```
+
+Use the traffic class appropriate to the cluster;104 is the validated test
+environment's value. The suite covers READ compatibility, normal WRITE,
+corrupted-state negative controls, submission failure and receiver abort.
+Historical runs used two GPUs on one host and a reduced model with
+FULL_DECODE_ONLY fallback. Delaying terminal delivery does not prove RDMA
+physically remains in flight. Exact-source cross-node fault qualification
+remains pending; the split itself introduces no new GPU result.
+
 ## Prerequisites
 
 ### Installation
