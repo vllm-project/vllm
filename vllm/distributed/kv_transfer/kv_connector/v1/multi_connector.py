@@ -510,6 +510,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._extra_async_saves = {}
         return metadata
 
+    def has_pending_send(self, request_id: str) -> bool:
+        return any(c.has_pending_send(request_id) for c in self._connectors)
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
         if connector_output.kv_connector_worker_meta is not None:

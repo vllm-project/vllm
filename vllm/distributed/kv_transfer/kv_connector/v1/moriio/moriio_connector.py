@@ -46,6 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     TransferBatchState,
     TransferError,
     TransferId,
+    WriteCancelTask,
     WriteTask,
     fold_local_rank,
     get_moriio_mode,
@@ -394,6 +395,13 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             )
             return delay_free, params
         return self.connector_scheduler.request_finished(request, block_ids)
+
+    def has_pending_send(self, request_id: str) -> bool:
+        assert self.connector_scheduler is not None
+        scheduler = self.connector_scheduler
+        return (
+            scheduler.is_producer and request_id in scheduler._deferred_send_deadlines
+        )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self.connector_scheduler is not None
@@ -758,6 +766,11 @@ class MoRIIOConnectorScheduler:
         self.paths: dict[str, zmq.Socket] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
+        # A canceled async WRITE receive still owns destination blocks until
+        # every worker reports terminal completion. Preserve its identity too.
+        self._reqs_need_cancel: dict[ReqId, tuple[BlockIds, dict[str, Any]]] = {}
+        self._pending_write_receives: set[ReqId] = set()
+        self._cancelled_write_receives: set[ReqId] = set()
 
     def get_exchange_clipped_blocks(
         self,
@@ -1158,6 +1171,10 @@ class MoRIIOConnectorScheduler:
                         )
 
             else:
+                # Track every local scheduler participant, not only the leader
+                # that publishes destination blocks. Local hits start no load.
+                if num_external_tokens > 0:
+                    self._pending_write_receives.add(request.request_id)
                 # WRITE mode, decode side: notify P that blocks are ready
                 assert request.kv_transfer_params is not None, (
                     "kv_transfer_params should not be None"
@@ -1367,6 +1384,10 @@ class MoRIIOConnectorScheduler:
     ) -> KVConnectorMetadata:
         meta = MoRIIOConnectorMetadata()
         meta.transfer_id_to_request_id = self.transfer_id_to_request_id
+        for req_id, (blocks, params) in self._reqs_need_cancel.items():
+            meta.add_new_req(req_id, blocks, params, write_mode=True)
+            meta.reqs_to_cancel[req_id] = meta.reqs_to_save.pop(req_id)
+        self._reqs_need_cancel.clear()
 
         if self.mode == MoRIIOMode.WRITE and get_role() == ROLE.PRODUCER:
             # This is the logic for checking against chunked prefill.
@@ -1542,13 +1563,13 @@ class MoRIIOConnectorScheduler:
         """
         request_id = request.request_id
         params = request.kv_transfer_params
-        # Consumer: can unmap transfer_id<->request_id immediately since done_recving
-        #   has fired at this point (i.e. KV has been transferred)
-        # Producer: must keep the mapping until we get notification that blocks can
-        #   be freed, which may be several scheduler steps later.
+        # Keep cancelled WRITE mappings resolvable until terminal delivery.
         if not self.is_producer:
-            transfer_id = params.get("transfer_id") if params else None
-            self.unmap_request_id(request_id, transfer_id=transfer_id)
+            if request_id in self._pending_write_receives:
+                self._cancelled_write_receives.add(request_id)
+            else:
+                transfer_id = params.get("transfer_id") if params else None
+                self.unmap_request_id(request_id, transfer_id=transfer_id)
         logger.debug(
             "MoriioConnector request_finished, request_status=%s, "
             "kv_transfer_params=%s",
@@ -1557,6 +1578,35 @@ class MoRIIOConnectorScheduler:
         )
         if not params:
             return False, None
+
+        if (
+            self.is_producer
+            and self.mode == MoRIIOMode.WRITE
+            and request.status == RequestStatus.FINISHED_ABORTED
+            and params.get("do_remote_decode")
+        ):
+            # Hold source blocks (and the request even if it has no blocks)
+            # until the writer confirms no RDMA operation can still read them.
+            transfer_id = params["transfer_id"]
+            self.map_request_id(request_id, transfer_id)
+            if mamba_block_groups is not None:
+                cancel_blocks: BlockIds = [
+                    list(cast(list[int], block_ids)),
+                    *[list(group) for group in mamba_block_groups],
+                ]
+            elif block_ids and isinstance(block_ids[0], int):
+                cancel_blocks = [list(cast(list[int], block_ids))]
+            else:
+                cancel_blocks = cast(BlockIds, block_ids)
+            self._reqs_need_cancel[request_id] = (cancel_blocks, dict(params))
+            self._reqs_need_save.pop(request_id, None)
+            self._reqs_need_pending_save.pop(request_id, None)
+            self._req_kv_params.pop(request_id, None)
+            self._deferred_send_deadlines[request_id] = (
+                time.monotonic() + self._defer_timeout,
+                transfer_id,
+            )
+            return True, None
 
         if params.get("do_remote_prefill"):
             # If do_remote_prefill is still True when the request is finished,
@@ -1681,6 +1731,12 @@ class MoRIIOConnectorScheduler:
         no-op for them.
         """
         if not self.is_producer:
+            # Outputs are rank-reduced; the scheduler consumes finished_recving.
+            for req_id in connector_output.finished_recving or ():
+                self._pending_write_receives.discard(req_id)
+                if req_id in self._cancelled_write_receives:
+                    self._cancelled_write_receives.remove(req_id)
+                    self.unmap_request_id(req_id)
             return
 
         incoming = set(connector_output.finished_sending or ())
@@ -2830,6 +2886,8 @@ class MoRIIOConnectorWorker:
         The scheduler process (via the MultiprocExecutor) will use this output
         to track which workers are done.
         """
+        if self.mode == MoRIIOMode.WRITE:
+            self._writer.check_health()
         heartbeat = getattr(self, "_heartbeat", None)
         if heartbeat is not None:
             heartbeat.check_health()
@@ -3286,6 +3344,19 @@ class MoRIIOConnectorWorker:
         """
         self.transfer_id_to_request_id = metadata.transfer_id_to_request_id
         if self.is_producer:
+            for req_id, meta in metadata.reqs_to_cancel.items():
+                self._writer.schedule_cancel(
+                    WriteCancelTask(
+                        request_id=req_id,
+                        transfer_id=meta.transfer_id,
+                        remote_notify_port=meta.remote_notify_port,
+                        remote_ip=meta.remote_host,
+                        multi_pod_hosts=list(meta.multi_pod_hosts),
+                        remote_dp_size_local=meta.remote_dp_size_local,
+                        remote_dp_size=meta.remote_dp_size,
+                        tp_mapping=self._write_tp_mapping(int(meta.tp_size)),
+                    )
+                )
             live_transfer_ids = set(self.transfer_id_to_request_id)
             self._consumer_notification_counts = {
                 transfer_id: count
@@ -3792,7 +3863,7 @@ class MoRIIOConnectorWorker:
 
     def _mamba_tp_ratio(self, remote_tp_size: int | None) -> int:
         """Validate the homogeneous-TP KDA contract."""
-        remote = self.world_size if remote_tp_size is None else remote_tp_size
+        remote = self.world_size if remote_tp_size in (None, 0) else remote_tp_size
         if remote != self.world_size:
             raise NotImplementedError(
                 "heterogeneous-TP mamba/KDA transfer is not supported yet "

@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -26,7 +27,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
-import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -276,6 +276,8 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
+        # Cancelled requests can own both an async load and a retained send.
+        self._pending_kv_free_directions: dict[str, set[str]] = {}
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -3125,6 +3127,14 @@ class Scheduler(SchedulerInterface):
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
+        if (
+            delay_free_blocks
+            and self.connector is not None
+            and self.connector.has_pending_send(request_id)
+        ):
+            # The caller knows a receive was actually submitted (not merely
+            # looked up or deferred); the connector separately owns a send.
+            self._pending_kv_free_directions[request_id] = {"recv", "send"}
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
@@ -3623,6 +3633,16 @@ class Scheduler(SchedulerInterface):
 
         return True
 
+    def _kv_free_direction_finished(self, request_id: str, direction: str) -> bool:
+        pending = self._pending_kv_free_directions.get(request_id)
+        if pending is None:
+            return True
+        pending.discard(direction)
+        if pending:
+            return False
+        del self._pending_kv_free_directions[request_id]
+        return True
+
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """KV Connector: update the scheduler state based on the output.
 
@@ -3645,11 +3665,13 @@ class Scheduler(SchedulerInterface):
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
             else:
                 assert RequestStatus.is_finished(req.status)
-                self._free_blocks(self.requests[req_id])
+                if self._kv_free_direction_finished(req_id, "recv"):
+                    self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
             assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            if self._kv_free_direction_finished(req_id, "send"):
+                self._free_blocks(self.requests[req_id])
 
     def _update_requests_with_invalid_blocks(
         self,
