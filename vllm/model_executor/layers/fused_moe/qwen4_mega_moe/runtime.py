@@ -699,9 +699,13 @@ class Qwen4MegaMoEWorkspace:
             self.direct_write_home_rank and hint >= self.direct_min_tokens and not tc
         )
         pair = sg == 0 and hint >= self.fc1_pair_min_tokens
-        early = self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens
-        # With the early trigger FC1's guessed prefetch already overlaps the
-        # exchange, and the new sort does not pay without the exact one.
+        # The early trigger pays only for FC1: its guessed prefetch then overlaps
+        # the exchange, and the new sort does not pay without the exact one.
+        # TcGemm has no guessed prefetch and takes the new sort's tables.
+        early = (
+            not tc
+            and self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens
+        )
         send = (
             mode_d != 2
             and sg == 0
