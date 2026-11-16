@@ -161,6 +161,11 @@ pub struct EngineCoreReadyResponse {
     /// `None` from engines that predate the field.
     #[serde(default)]
     pub device_type: Option<String>,
+    /// Whether the engine schedules prompts in chunks. `false` when the engine
+    /// disabled chunked prefill during initialization, e.g. for a model
+    /// without KV cache; a prompt must then fit in one scheduling step.
+    #[serde(default = "enable_chunked_prefill_default")]
+    pub enable_chunked_prefill: bool,
 }
 
 impl EngineCoreReadyResponse {
@@ -177,6 +182,10 @@ impl EngineCoreReadyResponse {
 }
 
 fn supports_prompt_logprobs_default() -> bool {
+    true
+}
+
+fn enable_chunked_prefill_default() -> bool {
     true
 }
 
