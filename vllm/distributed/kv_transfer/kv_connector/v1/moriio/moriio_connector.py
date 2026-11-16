@@ -1565,10 +1565,18 @@ class MoRIIOConnectorScheduler:
         params = request.kv_transfer_params
         # Keep cancelled WRITE mappings resolvable until terminal delivery.
         if not self.is_producer:
+            transfer_id = params.get("transfer_id") if params else None
+            owner = (
+                self.transfer_id_to_request_id.get(transfer_id)
+                if transfer_id is not None
+                else None
+            )
+            # Rejection cleanup does not own an already-admitted receive.
+            if owner != request_id and owner in self._pending_write_receives:
+                return False, None
             if request_id in self._pending_write_receives:
                 self._cancelled_write_receives.add(request_id)
             else:
-                transfer_id = params.get("transfer_id") if params else None
                 self.unmap_request_id(request_id, transfer_id=transfer_id)
         logger.debug(
             "MoriioConnector request_finished, request_status=%s, "

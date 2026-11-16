@@ -15,6 +15,11 @@ mixed-version rolling-upgrade protocol.
    cancellation. A cancelled P request with both a CPU receive and an outgoing
    transfer retains its blocks until both directions complete.
 
+A rejected retry sharing an admitted request's transfer ID does not own that
+receive. Its cleanup must preserve the original mapping and cannot release the
+producer's blocks while the WRITE is pending. Rejection before any receive was
+admitted still releases the producer normally.
+
 If posting, fencing or notification fails, worker polling raises the recorded
 error. It does not send a successful ACK for unfenced writes. This is fail-stop,
 not a transparent request retry: a dead peer can leave blocks held until

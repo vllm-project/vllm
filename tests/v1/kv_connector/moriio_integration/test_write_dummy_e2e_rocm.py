@@ -1168,6 +1168,19 @@ def test_receiver_abort_holds_blocks_until_sender_terminal(tmp_path, monkeypatch
                 assert after_abort >= held, (
                     "Destination blocks freed before sender terminal"
                 )
+                # A rejected retry carries the same transfer but no receive.
+                rejected = requests.post(
+                    d.url_for("v1/completions"),
+                    json={
+                        "model": "missing-model-for-rejection",
+                        "prompt": prompt,
+                        "max_tokens": MAX_TOKENS,
+                        "request_id": request_id,
+                        "kv_transfer_params": d_params,
+                    },
+                    timeout=10,
+                )
+                assert rejected.status_code == 404, rejected.text
                 print(
                     json.dumps(
                         {
