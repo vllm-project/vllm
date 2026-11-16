@@ -274,14 +274,13 @@ class Qwen4MegaMoEWorkspace:
         )
         # In this range, FC2 keeps each M tile's A rows in shared memory while
         # it walks the tile's N tiles (``gemm.api.fc2_astat``), loads A and B
-        # L2 evict-first (bits 1 and 0 of fc2_astat_evict), and
-        # fc2_astat_red_warps warps issue its bulk reduces and direct writes;
-        # up to fc2_astat_split_max_tokens twice as many, one group per column
-        # half of the tile, so both halves are reduced at once.
+        # L2 evict-first, and fc2_astat_red_warps warps issue its bulk reduces
+        # and direct writes; up to fc2_astat_split_max_tokens twice as many,
+        # one group per column half of the tile, so both halves are reduced at
+        # once.
         self.fc2_astat_min_tokens = _switch_point("FC2_ASTAT_MIN")
         self.fc2_astat_max_tokens = _switch_point("FC2_ASTAT_MAX")
         self.fc2_astat_split_max_tokens = _switch_point("FC2_ASTAT_SPLIT_MAX")
-        self.fc2_astat_evict = 3
         self.fc2_astat_red_warps = 4
         # The sources send their pairs per expert with the exchange, so
         # DispatchSort writes the tile tables before it scans the routing (no
@@ -569,7 +568,6 @@ class Qwen4MegaMoEWorkspace:
         if astat:
             gemm_api.fc2_astat(
                 **args,
-                evict_first=self.fc2_astat_evict,
                 red_warps=self.fc2_astat_red_warps * (2 if astat_split else 1),
                 red_groups=2 if astat_split else 1,
             )

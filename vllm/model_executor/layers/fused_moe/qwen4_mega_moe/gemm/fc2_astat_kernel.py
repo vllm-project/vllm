@@ -54,10 +54,10 @@ experts' tiles (e.g. only full or only nearly empty last tiles). The M tiles
 of the last, partial round are split into single cluster tiles so every
 cluster ends with the same tile count +- 1.
 
-With ``red_warps`` the bulk reduces leave the epilogue warps: these fill the
-two column halves of the output tile in smem one after the other and dedicated
+Dedicated ``red_warps`` issue the bulk reduces: the epilogue warps fill the two
+column halves of the output tile in smem one after the other and the reduce
 warps reduce each half while the next one is converted. The reduce is bound by
-the SMs' outbound bandwidth, so the epilogue warps no longer stall on it.
+the SMs' outbound bandwidth, so the epilogue warps do not stall on it.
 """
 
 import cuda.bindings.driver as cuda
@@ -95,19 +95,16 @@ def _consumer_state(stages: int, cnt):
 class Fc2AStationaryKernel:
     """A-stationary FC2 (NVFP4 A/B, E4M3 block scales, bf16 out).
 
+    A, B and their block scales are loaded L2 evict-first.
+
     Args:
         sf_vec_size: Block-scale vector size (16).
-        mma_tiler_mn: MMA tile (128 or 256 (2-CTA), 256).
+        mma_tiler_mn: MMA tile (128, 256).
         cluster_shape_mn: Cluster shape; A is multicast along N.
         n: Problem N (output columns), a multiple of the cluster N extent.
         k: Problem K, a multiple of the K-tile.
-        enable_pdl: Programmatic dependent launch.
         direct_write_home_rank: See ``fc2_kernel``.
         k_blocks: MMA instructions per K-tile.
-        a_stages: K-tile slots of the A ring (>= K-tiles per M tile).
-        b_stages: B pipeline stages (default: what fits).
-        evict_first: L2 evict-first loads: bit 0 B and its scales, bit 1 A
-            and its scales.
 
     """
 
@@ -118,38 +115,25 @@ class Fc2AStationaryKernel:
         cluster_shape_mn: tuple[int, int],
         n: int,
         k: int,
-        enable_pdl: bool = True,
         direct_write_home_rank: bool = False,
         k_blocks: int = 2,
-        a_stages: int = 0,
-        b_stages: int = 0,
-        evict_first: int = 0,
-        red_warps: int = 0,
+        red_warps: int = 4,
         red_groups: int = 1,
     ):
         self.sf_vec_size = sf_vec_size
-        self.evict_first = evict_first
         self.red_warps = red_warps
-        self.red_warp = red_warps > 0
         # 2: the first half of the reduce warps takes column half 0 of every
         # tile, the second half column half 1, so both halves reduce at once.
         self.red_groups = red_groups
-        assert red_groups in (1, 2) and red_warps % red_groups == 0
-        self.enable_pdl = enable_pdl
+        assert red_warps > 0 and red_groups in (1, 2) and red_warps % red_groups == 0
         self.direct_write_home_rank = direct_write_home_rank
         self.k_blocks = k_blocks
-        self.req_a_stages = a_stages
-        self.req_b_stages = b_stages
         self.n_dim = n
         self.k_dim = k
         self.acc_dtype = cutlass.Float32
-        self.use_2cta_instrs = mma_tiler_mn[0] == 256
         self.cluster_shape_mn = cluster_shape_mn
         self.mma_tiler = (*mma_tiler_mn, 1)
-        self.cta_group = (
-            tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
-        )
-        self.occupancy = 1
+        self.cta_group = tcgen05.CtaGroup.ONE
         self.epilog_warp_id = (0, 1, 2, 3)
         self.mma_warp_id = 4
         self.tma_warp_id = 5
@@ -177,7 +161,7 @@ class Fc2AStationaryKernel:
     def _setup_attributes(self):
         self.mma_inst_shape_mn = (self.mma_tiler[0], self.mma_tiler[1])
         self.mma_inst_shape_mn_sfb = (
-            self.mma_inst_shape_mn[0] // (2 if self.use_2cta_instrs else 1),
+            self.mma_inst_shape_mn[0],
             cute.round_up(self.mma_inst_shape_mn[1], 128),
         )
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
@@ -239,7 +223,7 @@ class Fc2AStationaryKernel:
 
         self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
             self.cta_tile_shape_mnk,
-            self.use_2cta_instrs,
+            False,
             self.gemm_output_layout,
             self.out_dtype,
         )
@@ -271,15 +255,8 @@ class Fc2AStationaryKernel:
         )
         meta_bytes = self.cta_tile_shape_mnk[0] * 8 * self.num_meta_stage
         avail = self.num_smem_capacity - 1024 - c_bytes - meta_bytes
-        self.num_a_stage = self.req_a_stages or self.k_tiles + 1
-        assert self.num_a_stage >= self.k_tiles
-        self.num_b_stage = self.req_b_stages or (
-            (avail - self.num_a_stage * a_bytes) // b_bytes
-        )
-        assert self.num_a_stage * a_bytes + self.num_b_stage * b_bytes <= avail, (
-            self.num_a_stage,
-            self.num_b_stage,
-        )
+        self.num_a_stage = self.k_tiles + 1
+        self.num_b_stage = (avail - self.num_a_stage * a_bytes) // b_bytes
         assert self.num_b_stage >= 2
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
@@ -452,11 +429,10 @@ class Fc2AStationaryKernel:
                 cutlass.Int64, self.num_tile_stage * 2
             ]
             meta_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_meta_stage * 2]
-            # red_warps: (full, empty) barriers of the two halves of sC, in
-            # fill order, and their (m start, n start, mn_limit, meta stage).
+            # (full, empty) barriers of the two halves of sC, in fill order,
+            # and their (m start, n start, mn_limit, meta stage).
             red_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 4]
             red_info: cute.struct.MemRange[cutlass.Int32, 8]
-            tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
             sA: cute.struct.Align[
                 cute.struct.MemRange[
@@ -539,7 +515,7 @@ class Fc2AStationaryKernel:
             smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
             stream=stream,
             min_blocks_per_mp=1,
-            use_pdl=self.enable_pdl,
+            use_pdl=True,
         )
 
     def mainloop_s2t_copy_and_partition(self, sSF: cute.Tensor, tSF: cute.Tensor):
@@ -643,7 +619,6 @@ class Fc2AStationaryKernel:
             cpasync.prefetch_descriptor(tma_atom_sfa)
             cpasync.prefetch_descriptor(tma_atom_sfb)
 
-        use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
         bidx, bidy, bidz = cute.arch.block_idx()
         mma_tile_coord_v = bidx % cute.size(tiled_mma.thr_id.shape)
         is_leader_cta = mma_tile_coord_v == 0
@@ -681,11 +656,7 @@ class Fc2AStationaryKernel:
             cta_layout_vmnk=cluster_layout_vmnk,
             mcast_mode_mn=(0, 1),
         )
-        num_acc_consumer_threads = (
-            len(self.epilog_warp_id)
-            * self.threads_per_warp
-            * (2 if use_2cta_instrs else 1)
-        )
+        num_acc_consumer_threads = len(self.epilog_warp_id) * self.threads_per_warp
         acc_pipeline = pipeline.PipelineUmmaAsync.create(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
@@ -712,31 +683,26 @@ class Fc2AStationaryKernel:
                 pipeline.Agent.Thread, self.threads_per_warp
             ),
             consumer_group=pipeline.CooperativeGroup(
-                pipeline.Agent.Thread,
-                self.threads_per_warp
-                * (self.red_warps if self.red_warp else len(self.epilog_warp_id)),
+                pipeline.Agent.Thread, self.threads_per_warp * self.red_warps
             ),
         )
         red_mbar = storage.red_mbar_ptr.data_ptr().toint()
         sRedInfo = storage.red_info.get_tensor(cute.make_layout((4, 2)))
-        if cutlass.const_expr(self.red_warp):
-            if warp_idx == self.red_warp_id:
-                with cute.arch.elect_one():
-                    for h in cutlass.range_constexpr(2):
-                        ptx.mbar_init(
-                            red_mbar + h * 8,
-                            self.threads_per_warp * len(self.epilog_warp_id),
-                        )
-                        ptx.mbar_init(
-                            red_mbar + 16 + h * 8, self.red_warps // self.red_groups
-                        )
-                    ptx.mbar_fence_init()
+        if warp_idx == self.red_warp_id:
+            with cute.arch.elect_one():
+                for h in cutlass.range_constexpr(2):
+                    ptx.mbar_init(
+                        red_mbar + h * 8,
+                        self.threads_per_warp * len(self.epilog_warp_id),
+                    )
+                    ptx.mbar_init(
+                        red_mbar + 16 + h * 8, self.red_warps // self.red_groups
+                    )
+                ptx.mbar_fence_init()
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_alloc_barrier,
             allocator_warp_id=self.epilog_warp_id[0],
-            is_two_cta=use_2cta_instrs,
-            two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar_ptr.ptr,
         )
         tmem.allocate(self.num_tmem_alloc_cols)
 
@@ -766,7 +732,7 @@ class Fc2AStationaryKernel:
         b_full_mcast_mask = None
         sfa_full_mcast_mask = None
         sfb_full_mcast_mask = None
-        if cutlass.const_expr(self.is_a_mcast or use_2cta_instrs):
+        if cutlass.const_expr(self.is_a_mcast):
             a_full_mcast_mask = cpasync.create_tma_multicast_mask(
                 cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
             )
@@ -963,16 +929,8 @@ class Fc2AStationaryKernel:
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
-            b_policy = (
-                cutlass.Int64(L2_EVICT_FIRST)
-                if cutlass.const_expr(self.evict_first & 1)
-                else None
-            )
-            a_policy = (
-                cutlass.Int64(L2_EVICT_FIRST)
-                if cutlass.const_expr(self.evict_first & 2)
-                else None
-            )
+            b_policy = cutlass.Int64(L2_EVICT_FIRST)
+            a_policy = cutlass.Int64(L2_EVICT_FIRST)
             while is_valid_tile:
                 m_coord = tile_info[0] // cute.size(tiled_mma.thr_id.shape)
                 tAgA_slice = tAgA[(None, m_coord, None, 0)]
@@ -1231,7 +1189,7 @@ class Fc2AStationaryKernel:
                 tTR_tAcc_base,
                 tTR_rAcc,
             ) = self.epilog_tmem_copy_and_partition(
-                epi_tidx, tCtAcc_base, tCgC, epi_tile, use_2cta_instrs
+                epi_tidx, tCtAcc_base, tCgC, epi_tile
             )
             tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, self.out_dtype)
             tiled_copy_r2s, tRS_rC, tRS_sC = self.epilog_smem_copy_and_partition(
@@ -1288,104 +1246,38 @@ class Fc2AStationaryKernel:
                         acc_consumer_state.advance()
                     acc_vec = tTR_rAcc.load()
                     tRS_rC.store((meta_scale * acc_vec).to(self.out_dtype))
-                    # red_warps: the halves fill the two column halves of sC in
+                    # The halves fill the two column halves of sC in
                     # processing order (slot), whatever columns they hold.
-                    c_subtile = real_subtile_idx
-                    if cutlass.const_expr(self.red_warp):
-                        slot = subtile_idx // half_cnt
-                        c_subtile = slot * half_cnt + real_subtile_idx % half_cnt
-                        if subtile_idx % half_cnt == 0:
-                            while (
-                                ptx.mbar_try_wait(
-                                    red_mbar + 16 + slot * 8, (epi_cnt & 1) ^ 1
-                                )
-                                == 0
-                            ):
-                                pass
+                    slot = subtile_idx // half_cnt
+                    c_subtile = slot * half_cnt + real_subtile_idx % half_cnt
+                    if subtile_idx % half_cnt == 0:
+                        while (
+                            ptx.mbar_try_wait(
+                                red_mbar + 16 + slot * 8, (epi_cnt & 1) ^ 1
+                            )
+                            == 0
+                        ):
+                            pass
                     if is_valid_row:
                         cute.copy(
                             tiled_copy_r2s,
                             tRS_rC,
                             tRS_sC[(None, None, c_subtile, None)],
                         )
-                    if cutlass.const_expr(self.red_warp):
-                        if subtile_idx % half_cnt == half_cnt - 1:
-                            cute.arch.fence_proxy("async.shared", space="cta")
-                            if epi_tidx == 0:
-                                sRedInfo[(0, slot)] = tile_m_start
-                                sRedInfo[(1, slot)] = tile_info[
-                                    1
-                                ] * self.cta_tile_shape_mnk[1] + (
-                                    real_subtile_idx // half_cnt
-                                ) * (self.cta_tile_shape_mnk[1] // 2)
-                                sRedInfo[(2, slot)] = tile_info[4]
-                                sRedInfo[(3, slot)] = meta_consumer_state.index
-                            ptx.mbar_expect_tx(red_mbar + slot * 8, 0)
-                if cutlass.const_expr(self.red_warp):
-                    meta_consumer_state.advance()
-                    epi_cnt += 1
-                else:
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    is_partial_tile = (
-                        tile_info[4] < tile_m_start + self.cta_tile_shape_mnk[0]
-                    )
-                    if is_partial_tile:
-                        self.epilog_sync_barrier.arrive_and_wait()
-
-                    # In a partial tile spread the valid rows over all warps.
-                    reduce_row = epi_tidx
-                    if is_partial_tile:
-                        reduce_row = (epi_tidx % self.threads_per_warp) * len(
-                            self.epilog_warp_id
-                        ) + (epi_tidx // self.threads_per_warp)
-                    if tile_m_start + reduce_row < tile_info[4]:
-                        coord_n = tile_info[1] * self.cta_tile_shape_mnk[1]
-                        row_bytes_tile = cutlass.Int32(
-                            self.cta_tile_shape_mnk[1] * (self.out_dtype.width // 8)
-                        )
-                        reduce_token_idx = sMetaTokenIdx[
-                            (reduce_row, meta_consumer_state.index)
-                        ]
-                        direct = cutlass.Int32(0)
-                        if cutlass.const_expr(self.direct_write_home_rank):
-                            direct = (reduce_token_idx >> 30) & 1
-                            reduce_token_idx = reduce_token_idx & ((1 << 30) - 1)
-                        if direct != 0:
-                            src_rank = reduce_token_idx // rows_per_src
-                            t_in_src = reduce_token_idx - src_rank * rows_per_src
-                            base = dst_base0
-                            if src_rank == 1:
-                                base = dst_base1
-                            if src_rank == 2:
-                                base = dst_base2
-                            if src_rank == 3:
-                                base = dst_base3
-                            if src_rank == 4:
-                                base = dst_base4
-                            if src_rank == 5:
-                                base = dst_base5
-                            if src_rank == 6:
-                                base = dst_base6
-                            if src_rank == 7:
-                                base = dst_base7
-                            ptx.bulk_s2g(
-                                base
-                                + cutlass.Int64(t_in_src) * (self.n_dim * 2)
-                                + cutlass.Int64(coord_n) * 2,
-                                sC[reduce_row, None, 0].iterator.toint(),
-                                row_bytes_tile,
-                            )
-                        else:
-                            blk_reduce_bf16(
-                                cute.domain_offset((reduce_token_idx, coord_n, 0), out),
-                                sC[reduce_row, None, 0],
-                                row_bytes_tile,
-                            )
-                    cute.arch.cp_async_bulk_commit_group()
-                    cute.arch.cp_async_bulk_wait_group(0, read=True)
-                    self.epilog_sync_barrier.arrive_and_wait()
-                    meta_pipeline.consumer_release(meta_consumer_state)
-                    meta_consumer_state.advance()
+                    if subtile_idx % half_cnt == half_cnt - 1:
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        if epi_tidx == 0:
+                            sRedInfo[(0, slot)] = tile_m_start
+                            sRedInfo[(1, slot)] = tile_info[
+                                1
+                            ] * self.cta_tile_shape_mnk[1] + (
+                                real_subtile_idx // half_cnt
+                            ) * (self.cta_tile_shape_mnk[1] // 2)
+                            sRedInfo[(2, slot)] = tile_info[4]
+                            sRedInfo[(3, slot)] = meta_consumer_state.index
+                        ptx.mbar_expect_tx(red_mbar + slot * 8, 0)
+                meta_consumer_state.advance()
+                epi_cnt += 1
 
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                 for f in cutlass.range_constexpr(_INFO):
@@ -1394,17 +1286,13 @@ class Fc2AStationaryKernel:
                 cute.arch.fence_proxy("async.shared", space="cta")
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
-            if cutlass.const_expr(self.red_warp):
-                # Stop marker for the reduce warps.
-                for h in cutlass.range_constexpr(self.red_groups):
-                    while (
-                        ptx.mbar_try_wait(red_mbar + 16 + h * 8, (epi_cnt & 1) ^ 1)
-                        == 0
-                    ):
-                        pass
-                    if epi_tidx == 0:
-                        sRedInfo[(3, h)] = cutlass.Int32(-1)
-                    ptx.mbar_expect_tx(red_mbar + h * 8, 0)
+            # Stop marker for the reduce warps.
+            for h in cutlass.range_constexpr(self.red_groups):
+                while ptx.mbar_try_wait(red_mbar + 16 + h * 8, (epi_cnt & 1) ^ 1) == 0:
+                    pass
+                if epi_tidx == 0:
+                    sRedInfo[(3, h)] = cutlass.Int32(-1)
+                ptx.mbar_expect_tx(red_mbar + h * 8, 0)
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
@@ -1413,85 +1301,84 @@ class Fc2AStationaryKernel:
         # Reduce warps: bulk-reduce each column half of sC once the epilogue
         # warps filled it, then hand the half back.
         #
-        if cutlass.const_expr(self.red_warp):
-            if warp_idx >= self.red_warp_id:
-                lane = tidx - self.red_warp_id * self.threads_per_warp
-                group_warps = self.red_warps // self.red_groups
-                # this group's first column half
-                q0 = cutlass.Int32(0)
-                if cutlass.const_expr(self.red_groups == 2):
-                    q0 = lane // (self.threads_per_warp * group_warps)
-                    lane = lane % (self.threads_per_warp * group_warps)
-                meta_release_state = pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Consumer, self.num_meta_stage
-                )
-                half_n = self.cta_tile_shape_mnk[1] // 2
-                half_bytes = cutlass.Int32(half_n * (self.out_dtype.width // 8))
-                red_cnt = cutlass.Int32(0)
-                while ptx.mbar_try_wait(red_mbar + q0 * 8, 0) == 0:
-                    pass
-                meta_idx = sRedInfo[(3, q0)]
-                while meta_idx >= 0:
-                    for qi in cutlass.range_constexpr(3 - self.red_groups):
-                        q = q0 + qi
-                        if cutlass.const_expr(qi == 1):
-                            while ptx.mbar_try_wait(red_mbar + 8, red_cnt & 1) == 0:
-                                pass
-                        m_start = sRedInfo[(0, q)]
-                        n_start = sRedInfo[(1, q)]
-                        nrows = cutlass.min(
-                            sRedInfo[(2, q)] - m_start, self.cta_tile_shape_mnk[0]
-                        )
-                        r = lane
-                        while r < nrows:
-                            token = sMetaTokenIdx[(r, meta_idx)]
-                            src = cute.domain_offset((r, q * half_n, 0), sC)
-                            if cutlass.const_expr(self.direct_write_home_rank):
-                                if (token >> 30) & 1 != 0:
-                                    token = token & ((1 << 30) - 1)
-                                    src_rank = token // rows_per_src
-                                    ptx.bulk_s2g(
-                                        self._home_base(
-                                            src_rank,
-                                            dst_base0,
-                                            dst_base1,
-                                            dst_base2,
-                                            dst_base3,
-                                            dst_base4,
-                                            dst_base5,
-                                            dst_base6,
-                                            dst_base7,
-                                        )
-                                        + cutlass.Int64(token - src_rank * rows_per_src)
-                                        * (self.n_dim * 2)
-                                        + cutlass.Int64(n_start) * 2,
-                                        src.iterator.toint(),
-                                        half_bytes,
+        if warp_idx >= self.red_warp_id:
+            lane = tidx - self.red_warp_id * self.threads_per_warp
+            group_warps = self.red_warps // self.red_groups
+            # this group's first column half
+            q0 = cutlass.Int32(0)
+            if cutlass.const_expr(self.red_groups == 2):
+                q0 = lane // (self.threads_per_warp * group_warps)
+                lane = lane % (self.threads_per_warp * group_warps)
+            meta_release_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer, self.num_meta_stage
+            )
+            half_n = self.cta_tile_shape_mnk[1] // 2
+            half_bytes = cutlass.Int32(half_n * (self.out_dtype.width // 8))
+            red_cnt = cutlass.Int32(0)
+            while ptx.mbar_try_wait(red_mbar + q0 * 8, 0) == 0:
+                pass
+            meta_idx = sRedInfo[(3, q0)]
+            while meta_idx >= 0:
+                for qi in cutlass.range_constexpr(3 - self.red_groups):
+                    q = q0 + qi
+                    if cutlass.const_expr(qi == 1):
+                        while ptx.mbar_try_wait(red_mbar + 8, red_cnt & 1) == 0:
+                            pass
+                    m_start = sRedInfo[(0, q)]
+                    n_start = sRedInfo[(1, q)]
+                    nrows = cutlass.min(
+                        sRedInfo[(2, q)] - m_start, self.cta_tile_shape_mnk[0]
+                    )
+                    r = lane
+                    while r < nrows:
+                        token = sMetaTokenIdx[(r, meta_idx)]
+                        src = cute.domain_offset((r, q * half_n, 0), sC)
+                        if cutlass.const_expr(self.direct_write_home_rank):
+                            if (token >> 30) & 1 != 0:
+                                token = token & ((1 << 30) - 1)
+                                src_rank = token // rows_per_src
+                                ptx.bulk_s2g(
+                                    self._home_base(
+                                        src_rank,
+                                        dst_base0,
+                                        dst_base1,
+                                        dst_base2,
+                                        dst_base3,
+                                        dst_base4,
+                                        dst_base5,
+                                        dst_base6,
+                                        dst_base7,
                                     )
-                                else:
-                                    blk_reduce_bf16(
-                                        cute.domain_offset((token, n_start, 0), out),
-                                        src,
-                                        half_bytes,
-                                    )
+                                    + cutlass.Int64(token - src_rank * rows_per_src)
+                                    * (self.n_dim * 2)
+                                    + cutlass.Int64(n_start) * 2,
+                                    src.iterator.toint(),
+                                    half_bytes,
+                                )
                             else:
                                 blk_reduce_bf16(
                                     cute.domain_offset((token, n_start, 0), out),
                                     src,
                                     half_bytes,
                                 )
-                            r += self.threads_per_warp * group_warps
-                        cute.arch.cp_async_bulk_commit_group()
-                        cute.arch.cp_async_bulk_wait_group(0, read=True)
-                        cute.arch.sync_warp()
-                        with cute.arch.elect_one():
-                            ptx.mbar_expect_tx(red_mbar + 16 + q * 8, 0)
-                    meta_pipeline.consumer_release(meta_release_state)
-                    meta_release_state.advance()
-                    red_cnt += 1
-                    while ptx.mbar_try_wait(red_mbar + q0 * 8, red_cnt & 1) == 0:
-                        pass
-                    meta_idx = sRedInfo[(3, q0)]
+                        else:
+                            blk_reduce_bf16(
+                                cute.domain_offset((token, n_start, 0), out),
+                                src,
+                                half_bytes,
+                            )
+                        r += self.threads_per_warp * group_warps
+                    cute.arch.cp_async_bulk_commit_group()
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        ptx.mbar_expect_tx(red_mbar + 16 + q * 8, 0)
+                meta_pipeline.consumer_release(meta_release_state)
+                meta_release_state.advance()
+                red_cnt += 1
+                while ptx.mbar_try_wait(red_mbar + q0 * 8, red_cnt & 1) == 0:
+                    pass
+                meta_idx = sRedInfo[(3, q0)]
 
         griddepcontrol_launch_dependents()
 
@@ -1501,7 +1388,6 @@ class Fc2AStationaryKernel:
         tAcc: cute.Tensor,
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
-        use_2cta_instrs,
     ):
         copy_atom_t2r = sm100_utils.get_tmem_load_op(
             self.cta_tile_shape_mnk,
@@ -1509,7 +1395,7 @@ class Fc2AStationaryKernel:
             self.out_dtype,
             self.acc_dtype,
             epi_tile,
-            use_2cta_instrs,
+            False,
         )
         tAcc_epi = cute.flat_divide(tAcc[((None, None), 0, 0, None)], epi_tile)
         tiled_copy_t2r = tcgen05.make_tmem_copy(
@@ -1548,17 +1434,13 @@ class Fc2AStationaryKernel:
         k: int,
         k_blocks: int,
     ) -> bool:
-        if mma_tiler_mn[0] not in (128, 256) or mma_tiler_mn[1] != 256:
+        if mma_tiler_mn[0] != 128 or mma_tiler_mn[1] != 256:
             return False
-        if mma_tiler_mn[0] // cluster_shape_mn[0] != 128:
+        if cluster_shape_mn[0] != 1:
             return False
-        if not (
-            is_power_of_2(cluster_shape_mn[0]) and is_power_of_2(cluster_shape_mn[1])
-        ):
+        if not is_power_of_2(cluster_shape_mn[1]) or cluster_shape_mn[1] > 4:
             return False
-        if cluster_shape_mn[0] * cluster_shape_mn[1] > 4:
-            return False
-        if n % (mma_tiler_mn[1] * cluster_shape_mn[1]) or n % 128:
+        if n % (mma_tiler_mn[1] * cluster_shape_mn[1]):
             return False
         return k % (64 * k_blocks) == 0
 
