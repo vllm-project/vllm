@@ -154,6 +154,8 @@ tokens depend on the speculative config, so run both instances with the same one
 handshake refuses a peer that advertises a different per-group window reach. Peers on
 builds that do not advertise it are not checked.
 
+When a request bypasses external KV reads, the prefill instance keeps the full prompt so it can score the last token. This includes requests for prompt logprobs.
+
 ### Kimi-K3 specialized decode
 
 Kimi-K3 on MI355X supports specialized decode on built-in MoRIIO READ and WRITE consumers. Set `--additional-config '{"decode_backend":"latency_specialized"}'` on the consumer and keep the producer on the default `decode_backend=auto`.
