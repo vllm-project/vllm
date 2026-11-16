@@ -81,9 +81,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "CHUNKED_MIN": {2: 3776, 4: 3456, 8: 2560}[NUM_RANKS],
     "STREAM_MIN": _STREAM_MIN,
     "EVICT_FIRST_MAX": 6144,
-    "FC2_PREFETCH_MAX": 2048,
-    "FC2_WAVES_MIN": 24,
-    "FC2_WAVES_MAX": 1024,
+    "FC2_PREFETCH_MAX": 1024,
     "EARLY_TRIGGER_MIN": 64,
     "EARLY_TRIGGER_MAX": 256,
     "FC1_EARLY_ACC_MIN": 1,
@@ -260,12 +258,8 @@ class Qwen4MegaMoEWorkspace:
         # so the weight stream does not push FC1's output out of L2.
         self.evict_first_max_tokens = _switch_point("EVICT_FIRST_MAX")
         # Up to this many tokens, FC2's CTAs L2-prefetch the weights of their
-        # first tile while FC1 finishes; from fc2_waves_min_tokens to
-        # fc2_waves_max_tokens those of their first fc2_prefetch_waves tiles.
+        # first tile while FC1 finishes.
         self.fc2_prefetch_max_tokens = _switch_point("FC2_PREFETCH_MAX")
-        self.fc2_waves_min_tokens = _switch_point("FC2_WAVES_MIN")
-        self.fc2_waves_max_tokens = _switch_point("FC2_WAVES_MAX")
-        self.fc2_prefetch_waves = 2
         # From fc1_prefetch_min_tokens to fc1_prefetch_max_tokens, while
         # DispatchSort triggers FC1 before sorting (PDL), FC1's CTAs
         # L2-prefetch the weights of their first fc1_prefetch_tiles tiles
@@ -383,8 +377,6 @@ class Qwen4MegaMoEWorkspace:
             bounds |= {self.evict_first_max_tokens, self.evict_first_max_tokens + 1}
         if self.fc2_prefetch_max_tokens:
             bounds |= {self.fc2_prefetch_max_tokens, self.fc2_prefetch_max_tokens + 1}
-            for b in (self.fc2_waves_min_tokens, self.fc2_waves_max_tokens):
-                bounds |= {max(b - 1, 1), b, b + 1}
         if self.fc1_prefetch_min_tokens <= self.fc1_prefetch_max_tokens:
             for b in (self.fc1_prefetch_min_tokens, self.fc1_prefetch_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
@@ -578,7 +570,7 @@ class Qwen4MegaMoEWorkspace:
         tac: GemmTactic,
         direct: bool,
         evict_first: bool = False,
-        prefetch_waves: int = 0,
+        prefetch_b: bool = False,
         astat: bool = False,
         astat_split: bool = False,
     ) -> None:
@@ -615,9 +607,8 @@ class Qwen4MegaMoEWorkspace:
         else:
             gemm_api.fc2(
                 **args,
-                prefetch_b=prefetch_waves > 0,
+                prefetch_b=prefetch_b,
                 evict_first_b=evict_first,
-                prefetch_b_waves=max(prefetch_waves, 1),
             )
 
     def tc_tensor_maps(self, w: Qwen4MegaMoEWeights):
@@ -675,13 +666,6 @@ class Qwen4MegaMoEWorkspace:
             )
             fn = self._tc_fns[key] = cute.compile(k, *args, _stream())
         fn(*args, _stream())
-
-    def _fc2_prefetch_waves(self, hint: int) -> int:
-        if hint > self.fc2_prefetch_max_tokens:
-            return 0
-        if self.fc2_waves_min_tokens <= hint <= self.fc2_waves_max_tokens:
-            return self.fc2_prefetch_waves
-        return 1
 
     def run(
         self,
@@ -782,7 +766,7 @@ class Qwen4MegaMoEWorkspace:
             tac,
             direct,
             ef,
-            self._fc2_prefetch_waves(hint),
+            hint <= self.fc2_prefetch_max_tokens,
             self.fc2_astat_min_tokens <= hint <= self.fc2_astat_max_tokens,
             hint <= self.fc2_astat_split_max_tokens,
         )
