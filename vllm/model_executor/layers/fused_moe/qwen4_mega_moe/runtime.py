@@ -143,7 +143,6 @@ class Qwen4MegaMoEWorkspace:
     ):
         from cutlass import Int32, Int64
 
-        from .comm import Combine, DispatchSort
         from .tc_gemm import FLAG_WORDS as TC_FLAG_WORDS
         from .tc_gemm import job_flag_words
 
@@ -329,8 +328,6 @@ class Qwen4MegaMoEWorkspace:
         # runs before CUDA-graph capture).
         self._dispatch_fns: dict = {}
         self._combine_fns: dict = {}
-        self._dispatch = DispatchSort(self.cap, dispatch_ctas, trace=trace)
-        self._combine = Combine(self.cap, combine_ctas, trace=trace)
         self._I32, self._I64 = Int32, Int64
 
     def destroy(self) -> None:
@@ -445,7 +442,6 @@ class Qwen4MegaMoEWorkspace:
                 self.cap,
                 self._small_ctas if small_c else self._big_ctas[1],
                 trace=self._trace,
-                pdl=True,
                 dyn=c_dyn,
                 direct_write_home_rank=direct,
                 chunked=chunked,
@@ -796,21 +792,6 @@ class Qwen4MegaMoE:
             a2_gscale=a2_gscale.float().reshape(1).contiguous(),
         )
         self.ws.tc_tensor_maps(self.weights)
-
-    @property
-    def trace_buf(self) -> torch.Tensor:
-        return self.ws.trace_buf
-
-    @property
-    def _dispatch(self):
-        return self.ws._dispatch
-
-    @property
-    def _combine(self):
-        return self.ws._combine
-
-    def destroy(self) -> None:
-        pass
 
     def __call__(
         self, hidden_states, topk_ids, topk_weights, output, num_tokens_hint=None

@@ -917,7 +917,6 @@ class Combine:
         warps: int = 8,
         slots: int = 4,
         trace: bool = False,
-        pdl: bool = False,
         dyn: bool = False,
         direct_write_home_rank: bool = False,
         chunked: bool = False,
@@ -931,7 +930,6 @@ class Combine:
         self.warps = warps
         self.slots = slots
         self.trace = trace
-        self.pdl = pdl
         # The flat combine reduces each token's two column halves on two
         # warps (one round of loads instead of two).
         self.red_split = red_split
@@ -1024,7 +1022,7 @@ class Combine:
             block=[self.threads, 1, 1],
             smem=smem,
             stream=stream,
-            use_pdl=self.pdl,
+            use_pdl=True,
         )
 
     @cute.kernel
@@ -1061,8 +1059,7 @@ class Combine:
         sl, ll = self.sl, self.ll
         tidx, _, _ = cute.arch.thread_idx()
 
-        if cutlass.const_expr(self.pdl):
-            cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_wait()
         ep = ptx.ld_volatile_b32(lws + ll.epoch)
         self._stamp(lws, 1, 0)
         local = ptx.ld_b64(peers + Int64(rank) * 8)
