@@ -114,10 +114,12 @@ class KVTransferConfig:
     enable_permute_local_kv: bool = False
     """Experiment feature flag to enable HND to NHD KV Transfer"""
 
-    kv_load_failure_policy: Literal["recompute", "fail"] = "fail"
+    kv_load_failure_policy: Literal["recompute", "fail", "repair"] = "fail"
     """Policy for handling KV cache load failures.
     'recompute': reschedule the request to recompute failed blocks
-    'fail': immediately fail the request with an error finish reason (default)"""
+    'fail': immediately fail the request with an error finish reason (default)
+    'repair': the scheduler admits a layer-range repair-only step for the
+    failed region (connector must report through get_load_failure_reports)"""
 
     enable_kv_checksum: bool = False
     """Checksum transferred KV blocks on the producer and verify them on the

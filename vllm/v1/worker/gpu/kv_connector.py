@@ -405,6 +405,7 @@ class ActiveKVConnector(KVConnector):
             failed_sync_recving=results.failed_sync_recving,
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),
             load_failure_reports=self.kv_connector.get_load_failure_reports(),
+            load_attestations=self.kv_connector.get_load_attestations(),
         )
 
     def _hold_transfer_results(
