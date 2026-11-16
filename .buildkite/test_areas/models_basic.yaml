@@ -532,6 +532,7 @@ steps:
   - vllm/models/kimi_k3/amd/
   - tests/models/kimi_k3/amd_specialized_decode/
   - tests/models/kimi_k3/test_amd_kda_eagerprep.py
+  - tests/models/kimi_k3/test_amd_q_replication.py
   # The v1 code the levers (specialized_decode/levers/) wrap or copy.
   - vllm/v1/worker/gpu/model_runner.py
   - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
@@ -542,3 +543,4 @@ steps:
   commands:
   - pytest -v -s tests/models/kimi_k3/amd_specialized_decode
   - pytest -v -s tests/models/kimi_k3/test_amd_kda_eagerprep.py
+  - pytest -v -s tests/models/kimi_k3/test_amd_q_replication.py
