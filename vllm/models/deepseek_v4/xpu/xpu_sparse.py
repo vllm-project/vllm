@@ -7,12 +7,13 @@ Triton kernels for decode (FP8 dequant + BF16 attention) and prefill
 (BF16 gathered KV + sparse attention).
 """
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
@@ -28,13 +29,30 @@ from vllm.models.deepseek_v4.common.ops import (
     compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
 )
+from vllm.models.deepseek_v4.compressor import (
+    CompressorBackend,
+    CompressorMetadata,
+    CompressorMetadataBuilder,
+    CompressorStateCache,
+    DeepseekCompressor,
+)
 from vllm.models.deepseek_v4.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
     DeepseekV4SparseMLABackend,
     DeepseekV4SparseMLAMetadataBuilder,
 )
-from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.models.deepseek_v4.xpu.pcp_compressor import (
+    PCPCompressorPlan,
+    build_pcp_compressor_plan,
+    copy_pcp_cache_rows,
+    forward_sharded_compressor,
+)
+from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
+from vllm.v1.attention.backends.mla.sparse_swa import (
+    DeepseekSparseSWABackend,
+    DeepseekSparseSWAMetadata,
+    DeepseekSparseSWAMetadataBuilder,
+)
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -74,7 +92,144 @@ def _use_sp_shardq(vllm_config: VllmConfig, prefix: str) -> bool:
 
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+
+
+@dataclass
+class DeepseekV4XPUCompressorMetadata(CompressorMetadata):
+    positions: torch.Tensor | None = None
+    pcp_plan: PCPCompressorPlan | None = None
+
+
+class DeepseekV4XPUCompressorMetadataBuilder(CompressorMetadataBuilder):
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> CompressorMetadata:
+        cm = common_attn_metadata
+        pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+        if pcp_size == 1:
+            return super().build(common_prefix_len, cm, fast_build)
+
+        group = get_pcp_group()
+        local_slots = cm.slot_mapping.chunk(pcp_size)[group.rank_in_group]
+        metadata = super().build(
+            common_prefix_len, cm.replace(slot_mapping=local_slots), fast_build
+        )
+        assert cm.positions is not None
+        assert metadata.token_to_req_indices is not None
+        padded_tokens = local_slots.shape[0]
+        positions = cm.positions.new_zeros(padded_tokens)
+        positions[: cm.num_actual_tokens].copy_(cm.positions[: cm.num_actual_tokens])
+        token_to_req = metadata.token_to_req_indices.new_zeros(padded_tokens)
+        token_to_req[: cm.num_actual_tokens].copy_(metadata.token_to_req_indices)
+
+        # PCP can split a request into two local segments. Match PCPManager's
+        # table capacity so unequal segment counts still gather uniformly.
+        max_reqs = 2 * self.vllm_config.scheduler_config.max_num_seqs
+        block_table = metadata.block_table.new_zeros(
+            (max_reqs, metadata.block_table.shape[1])
+        )
+        block_table[: cm.num_reqs].copy_(metadata.block_table)
+        token_to_req += group.rank_in_group * max_reqs
+        result = DeepseekV4XPUCompressorMetadata(
+            block_table=group.all_gather(block_table, dim=0),
+            slot_mapping=cm.slot_mapping,
+            block_size=self.block_size,
+            token_to_req_indices=group.all_gather(token_to_req, dim=0),
+            positions=group.all_gather(positions, dim=0),
+        )
+        assert result.positions is not None
+        assert self.block_size in (4, 8)
+        result.pcp_plan = build_pcp_compressor_plan(
+            result,
+            result.positions,
+            pcp_size,
+            max_reqs,
+            4 if self.block_size == 4 else 128,
+        )
+        return result
+
+
+class DeepseekV4XPUCompressorBackend(CompressorBackend):
+    @staticmethod
+    def get_builder_cls() -> type[DeepseekV4XPUCompressorMetadataBuilder]:
+        return DeepseekV4XPUCompressorMetadataBuilder
+
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
+
+class DeepseekV4XPUCompressorStateCache(CompressorStateCache):
+    def get_attn_backend(self) -> type[CompressorBackend]:
+        return DeepseekV4XPUCompressorBackend
+
+
+class DeepseekV4XPUCompressor(DeepseekCompressor):
+    def forward(
+        self,
+        kv_score: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb,
+    ) -> None:
+        attn_metadata = get_forward_context().attn_metadata
+        if get_pcp_group().world_size > 1 and isinstance(attn_metadata, dict):
+            metadata = cast(
+                DeepseekV4XPUCompressorMetadata,
+                attn_metadata[self.state_cache.prefix],
+            )
+            assert metadata.pcp_plan is not None
+            forward_sharded_compressor(
+                self,
+                kv_score,
+                positions,
+                rotary_emb,
+                metadata,
+                cast(
+                    "DeepseekV4FlashMLAMetadata | DeepseekV32IndexerMetadata",
+                    attn_metadata[self.k_cache_prefix],
+                ),
+                metadata.pcp_plan,
+            )
+            return
+        super().forward(kv_score, positions, rotary_emb)
+
+
+class DeepseekV4XPUSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
+    @classmethod
+    def get_cudagraph_support(
+        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
+    ) -> AttentionCGSupport:
+        spec_config = vllm_config.speculative_config
+        if spec_config is not None and spec_config.enable_adaptive_verification:
+            return AttentionCGSupport.ALWAYS
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+        replay_start: torch.Tensor | None = None,
+    ) -> DeepseekSparseSWAMetadata:
+        pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+        cm = common_attn_metadata
+        if pcp_size > 1:
+            rank = get_pcp_group().rank_in_group
+            cm = cm.replace(slot_mapping=cm.slot_mapping.chunk(pcp_size)[rank])
+        metadata = super().build(common_prefix_len, cm, fast_build, replay_start)
+        if pcp_size > 1:
+            metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
+        return metadata
+
+
+class DeepseekV4XPUSparseSWABackend(DeepseekSparseSWABackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
 
 
 class DeepseekV4XPUSparseMLAMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
@@ -87,16 +242,24 @@ class DeepseekV4XPUSparseMLAMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
             return AttentionCGSupport.ALWAYS
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
-
-class DeepseekV4XPUSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
-    @classmethod
-    def get_cudagraph_support(
-        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
-    ) -> AttentionCGSupport:
-        spec_config = vllm_config.speculative_config
-        if spec_config is not None and spec_config.enable_adaptive_verification:
-            return AttentionCGSupport.ALWAYS
-        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> DeepseekV4FlashMLAMetadata:
+        cm = common_attn_metadata
+        pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+        if pcp_size > 1:
+            group = get_pcp_group()
+            local_slots = cm.slot_mapping.chunk(pcp_size)[group.rank_in_group]
+            cm = cm.replace(slot_mapping=local_slots)
+        metadata = super().build(common_prefix_len, cm, fast_build)
+        if pcp_size > 1 and self.compress_ratio > 1:
+            metadata.slot_mapping = group.all_gather(
+                self.compressed_slot_mapping_buffer[: local_slots.shape[0]], dim=0
+            )
+        return metadata
 
 
 def _dequantize_and_gather_k_cache_xpu(
@@ -148,6 +311,10 @@ class DeepseekV4XPUSparseBackend(DeepseekV4SparseMLABackend):
     def get_name() -> str:
         return "XPU_V4_MLA_SPARSE"
 
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
     @staticmethod
     def get_builder_cls() -> type[DeepseekV4XPUSparseMLAMetadataBuilder]:
         return DeepseekV4XPUSparseMLAMetadataBuilder
@@ -188,6 +355,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
     """XPU sparse MLA attention layer for DeepSeek V4."""
 
     backend_cls = DeepseekV4XPUSparseBackend
+    swa_backend_cls = DeepseekV4XPUSparseSWABackend
     PREFILL_CHUNK_AREA: ClassVar[int] = 16384
 
     def _get_indexer_cls(self, vllm_config: VllmConfig) -> type[DeepseekV4Indexer]:
@@ -195,6 +363,14 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
 
     def __init__(self, vllm_config: VllmConfig, prefix: str, *args, **kwargs) -> None:
         super().__init__(vllm_config, prefix, *args, **kwargs)
+        # Preserve the objects already registered in static_forward_context.
+        for compressor in (
+            self.compressor,
+            self.indexer.compressor if self.indexer is not None else None,
+        ):
+            if compressor is not None:
+                compressor.__class__ = DeepseekV4XPUCompressor
+                compressor.state_cache.__class__ = DeepseekV4XPUCompressorStateCache
         use_sp_shardq = _use_sp_shardq(vllm_config, prefix)
         self.use_shardq = use_sp_shardq
         self.use_sp_shardq = use_sp_shardq
@@ -293,6 +469,43 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         if self._shardq_shard is not None:
             return shardq.qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata)
 
+        if get_pcp_group().world_size > 1:
+            assert swa_metadata.cache_slot_mapping is not None
+            num_tokens = q.shape[0]
+            # A one-token page is also a packed [576 value bytes | 8 scale bytes]
+            # communication row. Quantize each local token once before gathering.
+            rows = torch.empty(
+                (num_tokens, 1, 584), dtype=torch.uint8, device=kv.device
+            )
+            _xpu_ops().deepseek_qnorm_rope_kv_insert(
+                q,
+                kv,
+                rows,
+                torch.arange(num_tokens, dtype=torch.int64, device=kv.device),
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.eps,
+                1,
+                "fp8_ds_mla",
+            )
+            rows = get_pcp_group().all_gather(rows.view(num_tokens, 584), dim=0)
+            swa_kv_cache = self.swa_cache_layer.kv_cache
+            cache_2d = swa_kv_cache.view(swa_kv_cache.shape[0], -1)
+            cache = cache_2d.as_strided(
+                (cache_2d.shape[0], swa_metadata.block_size, 584),
+                (cache_2d.stride(0), 584, 1),
+            )
+            # With ratio=1 positions do not filter rows; the slot mask is enough.
+            copy_pcp_cache_rows(
+                cache,
+                rows,
+                swa_metadata.cache_slot_mapping,
+                swa_metadata.cache_slot_mapping,
+                1,
+                scatter=True,
+            )
+            return q
+
         _xpu_ops().deepseek_qnorm_rope_kv_insert(
             q,
             kv,
@@ -388,6 +601,10 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
+
+        if swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens == 0:
+            output.zero_()
+            return
 
         swa_only = self.compress_ratio <= 1
         self_kv_cache = self.kv_cache if not swa_only else None
