@@ -59,7 +59,7 @@ _FC1_N128_MAX = _TC_MAX
 _FC2_ASTAT = {2: (1280, 14336), 4: (2560, 3072), 8: (12288, _OFF)}[NUM_RANKS]
 
 # The streaming dispatch does not pay off with a single peer; below these
-# sizes the non-streaming path (send counts, tile pairs, exact FC1 prefetch)
+# sizes the non-streaming path (tile pairs, exact FC1 prefetch)
 # wins.
 _STREAM_MIN = {2: _OFF, 4: 7168, 8: 5120}[NUM_RANKS]
 
@@ -89,8 +89,6 @@ _SWITCH_POINTS: dict[str, int] = {
     "FC2_ASTAT_MIN": _FC2_ASTAT[0],
     "FC2_ASTAT_MAX": _FC2_ASTAT[1],
     "FC2_ASTAT_SPLIT_MAX": 8192,
-    "SEND_COUNTS_MIN": 1,
-    "SEND_COUNTS_MAX": _OFF,
     "DISPATCH_PDL_MAX": _OFF,
     "PUSH_BIG_MIN": 12288,
     "TC_MAX": _TC_MAX,
@@ -105,6 +103,13 @@ _TC_OWN_HINTS = (8, 16, 32, 64, 128)
 
 
 TINY_SORT_RECV_TOKENS = 256
+_NO_TINY_SORT = (
+    "qwen4_mega_moe: up to Q4MOE_TINY_SORT tokens per rank (256 received) "
+    "DispatchSort does not sort and TcGemm builds its own expert tables; with "
+    "TcGemm off there (Q4MOE_TC_MAX or Q4MOE_TC_OWN_MAX below it) these sizes "
+    "need a one-CTA sort, which is not implemented. Set Q4MOE_TINY_SORT=0 to "
+    "sort them with all DispatchSort CTAs instead."
+)
 # FC1's first-tile prefetch runs while DispatchSort sorts the received tokens
 # and takes M-tile m as local expert m. Below the first bound the sort is too
 # short to pay for it; above the second the experts get a second M-tile
@@ -223,8 +228,9 @@ class Qwen4MegaMoEWorkspace:
         trace = os.environ.get("Q4MOE_TRACE", "0") == "1"
         self.small_dispatch_tokens = _switch_point("SMALL_DISPATCH")
         self.small_combine_tokens = _switch_point("SMALL_COMBINE")
-        # The 1-CTA sort scans the routing rows of every received token
-        # (NUM_RANKS x hint) and wins up to about 256 of them.
+        # Up to this many tokens (256 received, NUM_RANKS x hint) TcGemm builds
+        # its expert tables from the received routing and DispatchSort does
+        # not sort.
         self.tiny_sort_tokens = int(
             os.environ.get("Q4MOE_TINY_SORT", TINY_SORT_RECV_TOKENS // NUM_RANKS)
         )
@@ -301,24 +307,22 @@ class Qwen4MegaMoEWorkspace:
         self.fc2_astat_split_max_tokens = _switch_point("FC2_ASTAT_SPLIT_MAX")
         self.fc2_astat_evict = 3
         self.fc2_astat_red_warps = 4
-        # In this range (without the 1-CTA sort, the early trigger and the
-        # streaming dispatch), the sources send their pairs per expert with
-        # the exchange, so DispatchSort writes the tile tables before it scans
-        # the routing (no grid barrier), and FC1's first-tile prefetch waits
-        # for them and takes the real experts instead of guessing:
-        # fc1_exact_tiles 128-column tiles' worth of weights per CTA. Up to
-        # dispatch_pdl_max_tokens the 148-CTA DispatchSort also uses PDL, so
-        # that prefetch overlaps its sort too.
-        self.send_counts_min_tokens = _switch_point("SEND_COUNTS_MIN")
-        self.send_counts_max_tokens = _switch_point("SEND_COUNTS_MAX")
+        # The sources send their pairs per expert with the exchange, so
+        # DispatchSort writes the tile tables before it scans the routing (no
+        # grid barrier). Outside the early-trigger window and the streaming
+        # dispatch FC1's first-tile prefetch waits for them and takes the real
+        # experts instead of guessing: fc1_exact_tiles 128-column tiles' worth
+        # of weights per CTA. Up to dispatch_pdl_max_tokens the 148-CTA
+        # DispatchSort also uses PDL, so that prefetch overlaps its sort too.
         self.fc1_exact_tiles = 2
         self.dispatch_pdl_max_tokens = _switch_point("DISPATCH_PDL_MAX")
         # Up to this many tokens one TcGemm launch replaces FC1 and FC2 (no
-        # direct writes); up to tc_own_max_tokens (with the 1-CTA sort) it
-        # builds its tables from the received routing and DispatchSort does
-        # not sort.
+        # direct writes); up to tc_own_max_tokens (where DispatchSort does not
+        # sort) it builds its tables from the received routing.
         self.tc_max_tokens = min(_switch_point("TC_MAX"), TC_BUILD_MAX)
         self.tc_own_max_tokens = min(_switch_point("TC_OWN_MAX"), _TC_OWN_HINTS[-1])
+        if self.tiny_sort_tokens > min(self.tc_max_tokens, self.tc_own_max_tokens):
+            raise ValueError(_NO_TINY_SORT)
         self._tc_recv = NUM_RANKS * min(self.cap, TC_BUILD_MAX)
         # With own tables DispatchSort launches TcGemm at its start, and
         # TcGemm waits for the exchange flags itself.
@@ -383,12 +387,7 @@ class Qwen4MegaMoEWorkspace:
         if self.early_trigger_min_tokens <= self.early_trigger_max_tokens:
             for b in (self.early_trigger_min_tokens, self.early_trigger_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
-        for b in (
-            self.tiny_sort_tokens,
-            self.send_counts_min_tokens,
-            self.send_counts_max_tokens,
-            self.dispatch_pdl_max_tokens,
-        ):
+        for b in (self.tiny_sort_tokens, self.dispatch_pdl_max_tokens):
             bounds |= {max(b - 1, 1), b, b + 1}
         bounds |= {
             self.fc1_early_acc_min_tokens,
@@ -414,12 +413,11 @@ class Qwen4MegaMoEWorkspace:
         combine_dyn: bool = False,
         early_trigger: bool = False,
         pair_order: bool = False,
-        send_counts: bool = False,
         pdl: bool = False,
         sort: bool = True,
         red_split: bool = False,
     ):
-        """mode_d: 0 = 148 CTAs, 1 = 16 CTAs, 2 = 16 CTAs with a 1-CTA sort."""
+        """mode_d: 0 = 148 CTAs, 1 = 48 CTAs, 2 = 48 CTAs without a sort."""
         import cutlass.cute as cute
 
         from .comm import Combine, DispatchSort
@@ -435,7 +433,6 @@ class Qwen4MegaMoEWorkspace:
             early,
             early_trigger,
             pair_order,
-            send_counts,
             pdl,
             sort,
         )
@@ -445,13 +442,11 @@ class Qwen4MegaMoEWorkspace:
                 self._small_ctas if mode_d else self._big_ctas[0],
                 trace=self._trace,
                 pdl=pdl,
-                single_sort=mode_d == 2,
                 direct_write_home_rank=direct,
                 stream_group=stream_group,
                 early_groups=early,
                 early_trigger=early_trigger,
                 pair_order=pair_order,
-                send_counts=send_counts,
                 sort=sort,
             )
             self._dispatch_fns[kd] = cute.compile(
@@ -699,21 +694,17 @@ class Qwen4MegaMoEWorkspace:
             self.direct_write_home_rank and hint >= self.direct_min_tokens and not tc
         )
         pair = sg == 0 and hint >= self.fc1_pair_min_tokens
-        # The early trigger pays only for FC1: its guessed prefetch then overlaps
-        # the exchange, and the new sort does not pay without the exact one.
-        # TcGemm has no guessed prefetch and takes the new sort's tables.
+        # The early trigger pays only for FC1: launched before the exchange, its
+        # guessed prefetch overlaps it (waiting for the tile tables would not).
+        # TcGemm has no guessed prefetch.
         early = (
             not tc
             and self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens
         )
-        send = (
-            mode_d != 2
-            and sg == 0
-            and not early
-            and self.send_counts_min_tokens <= hint <= self.send_counts_max_tokens
-        )
-        pdl = mode_d > 0 or (send and hint <= self.dispatch_pdl_max_tokens)
         own = tc and mode_d == 2 and hint <= self.tc_own_max_tokens
+        if mode_d == 2 and not own:
+            raise RuntimeError(_NO_TINY_SORT)
+        pdl = mode_d > 0 or (sg == 0 and hint <= self.dispatch_pdl_max_tokens)
         tc_early = own and bool(self.tc_early)
         disp, comb = self._kernels(
             mode_d,
@@ -724,7 +715,6 @@ class Qwen4MegaMoEWorkspace:
             self.dyn and hint >= self.combine_dyn_min_tokens,
             early or tc_early,
             pair and bool(self.fc1_pair_order),
-            send,
             pdl,
             not own,
             hint <= self.red_split_max_tokens,
@@ -745,7 +735,7 @@ class Qwen4MegaMoEWorkspace:
         if tc:
             self._tc(w, ef, hint, own, tc_early)
             return self._combine_into(comb, output, topk_ids, m)
-        exact = send and pdl and hint >= self.fc1_prefetch_min_tokens
+        exact = sg == 0 and not early and pdl and hint >= self.fc1_prefetch_min_tokens
         fc1_pf = 0
         if exact:
             fc1_pf = max(self.fc1_exact_tiles * 128 // tac.fc1_tile_n, 1)

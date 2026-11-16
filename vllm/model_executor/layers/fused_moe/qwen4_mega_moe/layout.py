@@ -113,7 +113,7 @@ class SymmLayout:
     @property
     def rhist(self) -> int:
         # [NUM_RANKS][LOCAL_EXPERTS]: the source rank's pairs per local expert
-        # here (DispatchSort with send_counts)
+        # here (sent by DispatchSort's counting warp)
         return self.meta + 4096
 
     @property
@@ -141,10 +141,6 @@ class LocalLayout:
         return 0
 
     @property
-    def gbar(self) -> int:
-        return 128
-
-    @property
     def done(self) -> int:
         return 256
 
@@ -154,7 +150,7 @@ class LocalLayout:
 
     @property
     def tables_ready(self) -> int:
-        # epoch + 1 once DispatchSort (send_counts) wrote the tile tables
+        # epoch + 1 once DispatchSort wrote the tile tables
         return 448
 
     @property
@@ -169,10 +165,6 @@ class LocalLayout:
     @property
     def arrive1(self) -> int:
         return self.arrive0 + 128
-
-    @property
-    def gbar_cnt(self) -> int:
-        return self.arrive0 + 256
 
     @property
     def push_head(self) -> int:
@@ -262,8 +254,8 @@ class LocalLayout:
 
     @property
     def send_hist(self) -> int:
-        # [NUM_EXPERTS] this rank's pairs per expert (DispatchSort with
-        # send_counts; cleared by the warp that forwards them)
+        # [NUM_EXPERTS] this rank's pairs per expert (DispatchSort's counting
+        # warps; cleared by the warp that forwards them)
         return _align(self.stage + self.cap * (X_BYTES + SF_BYTES), 128)
 
     @property
