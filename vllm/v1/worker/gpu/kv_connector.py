@@ -401,6 +401,7 @@ class ActiveKVConnector(KVConnector):
             finished_recving=results.finished_recving or None,
             failed_recving=results.failed_recving,
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),
+            load_failure_reports=self.kv_connector.get_load_failure_reports(),
         )
 
     def _hold_transfer_results(
