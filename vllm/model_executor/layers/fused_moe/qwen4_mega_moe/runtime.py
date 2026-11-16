@@ -67,7 +67,6 @@ _SWITCH_POINTS: dict[str, int] = {
     "FC2_PREFETCH_MAX": 1024,
     "EARLY_TRIGGER_MIN": 64,
     "EARLY_TRIGGER_MAX": 384,
-    "FC1_EARLY_ACC_MIN": 1,
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 1024}[NUM_RANKS],
     "FC2_ASTAT_MIN": _FC2_ASTAT[0],
     "FC2_ASTAT_MAX": _FC2_ASTAT[1],
@@ -254,9 +253,6 @@ class Qwen4MegaMoEWorkspace:
         # own grid dependency wait instead of after the exchange.
         self.early_trigger_min_tokens = _switch_point("EARLY_TRIGGER_MIN")
         self.early_trigger_max_tokens = _switch_point("EARLY_TRIGGER_MAX")
-        # From this many tokens, FC1's epilogue frees the overlapped
-        # accumulator after the first subtile pair it reads.
-        self.fc1_early_acc_min_tokens = _switch_point("FC1_EARLY_ACC_MIN")
         # From this many tokens (without the streaming dispatch), FC1 runs on
         # (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
         # weight stages of same-expert pairs by TMA multicast; with
@@ -362,7 +358,6 @@ class Qwen4MegaMoEWorkspace:
         for b in (self.tiny_sort_tokens, self.dispatch_pdl_max_tokens):
             bounds |= {max(b - 1, 1), b, b + 1}
         bounds |= {
-            self.fc1_early_acc_min_tokens,
             self.fc1_pair_min_tokens,
             self.fc1_sfa_warp_min_tokens,
             self.fc2_astat_min_tokens,
@@ -474,7 +469,6 @@ class Qwen4MegaMoEWorkspace:
         pusher=None,
         evict_first: bool = False,
         prefetch_tiles: int = 0,
-        early_acc_release: bool = False,
         pair: bool = False,
         sfa_warp: bool = False,
         prefetch_tables: bool = False,
@@ -516,7 +510,6 @@ class Qwen4MegaMoEWorkspace:
             ),
             evict_first_b=evict_first,
             prefetch_first_tiles=prefetch_tiles,
-            early_acc_release=early_acc_release,
             mcast_tiles=2 if pair else 0,
             sfa_warp=sfa_warp,
             prefetch_tables=(
@@ -716,7 +709,6 @@ class Qwen4MegaMoEWorkspace:
             self._pusher(hint, sg) if sg else None,
             ef,
             fc1_pf,
-            hint >= self.fc1_early_acc_min_tokens,
             pair,
             hint >= self.fc1_sfa_warp_min_tokens,
             exact,

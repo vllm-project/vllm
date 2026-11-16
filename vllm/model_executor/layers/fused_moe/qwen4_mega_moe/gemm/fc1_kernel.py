@@ -104,7 +104,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         sfa_warp_k: int = 0,
         sfa_ahead: int = 3,
         mcast_tiles: int = 0,
-        early_acc_release: bool = False,
         prefetch_tables: bool = False,
     ):
         self.sf_vec_size = sf_vec_size
@@ -151,11 +150,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             assert tuple(cluster_shape_mn) == (mcast_tiles, 1)
             assert pusher is None and stream_group == 0
         self.info_fields = 6 if mcast_tiles else 5
-        # qwen4_mega_moe: the epilogue frees the overlapped accumulator after
-        # the first subtile pair it reads, which holds
-        # the overlap in both read orders, instead of after column pair 0
-        # (the last one read on every other tile).
-        self.early_acc_release = early_acc_release
         # GEMM1 output is split into interleaved up/gate halves.
         self.out_n_factor = 2
         self.acc_dtype = cutlass.Float32
@@ -2231,12 +2225,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     cute.copy(tiled_copy_t2r, tTR_tAcc_mn_gate, tTR_rAcc_gate)
 
                     #
-                    # Async arrive accumulator buffer empty once past the overlap
+                    # Async arrive accumulator buffer empty once past the
+                    # overlap, counted in read order: the first subtile pairs
+                    # read hold the overlap in both read orders.
                     #
-                    release_idx = real_subtile_idx
-                    if cutlass.const_expr(self.early_acc_release):
-                        release_idx = subtile_idx // 2
-                    if release_idx == self.iter_acc_early_release_in_epilogue:
+                    if subtile_idx // 2 == self.iter_acc_early_release_in_epilogue:
                         # Fence for TMEM load
                         cute.arch.fence_view_async_tmem_load()
                         acc_pipeline.consumer_release(acc_consumer_state)

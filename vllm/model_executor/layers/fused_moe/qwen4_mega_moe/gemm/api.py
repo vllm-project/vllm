@@ -101,7 +101,6 @@ def fc1(
     sfa_warp: bool = False,
     sfa_ahead: int = 3,
     mcast_tiles: int = 0,
-    early_acc_release: bool = False,
     prefetch_tables: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
@@ -152,9 +151,6 @@ def fc1(
             each B stage by TMA multicast. The tiles past the last one of a
             cluster write rows that no one reads (``permuted_m`` a multiple
             of ``128 * mcast_tiles``).
-        early_acc_release: The epilogue frees the overlapped accumulator
-            after the first subtile pair it reads (on every other tile that
-            is earlier than after column pair 0).
         prefetch_tables: ``(flag, epoch)`` addresses: ``prefetch_first_tiles``
             first waits until the int32 flag reaches the epoch word + 1 (the
             preceding kernel stores it once the tile lists are complete) and
@@ -201,7 +197,6 @@ def fc1(
         sfa_warp,
         sfa_ahead,
         mcast_tiles,
-        early_acc_release,
         prefetch_tables is not None,
     )
     if mcast_tiles and (
@@ -271,7 +266,6 @@ def fc1(
                 sfa_warp_k=k if sfa_warp else 0,
                 sfa_ahead=sfa_ahead,
                 mcast_tiles=mcast_tiles,
-                early_acc_release=early_acc_release,
                 prefetch_tables=prefetch_tables is not None,
             )
             compiled = cute.compile(
