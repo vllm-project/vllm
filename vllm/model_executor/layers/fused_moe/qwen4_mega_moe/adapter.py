@@ -168,10 +168,10 @@ class Qwen4MegaMoELayer:
         return self._workspace
 
     def num_tokens_hint(self, num_tokens: int) -> int:
-        """Token count that selects the kernel tactics.
+        """Token count that selects the kernel variants.
 
         Dispatch and combine are collective, so every EP rank must pick the
-        same tactics: take the largest step over the DP ranks.
+        same variants: take the largest step over the DP ranks.
         """
         if is_forward_context_available():
             dp_metadata = get_forward_context().dp_metadata
@@ -201,10 +201,10 @@ class Qwen4MegaMoELayer:
 
     @torch.inference_mode()
     def warmup(self) -> None:
-        """Compile every GEMM tactic and kernel variant before graph capture.
+        """Compile every kernel variant before graph capture.
 
-        A collective call, made once per workspace: the FlashInfer GEMMs
-        compile on first use per tactic, independently of the layer weights.
+        A collective call, made once per workspace: the kernels compile on
+        first use per variant, independently of the layer weights.
         """
         workspace = self._workspace
         if workspace in _warmed_up:

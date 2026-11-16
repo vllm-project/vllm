@@ -97,7 +97,7 @@ class Fc2AStationaryKernel:
 
     Args:
         sf_vec_size: Block-scale vector size (16).
-        mma_tiler_mn: MMA tile (128 or 256 (2-CTA), 128 or 256).
+        mma_tiler_mn: MMA tile (128 or 256 (2-CTA), 256).
         cluster_shape_mn: Cluster shape; A is multicast along N.
         n: Problem N (output columns), a multiple of the cluster N extent.
         k: Problem K, a multiple of the K-tile.
@@ -245,7 +245,8 @@ class Fc2AStationaryKernel:
         )
         self.epi_tile_n = cute.size(self.epi_tile[1])
 
-        self.num_acc_stage = 1 if self.mma_tiler[1] == 256 else 2
+        # One ACC stage: the N-tile 256 accumulator buffers overlap
+        self.num_acc_stage = 1
         self.num_tile_stage = 2
         self.num_meta_stage = 2
         a1 = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tiler, self.a_dtype, 1)
@@ -301,7 +302,6 @@ class Fc2AStationaryKernel:
                 self.cta_tile_shape_mnk[0] * (self.cta_tile_shape_mnk[1] + 8),
             ),
         )
-        self.overlapping_accum = self.num_acc_stage == 1
         sf_atom_mn = 32
         self.num_sfa_tmem_cols = (
             self.cta_tile_shape_mnk[0] // sf_atom_mn
@@ -309,9 +309,7 @@ class Fc2AStationaryKernel:
         self.num_sfb_tmem_cols = (self.mma_tiler_sfb[1] // sf_atom_mn) * self.k_blocks
         self.num_sf_tmem_cols = self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
         self.num_accumulator_tmem_cols = (
-            self.cta_tile_shape_mnk[1] * self.num_acc_stage
-            if not self.overlapping_accum
-            else self.cta_tile_shape_mnk[1] * 2 - self.num_sf_tmem_cols
+            self.cta_tile_shape_mnk[1] * 2 - self.num_sf_tmem_cols
         )
         self.iter_acc_early_release_in_epilogue = (
             self.num_sf_tmem_cols // self.epi_tile_n
@@ -848,24 +846,19 @@ class Fc2AStationaryKernel:
         tCrA = tiled_mma.make_fragment_A(sA)
         tCrB = tiled_mma.make_fragment_B(sB)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
-        if cutlass.const_expr(self.overlapping_accum):
-            tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 2))
-            tCtAcc_fake = cute.make_tensor(
-                tCtAcc_fake.iterator,
-                cute.make_layout(
-                    tCtAcc_fake.shape,
-                    stride=(
-                        tCtAcc_fake.stride[0],
-                        tCtAcc_fake.stride[1],
-                        tCtAcc_fake.stride[2],
-                        (256 - self.num_sf_tmem_cols) * tCtAcc_fake.stride[0][1],
-                    ),
+        tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 2))
+        tCtAcc_fake = cute.make_tensor(
+            tCtAcc_fake.iterator,
+            cute.make_layout(
+                tCtAcc_fake.shape,
+                stride=(
+                    tCtAcc_fake.stride[0],
+                    tCtAcc_fake.stride[1],
+                    tCtAcc_fake.stride[2],
+                    (256 - self.num_sf_tmem_cols) * tCtAcc_fake.stride[0][1],
                 ),
-            )
-        else:
-            tCtAcc_fake = tiled_mma.make_fragment_C(
-                cute.append(acc_shape, self.num_acc_stage)
-            )
+            ),
+        )
         gC_mnl = cute.local_tile(
             out, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None)
         )
@@ -1105,10 +1098,7 @@ class Fc2AStationaryKernel:
                 if a_new:
                     a_base = a_next
                     a_next = a_next + self.k_tiles
-                if cutlass.const_expr(self.overlapping_accum):
-                    acc_stage_index = acc_producer_state.phase ^ 1
-                else:
-                    acc_stage_index = acc_producer_state.index
+                acc_stage_index = acc_producer_state.phase ^ 1
                 tCtAcc = tCtAcc_base[(None, None, None, acc_stage_index)]
                 if is_leader_cta:
                     acc_pipeline.producer_acquire(acc_producer_state)
@@ -1273,15 +1263,12 @@ class Fc2AStationaryKernel:
                 meta_pipeline.consumer_wait(meta_consumer_state)
                 meta_scale = sMetaScale[(epi_tidx, meta_consumer_state.index)]
 
-                if cutlass.const_expr(self.overlapping_accum):
-                    acc_stage_index = acc_consumer_state.phase
-                    reverse_subtile = (
-                        cutlass.Boolean(True)
-                        if acc_stage_index == 0
-                        else cutlass.Boolean(False)
-                    )
-                else:
-                    acc_stage_index = acc_consumer_state.index
+                acc_stage_index = acc_consumer_state.phase
+                reverse_subtile = (
+                    cutlass.Boolean(True)
+                    if acc_stage_index == 0
+                    else cutlass.Boolean(False)
+                )
                 tTR_tAcc = tTR_tAcc_base[
                     (None, None, None, None, None, acc_stage_index)
                 ]
@@ -1291,16 +1278,14 @@ class Fc2AStationaryKernel:
                 half_cnt = subtile_cnt // 2
                 for subtile_idx in cutlass.range(subtile_cnt):
                     real_subtile_idx = subtile_idx
-                    if cutlass.const_expr(self.overlapping_accum):
-                        if reverse_subtile:
-                            real_subtile_idx = subtile_cnt - 1 - subtile_idx
+                    if reverse_subtile:
+                        real_subtile_idx = subtile_cnt - 1 - subtile_idx
                     tTR_tAcc_mn = tTR_tAcc[(None, None, None, real_subtile_idx)]
                     cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
-                    if cutlass.const_expr(self.overlapping_accum):
-                        if subtile_idx == self.iter_acc_early_release_in_epilogue:
-                            cute.arch.fence_view_async_tmem_load()
-                            acc_pipeline.consumer_release(acc_consumer_state)
-                            acc_consumer_state.advance()
+                    if subtile_idx == self.iter_acc_early_release_in_epilogue:
+                        cute.arch.fence_view_async_tmem_load()
+                        acc_pipeline.consumer_release(acc_consumer_state)
+                        acc_consumer_state.advance()
                     acc_vec = tTR_rAcc.load()
                     tRS_rC.store((meta_scale * acc_vec).to(self.out_dtype))
                     # red_warps: the halves fill the two column halves of sC in
@@ -1337,10 +1322,6 @@ class Fc2AStationaryKernel:
                                 sRedInfo[(3, slot)] = meta_consumer_state.index
                             ptx.mbar_expect_tx(red_mbar + slot * 8, 0)
                 if cutlass.const_expr(self.red_warp):
-                    if cutlass.const_expr(not self.overlapping_accum):
-                        cute.arch.fence_view_async_tmem_load()
-                        acc_pipeline.consumer_release(acc_consumer_state)
-                        acc_consumer_state.advance()
                     meta_consumer_state.advance()
                     epi_cnt += 1
                 else:
@@ -1348,10 +1329,6 @@ class Fc2AStationaryKernel:
                     is_partial_tile = (
                         tile_info[4] < tile_m_start + self.cta_tile_shape_mnk[0]
                     )
-                    if cutlass.const_expr(not self.overlapping_accum):
-                        cute.arch.fence_view_async_tmem_load()
-                        acc_pipeline.consumer_release(acc_consumer_state)
-                        acc_consumer_state.advance()
                     if is_partial_tile:
                         self.epilog_sync_barrier.arrive_and_wait()
 
@@ -1571,7 +1548,7 @@ class Fc2AStationaryKernel:
         k: int,
         k_blocks: int,
     ) -> bool:
-        if mma_tiler_mn[0] not in (128, 256) or mma_tiler_mn[1] not in (128, 256):
+        if mma_tiler_mn[0] not in (128, 256) or mma_tiler_mn[1] != 256:
             return False
         if mma_tiler_mn[0] // cluster_shape_mn[0] != 128:
             return False

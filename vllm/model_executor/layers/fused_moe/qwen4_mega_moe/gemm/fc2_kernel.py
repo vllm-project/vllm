@@ -136,7 +136,7 @@ Constraints:
 * Supported input data types: mxf8, mxf4, nvf4
   see detailed valid dtype combinations in below Sm100BlockScaledPersistentDenseGemmKernel class documentation
 * Mma tiler M must be 128 or 256(use_2cta_instrs)
-* Mma tiler N must be 64/128/192/256
+* Mma tiler N must be 256
 * Cluster shape M/N must be positive and power of 2, total cluster size <= 16
 * Cluster shape M must be multiple of 2 if Mma tiler M is 256(use_2cta_instrs)
 * The contiguous dimension of A/B/C tensors must be at least 16 bytes aligned,
@@ -195,7 +195,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
     :note: Constraints:
         - MMA tiler M must be 128 or 256 (use_2cta_instrs)
-        - MMA tiler N must be 64/128/192/256
+        - MMA tiler N must be 256
         - Problem N must be divisible by both 128 (the scale-factor layout
           atom) and the MMA N tile (the finalize epilogue currently has no
           partial-N bulk-reduce path)
@@ -481,9 +481,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             ),
         )
 
-        # Overlap and double buffer accumulator when num_acc_stage == 1 for cta_tile_n = 256 case
-        self.overlapping_accum = self.num_acc_stage == 1
-
         sf_atom_mn = 32
 
         self.num_sfa_tmem_cols = (
@@ -493,12 +490,13 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.cta_tile_shape_mnk_sfb[1] // sf_atom_mn
         ) * mma_inst_tile_k
         self.num_sf_tmem_cols = self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
+        # The N-tile 256 accumulator is double buffered, the two buffers
+        # overlapping where the scale factors leave no room.
         self.num_accumulator_tmem_cols = (
-            self.cta_tile_shape_mnk[1] * self.num_acc_stage
-            if not self.overlapping_accum
-            else self.cta_tile_shape_mnk[1] * 2 - self.num_sf_tmem_cols
+            self.cta_tile_shape_mnk[1] * 2 - self.num_sf_tmem_cols
         )
 
+        # The epilogue releases the accumulator once past the overlap.
         self.iter_acc_early_release_in_epilogue = (
             self.num_sf_tmem_cols // self.epi_tile_n
         )
@@ -668,27 +666,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.cluster_layout_sfb_vmnk.shape,
             internal_type=cutlass.Int16,
         )
-
-        if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 192):
-            x = tma_tensor_sfb.stride[0][1]
-            y = cute.ceil_div(tma_tensor_sfb.shape[0][1], 4)
-
-            new_shape = (
-                (tma_tensor_sfb.shape[0][0], ((2, 2), y)),
-                tma_tensor_sfb.shape[1],
-                tma_tensor_sfb.shape[2],
-            )
-            # Use right multiplication for ScaledBasis (3 * x instead of x * 3)
-            x_times_3 = 3 * x
-            new_stride = (
-                (tma_tensor_sfb.stride[0][0], ((x, x), x_times_3)),
-                tma_tensor_sfb.stride[1],
-                tma_tensor_sfb.stride[2],
-            )
-            tma_tensor_sfb_new_layout = cute.make_layout(new_shape, stride=new_stride)
-            tma_tensor_sfb = cute.make_tensor(
-                tma_tensor_sfb.iterator, tma_tensor_sfb_new_layout
-            )
 
         a_copy_size = cute.size_in_bytes(self.a_dtype, a_smem_layout)
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
@@ -1225,29 +1202,20 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # (MMA, MMA_M, MMA_N)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
 
-        if cutlass.const_expr(self.overlapping_accum):
-            num_acc_stage_overlapped = 2
-            tCtAcc_fake = tiled_mma.make_fragment_C(
-                cute.append(acc_shape, num_acc_stage_overlapped)
-            )
-            # (MMA, MMA_M, MMA_N, STAGE)
-            tCtAcc_fake = cute.make_tensor(
-                tCtAcc_fake.iterator,
-                cute.make_layout(
-                    tCtAcc_fake.shape,
-                    stride=(
-                        tCtAcc_fake.stride[0],
-                        tCtAcc_fake.stride[1],
-                        tCtAcc_fake.stride[2],
-                        (256 - self.num_sf_tmem_cols) * tCtAcc_fake.stride[0][1],
-                    ),
+        # (MMA, MMA_M, MMA_N, STAGE): two overlapping buffers
+        tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 2))
+        tCtAcc_fake = cute.make_tensor(
+            tCtAcc_fake.iterator,
+            cute.make_layout(
+                tCtAcc_fake.shape,
+                stride=(
+                    tCtAcc_fake.stride[0],
+                    tCtAcc_fake.stride[1],
+                    tCtAcc_fake.stride[2],
+                    (256 - self.num_sf_tmem_cols) * tCtAcc_fake.stride[0][1],
                 ),
-            )
-        else:
-            # (MMA, MMA_M, MMA_N, STAGE)
-            tCtAcc_fake = tiled_mma.make_fragment_C(
-                cute.append(acc_shape, self.num_acc_stage)
-            )
+            ),
+        )
 
         gC_mnl = cute.local_tile(
             out, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None)
@@ -1501,9 +1469,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tAgSFA_slice = tAgSFA[(None, mma_tile_coord_mnl[0], None, 0)]
 
                 slice_n = mma_tile_coord_mnl[1]
-                if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
-                    slice_n = mma_tile_coord_mnl[1] // 2
-
                 # ((atom_v, rest_v), RestK)
                 tBgSFB_slice = tBgSFB[(None, slice_n, None, mma_tile_coord_mnl[2])]
 
@@ -1693,48 +1658,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         ab_consumer_state
                     )
 
-                mma_tile_coord_mnl = (
-                    tile_info[0] // cute.size(tiled_mma.thr_id.shape),
-                    tile_info[1],
-                    tile_info[2],
-                )
-
-                # Get accumulator stage index
-                if cutlass.const_expr(self.overlapping_accum):
-                    acc_stage_index = acc_producer_state.phase ^ 1
-                else:
-                    acc_stage_index = acc_producer_state.index
+                # Accumulator stage index of the overlapped buffers
+                acc_stage_index = acc_producer_state.phase ^ 1
 
                 tCtAcc = tCtAcc_base[(None, None, None, acc_stage_index)]
-
-                tCtSFB_mma = tCtSFB
-                if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 192):
-                    # If this is an ODD tile, shift the TMEM start address for cta_tile_shape_n=192 case by two words
-                    # (ignores first 64 columns of SFB)
-                    offset = (
-                        cutlass.Int32(2)
-                        if mma_tile_coord_mnl[1] % 2 == 1
-                        else cutlass.Int32(0)
-                    )
-                    shifted_ptr = cute.recast_ptr(
-                        acc_tmem_ptr
-                        + self.num_accumulator_tmem_cols
-                        + self.num_sfa_tmem_cols
-                        + offset,
-                        dtype=self.sf_dtype,
-                    )
-                    tCtSFB_mma = cute.make_tensor(shifted_ptr, tCtSFB_layout)
-                elif cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
-                    # Move in increments of 64 columns of SFB
-                    offset = cutlass.Int32((mma_tile_coord_mnl[1] % 2) * 2)
-                    shifted_ptr = cute.recast_ptr(
-                        acc_tmem_ptr
-                        + self.num_accumulator_tmem_cols
-                        + self.num_sfa_tmem_cols
-                        + offset,
-                        dtype=self.sf_dtype,
-                    )
-                    tCtSFB_mma = cute.make_tensor(shifted_ptr, tCtSFB_layout)
                 #
                 # Wait for accumulator buffer empty
                 #
@@ -1795,7 +1722,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                             )
                             tiled_mma.set(
                                 tcgen05.Field.SFB,
-                                tCtSFB_mma[sf_kblock_coord].iterator,
+                                tCtSFB[sf_kblock_coord].iterator,
                             )
 
                             cute.gemm(
@@ -1999,16 +1926,13 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 token_idx = sMetaTokenIdx[(epi_tidx, meta_consumer_state.index)]
                 meta_scale = sMetaScale[(epi_tidx, meta_consumer_state.index)]
 
-                # Get accumulator stage index
-                if cutlass.const_expr(self.overlapping_accum):
-                    acc_stage_index = acc_consumer_state.phase
-                    reverse_subtile = (
-                        cutlass.Boolean(True)
-                        if acc_stage_index == 0
-                        else cutlass.Boolean(False)
-                    )
-                else:
-                    acc_stage_index = acc_consumer_state.index
+                # Accumulator stage index of the overlapped buffers
+                acc_stage_index = acc_consumer_state.phase
+                reverse_subtile = (
+                    cutlass.Boolean(True)
+                    if acc_stage_index == 0
+                    else cutlass.Boolean(False)
+                )
 
                 # Set tensor memory buffer for current tile
                 # (T2R, T2R_M, T2R_N, EPI_M, EPI_M)
@@ -2030,9 +1954,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
                 for subtile_idx in cutlass.range(subtile_cnt):
                     real_subtile_idx = subtile_idx
-                    if cutlass.const_expr(self.overlapping_accum):
-                        if reverse_subtile:
-                            real_subtile_idx = subtile_cnt - 1 - subtile_idx
+                    if reverse_subtile:
+                        real_subtile_idx = subtile_cnt - 1 - subtile_idx
                     #
                     # Load accumulator from tensor memory buffer to register
                     #
@@ -2041,14 +1964,13 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
 
                     #
-                    # Async arrive accumulator buffer empty earlier when overlapping_accum is enabled
+                    # Async arrive accumulator buffer empty once past the overlap
                     #
-                    if cutlass.const_expr(self.overlapping_accum):
-                        if subtile_idx == self.iter_acc_early_release_in_epilogue:
-                            # Fence for TMEM load
-                            cute.arch.fence_view_async_tmem_load()
-                            acc_pipeline.consumer_release(acc_consumer_state)
-                            acc_consumer_state.advance()
+                    if subtile_idx == self.iter_acc_early_release_in_epilogue:
+                        # Fence for TMEM load
+                        cute.arch.fence_view_async_tmem_load()
+                        acc_pipeline.consumer_release(acc_consumer_state)
+                        acc_consumer_state.advance()
 
                     # Get vectorized accumulator and apply the combined finalize scale
                     acc_vec = tTR_rAcc.load()
@@ -2070,13 +1992,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 is_partial_tile = (
                     tile_info[4] < tile_m_start + self.cta_tile_shape_mnk[0]
                 )
-                #
-                # Async arrive accumulator buffer empty
-                #
-                if cutlass.const_expr(not self.overlapping_accum):
-                    cute.arch.fence_view_async_tmem_load()
-                    acc_pipeline.consumer_release(acc_consumer_state)
-                    acc_consumer_state.advance()
 
                 if is_partial_tile:
                     self.epilog_sync_barrier.arrive_and_wait()
@@ -2327,7 +2242,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         :rtype: tuple[int, int, int]
         """
         # Default ACC stages
-        num_acc_stage = 1 if mma_tiler_mnk[1] == 256 else 2
+        # One ACC stage: the N-tile 256 accumulator buffers overlap
+        num_acc_stage = 1
 
         # Default C stages
         num_c_stage = 1
@@ -2581,8 +2497,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # Skip invalid mma tile shape
         if mma_tiler_mn[0] not in (128, 256):
             is_valid = False
-        # Skip invalid mma tile n
-        if mma_tiler_mn[1] not in (64, 128, 192, 256):
+        # Only the N-tile 256 (overlapped accumulator) is built
+        if mma_tiler_mn[1] != 256:
             is_valid = False
 
         # Skip illegal cluster shape

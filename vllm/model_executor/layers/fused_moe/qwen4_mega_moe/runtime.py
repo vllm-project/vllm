@@ -31,16 +31,6 @@ from .layout import (
     SymmLayout,
 )
 
-
-@dataclass(frozen=True)
-class GemmTactic:
-    fc1_tile_n: int = 256
-    fc1_cluster_n: int = 1
-    fc2_tile_n: int = 256
-    fc2_cluster_n: int = 2
-    fc2_k_blocks: int = 4
-
-
 _OFF = 1 << 30
 
 # One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) replaces FC1
@@ -51,8 +41,8 @@ _OFF = 1 << 30
 # on DEP4.
 _TC_MAX = {2: 384, 4: 176, 8: 96}[NUM_RANKS]
 
-# Above TcGemm the FC1 N-tile 256 wins on every EP: it reads A half as often.
-_FC1_N128_MAX = _TC_MAX
+# Above TcGemm the N-tile 256 wins on every EP: FC1 reads A half as often.
+_TILE_N = 256
 
 # The A-stationary FC2 pays only in these ranges; on DEP4 from 3584 on it
 # loses whatever its reduce warps.
@@ -62,13 +52,6 @@ _FC2_ASTAT = {2: (1280, 14336), 4: (2560, 3072), 8: (12288, _OFF)}[NUM_RANKS]
 # sizes the non-streaming path (tile pairs, exact FC1 prefetch)
 # wins.
 _STREAM_MIN = {2: _OFF, 4: 7168, 8: 5120}[NUM_RANKS]
-
-# Best FlashInfer cute_dsl tactics (upper bound on tokens per rank -> tactic).
-GEMM_TACTICS: tuple[tuple[int, GemmTactic], ...] = (
-    (20, GemmTactic(128, 1, 128, 2)),
-    (_FC1_N128_MAX, GemmTactic(128, 1, 256, 2, 2)),
-    (_OFF, GemmTactic(256, 1, 256, 2, 2)),
-)
 
 # Kernel variant switch points in tokens per rank; the Q4MOE_* environment
 # variables of the same names override them.
@@ -121,13 +104,6 @@ FC1_SFA_WARP_RECV_TOKENS = 7168
 
 def _switch_point(name: str) -> int:
     return int(os.environ.get(f"Q4MOE_{name}", _SWITCH_POINTS[name]))
-
-
-def gemm_tactic(num_tokens: int) -> GemmTactic:
-    for bound, tac in GEMM_TACTICS:
-        if num_tokens <= bound:
-            return tac
-    return GEMM_TACTICS[-1][1]
 
 
 @dataclass
@@ -279,8 +255,8 @@ class Qwen4MegaMoEWorkspace:
         # own grid dependency wait instead of after the exchange.
         self.early_trigger_min_tokens = _switch_point("EARLY_TRIGGER_MIN")
         self.early_trigger_max_tokens = _switch_point("EARLY_TRIGGER_MAX")
-        # From this many tokens (FC1 N-tile 256), FC1's epilogue frees the
-        # overlapped accumulator after the first subtile pair it reads.
+        # From this many tokens, FC1's epilogue frees the overlapped
+        # accumulator after the first subtile pair it reads.
         self.fc1_early_acc_min_tokens = _switch_point("FC1_EARLY_ACC_MIN")
         # From this many tokens (without the streaming dispatch), FC1 runs on
         # (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
@@ -311,10 +287,10 @@ class Qwen4MegaMoEWorkspace:
         # DispatchSort writes the tile tables before it scans the routing (no
         # grid barrier). Outside the early-trigger window and the streaming
         # dispatch FC1's first-tile prefetch waits for them and takes the real
-        # experts instead of guessing: fc1_exact_tiles 128-column tiles' worth
-        # of weights per CTA. Up to dispatch_pdl_max_tokens the 148-CTA
-        # DispatchSort also uses PDL, so that prefetch overlaps its sort too.
-        self.fc1_exact_tiles = 2
+        # experts instead of guessing: the weights of fc1_exact_tiles tiles per
+        # CTA. Up to dispatch_pdl_max_tokens the 148-CTA DispatchSort also
+        # uses PDL, so that prefetch overlaps its sort too.
+        self.fc1_exact_tiles = 1
         self.dispatch_pdl_max_tokens = _switch_point("DISPATCH_PDL_MAX")
         # Up to this many tokens one TcGemm launch replaces FC1 and FC2 (no
         # direct writes); up to tc_own_max_tokens (where DispatchSort does not
@@ -363,9 +339,9 @@ class Qwen4MegaMoEWorkspace:
         self.buf = None
 
     def warmup_hints(self) -> list[int]:
-        """One token-count hint per distinct (GEMM tactic, kernel variant)."""
-        bounds = {b for b, _ in GEMM_TACTICS}
-        bounds |= {
+        """One token-count hint per distinct kernel variant."""
+        bounds = {
+            self.cap,
             self.tiny_sort_tokens,
             self.small_combine_tokens,
             self.combine_dyn_min_tokens,
@@ -484,22 +460,21 @@ class Qwen4MegaMoEWorkspace:
             )
         return self._dispatch_fns[kd], self._combine_fns[kc]
 
-    def _pusher(self, hint: int, stream_group: int, tac: GemmTactic):
+    def _pusher(self, hint: int, stream_group: int):
         from .comm import DispatchPush
 
         big = self.push_big_min_tokens and hint >= self.push_big_min_tokens
         ctas = self.push_ctas_big if big else self.push_ctas
-        # the push stages its rows in FC1's B stages, smaller with N-tile 128
-        warps = self.push_warps if tac.fc1_tile_n == 256 else min(self.push_warps, 8)
-        key = (ctas, stream_group, warps)
+        key = (ctas, stream_group)
         if key not in self._pushers:
-            self._pushers[key] = DispatchPush(self.cap, ctas, stream_group, warps)
+            self._pushers[key] = DispatchPush(
+                self.cap, ctas, stream_group, self.push_warps
+            )
         return self._pushers[key]
 
     def _fc1(
         self,
         w: Qwen4MegaMoEWeights,
-        tac: GemmTactic,
         stream_group: int = 0,
         pusher=None,
         evict_first: bool = False,
@@ -534,8 +509,8 @@ class Qwen4MegaMoEWorkspace:
             out_scale=self.inter_sf,
             global_scale=w.a2_gscale,
             topk=SLOTS,
-            mma_tiler_mn=(TILE_M, tac.fc1_tile_n),
-            cluster_shape_mn=(2, 1) if pair else (1, tac.fc1_cluster_n),
+            mma_tiler_mn=(TILE_M, _TILE_N),
+            cluster_shape_mn=(2, 1) if pair else (1, 1),
             stream_group=stream_group,
             stream_wait=wait,
             pusher=pusher,
@@ -562,7 +537,6 @@ class Qwen4MegaMoEWorkspace:
     def _fc2(
         self,
         w: Qwen4MegaMoEWeights,
-        tac: GemmTactic,
         direct: bool,
         evict_first: bool = False,
         prefetch_b: bool = False,
@@ -583,9 +557,9 @@ class Qwen4MegaMoEWorkspace:
             permuted_idx_to_expanded_idx=self.perm,
             token_final_scales=self.recv_w,
             out=self.acc,
-            mma_tiler_mn=(TILE_M, tac.fc2_tile_n),
-            cluster_shape_mn=(1, tac.fc2_cluster_n),
-            k_blocks=tac.fc2_k_blocks,
+            mma_tiler_mn=(TILE_M, _TILE_N),
+            cluster_shape_mn=(1, 2),
+            k_blocks=2,
             direct_write_home_rank=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
                 if direct
@@ -680,7 +654,6 @@ class Qwen4MegaMoEWorkspace:
         topk_weights = topk_weights.float().contiguous()
         hs = hidden_states.contiguous()
         hint = num_tokens_hint if num_tokens_hint is not None else m
-        tac = gemm_tactic(hint)
         mode_d = (
             2
             if hint <= self.tiny_sort_tokens
@@ -738,26 +711,24 @@ class Qwen4MegaMoEWorkspace:
         exact = sg == 0 and not early and pdl and hint >= self.fc1_prefetch_min_tokens
         fc1_pf = 0
         if exact:
-            fc1_pf = max(self.fc1_exact_tiles * 128 // tac.fc1_tile_n, 1)
+            fc1_pf = self.fc1_exact_tiles
         elif mode_d > 0 and (
             self.fc1_prefetch_min_tokens <= hint <= self.fc1_prefetch_max_tokens
         ):
             fc1_pf = self.fc1_prefetch_tiles
         self._fc1(
             w,
-            tac,
             sg,
-            self._pusher(hint, sg, tac) if sg else None,
+            self._pusher(hint, sg) if sg else None,
             ef,
             fc1_pf,
-            tac.fc1_tile_n == 256 and hint >= self.fc1_early_acc_min_tokens,
+            hint >= self.fc1_early_acc_min_tokens,
             pair,
             hint >= self.fc1_sfa_warp_min_tokens,
             exact,
         )
         self._fc2(
             w,
-            tac,
             direct,
             ef,
             hint <= self.fc2_prefetch_max_tokens,

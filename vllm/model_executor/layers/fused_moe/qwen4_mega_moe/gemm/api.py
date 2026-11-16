@@ -7,7 +7,7 @@
 ``blockscaled_contiguous_grouped_gemm_finalize_fusion`` on the path used by
 qwen4_mega_moe: NVFP4 A/B with E4M3 block scales (vector 16), SwiGLU and NVFP4
 output for FC1, fused router-scale + bf16 scatter-reduce for FC2. Outputs are
-caller-allocated. Kernels compile on first use of a tactic and launch on the
+caller-allocated. Kernels compile on first use of a variant and launch on the
 current torch stream, so calls are CUDA-graph capturable after warmup.
 """
 
@@ -184,9 +184,9 @@ def fc1(
             each B stage by TMA multicast. The tiles past the last one of a
             cluster write rows that no one reads (``permuted_m`` a multiple
             of ``128 * mcast_tiles``).
-        early_acc_release: With N-tile 256 the epilogue frees the overlapped
-            accumulator after the first subtile pair it reads (on every
-            other tile that is earlier than after column pair 0).
+        early_acc_release: The epilogue frees the overlapped accumulator
+            after the first subtile pair it reads (on every other tile that
+            is earlier than after column pair 0).
         prefetch_tables: ``(flag, epoch)`` addresses: ``prefetch_first_tiles``
             first waits until the int32 flag reaches the epoch word + 1 (the
             preceding kernel stores it once the tile lists are complete) and
