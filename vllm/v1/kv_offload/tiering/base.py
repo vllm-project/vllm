@@ -5,8 +5,8 @@
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
@@ -269,6 +269,14 @@ class ParentManager(ABC):
         connector to refresh the lookup.
         """
 
+    def key_snapshot(self) -> Callable[[], list[OffloadKey]]:
+        """The primary tier's keys for a peer importing them; pins nothing.
+
+        Only the copy runs under the manager lock; the returned call orders
+        the keys, MRU first, and may run on another thread.
+        """
+        raise NotImplementedError("this tier cannot list its keys")
+
 
 class SecondaryTierManager(ABC):
     """Abstract interface for managing a single non-primary offloading tier.
@@ -326,6 +334,9 @@ class SecondaryTierManager(ABC):
     # instance built without __init__ (a stub, a test double) readable as
     # readwrite instead of raising; __init__ overrides it from config.
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
+
+    # Whether a peer's cache can be bulk-imported over this tier.
+    supports_peer_import: ClassVar[bool] = False
 
     def __init__(
         self,
