@@ -191,20 +191,30 @@ impl ErgoChatRenderer {
             ctx.default_chat_template_kwargs,
         )?))
     }
+
+    fn reasoning(&self, request: &ChatRequest) -> Result<ReasoningControl> {
+        // Ergo reasons unless the request turns `thinking` off; it has no effort levels.
+        Ok(
+            ReasoningControl::resolve(request, &self.default_template_kwargs)?
+                .fallback(ReasoningControl::Enabled { effort: None }),
+        )
+    }
 }
 
 impl ChatRenderer for ErgoChatRenderer {
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
         request.validate()?;
-        // Ergo reasons unless the request turns `thinking` off; it has no effort levels.
-        let reasoning = ReasoningControl::resolve(request, &self.default_template_kwargs)?
-            .fallback(ReasoningControl::Enabled { effort: None });
+        let reasoning = self.reasoning(request)?;
         let token_ids = self.encode_messages(request, reasoning.is_enabled())?;
         Ok(RenderedPrompt {
             prompt: Prompt::TokenIds(token_ids),
             media_order: None,
             effective_template_kwargs: reasoning.template_kwargs(request),
         })
+    }
+
+    fn template_kwargs(&self, request: &ChatRequest) -> Result<HashMap<String, Value>> {
+        Ok(self.reasoning(request)?.template_kwargs(request))
     }
 }
 

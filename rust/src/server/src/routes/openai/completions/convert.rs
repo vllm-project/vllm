@@ -408,6 +408,13 @@ mod tests {
     }
 
     impl ChatRenderer for TestTextBackend {
+        fn template_kwargs(
+            &self,
+            request: &ChatRequest,
+        ) -> vllm_chat::Result<std::collections::HashMap<String, serde_json::Value>> {
+            Ok(request.chat_options.template_kwargs.clone())
+        }
+
         fn render(&self, _request: &ChatRequest) -> vllm_chat::Result<RenderedPrompt> {
             unreachable!("completions do not render chat requests")
         }

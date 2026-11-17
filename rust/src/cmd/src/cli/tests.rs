@@ -363,6 +363,8 @@ fn serve_args_forward_python_flags_with_separator() {
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
+                        enable_prompt_token_ids: false,
+                        has_prompt_id_reuse_connector: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
                         mm_processor_cache_gb: 4.0,
@@ -1183,6 +1185,113 @@ fn serve_args_tool_strict_level_requires_xgrammar() {
         format!("{error:#}").contains("requires the xgrammar structured outputs backend"),
         "{error:#}"
     );
+}
+
+/// Forwarded chat prompt ids are trusted with `--enable-prompt-token-ids` or a
+/// non-offload KV transfer connector, whose config `serve` forwards to Python.
+#[test]
+fn serve_args_trust_forwarded_prompt_token_ids() {
+    let trusted = |extra: &[&str]| {
+        let cli = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].iter().chain(extra))
+            .unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve args");
+        };
+        args.to_server_config().api_server_options.trust_forwarded_prompt_token_ids
+    };
+
+    assert!(!trusted(&[]));
+    assert!(trusted(&["--enable-prompt-token-ids"]));
+    assert!(trusted(&[
+        "--kv-transfer-config",
+        r#"{"kv_connector":"NixlConnector","kv_role":"kv_both"}"#,
+    ]));
+    assert!(trusted(&[
+        r#"--kv-transfer-config={"kv_connector":"NixlConnector"}"#
+    ]));
+    assert!(trusted(&[
+        "--kv_transfer_config.kv_connector",
+        "NixlConnector",
+        "--kv-transfer-config.kv_role=kv_both",
+    ]));
+    assert!(!trusted(&["--kv-transfer-config.kv_role", "kv_both"]));
+    assert!(!trusted(&[
+        "--kv-transfer-config.kv_connector",
+        "OffloadingConnector",
+    ]));
+    // Dotted fields replace a whole-JSON value, as in Python.
+    assert!(!trusted(&[
+        "--kv-transfer-config",
+        r#"{"kv_connector":"NixlConnector"}"#,
+        "--kv-transfer-config.kv_connector",
+        "LMCacheMPConnector",
+    ]));
+    assert!(!trusted(&[
+        "--kv-transfer-configs",
+        r#"{"kv_connector":"NixlConnector"}"#
+    ]));
+}
+
+/// The Python bootstrap forwards `--enable-prompt-token-ids` and the KV
+/// transfer config itself in `--args-json`. Offload-only connectors don't
+/// imply a prefill stage, so they don't trust forwarded ids.
+#[test]
+fn frontend_config_trusts_forwarded_prompt_token_ids_from_args_json() {
+    let trusted = |args_json: &str| {
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--listen-fd",
+            "3",
+            "--input-listener-fd",
+            "999999",
+            "--output-listener-fd",
+            "999998",
+            "--args-json",
+            args_json,
+        ])
+        .unwrap();
+        let Command::Frontend(args) = cli.command else {
+            panic!("expected frontend args");
+        };
+        args.into_config()
+            .unwrap()
+            .server
+            .api_server_options
+            .trust_forwarded_prompt_token_ids
+    };
+
+    assert!(!trusted(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#));
+    assert!(!trusted(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","kv_transfer_config":null}"#
+    ));
+    assert!(trusted(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_prompt_token_ids":true}"#
+    ));
+    assert!(trusted(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","kv_transfer_config":{"kv_connector":"NixlConnector","kv_role":"kv_both"}}"#
+    ));
+    for connector in [
+        "HiSparseConnector",
+        "LMCacheMPConnector",
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+    ] {
+        assert!(!trusted(&format!(
+            r#"{{"model_tag":"Qwen/Qwen3-0.6B","kv_transfer_config":{{"kv_connector":"{connector}"}}}}"#
+        )));
+    }
+    let multi_connector = |children: &str| {
+        format!(
+            r#"{{"model_tag":"Qwen/Qwen3-0.6B","kv_transfer_config":{{"kv_connector":"MultiConnector","kv_connector_extra_config":{{"connectors":[{children}]}}}}}}"#
+        )
+    };
+    assert!(!trusted(&multi_connector(
+        r#"{"kv_connector":"OffloadingConnector"}"#
+    )));
+    assert!(trusted(&multi_connector(
+        r#"{"kv_connector":"OffloadingConnector"},{"kv_connector":"NixlConnector"}"#
+    )));
 }
 
 #[test]
@@ -3231,15 +3340,6 @@ fn frontend_args_json_rejects_unsupported_fields() {
     );
 }
 
-#[test]
-fn frontend_args_json_marks_prompt_token_ids_unsupported() {
-    expect!["--enable-prompt-token-ids: argument is not implemented in Rust frontend yet"]
-        .assert_eq(
-            &read_args_json(r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_prompt_token_ids":true}"#)
-                .unwrap_err(),
-        );
-}
-
 /// Python args that have no meaningful Rust equivalent are accepted on both the
 /// `vllm-rs serve` and the `--args-json` paths.
 #[test]
@@ -4266,6 +4366,8 @@ fn serve_args_accept_handshake_aliases() {
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
+                        enable_prompt_token_ids: false,
+                        has_prompt_id_reuse_connector: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
                         mm_processor_cache_gb: 4.0,
@@ -4620,6 +4722,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     request_body_log_level: Some(
                         Debug,
                     ),
+                    trust_forwarded_prompt_token_ids: false,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -4782,6 +4885,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     request_body_log_level: Some(
                         Debug,
                     ),
+                    trust_forwarded_prompt_token_ids: false,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -5050,6 +5154,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     request_body_log_level: Some(
                         Debug,
                     ),
+                    trust_forwarded_prompt_token_ids: false,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
