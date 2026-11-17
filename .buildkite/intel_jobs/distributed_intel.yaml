@@ -51,8 +51,10 @@ steps:
   - tests/distributed/
   - tests/v1/shutdown
   - tests/v1/worker/test_worker_memory_snapshot.py
+  - tests/test_engine_wait_devices.py
   commands:
     - pytest -v -s tests/v1/shutdown -k "not (test_llm_model_error and 2-True) and not (test_async_llm_startup_error and -2)"
+    - pytest -v -s tests/test_engine_wait_devices.py
   retry:
     automatic:
       - exit_status: 1
