@@ -793,7 +793,11 @@ def test_exchange_two_ranks(harness, mailboxes, rows, codec):
 # --------------------------------------------------------------------------
 
 
-def _gdn_kernel(rows, out=True):
+def _gdn_kernel(rows, out=True, conv_stride=None, ssm_stride=None):
+    """The GDN test launch. `conv_stride` and `ssm_stride` are the elements
+    between two state slots (default: dense slots). vLLM pads the Mamba
+    page to the attention page with prefix caching, so the slots of a real
+    cache are further apart than a slot's size."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int64
@@ -830,7 +834,11 @@ def _gdn_kernel(rows, out=True):
         red: fx.Array[fx.Float32, gdn.recur_lds_words(), 16]
         word: fx.Array[fx.Int32, 4, 16]
 
-    @flyc.kernel(name=f"t_gdn_{rows}_{int(out)}", known_block_size=[THREADS, 1, 1])
+    conv_stride = conv_stride or 3 * CONV_DIM
+    ssm_stride = ssm_stride or NV * 128 * 128
+    name = f"t_gdn_{rows}_{int(out)}_{conv_stride}_{ssm_stride}"
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kern(
         x: Int64,
         wq: Int64,
@@ -881,8 +889,8 @@ def _gdn_kernel(rows, out=True):
             st_idx=st_idx,
             conv_state=conv_state,
             ssm=ssm,
-            conv_stride=fx.Int64(3 * CONV_DIM),
-            ssm_stride=fx.Int64(NV * 128 * 128),
+            conv_stride=fx.Int64(conv_stride),
+            ssm_stride=fx.Int64(ssm_stride),
         )
         # at the resident widths each GEMM's first weights are issued ahead,
         # the out_proj's inside the barrier before it, and the recurrence
@@ -1108,6 +1116,197 @@ def _check_gated_delta_net(harness, rows, pads, out):
         assert core[p].abs().max().item() == 0
     if out:
         assert rel(harness.exchange_y(rows, 0), y_r) < GDN_OUT_RTOL
+
+
+def _gdn_weights(gen):
+    """Random GDN weights of one TP2 rank: (kernel tensors by name, the
+    reference's dequantized weights)."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
+        BA,
+        CONV_DIM,
+        HIDDEN,
+        NV,
+        QKVZ,
+        VALUE_DIM,
+    )
+
+    wq_data, wq_scale, wq = mxfp4(QKVZ, HIDDEN, gen, 115, 121)
+    wba = (torch.randn(BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
+    wconv = (torch.randn(CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
+    a_log = torch.randn(NV, generator=gen) * 0.5
+    dt_bias = (torch.randn(NV, generator=gen) * 0.5).to(torch.bfloat16)
+    normw = (1 + torch.randn(128, generator=gen) * 0.1).to(torch.bfloat16)
+    wo_data, wo_scale, wo = mxfp4(HIDDEN, VALUE_DIM, gen, 116, 121)
+    dev = dict(
+        wq_data=wq_data,
+        wq_scale=wq_scale.T.contiguous(),
+        wba=wba,
+        wconv=wconv,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        normw=normw,
+        wo_data=wo_data,
+        wo_scale=wo_scale.T.contiguous(),
+    )
+    return {n: v.cuda() for n, v in dev.items()}, (
+        wq,
+        wba,
+        wconv,
+        a_log,
+        dt_bias,
+        normw,
+        wo,
+    )
+
+
+def _gdn_step(harness, rows, w, x, st_idx, conv_state, ssm):
+    """One GDN launch (no out_proj) of rows `x` on state slots `st_idx`,
+    updating `conv_state` and `ssm` in place (their slot strides as they
+    come) -> the gated-norm core [rows, VALUE_DIM] bf16."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import VALUE_DIM
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
+
+    # A new epoch a step: the tagged hand-offs of the resident widths and the
+    # exchange tag carry the epoch, so a second launch on the same buffers
+    # must not see the first launch's tags as ready.
+    harness.epoch[0] += 1
+    qkv_words, ba_words, core_words = gdn.handoff_words(rows)
+    qkv = torch.zeros(qkv_words, dtype=torch.int32, device="cuda")
+    z = torch.zeros(rows, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
+    ba = torch.zeros(ba_words, device="cuda")
+    core = torch.zeros(core_words, dtype=torch.int32, device="cuda")
+    part = torch.zeros(
+        max(gdn.proj_plan().partial_words(rows), gdn.out_plan().partial_words(rows)),
+        device="cuda",
+    )
+    harness.mbox_t.zero_()
+    _gdn_kernel(rows, False, conv_state.stride(0), ssm.stride(0))(
+        x.data_ptr(),
+        *[
+            w[n].data_ptr()
+            for n in (
+                "wq_data",
+                "wq_scale",
+                "wba",
+                "wconv",
+                "a_log",
+                "dt_bias",
+                "normw",
+                "wo_data",
+                "wo_scale",
+            )
+        ],
+        qkv.data_ptr(),
+        z.data_ptr(),
+        ba.data_ptr(),
+        core.data_ptr(),
+        part.data_ptr(),
+        st_idx.data_ptr(),
+        conv_state.data_ptr(),
+        ssm.data_ptr(),
+        harness.mbox,
+        harness.epoch.data_ptr(),
+        *harness.sync_args(),
+        torch.cuda.current_stream(),
+    )
+    torch.accelerator.synchronize()
+    assert harness.health[0].item() == 0
+    if core_words == rows * VALUE_DIM:  # tagged (bf16 pair, tag) pairs
+        core = core.view(rows, VALUE_DIM // 2, 2)[:, :, 0].contiguous()
+    return core.view(torch.bfloat16).view(rows, VALUE_DIM)
+
+
+def _padded_states(slots, gen, pad_conv, pad_ssm):
+    """GDN conv and recurrent states of `slots` slots laid out as vLLM binds
+    them with prefix caching: each slot padded past its size (the Mamba page
+    padded to the attention page), so slot strides exceed the slot size. The
+    padding is filled with a marker the kernels must not touch."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
+        CONV_DIM,
+        NV,
+    )
+
+    conv_raw = torch.full((slots, 3 * CONV_DIM + pad_conv), 7.0).to(torch.bfloat16)
+    ssm_raw = torch.full((slots, NV * 128 * 128 + pad_ssm), 7.0)
+    conv = conv_raw[:, : 3 * CONV_DIM].view(slots, 3, CONV_DIM)
+    ssm = ssm_raw[:, : NV * 128 * 128].view(slots, NV, 128, 128)
+    conv.copy_(torch.randn(slots, 3, CONV_DIM, generator=gen).to(torch.bfloat16))
+    ssm.copy_(torch.randn(slots, NV, 128, 128, generator=gen) * 0.05)
+    return conv_raw, ssm_raw, conv, ssm
+
+
+@pytest.mark.parametrize("rows", [1, 4, 16, 32, 128])
+def test_gated_delta_net_prefix_cache_boundary(harness, rows):
+    """GDN prefix caching (`--enable-prefix-caching`) across a block boundary,
+    on slots padded as vLLM pads them. Step 1 decodes every row on its old
+    block's slot. vLLM's pre-forward copy then moves each state to the new
+    block's slot (`MambaHybridModelState.preprocess_state`), and step 2
+    decodes on the new slot. Checks: the new slots end where two in-place
+    steps of the float64 reference end, the old slots still hold the state
+    after step 1 (the cached prefix), and no other slot or padding changed.
+    The last row of two or more is a graph pad row (slot 0) in both steps."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
+
+    gen = torch.Generator().manual_seed(5)
+    w, (wq, wba, wconv, a_log, dt_bias, normw, wo) = _gdn_weights(gen)
+    slots = 2 * rows + 9
+    perm = torch.randperm(slots - 1, generator=gen)[: 2 * rows] + 1
+    old_idx = perm[:rows].to(torch.int32)
+    new_idx = perm[rows:].to(torch.int32)
+    pads = [rows - 1] if rows > 1 else []
+    old_idx[pads] = 0
+    new_idx[pads] = 0
+    conv_raw, ssm_raw, conv, ssm = _padded_states(slots, gen, 96, 1024)
+    x1 = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
+    x2 = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
+
+    # The reference: two decode steps of each row on one slot, in place.
+    def ref_step(x, idx, cs, ss):
+        _, _, cs, ss, core, _ = ref.gated_delta_net(
+            x, wq, wba, wconv, a_log, dt_bias, normw, wo, idx, cs, ss, EPS
+        )
+        return core, cs, ss
+
+    core1_r, cs1_r, ss1_r = ref_step(x1, old_idx, conv, ssm)
+    # The reference's second step runs on the old slots too: the copy moves
+    # the state but does not change it, so the new slot must end equal to it.
+    core2_r, cs2_r, ss2_r = ref_step(x2, old_idx, cs1_r, ss1_r)
+
+    conv_raw_d, ssm_raw_d = conv_raw.cuda(), ssm_raw.cuda()
+    conv_d = conv_raw_d[:, : conv[0].numel()].view(conv.shape)
+    ssm_d = ssm_raw_d[:, : ssm[0].numel()].view(ssm.shape)
+    old_d, new_d = old_idx.cuda(), new_idx.cuda()
+
+    core1 = _gdn_step(harness, rows, w, x1.cuda(), old_d, conv_d, ssm_d)
+    live = [r for r in range(rows) if r not in pads]
+    o, n = old_idx[live].long(), new_idx[live].long()
+    assert rel(core1, core1_r) < 1e-2
+    assert rel(conv_d[o], cs1_r[o]) < 1e-2
+    assert rel(ssm_d[o], ss1_r[o]) < 1e-2
+
+    # vLLM's prefix-caching pre-copy: the whole state of the old block's slot to
+    # the new block's slot, before the next forward.
+    conv_d[new_d[live]] = conv_d[old_d[live]]
+    ssm_d[new_d[live]] = ssm_d[old_d[live]]
+    after1_conv, after1_ssm = conv_raw_d.clone(), ssm_raw_d.clone()
+
+    core2 = _gdn_step(harness, rows, w, x2.cuda(), new_d, conv_d, ssm_d)
+    assert rel(core2, core2_r) < 1e-2
+    assert rel(conv_d[n], cs2_r[o]) < 1e-2
+    assert rel(ssm_d[n], ss2_r[o]) < 1e-2
+    for p in pads:
+        assert core2[p].abs().max().item() == 0
+    # Only the new slots changed in step 2: the old slots keep the cached
+    # prefix state, and every other slot and all padding stay as they were.
+    changed = torch.zeros(slots, dtype=torch.bool)
+    changed[n] = True
+    keep = (~changed).nonzero().flatten().cuda()
+    assert torch.equal(conv_raw_d[keep], after1_conv[keep])
+    assert torch.equal(ssm_raw_d[keep], after1_ssm[keep])
+    # The padding past each slot still holds the marker after both steps.
+    cpad, spad = conv[0].numel(), ssm[0].numel()
+    assert torch.equal(conv_raw_d[:, cpad:].cpu(), conv_raw[:, cpad:])
+    assert torch.equal(ssm_raw_d[:, spad:].cpu(), ssm_raw[:, spad:])
 
 
 # --------------------------------------------------------------------------
@@ -1740,6 +1939,58 @@ def test_unsupported_rejects_batch_invariant(monkeypatch):
     )
     reasons = unsupported(cfg)
     assert any("VLLM_BATCH_INVARIANT" in r for r in reasons), reasons
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_unsupported_allows_gdn_prefix_caching(monkeypatch, prefix_caching):
+    """`unsupported()` gives the same reasons with and without GDN prefix caching:
+    the kernels update the slot of the current block in place, which is what
+    vLLM prepares with prefix caching on."""
+    from types import SimpleNamespace
+
+    from vllm.config import CompilationMode
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
+    text_cfg = SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES)))
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            enable_sleep_mode=False,
+            hf_text_config=text_cfg,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=L.TP,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            use_ubatching=False,
+            use_sequence_parallel_moe=False,
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=prefix_caching,
+            use_replayssm=False,
+            mamba_cache_dtype="auto",
+            mamba_ssm_cache_dtype="auto",
+        ),
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0),
+            prefetch=SimpleNamespace(offload_group_size=0),
+        ),
+        lora_config=None,
+        kv_transfer_config=None,
+        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
+        weight_transfer_config=None,
+        speculative_config=None,
+        compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
+    )
+    reasons = unsupported(cfg)
+    assert not any("prefix caching" in r for r in reasons), reasons
 
 
 def test_qsa_invalid_inputs_raise_value_error():

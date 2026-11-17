@@ -66,8 +66,11 @@ a layer, up to ~80 rows on one; uniform: ~470), so the schedule
   GEMM layout (ASM: shuffled; Triton: row-major, transposed scales),
   `AITER_MXFP4_MXFP4` experts with `VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1`
   (the shared expert is routed expert 512; gate and up padded to any multiple
-  of 128 rows), a BF16 conv state and an FP32 recurrent state with
-  `--no-enable-prefix-caching`.
+  of 128 rows), a BF16 conv state and an FP32 recurrent state;
+- GDN prefix caching (`--enable-prefix-caching`):
+  the step's state indices are the slots of each request's current block,
+  and vLLM copies the states to a new block's slot before the forward, so
+  the kernels update one slot a request in place as without it.
 
 ## Refusals
 
@@ -75,7 +78,7 @@ Default-deny, in three stages, each reporting every reason in one error
 (`runtime/__init__.py`, `runtime/guards.py`): the config (TP other than 2,
 PP, DP, EP, EPLB, DCP, PCP, DBO, MoE sequence parallelism, LoRA, KV
 connectors, routed-expert capture, speculative decoding, sleep mode, CPU
-weight offload, weight updates, GDN prefix caching, other GDN cache dtypes,
+weight offload, weight updates, other GDN cache dtypes,
 an unfused shared expert, `STOCK_TORCH_COMPILE`, batch-invariant mode
 (`VLLM_BATCH_INVARIANT=1`), other model shapes, no capture size in 1-192, a
 platform other than unpartitioned gfx950); the loaded model (every layer's modules, quantization methods,
