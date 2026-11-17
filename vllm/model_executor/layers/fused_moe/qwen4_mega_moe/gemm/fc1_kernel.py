@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
@@ -27,10 +30,9 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 # Vendored from FlashInfer 0.7.2.post1:
-# flashinfer/fused_moe/cute_dsl/blackwell/blockscaled_contiguous_gather_grouped_gemm_act_fusion.py
+# flashinfer/fused_moe/cute_dsl/blackwell/
+#   blockscaled_contiguous_gather_grouped_gemm_act_fusion.py
 # Trimmed to the SM100 1-CTA 128x256 NVFP4 SwiGLU path with NVFP4 output.
-
-from typing import Tuple, Type
 
 
 import cuda.bindings.driver as cuda
@@ -88,13 +90,14 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         mma_tiler_mn: MMA tile (128, 256).
         cluster_shape_mn: (1, 1), or (mcast_tiles, 1) with ``mcast_tiles``.
         topk: Experts per token in the token id mapping.
+
     """
 
     def __init__(
         self,
         sf_vec_size: int,
-        mma_tiler_mn: Tuple[int, int],
-        cluster_shape_mn: Tuple[int, int],
+        mma_tiler_mn: tuple[int, int],
+        cluster_shape_mn: tuple[int, int],
         topk: cutlass.Int64,
         stream_group: int = 0,
         stream_sources: int = 4,
@@ -231,7 +234,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         - Computing A/B/C shared memory layout
         - Computing tensor memory allocation columns
         """
-
         self.mma_inst_shape_mn = (
             self.mma_tiler[0],
             self.mma_tiler[1],
@@ -338,7 +340,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             self.cta_tile_shape_mnk_c[1] // self.epi_tile[1],
         )
 
-        # Setup A/B/C/Scale stage count in shared memory and ACC stage count in tensor memory
+        # Setup A/B/C/Scale stage count in shared memory and ACC stage count in tensor
+        # memory
         (
             self.num_acc_stage,
             self.num_ab_stage,
@@ -451,10 +454,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         other tensors and ``__init__`` for the scalar arguments.
         """
         # Setup static attributes before smem/grid/tma computation
-        self.a_dtype: Type[cutlass.Numeric] = a.element_type
-        self.b_dtype: Type[cutlass.Numeric] = b.element_type
-        self.c_dtype: Type[cutlass.Numeric] = c.element_type
-        self.sf_dtype: Type[cutlass.Numeric] = sfa.element_type
+        self.a_dtype: type[cutlass.Numeric] = a.element_type
+        self.b_dtype: type[cutlass.Numeric] = b.element_type
+        self.c_dtype: type[cutlass.Numeric] = c.element_type
+        self.sf_dtype: type[cutlass.Numeric] = sfa.element_type
         self.a_major_mode = utils.LayoutEnum.from_tensor(a).mma_major_mode()
         self.b_major_mode = utils.LayoutEnum.from_tensor(b).mma_major_mode()
         self.c_layout = utils.LayoutEnum.from_tensor(c)
@@ -765,7 +768,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     dst = sfa_lane[(None, None, None, None, st.index)].iterator.toint()
                     for b in cutlass.range_constexpr(4):
                         ptx.sts_v4(
-                            dst + 512 * b, w[kt][0][b], w[kt][1][b], w[kt][2][b], w[kt][3][b]
+                            dst + 512 * b,
+                            w[kt][0][b],
+                            w[kt][1][b],
+                            w[kt][2][b],
+                            w[kt][3][b],
                         )
                     ptx.fence_proxy_async_shared()
                     cute.arch.sync_warp()
@@ -785,9 +792,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self,
         sSF: cute.Tensor,
         tSF: cute.Tensor,
-    ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
-        """
-        Make tiledCopy for smem to tmem load for scale factor tensor, then use it to
+    ) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
+        """Make tiledCopy for smem to tmem load for scale factor tensor, then use it to
         partition smem memory (source) and tensor memory (destination).
 
         :param sSF: The scale factor tensor in smem
@@ -795,8 +801,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         :param tSF: The scale factor tensor in tmem
         :type tSF: cute.Tensor
 
-        :return: A tuple containing (tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t) where:
-            - tiled_copy_s2t: The tiled copy operation for smem to tmem load for scale factor tensor(s2t)
+        :return: A tuple containing (tiled_copy_s2t, tCsSF_compact_s2t,
+            tCtSF_compact_s2t) where:
+            - tiled_copy_s2t: The tiled copy operation for smem to tmem load for scale
+                factor tensor(s2t)
             - tCsSF_compact_s2t: The partitioned scale factor tensor in smem
             - tSF_compact_s2t: The partitioned scale factor tensor in tmem
         :rtype: Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]
@@ -866,9 +874,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         epi_tile: cute.Tile,
         tile_sched_params: utils.PersistentTileSchedulerParams,
     ):
-        """
-        GPU device kernel performing the Persistent batched GEMM computation.
-        """
+        """GPU device kernel performing the Persistent batched GEMM computation."""
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
 
@@ -1305,7 +1311,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
         #
         # Specialized LDGSTS A/SFA warps (warps 4-7)
-        # These warps use LDGSTS instructions to load A and SFA from global to shared memory
+        # These warps use LDGSTS instructions to load A and SFA from global to shared
+        # memory
         # with gather/permutation capability enabled by token_id_mapping
         #
         if (
@@ -1409,7 +1416,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
             while is_valid_tile:
                 # Load token IDs for gather operation
-                # For A matrix: each thread loads 8 token offsets (for 8 LDGSTS.128 operations)
+                # For A matrix: each thread loads 8 token offsets (for 8 LDGSTS.128
+                # operations)
                 # For SFA matrix: each thread loads 1 token offset.
                 gToken_ml_tile = gToken_ml[(None, tile_info[0])]
                 for i in range(8):
@@ -1507,8 +1515,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         #
                         # Load A matrix: 8x LDGSTS.128 per thread with swizzle_128B
                         # Each LDGSTS.128 loads a_elements_per_ldgsts values.
-                        # Global memory address is computed using token offset for gather operation
-                        # Predicate mask guards against invalid token IDs (padding tokens marked as -1)
+                        # Global memory address is computed using token offset for
+                        # gather operation
+                        # Predicate mask guards against invalid token IDs (padding
+                        # tokens marked as -1)
                         #
                         A_gmem_slice_offset = A_gmem_thread_offset + cute.assume(
                             a_token_offset_tensor[i] * tAgA_ktile.layout[0].stride,
@@ -1544,9 +1554,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
                     for i in range(0 if self.sfa_warp else self.sfa_copies_per_thread):
                         #
-                        # Load SFA: 4x LDGSTS.32 per thread with 512-element block swizzling
-                        # Each LDGSTS.32 loads 4 scale factor elements (32 bits) from GMEM to SMEM
-                        # Uses same token offset as A matrix for consistent gather operation
+                        # Load SFA: 4x LDGSTS.32 per thread with 512-element block
+                        # swizzling
+                        # Each LDGSTS.32 loads 4 scale factor elements (32 bits) from
+                        # GMEM to SMEM
+                        # Uses same token offset as A matrix for consistent gather
+                        # operation
                         #
                         swizzled_iterator = (tidx_in_warpgroup % 32) // 8 ^ i
                         tAgSFA_slice_ptr = tAgSFA_ktile.iterator + 4 * swizzled_iterator
@@ -1578,7 +1591,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
                     a_pipeline.producer_commit(a_producer_state)
 
-                    # Peek (try_wait) A buffer empty for k_tile = prefetch_k_tile_cnt + k_tile + 1
+                    # Peek (try_wait) A buffer empty for k_tile = prefetch_k_tile_cnt +
+                    # k_tile + 1
                     a_producer_state.advance()
                     peek_a_empty_status = cutlass.Boolean(1)
                     if a_producer_state.count < k_tile_cnt:
@@ -1776,7 +1790,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             cache_policy=b_policy,
                         )
 
-                    # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt + k_tile + 1
+                    # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt +
+                    # k_tile + 1
                     b_producer_state.advance()
                     peek_ab_empty_status = cutlass.Boolean(1)
                     if b_producer_state.count < k_tile_cnt:
@@ -1886,7 +1901,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 pipeline.PipelineUserType.Consumer, self.num_tile_stage
             )
 
-            # Get the first tile info from pipeline (scheduler has filtered out tiles >= num_non_exiting_tiles)
+            # Get the first tile info from pipeline (scheduler has filtered out tiles >=
+            # num_non_exiting_tiles)
             tile_info = cute.make_rmem_tensor((4,), cutlass.Int32)
             tile_info_pipeline.consumer_wait(tile_info_consumer_state)
             tile_info[0] = sInfo[(0, tile_info_consumer_state.index)]
@@ -2352,7 +2368,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     )
                     acc_frg = tTR_rAcc_frg.load()
 
-                    # Apply element-wise absolute value using math.absf (supports vectors)
+                    # Apply element-wise absolute value using math.absf (supports
+                    # vectors)
                     abs_acc_frg_ir = math.absf(acc_frg.ir_value())
                     abs_acc_frg = type(acc_frg)(
                         abs_acc_frg_ir, acc_frg.shape, acc_frg.dtype
@@ -2425,7 +2442,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         tRS_rC,
                         tRS_sC[(None, None, None, c_buffer)],
                     )
-                    # Fence and barrier to make sure shared memory store is visible to TMA store
+                    # Fence and barrier to make sure shared memory store is visible to
+                    # TMA store
                     cute.arch.fence_proxy(
                         "async.shared",
                         space="cta",
@@ -2440,7 +2458,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             bSG_sC[(None, c_buffer)],
                             bSG_gC[(None, real_subtile_idx)],
                         )
-                        # Fence and barrier to make sure shared memory store is visible to TMA store
+                        # Fence and barrier to make sure shared memory store is visible
+                        # to TMA store
                         c_pipeline.producer_commit()
                         c_pipeline.producer_acquire()
                     self.epilog_sync_barrier.arrive_and_wait()
@@ -2479,9 +2498,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         tAcc: cute.Tensor,
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
-    ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor, cute.Tensor]:
-        """
-        Make tiledCopy for tensor memory load, then use it to partition tensor memory
+    ) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor, cute.Tensor]:
+        """Make tiledCopy for tensor memory load, then use it to partition tensor memory
         (source) and register array (destination).
 
         :param tidx: The thread index in epilogue warp groups
@@ -2493,7 +2511,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         :param epi_tile: The epilogue tiler
         :type epi_tile: cute.Tile
 
-        :return: A tuple containing (tiled_copy_t2r, tTR_tAcc, tTR_rAcc_up, tTR_rAcc_gate) where:
+        :return: A tuple containing (tiled_copy_t2r, tTR_tAcc, tTR_rAcc_up,
+            tTR_rAcc_gate) where:
             - tiled_copy_t2r: The tiled copy operation for tmem to register copy(t2r)
             - tTR_tAcc: The partitioned accumulator tensor
             - tTR_rAcc_up: The partitioned accumulator tensor for acc up
@@ -2548,9 +2567,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         tTR_rC: cute.Tensor,
         tidx: cutlass.Int32,
         sC: cute.Tensor,
-    ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
-        """
-        Make tiledCopy for shared memory store, then use it to partition register
+    ) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
+        """Make tiledCopy for shared memory store, then use it to partition register
         array (source) and shared memory (destination).
 
         :param tiled_copy_t2r: The tiled copy operation for tmem to register copy(t2r)
@@ -2587,7 +2605,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
         sC: cute.Tensor,
-    ) -> Tuple[cute.CopyAtom, cute.Tensor, cute.Tensor]:
+    ) -> tuple[cute.CopyAtom, cute.Tensor, cute.Tensor]:
         """Partition shared memory (source) and global memory (destination) for
         the TMA store of C.
 
@@ -2629,17 +2647,17 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
     @staticmethod
     def _compute_stages(
         tiled_mma: cute.TiledMma,
-        mma_tiler_mnk: Tuple[int, int, int],
-        a_dtype: Type[cutlass.Numeric],
-        b_dtype: Type[cutlass.Numeric],
+        mma_tiler_mnk: tuple[int, int, int],
+        a_dtype: type[cutlass.Numeric],
+        b_dtype: type[cutlass.Numeric],
         epi_tile: cute.Tile,
-        c_dtype: Type[cutlass.Numeric],
+        c_dtype: type[cutlass.Numeric],
         c_layout: utils.LayoutEnum,
-        sf_dtype: Type[cutlass.Numeric],
+        sf_dtype: type[cutlass.Numeric],
         sf_vec_size: int,
         num_smem_capacity: int,
         occupancy: int,
-    ) -> Tuple[int, int, int, int]:
+    ) -> tuple[int, int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
         :param tiled_mma: The tiled MMA object defining the core computation.
@@ -2745,11 +2763,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
     @staticmethod
     def _compute_grid(
         c: cute.Tensor,
-        cta_tile_shape_mnk: Tuple[int, int, int],
-        cluster_shape_mn: Tuple[int, int],
+        cta_tile_shape_mnk: tuple[int, int, int],
+        cluster_shape_mn: tuple[int, int],
         max_active_clusters: cutlass.Constexpr,
-    ) -> Tuple[utils.PersistentTileSchedulerParams, Tuple[int, int, int]]:
-        """Use persistent tile scheduler to compute the grid size for the output tensor C.
+    ) -> tuple[utils.PersistentTileSchedulerParams, tuple[int, int, int]]:
+        """Use persistent tile scheduler to compute the grid size for the output tensor
+        C.
 
         :param c: The output tensor C
         :type c: cute.Tensor
@@ -2781,8 +2800,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
     @staticmethod
     def can_implement(
-        mma_tiler_mn: Tuple[int, int],
-        cluster_shape_mn: Tuple[int, int],
+        mma_tiler_mn: tuple[int, int],
+        cluster_shape_mn: tuple[int, int],
         m: int,
         n: int,
         k: int,
@@ -2838,7 +2857,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         stream: cuda.CUstream,
     ):
         scale_k = k // scaling_vector_size
-        interm_size = n // self.out_n_factor
+        inter_size = n // self.out_n_factor
         num_tiles = m // tile_size
         a = cute.make_tensor(
             a_ptr, layout=cute.make_ordered_layout((orig_m, k, 1), order=(1, 0, 2))
@@ -2857,7 +2876,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             ),
         )
         c = cute.make_tensor(
-            c_ptr, layout=cute.make_ordered_layout((m, interm_size, 1), order=(1, 0, 2))
+            c_ptr, layout=cute.make_ordered_layout((m, inter_size, 1), order=(1, 0, 2))
         )
         c_sf = cute.make_tensor(
             c_sf_ptr,
@@ -2867,7 +2886,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     4,
                     m // 128,
                     4,
-                    cute.ceil_div(interm_size, scaling_vector_size * 4),
+                    cute.ceil_div(inter_size, scaling_vector_size * 4),
                     l,
                 ),
                 order=(2, 1, 4, 0, 3, 5),

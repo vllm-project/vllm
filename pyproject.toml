@@ -57,10 +57,9 @@ include = ["vllm*"]
 # `vllm` is the only installed package; everything else is standalone scripts
 "!vllm/**" = ["INP"]
 "vllm/third_party/**" = ["ALL"]
-# Vendored FlashInfer CuTeDSL kernels (kept close to upstream for diffing).
-"vllm/model_executor/layers/fused_moe/qwen4_mega_moe/gemm/{fc1_kernel,fc2_kernel,fc2_astat_kernel,custom_pipeline,utils}.py" = ["ALL"]
-# CuTeDSL kernels: `and` on dynamic values is not allowed in a device `if`.
-"vllm/model_executor/layers/fused_moe/qwen4_mega_moe/comm.py" = ["SIM102"]
+# CuTeDSL kernels: `and` and conditional expressions on dynamic values are not
+# allowed in device code.
+"vllm/model_executor/layers/fused_moe/qwen4_mega_moe/{comm,gemm/fc1_kernel,gemm/fc2_kernel,gemm/fc2_astat_kernel}.py" = ["SIM102", "SIM108"]
 "vllm/version.py" = ["F401"]
 # packages re-export their submodules
 "vllm/**/__init__.py" = ["F403"]
@@ -274,6 +273,8 @@ TPE = "TPE"
 stride_bse = "stride_bse"
 
 [tool.typos.default.extend-words]
+# qwen4_mega_moe GEMMs: epilogue subtiles of an accumulator tile
+subtiles = "subtiles"
 # Muse Spark monokernel: shuffled-weight / scale tags, o_proj flag region
 shs = "shs"
 shw = "shw"

@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -47,7 +48,6 @@
 # flashinfer/fused_moe/cute_dsl/blackwell/custom_pipeline.py
 
 from dataclasses import dataclass
-from typing import Optional
 
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Boolean, if_generate
@@ -62,14 +62,16 @@ from cutlass.pipeline import (
 from cutlass.pipeline.helpers import MbarrierArray
 
 
-def pipeline_init_wait(cta_layout_vmnk: Optional[cute.Layout] = None):
+def pipeline_init_wait(cta_layout_vmnk: cute.Layout | None = None):
     """Initializes the mbarrier and synchronizes the threadblock or cluster.
 
     This function places a fence on the mbarrier initialization to ensure
     proper synchronization across the threadblock or cluster.
 
     Args:
-        cta_layout_vmnk (Optional[cute.Layout]): The CTA layout for VMNK. Defaults to None.
+        cta_layout_vmnk (Optional[cute.Layout]): The CTA layout for VMNK. Defaults to
+            None.
+
     """
     cute.arch.mbarrier_init_fence()
 
@@ -83,11 +85,15 @@ def pipeline_init_wait(cta_layout_vmnk: Optional[cute.Layout] = None):
 class PipelineTmaUmma(PipelineAsync):
     """PipelineTmaUmma is used for TMA producers and UMMA consumers.
 
-    This class is typically used in scenarios such as Blackwell mainloops, where TMA (Tensor Memory Access) producers interact with UMMA (Universal Matrix Multiply Accumulate) consumers.
+    This class is typically used in scenarios such as Blackwell mainloops, where TMA
+    (Tensor Memory Access) producers interact with UMMA (Universal Matrix Multiply
+    Accumulate) consumers.
 
     Attributes:
         is_leader_cta (bool): Indicates if the current CTA is the leader.
-        cta_group (cute.nvgpu.tcgen05.CtaGroup): The CTA group associated with the pipeline.
+        cta_group (cute.nvgpu.tcgen05.CtaGroup): The CTA group associated with the
+            pipeline.
+
     """
 
     is_leader_cta: bool
@@ -101,6 +107,7 @@ class PipelineTmaUmma(PipelineAsync):
 
         Returns:
             The computed mask for multicasting threadblocks.
+
         """
         cta_rank_in_cluster = cute.arch.make_warp_uniform(
             cute.arch.block_idx_in_cluster()
@@ -140,14 +147,15 @@ class PipelineTmaUmma(PipelineAsync):
 
     @staticmethod
     def _compute_is_leader_cta(cta_layout_vmnk: cute.Layout):
-        """
-        Computes leader threadblocks for 2CTA kernels. For 1CTA, all threadblocks are leaders.
+        """Computes leader threadblocks for 2CTA kernels. For 1CTA, all threadblocks are
+        leaders.
 
         Args:
             cta_layout_vmnk (cute.Layout): Layout of the cluster shape.
 
         Returns:
             bool: True if the current threadblock is a leader, False otherwise.
+
         """
         bidx, bidy, _ = cute.arch.block_idx()
 
@@ -167,27 +175,36 @@ class PipelineTmaUmma(PipelineAsync):
         consumer_group: CooperativeGroup,
         tx_count: int,
         barrier_storage: cute.Pointer = None,
-        cta_layout_vmnk: Optional[cute.Layout] = None,
+        cta_layout_vmnk: cute.Layout | None = None,
         mcast_mode_mn: tuple[int, int] = (1, 1),
     ):
-        """
-        This helper function computes any necessary attributes and returns an instance of PipelineTmaUmma.
+        """This helper function computes any necessary attributes and returns an
+        instance of PipelineTmaUmma.
 
         Args:
-            barrier_storage (cute.Pointer): Pointer to the smem address for this pipeline's mbarriers.
+            barrier_storage (cute.Pointer): Pointer to the smem address for this
+                pipeline's mbarriers.
             num_stages (int): Number of buffer stages for this pipeline.
-            producer_group (CooperativeGroup): `CooperativeGroup` for the producer agent.
-            consumer_group (CooperativeGroup): `CooperativeGroup` for the consumer agent.
-            tx_count (int): Number of bytes expected to be written to the transaction barrier for one stage.
+            producer_group (CooperativeGroup): `CooperativeGroup` for the producer
+                agent.
+            consumer_group (CooperativeGroup): `CooperativeGroup` for the consumer
+                agent.
+            tx_count (int): Number of bytes expected to be written to the transaction
+                barrier for one stage.
             cta_layout_vmnk (cute.Layout | None): Layout of the cluster shape.
-            mcast_mode_mn (tuple[int, int]): Tuple of two integers, specifying whether mcast is enabled for the m and n modes. At least one of the two integers must be 1.
+            mcast_mode_mn (tuple[int, int]): Tuple of two integers, specifying whether
+                mcast is enabled for the m and n modes. At least one of the two integers
+                must be 1.
 
         Returns:
-            PipelineTmaUmma: An instance of PipelineTmaUmma with all necessary attributes computed.
+            PipelineTmaUmma: An instance of PipelineTmaUmma with all necessary
+                attributes computed.
+
         """
         if not isinstance(barrier_storage, cute.Pointer):
             raise ValueError(
-                f"Expected barrier_storage to be a cute.Pointer, but got {type(barrier_storage)}"
+                f"Expected barrier_storage to be a cute.Pointer, "
+                f"but got {type(barrier_storage)}"
             )
 
         producer_type = PipelineOp.TmaLoad
@@ -200,7 +217,8 @@ class PipelineTmaUmma(PipelineAsync):
             barrier_storage.align(min_align=8), num_stages, producer, tx_count
         )
         # Directly create MbarrierArray for TCGen05Mma consumer, since
-        # PipelineAsync._make_sync_object does not handle TCGen05Mma in cutlass >= 4.4.0.
+        # PipelineAsync._make_sync_object does not handle TCGen05Mma in cutlass >=
+        # 4.4.0.
         sync_object_empty = MbarrierArray(
             barrier_storage=barrier_storage.align(min_align=8) + num_stages,
             num_stages=num_stages,
@@ -239,8 +257,7 @@ class PipelineTmaUmma(PipelineAsync):
         )
 
     def consumer_release(self, state: PipelineState):
-        """
-        UMMA consumer release buffer empty, cta_group needs to be provided.
+        """UMMA consumer release buffer empty, cta_group needs to be provided.
 
         Google style:
         Args:
@@ -248,24 +265,28 @@ class PipelineTmaUmma(PipelineAsync):
 
         Returns:
             None
+
         """
         self.sync_object_empty.arrive(state.index, self.consumer_mask, self.cta_group)
 
     def producer_acquire(
-        self, state: PipelineState, try_acquire_token: Optional[Boolean] = None
+        self, state: PipelineState, try_acquire_token: Boolean | None = None
     ):
-        """
-        Conditionally waits on buffer empty and sets the transaction barrier for leader threadblocks.
+        """Conditionally waits on buffer empty and sets the transaction barrier for
+        leader threadblocks.
 
         Google style:
-        This method is used by the TMA producer to conditionally wait for the buffer to be empty and, for leader threadblocks, to set the transaction barrier.
+        This method is used by the TMA producer to conditionally wait for the buffer to
+        be empty and, for leader threadblocks, to set the transaction barrier.
 
         Args:
             state (PipelineState): The current pipeline state.
-            try_acquire_token (Optional[Boolean]): Optional token to control conditional acquire.
+            try_acquire_token (Optional[Boolean]): Optional token to control conditional
+                acquire.
 
         Returns:
             None
+
         """
         if_generate(
             try_acquire_token is None or try_acquire_token == 0,
@@ -277,17 +298,19 @@ class PipelineTmaUmma(PipelineAsync):
         )
 
     def producer_commit(self, state: PipelineState):
-        """
-        TMA producer commit is a noop since TMA instruction itself updates the transaction count.
+        """TMA producer commit is a noop since TMA instruction itself updates the
+        transaction count.
 
         Google style:
-        This method does nothing because the TMA instruction automatically updates the transaction count.
+        This method does nothing because the TMA instruction automatically updates the
+        transaction count.
 
         Args:
             state (PipelineState): The current pipeline state.
 
         Returns:
             None
+
         """
 
 
@@ -319,13 +342,14 @@ class PipelineUmmaAsync(PipelineAsync):
         producer_group: CooperativeGroup,
         consumer_group: CooperativeGroup,
         barrier_storage: cute.Pointer = None,
-        cta_layout_vmnk: Optional[cute.Layout] = None,
+        cta_layout_vmnk: cute.Layout | None = None,
     ):
-        """
-        This helper function computes any necessary attributes and returns an instance of PipelineUmmaAsync.
+        """This helper function computes any necessary attributes and returns an
+        instance of PipelineUmmaAsync.
 
         Args:
-            barrier_storage (cute.Pointer): Pointer to the smem address for this pipeline's mbarriers.
+            barrier_storage (cute.Pointer): Pointer to the smem address for this
+                pipeline's mbarriers.
             num_stages (int): Number of buffer stages for this pipeline.
             producer_group (CooperativeGroup): CooperativeGroup for the producer agent.
             consumer_group (CooperativeGroup): CooperativeGroup for the consumer agent.
@@ -333,10 +357,12 @@ class PipelineUmmaAsync(PipelineAsync):
 
         Returns:
             PipelineUmmaAsync: An instance of PipelineUmmaAsync.
+
         """
         if not isinstance(barrier_storage, cute.Pointer):
             raise ValueError(
-                f"Expected barrier_storage to be a cute.Pointer, but got {type(barrier_storage)}"
+                f"Expected barrier_storage to be a cute.Pointer, "
+                f"but got {type(barrier_storage)}"
             )
 
         producer_type = PipelineOp.TCGen05Mma
@@ -346,7 +372,8 @@ class PipelineUmmaAsync(PipelineAsync):
         consumer = (consumer_type, consumer_group)
 
         # Directly create MbarrierArray for TCGen05Mma producer, since
-        # PipelineAsync._make_sync_object does not handle TCGen05Mma in cutlass >= 4.4.0.
+        # PipelineAsync._make_sync_object does not handle TCGen05Mma in cutlass >=
+        # 4.4.0.
         sync_object_full = MbarrierArray(
             barrier_storage=barrier_storage.align(min_align=8),
             num_stages=num_stages,
@@ -406,11 +433,11 @@ class PipelineUmmaAsync(PipelineAsync):
 
 @dataclass(frozen=True)
 class PipelineCpAsyncUmma(PipelineAsync):
-    """
-    PipelineCpAsyncUmma is used for LDGSTS (CpAsync) producers and UMMA consumers.
+    """PipelineCpAsyncUmma is used for LDGSTS (CpAsync) producers and UMMA consumers.
 
     This pipeline is specifically designed for scenarios where:
-    - Producers use LDGSTS instructions (cp.async) to load data from global to shared memory
+    - Producers use LDGSTS instructions (cp.async) to load data from global to shared
+        memory
     - Consumers are UMMA warps that perform MMA operations using the loaded data
 
     Key differences from PipelineAsyncUmma:
@@ -422,9 +449,7 @@ class PipelineCpAsyncUmma(PipelineAsync):
 
     @staticmethod
     def _compute_leading_cta_rank(cta_v_size):
-        """
-        Computes the leading CTA rank.
-        """
+        """Computes the leading CTA rank."""
         cta_rank_in_cluster = cute.arch.make_warp_uniform(
             cute.arch.block_idx_in_cluster()
         )
@@ -432,9 +457,8 @@ class PipelineCpAsyncUmma(PipelineAsync):
 
     @staticmethod
     def _compute_is_leader_cta(cta_layout_vmnk: cute.Layout):
-        """
-        Computes leader threadblocks for 2CTA kernels. For 1CTA, all threadblocks are leaders.
-        """
+        """Computes leader threadblocks for 2CTA kernels. For 1CTA, all threadblocks are
+        leaders."""
         bidx, bidy, _ = cute.arch.block_idx()
         mma_coord_vmnk = (
             bidx % cute.size(cta_layout_vmnk, mode=[0]),
@@ -446,9 +470,7 @@ class PipelineCpAsyncUmma(PipelineAsync):
 
     @staticmethod
     def _compute_peer_cta_mask(cta_layout_vmnk: cute.Layout):
-        """
-        Computes a mask for signaling arrivals to multicasting threadblocks.
-        """
+        """Computes a mask for signaling arrivals to multicasting threadblocks."""
         cta_rank_in_cluster = cute.arch.make_warp_uniform(
             cute.arch.block_idx_in_cluster()
         )
@@ -472,7 +494,7 @@ class PipelineCpAsyncUmma(PipelineAsync):
         producer_group: CooperativeGroup,
         consumer_group: CooperativeGroup,
         barrier_storage: cute.Pointer = None,
-        cta_layout_vmnk: Optional[cute.Layout] = None,
+        cta_layout_vmnk: cute.Layout | None = None,
         defer_sync: bool = False,
     ):
         """Creates and initializes a new PipelineCpAsyncUmma instance.
@@ -483,19 +505,22 @@ class PipelineCpAsyncUmma(PipelineAsync):
         :type producer_group: CooperativeGroup
         :param consumer_group: CooperativeGroup for the consumer agent
         :type consumer_group: CooperativeGroup
-        :param barrier_storage: Pointer to the shared memory address for this pipeline's mbarriers
+        :param barrier_storage: Pointer to the shared memory address for this pipeline's
+            mbarriers
         :type barrier_storage: cute.Pointer, optional
         :param cta_layout_vmnk: Layout of the cluster shape
         :type cta_layout_vmnk: cute.Layout, optional
         :param defer_sync: Whether to defer the sync
         :type defer_sync: bool, optional
         :raises ValueError: If barrier_storage is not a cute.Pointer instance
-        :return: A new PipelineCpAsyncUmma instance configured with the provided parameters
+        :return: A new PipelineCpAsyncUmma instance configured with the provided
+            parameters
         :rtype: PipelineCpAsyncUmma
         """
         if not isinstance(barrier_storage, cute.Pointer):
             raise ValueError(
-                f"Expected barrier_storage to be a cute.Pointer, but got {type(barrier_storage)}"
+                f"Expected barrier_storage to be a cute.Pointer, "
+                f"but got {type(barrier_storage)}"
             )
 
         producer_type = PipelineOp.AsyncLoad
@@ -510,7 +535,8 @@ class PipelineCpAsyncUmma(PipelineAsync):
             producer,
         )
         # Directly create MbarrierArray for TCGen05Mma consumer, since
-        # PipelineAsync._make_sync_object does not handle TCGen05Mma in cutlass >= 4.4.0.
+        # PipelineAsync._make_sync_object does not handle TCGen05Mma in cutlass >=
+        # 4.4.0.
         sync_object_empty = MbarrierArray(
             barrier_storage=barrier_storage.align(min_align=8) + num_stages,
             num_stages=num_stages,
@@ -552,7 +578,5 @@ class PipelineCpAsyncUmma(PipelineAsync):
         )
 
     def consumer_release(self, state: PipelineState):
-        """
-        UMMA consumer release buffer empty, cta_group needs to be provided.
-        """
+        """UMMA consumer release buffer empty, cta_group needs to be provided."""
         self.sync_object_empty.arrive(state.index, self.consumer_mask, self.cta_group)

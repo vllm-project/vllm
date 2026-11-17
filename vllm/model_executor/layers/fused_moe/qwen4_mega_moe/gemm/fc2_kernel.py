@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
@@ -27,11 +30,10 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 # Vendored from FlashInfer 0.7.2.post1:
-# flashinfer/fused_moe/cute_dsl/blackwell/blockscaled_contiguous_grouped_gemm_finalize_fusion.py
+# flashinfer/fused_moe/cute_dsl/blackwell/
+#   blockscaled_contiguous_grouped_gemm_finalize_fusion.py
 # Trimmed to the NVFP4 x NVFP4 fused-finalize path: 1-CTA 128x256 MMA tiles,
 # bf16 output.
-
-from typing import Tuple, Type
 
 
 import cuda.bindings.driver as cuda
@@ -45,9 +47,9 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from .. import ptx
 from .utils import (
+    L2_EVICT_FIRST,
     blk_reduce_bf16,
     griddepcontrol_launch_dependents,
-    L2_EVICT_FIRST,
     griddepcontrol_wait,
     is_power_of_2,
     prefetch_b_tile,
@@ -91,8 +93,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
     def __init__(
         self,
         sf_vec_size: int,
-        mma_tiler_mn: Tuple[int, int],
-        cluster_shape_mn: Tuple[int, int],
+        mma_tiler_mn: tuple[int, int],
+        cluster_shape_mn: tuple[int, int],
         direct_write_home_rank: bool = False,
         k_blocks: int = 2,
         prefetch_b: bool = False,
@@ -265,7 +267,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
         self.epi_tile_n = cute.size(self.epi_tile[1])
 
-        # Setup A/B/C/Scale stage count in shared memory and ACC stage count in tensor memory
+        # Setup A/B/C/Scale stage count in shared memory and ACC stage count in tensor
+        # memory
         (
             self.num_acc_stage,
             self.num_ab_stage,
@@ -361,7 +364,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         stream: cuda.CUstream,
         permuted_idx_to_expanded_idx: cute.Tensor,
         token_final_scales: cute.Tensor,
-        direct_args: Tuple,
+        direct_args: tuple,
     ):
         """Execute the GEMM operation in steps:
         - Setup static attributes before smem/grid/tma computation
@@ -380,10 +383,12 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         :type sfa: cute.Tensor
         :param sfb: Scale factor tensor B
         :type sfb: cute.Tensor
-        :param tile_idx_to_expert_idx: Mapping from tile index to expert ID, shape (permuted_m/cta_tile_m,) where
+        :param tile_idx_to_expert_idx: Mapping from tile index to expert ID, shape
+            (permuted_m/cta_tile_m,) where
         cta_tile_m is the CTA tile M size
         :type tile_idx_to_expert_idx: cute.Tensor
-        :param num_non_exiting_tiles: Number of valid tiles (valid_m/cta_tile_m), shape (1,)
+        :param num_non_exiting_tiles: Number of valid tiles (valid_m/cta_tile_m), shape
+            (1,)
         :type num_non_exiting_tiles: cute.Tensor
         :param alpha: Alpha tensor for each group
         :type alpha: cute.Tensor
@@ -391,18 +396,20 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         :type max_active_clusters: cutlass.Constexpr
         :param stream: CUDA stream for asynchronous execution
         :type stream: cuda.CUstream
-        :param permuted_idx_to_expanded_idx: Mapping from permuted index to expanded index, shape (permuted_m,)
+        :param permuted_idx_to_expanded_idx: Mapping from permuted index to expanded
+            index, shape (permuted_m,)
         :type permuted_idx_to_expanded_idx: cute.Tensor
         :param token_final_scales: Token-wise scaling factors, shape (m, topK)
         :type token_final_scales: cute.Tensor
-        :raises TypeError: If input data types are incompatible with the MMA instruction.
+        :raises TypeError: If input data types are incompatible with the MMA
+            instruction.
         """
         # Setup static attributes before smem/grid/tma computation
-        self.a_dtype: Type[cutlass.Numeric] = a.element_type
-        self.b_dtype: Type[cutlass.Numeric] = b.element_type
-        self.out_dtype: Type[cutlass.Numeric] = out.element_type
-        self.sf_dtype: Type[cutlass.Numeric] = sfa.element_type
-        self.final_scale_dtype: Type[cutlass.Numeric] = token_final_scales.element_type
+        self.a_dtype: type[cutlass.Numeric] = a.element_type
+        self.b_dtype: type[cutlass.Numeric] = b.element_type
+        self.out_dtype: type[cutlass.Numeric] = out.element_type
+        self.sf_dtype: type[cutlass.Numeric] = sfa.element_type
+        self.final_scale_dtype: type[cutlass.Numeric] = token_final_scales.element_type
         self.a_major_mode = utils.LayoutEnum.from_tensor(a).mma_major_mode()
         self.b_major_mode = utils.LayoutEnum.from_tensor(b).mma_major_mode()
         self.gemm_output_layout = utils.LayoutEnum.ROW_MAJOR
@@ -637,9 +644,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self,
         sSF: cute.Tensor,
         tSF: cute.Tensor,
-    ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
-        """
-        Make tiledCopy for smem to tmem load for scale factor tensor, then use it to partition smem memory (source) and
+    ) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
+        """Make tiledCopy for smem to tmem load for scale factor tensor, then use it to
+        partition smem memory (source) and
         tensor memory (destination).
 
         :param sSF: The scale factor tensor in smem
@@ -647,8 +654,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         :param tSF: The scale factor tensor in tmem
         :type tSF: cute.Tensor
 
-        :return: A tuple containing (tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t) where:
-            - tiled_copy_s2t: The tiled copy operation for smem to tmem load for scale factor tensor(s2t)
+        :return: A tuple containing (tiled_copy_s2t, tCsSF_compact_s2t,
+            tCtSF_compact_s2t) where:
+            - tiled_copy_s2t: The tiled copy operation for smem to tmem load for scale
+                factor tensor(s2t)
             - tCsSF_compact_s2t: The partitioned scale factor tensor in smem
             - tSF_compact_s2t: The partitioned scale factor tensor in tmem
         :rtype: Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]
@@ -720,9 +729,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         topK: cutlass.Int32,
         tile_sched_params: utils.PersistentTileSchedulerParams,
     ):
-        """
-        GPU device kernel performing the Persistent batched GEMM computation.
-        """
+        """GPU device kernel performing the Persistent batched GEMM computation."""
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
 
@@ -1176,7 +1183,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 pipeline.PipelineUserType.Consumer, self.num_tile_stage
             )
 
-            # Get the first tile info from pipeline (scheduler has filtered out tiles >= num_non_exiting_tiles)
+            # Get the first tile info from pipeline (scheduler has filtered out tiles >=
+            # num_non_exiting_tiles)
             tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
             tile_info_pipeline.consumer_wait(tile_info_consumer_state)
             tile_info[0] = sInfo[(0, tile_info_consumer_state.index)]
@@ -1279,7 +1287,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         cache_policy=b_policy,
                     )
 
-                    # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt + k_tile + 1
+                    # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt +
+                    # k_tile + 1
                     ab_producer_state.advance()
                     peek_ab_empty_status = cutlass.Boolean(1)
                     if ab_producer_state.count < k_tile_cnt:
@@ -1376,7 +1385,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 pipeline.PipelineUserType.Consumer, self.num_tile_stage
             )
 
-            # Get the first tile info from pipeline (scheduler has filtered out tiles >= num_non_exiting_tiles)
+            # Get the first tile info from pipeline (scheduler has filtered out tiles >=
+            # num_non_exiting_tiles)
             tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
             tile_info_pipeline.consumer_wait(tile_info_consumer_state)
             tile_info[0] = sInfo[(0, tile_info_consumer_state.index)]
@@ -1830,9 +1840,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         tAcc: cute.Tensor,
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
-    ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
-        """
-        Make tiledCopy for tensor memory load, then use it to partition tensor memory (source) and register array
+    ) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
+        """Make tiledCopy for tensor memory load, then use it to partition tensor memory
+        (source) and register array
         (destination).
 
         :param tidx: The thread index in epilogue warp groups
@@ -1894,10 +1904,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         tTR_rC: cute.Tensor,
         sC: cute.Tensor,
         tiled_copy_t2r: cute.TiledCopy,
-    ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
-        """
-        Create tiled copy for register to shared memory (R2S).
-        """
+    ) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
+        """Create tiled copy for register to shared memory (R2S)."""
         atom = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(),
             self.out_dtype,
@@ -1913,17 +1921,17 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
     @staticmethod
     def _compute_stages(
         tiled_mma: cute.TiledMma,
-        mma_tiler_mnk: Tuple[int, int, int],
-        a_dtype: Type[cutlass.Numeric],
-        b_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
+        mma_tiler_mnk: tuple[int, int, int],
+        a_dtype: type[cutlass.Numeric],
+        b_dtype: type[cutlass.Numeric],
+        out_dtype: type[cutlass.Numeric],
         cta_tile: cute.Tile,
-        sf_dtype: Type[cutlass.Numeric],
+        sf_dtype: type[cutlass.Numeric],
         sf_vec_size: int,
-        final_scale_dtype: Type[cutlass.Numeric],
+        final_scale_dtype: type[cutlass.Numeric],
         num_smem_capacity: int,
         occupancy: int,
-    ) -> Tuple[int, int, int, int, int]:
+    ) -> tuple[int, int, int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
         :param tiled_mma: The tiled MMA object defining the core computation.
@@ -2030,11 +2038,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
     @staticmethod
     def _compute_grid(
-        gemm_shape: Tuple[int, int, int],
-        cta_tile_shape_mnk: Tuple[int, int, int],
-        cluster_shape_mn: Tuple[int, int],
+        gemm_shape: tuple[int, int, int],
+        cta_tile_shape_mnk: tuple[int, int, int],
+        cluster_shape_mn: tuple[int, int],
         max_active_clusters: cutlass.Constexpr,
-    ) -> Tuple[utils.PersistentTileSchedulerParams, Tuple[int, int, int]]:
+    ) -> tuple[utils.PersistentTileSchedulerParams, tuple[int, int, int]]:
         """Use persistent tile scheduler to compute the grid size based on GEMM shape.
 
         :param gemm_shape: The GEMM computation shape (M, N, L)
@@ -2071,8 +2079,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
     @staticmethod
     def can_implement(
-        mma_tiler_mn: Tuple[int, int],
-        cluster_shape_mn: Tuple[int, int],
+        mma_tiler_mn: tuple[int, int],
+        cluster_shape_mn: tuple[int, int],
         m: int,
         n: int,
         k: int,

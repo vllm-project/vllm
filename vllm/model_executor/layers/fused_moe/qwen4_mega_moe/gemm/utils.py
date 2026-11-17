@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -49,13 +50,10 @@
 # griddepcontrol_*, is_power_of_2) and the DEFAULT_SWIGLU_* constants of
 # flashinfer/tllm_enums.py. Only the symbols used by fc1_kernel/fc2_kernel/api.
 
-"""
-CuTeDSL kernel utilities for the vendored Blackwell (SM100) MoE GEMM kernels.
-"""
+"""CuTeDSL kernel utilities for the vendored Blackwell (SM100) MoE GEMM kernels."""
 
 import ctypes
 import functools
-from typing import Union
 
 import cutlass
 import cutlass._mlir.dialects.cute as _cute_ir
@@ -98,8 +96,8 @@ class _Pointer(Pointer):
         else:
             self._assumed_align = assumed_align
 
-        self._desc = None
-        self._c_pointer = None
+        self._desc: ctypes.c_void_p | None = None
+        self._c_pointer: int | None = None
         assert int(self._pointer) % self._assumed_align == 0, (
             f"pointer must be {self._assumed_align} bytes aligned"
         )
@@ -138,12 +136,9 @@ class _Pointer(Pointer):
         raise NotImplementedError("align is not supported in runtime")
 
     def verify(self, expected_py_type):
-        if expected_py_type is Pointer or (
+        return expected_py_type is Pointer or (
             isinstance(expected_py_type, ir.Value) and expected_py_type.ty is Pointer
-        ):
-            return True
-
-        return False
+        )
 
     def __str__(self) -> str:
         return f"Ptr<0x{int(self._pointer):016x}@{self._addr_space}>"
@@ -154,29 +149,19 @@ class _Pointer(Pointer):
 
 def make_ptr(
     dtype: Type[Numeric],
-    value: Union[int, ctypes._Pointer],
+    value: int,
     mem_space: AddressSpace = AddressSpace.generic,
     assumed_align=None,
 ) -> Pointer:
     """Creates a pointer from a memory address."""
-    if isinstance(value, int):
-        address_value = value
-    elif isinstance(value, ctypes._Pointer):
-        address_value = ctypes.cast(value, ctypes.c_void_p).value
-        assert address_value is not None, "Pointer address is None"
-    else:
-        raise TypeError(
-            f"Expect int or ctypes.POINTER for value but got {type(value)=}"
-        )
-
-    return _Pointer(address_value, dtype, mem_space, assumed_align=assumed_align)
+    return _Pointer(value, dtype, mem_space, assumed_align=assumed_align)
 
 
 def is_power_of_2(x: int) -> bool:
     return x > 0 and (x & (x - 1)) == 0
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _nvvm_fmin_needs_res():
     import inspect
 
@@ -185,8 +170,8 @@ def _nvvm_fmin_needs_res():
 
 @dsl_user_op
 def fmin(
-    a: Union[float, cutlass.Float32],
-    b: Union[float, cutlass.Float32],
+    a: float | cutlass.Float32,
+    b: float | cutlass.Float32,
     *,
     nan=False,
     loc=None,
@@ -266,7 +251,10 @@ def blk_reduce_bf16(dst_gemm, src_smem, size, loc=None, ip=None):
             src_smem.iterator.llvm_ptr,
             size.ir_value(),
         ],
-        "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.bf16 [$0], [$1], $2;",
+        (
+            "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.bf16"
+            " [$0], [$1], $2;"
+        ),
         "l,l,r",
         has_side_effects=True,
         loc=loc,
@@ -286,7 +274,9 @@ def _prefetch_l2_range(addr, nbytes):
 
 
 @cute.jit
-def prefetch_b_tile(b_raw, sfb_raw, expert, n_tile, rows: int, n_dim, k_dim, sf_vec: int):
+def prefetch_b_tile(
+    b_raw, sfb_raw, expert, n_tile, rows: int, n_dim, k_dim, sf_vec: int
+):
     """qwen4_mega_moe: L2 prefetch of B rows ``[n_tile * rows, +rows)`` of one
     expert and their block scales (K-major rows; scales in 128-row blocks, so
     both ranges are contiguous)."""

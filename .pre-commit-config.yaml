@@ -4,7 +4,8 @@ default_install_hook_types:
 default_stages:
   - pre-commit # Run locally
   - manual # Run in CI
-exclude: 'vllm/third_party/.*|vllm/models/kimi_k3/nvidia/ops/third_party/.*|vllm/models/kimi_k3/amd/ops/third_party/.*|vllm/model_executor/layers/fused_moe/qwen4_mega_moe/gemm/(fc1_kernel|fc2_kernel|fc2_astat_kernel|custom_pipeline|utils)\.py'
+# CLAUDE.md files are `@AGENTS.md` stubs, checked by check_agent_files.py in CI's --all-files run
+exclude: '(^|/)third_party/|(^|/)CLAUDE\.md$'
 # Revs are frozen to commit SHAs, bump them with `pre-commit autoupdate --freeze [--repo <url>]`
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit
