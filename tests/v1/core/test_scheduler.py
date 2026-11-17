@@ -3098,7 +3098,6 @@ def test_reset_prefix_cache_preserves_inflight_remote_kv(reset_connector: bool):
         output,
         ModelRunnerOutput(
             req_ids=[],
-            req_id_to_index={},
             kv_connector_output=KVConnectorOutput(
                 finished_recving={request.request_id}
             ),
@@ -3110,7 +3109,6 @@ def test_reset_prefix_cache_preserves_inflight_remote_kv(reset_connector: bool):
         output,
         ModelRunnerOutput(
             req_ids=[request.request_id],
-            req_id_to_index={request.request_id: 0},
             sampled_token_ids=[[1000]],
         ),
     )
@@ -3142,11 +3140,12 @@ def test_cache_clearing_pause_rejects_inflight_remote_kv(sleep: bool):
     assert scheduler.connector is not None
     scheduler.connector.reset_cache = Mock(return_value=True)
     core = object.__new__(EngineCore)
+    core._checkpoint_state = CheckpointState.RUNNING
     core.scheduler = scheduler
     core.model_executor = Mock()
     core.mm_receiver_cache = None
 
-    with pytest.raises(RuntimeError, match="Failed to reset the KV connector cache"):
+    with pytest.raises(RuntimeError, match="KV prefix or connector cache"):
         if sleep:
             core.sleep(level=1, mode="keep")
         else:
