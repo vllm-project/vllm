@@ -113,11 +113,14 @@ def unsupported(vllm_config) -> list[str]:
         (vllm_config.weight_transfer_config is not None, "weight updates"),
         # the GDN phase runs plain decode rows, one token a request
         (vllm_config.speculative_config is not None, "speculative decoding"),
-        # the GDN phase reads and writes one state slot a request in place
-        (
-            cc.enable_prefix_caching,
-            "GDN prefix caching (pass --no-enable-prefix-caching)",
-        ),
+        # The GDN phase reads and writes one state slot a request in place, the
+        # slot `non_spec_state_indices_tensor` names. With GDN prefix caching that
+        # is the slot of the request's current block: the GDN builder fills the
+        # captured index buffer from `mamba_aligned_state_indices`, and the model
+        # state copies every state to the new block's slot before the forward when
+        # a request crosses a block boundary, leaving the old slot as the cached
+        # prefix. A decode step then updates one slot in place, as without prefix
+        # caching, so prefix caching needs no refusal here.
         (cc.use_replayssm, "ReplaySSM"),
         (
             MambaStateDtypeCalculator.gated_delta_net_state_dtype(
