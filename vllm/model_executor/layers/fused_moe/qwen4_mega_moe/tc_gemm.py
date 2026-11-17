@@ -26,8 +26,9 @@ copies. Derived from the EP1 ``Ep1WideTc`` kernel.
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64
-from cutlass._mlir.dialects import llvm
+from cutlass import Float32, Int32, Int64, Uint8, Uint16
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from . import ptx, umma
@@ -83,8 +84,21 @@ _F_USED = 32
 _F_CLAIM = 80
 FLAG_WORDS = 128
 QUEUE = 32
+# misc words: TMEM address, the call's tag, virtual experts, the CTA's first
+# claimed job number, the staged FC2 stage per ring slot, jobs in the queue,
+# the call's first job number
+_M_TMEM = 0
+_M_TAG = 1
+_M_NV = 2
+_M_FIRST = 3
+_M_STAGED = 4
+_M_QLEN = 8
+_M_CBASE = 9
+MISC_WORDS = 10
 
 _EPI_BAR = 2
+_SMEM = cute.AddressSpace.smem
+_GMEM = cute.AddressSpace.gmem
 
 
 def _align(x: int, a: int) -> int:
@@ -109,6 +123,7 @@ class _Layout:
         assert nb % 8 == 0 and nb <= 32
         self.max_tiles = max_num_tiles(max_recv)
         self.tpt = (self.max_tiles + THREADS - 1) // THREADS
+        self.pairs = 0
         if own_hint:
             self.rows = NUM_RANKS * own_hint
             self.pairs = self.rows * SLOTS
@@ -144,14 +159,11 @@ class _Layout:
         # token) by expert, then row
         self.pbase = self.wsum + WARPS * 4
         self.list = self.pbase + (LOCAL_EXPERTS * 4 if own_hint else 0)
-        self.queue = _align(self.list + (self.pairs * 2 if own_hint else 0), 16)
+        self.queue = _align(self.list + self.pairs * 2, 16)
         self.bar = _align(self.queue + QUEUE * 4, 8)
         self.nbar = 2 * NSTAGES + 2 * NACC
-        # +0 TMEM address, +4 tag, +8 virtual experts, +12 the CTA's first
-        # claimed job number, +16 staged FC2 stage per ring slot, +32 jobs in
-        # the queue, +36 the call's first job number
         self.misc = self.bar + self.nbar * 8
-        self.smem = self.misc + 40
+        self.smem = self.misc + MISC_WORDS * 4
         self.acc_col = 0
         # scales of ring slot ``i`` at ``sfa_col + i * SF_COLS`` (SFA, then
         # SFB): a slot's copies must not wait for the previous stage's UMMAs
@@ -167,7 +179,8 @@ def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int) -> str:
     address, accumulator, SFA and SFB TMEM addresses, first-UMMA accumulate
     flag, instruction descriptor, slot-free mbarrier, accumulator-full
     mbarrier (committed if nonzero). Descriptors are offsets from one base:
-    smem addresses stay below 2^18."""
+    smem addresses stay below 2^18. CuTe's ``cute.gemm`` / ``cute.copy`` elect
+    a thread per instruction, which costs 3-11% here."""
     cpb = umma.desc_bits(0, 128, umma.SW_NONE)
     ab = umma.desc_bits(16, 512, umma.SW_64B)
     bb = umma.desc_bits(16 * nb, 128, umma.SW_NONE)
@@ -212,273 +225,6 @@ def _issue_stage(
 
 
 @dsl_user_op
-def _st_release_gpu(addr, v, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i64(addr, loc, ip), ptx._i32(v, loc, ip)],
-        "st.release.gpu.global.b32 [$0], $1;",
-        "l,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def _ld_v2(addr, *, loc=None, ip=None):
-    res = ptx._asm(
-        llvm.StructType.get_literal([T.i32()] * 2),
-        [ptx._i64(addr, loc, ip)],
-        "ld.global.v2.b32 {$0, $1}, [$2];",
-        "=r,=r,l",
-        loc,
-        ip,
-    )
-    return ptx._unpack(res, 2, loc, ip)
-
-
-@dsl_user_op
-def _st_v2(addr, a, b, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i64(addr, loc, ip), ptx._i32(a, loc, ip), ptx._i32(b, loc, ip)],
-        "st.global.v2.b32 [$0], {$1, $2};",
-        "l,r,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def _st_u8(addr, v, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i64(addr, loc, ip), ptx._i32(v, loc, ip)],
-        "st.global.u8 [$0], $1;",
-        "l,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def _ld_f32(addr, *, loc=None, ip=None):
-    return Float32(
-        ptx._asm(
-            T.f32(),
-            [ptx._i64(addr, loc, ip)],
-            "ld.global.f32 $0, [$1];",
-            "=f,l,~{memory}",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def _lds_f32(addr, *, loc=None, ip=None):
-    return Float32(
-        ptx._asm(
-            T.f32(),
-            [ptx._i32(addr, loc, ip)],
-            "ld.shared.f32 $0, [$1];",
-            "=f,r,~{memory}",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def _red_v4_bf16x2(addr, a, b, c, d, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i64(addr, loc, ip)] + [ptx._i32(x, loc, ip) for x in (a, b, c, d)],
-        "red.global.add.noftz.v4.bf16x2 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def _mbar_arrive(addr, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i32(addr, loc, ip)],
-        "mbarrier.arrive.shared::cta.b64 _, [$0];",
-        "r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def _sts_release(addr, v, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i32(addr, loc, ip), ptx._i32(v, loc, ip)],
-        "st.release.cta.shared::cta.b32 [$0], $1;",
-        "r,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def _lds_acquire(addr, *, loc=None, ip=None):
-    return Int32(
-        ptx._asm(
-            T.i32(),
-            [ptx._i32(addr, loc, ip)],
-            "ld.acquire.cta.shared::cta.b32 $0, [$1];",
-            "=r,r,~{memory}",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def _vote_all(v, *, loc=None, ip=None):
-    return Int32(
-        ptx._asm(
-            T.i32(),
-            [ptx._i32(v, loc, ip)],
-            "{ .reg .pred p, q; setp.ne.u32 p, $1, 0;"
-            " vote.sync.all.pred q, p, 0xffffffff; selp.u32 $0, 1, 0, q; }",
-            "=r,r",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def _shfl_idx_i32(v, src, *, loc=None, ip=None):
-    return Int32(
-        ptx._asm(
-            T.i32(),
-            [ptx._i32(v, loc, ip), ptx._i32(src, loc, ip)],
-            "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;",
-            "=r,r,r",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def _shfl_up_i32(v, d, *, loc=None, ip=None):
-    return Int32(
-        ptx._asm(
-            T.i32(),
-            [ptx._i32(v, loc, ip), ptx._i32(d, loc, ip)],
-            "shfl.sync.up.b32 $0, $1, $2, 0, 0xffffffff;",
-            "=r,r,r",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def _shfl_down_i32(v, d, *, loc=None, ip=None):
-    return Int32(
-        ptx._asm(
-            T.i32(),
-            [ptx._i32(v, loc, ip), ptx._i32(d, loc, ip)],
-            "shfl.sync.down.b32 $0, $1, $2, 0x1f, 0xffffffff;",
-            "=r,r,r",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def _shfl_bfly_f32(v, mask, *, loc=None, ip=None):
-    return Float32(
-        ptx._asm(
-            T.f32(),
-            [ptx._f32(v, loc, ip), ptx._i32(mask, loc, ip)],
-            "shfl.sync.bfly.b32 $0, $1, $2, 0x1f, 0xffffffff;",
-            "=f,f,r",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def _shfl_down_f32(v, d, *, loc=None, ip=None):
-    return Float32(
-        ptx._asm(
-            T.f32(),
-            [ptx._f32(v, loc, ip), ptx._i32(d, loc, ip)],
-            "shfl.sync.down.b32 $0, $1, $2, 0x1f, 0xffffffff;",
-            "=f,f,r",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def _popc(v, *, loc=None, ip=None):
-    return Int32(
-        ptx._asm(T.i32(), [ptx._i32(v, loc, ip)], "popc.b32 $0, $1;", "=r,r", loc, ip)
-    )
-
-
-@dsl_user_op
-def _red_or_if(addr, v, pred, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i32(x, loc, ip) for x in (addr, v, pred)],
-        "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p red.shared.or.b32 [$0], $1; }",
-        "r,r,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def _sts_u16_if(addr, v, pred, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i32(x, loc, ip) for x in (addr, v, pred)],
-        "{ .reg .pred p; .reg .b16 h; setp.ne.b32 p, $2, 0; cvt.u16.u32 h, $1;"
-        " @p st.shared.u16 [$0], h; }",
-        "r,r,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def _lds_u16(addr, *, loc=None, ip=None):
-    return Int32(
-        ptx._asm(
-            T.i32(),
-            [ptx._i32(addr, loc, ip)],
-            "ld.shared.u16 $0, [$1];",
-            "=r,r,~{memory}",
-            loc,
-            ip,
-        )
-    )
-
-
-@cute.jit
-def _pick(vals, q):
-    """``vals[q]`` for a dynamic index ``q`` into a short list."""
-    res = vals[0] * Int32(q == 0)
-    for k in cutlass.range_constexpr(1, len(vals)):
-        res = res + vals[k] * Int32(q == k)
-    return res
-
-
-@dsl_user_op
 def _e2m1x2(lo, hi, *, loc=None, ip=None):
     """Two floats -> one E2M1x2 byte (lo in the low nibble)."""
     return Int32(
@@ -493,6 +239,51 @@ def _e2m1x2(lo, hi, *, loc=None, ip=None):
             ip=ip,
         )
     )
+
+
+@dsl_user_op
+def _fence_before(*, loc=None, ip=None):
+    nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.BEFORE_THREAD_SYNC, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _fence_after(*, loc=None, ip=None):
+    nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.AFTER_THREAD_SYNC, loc=loc, ip=ip)
+
+
+def _sptr(addr, dtype=Int32, align=4):
+    return cute.make_ptr(dtype, addr, _SMEM, assumed_align=align)
+
+
+def _gptr(addr, dtype=Int32, align=4):
+    return cute.make_ptr(dtype, addr, _GMEM, assumed_align=align)
+
+
+def _smem(addr, n, dtype=Int32, align=4):
+    """The ``n`` values at smem byte address ``addr``."""
+    return cute.make_tensor(_sptr(addr, dtype, align), cute.make_layout(n))
+
+
+def _gmem(addr, shape, dtype=Int32, align=4):
+    return cute.make_tensor(_gptr(addr, dtype, align), cute.make_layout(shape))
+
+
+def _ldg(addr, dtype=Int32, **kw):
+    return cute.arch.load(_gptr(addr, dtype), dtype, **kw)
+
+
+def _atom_inc(addr):
+    """Relaxed gpu-scope fetch-and-increment of the global word at ``addr``."""
+    return cute.arch.atomic_add(_gptr(addr), Int32(1), sem="relaxed", scope="gpu")
+
+
+@cute.jit
+def _pick(vals, q):
+    """``vals[q]`` for a dynamic index ``q`` into a short list."""
+    res = vals[0] * Int32(q == 0)
+    for k in cutlass.range_constexpr(1, len(vals)):
+        res = res + vals[k] * Int32(q == k)
+    return res
 
 
 class TcGemm:
@@ -571,13 +362,16 @@ class TcGemm:
             use_pdl=True,
         )
 
+    def _misc(self, base):
+        return _smem(base + self.L.misc, MISC_WORDS)
+
     @cute.jit
     def _claim(self, flags):
         """Lane 0: the next global job number (one claim per CTA past the
         call's last job); other lanes 0."""
         v = Int32(0)
         if cute.arch.lane_idx() == 0:
-            v = ptx.atom_add_gpu(flags + _F_CLAIM * 4, 1)
+            v = _atom_inc(flags + _F_CLAIM * 4)
         return v
 
     @cute.jit
@@ -585,19 +379,20 @@ class TcGemm:
         """This CTA's ``k``-th job (posted by the producer warp): FC1 jobs
         ``c < 10 nu`` are ``(c // 10, c % 10)``, then FC2 jobs, all by
         virtual expert; from ``20 nu`` on: no more jobs."""
-        while _lds_acquire(base + self.L.misc + 32) <= k:
+        qlen = self._misc(base).iterator + _M_QLEN
+        while cute.arch.load(qlen, Int32, sem="acquire", scope="cta") <= k:
             pass
-        return ptx.lds_b32(base + self.L.queue + (k % QUEUE) * 4)
+        return _smem(base + self.L.queue, QUEUE)[k % QUEUE]
 
     @cute.jit
     def _bar(self, base, i):
-        return base + self.L.bar + i * 8
+        return _sptr(base + self.L.bar + i * 8, Int64, 8)
 
     @cute.jit
     def _info(self, base, v):
         """(local expert, first perm position, tokens) of virtual expert
         ``v``."""
-        x = ptx.lds_b32(base + self.L.vinfo + v * 4)
+        x = _smem(base + self.L.vinfo, self.L.nvmax)[v]
         return x & 511, (x >> 9) & 65535, x >> 25
 
     @cute.jit
@@ -606,13 +401,13 @@ class TcGemm:
         ``pos``."""
         res = (Int32(0), Int32(0))
         if cutlass.const_expr(self.own_hint):
-            p = _lds_u16(base + self.L.list + pos * 2)
+            p = Int32(_smem(base + self.L.list, self.L.pairs, Uint16, 2)[pos])
             r = p // SLOTS
             q = r // self.own_hint
             row = q * self.cap + r - q * self.own_hint
             res = (row, row * SLOTS + p - r * SLOTS)
         else:
-            ex = ptx.ld_b32(lws + self.ll.perm + Int64(pos) * 4)
+            ex = _ldg(lws + self.ll.perm + Int64(pos) * 4)
             res = (ex // SLOTS, ex)
         return res
 
@@ -641,44 +436,49 @@ class TcGemm:
         alloc = cutlass.utils.SmemAllocator()
         smem = alloc.allocate_array(Int32, L.smem // 4, byte_alignment=1024)
         base = smem.toint()
+        misc = self._misc(base)
 
         if tidx == 0:
             for i in cutlass.range_constexpr(NSTAGES):
-                ptx.mbar_init(self._bar(base, i), 2)
-                ptx.mbar_init(self._bar(base, NSTAGES + i), 1)
+                cute.arch.mbarrier_init(self._bar(base, i), 2)
+                cute.arch.mbarrier_init(self._bar(base, NSTAGES + i), 1)
             for a in cutlass.range_constexpr(NACC):
-                ptx.mbar_init(self._bar(base, 2 * NSTAGES + a), 1)
-                ptx.mbar_init(self._bar(base, 2 * NSTAGES + NACC + a), EPI_WARPS)
+                cute.arch.mbarrier_init(self._bar(base, 2 * NSTAGES + a), 1)
+                cute.arch.mbarrier_init(
+                    self._bar(base, 2 * NSTAGES + NACC + a), EPI_WARPS
+                )
             for i in cutlass.range_constexpr(NSTAGES):
-                ptx.sts_b32(base + L.misc + 16 + 4 * i, 0)
-            ptx.sts_b32(base + L.misc + 32, 0)
-            ptx.mbar_fence_init()
+                misc[_M_STAGED + i] = Int32(0)
+            misc[_M_QLEN] = Int32(0)
+            cute.arch.mbarrier_init_fence()
         if warp == MMA_WARP:
-            umma.tmem_alloc(base + L.misc, TMEM_COLS)
+            cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + _M_TMEM)
+            cute.arch.relinquish_tmem_alloc_permit()
         alphas = []
         for k in cutlass.range_constexpr((2 * LOCAL_EXPERTS + THREADS - 1) // THREADS):
             i = cutlass.min(tidx + THREADS * k, 2 * LOCAL_EXPERTS - 1)
             src = alpha1 + Int64(i) * 4
             if i >= LOCAL_EXPERTS:
                 src = alpha2 + Int64(i - LOCAL_EXPERTS) * 4
-            alphas.append(ptx.ld_b32(src))
-        umma.fence_before()
+            alphas.append(_ldg(src, Float32))
+        _fence_before()
         cute.arch.barrier()
-        umma.fence_after()
+        _fence_after()
         if cutlass.const_expr(self.early):
             self._wait_exchange(local, lws)
         else:
             cute.arch.griddepcontrol_wait()
 
+        alpha = _smem(base + L.alpha, 2 * LOCAL_EXPERTS, Float32)
         for k in cutlass.range_constexpr(len(alphas)):
             i = tidx + THREADS * k
             if i < 2 * LOCAL_EXPERTS:
-                ptx.sts_b32(base + L.alpha + i * 4, alphas[k])
+                alpha[i] = alphas[k]
         if cutlass.const_expr(self.own_hint):
             self._tables_own(local, rank, flags, base)
         else:
             self._tables(lws, flags, base)
-        nu = ptx.lds_b32(base + L.misc + 8)
+        nu = misc[_M_NV]
         if warp < EPI_WARPS:
             self._epilogue(local, lws, gs2_ptr, acc, rq, rs, wfl, base, nu)
         if warp == MMA_WARP:
@@ -687,11 +487,14 @@ class TcGemm:
             self._stage(local, lws, rq, rs, wfl, flags, base, nu)
         if warp == PROD_WARP:
             self._produce(tmap13, w13_sf, tmap2, w2_sf, flags, base, nu)
-        umma.fence_before()
+        _fence_before()
         cute.arch.barrier()
         if warp == MMA_WARP:
-            umma.fence_after()
-            umma.tmem_dealloc(ptx.lds_b32(base + L.misc), TMEM_COLS)
+            _fence_after()
+            cute.arch.dealloc_tmem(
+                cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + _M_TMEM),
+                TMEM_COLS,
+            )
         if cutlass.const_expr(self.early):
             # complete only after DispatchSort, as Combine's wait assumes
             cute.arch.griddepcontrol_wait()
@@ -702,38 +505,41 @@ class TcGemm:
         (as DispatchSort does), then the CTA syncs."""
         tidx, _, _ = cute.arch.thread_idx()
         if tidx < NUM_RANKS:
-            target = ptx.ld_volatile_b32(lws + self.ll.epoch) + 1
-            addr = local + self.sl.disp_cnt + tidx * 4
-            while ptx.ld_relaxed_sys(addr) - target < 0:
+            target = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") + 1
+            cnt = _gptr(local + self.sl.disp_cnt + tidx * 4)
+            while cute.arch.load(cnt, Int32, sem="relaxed", scope="sys") - target < 0:
                 pass
-            ptx.ld_acquire_sys(addr)
+            cute.arch.load(cnt, Int32, sem="acquire", scope="sys")
         cute.arch.barrier()
 
     @cute.jit
     def _tables(self, lws, flags, base):
         """All threads: the call's tag, the CTA's first claimed job number
-        (``misc + 12``) and the virtual experts (``vinfo``, count at
-        ``misc + 8``): each tile of DispatchSort's tables in chunks of up to
-        ``nb`` tokens, in tile order."""
+        and the virtual experts (``vinfo``, their count in ``misc``): each
+        tile of DispatchSort's tables in chunks of up to ``nb`` tokens, in
+        tile order."""
         L, ll = self.L, self.ll
         nb = self.nb
         tidx, _, _ = cute.arch.thread_idx()
         warp = tidx // 32
         lane = tidx % 32
-        nt = ptx.ld_b32(lws + ll.ntiles)
+        misc = self._misc(base)
+        wsum = _smem(base + L.wsum, WARPS)
+        vinfo = _smem(base + L.vinfo, L.nvmax)
+        nt = _ldg(lws + ll.ntiles)
         exps = []
         lims = []
         for k in cutlass.range_constexpr(L.tpt):
             t = cutlass.min(tidx * L.tpt + k, L.max_tiles - 1)
-            exps.append(ptx.ld_b32(lws + ll.tile_expert + t * 4))
-            lims.append(ptx.ld_b32(lws + ll.tile_limit + t * 4))
+            exps.append(_ldg(lws + ll.tile_expert + t * 4))
+            lims.append(_ldg(lws + ll.tile_limit + t * 4))
         ep = Int32(0)
         cbase = Int32(0)
         if tidx == 0:
-            ep = ptx.ld_volatile_b32(flags)
-            cbase = ptx.ld_volatile_b32(flags + _F_BASE * 4)
+            ep = _ldg(flags, sem="relaxed", scope="sys")
+            cbase = _ldg(flags + _F_BASE * 4, sem="relaxed", scope="sys")
         if warp == PROD_WARP and lane == 0:
-            ptx.sts_b32(base + L.misc + 12, ptx.atom_add_gpu(flags + _F_CLAIM * 4, 1))
+            misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
         cnts = []
         own = Int32(0)
         for k in cutlass.range_constexpr(L.tpt):
@@ -745,19 +551,19 @@ class TcGemm:
             own = own + (c + nb - 1) // nb
         x = own
         for d in cutlass.range_constexpr(5):
-            y = _shfl_up_i32(x, 1 << d)
+            y = cute.arch.shuffle_sync_up(x, 1 << d)
             if lane >= (1 << d):
                 x = x + y
         if lane == 31:
-            ptx.sts_b32(base + L.wsum + warp * 4, x)
+            wsum[warp] = x
         if tidx == 0:
-            ptx.sts_b32(base + L.misc + 4, ep + 1)
-            ptx.sts_b32(base + L.misc + 36, cbase)
+            misc[_M_TAG] = ep + 1
+            misc[_M_CBASE] = cbase
         cute.arch.barrier()
         pre = Int32(0)
         tot = Int32(0)
         for w in cutlass.range_constexpr(WARPS):
-            ws = ptx.lds_b32(base + L.wsum + w * 4)
+            ws = wsum[w]
             if w < warp:
                 pre = pre + ws
             tot = tot + ws
@@ -767,16 +573,15 @@ class TcGemm:
             c = cnts[k]
             j = Int32(0)
             while nb * j < c:
-                ptx.sts_b32(
-                    base + L.vinfo + (vb + j) * 4,
+                vinfo[vb + j] = (
                     exps[k]
                     | ((t * TILE_M + nb * j) << 9)
-                    | (cutlass.min(c - nb * j, nb) << 25),
+                    | (cutlass.min(c - nb * j, nb) << 25)
                 )
                 j += 1
             vb = vb + j
         if tidx == 0:
-            ptx.sts_b32(base + L.misc + 8, tot)
+            misc[_M_NV] = tot
         cute.arch.barrier()
 
     @cute.jit
@@ -792,25 +597,34 @@ class TcGemm:
         tidx, _, _ = cute.arch.thread_idx()
         warp = tidx // 32
         lane = tidx % 32
+        misc = self._misc(base)
+        mask = _smem(base + L.mask, LOCAL_EXPERTS * mw)
+        wsum = _smem(base + L.wsum, WARPS)
+        vinfo = _smem(base + L.vinfo, L.nvmax)
+        pbase = _smem(base + L.pbase, LOCAL_EXPERTS)
+        plist = _smem(base + L.list, L.pairs, Uint16, 2)
         lo_e = rank * LOCAL_EXPERTS
-        ms = [ptx.ld_volatile_b32(local + sl.recv_m + q * 4) for q in range(NUM_RANKS)]
+        ms = [
+            _ldg(local + sl.recv_m + q * 4, sem="relaxed", scope="sys")
+            for q in range(NUM_RANKS)
+        ]
         ids = []
         for k in cutlass.range_constexpr(L.npt):
             p = cutlass.min(tidx + THREADS * k, L.pairs - 1)
             r = p // SLOTS
             q = r // hm
             row = Int64(q * self.cap + r - q * hm)
-            ids.append(ptx.ld_b32(local + sl.ids + (row * SLOTS + p - r * SLOTS) * 4))
+            ids.append(_ldg(local + sl.ids + (row * SLOTS + p - r * SLOTS) * 4))
         ep = Int32(0)
         cbase = Int32(0)
         if tidx == 0:
-            ep = ptx.ld_volatile_b32(flags)
-            cbase = ptx.ld_volatile_b32(flags + _F_BASE * 4)
+            ep = _ldg(flags, sem="relaxed", scope="sys")
+            cbase = _ldg(flags + _F_BASE * 4, sem="relaxed", scope="sys")
         if warp == PROD_WARP and lane == 0:
-            ptx.sts_b32(base + L.misc + 12, ptx.atom_add_gpu(flags + _F_CLAIM * 4, 1))
+            misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
         i = tidx
         while i < LOCAL_EXPERTS * mw:
-            ptx.sts_b32(base + L.mask + i * 4, 0)
+            mask[i] = Int32(0)
             i += THREADS
         cute.arch.barrier()
         les = []
@@ -823,33 +637,37 @@ class TcGemm:
             ok = ok * Int32(le >= 0) * Int32(le < LOCAL_EXPERTS)
             le = le * ok - (1 - ok)
             les.append(le)
-            _red_or_if(
-                base + L.mask + (cutlass.max(le, 0) * mw + r // 32) * 4,
-                1 << (r % 32),
-                ok,
-            )
+            if ok != 0:
+                cute.arch.red(
+                    mask.iterator + (le * mw + r // 32),
+                    Int32(1) << (r % 32),
+                    op="or",
+                    dtype="b32",
+                    sem="relaxed",
+                    scope="cta",
+                )
         cute.arch.barrier()
         c = Int32(0)
         if tidx < LOCAL_EXPERTS:
             for w in cutlass.range_constexpr(mw):
-                c = c + _popc(ptx.lds_b32(base + L.mask + (tidx * mw + w) * 4))
+                c = c + cute.arch.popc(mask[tidx * mw + w])
         nv = (c + nb - 1) // nb
         own = (c << 16) | nv
         x = own
         for d in cutlass.range_constexpr(5):
-            y = _shfl_up_i32(x, 1 << d)
+            y = cute.arch.shuffle_sync_up(x, 1 << d)
             if lane >= (1 << d):
                 x = x + y
         if lane == 31:
-            ptx.sts_b32(base + L.wsum + warp * 4, x)
+            wsum[warp] = x
         if tidx == 0:
-            ptx.sts_b32(base + L.misc + 4, ep + 1)
-            ptx.sts_b32(base + L.misc + 36, cbase)
+            misc[_M_TAG] = ep + 1
+            misc[_M_CBASE] = cbase
         cute.arch.barrier()
         pre = Int32(0)
         tot = Int32(0)
         for w in cutlass.range_constexpr(WARPS):
-            ws = ptx.lds_b32(base + L.wsum + w * 4)
+            ws = wsum[w]
             if w < warp:
                 pre = pre + ws
             tot = tot + ws
@@ -857,30 +675,30 @@ class TcGemm:
         pb = ex >> 16
         vb = ex & 0xFFFF
         if tidx < LOCAL_EXPERTS:
-            ptx.sts_b32(base + L.pbase + tidx * 4, pb)
+            pbase[tidx] = pb
             j = Int32(0)
             while j < nv:
-                ptx.sts_b32(
-                    base + L.vinfo + (vb + j) * 4,
-                    tidx | ((pb + nb * j) << 9) | (cutlass.min(c - nb * j, nb) << 25),
+                vinfo[vb + j] = (
+                    tidx | ((pb + nb * j) << 9) | (cutlass.min(c - nb * j, nb) << 25)
                 )
                 j += 1
         if tidx == 0:
-            ptx.sts_b32(base + L.misc + 8, tot & 0xFFFF)
+            misc[_M_NV] = tot & 0xFFFF
         cute.arch.barrier()
         for k in cutlass.range_constexpr(L.npt):
             p = tidx + THREADS * k
             le = cutlass.max(les[k], 0)
             r = cutlass.min(p, L.pairs - 1) // SLOTS
-            pos = ptx.lds_b32(base + L.pbase + le * 4)
+            pos = pbase[le]
             for w in cutlass.range_constexpr(mw):
-                bits = ptx.lds_b32(base + L.mask + (le * mw + w) * 4)
+                bits = mask[le * mw + w]
                 if r // 32 == w:
                     bits = bits & ((1 << (r % 32)) - 1)
                 if r // 32 < w:
                     bits = Int32(0)
-                pos = pos + _popc(bits)
-            _sts_u16_if(base + L.list + pos * 2, p, Int32(les[k] >= 0))
+                pos = pos + cute.arch.popc(bits)
+            if les[k] >= 0:
+                plist[pos] = Uint16(p)
         cute.arch.barrier()
 
     @cute.jit
@@ -895,10 +713,11 @@ class TcGemm:
         if lane == 0:
             full = self._bar(base, slot)
             dst = base + slot * self.L.stage
-            ptx.mbar_expect_tx(full, STAGE_TX)
+            cute.arch.mbarrier_arrive_and_expect_tx(full, STAGE_TX)
             ef = self.evict_first
-            umma.tma_3d(dst, tmap, Int32(0), row0, Int32(z), full, ef)
-            umma.bulk_g2s(dst + A_BYTES, sfsrc, SFA_BYTES, full, ef)
+            fb = full.toint()
+            umma.tma_3d(dst, tmap, Int32(0), row0, Int32(z), fb, ef)
+            umma.bulk_g2s(dst + A_BYTES, sfsrc, SFA_BYTES, fb, ef)
         cute.arch.sync_warp()
 
     @cute.jit
@@ -912,23 +731,26 @@ class TcGemm:
         number instead. A CTA that read the next call's first job number (it
         started after the last FC2 job advanced it) sees a negative job: its
         claim was past the end."""
-        L = self.L
-        cbase = ptx.lds_b32(base + L.misc + 36)
+        misc = self._misc(base)
+        queue = _smem(base + self.L.queue, QUEUE)
+        cbase = misc[_M_CBASE]
         total = nu * (FC1_JOBS + FC2_JOBS)
-        nxt = ptx.lds_b32(base + L.misc + 12)
+        nxt = misc[_M_FIRST]
         if nu == 0:  # noqa: SIM102
             if cute.arch.lane_idx() == 0:
-                ptx.atom_add_gpu(flags + _F_BASE * 4, 1)
+                _atom_inc(flags + _F_BASE * 4)
         s = Int32(0)
         k = Int32(0)
         done = Int32(0)
         while done == Int32(0):
-            c = _shfl_idx_i32(nxt, 0) - cbase
+            c = cute.arch.shuffle_sync(nxt, 0) - cbase
             if c < 0:
                 c = total
             if cute.arch.lane_idx() == 0:
-                ptx.sts_b32(base + L.queue + (k % QUEUE) * 4, c)
-                _sts_release(base + L.misc + 32, k + 1)
+                queue[k % QUEUE] = c
+                cute.arch.store(
+                    misc.iterator + _M_QLEN, k + 1, sem="release", scope="cta"
+                )
             if c >= total:
                 done = Int32(1)
                 cute.arch.griddepcontrol_launch_dependents()
@@ -960,7 +782,7 @@ class TcGemm:
 
     @cute.jit
     def _wait(self, bar, parity):
-        while ptx.mbar_try_wait(bar, parity) == Int32(0):
+        while Int32(cute.arch.mbarrier_try_wait(bar, parity)) == 0:
             pass
 
     @cute.jit
@@ -970,7 +792,7 @@ class TcGemm:
         for the job's ``last`` stage, signals the accumulator."""
         slot = s % NSTAGES
         self._wait(self._bar(base, slot), (s // NSTAGES) & 1)
-        umma.fence_after()
+        _fence_after()
         sfa = taddr + self.L.sfa_col + slot * SF_COLS
         _issue_stage(
             base + slot * self.L.stage,
@@ -979,8 +801,8 @@ class TcGemm:
             sfa + 4 * CHUNKS,
             acc0,
             idesc,
-            self._bar(base, NSTAGES + slot),
-            self._bar(base, 2 * NSTAGES + a) * last,
+            self._bar(base, NSTAGES + slot).toint(),
+            self._bar(base, 2 * NSTAGES + a).toint() * last,
             text=self.text,
         )
 
@@ -989,7 +811,7 @@ class TcGemm:
         """MMA warp: an FC1 job accumulates its 4 stages into one accumulator
         (``NACC`` of them, ``nb`` columns each), an FC2 job each stage into
         its own; N is the virtual expert's token count rounded up to 8."""
-        taddr = ptx.lds_b32(base + self.L.misc)
+        taddr = self._misc(base)[_M_TMEM]
         total = nu * (FC1_JOBS + FC2_JOBS)
         idesc0 = Int32(umma.instr_desc_nvf4(8) & ~(63 << 17))
         s = Int32(0)
@@ -1042,12 +864,17 @@ class TcGemm:
     def _publish(self, s, base, fc2: bool):
         """Staging warp: stage ``s``'s B operand is in place."""
         slot = s % NSTAGES
-        ptx.fence_proxy_async_shared()
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_warp()
         if cute.arch.lane_idx() == 0:
             if cutlass.const_expr(fc2):
-                _sts_release(base + self.L.misc + 16 + 4 * slot, s + 1)
-            _mbar_arrive(self._bar(base, slot))
+                cute.arch.store(
+                    self._misc(base).iterator + (_M_STAGED + slot),
+                    s + 1,
+                    sem="release",
+                    scope="cta",
+                )
+            cute.arch.mbarrier_arrive(self._bar(base, slot))
 
     @cute.jit
     def _stage(self, local, lws, rq, rs, wfl, flags, base, nu):
@@ -1058,7 +885,7 @@ class TcGemm:
         warp = cute.arch.thread_idx()[0] // 32
         lane = cute.arch.lane_idx()
         kw = warp - STG_WARP
-        tag = ptx.lds_b32(base + self.L.misc + 4)
+        tag = self._misc(base)[_M_TAG]
         total = nu * (FC1_JOBS + FC2_JOBS)
         s = Int32(0)
         k = Int32(0)
@@ -1099,24 +926,29 @@ class TcGemm:
     def _load_b(self, src, ssrc):
         """This lane's token's K slice (320 B at ``src``) and its scales (40 B
         at ``ssrc``)."""
-        d = []
-        for j in cutlass.range_constexpr(SLICE // 16):
-            d.append(ptx.ld_v4(src + j * 16))
-        sf = []
-        for j in cutlass.range_constexpr(SLICE_SF // 8):
-            sf.extend(_ld_v2(ssrc + j * 8))
+        d = cute.make_rmem_tensor((4, SLICE // 16), Int32)
+        cute.autovec_copy(_gmem(src, (4, SLICE // 16), align=16), d)
+        sf = cute.make_rmem_tensor(SLICE_SF // 4, Int32)
+        cute.autovec_copy(_gmem(ssrc, SLICE_SF // 4, align=8), sf)
         return d, sf
 
     @cute.jit
     def _store_b(self, b, c, cnt, st):
         """Column ``c`` (if below ``cnt``) of stage ``st``'s B operand and its
-        scale rows from ``_load_b``."""
+        scale rows from ``_load_b``: 16 B K columns ``nb`` columns apart, the
+        scale rows ``sfb_pitch`` apart."""
         d, sf = b
         if c < cnt:
-            for j in cutlass.range_constexpr(SLICE // 16):
-                ptx.sts_v4(st + B_OFF + j * (16 * self.nb) + c * 16, *d[j])
-            for w in cutlass.range_constexpr(CHUNKS):
-                ptx.sts_b32(st + self.L.sfb_off + w * self.L.sfb_pitch + c * 16, sf[w])
+            dst = cute.make_tensor(
+                _sptr(st + B_OFF + c * 16, align=16),
+                cute.make_layout((4, SLICE // 16), stride=(1, 4 * self.nb)),
+            )
+            cute.autovec_copy(d, dst)
+            sfd = cute.make_tensor(
+                _sptr(st + self.L.sfb_off + c * 16),
+                cute.make_layout(SLICE_SF // 4, stride=self.L.sfb_pitch // 4),
+            )
+            cute.autovec_copy(sf, sfd)
 
     @cute.jit
     def _stage_fc2(self, g, s, rq, rs, wfl, flags, tag, base, nu):
@@ -1125,13 +957,11 @@ class TcGemm:
         lane = cute.arch.lane_idx()
         v = g // FC2_JOBS
         _, start, cnt = self._info(base, v)
-        fl = wfl + (v * JOB_FLAGS + lane % JOB_FLAGS) * 4
+        fl = _gptr(wfl + (v * JOB_FLAGS + lane % JOB_FLAGS) * 4)
         ok = Int32(0)
         while ok == Int32(0):
-            good = Int32(1)
-            if ptx.ld_acquire_gpu(fl) != tag:
-                good = Int32(0)
-            ok = _vote_all(good)
+            got = cute.arch.load(fl, Int32, sem="acquire", scope="gpu")
+            ok = Int32(cute.arch.vote_all_sync(got == tag))
         cute.arch.sync_warp()
         pos = start + cutlass.min(lane, cnt - 1)
         b = self._load_b(rq + Int64(pos) * I_ROW, rs + Int64(pos) * IS_ROW)
@@ -1148,15 +978,13 @@ class TcGemm:
         if lane == 0:  # noqa: SIM102
             # the call's last FC2 job to read its intermediates advances the
             # tag and the job numbers (every CTA claims once past the last job)
-            if ptx.atom_add_gpu(flags + _F_USED * 4, 1) + 1 == nu * FC2_JOBS:
-                ptx.st_b32(flags + _F_USED * 4, 0)
-                ptx.st_b32(
-                    flags + _F_BASE * 4,
-                    ptx.lds_b32(base + self.L.misc + 36)
-                    + nu * (FC1_JOBS + FC2_JOBS)
-                    + self.G,
+            if _atom_inc(flags + _F_USED * 4) + 1 == nu * FC2_JOBS:
+                cute.arch.store(_gptr(flags + _F_USED * 4), Int32(0))
+                cute.arch.store(
+                    _gptr(flags + _F_BASE * 4),
+                    self._misc(base)[_M_CBASE] + nu * (FC1_JOBS + FC2_JOBS) + self.G,
                 )
-                ptx.st_b32(flags, tag)
+                cute.arch.store(_gptr(flags), tag)
 
     @cute.jit
     def _epilogue(self, local, lws, gs2_ptr, acc, rq, rs, wfl, base, nu):
@@ -1164,9 +992,11 @@ class TcGemm:
         tidx, _, _ = cute.arch.thread_idx()
         warp = tidx // 32
         lane = tidx % 32
-        gs2 = ptx.as_f32(ptx.ld_b32(gs2_ptr))
-        tag = ptx.lds_b32(base + L.misc + 4)
-        tl = ptx.lds_b32(base + L.misc) + ((warp * 32) << 16) + L.acc_col
+        misc = self._misc(base)
+        alpha = _smem(base + L.alpha, 2 * LOCAL_EXPERTS, Float32)
+        gs2 = _ldg(gs2_ptr, Float32)
+        tag = misc[_M_TAG]
+        tl = misc[_M_TMEM] + ((warp * 32) << 16) + L.acc_col
         total = nu * (FC1_JOBS + FC2_JOBS)
         s = Int32(0)
         k = Int32(0)
@@ -1181,17 +1011,18 @@ class TcGemm:
                 v = c // FC1_JOBS
                 jb = c % FC1_JOBS
                 e, start, cnt = self._info(base, v)
-                al = _lds_f32(base + L.alpha + e * 4)
+                al = alpha[e]
                 ta = self._acc_wait(base, tl, ka)
                 # token groups of 4: warps 0-1 (up rows) take the even ones,
                 # warps 2-3 (gate rows) the odd ones; slot c of gbuf holds the
                 # half of token c the other pair needs
+                gb = _smem(gbuf, L.gsz // 4)
                 odd = warp // 2
                 g = 1 - odd
                 while 4 * g < cnt:
                     x = umma.ld_acc(ta + 4 * g, 4)
                     for i in cutlass.range_constexpr(4):
-                        ptx.sts_b32(gbuf + ((4 * g + i) * 64 + tidx % 64) * 4, x[i])
+                        gb[(4 * g + i) * 64 + tidx % 64] = x[i]
                     g += 2
                 cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
                 g = odd
@@ -1202,19 +1033,28 @@ class TcGemm:
                 self._acc_free(base, ka)
                 cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
                 if tidx == 0:
-                    _st_release_gpu(wfl + (v * JOB_FLAGS + jb) * 4, tag)
+                    cute.arch.store(
+                        _gptr(wfl + (v * JOB_FLAGS + jb) * 4),
+                        tag,
+                        sem="release",
+                        scope="gpu",
+                    )
                 s += FC1_STAGES
                 ka += 1
             else:
                 g = c - nu * FC1_JOBS
                 e, start, cnt = self._info(base, g // FC2_JOBS)
-                al = _lds_f32(base + L.alpha + (LOCAL_EXPERTS + e) * 4)
+                al = alpha[LOCAL_EXPERTS + e]
                 n, p = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
-                twl = _ld_f32(local + self.sl.w + Int64(p) * 4)
+                twl = _ldg(local + self.sl.w + Int64(p) * 4, Float32)
                 cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
                 for h in cutlass.range_constexpr(FP):
                     ta = self._acc_wait(base, tl, ka)
-                    while _lds_acquire(base + L.misc + 16 + 4 * (s % NSTAGES)) < s + 1:
+                    staged = misc.iterator + (_M_STAGED + s % NSTAGES)
+                    while (
+                        cute.arch.load(staged, Int32, sem="acquire", scope="cta")
+                        < s + 1
+                    ):
                         pass
                     jo = (g % FC2_JOBS) * FP + h
                     self._fc2_out(
@@ -1239,16 +1079,16 @@ class TcGemm:
         full."""
         a = ka % NACC
         self._wait(self._bar(base, 2 * NSTAGES + a), (ka // NACC) & 1)
-        umma.fence_after()
+        _fence_after()
         return tl + a * self.nb
 
     @cute.jit
     def _acc_free(self, base, ka):
         """Epilogue warps: accumulator use ``ka`` is read."""
-        umma.fence_before()
+        _fence_before()
         cute.arch.sync_warp()
         if cute.arch.lane_idx() == 0:
-            _mbar_arrive(self._bar(base, 2 * NSTAGES + NACC + ka % NACC))
+            cute.arch.mbarrier_arrive(self._bar(base, 2 * NSTAGES + NACC + ka % NACC))
 
     @cute.jit
     def _fc1_out(self, v, g, gbuf, start, cnt, jb, a1, gs2, rq, rs):
@@ -1260,35 +1100,54 @@ class TcGemm:
         lane = tidx % 32
         odd = tidx // 64
         f = tidx % 64
+        other = _smem(gbuf, self.L.gsz // 4, Float32)
         hv = []
         for i in cutlass.range_constexpr(4):
             own = ptx.as_f32(v[i]) * a1
-            oth = _lds_f32(gbuf + ((4 * g + i) * 64 + f) * 4) * a1
+            oth = other[(4 * g + i) * 64 + f] * a1
             up = own
             gate = oth
             if odd != 0:
                 up = oth
                 gate = own
-            sig = ptx.rcp(Float32(1.0) + ptx.ex2(gate * Float32(-1.4426950408889634)))
+            e = cute.math.exp2(
+                gate * Float32(-1.4426950408889634), approx=True, ftz=True
+            )
+            sig = cute.arch.rcp_approx(Float32(1.0) + e)
             hv.append(gate * sig * up)
-        amaxs = [ptx.absmax(h, Float32(0.0)) for h in hv]
+        amaxs = [cute.math.absf(h) for h in hv]
         for o in cutlass.range_constexpr(4):
-            amaxs = [cutlass.max(x, _shfl_bfly_f32(x, 1 << o)) for x in amaxs]
+            amaxs = [
+                cutlass.max(x, cute.arch.shuffle_sync_bfly(x, 1 << o)) for x in amaxs
+            ]
         for i in cutlass.range_constexpr(4):
             sfb = ptx.f32_to_e4m3(amaxs[i] * Float32(1.0 / 6.0) * gs2)
             sff = ptx.e4m3_to_f32(sfb)
-            qs = cutlass.min(ptx.rcp(sff) * gs2, Float32(3.40282346638528859812e38))
+            qs = cutlass.min(
+                cute.arch.rcp_approx(sff) * gs2, Float32(3.40282346638528859812e38)
+            )
             hq = hv[i] * qs
-            hn = _shfl_down_f32(hq, 1)
+            hn = cute.arch.shuffle_sync_down(hq, 1)
             byte = _e2m1x2(hq, hn)
-            word = byte | (_shfl_down_i32(byte, 2) << 8)
-            word = word | (_shfl_down_i32(byte, 4) << 16)
-            word = word | (_shfl_down_i32(byte, 6) << 24)
-            word8 = _shfl_down_i32(word, 8)
+            word = byte | (cute.arch.shuffle_sync_down(byte, 2) << 8)
+            word = word | (cute.arch.shuffle_sync_down(byte, 4) << 16)
+            word = word | (cute.arch.shuffle_sync_down(byte, 6) << 24)
+            word8 = cute.arch.shuffle_sync_down(word, 8)
             if lane % 16 == 0 and 4 * g + i < cnt:
                 pos = start + 4 * g + i
-                _st_v2(rq + Int64(pos) * I_ROW + jb * 32 + (f // 16) * 8, word, word8)
-                _st_u8(rs + Int64(pos) * IS_ROW + jb * 4 + f // 16, sfb)
+                q = cute.make_rmem_tensor(2, Int32)
+                q[0] = word
+                q[1] = word8
+                cute.autovec_copy(
+                    q,
+                    _gmem(
+                        rq + Int64(pos) * I_ROW + jb * 32 + (f // 16) * 8, 2, align=8
+                    ),
+                )
+                cute.arch.store(
+                    _gptr(rs + Int64(pos) * IS_ROW + jb * 4 + f // 16, Uint8, 1),
+                    Uint8(sfb),
+                )
 
     @cute.jit
     def _fc2_out(self, ta, ka, cnt, jo, a2, n, twl, buf, acc, base):
@@ -1299,33 +1158,40 @@ class TcGemm:
         router weight ``twl``."""
         lane = cute.arch.lane_idx()
         warp = cute.arch.thread_idx()[0] // 32
+        bw = _smem(buf, self.nb * 16)
         g = Int32(0)
         while 8 * g < cnt:
             v = umma.ld_acc(ta + 8 * g, 8)
             vals = []
             for i in cutlass.range_constexpr(8):
-                wc = ptx.as_f32(_shfl_idx_i32(ptx.as_i32(twl), 8 * g + i))
+                wc = cute.arch.shuffle_sync(twl, 8 * g + i)
                 vals.append(ptx.as_f32(v[i]) * (a2 * wc))
-            vns = [_shfl_down_f32(x, 1) for x in vals]
+            vns = [cute.arch.shuffle_sync_down(x, 1) for x in vals]
             if lane % 2 == 0:
                 for i in cutlass.range_constexpr(8):
-                    ptx.sts_b32(
-                        buf + (8 * g + i) * 64 + lane * 2,
-                        ptx.pack_bf16x2(vals[i], vns[i]),
-                    )
+                    bw[(8 * g + i) * 16 + lane // 2] = ptx.pack_bf16x2(vals[i], vns[i])
             g += 1
         cute.arch.sync_warp()
         self._acc_free(base, ka)
+        v4 = ir.VectorType.get([4], Int32.mlir_type)
         r = Int32(0)
         while 32 * r < 4 * cnt:
             it = lane + 32 * r
-            nc = _shfl_idx_i32(n, it // 4)
+            nc = cute.arch.shuffle_sync(n, it // 4)
             if it < 4 * cnt:
-                x = ptx.lds_v4(buf + it * 16)
-                _red_v4_bf16x2(
-                    acc
-                    + (Int64(nc) * HIDDEN + jo * ROWS + warp * 32 + (it % 4) * 8) * 2,
-                    *x,
+                x = cute.arch.load(_sptr(buf + it * 16, align=16), v4)
+                cute.arch.red(
+                    _gptr(
+                        acc
+                        + (Int64(nc) * HIDDEN + jo * ROWS + warp * 32 + (it % 4) * 8)
+                        * 2,
+                        align=16,
+                    ),
+                    x,
+                    op="add",
+                    dtype="bf16x2",
+                    sem="relaxed",
+                    scope="gpu",
                 )
             r += 1
         cute.arch.sync_warp()

@@ -330,19 +330,6 @@ def lds_b32(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def lds_v4(addr, *, loc=None, ip=None):
-    res = _asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
-        [_i32(addr, loc, ip)],
-        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,r,~{memory}",
-        loc,
-        ip,
-    )
-    return _unpack(res, 4, loc, ip)
-
-
-@dsl_user_op
 def atom_add_shared(addr, v, *, loc=None, ip=None):
     return Int32(
         _asm(
@@ -474,11 +461,6 @@ def as_f32(x, *, loc=None, ip=None):
     )
 
 
-@dsl_user_op
-def as_i32(x, *, loc=None, ip=None):
-    return Int32(_asm(T.i32(), [_f32(x, loc, ip)], "mov.b32 $0, $1;", "=r,f", loc, ip))
-
-
 def bf16x2_lo(x):
     return as_f32(x << 16)
 
@@ -589,11 +571,4 @@ def st_b64(addr, v, *, loc=None, ip=None):
         "l,l,~{memory}",
         loc,
         ip,
-    )
-
-
-@dsl_user_op
-def ex2(x, *, loc=None, ip=None):
-    return Float32(
-        _asm(T.f32(), [_f32(x, loc, ip)], "ex2.approx.ftz.f32 $0, $1;", "=f,f", loc, ip)
     )

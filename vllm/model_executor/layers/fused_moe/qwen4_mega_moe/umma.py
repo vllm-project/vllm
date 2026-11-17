@@ -28,41 +28,6 @@ def instr_desc_nvf4(n: int) -> int:
 
 
 @dsl_user_op
-def tmem_alloc(dst_smem, ncols: int, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i32(dst_smem, loc, ip)],
-        f"tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], {ncols};"
-        " tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;",
-        "r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def tmem_dealloc(taddr, ncols: int, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i32(taddr, loc, ip)],
-        f"tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, {ncols};",
-        "r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def fence_before(*, loc=None, ip=None):
-    ptx._asm(None, [], "tcgen05.fence::before_thread_sync;", "~{memory}", loc, ip)
-
-
-@dsl_user_op
-def fence_after(*, loc=None, ip=None):
-    ptx._asm(None, [], "tcgen05.fence::after_thread_sync;", "~{memory}", loc, ip)
-
-
-@dsl_user_op
 def ld_acc(taddr, n: int, *, loc=None, ip=None):
     """Warp: ``n`` f32 columns of its 32 TMEM lanes (as i32 bits)."""
     regs = ", ".join(f"${i}" for i in range(n))
