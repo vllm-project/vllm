@@ -6,15 +6,24 @@ Plans are keyed by device capability, local `(N, K)` weight shape and token
 count. A layer whose shape is listed runs the planned config for that token
 count; other token counts use `F.linear`. Entries are kept only where the
 skinny GEMM beats cuBLAS by more than 5% under CUDA graph replay.
+
+CuTe DSL configs cover the dot-product regime (a few tokens). Triton configs
+cover tens to hundreds of tokens, where the cuBLAS heuristic on some GPUs
+picks kernels that reach only 60-85% of memory bandwidth.
 """
+
+import functools
 
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
     shape_dynamic_skinny_gemm,
 )
+from vllm.model_executor.kernels.linear.triton_skinny_gemm import (
+    TritonSkinnyGemmConfig,
+)
 from vllm.platforms import current_platform
 
-SkinnyGemmPlan = dict[int, SkinnyGemmConfig]
+SkinnyGemmPlan = dict[int, SkinnyGemmConfig | TritonSkinnyGemmConfig]
 
 # DGX Spark (GB10), measured on GLM-5.3-Flash local shapes at TP=2.
 SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
@@ -476,6 +485,111 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     },
 }
 
+_C = TritonSkinnyGemmConfig
+
+# Triton configs are (block_m, block_n, block_k, num_warps, num_stages), listed
+# only at the CUDA graph sizes they were measured at. GPUs that share a compute
+# capability share a table, so an entry is kept only if it beats cuBLAS by more
+# than 5% on every measured GPU of that capability.
+
+# A100-SXM4-40GB and A100 80GB PCIe.
+SM80_TRITON_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    # Llama-3.1-8B TP=1 o; Qwen3-8B TP=1 o.
+    (4096, 4096): {
+        16: _C(16, 64, 128, 4, 4),
+        192: _C(64, 128, 128, 4, 3),
+    },
+    # Qwen3-8B TP=1 down.
+    (4096, 12288): {
+        8: _C(16, 64, 128, 4, 5),
+        24: _C(16, 128, 128, 4, 4),
+        32: _C(32, 64, 128, 8, 5),
+        176: _C(64, 128, 128, 4, 3),
+    },
+    # Llama-3.1-8B TP=1 down.
+    (4096, 14336): {
+        **dict.fromkeys(range(8, 17, 8), _C(16, 64, 128, 4, 5)),
+        24: _C(16, 128, 128, 4, 4),
+        32: _C(32, 64, 128, 4, 5),
+    },
+    # Qwen3-14B TP=1 o.
+    (5120, 5120): {
+        24: _C(16, 128, 128, 4, 4),
+        32: _C(32, 64, 128, 4, 4),
+        112: _C(64, 128, 128, 4, 3),
+        128: _C(64, 128, 128, 4, 3),
+    },
+    # Qwen3-14B TP=1 down.
+    (5120, 17408): {
+        8: _C(16, 64, 128, 4, 4),
+        16: _C(16, 64, 128, 4, 5),
+        24: _C(16, 128, 128, 8, 4),
+        32: _C(32, 64, 128, 4, 5),
+        **dict.fromkeys(range(40, 57, 8), _C(32, 128, 128, 4, 4)),
+        64: _C(64, 64, 128, 4, 4),
+    },
+    # Llama-3.1-8B TP=1 qkv; Qwen3-8B TP=1 qkv.
+    (6144, 4096): {
+        56: _C(32, 128, 128, 4, 4),
+        **dict.fromkeys(range(72, 129, 8), _C(64, 128, 128, 4, 3)),
+    },
+    # Qwen3-14B TP=1 qkv.
+    (7168, 5120): {
+        **dict.fromkeys(range(8, 17, 8), _C(16, 128, 128, 4, 3)),
+        24: _C(16, 64, 128, 4, 3),
+        32: _C(32, 128, 128, 4, 4),
+        **dict.fromkeys(range(72, 97, 8), _C(32, 128, 128, 4, 3)),
+    },
+    # Qwen3-8B TP=1 gate_up.
+    (24576, 4096): {
+        8: _C(16, 128, 128, 4, 3),
+        32: _C(32, 128, 128, 4, 3),
+    },
+    # Llama-3.1-8B TP=1 gate_up.
+    (28672, 4096): {
+        **dict.fromkeys(range(8, 17, 8), _C(16, 64, 128, 4, 2)),
+        24: _C(16, 64, 128, 4, 3),
+        32: _C(32, 64, 128, 4, 2),
+        48: _C(32, 64, 128, 4, 3),
+        56: _C(32, 64, 128, 8, 3),
+        **dict.fromkeys(range(64, 81, 8), _C(64, 128, 64, 4, 3)),
+        88: _C(64, 128, 64, 4, 4),
+        96: _C(64, 128, 128, 4, 3),
+        104: _C(64, 128, 64, 4, 4),
+        **dict.fromkeys(range(112, 129, 8), _C(64, 128, 128, 4, 3)),
+        **dict.fromkeys(range(136, 193, 8), _C(64, 128, 64, 4, 3)),
+        224: _C(128, 64, 64, 4, 3),
+    },
+    # Qwen3-14B TP=1 gate_up.
+    (34816, 5120): {
+        8: _C(16, 64, 128, 4, 4),
+        24: _C(16, 128, 128, 4, 3),
+        32: _C(32, 128, 128, 4, 4),
+        **dict.fromkeys(range(40, 57, 8), _C(32, 128, 128, 4, 3)),
+        64: _C(64, 128, 128, 4, 3),
+        **dict.fromkeys(range(72, 121, 8), _C(64, 128, 64, 4, 4)),
+        128: _C(128, 128, 64, 8, 5),
+        **dict.fromkeys(range(136, 169, 8), _C(64, 128, 64, 4, 4)),
+        176: _C(64, 256, 64, 8, 4),
+        **dict.fromkeys(range(184, 193, 8), _C(64, 256, 64, 8, 3)),
+    },
+    # Llama-3.1-8B TP=1 lm_head.
+    (128256, 4096): {
+        8: _C(16, 128, 128, 4, 4),
+        **dict.fromkeys(range(136, 145, 8), _C(64, 128, 64, 4, 3)),
+    },
+    # Qwen3-8B TP=1 lm_head.
+    (151936, 4096): {
+        8: _C(16, 128, 128, 4, 4),
+        32: _C(32, 256, 128, 4, 2),
+    },
+    # Qwen3-14B TP=1 lm_head.
+    (151936, 5120): {
+        **dict.fromkeys(range(8, 17, 8), _C(16, 128, 128, 4, 4)),
+        32: _C(32, 256, 128, 4, 2),
+    },
+}
+
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]
 ] = {
@@ -485,12 +599,33 @@ SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     (12, 1): SM121_SKINNY_GEMM_PLANS,
 }
 
+TRITON_SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
+    tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]
+] = {
+    (8, 0): SM80_TRITON_SKINNY_GEMM_PLANS,
+}
+
 
 def get_skinny_gemm_plan(n: int, k: int) -> SkinnyGemmPlan | None:
     """Return the token-count plan for an `(N, K)` weight on this device."""
-    plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability()
+    return _get_skinny_gemm_plan(
+        current_platform.get_device_capability(),
+        shape_dynamic_skinny_gemm.is_available(),
+        n,
+        k,
     )
-    if plans is None or not shape_dynamic_skinny_gemm.is_available():
-        return None
-    return plans.get((n, k))
+
+
+@functools.cache
+def _get_skinny_gemm_plan(
+    capability: tuple[int, int] | None, cute_available: bool, n: int, k: int
+) -> SkinnyGemmPlan | None:
+    # Cached because the op looks the plan up on every call; the merged dict
+    # would otherwise be rebuilt per layer per step in eager mode.
+    plan: SkinnyGemmPlan = {}
+    if cute_available:
+        plan.update(SKINNY_GEMM_PLANS_BY_CAPABILITY.get(capability, {}).get((n, k), {}))
+    plan.update(
+        TRITON_SKINNY_GEMM_PLANS_BY_CAPABILITY.get(capability, {}).get((n, k), {})
+    )
+    return plan or None
