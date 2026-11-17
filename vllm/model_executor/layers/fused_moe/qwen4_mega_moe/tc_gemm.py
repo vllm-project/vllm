@@ -30,8 +30,7 @@ from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from . import ptx
-from .ep1 import umma
+from . import ptx, umma
 from .layout import (
     HIDDEN,
     INTER,

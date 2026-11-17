@@ -5,11 +5,11 @@ K-major operands, E4M3 block scales of 16 elements) on raw smem and TMEM
 addresses."""
 
 import cuda.bindings.driver as cuda
-from cutlass import Int32, Int64
+from cutlass import Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .. import ptx
+from . import ptx
 
 SW_NONE = 0
 SW_64B = 4
@@ -20,11 +20,6 @@ def desc_bits(lbo: int, sbo: int, layout: int) -> int:
     address, as a signed 64-bit constant."""
     v = ((lbo >> 4) << 16) | ((sbo >> 4) << 32) | (1 << 46) | (layout << 61)
     return v - (1 << 64) if v >= 1 << 63 else v
-
-
-def smem_desc(addr, bits: int):
-    """Descriptor of the matrix at smem address ``addr`` (16 B aligned)."""
-    return Int64(addr >> 4) + Int64(bits)
 
 
 def instr_desc_nvf4(n: int) -> int:
@@ -51,48 +46,6 @@ def tmem_dealloc(taddr, ncols: int, *, loc=None, ip=None):
         None,
         [ptx._i32(taddr, loc, ip)],
         f"tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, {ncols};",
-        "r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def cp_sf(taddr, sdesc, *, loc=None, ip=None):
-    """One 512 B scale atom (32 lanes x 16 B) to 4 TMEM columns of all four
-    lane quarters."""
-    ptx._asm(
-        None,
-        [ptx._i32(taddr, loc, ip), ptx._i64(sdesc, loc, ip)],
-        "tcgen05.cp.cta_group::1.32x128b.warpx4 [$0], $1;",
-        "r,l,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def mma_nvf4(d, adesc, bdesc, idesc, sfa, sfb, acc, *, loc=None, ip=None):
-    ptx._asm(
-        None,
-        [ptx._i32(d, loc, ip), ptx._i64(adesc, loc, ip), ptx._i64(bdesc, loc, ip)]
-        + [ptx._i32(v, loc, ip) for v in (idesc, acc, sfa, sfb)],
-        "{ .reg .pred p; setp.ne.b32 p, $4, 0;"
-        " tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
-        " [$0], $1, $2, $3, [$5], [$6], p; }",
-        "r,l,l,r,r,r,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def commit(mbar, *, loc=None, ip=None):
-    """Arrive on ``mbar`` once this thread's prior tcgen05 ops completed."""
-    ptx._asm(
-        None,
-        [ptx._i32(mbar, loc, ip)],
-        "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$0];",
         "r,~{memory}",
         loc,
         ip,
@@ -143,19 +96,6 @@ def tma_3d(dst, tmap, x, y, z, mbar, evict_first: bool, *, loc=None, ip=None):
         "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes"
         f"{hint} [$0], [$1, {{$2, $3, $4}}], [$5]{', $6' if evict_first else ''};",
         cons + ",~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def prefetch_3d(tmap, y, z, *, loc=None, ip=None):
-    """L2 prefetch of the box at (0, ``y``, ``z``) of a 3D TMA descriptor."""
-    ptx._asm(
-        None,
-        [ptx._i64(tmap, loc, ip)] + [ptx._i32(v, loc, ip) for v in (Int32(0), y, z)],
-        "cp.async.bulk.prefetch.tensor.3d.L2.global.tile [$0, {$1, $2, $3}];",
-        "l,r,r,r,~{memory}",
         loc,
         ip,
     )
