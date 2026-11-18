@@ -671,6 +671,25 @@ Our OpenAI-compatible server accepts multi-modal data via the [Chat Completions 
     For certain models, we provide alternative chat templates inside [examples](../../examples).
     For example, VLM2Vec uses [examples/pooling/embed/template/vlm2vec_phi3v.jinja](../../examples/pooling/embed/template/vlm2vec_phi3v.jinja) which is different from the default one for Phi-3-Vision.
 
+### Image Loading Errors
+
+For `POST /v1/chat/completions`, image loading failures use the HTTP status
+as the integer `error.code`:
+
+| Failure | HTTP status | `error.type` |
+| --- | --- | --- |
+| Invalid or missing URL scheme, URL rejected during initial parsing, disallowed media URL or local path, invalid image content | 400 | `BadRequestError` |
+| Media server returns 4xx other than 408/429, or 5xx; DNS or connection failure or timeout after retries; HTTP client rejects the URL during download | 422 | `UnprocessableEntityError` |
+| Media server returns 408/429, or a local file cannot be read | 500 | `InternalServerError` |
+
+These statuses apply after a structurally valid request reaches image loading
+on a model that supports images. A media server's status is not passed through:
+for example, its 404 produces HTTP 422 with `error.code=422`.
+Python identifies the source field in `error.param` for media fetch failures;
+the Rust frontend currently leaves `error.param` as `null` for these 422 errors.
+Local file reading requires `--allowed-local-media-path` in the Python frontend;
+the Rust frontend currently rejects local file URLs.
+
 ### Media Download Cache
 
 Set `VLLM_MEDIA_CACHE` to a directory to cache media downloaded from URLs on disk.
