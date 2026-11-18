@@ -42,6 +42,7 @@ built from the model's layers.
 """
 
 import ctypes
+import os
 from functools import partial
 
 import cuda.bindings.driver as cuda
@@ -70,6 +71,19 @@ NEXT_ATTENTION = {8: "1:96.100,2-3:96,4-7:64,8:32", 16: "1-8:1024"}
 # ahead prefetches still in flight when the experts exit delay the MoE tail's first
 # loads (its latent and weights land ~0.4 us later per layer, in-kernel stamps).
 EXPERTS_AHEAD = {8: "4-7:16", 16: ""}
+# TP8 verify batches 9-16: stream 32 MiB of the next layer's weights from the experts
+# tail (measured faster in A/B (layer chain microbenchmark)). Opt-in; default off.
+if os.environ.get("VLLM_KIMI_K3_TP8_EXPERTS_AHEAD") == "1":
+    EXPERTS_AHEAD[8] = EXPERTS_AHEAD[8] + ",9-16:32"
+# VLLM_KIMI_K3_TP8_EXPERTS_AHEAD_WIDE=<MiB>: TP8 verify batches 17-32 (with
+# VLLM_KIMI_K3_TP8_EXPERTS_AHEAD_40=1: 17-40) stream that many MiB of the next layer's
+# weights from the experts in the same way. Opt-in; default off.
+if os.environ.get("VLLM_KIMI_K3_TP8_EXPERTS_AHEAD_WIDE"):
+    _hi = 40 if os.environ.get("VLLM_KIMI_K3_TP8_EXPERTS_AHEAD_40") == "1" else 32
+    EXPERTS_AHEAD[8] = (
+        EXPERTS_AHEAD[8]
+        + f",17-{_hi}:{int(os.environ['VLLM_KIMI_K3_TP8_EXPERTS_AHEAD_WIDE'])}"
+    )
 
 
 def attention_weights(attention):
