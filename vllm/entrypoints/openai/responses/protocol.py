@@ -738,6 +738,11 @@ class ResponsesRequest(OpenAIBaseModel):
     def _validate_top_logprobs(cls, value: object) -> object:
         return validate_integer_input(value, "top_logprobs")
 
+    @field_validator("service_tier", mode="before")
+    @classmethod
+    def _default_null_service_tier(cls, value: object) -> object:
+        return "auto" if value is None else value
+
     def build_chat_params(self) -> ChatParams:
         from .utils import should_continue_final_message
 
