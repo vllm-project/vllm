@@ -249,7 +249,8 @@ class SwitchedLoRALinear(nn.Module):
        LoRA delta in place into the base columns of `x_ext`.
 
     Weights are stored in checkpoint layout while loading, then converted to
-    the fused layout by `finalize_weights`.
+    the fused layout by `finalize_weights`, which releases the
+    checkpoint-layout `lora_A`/`lora_B` (they stay registered, but empty).
 
     Memory layout (post `finalize_weights`)
     -----------------------------------------
@@ -417,7 +418,7 @@ class SwitchedLoRALinear(nn.Module):
             self.output_slices = (out_features,)
 
         # Checkpoint-layout parameters: populated by weight_loader, consumed by
-        # finalize_weights.
+        # finalize_weights, which then releases their storage.
         if num_slices == 1:
             self.lora_A = nn.Parameter(
                 torch.zeros(
@@ -641,6 +642,13 @@ class SwitchedLoRALinear(nn.Module):
         N_total = W_base.shape[0]
         self._N_total = N_total
 
+        # The leading N_total rows of w_ext are W_base exactly, as a contiguous
+        # view. forward() takes the base output from x @ w_ext.T and never reads
+        # base_layer.weight, so point the base layer there instead of holding
+        # every adapted base weight twice.
+        self.base_layer.weight.data = self.w_ext[:N_total]
+        del W_base
+
         # Build lora_B_merged per tier: {rank: [n_r, N_total, rank]}. Slices
         # are concatenated along N_total so tiles can access any output column
         # uniformly.
@@ -734,15 +742,17 @@ class SwitchedLoRALinear(nn.Module):
             else:
                 self._output_bias = self.base_layer.bias
 
-        # Freeze checkpoint-layout parameters (data retained for state_dict)
+        # The checkpoint-layout LoRA tensors (zero-padded to max_lora_rank) are
+        # now packed into w_ext and the expand buffers. Release them rather than
+        # keep a second copy resident; the Parameters stay registered, empty, so
+        # parameter names do not change.
         if S == 1:
-            self.lora_A.requires_grad_(False)
-            self.lora_B.requires_grad_(False)
+            checkpoint_params = [self.lora_A, self.lora_B]
         else:
-            for p in self.lora_A_slices:
-                p.requires_grad_(False)
-            for p in self.lora_B_slices:
-                p.requires_grad_(False)
+            checkpoint_params = [*self.lora_A_slices, *self.lora_B_slices]
+        for p in checkpoint_params:
+            p.requires_grad_(False)
+            p.data = p.data.new_empty(0)
 
         self._finalized = True
 
@@ -1789,8 +1799,12 @@ class WCrossShunt(nn.Module):
         )
         self.register_buffer("_lb_packed", lb_packed.contiguous(), persistent=False)
 
-        self.lora_A.requires_grad_(False)
-        self.lora_B.requires_grad_(False)
+        # The checkpoint-layout tensors are now packed into w_ext_cross and
+        # _lb_packed. Release them, as SwitchedLoRALinear.finalize_weights does;
+        # the Parameters stay registered, empty, so parameter names do not change.
+        for p in (self.lora_A, self.lora_B):
+            p.requires_grad_(False)
+            p.data = p.data.new_empty(0)
         self._finalized = True
 
     def forward(self, h_base: torch.Tensor) -> torch.Tensor:
