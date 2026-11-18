@@ -24,88 +24,88 @@ swapped or evicted at run time.
 
 Why this does not use vLLM's LoRA subsystem
 -------------------------------------------
-``vllm/lora/`` serves *runtime-swappable* adapters: ``LoRARequest`` names an
-adapter per request, ``LoRAModelManager`` pages adapter weights into a fixed
-number of slots, and ``PunicaWrapper`` dispatches a request-uniform adapter id.
+`vllm/lora/` serves *runtime-swappable* adapters: `LoRARequest` names an
+adapter per request, `LoRAModelManager` pages adapter weights into a fixed
+number of slots, and `PunicaWrapper` dispatches a request-uniform adapter id.
 Granite Switch is a different problem on every one of those axes:
 
 * The adapters are resident. They ship inside the checkpoint and are fused into
-  the base weight at load time - ``w_ext`` concatenates the base rows with every
+  the base weight at load time - `w_ext` concatenates the base rows with every
   applicable adapter's shrink rows, so one GEMM yields the base projection and
   all shrink vectors at once and the two are thereafter inseparable. There is
   nothing to swap, and no swap cost to amortize.
 * Selection is per TOKEN, not per request. One sequence can route its system
   prompt to the base model, one turn to adapter 2 and the next to adapter 5.
-  ``LoRARequest`` cannot express that.
+  `LoRARequest` cannot express that.
 * The ranks are heterogeneous and fused together. A single module may hold
   rank-16 and rank-256 adapters side by side, grouped into compile-time tiers in
   one kernel launch.
 * The kernel additionally fuses SwiGLU (for the gate/up projection) and the
   Shadow Residual cross-stream shrink, neither of which has an analogue in
-  ``vllm/lora/``.
+  `vllm/lora/`.
 
-So the per-token routing kernel and ``SwitchedLoRALinear`` live here, beside the
-model, rather than in ``vllm/lora/``, and this model does NOT declare
-``SupportsLoRA``: a request-level ``LoRARequest`` against it would be silently
+So the per-token routing kernel and `SwitchedLoRALinear` live here, beside the
+model, rather than in `vllm/lora/`, and this model does NOT declare
+`SupportsLoRA`: a request-level `LoRARequest` against it would be silently
 meaningless.
 
 Checkpoint format
 -----------------
 The loader expects the following on disk. Anything absent that is not a LoRA
 delta is rejected at load time rather than served as uninitialized memory (see
-``_audit_loaded``).
+`_audit_loaded`).
 
-Config (``GraniteSwitchConfig``, ``model_type: granite_switch``):
+Config (`GraniteSwitchConfig`, `model_type: granite_switch`):
 
-* ``num_adapters``, ``adapter_names``, ``adapter_ranks`` (per-adapter rank),
-  ``lora_target_modules``, ``adapter_token_ids`` (the control token id that
-  fires each adapter) and ``adapter_substitute_token_ids`` (the in-distribution
+* `num_adapters`, `adapter_names`, `adapter_ranks` (per-adapter rank),
+  `lora_target_modules`, `adapter_token_ids` (the control token id that
+  fires each adapter) and `adapter_substitute_token_ids` (the in-distribution
   id each control token is rewritten to).
-* ``projection_head_dim`` - the attention head size, required whenever
-  ``num_adapters > 0``.
-* ``num_hidden_layers`` is INFLATED by ``SWITCH_CACHE_LAYERS`` (2) when
-  ``num_adapters > 0``: the switch's counting and memory heads are real
+* `projection_head_dim` - the attention head size, required whenever
+  `num_adapters > 0`.
+* `num_hidden_layers` is INFLATED by `SWITCH_CACHE_LAYERS` (2) when
+  `num_adapters > 0`: the switch's counting and memory heads are real
   paged-KV attention layers and each consumes one KV-cache group. The model
   subtracts the two to recover the decoder-layer count.
-* ``fused_add_norm`` records which RMSNorm residual-add reduction order the
-  weights were fitted against; see ``rms_norm_select``.
-* ``cross_stream_rank`` is set (an int) on a Shadow Residual checkpoint and
-  ``None`` on a plain LoRA/aLoRA one. That single field selects the decoder
+* `fused_add_norm` records which RMSNorm residual-add reduction order the
+  weights were fitted against; see `rms_norm_select`.
+* `cross_stream_rank` is set (an int) on a Shadow Residual checkpoint and
+  `None` on a plain LoRA/aLoRA one. That single field selects the decoder
   tier.
 
 Weights:
 
-* Base weights in vLLM's own fused layout: ``self_attn.qkv_proj.base_layer`` is
-  a single pre-fused Q|K|V tensor and ``shared_mlp.input_linear.base_layer`` a
+* Base weights in vLLM's own fused layout: `self_attn.qkv_proj.base_layer` is
+  a single pre-fused Q|K|V tensor and `shared_mlp.input_linear.base_layer` a
   single pre-fused gate|up tensor. The loader does not fuse separate
-  ``q_proj``/``k_proj``/``v_proj`` tensors.
-* Per-module LoRA deltas as ``lora_A_slices.{s}`` ``[NA, r, K]`` and
-  ``lora_B_slices.{s}`` ``[NA, N_s, r]``, one slice ``s`` per fused output
+  `q_proj`/`k_proj`/`v_proj` tensors.
+* Per-module LoRA deltas as `lora_A_slices.{s}` `[NA, r, K]` and
+  `lora_B_slices.{s}` `[NA, N_s, r]`, one slice `s` per fused output
   slice. Every adapter is padded to the module's maximum rank; an adapter that
   does not target a module is all-zero there and is compacted out at load time.
-  Ranks are snapped up to ``SUPPORTED_RANKS`` and zero-padded, which is
+  Ranks are snapped up to `SUPPORTED_RANKS` and zero-padded, which is
   numerically identical and lets each tier be a kernel constexpr.
 * The expert bank stacked per layer as
-  ``block_sparse_moe.experts.gate_up_proj`` ``[E, 2I, H]``,
-  ``block_sparse_moe.experts.down_proj`` ``[E, H, I]`` and
-  ``block_sparse_moe.router.weight`` ``[E, H]``; it is fanned out onto
-  ``FusedMoE`` at load time. The experts are frozen and never LoRA targets.
-* Shadow Residual additionally carries ``cross_stream.lora_A``
-  ``[NA, 1, cross_rank, H]`` and ``cross_stream.lora_B``
-  ``[NA, 1, H, cross_rank]`` per layer. ``cross_stream`` has NO base weight.
+  `block_sparse_moe.experts.gate_up_proj` `[E, 2I, H]`,
+  `block_sparse_moe.experts.down_proj` `[E, H, I]` and
+  `block_sparse_moe.router.weight` `[E, H]`; it is fanned out onto
+  `FusedMoE` at load time. The experts are frozen and never LoRA targets.
+* Shadow Residual additionally carries `cross_stream.lora_A`
+  `[NA, 1, cross_rank, H]` and `cross_stream.lora_B`
+  `[NA, 1, H, cross_rank]` per layer. `cross_stream` has NO base weight.
 
 Known limitation
 ----------------
 The switch's counting head recovers a control token's write address from a
-``1/(1 + n)`` attention signal, and that signal takes the KV-cache dtype because
+`1/(1 + n)` attention signal, and that signal takes the KV-cache dtype because
 the head is a real paged-KV attention layer. bfloat16 inverts the signal exactly
-only up to ``n = 188`` control tokens in one sequence (189 aliases onto 188);
+only up to `n = 188` control tokens in one sequence (189 aliases onto 188);
 float32 is exact well past 4095. This is a separate bound from the codebook's
 capacity, which limits the memory head rather than the counting head.
-``GraniteSwitchConfigVerifier`` reports it at startup.
+`GraniteSwitchConfigVerifier` reports it at startup.
 
-NOTE: this module must NOT use ``from __future__ import annotations``.
-``@support_torch_compile`` infers dynamic dims from the real annotation objects
+NOTE: this module must NOT use `from __future__ import annotations`.
+`@support_torch_compile` infers dynamic dims from the real annotation objects
 and breaks on stringized annotations.
 """
 
@@ -184,20 +184,20 @@ logger = init_logger(__name__)
 def build_control_to_substitute_lut(config) -> torch.Tensor | None:
     """Derive the control -> substitute lookup table from *config*.
 
-    Shape ``[max(vocab_size, max_ctrl_id + 1)]``: ``-1`` at every non-control
+    Shape `[max(vocab_size, max_ctrl_id + 1)]`: `-1` at every non-control
     id, and the substitute id at each control slot. In a finished checkpoint
-    ``vocab_size`` already covers the control ids, so the ``max`` is a no-op;
-    it is kept because indexing the table by raw ``input_ids`` must not be able
+    `vocab_size` already covers the control ids, so the `max` is a no-op;
+    it is kept because indexing the table by raw `input_ids` must not be able
     to run off the end.
 
     Only the real adapter control tokens are mapped. A base-reset token, if the
     checkpoint has one, is deliberately not rewritten: it is only ever placed
     at an in-distribution turn boundary, so it needs no substitute.
 
-    Returns ``None`` when the checkpoint carries no token-exchange mapping, in
-    which case ``input_ids`` is left untouched. An empty id list counts as no
-    mapping, and is tested for falsiness rather than ``is None`` because
-    ``max(())`` raises.
+    Returns `None` when the checkpoint carries no token-exchange mapping, in
+    which case `input_ids` is left untouched. An empty id list counts as no
+    mapping, and is tested for falsiness rather than `is None` because
+    `max(())` raises.
     """
     if config is None:
         return None
@@ -216,11 +216,11 @@ def build_control_to_substitute_lut(config) -> torch.Tensor | None:
 def apply_token_exchange(
     lut: torch.Tensor | None, input_ids: torch.Tensor
 ) -> torch.Tensor:
-    """Rewrite each control token's id to its substitute id via ``lut``.
+    """Rewrite each control token's id to its substitute id via `lut`.
 
-    Deliberately branch-free: ``torch.where`` runs every step. The decoder is
-    wrapped in ``@support_torch_compile``, which rules out a ``tensor.any()``
-    short-circuit. When ``lut`` is ``None`` the input is returned unchanged.
+    Deliberately branch-free: `torch.where` runs every step. The decoder is
+    wrapped in `@support_torch_compile`, which rules out a `tensor.any()`
+    short-circuit. When `lut` is `None` the input is returned unchanged.
     """
     if lut is None:
         return input_ids
@@ -243,18 +243,18 @@ class SwitchedLoRALinear(nn.Module):
 
     Forward path:
 
-    1. ``x_ext = x @ w_ext.T`` - a single GEMM yielding the base output plus
+    1. `x_ext = x @ w_ext.T` - a single GEMM yielding the base output plus
        every applicable adapter's shrink vectors.
-    2. ``granite_switch_lora_expand(...)`` - Triton kernel accumulating the
-       LoRA delta in place into the base columns of ``x_ext``.
+    2. `granite_switch_lora_expand(...)` - Triton kernel accumulating the
+       LoRA delta in place into the base columns of `x_ext`.
 
     Weights are stored in checkpoint layout while loading, then converted to
-    the fused layout by :meth:`finalize_weights`.
+    the fused layout by `finalize_weights`.
 
-    Memory layout (post ``finalize_weights``)
+    Memory layout (post `finalize_weights`)
     -----------------------------------------
     For a layer with S slices (S=1 for o_proj/down_proj, S=2 for gate_up,
-    S=3 for QKV), ``N_total = sum(N_s)`` output features, K input features,
+    S=3 for QKV), `N_total = sum(N_s)` output features, K input features,
     and adapters grouped into rank tiers:
 
     INVARIANTS
@@ -266,35 +266,35 @@ class SwitchedLoRALinear(nn.Module):
 
     2. An adapter may or may not be applicable to a given module (i.e. have
        non-zero trained weights for it). Non-applicable adapters contribute no
-       rows to ``w_ext`` and are remapped to 0 (base) in this module's
-       ``remap_table``.
+       rows to `w_ext` and are remapped to 0 (base) in this module's
+       `remap_table`.
 
     3. The rank-tier ordering is global (same across all modules). The
-       ``remap_table`` is per-module (non-applicable adapters are compacted
+       `remap_table` is per-module (non-applicable adapters are compacted
        out, applicable adapters are sorted by rank). The bitmask is per-module,
        computed from kernel-local (post-remap) adapter indices so that bitmask
-       bit ``a`` corresponds exactly to kernel-local adapter ``a + 1``. Column
-       offsets (``col_r``) into ``x_ext`` are also per-module.
+       bit `a` corresponds exactly to kernel-local adapter `a + 1`. Column
+       offsets (`col_r`) into `x_ext` are also per-module.
 
-    PER-MODULE data (built at ``finalize_weights``, differs across instances)
+    PER-MODULE data (built at `finalize_weights`, differs across instances)
 
-    ``remap_table``
+    `remap_table`
         global adapter_id -> kernel-local position for this module (0 for
         non-applicable adapters).
-    ``bitmask``
-        computed per-forward by ``FusedLoRAKernelMeta`` from kernel-local
+    `bitmask`
+        computed per-forward by `FusedLoRAKernelMeta` from kernel-local
         indices; exact for this module.
-    ``w_ext``
+    `w_ext`
         only applicable adapters, sorted by rank tier.
-    ``lora_B_merged``
-        same - only applicable adapters, merged along ``N_total``.
-    ``NA_r``
+    `lora_B_merged`
+        same - only applicable adapters, merged along `N_total`.
+    `NA_r`
         count of applicable adapters per rank tier (a constexpr in the kernel;
         0 means the entire tier compiles away).
-    ``col_r``
-        base column offset in ``x_ext`` for each rank tier.
+    `col_r`
+        base column offset in `x_ext` for each rank tier.
 
-    ``w_ext`` is ``[N_total + sum_{a applicable}(S * r_a), K]``::
+    `w_ext` is `[N_total + sum_{a applicable}(S * r_a), K]`::
 
         rows 0 .. N_total-1     : W_base (all slices fused, as stored by vLLM)
         tier r0, adapter a0     : lora_A_a0_s0, lora_A_a0_s1, ... (S*r0 rows)
@@ -304,41 +304,41 @@ class SwitchedLoRALinear(nn.Module):
         ...
         (non-applicable adapters contribute no rows)
 
-    ``x_ext = x @ w_ext.T`` is
-    ``[M, N_total + sum_{a applicable}(S * r_a)]``::
+    `x_ext = x @ w_ext.T` is
+    `[M, N_total + sum_{a applicable}(S * r_a)]`::
 
         cols 0 .. N_total-1     : base outputs (all slices concatenated)
         tier r0, adapter a0     : shrink_s0, shrink_s1, ... each of width r0
         tier r0, adapter a1     : shrink_s0, shrink_s1, ...
         ...
 
-    For token m, adapter a (rank r, per-module tier position ``pos_a``),
+    For token m, adapter a (rank r, per-module tier position `pos_a`),
     slice s::
 
         shrink = x_ext[
             m, col_r + pos_a * S * r + s * r : col_r + pos_a * S * r + s * r + r
         ]
 
-    ``lora_B_merged`` per rank tier is ``[n_r_local, N_total, r]``::
+    `lora_B_merged` per rank tier is `[n_r_local, N_total, r]`::
 
         lora_B_merged[pos_a, 0:N_s0, :]         = lora_B for adapter a, slice 0
         lora_B_merged[pos_a, N_s0:N_s0+N_s1, :] = lora_B for adapter a, slice 1
         ...
 
-    ``N_s`` denotes the output feature count of slice s - a property of the
+    `N_s` denotes the output feature count of slice s - a property of the
     base layer geometry alone, independent of adapter count or rank. For a
-    fused layer, ``N_total = sum(N_s)`` and ``W_base`` is the ``[N_total, K]``
+    fused layer, `N_total = sum(N_s)` and `W_base` is the `[N_total, K]`
     weight matrix with the slice sub-matrices stacked vertically (e.g. for
-    ``qkv_proj``: N_0=q_size, N_1=k_size, N_2=v_size).
+    `qkv_proj`: N_0=q_size, N_1=k_size, N_2=v_size).
 
-    Tile ``(pid_m, pid_n)`` in the expand kernel covers output columns
-    ``[pid_n*BLOCK_N, (pid_n+1)*BLOCK_N)``. For the per-tile slice lookup
-    (``TileSlice[pid_n]``) to be correct, every tile must fall entirely within
+    Tile `(pid_m, pid_n)` in the expand kernel covers output columns
+    `[pid_n*BLOCK_N, (pid_n+1)*BLOCK_N)`. For the per-tile slice lookup
+    (`TileSlice[pid_n]`) to be correct, every tile must fall entirely within
     one slice - no tile may straddle a slice boundary. This requires BLOCK_N to
-    divide every ``N_s`` exactly (``N_s % BLOCK_N == 0`` for all s), which
+    divide every `N_s` exactly (`N_s % BLOCK_N == 0` for all s), which
     ensures that every slice boundary is also a tile boundary.
-    ``BLOCK_N <= min(N_s)`` alone is not sufficient.
-    :meth:`finalize_weights` enforces this on the local (post-TP-shard) slice
+    `BLOCK_N <= min(N_s)` alone is not sufficient.
+    `finalize_weights` enforces this on the local (post-TP-shard) slice
     sizes at load time.
     """
 
@@ -516,31 +516,31 @@ class SwitchedLoRALinear(nn.Module):
     def finalize_weights(self, adapter_ranks: list[int], block_n: int | None = None):
         """Convert checkpoint-layout LoRA weights to the fused kernel layout.
 
-        Called once after ``load_weights()``. Builds ``w_ext``,
-        ``lora_B_merged`` and the adapter index remap table. Handles both
+        Called once after `load_weights()`. Builds `w_ext`,
+        `lora_B_merged` and the adapter index remap table. Handles both
         single-slice (S=1) and multi-slice (S>1) layers through one code path.
 
         TP assumption: lora_A/lora_B are sharded by even integer division of
-        the in/out feature dim across ``tp_size`` (see
-        :meth:`slice_lora_a_weight` / :meth:`slice_lora_b_weight`), which
+        the in/out feature dim across `tp_size` (see
+        `slice_lora_a_weight` / `slice_lora_b_weight`), which
         mirrors how vLLM's parallel linear layers shard the base weight. The
         per-rank shard sizes are therefore exact (no ragged final shard).
 
         Args:
             adapter_ranks: Rank per adapter for this module (length
-                ``num_adapters``). Each rank applies to all slices within this
+                `num_adapters`). Each rank applies to all slices within this
                 module. Currently the same list is passed to every module
-                (from ``config.adapter_ranks``); per-module differentiation
+                (from `config.adapter_ranks`); per-module differentiation
                 comes from zero-detection only. The interface accepts a
                 per-module list to support future per-module rank assignment
                 (e.g. adapter 0 rank 16 here but rank 32 elsewhere). Rank 0,
                 or all-zero lora_A rows, marks an adapter as non-applicable to
                 this module.
             block_n: Output tile width the precomputed tile/slice tables are
-                built for. Defaults to the kernel's ``BLOCK_N``.
+                built for. Defaults to the kernel's `BLOCK_N`.
 
         Raises:
-            ValueError: If ``block_n`` does not divide every local output
+            ValueError: If `block_n` does not divide every local output
                 slice, which would let a tile straddle a slice boundary.
 
         """
@@ -858,14 +858,14 @@ class SwitchedLoRALinear(nn.Module):
         self.register_buffer("_lb_packed", lb_packed.contiguous(), persistent=False)
 
     def _run_expand(self, x_ext, adapter_indices, ctx):
-        """Accumulate the LoRA delta in place into ``x_ext[:, :N]``.
+        """Accumulate the LoRA delta in place into `x_ext[:, :N]`.
 
         All slices go in one launch. Whole-buffer in-place accumulate: x_ext is
         folded as both shrink-read source and base-write target (disjoint
         columns), with a single packed lora_B. Mutating x_ext itself (not its
-        ``[:, :N]`` view) keeps the inductor graph glue-free (no clone +
-        slice_scatter). ``base_out`` in forward() already aliases
-        ``x_ext[:, :N_total]``, so no rebind is needed after this call.
+        `[:, :N]` view) keeps the inductor graph glue-free (no clone +
+        slice_scatter). `base_out` in forward() already aliases
+        `x_ext[:, :N_total]`, so no rebind is needed after this call.
         """
         bitmask = ctx.per_module_bitmasks[self._module_idx]
         granite_switch_lora_expand(
@@ -906,73 +906,73 @@ class MultiSwitch(nn.Module):
     attention heads:
 
     1. **Counting head (single query head).** A position-0 anchor holds
-       ``V=1``; every control token holds ``V=0`` and an un-masked key. A
-       one-hot query reads back ``1 / (1 + n)`` where ``n`` is the number of
-       control tokens seen so far (causally). ``recover_count_from_signal``
-       inverts this to the integer *write address* ``n``. Non-participating
-       tokens are masked with a large finite negative key value (``-1e9``, not
-       literal ``-inf``: ``0 * -inf`` is NaN under IEEE-754, and the one-hot
+       `V=1`; every control token holds `V=0` and an un-masked key. A
+       one-hot query reads back `1 / (1 + n)` where `n` is the number of
+       control tokens seen so far (causally). `recover_count_from_signal`
+       inverts this to the integer *write address* `n`. Non-participating
+       tokens are masked with a large finite negative key value (`-1e9`, not
+       literal `-inf`: `0 * -inf` is NaN under IEEE-754, and the one-hot
        queries have zeros where the mask sits). The count is
        sequence-length-independent: it depends only on how many control tokens
        precede a position, not on absolute position.
 
     2. **Memory head (single head, Kerdock/DG coded).** At each control token
-       the key is ``code(n) * memory_gain`` and the value is the ``expert_id``.
-       Every token queries with ``code(n)``. Because Kerdock/DG codewords have
+       the key is `code(n) * memory_gain` and the value is the `expert_id`.
+       Every token queries with `code(n)`. Because Kerdock/DG codewords have
        provably low mutual coherence, the softmax over coded keys concentrates
-       on the matching address, so the attention output is the ``expert_id``
-       most recently written at the current address. ``round`` plus
-       ``clamp[0, num_adapters]`` yields the integer adapter index.
+       on the matching address, so the attention output is the `expert_id`
+       most recently written at the current address. `round` plus
+       `clamp[0, num_adapters]` yields the integer adapter index.
 
     The codebook is precomputed once into a registered buffer, so the forward
-    path does a plain index lookup (``self.codebook[write_addresses]``) - no
+    path does a plain index lookup (`self.codebook[write_addresses]`) - no
     numpy, no lazy init - which keeps the whole switch
-    ``@support_torch_compile`` safe. All masking is arithmetic
-    (``torch.where`` / multiply), there is no boolean-index assignment and no
+    `@support_torch_compile` safe. All masking is arithmetic
+    (`torch.where` / multiply), there is no boolean-index assignment and no
     data-dependent branching.
 
-    Token exchange: adapter *selection* reads the ORIGINAL ``input_ids``; at
-    the end of ``forward`` the control-token ids are rewritten to their
-    substitute ids via a precomputed LUT (``apply_token_exchange``) so the
+    Token exchange: adapter *selection* reads the ORIGINAL `input_ids`; at
+    the end of `forward` the control-token ids are rewritten to their
+    substitute ids via a precomputed LUT (`apply_token_exchange`) so the
     decoder embeds a clean sequence and never knows a control token existed.
 
-    Cache layers: this switch constructs two ``Attention`` layers (the counting
+    Cache layers: this switch constructs two `Attention` layers (the counting
     slot and the memory slot), each consuming one KV-cache group. That is why
-    ``SWITCH_CACHE_LAYERS`` is 2 and why the on-disk ``num_hidden_layers`` is
+    `SWITCH_CACHE_LAYERS` is 2 and why the on-disk `num_hidden_layers` is
     inflated by 2.
 
     Batching: the counting/memory attention runs over the flat token stream
     vLLM hands the model, and the counting anchor is derived from the
-    ``positions`` tensor (``positions == 0``). Because vLLM's ``positions``
+    `positions` tensor (`positions == 0`). Because vLLM's `positions`
     restart at 0 for each request, a flattened multi-request batch carries one
-    anchor PER REQUEST, which is exactly what the ``1 / (1 + n)`` counting
-    needs. The two heads are real paged-KV ``Attention`` modules, so vLLM
+    anchor PER REQUEST, which is exactly what the `1 / (1 + n)` counting
+    needs. The two heads are real paged-KV `Attention` modules, so vLLM
     already confines each request's attention to its own tokens. This only
-    holds when the caller forwards the real ``positions``: ``forward``
-    therefore REQUIRES it and raises rather than synthesizing an ``arange``,
+    holds when the caller forwards the real `positions`: `forward`
+    therefore REQUIRES it and raises rather than synthesizing an `arange`,
     which would anchor only the first request in the batch and silently
     misroute the others.
 
     Decode reads the control token back out of the cache, and that is the
     mechanism rather than a gap. A control token seen during prefill is absent
-    from a decode step's ``input_ids``, but because both heads are real
-    paged-KV ``Attention`` modules a decode query still attends over the cached
-    anchor and control-token keys: the counting head recovers the same ``n``
-    from ``1 / (1 + n)``, and the memory head reads back the codeword written
-    at address ``n``, and with it the active expert id.
+    from a decode step's `input_ids`, but because both heads are real
+    paged-KV `Attention` modules a decode query still attends over the cached
+    anchor and control-token keys: the counting head recovers the same `n`
+    from `1 / (1 + n)`, and the memory head reads back the codeword written
+    at address `n`, and with it the active expert id.
 
-    ``memory_gain``: the default 28.0 (``ms_memory_gain``) is validated for
+    `memory_gain`: the default 28.0 (`ms_memory_gain`) is validated for
     exact retrieval at the codebook's full capacity with margin. A gain of 16.0
     is the smallest that still retrieves exactly at capacity; 8.0 does not. If
     you change the code or the gain, re-validate exact retrieval - the right
     value is the smallest gain that retrieves exactly with margin.
 
     Args:
-        config: The checkpoint's ``GraniteSwitchConfig``. Supplies the backbone
-            head geometry, the token-exchange substitute ids and the ``ms_*``
+        config: The checkpoint's `GraniteSwitchConfig`. Supplies the backbone
+            head geometry, the token-exchange substitute ids and the `ms_*`
             coded-engine parameters.
         vllm_config: The engine config, for dtype and the cache/quant configs
-            the two ``Attention`` layers need.
+            the two `Attention` layers need.
 
     """
 
@@ -1069,9 +1069,9 @@ class MultiSwitch(nn.Module):
     def num_cache_layers(self) -> int:
         """KV-cache slots this switch uses: the counting slot plus the memory slot.
 
-        One per ``Attention`` layer built above. ``SWITCH_CACHE_LAYERS`` is the
+        One per `Attention` layer built above. `SWITCH_CACHE_LAYERS` is the
         same number seen from the config side, where it is what
-        ``num_hidden_layers`` on disk is inflated by.
+        `num_hidden_layers` on disk is inflated by.
         """
         return SWITCH_CACHE_LAYERS
 
@@ -1083,29 +1083,29 @@ class MultiSwitch(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute per-token adapter indices and rewrite control tokens.
 
-        Adapter selection reads the ORIGINAL ``input_ids``. Token exchange is
+        Adapter selection reads the ORIGINAL `input_ids`. Token exchange is
         applied at the very end.
 
         Args:
-            input_ids: ``[total_tokens]`` flattened token ids from the vLLM
+            input_ids: `[total_tokens]` flattened token ids from the vLLM
                 scheduler.
-            adapter_token_ids: ``[num_adapters (+1)]`` activating control token
-                ids. ``adapter_token_ids[i]`` fires adapter ``i`` (index 0 is
+            adapter_token_ids: `[num_adapters (+1)]` activating control token
+                ids. `adapter_token_ids[i]` fires adapter `i` (index 0 is
                 the base/no-adapter slot when present).
-            positions: ``[total_tokens]`` REAL per-request token positions, as
+            positions: `[total_tokens]` REAL per-request token positions, as
                 supplied by the model forward. Each request's first token must
-                carry position 0 - that is the ``1 / (1 + n)`` counting anchor.
-                Required: passing ``None`` raises, because synthesizing
-                ``arange(total_tokens)`` over a flattened batch would anchor
+                carry position 0 - that is the `1 / (1 + n)` counting anchor.
+                Required: passing `None` raises, because synthesizing
+                `arange(total_tokens)` over a flattened batch would anchor
                 only the first request and silently misroute the rest.
 
         Returns:
-            ``(adapter_indices, modified_input_ids)``, both ``[total_tokens]``.
-            ``adapter_indices`` is 0 for base and 1+ for adapters;
-            ``modified_input_ids`` has control ids rewritten to substitute ids.
+            `(adapter_indices, modified_input_ids)`, both `[total_tokens]`.
+            `adapter_indices` is 0 for base and 1+ for adapters;
+            `modified_input_ids` has control ids rewritten to substitute ids.
 
         Raises:
-            ValueError: If ``positions`` is None.
+            ValueError: If `positions` is None.
 
         """
         total_tokens = input_ids.shape[0]
@@ -1358,12 +1358,12 @@ def rms_norm_select(
 
     vLLM model classes differ in how they combine the residual add with the
     norm. Granite and GraniteMoeHybrid add the residual explicitly and then
-    call one-arg ``norm(x)``; Llama/Mistral/Qwen2 call two-arg
-    ``norm(x, residual)``, which fuses the addition into a single CUDA kernel.
+    call one-arg `norm(x)`; Llama/Mistral/Qwen2 call two-arg
+    `norm(x, residual)`, which fuses the addition into a single CUDA kernel.
 
     Both are mathematically identical, but in bfloat16 the fused kernel rounds
     differently. A checkpoint's weights were fitted against exactly one of the
-    two reduction orders, so ``config.fused_add_norm`` records which one and
+    two reduction orders, so `config.fused_add_norm` records which one and
     this function honors it.
 
     Args:
@@ -1374,7 +1374,7 @@ def rms_norm_select(
             followed by the norm.
 
     Returns:
-        ``(hidden_states, residual)``.
+        `(hidden_states, residual)`.
 
     """
     if residual is None:
@@ -1392,8 +1392,8 @@ def rms_norm_select(
 def replace_shared_mlp_projections_with_lora(mlp, config):
     """Swap the shared MLP's projections for SwitchedLoRALinear, in place.
 
-    Operates on a ``GraniteMoeSharedMLP``. Returns
-    ``(has_input_lora, has_output_lora)``.
+    Operates on a `GraniteMoeSharedMLP`. Returns
+    `(has_input_lora, has_output_lora)`.
     """
     num_adapters = config.num_adapters
     max_lora_rank = max(config.adapter_ranks) if config.adapter_ranks else 0
@@ -1434,7 +1434,7 @@ class GraniteSwitchDecoderLayer(nn.Module):
 
     Covers all three MLP shapes Granite ships: a dense shared MLP alone
     (granite 4.0/4.1), a frozen expert bank alongside it (the 4.x MoE hybrid),
-    and the expert bank alone (granitemoe, ``shared_intermediate_size == 0``).
+    and the expert bank alone (granitemoe, `shared_intermediate_size == 0`).
     The experts are never LoRA targets in any of them.
     """
 
@@ -1556,21 +1556,21 @@ def interleave_q_heads(
     """Interleave two per-stream query tensors into one doubled-Q tensor.
 
     The "even=base / odd=adapter" layout is REQUIRED, not cosmetic. GQA maps
-    query head ``m`` to KV head ``m // (num_q_heads // num_kv_heads)``. With the
-    query-head count doubled, that group size doubles too, so heads ``2i`` and
-    ``2i+1`` both map to the same KV head that vanilla head ``i`` used - i.e.
-    base and adapter attend the same base-only K/V. A ``[base..., adapt...]``
+    query head `m` to KV head `m // (num_q_heads // num_kv_heads)`. With the
+    query-head count doubled, that group size doubles too, so heads `2i` and
+    `2i+1` both map to the same KV head that vanilla head `i` used - i.e.
+    base and adapter attend the same base-only K/V. A `[base..., adapt...]`
     concatenation would instead map the adapter heads onto the wrong KV heads.
 
     Args:
-        q_base: ``[N, num_heads * head_dim]`` base-stream queries.
-        q_adapt: ``[N, num_heads * head_dim]`` adapter-stream queries.
+        q_base: `[N, num_heads * head_dim]` base-stream queries.
+        q_adapt: `[N, num_heads * head_dim]` adapter-stream queries.
         num_heads: Query heads PER STREAM.
         head_dim: Per-head dimension.
 
     Returns:
-        ``[N, 2 * num_heads * head_dim]`` with base head ``i`` at slot ``2i``
-        and adapter head ``i`` at slot ``2i+1``.
+        `[N, 2 * num_heads * head_dim]` with base head `i` at slot `2i`
+        and adapter head `i` at slot `2i+1`.
 
     """
     n = q_base.shape[0]
@@ -1587,15 +1587,15 @@ def deinterleave_heads(
     num_heads: int,
     head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Inverse of ``interleave_q_heads``.
+    """Inverse of `interleave_q_heads`.
 
     Args:
-        x: ``[N, 2 * num_heads * head_dim]`` doubled-Q attention output.
+        x: `[N, 2 * num_heads * head_dim]` doubled-Q attention output.
         num_heads: Query heads PER STREAM.
         head_dim: Per-head dimension.
 
     Returns:
-        ``(base, adapt)``, each ``[N, num_heads * head_dim]`` - even heads to
+        `(base, adapt)`, each `[N, num_heads * head_dim]` - even heads to
         base, odd heads to adapter.
 
     """
@@ -1609,21 +1609,21 @@ def deinterleave_heads(
 class WCrossShunt(nn.Module):
     """Shrink-only cross-stream shunt (base -> adapter) for one SR layer.
 
-    ``W_cross`` is a "W-less" LoRA module: it has NO base weight. Its output is
-    purely ``(h_base @ lora_A_cross.T) @ lora_B_cross.T`` for adapter tokens and
+    `W_cross` is a "W-less" LoRA module: it has NO base weight. Its output is
+    purely `(h_base @ lora_A_cross.T) @ lora_B_cross.T` for adapter tokens and
     exactly zero for base tokens. It uses the shrink-only SWITCH kernel
-    (``granite_switch_lora_shrink_expand``), so - unlike a SwitchedLoRALinear
-    over a zeroed base - it does NOT pay a full ``[H, H]`` base GEMM; its only
-    matmul is the small shrink projection ``h_base @ w_ext_cross.T`` (width =
+    (`granite_switch_lora_shrink_expand`), so - unlike a SwitchedLoRALinear
+    over a zeroed base - it does NOT pay a full `[H, H]` base GEMM; its only
+    matmul is the small shrink projection `h_base @ w_ext_cross.T` (width =
     sum of applicable cross ranks).
 
     It reads the SR context's M-length REAL-id shunt metadata
-    (``remapped_indices_shunt`` / ``per_module_bitmasks_shunt``), NOT the 2M
-    base-half zeros; see ``SRFusedLoRAKernelMeta``.
+    (`remapped_indices_shunt` / `per_module_bitmasks_shunt`), NOT the 2M
+    base-half zeros; see `SRFusedLoRAKernelMeta`.
 
     On-disk layout mirrors a single-slice SwitchedLoRALinear so the
-    ``cross_stream.lora_A`` / ``cross_stream.lora_B`` tensors load name-based:
-    ``lora_A [NA, 1, cross_rank, H]``, ``lora_B [NA, 1, H, cross_rank]``.
+    `cross_stream.lora_A` / `cross_stream.lora_B` tensors load name-based:
+    `lora_A [NA, 1, cross_rank, H]`, `lora_B [NA, 1, H, cross_rank]`.
     """
 
     # Both wired post-init by GraniteSwitchModel. Declared at class level so the
@@ -1664,15 +1664,15 @@ class WCrossShunt(nn.Module):
     ) -> None:
         """Build the shrink-only fused kernel state from the loaded LoRA weights.
 
-        Mirrors ``SwitchedLoRALinear.finalize_weights`` for a single slice
-        (``S == 1``, ``N_total == hidden_size``) EXCEPT that the base region is
-        empty: ``w_ext_cross`` is built from an empty ``[0, H]`` base, so the
-        shrink columns - and therefore ``slice_col_r`` - start at 0.
+        Mirrors `SwitchedLoRALinear.finalize_weights` for a single slice
+        (`S == 1`, `N_total == hidden_size`) EXCEPT that the base region is
+        empty: `w_ext_cross` is built from an empty `[0, H]` base, so the
+        shrink columns - and therefore `slice_col_r` - start at 0.
 
         Args:
             adapter_ranks: Per-adapter cross rank, typically
-                ``[cross_stream_rank] * num_adapters``.
-            block_n: Output-tile width; defaults to the kernel's ``BLOCK_N``.
+                `[cross_stream_rank] * num_adapters`.
+            block_n: Output-tile width; defaults to the kernel's `BLOCK_N`.
 
         """
         if self._finalized:
@@ -1794,7 +1794,7 @@ class WCrossShunt(nn.Module):
         self._finalized = True
 
     def forward(self, h_base: torch.Tensor) -> torch.Tensor:
-        """Shunt delta for the M base-half rows: ``[M, H]``, zero for base tokens."""
+        """Shunt delta for the M base-half rows: `[M, H]`, zero for base tokens."""
         if not self._finalized:
             raise RuntimeError("finalize_weights() must be called before forward()")
         M = h_base.shape[0]
@@ -1840,30 +1840,30 @@ class WCrossShunt(nn.Module):
 
 @contextlib.contextmanager
 def _doubled_padding_mask(m: int):
-    """Match the forward context's ``is_padding`` to SR's doubled router batch.
+    """Match the forward context's `is_padding` to SR's doubled router batch.
 
-    The fused-MoE top-k router reads ``is_padding`` off the forward context and
+    The fused-MoE top-k router reads `is_padding` off the forward context and
     slices it to the number of gating rows, and the kernel then requires the
-    lengths to agree. The runner sizes the mask to the padded token count ``m``,
-    but SR routes the whole ``[2M, H]`` stack in one expert call, so the kernel
-    would see ``2 * m`` gating rows against an ``m``-entry mask.
+    lengths to agree. The runner sizes the mask to the padded token count `m`,
+    but SR routes the whole `[2M, H]` stack in one expert call, so the kernel
+    would see `2 * m` gating rows against an `m`-entry mask.
 
     Doubling the mask is the correct answer rather than a workaround: adapter row
-    ``i`` is the same token as base row ``i``, so it is padding exactly when the
+    `i` is the same token as base row `i`, so it is padding exactly when the
     base row is.
 
-    MUST be entered OUTSIDE the ``@support_torch_compile`` region, which is why
-    the caller is ``GraniteSwitchForCausalLM.forward`` and not the SR decoder
-    layer that actually calls the experts. Rebinding ``ctx.is_padding`` is a plain
+    MUST be entered OUTSIDE the `@support_torch_compile` region, which is why
+    the caller is `GraniteSwitchForCausalLM.forward` and not the SR decoder
+    layer that actually calls the experts. Rebinding `ctx.is_padding` is a plain
     Python attribute write on a global object: Dynamo replays such side effects
     only after the traced graph has run, so from inside the region the expert op
     still reads the undoubled mask and the top-k kernel aborts on the length
     mismatch. Entering it around the whole compiled call also means
-    ``support_torch_compile`` marks the already-doubled mask dynamic on dim 0
-    (``vllm/compilation/decorators.py``), so no recompile is triggered.
+    `support_torch_compile` marks the already-doubled mask dynamic on dim 0
+    (`vllm/compilation/decorators.py`), so no recompile is triggered.
 
     Inert where there is nothing to match: no forward context, no mask, or a mask
-    whose length is not ``m``. In that last case the premise of the doubling does
+    whose length is not `m`. In that last case the premise of the doubling does
     not hold, and failing loudly in the kernel beats silently masking the wrong
     rows.
     """
@@ -1885,9 +1885,9 @@ def _doubled_padding_mask(m: int):
 class ShadowResidualAttention(nn.Module):
     """Doubled-Q / base-only-KV attention for one Shadow Residual layer.
 
-    Every projection is a ``SwitchedLoRALinear`` run ONCE over the ``[2M, H]``
+    Every projection is a `SwitchedLoRALinear` run ONCE over the `[2M, H]`
     stack. The base half carries kernel-local id 0 (via the 2M metadata on the
-    shared ``SRLoRAContext``), so it gets no delta - a pristine base projection
+    shared `SRLoRAContext`), so it gets no delta - a pristine base projection
     and a base-only K/V. The adapter half carries the real id and gets the
     adapter delta.
     """
@@ -1973,11 +1973,11 @@ class ShadowResidualAttention(nn.Module):
         """Run the dual-stream attention.
 
         Args:
-            positions: ``[M]`` per-request token positions.
-            normed: Pre-normed stacked stream ``[2M, H]``.
+            positions: `[M]` per-request token positions.
+            normed: Pre-normed stacked stream `[2M, H]`.
 
         Returns:
-            ``[2M, H]``.
+            `[2M, H]`.
 
         """
         m = normed.shape[0] // 2
@@ -2008,12 +2008,12 @@ class ShadowResidualDecoderLayer(nn.Module):
     """One Shadow Residual decoder layer (dual-stream, stacked on the token dim).
 
     Granite's non-fused residual convention, materialized: each block runs on
-    ``norm(hs)`` and adds ``block * residual_multiplier`` back to ``hs``. The
+    `norm(hs)` and adds `block * residual_multiplier` back to `hs`. The
     base half never receives a delta or a shunt, so it stays base-equivalent.
 
     Covers all three MLP shapes Granite ships: a dense shared MLP alone (granite
     4.0/4.1), a frozen expert bank alongside it (the 4.x MoE hybrid), and the
-    expert bank alone (granitemoe, ``shared_intermediate_size == 0``). With
+    expert bank alone (granitemoe, `shared_intermediate_size == 0`). With
     experts, the adapter stream always inherits the base stream's expert
     assignment. Only *routing* is ever shared - the shared MLP, where one exists,
     always runs per-stream with its own adapter context.
@@ -2110,11 +2110,11 @@ class ShadowResidualDecoderLayer(nn.Module):
         """Run one dual-stream layer.
 
         Args:
-            positions: ``[M]`` per-request token positions.
-            hs: Stacked ``[2M, H]``, base rows then adapter rows.
+            positions: `[M]` per-request token positions.
+            hs: Stacked `[2M, H]`, base rows then adapter rows.
 
         Returns:
-            ``[2M, H]``.
+            `[2M, H]`.
 
         """
         m = hs.shape[0] // 2
@@ -2245,7 +2245,7 @@ def _try_load_stacked_moe(
     """Remap one stacked-MoE checkpoint tensor onto vLLM's FusedMoE.
 
     Returns:
-        Whether ``name`` was an MoE tensor. False means the caller should fall
+        Whether `name` was an MoE tensor. False means the caller should fall
         through to its own direct-by-name load.
 
     """
@@ -2323,7 +2323,7 @@ class LoRAStackState:
 
 @dataclass
 class SRStackState:
-    """Threaded through the SR decoder loop: the stacked ``[2M, H]`` stream."""
+    """Threaded through the SR decoder loop: the stacked `[2M, H]` stream."""
 
     hs: torch.Tensor
 
@@ -2331,9 +2331,9 @@ class SRStackState:
 class DecoderInterface(abc.ABC):
     """Hooks that let the shared model build and run either adaptation.
 
-    Build-time hooks are called from ``GraniteSwitchModel.__init__`` and
-    ``GraniteSwitchForCausalLM``; forward-time hooks from
-    ``GraniteSwitchModel.forward``. All are pure factories or pure tensor
+    Build-time hooks are called from `GraniteSwitchModel.__init__` and
+    `GraniteSwitchForCausalLM`; forward-time hooks from
+    `GraniteSwitchModel.forward`. All are pure factories or pure tensor
     transforms - none mutate the model.
     """
 
@@ -2352,24 +2352,24 @@ class DecoderInterface(abc.ABC):
 
     @abc.abstractmethod
     def prepare_kernel_meta(self, lora_meta, adapter_indices, lora_ctx) -> None:
-        """Populate the ctx kernel metadata from per-token ``adapter_indices``."""
+        """Populate the ctx kernel metadata from per-token `adapter_indices`."""
 
     @abc.abstractmethod
     def load_weights(
         self, model: nn.Module, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> set[str]:
-        """Apply checkpoint weights into ``model``.
+        """Apply checkpoint weights into `model`.
 
         Owns the whole per-adaptation weight-application decision, not just a
         one-to-one name rename: LoRA fans stacked-MoE tensors into per-expert
         FusedMoE loads; SR additionally marks the intentionally-absent shared-KV
-        LoRA slices loaded. ``finalize_modules`` runs afterwards, driven by
-        ``GraniteSwitchForCausalLM.process_weights_after_loading``.
+        LoRA slices loaded. `finalize_modules` runs afterwards, driven by
+        `GraniteSwitchForCausalLM.process_weights_after_loading`.
 
         Args:
-            model: The ``GraniteSwitchForCausalLM`` (so ``named_parameters`` and
-                ``is_pp_missing_parameter`` are reachable).
-            weights: ``(name, tensor)`` pairs from the checkpoint.
+            model: The `GraniteSwitchForCausalLM` (so `named_parameters` and
+                `is_pp_missing_parameter` are reachable).
+            weights: `(name, tensor)` pairs from the checkpoint.
 
         Returns:
             The set of loaded parameter names.
@@ -2381,9 +2381,9 @@ class DecoderInterface(abc.ABC):
         """Post-load: finalize fused kernel state and register remap tables.
 
         Args:
-            model: The ``GraniteSwitchForCausalLM``, so that both ``.modules()``
-                and ``.model.lora_meta`` are reachable.
-            config: The ``GraniteSwitchConfig``.
+            model: The `GraniteSwitchForCausalLM`, so that both `.modules()`
+                and `.model.lora_meta` are reachable.
+            config: The `GraniteSwitchConfig`.
 
         """
 
@@ -2401,15 +2401,15 @@ class DecoderInterface(abc.ABC):
         """Collapse the state into two token-leading tensors for the PP wire.
 
         Returns:
-            ``(hidden_states, residual)`` - both token-leading ``[M, H]`` (or
-            ``residual=None``), so vLLM's per-token ``IntermediateTensors`` slice
+            `(hidden_states, residual)` - both token-leading `[M, H]` (or
+            `residual=None`), so vLLM's per-token `IntermediateTensors` slice
             is safe.
 
         """
 
     @abc.abstractmethod
     def exit_decoder_stack(self, state, adapter_indices, norm, config) -> torch.Tensor:
-        """Last-rank finalize: produce the final ``[M, H]`` hidden states."""
+        """Last-rank finalize: produce the final `[M, H]` hidden states."""
 
 
 class LoRADecoderInterface(DecoderInterface):
@@ -2436,7 +2436,7 @@ class LoRADecoderInterface(DecoderInterface):
 
         Every parameter name matches this model exactly and loads directly,
         except the expert bank, which is stored stacked and must be fanned out
-        into per-expert FusedMoE shards (see ``_try_load_stacked_moe``).
+        into per-expert FusedMoE shards (see `_try_load_stacked_moe`).
         """
         params_dict = dict(model.named_parameters())
         loaded_params: set = set()
@@ -2515,16 +2515,16 @@ class LoRADecoderInterface(DecoderInterface):
 
 
 class SRDecoderInterface(DecoderInterface):
-    """Dual-stream Shadow Residual: base ++ adapter ``[2M, H]``, merged per token.
+    """Dual-stream Shadow Residual: base ++ adapter `[2M, H]`, merged per token.
 
     The doubling is per *stream*, not per adapter: the adapter half carries each
     token's own real adapter id, and K/V always comes from the base half, so
     tokens on different adapters never reach each other through attention.
 
-    The ``[2M, H]`` stack lives strictly intra-rank. At a PP boundary only two
-    token-leading ``[M, H]`` halves cross (via ``to_intermediate``); each rank
-    re-stacks them in ``enter_decoder_stack``. Nothing ``2M`` is ever sent, so
-    vLLM's per-token ``IntermediateTensors`` slice stays correct.
+    The `[2M, H]` stack lives strictly intra-rank. At a PP boundary only two
+    token-leading `[M, H]` halves cross (via `to_intermediate`); each rank
+    re-stacks them in `enter_decoder_stack`. Nothing `2M` is ever sent, so
+    vLLM's per-token `IntermediateTensors` slice stays correct.
     """
 
     def make_kernel_meta(self, device):
@@ -2548,22 +2548,22 @@ class SRDecoderInterface(DecoderInterface):
     def load_weights(self, model, weights):
         """Direct-by-name load of a pre-fused Shadow Residual checkpoint.
 
-        An on-disk SR checkpoint carries q/k/v pre-fused into ``qkv_proj`` and
-        gate/up pre-fused into ``shared_mlp.input_linear`` (the config rejects
-        ``unfused_qkv=True``), so its parameter names match this model 1:1. Every
-        tensor loads directly by name through its own vLLM ``weight_loader`` -
-        the fused base tensor's shape already matches ``*.base_layer.weight``.
+        An on-disk SR checkpoint carries q/k/v pre-fused into `qkv_proj` and
+        gate/up pre-fused into `shared_mlp.input_linear` (the config rejects
+        `unfused_qkv=True`), so its parameter names match this model 1:1. Every
+        tensor loads directly by name through its own vLLM `weight_loader` -
+        the fused base tensor's shape already matches `*.base_layer.weight`.
         There is no fuse-at-load shard logic.
 
         Three SR-specific behaviours layer on top of the plain direct load:
 
-        * skip ``_SR_SKIP_SUBSTRINGS`` (``WCrossShunt`` has no ``base_layer``;
+        * skip `_SR_SKIP_SUBSTRINGS` (`WCrossShunt` has no `base_layer`;
           the config-regenerated buffers);
         * mark the fused-qkv K/V LoRA slices loaded - they carry no delta
-          (``lora_B`` is zero), so vLLM's strict init check must accept them
+          (`lora_B` is zero), so vLLM's strict init check must accept them
           whether or not the checkpoint ships them;
         * remap the stacked expert bank onto FusedMoE through
-          ``_try_load_stacked_moe``. The experts are frozen and never LoRA
+          `_try_load_stacked_moe`. The experts are frozen and never LoRA
           targets, so an SR checkpoint carries them in exactly the stacked layout
           the LoRA loader sees - the remap is shared, not duplicated.
         """
@@ -2664,16 +2664,16 @@ class SRDecoderInterface(DecoderInterface):
 
 
 def is_shadow_residual(config) -> bool:
-    """Shadow Residual checkpoints set ``cross_stream_rank``; LoRA leaves it None."""
+    """Shadow Residual checkpoints set `cross_stream_rank`; LoRA leaves it None."""
     return config.cross_stream_rank is not None
 
 
 def select_decoder_interface(config) -> DecoderInterface:
-    """Pick the decoder interface for ``config``.
+    """Pick the decoder interface for `config`.
 
-    Keyed on ``config.cross_stream_rank`` rather than ``config.architectures``:
-    the SR interface needs the ``cross_stream_rank`` value to build its
-    ``WCrossShunt`` anyway, so the discriminant and the data are the same field.
+    Keyed on `config.cross_stream_rank` rather than `config.architectures`:
+    the SR interface needs the `cross_stream_rank` value to build its
+    `WCrossShunt` anyway, so the discriminant and the data are the same field.
     """
     return (
         SRDecoderInterface() if is_shadow_residual(config) else LoRADecoderInterface()
@@ -2813,9 +2813,9 @@ class GraniteSwitchModel(nn.Module):
     ) -> IntermediateTensors:
         """Allocate pipeline-parallel profiling buffers for token-leading tensors.
 
-        vLLM slices every ``IntermediateTensors`` entry by token count, so only
+        vLLM slices every `IntermediateTensors` entry by token count, so only
         token-leading metadata belongs here. The fixed-size LoRA kernel metadata
-        is recomputed on each PP rank from ``adapter_indices``.
+        is recomputed on each PP rank from `adapter_indices`.
         """
         tensors = {
             "hidden_states": torch.zeros(
@@ -2845,20 +2845,20 @@ class GraniteSwitchModel(nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         """Run the switch and the decoder stack.
 
-        The class is decorated with ``@support_torch_compile``, so the switch
+        The class is decorated with `@support_torch_compile`, so the switch
         runs inside the compiled region.
 
         Args:
-            input_ids: ``[num_tokens]`` token ids.
-            positions: ``[num_tokens]`` per-request token positions for RoPE and
+            input_ids: `[num_tokens]` token ids.
+            positions: `[num_tokens]` per-request token positions for RoPE and
                 for the switch's counting anchor.
             intermediate_tensors: Pipeline-parallel handoff from the previous
                 rank.
             inputs_embeds: Pre-computed embeddings, first rank only.
 
         Returns:
-            The final ``[num_tokens, hidden_size]`` hidden states on the last
-            rank, otherwise the ``IntermediateTensors`` to hand on.
+            The final `[num_tokens, hidden_size]` hidden states on the last
+            rank, otherwise the `IntermediateTensors` to hand on.
 
         """
         # Step 1: the switch. Determine the adapter for each token and rewrite
@@ -2991,21 +2991,21 @@ class GraniteSwitchModel(nn.Module):
 class GraniteSwitchForCausalLM(nn.Module, SupportsPP):
     """Granite Switch for causal language modeling.
 
-    ``IsHybrid`` and ``HasInnerState`` are deliberately NOT declared, even
-    though the config's parent is ``GraniteMoeHybridConfig``. The architecture
+    `IsHybrid` and `HasInnerState` are deliberately NOT declared, even
+    though the config's parent is `GraniteMoeHybridConfig`. The architecture
     is attention-only with no Mamba state, so neither interface would have
-    anything to contribute - and declaring ``IsHybrid`` would make vLLM size the
+    anything to contribute - and declaring `IsHybrid` would make vLLM size the
     KV cache for ZERO attention layers, because
-    ``GraniteMoeHybridConfig.attribute_map`` aliases ``layers_block_type`` onto
-    ``layer_types``, and ``get_num_layers_by_block_type`` counts entries equal to
-    the literal ``"attention"`` - which a Transformers-normalized config spells
-    ``"full_attention"``.
+    `GraniteMoeHybridConfig.attribute_map` aliases `layers_block_type` onto
+    `layer_types`, and `get_num_layers_by_block_type` counts entries equal to
+    the literal `"attention"` - which a Transformers-normalized config spells
+    `"full_attention"`.
 
     That is a silent-wrong-output failure gated on a detail of the installed
     Transformers version, so it is not left to coincidence:
-    ``GraniteSwitchConfigVerifier`` (registered in ``MODELS_CONFIG_MAP``)
+    `GraniteSwitchConfigVerifier` (registered in `MODELS_CONFIG_MAP`)
     recounts the attention layers the way vLLM will and raises at startup if the
-    count does not match ``num_hidden_layers``.
+    count does not match `num_hidden_layers`.
     """
 
     def __init__(
@@ -3059,9 +3059,9 @@ class GraniteSwitchForCausalLM(nn.Module, SupportsPP):
         Control ids are rewritten to their substitute ids before the lookup, so
         a control token gets its in-distribution embedding exactly as on the
         decoder's own path. Adapter *detection* still runs in
-        ``GraniteSwitchModel.forward`` against the raw ids.
+        `GraniteSwitchModel.forward` against the raw ids.
 
-        Returns UN-scaled embeddings; the Granite ``embedding_multiplier`` is
+        Returns UN-scaled embeddings; the Granite `embedding_multiplier` is
         applied once in the model forward, over everything.
         """
         switch = self.model.switch
@@ -3103,9 +3103,9 @@ class GraniteSwitchForCausalLM(nn.Module, SupportsPP):
 
         No control-token logit suppression is applied. Control tokens are
         intended to be freely generatable. Even if an interim suppression were
-        wanted it could not live here: ``compute_logits`` receives
+        wanted it could not live here: `compute_logits` receives
         sample-extracted hidden states, which are no longer aligned with the
-        per-token ``adapter_indices`` computed in ``forward``. Any suppression
+        per-token `adapter_indices` computed in `forward`. Any suppression
         would have to act where those two still share a token dimension.
         """
         return self.logits_processor(self.lm_head, hidden_states)
@@ -3113,8 +3113,8 @@ class GraniteSwitchForCausalLM(nn.Module, SupportsPP):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the checkpoint, delegating to the adaptation's loader.
 
-        See ``LoRADecoderInterface.load_weights`` and
-        ``SRDecoderInterface.load_weights``.
+        See `LoRADecoderInterface.load_weights` and
+        `SRDecoderInterface.load_weights`.
         """
         return self.model.decoder_interface.load_weights(self, weights)
 
@@ -3122,9 +3122,9 @@ class GraniteSwitchForCausalLM(nn.Module, SupportsPP):
         """Build w_ext and register the per-module remap tables.
 
         vLLM's model-level post-load hook rather than the tail of
-        ``load_weights``, so the fusion also runs under ``load_format="dummy"``,
-        whose loader substitutes its own ``load_weights``. Otherwise a
+        `load_weights`, so the fusion also runs under `load_format="dummy"`,
+        whose loader substitutes its own `load_weights`. Otherwise a
         dummy-weight run would leave every projection unfinalized and trip the
-        ``_finalized`` assert on the first forward.
+        `_finalized` assert on the first forward.
         """
         self.model.decoder_interface.finalize_modules(self, self.config)

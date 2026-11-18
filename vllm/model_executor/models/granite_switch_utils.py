@@ -337,8 +337,8 @@ class KerdockDGCodeGenerator:
 
     Args:
         m: Either 6 or 8. Fixes the vector dimension `N = 2^m`.
-        code_type: ``"kerdock"`` for K(m) = DG(m,0), ``"dg1"`` for DG(m,1).
-            Typed ``str`` rather than a ``Literal`` because the only caller
+        code_type: `"kerdock"` for K(m) = DG(m,0), `"dg1"` for DG(m,1).
+            Typed `str` rather than a `Literal` because the only caller
             reads it from a checkpoint's JSON config; the value is validated
             below.
 

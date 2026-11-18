@@ -4,12 +4,12 @@
 
 Granite Switch bakes its LoRA adapters into the checkpoint and routes them per
 token, so most config mistakes do not raise -- they route tokens to the wrong
-adapter, or read a KV cache that was never allocated. ``verify_and_update_config``
+adapter, or read a KV cache that was never allocated. `verify_and_update_config`
 turns each of those into a startup error, and this file pins that it does.
 
 CPU only; no GPU, no network and no checkpoint required. The verifier only
-reads attributes off ``vllm_config``, so a duck-typed stand-in is enough (same
-approach as ``tests/models/qwen4_exp/test_config.py``).
+reads attributes off `vllm_config`, so a duck-typed stand-in is enough (same
+approach as `tests/models/qwen4_exp/test_config.py`).
 """
 
 from types import SimpleNamespace

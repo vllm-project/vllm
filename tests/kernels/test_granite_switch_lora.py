@@ -4,29 +4,29 @@
 
 Each kernel is checked against an unfused reference that computes the same
 quantity with explicit per-token matmuls, over every rank tier in
-``SUPPORTED_RANKS``:
+`SUPPORTED_RANKS`:
 
-* ``granite_switch_lora_expand`` - accumulates the LoRA delta in place into the
-  base columns of ``x_ext``, single-slice and multi-slice (packed qkv / gate-up).
-* ``granite_switch_lora_expand_swiglu`` - the same expand fused with
-  ``silu(gate) * up`` for the shared-MLP first projection.
-* ``granite_switch_lora_shrink_expand`` - the Shadow Residual ``W_cross`` shunt,
+* `granite_switch_lora_expand` - accumulates the LoRA delta in place into the
+  base columns of `x_ext`, single-slice and multi-slice (packed qkv / gate-up).
+* `granite_switch_lora_expand_swiglu` - the same expand fused with
+  `silu(gate) * up` for the shared-MLP first projection.
+* `granite_switch_lora_shrink_expand` - the Shadow Residual `W_cross` shunt,
   which has no base region and must emit *exactly* zero for base tokens.
 
-The tests build the packed kernel metadata (``w_ext``, ``lb_packed``,
-``slice_col_r``, ``tile_slice``, per-tier counts, bitmask) by hand rather than
-through ``SwitchedLoRALinear.finalize_weights``, so a layout regression in
+The tests build the packed kernel metadata (`w_ext`, `lb_packed`,
+`slice_col_r`, `tile_slice`, per-tier counts, bitmask) by hand rather than
+through `SwitchedLoRALinear.finalize_weights`, so a layout regression in
 either producer shows up as a mismatch instead of cancelling out.
 
 Two deliberate choices keep that honest:
 
-* The reference reads the LoRA shrink vectors out of the same ``x_ext`` the
-  kernel reads, so the base ``x @ w_ext.T`` GEMM - which is ``torch.mm``, not
+* The reference reads the LoRA shrink vectors out of the same `x_ext` the
+  kernel reads, so the base `x @ w_ext.T` GEMM - which is `torch.mm`, not
   one of these kernels - is excluded from the comparison. That is what lets the
   tolerance stay tight at bf16.
-* ``_assert_shrink_columns`` independently pins ``build_w_ext``'s row order
-  against ``x @ lora_A.T``. Without it the kernel and the reference would index
-  the *same* ``x_ext`` columns, so a row-ordering bug would agree with itself.
+* `_assert_shrink_columns` independently pins `build_w_ext`'s row order
+  against `x @ lora_A.T`. Without it the kernel and the reference would index
+  the *same* `x_ext` columns, so a row-ordering bug would agree with itself.
 """
 
 import pytest
@@ -62,10 +62,10 @@ ATOL = 2e-2
 
 
 def _make_adapter(rank, K, output_slices, scale=0.05):
-    """One adapter: ``(rank, A[S, rank, K], B[S][N_s, rank])``.
+    """One adapter: `(rank, A[S, rank, K], B[S][N_s, rank])`.
 
-    ``A`` carries one shrink matrix per output slice, matching the checkpoint
-    layout ``lora_A_slices[s][adapter]``; ``B`` likewise per slice.
+    `A` carries one shrink matrix per output slice, matching the checkpoint
+    layout `lora_A_slices[s][adapter]`; `B` likewise per slice.
     """
     S = len(output_slices)
     A = torch.randn(S, rank, K, device=DEVICE, dtype=DTYPE) * scale
@@ -79,9 +79,9 @@ def _make_adapter(rank, K, output_slices, scale=0.05):
 def _build_meta(adapters, W, output_slices, block_n):
     """Build the packed kernel metadata for one module.
 
-    ``adapters`` must be ordered by ascending rank: kernel-local ids are
-    ``1..len(adapters)`` in that order, which is the order ``finalize_weights``
-    produces from ``sorted(applicable, key=rank)``.
+    `adapters` must be ordered by ascending rank: kernel-local ids are
+    `1..len(adapters)` in that order, which is the order `finalize_weights`
+    produces from `sorted(applicable, key=rank)`.
     """
     S = len(output_slices)
     N_total = W.shape[0]
@@ -151,9 +151,9 @@ def _build_meta(adapters, W, output_slices, block_n):
 def _assert_shrink_columns(x, x_ext, adapters, col_of, S):
     """Pin build_w_ext's row order: adapter i slice s must occupy its own block.
 
-    The kernel and the reference both read shrink vectors from ``x_ext``, so a
-    wrong row order in ``w_ext`` would be invisible to their comparison. This
-    recomputes each block from ``lora_A`` directly.
+    The kernel and the reference both read shrink vectors from `x_ext`, so a
+    wrong row order in `w_ext` would be invisible to their comparison. This
+    recomputes each block from `lora_A` directly.
     """
     for i, (r, A, _B) in enumerate(adapters):
         for s in range(S):
@@ -167,7 +167,7 @@ def _assert_shrink_columns(x, x_ext, adapters, col_of, S):
 
 
 def _bitmask(ids, M):
-    """Per-tile int64 occupancy: bit ``id - 1`` set iff id appears in the tile."""
+    """Per-tile int64 occupancy: bit `id - 1` set iff id appears in the tile."""
     bm = torch.zeros((M + BLOCK_M - 1) // BLOCK_M, dtype=torch.int64, device=ids.device)
     for m in range(M):
         i = int(ids[m].item())
@@ -177,7 +177,7 @@ def _bitmask(ids, M):
 
 
 def _reference_delta(x_ext, ids, adapters, col_of, merged, bounds, S, N_total):
-    """Unfused reference delta: per token, per slice, ``(x @ A.T) @ B.T``."""
+    """Unfused reference delta: per token, per slice, `(x @ A.T) @ B.T`."""
     M = x_ext.shape[0]
     delta = torch.zeros(M, N_total, dtype=torch.float32, device=x_ext.device)
     pos_in_tier = dict.fromkeys(SUPPORTED_RANKS, 0)
@@ -200,7 +200,7 @@ def _reference_delta(x_ext, ids, adapters, col_of, merged, bounds, S, N_total):
 
 
 def _run_expand(adapters, ids, K, output_slices, block_n):
-    """Launch the expand kernel and return ``(kernel_out, reference_out)``."""
+    """Launch the expand kernel and return `(kernel_out, reference_out)`."""
     torch.manual_seed(SEED)
     S = len(output_slices)
     N_total = sum(output_slices)
@@ -255,8 +255,8 @@ def test_expand_single_slice_per_rank_tier(rank):
 def test_expand_packed_qkv_per_rank_tier(rank):
     """S=3 packed qkv with unequal slice widths, every rank tier.
 
-    Multi-slice is where the per-tile slice lookup and the ``s * r`` stride into
-    the shrink block matter: a wrong ``tile_slice`` or ``slice_col_r`` reads
+    Multi-slice is where the per-tile slice lookup and the `s * r` stride into
+    the shrink block matter: a wrong `tile_slice` or `slice_col_r` reads
     another slice's shrink columns, which single-slice cannot catch.
     """
     K, output_slices, block_n = 256, (128, 64, 64), 32
@@ -316,7 +316,7 @@ def test_expand_ragged_token_count():
 
 @pytest.mark.parametrize("rank", SUPPORTED_RANKS)
 def test_expand_swiglu_matches_dense_reference(rank):
-    """Fused gate/up expand + SwiGLU vs. ``silu(gate) * up`` on the dense result.
+    """Fused gate/up expand + SwiGLU vs. `silu(gate) * up` on the dense result.
 
     The reference applies the activation to the unfused corrected gate/up, so a
     mismatch means the fusion - not the expand - is wrong; the expand itself is
@@ -363,7 +363,7 @@ def test_expand_swiglu_matches_dense_reference(rank):
 
 
 def test_expand_swiglu_all_base_still_activates():
-    """A bitmask-skipped tile must still write ``silu(gate) * up``.
+    """A bitmask-skipped tile must still write `silu(gate) * up`.
 
     The plain expand kernel returns early on an empty tile because its output is
     an in-place accumulate; this kernel writes a fresh buffer, so returning
@@ -412,9 +412,9 @@ def test_expand_swiglu_all_base_still_activates():
 
 
 def _run_shrink_expand(adapters, ids, K, N, block_n):
-    """Launch the shunt kernel and return ``(kernel_out, reference_out)``.
+    """Launch the shunt kernel and return `(kernel_out, reference_out)`.
 
-    ``w_ext`` is built from an *empty* base weight, so ``x_ext`` holds only
+    `w_ext` is built from an *empty* base weight, so `x_ext` holds only
     shrink columns and tier bases start at 0. The delta is stored to a fresh
     buffer rather than accumulated.
     """

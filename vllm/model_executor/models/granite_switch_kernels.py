@@ -24,18 +24,18 @@ Public surface
 --------------
 build_w_ext(W, lora_A_by_rank)
     Build the extended weight matrix once at load time: the base weight rows
-    followed by every adapter's ``lora_A`` (shrink) rows, grouped by rank tier.
-    A single GEMM ``x @ w_ext.T`` then produces the base projection in the
-    leading ``N_total`` columns and all per-adapter shrink vectors after it.
+    followed by every adapter's `lora_A` (shrink) rows, grouped by rank tier.
+    A single GEMM `x @ w_ext.T` then produces the base projection in the
+    leading `N_total` columns and all per-adapter shrink vectors after it.
 
 torch.ops.vllm.granite_switch_lora_expand
-    Read each active adapter's shrink columns from ``x_ext``, multiply by its
-    packed ``lora_B``, and accumulate the delta in place into the base columns
-    ``x_ext[:, :N]``.
+    Read each active adapter's shrink columns from `x_ext`, multiply by its
+    packed `lora_B`, and accumulate the delta in place into the base columns
+    `x_ext[:, :N]`.
 
 torch.ops.vllm.granite_switch_lora_expand_swiglu
     The same expand for a merged gate/up projection, with the SwiGLU activation
-    fused into the epilogue so the corrected ``[M, 2H]`` is never materialized.
+    fused into the epilogue so the corrected `[M, 2H]` is never materialized.
 
 torch.ops.vllm.granite_switch_lora_shrink_expand
     Shrink-only ("W-less") expand with no base weight, for the Shadow-Residual
@@ -46,20 +46,20 @@ torch.ops.vllm.granite_switch_compute_per_module_bitmasks
 
 FusedLoRAKernelMeta / SRFusedLoRAKernelMeta
     Compute the bitmasks and the per-module kernel-local index vectors once per
-    forward and publish them on a shared ``LoRAContext``.
+    forward and publish them on a shared `LoRAContext`.
 
 get_switch_lora_expand_config()
     Triton launch parameters (tiling + warps/stages), in the style of vLLM's
-    ``get_lora_op_configs`` - a single source of truth returning a dict.
+    `get_lora_op_configs` - a single source of truth returning a dict.
 
 Supported rank tiers: 16, 32, 64, 128, 256, 512. Tiers absent from a
-deployment compile to dead code (``tl.static_range(0)`` emits no instructions).
+deployment compile to dead code (`tl.static_range(0)` emits no instructions).
 
 Adapter index convention
 ------------------------
-The ``adapter_indices`` these kernels read are **per-module, kernel-local**
-indices, not global adapter ids. ``FusedLoRAKernelMeta`` remaps global ids to
-each module's local numbering centrally (per-module ``remap_table``) before
+The `adapter_indices` these kernels read are **per-module, kernel-local**
+indices, not global adapter ids. `FusedLoRAKernelMeta` remaps global ids to
+each module's local numbering centrally (per-module `remap_table`) before
 launch: a global adapter that does not apply to this module maps to 0, and the
 applicable ones are renumbered 1.. within the module. So each module
 independently numbers only the adapters that touch it, grouped by ascending
@@ -77,11 +77,11 @@ modules - the per-module remap is what lets ranks and adapter membership vary.
 Block sizes
 -----------
 BLOCK_M and BLOCK_N are the defaults returned by
-``get_switch_lora_expand_config`` (currently 32x32), not immutable - the
+`get_switch_lora_expand_config` (currently 32x32), not immutable - the
 launcher takes its tiling from that config rather than hardcoding it. The
-kernels do NOT use ``@triton.autotune`` (incompatible with torch.compile).
-BLOCK_M must match the bitmask tiling in ``_bitmask_reduce_kernel`` below (both
-read the same constant). ``block_n`` is a per-launch argument bound at load
+kernels do NOT use `@triton.autotune` (incompatible with torch.compile).
+BLOCK_M must match the bitmask tiling in `_bitmask_reduce_kernel` below (both
+read the same constant). `block_n` is a per-launch argument bound at load
 time (it determines the precomputed tile/slice tables); it defaults to BLOCK_N
 but may differ, and must divide every output slice so no tile straddles a slice
 boundary.
@@ -99,8 +99,8 @@ SUPPORTED_RANKS = (16, 32, 64, 128, 256, 512)
 def promote_rank(rank: int) -> int:
     """Round a LoRA rank up to the next rank the kernel supports.
 
-    The tier machinery is fixed at six tiers (``slice_col_r`` is built as
-    ``[S, 6]`` and ``_na`` as a 6-tuple), so an off-tier rank cannot simply be
+    The tier machinery is fixed at six tiers (`slice_col_r` is built as
+    `[S, 6]` and `_na` as a 6-tuple), so an off-tier rank cannot simply be
     added to SUPPORTED_RANKS. Callers instead promote the rank and zero-pad the
     adapter's lora_A rows / lora_B columns up to it, which is numerically exact:
     the padded rows contribute nothing to the shrink and their lora_B columns
@@ -130,9 +130,9 @@ NUM_STAGES: int = 1
 def get_switch_lora_expand_config() -> dict:
     """Return the expand kernel's tiling/launch parameters.
 
-    Mirrors vLLM's ``get_lora_op_configs`` convention: one place returns the
+    Mirrors vLLM's `get_lora_op_configs` convention: one place returns the
     kernel config as a dict, and the launcher passes the values as
-    ``tl.constexpr``. Currently fixed defaults; a shape-keyed tuned-config
+    `tl.constexpr`. Currently fixed defaults; a shape-keyed tuned-config
     lookup can be added here later without touching call sites.
     """
     return {
@@ -155,16 +155,16 @@ def build_w_ext(
     """Build W_ext by stacking W with lora_A rows, ordered by ascending rank.
 
     Args:
-        W: ``[N_total, K]`` base weight.
-        lora_A_by_rank: ``{rank: Tensor [n_r, S, rank, K]}``, where ``S`` is the
+        W: `[N_total, K]` base weight.
+        lora_A_by_rank: `{rank: Tensor [n_r, S, rank, K]}`, where `S` is the
             number of output slices (1 for single-slice layers). Only ranks in
-            ``SUPPORTED_RANKS`` are accepted. Rows are appended in
-            tier -> adapter -> slice order: for each tier ``r``, for each
-            adapter ``a``, ``S * r`` rows, namely ``lora_A[a, 0]`` (slice 0),
-            then ``lora_A[a, 1]`` (slice 1), and so on.
+            `SUPPORTED_RANKS` are accepted. Rows are appended in
+            tier -> adapter -> slice order: for each tier `r`, for each
+            adapter `a`, `S * r` rows, namely `lora_A[a, 0]` (slice 0),
+            then `lora_A[a, 1]` (slice 1), and so on.
 
     Returns:
-        ``[N_total + sum_r(n_r * S * r), K]``, base rows first.
+        `[N_total + sum_r(n_r * S * r), K]`, base rows first.
 
     """
     parts = [W]
@@ -435,10 +435,10 @@ def _granite_switch_lora_expand(
     block_n: int,
     N: int,
 ) -> None:
-    """Accumulate the LoRA expand delta in place into ``x_ext[:, :N]``.
+    """Accumulate the LoRA expand delta in place into `x_ext[:, :N]`.
 
     The per-tier adapter counts are passed as six scalars rather than a tuple
-    because ``torch.library`` schemas cannot express a fixed-length int tuple.
+    because `torch.library` schemas cannot express a fixed-length int tuple.
     """
     M = x_ext.shape[0]
     cfg = get_switch_lora_expand_config()
@@ -865,9 +865,9 @@ def _granite_switch_lora_expand_swiglu(
 ) -> None:
     """Fused gate/up LoRA expand + SwiGLU for the shared-MLP first projection.
 
-    Writes ``out[M, H] = silu(gate_corrected) * up_corrected`` where gate/up are
-    ``x_ext`` columns [0,H)/[H,2H) plus their LoRA delta. ``S`` must be 2 (gate,
-    up), ``N`` is N_total = 2H. ``out`` is a fresh contiguous buffer (mutated).
+    Writes `out[M, H] = silu(gate_corrected) * up_corrected` where gate/up are
+    `x_ext` columns [0,H)/[H,2H) plus their LoRA delta. `S` must be 2 (gate,
+    up), `N` is N_total = 2H. `out` is a fresh contiguous buffer (mutated).
     """
     M = x_ext.shape[0]
     cfg = get_switch_lora_expand_config()
@@ -1178,11 +1178,11 @@ def _granite_switch_lora_shrink_expand(
 ) -> None:
     """Shrink-only ("W-less") expand for the Shadow-Residual W_cross shunt.
 
-    Writes ``out[M, N] = (x @ lora_A_cross.T) @ lora_B_cross.T`` for adapter
-    tokens and exactly zero for base tokens (kernel-local id 0). ``x_ext`` holds
-    only the shrink columns (``w_ext_cross`` built from an empty base ``W``), so
-    ``slice_col_r`` bases start at 0. ``N`` is the shunt output width (= hidden
-    size). ``out`` is pre-zeroed here so bitmask-skipped tiles read back zero.
+    Writes `out[M, N] = (x @ lora_A_cross.T) @ lora_B_cross.T` for adapter
+    tokens and exactly zero for base tokens (kernel-local id 0). `x_ext` holds
+    only the shrink columns (`w_ext_cross` built from an empty base `W`), so
+    `slice_col_r` bases start at 0. `N` is the shunt output width (= hidden
+    size). `out` is pre-zeroed here so bitmask-skipped tiles read back zero.
     """
     M = x_ext.shape[0]
     out.zero_()
@@ -1302,10 +1302,10 @@ def _compute_bitmasks_triton(
 ) -> torch.Tensor:
     """Per-module bitmask computation on the Triton path.
 
-    Reached through the ``vllm::granite_switch_compute_per_module_bitmasks``
+    Reached through the `vllm::granite_switch_compute_per_module_bitmasks`
     custom op, so it is the path that runs in deployment - including inside the
-    ``@support_torch_compile`` forward, where the custom-op boundary keeps
-    inductor from tracing into the kernel. ``_compute_bitmasks_reference`` below
+    `@support_torch_compile` forward, where the custom-op boundary keeps
+    inductor from tracing into the kernel. `_compute_bitmasks_reference` below
     is the equivalent pure-torch implementation used where Triton is
     unavailable; the two must agree bit-for-bit.
     """
@@ -1336,7 +1336,7 @@ def _compute_bitmasks_reference(
     """Pure-torch per-module bitmask computation.
 
     Serves two purposes: it is the readable specification of the bitmask
-    contract that ``_compute_bitmasks_triton`` must reproduce bit-for-bit, and
+    contract that `_compute_bitmasks_triton` must reproduce bit-for-bit, and
     it is the fallback taken on platforms without Triton. It is correct but
     launches O(BLOCK_M) elementwise ops instead of one reduction, so the Triton
     path is preferred whenever it is available.
@@ -1391,14 +1391,14 @@ def _granite_switch_compute_per_module_bitmasks(
     """Per-module, per-tile occupancy bitmasks.
 
     Args:
-        adapter_indices: ``[M]`` int64 global adapter ids, in ``[0, NA]``.
-        remap_tables_t: ``[NA + 1, num_modules]`` int64; entry ``[j, i]`` is the
-            kernel-local index of global adapter ``j`` in module ``i``, or 0 if
+        adapter_indices: `[M]` int64 global adapter ids, in `[0, NA]`.
+        remap_tables_t: `[NA + 1, num_modules]` int64; entry `[j, i]` is the
+            kernel-local index of global adapter `j` in module `i`, or 0 if
             that adapter does not apply to the module.
 
     Returns:
-        ``[num_modules, num_tiles]`` int64, where ``num_tiles`` tiles the ``M``
-        tokens by ``BLOCK_M``.
+        `[num_modules, num_tiles]` int64, where `num_tiles` tiles the `M`
+        tokens by `BLOCK_M`.
 
     """
     if HAS_TRITON:
@@ -1438,7 +1438,7 @@ class LoRAContext:
     """Shared per-forward LoRA kernel-metadata context.
 
     A single instance is created at model level and wired to every
-    SwitchedLoRALinear / GraniteLoRAEmbeddedAttention via ``_lora_ctx``.
+    SwitchedLoRALinear / GraniteLoRAEmbeddedAttention via `_lora_ctx`.
     Written once per forward in GraniteSwitchModel; read by every layer.
     """
 
@@ -1548,18 +1548,18 @@ class SRLoRAContext(LoRAContext):
     per-module remap tables:
 
     * the **2M stacked** projections (qkv / o / gate-up / down) run over
-      ``cat([h_base, h_adapt])``, so their adapter-index vector is
-      ``cat([0] * M, real)``: the base half is all 0 (pristine base projection,
+      `cat([h_base, h_adapt])`, so their adapter-index vector is
+      `cat([0] * M, real)`: the base half is all 0 (pristine base projection,
       no delta, base-only K/V), the adapt half carries the real per-token id.
-    * the **W_cross shunt** runs over only the ``M`` base-half rows and must be
-      keyed by the ``M``-length REAL adapter ids. Keying it off the 2M vector's
+    * the **W_cross shunt** runs over only the `M` base-half rows and must be
+      keyed by the `M`-length REAL adapter ids. Keying it off the 2M vector's
       base-half zeros would make the shrink-only kernel (id 0 never fires, and
       the output is pre-zeroed) emit identically zero, silently deleting the
-      cross-stream injection with no error anywhere. The separate ``*_shunt``
+      cross-stream injection with no error anywhere. The separate `*_shunt`
       fields exist precisely so the two layouts cannot be confused.
 
-    ``remapped_indices`` / ``per_module_bitmasks`` (inherited) hold the **2M**
-    metadata consumed by every SwitchedLoRALinear projection; the ``*_shunt``
+    `remapped_indices` / `per_module_bitmasks` (inherited) hold the **2M**
+    metadata consumed by every SwitchedLoRALinear projection; the `*_shunt`
     fields hold the **M**-length real-id metadata consumed by the WCrossShunt.
     """
 
@@ -1579,9 +1579,9 @@ class SRLoRAContext(LoRAContext):
 class SRFusedLoRAKernelMeta(FusedLoRAKernelMeta):
     """Kernel metadata for the dual-stream Shadow-Residual forward.
 
-    ``register_remap_tables`` is inherited unchanged; the module set it is
+    `register_remap_tables` is inherited unchanged; the module set it is
     given includes both the SwitchedLoRALinear projections and the WCrossShunt
-    modules (each with its own ``_module_idx`` / ``remap_table``).
+    modules (each with its own `_module_idx` / `remap_table`).
     """
 
     def prepare_and_store_sr(
@@ -1590,7 +1590,7 @@ class SRFusedLoRAKernelMeta(FusedLoRAKernelMeta):
         """Compute + store both metadata layouts from the real per-token ids.
 
         Args:
-            adapter_indices: ``[M]`` real ids (0=base, 1..num_adapters), one per
+            adapter_indices: `[M]` real ids (0=base, 1..num_adapters), one per
                 real input token - as returned by the switch.
             ctx: shared SRLoRAContext to populate.
 

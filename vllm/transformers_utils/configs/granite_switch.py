@@ -4,7 +4,7 @@
 
 A Granite Switch checkpoint carries its LoRA adapters baked in and selects one
 per token from a control-token signal, so every field that describes the
-adapter population is frozen into ``config.json`` when the checkpoint is built.
+adapter population is frozen into `config.json` when the checkpoint is built.
 This config class is the on-disk contract: it is what makes a checkpoint
 self-describing, and its validation is what turns a malformed checkpoint into a
 startup error instead of silently wrong routing.
@@ -28,8 +28,8 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
     Extends the Granite base config with parameters for adapter switching. The
     switch engine is the Kerdock/Delsarte-Goethals coded-memory MultiSwitch.
     Control tokens are handled exclusively via token exchange: the switch reads
-    ``input_ids``, decides the active adapter, and rewrites each control token
-    to its substitute id (from ``adapter_substitute_token_ids``) before the
+    `input_ids`, decides the active adapter, and rewrites each control token
+    to its substitute id (from `adapter_substitute_token_ids`) before the
     decoder embeds the sequence. The decoder is unaware of the substitution.
 
     Args:
@@ -37,39 +37,39 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
             adapters). Counts real LoRA adapters only, not the base; index 0
             always means "base / no adapter".
         adapter_token_ids: Token ids for adapter control. Length
-            ``num_adapters`` (one token per real adapter), or
-            ``num_adapters + 1`` with a leading base-reset token. Must be
-            unique. ``adapter_token_ids[i]`` activates adapter ``i + 1``;
+            `num_adapters` (one token per real adapter), or
+            `num_adapters + 1` with a leading base-reset token. Must be
+            unique. `adapter_token_ids[i]` activates adapter `i + 1`;
             output 0 is base, which needs no token.
         adapter_substitute_token_ids: Token ids whose embeddings replace the
             control-token embeddings before the decoder runs. Same length rule
-            as ``adapter_token_ids``. Required when ``num_adapters > 0``.
+            as `adapter_token_ids`. Required when `num_adapters > 0`.
         control_token_gain: Attention gain separating control from non-control
             tokens. Default 15.0.
         switch_head_dim: Dimension of the switch attention Q/K/V vectors.
             Default 32.
         ms_code_m: Code parameter of the coded memory head. The codebook holds
-            ``2 ** (2 * m - 1)`` vectors of dimension ``2 ** m`` for kerdock.
+            `2 ** (2 * m - 1)` vectors of dimension `2 ** m` for kerdock.
             Default 6.
-        ms_code_type: Codebook family, ``"kerdock"`` or ``"dg1"``.
-            Default ``"kerdock"``.
+        ms_code_type: Codebook family, `"kerdock"` or `"dg1"`.
+            Default `"kerdock"`.
         ms_memory_gain: Attention gain applied to the memory head's code
             vectors. Default 28.0.
         ms_counting_head_dim: Head dimension of the counting head, whose
-            ``1 / (1 + n)`` signal recovers the write address. Default 32.
+            `1 / (1 + n)` signal recovers the write address. Default 32.
         adapter_names: Ordered adapter names, for name-to-index mapping.
         max_lora_rank: Maximum rank across all adapters. Every adapter's
             weights are padded to this rank on disk. Default 8.
-        adapter_ranks: Per-adapter ranks; length must equal ``num_adapters``.
+        adapter_ranks: Per-adapter ranks; length must equal `num_adapters`.
         lora_target_modules: Module *group* names to apply LoRA to, drawn from
-            ``qkv_proj``, ``o_proj``, ``shared_input_linear`` and
-            ``shared_output_linear``. Defaults to the groups the architecture
+            `qkv_proj`, `o_proj`, `shared_input_linear` and
+            `shared_output_linear`. Defaults to the groups the architecture
             actually has.
-        cross_stream_rank: LoRA rank of the layer-level ``cross_stream``
-            injection site. Required when ``dual_stream`` is True, and must be
-            ``None`` otherwise, since the site is not allocated at all.
-        dual_stream: Whole-checkpoint decoder mode. ``False`` (default) is
-            ordinary LoRA/aLoRA, one stream. ``True`` is Shadow Residual, where
+        cross_stream_rank: LoRA rank of the layer-level `cross_stream`
+            injection site. Required when `dual_stream` is True, and must be
+            `None` otherwise, since the site is not allocated at all.
+        dual_stream: Whole-checkpoint decoder mode. `False` (default) is
+            ordinary LoRA/aLoRA, one stream. `True` is Shadow Residual, where
             every adapter runs a base stream plus an adapter stream and takes
             K/V from the base stream. A checkpoint holds either Shadow Residual
             adapters or LoRA/aLoRA adapters, never both, so this is a single
@@ -82,7 +82,7 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
         position_embedding_type: Positional encoding; the switch model is
             attention-only with RoPE.
         layer_types: Per-layer type list. Pinned to all-attention when unset;
-            see the note in ``__init__``.
+            see the note in `__init__`.
         kwargs: Additional arguments forwarded to the parent config.
 
     """
@@ -94,7 +94,7 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
         """Reject SingleSwitch checkpoints; MultiSwitch is the only engine.
 
         A checkpoint built for the earlier SingleSwitch engine cannot run as
-        MultiSwitch: MultiSwitch reserves ``SWITCH_CACHE_LAYERS == 2`` cache
+        MultiSwitch: MultiSwitch reserves `SWITCH_CACHE_LAYERS == 2` cache
         slots where SingleSwitch reserved 1, so a single-sized checkpoint has
         one decoder layer too few and its weights cannot map. There is no
         auto-migration; it must be rebuilt.
@@ -103,12 +103,12 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
         rejection lives here. Two shapes identify such a checkpoint (with
         adapters present):
 
-        * an explicit ``switch_type`` that is not ``"multi"``; or
-        * no ``switch_type`` key AND no ``ms_code_m`` key, which marks a
-          checkpoint predating the coded engine. ``ms_code_m`` is serialized by
+        * an explicit `switch_type` that is not `"multi"`; or
+        * no `switch_type` key AND no `ms_code_m` key, which marks a
+          checkpoint predating the coded engine. `ms_code_m` is serialized by
           every MultiSwitch checkpoint, so its absence is the reliable marker.
 
-        A stale ``switch_type`` key on a real MultiSwitch checkpoint is
+        A stale `switch_type` key on a real MultiSwitch checkpoint is
         stripped before delegating, so the removed parameter never reaches the
         parent.
         """
