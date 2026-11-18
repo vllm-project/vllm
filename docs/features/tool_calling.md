@@ -145,6 +145,11 @@ vLLM also provides a global toggle via the `VLLM_ENFORCE_STRICT_TOOL_CALLING` en
 VLLM_ENFORCE_STRICT_TOOL_CALLING=false vllm serve ...
 ```
 
+The Rust frontend limits option expansion and copied parameter-schema data
+across the tools in a Beam, HY, or Kimi K3 grammar. Requests over the limit
+return a bad request error for `tools`. Reduce the number of tools or simplify
+their parameter schemas if a request exceeds this limit.
+
 ### Server-Side Strictness Floor
 
 Most OpenAI-compatible clients and agent frameworks never set `strict` on their tools, so with `tool_choice="auto"` the model generates tool calls without any grammar and malformed markup can leak into the response. The `--tool-strict-level` option lets the server operator raise the floor for every request that carries tools, independently of what the client declares:

@@ -9,7 +9,8 @@ use xgrammar_structural_tag::tool::{BuilderToolChoice, FunctionToolParam, functi
 
 use super::{HyDialect, HyToolMarkers};
 use crate::output_grammar::arguments::{
-    self, ArgumentOptions, ArgumentSyntax, ParameterKey, ValueOption, untyped_value,
+    self, ArgumentOptions, ArgumentSyntax, ParameterKey, ToolGrammarBudget, ValueOption,
+    untyped_value,
 };
 use crate::output_grammar::{self, OutputGrammarContext};
 
@@ -40,8 +41,12 @@ pub(super) fn call_format(
     };
     let separator = dialect.separator();
     let single_call = choice.is_forced() || !ctx.parallel_tool_calls;
+    let mut budget = ToolGrammarBudget::default();
     let calls = Format::tags_with_separator(
-        function_tools.iter().map(|tool| syntax.call_tag(tool, &options)).collect(),
+        function_tools
+            .iter()
+            .map(|tool| syntax.call_tag(tool, &options, &mut budget))
+            .collect::<output_grammar::Result<Vec<_>>>()?,
         separator,
         true,
         single_call,
@@ -82,17 +87,22 @@ struct HyArguments<'a> {
 
 impl HyArguments<'_> {
     /// Build the tag for one call to `tool`.
-    fn call_tag(&self, tool: &FunctionToolParam, options: &ArgumentOptions) -> TagFormat {
+    fn call_tag(
+        &self,
+        tool: &FunctionToolParam,
+        options: &ArgumentOptions,
+        budget: &mut ToolGrammarBudget,
+    ) -> output_grammar::Result<TagFormat> {
         let markers = self.markers;
         let tool_sep = markers.tool_sep.as_deref().unwrap_or_default();
-        TagFormat::new(
+        Ok(TagFormat::new(
             format!(
                 "{}{}{tool_sep}",
                 markers.tool_call_start, tool.function.name
             ),
-            arguments::arguments(&function_parameters(&tool.function), self, options),
+            arguments::arguments(&function_parameters(&tool.function), self, options, budget)?,
             markers.tool_call_end.as_str(),
-        )
+        ))
     }
 }
 

@@ -25,14 +25,79 @@
 //! - `minProperties` and `maxProperties` are not enforced.
 //! - `allOf` with more than one schema accepts any value.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use xgrammar_structural_tag::format::{EndBoundary, Format, JsonSchemaFormat, TokenFormat};
 
+use super::{OutputGrammarError, Result};
 pub use crate::schema::JsonType;
 use crate::schema::{self, AdditionalProperties, OptionSource, SchemaOption, SchemaRoot};
 
 /// The schema accepting any value.
 static ANY_SCHEMA: Value = Value::Bool(true);
+
+const MAX_TOOL_GRAMMAR_WORK: usize = 8192;
+const MAX_TOOL_GRAMMAR_SCHEMA_BYTES: usize = 8 * 1024 * 1024;
+
+/// Shared by all tool arguments rendered into one output grammar.
+pub(crate) struct ToolGrammarBudget {
+    work_left: usize,
+    schema_bytes_left: usize,
+}
+
+impl Default for ToolGrammarBudget {
+    fn default() -> Self {
+        Self {
+            work_left: MAX_TOOL_GRAMMAR_WORK,
+            schema_bytes_left: MAX_TOOL_GRAMMAR_SCHEMA_BYTES,
+        }
+    }
+}
+
+impl ToolGrammarBudget {
+    fn charge_work(&mut self, work: usize) -> Result<()> {
+        self.work_left = self
+            .work_left
+            .checked_sub(work)
+            .ok_or(OutputGrammarError::ToolSchemaTooComplex)?;
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<()> {
+        self.schema_bytes_left = self
+            .schema_bytes_left
+            .checked_sub(bytes)
+            .ok_or(OutputGrammarError::ToolSchemaTooComplex)?;
+        Ok(())
+    }
+
+    /// Charge for a copy and report whether it may need rebased definitions.
+    pub(crate) fn charge_schema(&mut self, value: &Value) -> Result<bool> {
+        // Account for container and value overhead as well as text.
+        self.charge_bytes(64)?;
+        let mut has_pointer = false;
+        match value {
+            Value::Object(object) => return self.charge_object(object),
+            Value::Array(values) => {
+                for value in values {
+                    has_pointer |= self.charge_schema(value)?;
+                }
+            }
+            Value::String(text) => self.charge_bytes(text.len())?,
+            _ => {}
+        }
+        Ok(has_pointer)
+    }
+
+    fn charge_object(&mut self, object: &Map<String, Value>) -> Result<bool> {
+        let mut has_pointer = false;
+        for (key, value) in object {
+            self.charge_bytes(key.len())?;
+            has_pointer |= key == "$ref" && value.as_str().is_some_and(is_json_pointer);
+            has_pointer |= self.charge_schema(value)?;
+        }
+        Ok(has_pointer)
+    }
+}
 
 /// The definition under which an embedded schema carries the whole parameters
 /// schema, see [`ArgumentContext::json`].
@@ -237,14 +302,44 @@ impl ArgumentContext<'_> {
     }
 
     /// Every option of a value under `schema`.
-    fn value_options<'s>(&'s self, schema: &'s Value) -> Vec<ValueOption<'s>> {
+    fn value_options<'s>(
+        &'s self,
+        schema: &'s Value,
+        budget: &mut ToolGrammarBudget,
+    ) -> Result<Vec<ValueOption<'s>>> {
         let root: SchemaRoot<'s> = self.root;
-        root.options(schema)
+        let options = root
+            .options_with_budget(schema, &mut budget.work_left)
+            .ok_or(OutputGrammarError::ToolSchemaTooComplex)?;
+        options
             .into_iter()
-            .map(|SchemaOption { ty, source }| ValueOption {
-                ty,
-                source,
-                cx: self,
+            .map(|SchemaOption { ty, source }| {
+                let has_pointer = match source {
+                    OptionSource::Schema(schema) => budget.charge_object(schema)?,
+                    OptionSource::Literal(value) => {
+                        budget.charge_schema(value)?;
+                        false
+                    }
+                    OptionSource::Any => false,
+                };
+                if ty != JsonType::String {
+                    if let Some(parameters) = &self.rebased_parameters
+                        && has_pointer
+                    {
+                        budget.charge_schema(parameters)?;
+                    } else {
+                        for key in ["$defs", "definitions"] {
+                            if let Some(definitions) = root.schema().get(key) {
+                                budget.charge_schema(definitions)?;
+                            }
+                        }
+                    }
+                }
+                Ok(ValueOption {
+                    ty,
+                    source,
+                    cx: self,
+                })
             })
             .collect()
     }
@@ -252,12 +347,17 @@ impl ArgumentContext<'_> {
 
 /// Build the grammar of one call's arguments under `schema`, the tool's
 /// parameters schema, rendering each parameter with `syntax`.
-pub fn arguments(schema: &Value, syntax: &dyn ArgumentSyntax, options: &ArgumentOptions) -> Format {
-    parameter_list(
+pub(crate) fn arguments(
+    schema: &Value,
+    syntax: &dyn ArgumentSyntax,
+    options: &ArgumentOptions,
+    budget: &mut ToolGrammarBudget,
+) -> Result<Format> {
+    Ok(parameter_list(
         options,
         syntax.separator(),
-        parameters(schema, syntax, options),
-    )
+        parameters(schema, syntax, options, budget)?,
+    ))
 }
 
 /// The parameters of one call, each rendered by an [`ArgumentSyntax`], for a
@@ -278,39 +378,46 @@ pub struct Parameter {
 
 /// The parameters of one call under `schema`, the tool's parameters schema,
 /// rendering each parameter with `syntax`.
-pub fn parameters(
+pub(crate) fn parameters(
     schema: &Value,
     syntax: &dyn ArgumentSyntax,
     options: &ArgumentOptions,
-) -> Parameters {
+    budget: &mut ToolGrammarBudget,
+) -> Result<Parameters> {
+    budget.charge_schema(schema)?;
     let cx = ArgumentContext {
         options,
         root: SchemaRoot::new(schema),
         rebased_parameters: rebased_parameters(schema),
     };
-    let parameter =
-        |key: ParameterKey<'_>, schema: &Value| syntax.parameter(key, &cx.value_options(schema));
-
     let object = cx.root.object();
+    budget.charge_work(1 + object.required.len())?;
+    let mut parameter = |key: ParameterKey<'_>, schema: &Value| -> Result<Option<Format>> {
+        if let ParameterKey::Declared(key) = key {
+            budget.charge_bytes(key.len())?;
+        }
+        Ok(syntax.parameter(key, &cx.value_options(schema, budget)?))
+    };
+
     let additional = match object.additional {
         AdditionalProperties::Forbidden => None,
-        AdditionalProperties::Any => parameter(ParameterKey::Free, &ANY_SCHEMA),
-        AdditionalProperties::Schema(schema) => parameter(ParameterKey::Free, schema),
+        AdditionalProperties::Any => parameter(ParameterKey::Free, &ANY_SCHEMA)?,
+        AdditionalProperties::Schema(schema) => parameter(ParameterKey::Free, schema)?,
     };
-    let declared = object
-        .properties()
-        .filter_map(|(key, schema)| {
-            Some(Parameter {
+    let mut declared = Vec::new();
+    for (key, schema) in object.properties() {
+        if let Some(format) = parameter(ParameterKey::Declared(key), schema)? {
+            declared.push(Parameter {
                 key: key.clone(),
-                format: parameter(ParameterKey::Declared(key), schema)?,
+                format,
                 required: object.is_required(key),
-            })
-        })
-        .collect();
-    Parameters {
+            });
+        }
+    }
+    Ok(Parameters {
         declared,
         additional,
-    }
+    })
 }
 
 /// `schema` with its JSON-pointer `$ref`s rebased under
@@ -336,11 +443,15 @@ fn rebase_refs(schema: &mut Value) -> bool {
     rebased
 }
 
+fn is_json_pointer(reference: &str) -> bool {
+    reference == "#" || reference.starts_with("#/")
+}
+
 /// Rebase `reference` under [`PARAMETERS_DEFINITION`] if it is a JSON pointer
 /// (`#` or `#/...`) rather than an anchor (`#name`) or an external reference,
 /// returning whether it was one.
 fn rebase(reference: &mut String) -> bool {
-    let pointer = reference == "#" || reference.starts_with("#/");
+    let pointer = is_json_pointer(reference);
     if pointer {
         reference.replace_range(..1, &format!("#/$defs/{PARAMETERS_DEFINITION}"));
     }
@@ -514,7 +625,9 @@ mod tests {
         options: &ArgumentOptions,
         expected: Expect,
     ) {
-        expected.assert_eq(&outline(&arguments(&schema, syntax, options)));
+        let grammar =
+            arguments(&schema, syntax, options, &mut ToolGrammarBudget::default()).unwrap();
+        expected.assert_eq(&outline(&grammar));
     }
 
     fn weather_schema() -> Value {
@@ -622,7 +735,13 @@ mod tests {
             },
             "required": ["place", "name"]
         });
-        let arguments = arguments(&schema, &Typed, &ArgumentOptions::default());
+        let arguments = arguments(
+            &schema,
+            &Typed,
+            &ArgumentOptions::default(),
+            &mut ToolGrammarBudget::default(),
+        )
+        .unwrap();
         expect![[r#"
             sequence
               tag `<arg key="place" type="object">` json({ city?: string } where place = { city?: string }, name = string) `</arg>`
@@ -681,7 +800,13 @@ mod tests {
     /// The embedded JSON schema of the first parameter of `schema`, which must
     /// be required.
     fn embedded_schema(schema: &Value) -> Value {
-        let arguments = arguments(schema, &Typed, &ArgumentOptions::default());
+        let arguments = arguments(
+            schema,
+            &Typed,
+            &ArgumentOptions::default(),
+            &mut ToolGrammarBudget::default(),
+        )
+        .unwrap();
         let serialized = serde_json::to_value(&arguments).unwrap();
         let first = match serialized["type"].as_str() {
             Some("sequence") => &serialized["elements"][0],
@@ -716,6 +841,42 @@ mod tests {
                     `\n`
             "#]],
         );
+    }
+
+    #[test]
+    fn argument_building_charges_rebased_parameters() {
+        let schema = json!({
+            "description": "x".repeat(1024),
+            "properties": {
+                "config": {"type": "object", "properties": {"root": {"$ref": "#"}}}
+            }
+        });
+        let mut budget = ToolGrammarBudget {
+            schema_bytes_left: 2048,
+            ..Default::default()
+        };
+        let grammar = arguments(&schema, &Typed, &ArgumentOptions::default(), &mut budget);
+        assert!(matches!(
+            grammar,
+            Err(OutputGrammarError::ToolSchemaTooComplex)
+        ));
+    }
+
+    #[test]
+    fn argument_building_charges_copied_schema_data_before_rendering() {
+        let schema = json!({
+            "$defs": { "item": { "type": "integer" } },
+            "properties": { "item": { "$ref": "#/$defs/item" } }
+        });
+        let mut budget = ToolGrammarBudget {
+            work_left: 16,
+            schema_bytes_left: 128,
+        };
+        let grammar = arguments(&schema, &Typed, &ArgumentOptions::default(), &mut budget);
+        assert!(matches!(
+            grammar,
+            Err(OutputGrammarError::ToolSchemaTooComplex)
+        ));
     }
 
     #[test]
