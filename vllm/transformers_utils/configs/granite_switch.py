@@ -33,14 +33,14 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
     decoder embeds the sequence. The decoder is unaware of the substitution.
 
     Args:
-        num_adapters: Number of LoRA adapters available. Default 0 (no
-            adapters). Counts real LoRA adapters only, not the base; index 0
+        num_adapters: Number of adapter slots (LoRA and probe). Default 0
+            (no adapters). Counts real slots only, not the base; index 0
             always means "base / no adapter".
         adapter_token_ids: Token ids for adapter control. Length
-            `num_adapters` (one token per real adapter), or
-            `num_adapters + 1` with a leading base-reset token. Must be
-            unique. `adapter_token_ids[i]` activates adapter `i + 1`;
-            output 0 is base, which needs no token.
+            `num_adapters` (one token per slot), or `num_adapters + 1`
+            with a leading base-reset token. Must be unique.
+            `adapter_token_ids[i]` activates slot `i + 1`, a LoRA adapter
+            or a probe; output 0 is base, which needs no token.
         adapter_substitute_token_ids: Token ids whose embeddings replace the
             control-token embeddings before the decoder runs. Same length rule
             as `adapter_token_ids`. Required when `num_adapters > 0`.
@@ -74,6 +74,17 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
             K/V from the base stream. A checkpoint holds either Shadow Residual
             adapters or LoRA/aLoRA adapters, never both, so this is a single
             flag rather than a per-adapter list.
+        adapter_kinds: Per slot, `"lora"` (default) or `"probe"`. A probe
+            slot holds a linear head over a hidden state instead of a LoRA; the
+            switch routes its positions out of the LoRA stream and into that
+            head. Length `num_adapters`.
+        probe_label_token_ids: Per slot, the token ids of the label words a
+            probe's verdict is emitted as; `None` on LoRA slots. Required
+            when any slot is a probe. Length `num_adapters`.
+        probe_read_layers: Per slot, the zero-based decoder layer a probe
+            reads (switch cache slots excluded); `None` reads the final
+            post-norm hidden state, and is the only value a LoRA slot may
+            have. Length `num_adapters`.
         fused_add_norm: Whether the decoder applies the residual add and the
             following norm as one fused operation, which fixes the
             floating-point reduction order the checkpoint was built against.
@@ -150,6 +161,10 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
         # Shadow Residual (SR) parameters
         cross_stream_rank: int | None = None,
         dual_stream: bool = False,
+        # Probe parameters
+        adapter_kinds: list[str] | None = None,
+        probe_label_token_ids: list[list[int] | None] | None = None,
+        probe_read_layers: list[int | None] | None = None,
         # Residual-norm convention
         fused_add_norm: bool = False,
         # Parent class defaults (Granite 4 dense configuration)
@@ -305,6 +320,100 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
 
         self.max_lora_rank = max_lora_rank
         self.adapter_ranks = adapter_ranks
+
+        # Each slot is a LoRA adapter or a probe head, fired by the same
+        # control token and adapter index either way.
+        valid_kinds = ("lora", "probe")
+        if adapter_kinds is None:
+            adapter_kinds = ["lora"] * num_adapters
+        else:
+            if len(adapter_kinds) != num_adapters:
+                raise ValueError(
+                    f"adapter_kinds length ({len(adapter_kinds)}) must equal "
+                    f"num_adapters ({num_adapters})."
+                )
+            invalid = [k for k in adapter_kinds if k not in valid_kinds]
+            if invalid:
+                raise ValueError(
+                    f"adapter_kinds values must be one of {valid_kinds}; got "
+                    f"invalid entries {invalid}"
+                )
+        self.adapter_kinds = adapter_kinds
+
+        if probe_label_token_ids is not None:
+            if len(probe_label_token_ids) != num_adapters:
+                raise ValueError(
+                    f"probe_label_token_ids length ({len(probe_label_token_ids)}) "
+                    f"must equal num_adapters ({num_adapters}); it is indexed by "
+                    "adapter_index - 1, with None on non-probe slots."
+                )
+            for i, (kind, ids) in enumerate(zip(adapter_kinds, probe_label_token_ids)):
+                if kind == "probe":
+                    if not ids:
+                        raise ValueError(
+                            f"probe slot {i} must declare its label token ids; "
+                            f"got {ids!r}."
+                        )
+                    if any(tid < 0 for tid in ids):
+                        raise ValueError(
+                            f"probe_label_token_ids[{i}] must all be >= 0 (real "
+                            f"token ids); got {ids}"
+                        )
+                elif ids:
+                    raise ValueError(
+                        f"non-probe slot {i} must have no label token ids; got {ids!r}."
+                    )
+        elif "probe" in adapter_kinds:
+            raise ValueError(
+                "adapter_kinds declares a probe slot but probe_label_token_ids "
+                "is unset. A probe emits its verdict as a label word, so the "
+                "per-label token ids are required; rebuild the checkpoint."
+            )
+        self.probe_label_token_ids = probe_label_token_ids
+
+        if probe_read_layers is not None:
+            if len(probe_read_layers) != num_adapters:
+                raise ValueError(
+                    f"probe_read_layers length ({len(probe_read_layers)}) must "
+                    f"equal num_adapters ({num_adapters})."
+                )
+            num_decoder_layers = self.num_hidden_layers - SWITCH_CACHE_LAYERS
+            for i, (kind, layer) in enumerate(zip(adapter_kinds, probe_read_layers)):
+                if layer is None:
+                    continue
+                if kind != "probe":
+                    raise ValueError(
+                        f"non-probe slot {i} must have no read layer; got {layer!r}."
+                    )
+                # bool is an int subclass, so reject it explicitly.
+                if (
+                    not isinstance(layer, int)
+                    or isinstance(layer, bool)
+                    or not 0 <= layer < num_decoder_layers
+                ):
+                    raise ValueError(
+                        f"probe_read_layers[{i}] = {layer!r} must be an int in "
+                        f"0..{num_decoder_layers - 1}; omit it for the final "
+                        "layer."
+                    )
+        self.probe_read_layers = probe_read_layers
+
+        # Derived: per-slot label counts (0 on LoRA slots) and the padded width
+        # of the probe-head bank.
+        self.probe_num_labels_per_slot = [
+            len(ids) if ids else 0 for ids in (probe_label_token_ids or [])
+        ] or [0] * num_adapters
+        self.max_probe_labels = max(self.probe_num_labels_per_slot, default=0)
+
+        # Derived: the control-token ids that mark a probe slot. The model
+        # reads a probe's verdict where one of these appears in input_ids.
+        ctrl_ids = adapter_token_ids or []
+        token_offset = len(ctrl_ids) - num_adapters
+        self.probe_control_token_ids = [
+            ctrl_ids[i + token_offset]
+            for i, kind in enumerate(adapter_kinds)
+            if kind == "probe" and adapter_token_ids is not None
+        ]
 
         # Default LoRA target module groups, determined by the architecture.
         # Empty when num_adapters == 0 (no LoRA to apply).

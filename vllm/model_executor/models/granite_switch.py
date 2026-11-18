@@ -72,6 +72,10 @@ Config (`GraniteSwitchConfig`, `model_type: granite_switch`):
 * `cross_stream_rank` is set (an int) on a Shadow Residual checkpoint and
   `None` on a plain LoRA/aLoRA one. That single field selects the decoder
   tier.
+* `adapter_kinds` marks each slot `"lora"` or `"probe"`. A probe slot
+  carries `probe_label_token_ids` (the label words its verdict is emitted
+  as) and optionally a `probe_read_layers` entry (the decoder layer it reads;
+  unset reads the final post-norm hidden state).
 
 Weights:
 
@@ -93,6 +97,9 @@ Weights:
 * Shadow Residual additionally carries `cross_stream.lora_A`
   `[NA, 1, cross_rank, H]` and `cross_stream.lora_B`
   `[NA, 1, H, cross_rank]` per layer. `cross_stream` has NO base weight.
+* With probe slots, `probe_head.weight` `[NA, L, H]` and
+  `probe_head.bias` `[NA, L]`, padded to `L = max_probe_labels`; rows of
+  non-probe slots are zero.
 
 Known limitation
 ----------------
@@ -230,6 +237,103 @@ def apply_token_exchange(
 
 
 # ---------------------------------------------------------------------------
+# Activation probes
+#
+# An adapter slot holds either a LoRA adapter or an activation probe: a linear
+# head over one layer's hidden state. A probe is fired by the same control
+# token and adapter index as a LoRA, but its positions are routed out of the
+# LoRA stream (so the LoRA path no-ops there) and into the probe head. The
+# verdict is reported as a generated label word (see
+# ``GraniteSwitchForCausalLM.compute_logits``).
+# ---------------------------------------------------------------------------
+
+
+def build_adapter_kind_lut(config) -> torch.Tensor | None:
+    """Bool table over adapter indices marking which slots are probes.
+
+    `[num_adapters + 1]`, indexed by adapter index: entry `i` is True when
+    adapter index `i` is a probe slot (index 0, base, is always False).
+    `None` when no slot is a probe, which lets the switch skip the split.
+    """
+    kinds = getattr(config, "adapter_kinds", None) if config is not None else None
+    if kinds is None or "probe" not in kinds:
+        return None
+    lut = torch.zeros(len(kinds) + 1, dtype=torch.bool)
+    for slot, kind in enumerate(kinds):
+        if kind == "probe":
+            lut[slot + 1] = True  # adapter index is slot + 1
+    return lut
+
+
+def split_adapter_indices(
+    kind_lut: torch.Tensor | None, adapter_indices: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split a `[num_tokens]` index stream into LoRA and probe streams.
+
+    Returns `(lora_indices, probe_indices)`: `lora_indices` has probe
+    positions zeroed, so the LoRA path no-ops there, and `probe_indices`
+    holds the adapter index at probe positions and 0 elsewhere. With
+    `kind_lut` None the LoRA stream passes through and the probe stream is
+    all zeros.
+    """
+    if kind_lut is None:
+        return adapter_indices, torch.zeros_like(adapter_indices)
+    is_probe = kind_lut[adapter_indices]
+    zeros = torch.zeros_like(adapter_indices)
+    return (
+        torch.where(is_probe, zeros, adapter_indices),
+        torch.where(is_probe, adapter_indices, zeros),
+    )
+
+
+class SwitchedProbeHead(nn.Module):
+    """Per-token linear probe heads selected by probe index.
+
+    Branch-free on the flat `[num_tokens, hidden_size]` layout, so it traces
+    under `@support_torch_compile`. Index 0 means no probe (zero logits);
+    `1+` selects slot `index - 1` of the stacked bank, matching the LoRA
+    bank's indexing. Slots that are not probes are never selected.
+
+    The bank is padded to `max_num_labels` across slots so the per-token
+    scores are one `einsum`; a slot with fewer labels leaves its extra rows
+    zero, and the verdict reads back only that slot's real label count. The
+    bank is replicated on every rank, which is cheap because probe positions
+    are sparse and label counts small.
+
+    Args:
+        hidden_size: The model hidden size.
+        num_probe_slots: `num_adapters`, the full index space.
+        max_num_labels: Padded label width of the bank.
+
+    """
+
+    def __init__(self, hidden_size: int, num_probe_slots: int, max_num_labels: int):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_probe_slots = num_probe_slots
+        self.num_labels = max_num_labels
+        # weight: [num_slots, max_num_labels, hidden_size]
+        # bias:   [num_slots, max_num_labels]
+        self.weight = nn.Parameter(
+            torch.zeros(num_probe_slots, max_num_labels, hidden_size),
+            requires_grad=False,
+        )
+        self.bias = nn.Parameter(
+            torch.zeros(num_probe_slots, max_num_labels), requires_grad=False
+        )
+
+    def forward(self, x: torch.Tensor, probe_indices: torch.Tensor) -> torch.Tensor:
+        """Score `x` `[num_tokens, H]`; returns `[num_tokens, num_labels]`.
+
+        Rows whose `probe_indices` is 0 are zero.
+        """
+        is_probe = probe_indices > 0
+        slot = (probe_indices - 1).clamp_min(0)
+        logits = torch.einsum("tlh,th->tl", self.weight[slot], x) + self.bias[slot]
+        return logits * is_probe.unsqueeze(-1).to(logits.dtype)
+
+
+# ---------------------------------------------------------------------------
 # Fused switched-LoRA linear layer
 #
 # One GEMM produces the base projection and every active adapter's shrink
@@ -297,7 +401,9 @@ class SwitchedLoRALinear(nn.Module):
 
     `w_ext` is `[N_total + sum_{a applicable}(S * r_a), K]`::
 
-        rows 0 .. N_total-1     : W_base (all slices fused, as stored by vLLM)
+        rows 0 .. N_total-1     : W_base (all slices fused, as stored by vLLM);
+                                  base_layer.weight is re-pointed at this view,
+                                  so the base weight is held once, not twice
         tier r0, adapter a0     : lora_A_a0_s0, lora_A_a0_s1, ... (S*r0 rows)
         tier r0, adapter a1     : lora_A_a1_s0, lora_A_a1_s1, ... (S*r0 rows)
         ...
@@ -1075,6 +1181,24 @@ class MultiSwitch(nn.Module):
         else:
             self.control_to_substitute_lut = None
 
+        # Marks which adapter indices are probe slots, so split_indices can
+        # route their positions out of the LoRA stream. None when no slot is a
+        # probe.
+        kind_lut = build_adapter_kind_lut(config)
+        if kind_lut is not None:
+            self.register_buffer("adapter_kind_lut", kind_lut, persistent=False)
+        else:
+            self.adapter_kind_lut = None
+
+    def split_indices(
+        self, adapter_indices: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Split `[num_tokens]` into `(lora_indices, probe_indices)`.
+
+        See `split_adapter_indices`.
+        """
+        return split_adapter_indices(self.adapter_kind_lut, adapter_indices)
+
     @property
     def num_cache_layers(self) -> int:
         """KV-cache slots this switch uses: the counting slot plus the memory slot.
@@ -1656,7 +1780,8 @@ class WCrossShunt(nn.Module):
         self._device = device
         self._dtype = dtype
 
-        # Checkpoint-format params (single-slice layout; consumed by finalize).
+        # Checkpoint-format params (single-slice layout; consumed and released by
+        # finalize).
         self.lora_A = nn.Parameter(
             torch.zeros(
                 num_adapters, 1, cross_rank, hidden_size, dtype=dtype, device=device
@@ -2422,6 +2547,13 @@ class DecoderInterface(abc.ABC):
         """
 
     @abc.abstractmethod
+    def layer_output(self, state, adapter_indices) -> torch.Tensor:
+        """Read the per-token `[M, H]` residual stream, before the final norm.
+
+        This is what a probe reading an intermediate layer scores.
+        """
+
+    @abc.abstractmethod
     def exit_decoder_stack(self, state, adapter_indices, norm, config) -> torch.Tensor:
         """Last-rank finalize: produce the final `[M, H]` hidden states."""
 
@@ -2515,6 +2647,11 @@ class LoRADecoderInterface(DecoderInterface):
 
     def to_intermediate(self, state):
         return state.hidden_states, state.residual
+
+    def layer_output(self, state, adapter_indices):
+        if state.residual is None:
+            return state.hidden_states
+        return state.residual + state.hidden_states
 
     def exit_decoder_stack(self, state, adapter_indices, norm, config):
         # Fold in the last residual through rms_norm_select, so the same
@@ -2651,7 +2788,11 @@ class SRDecoderInterface(DecoderInterface):
         if residual is None:
             hs = torch.cat([hidden_states, hidden_states], dim=0)  # [2M, H]
         else:
-            hs = torch.cat([hidden_states, residual], dim=0)  # [2M, H]
+            # Both halves have M rows. Stacking keeps that relation in the
+            # symbolic shape (2 * M); a cat leaves the graph splitter a late
+            # slice-bound dependency that produced a partition cycle under
+            # compile.
+            hs = torch.stack([hidden_states, residual], dim=0).flatten(0, 1)
         return SRStackState(hs=hs)
 
     def run_layer(self, layer, positions, state):
@@ -2665,16 +2806,19 @@ class SRDecoderInterface(DecoderInterface):
         m = state.hs.shape[0] // 2
         return state.hs[:m].contiguous(), state.hs[m:].contiguous()
 
-    def exit_decoder_stack(self, state, adapter_indices, norm, config):
+    def layer_output(self, state, adapter_indices):
         hs = state.hs
         m = adapter_indices.shape[0]
         # Per-token merge: adapter-active tokens read the adapter stream, the
-        # rest read the (base-equivalent) base stream. SR uses a plain norm, not
-        # rms_norm_select, because its residual is materialized inside each
-        # layer.
+        # rest (including probe markers, whose LoRA index is zeroed) read the
+        # base stream.
         select = (adapter_indices > 0).unsqueeze(1)  # [M, 1]
-        merged = torch.where(select, hs[m:], hs[:m])
-        return norm(merged)
+        return torch.where(select, hs[m:], hs[:m])
+
+    def exit_decoder_stack(self, state, adapter_indices, norm, config):
+        # SR materializes its residual inside each layer, so a plain norm, not
+        # rms_norm_select.
+        return norm(self.layer_output(state, adapter_indices))
 
 
 def is_shadow_residual(config) -> bool:
@@ -2785,6 +2929,59 @@ class GraniteSwitchModel(nn.Module):
             self.lora_meta = None
             self.lora_ctx = None
 
+        # Probe slots. The switch's split_indices routes their positions out of
+        # the LoRA stream and into the probe head, which scores each slot at its
+        # read layer (the final post-norm state by default).
+        self.probe_head: SwitchedProbeHead | None = None
+        self._probe_final_layer_group: str | None = None
+        self._probe_layer_groups: dict[int, str] = {}
+        if "probe" in config.adapter_kinds:
+            # The verdict rides packed hidden-state columns, which assumes the
+            # ordinary sampler's one-row-per-request selection.
+            if vllm_config.speculative_config is not None:
+                raise ValueError("Probe slots do not support speculative decoding.")
+            if vllm_config.parallel_config.use_ubatching:
+                raise ValueError("Probe slots do not support microbatching.")
+
+            self.probe_head = SwitchedProbeHead(
+                hidden_size=config.hidden_size,
+                num_probe_slots=num_adapters,
+                max_num_labels=config.max_probe_labels,
+            )
+
+            # Built once here: copying a list to the device inside forward
+            # breaks CUDA-graph capture.
+            self.register_buffer(
+                "probe_control_token_ids_t",
+                torch.tensor(config.probe_control_token_ids, dtype=torch.long),
+                persistent=False,
+            )
+            is_probe = [kind == "probe" for kind in config.adapter_kinds]
+            # Index 0 is a sentinel, so a 1-based slot id indexes it directly.
+            self.register_buffer(
+                "probe_slot_mask_t",
+                torch.tensor([False, *is_probe]),
+                persistent=False,
+            )
+
+            # One buffer of slot ids per read layer (None = final). Keep the
+            # buffer names rather than the tensors: Module.to() replaces
+            # registered buffers.
+            read_layers = config.probe_read_layers or [None] * num_adapters
+            slots_by_layer: dict[int | None, list[int]] = {}
+            for slot, (probe, layer) in enumerate(zip(is_probe, read_layers), start=1):
+                if probe:
+                    slots_by_layer.setdefault(layer, []).append(slot)
+            for layer, slot_ids in slots_by_layer.items():
+                name = f"_probe_slots_{'final' if layer is None else layer}"
+                self.register_buffer(
+                    name, torch.tensor(slot_ids, dtype=torch.long), persistent=False
+                )
+                if layer is None:
+                    self._probe_final_layer_group = name
+                else:
+                    self._probe_layer_groups[layer] = name
+
         # With adapters, config.num_hidden_layers counts the switch's KV-cache
         # slots (2 for MultiSwitch) so a Transformers DynamicCache sizes
         # correctly. vLLM auto-discovers Attention layers, so subtract them to
@@ -2848,6 +3045,15 @@ class GraniteSwitchModel(nn.Module):
                 device=device,
             ),
         }
+        if self.probe_head is not None:
+            tensors["probe_indices"] = torch.zeros(
+                batch_size, dtype=torch.long, device=device
+            )
+            tensors["probe_scores"] = torch.zeros(
+                (batch_size, self.config.max_probe_labels),
+                dtype=dtype,
+                device=device,
+            )
         return IntermediateTensors(tensors)
 
     def forward(
@@ -2872,7 +3078,9 @@ class GraniteSwitchModel(nn.Module):
 
         Returns:
             The final `[num_tokens, hidden_size]` hidden states on the last
-            rank, otherwise the `IntermediateTensors` to hand on.
+            rank, otherwise the `IntermediateTensors` to hand on. With probe
+            slots the last rank appends `max_probe_labels` score columns and
+            one slot-id column, which `compute_logits` splits off again.
 
         """
         # Step 1: the switch. Determine the adapter for each token and rewrite
@@ -2912,26 +3120,11 @@ class GraniteSwitchModel(nn.Module):
                     device=device,
                 )
                 modified_input_ids = input_ids
-
-            # Prepare the kernel metadata ONCE for every decoder layer.
-            if self.lora_meta is not None and self.lora_ctx is not None:
-                self.decoder_interface.prepare_kernel_meta(
-                    self.lora_meta, adapter_indices, self.lora_ctx
-                )
-
-            # Carry the indices across the pipeline-parallel boundary.
-            if intermediate_tensors is None:
-                intermediate_tensors = IntermediateTensors({})
-            intermediate_tensors["adapter_indices"] = adapter_indices
         else:
-            # Later ranks: recompute the fixed-size LoRA metadata from the
-            # token-leading adapter_indices received over the PP wire.
+            # Later ranks: the token-leading adapter_indices arrive over the PP
+            # wire; the fixed-size kernel metadata is rebuilt from them below.
             if intermediate_tensors is not None:
                 adapter_indices = intermediate_tensors["adapter_indices"]
-                if self.lora_ctx is not None:
-                    self.decoder_interface.prepare_kernel_meta(
-                        self.lora_meta, adapter_indices, self.lora_ctx
-                    )
             else:
                 # No metadata available; should not happen in normal operation.
                 num_tokens = input_ids.shape[0] if input_ids is not None else 0
@@ -2941,20 +3134,44 @@ class GraniteSwitchModel(nn.Module):
                     fallback_device = self.lora_meta.device
                 else:
                     fallback_device = self.embed_tokens.weight.device
+                # All-base indices. The metadata is still rebuilt from them
+                # below rather than left as the previous call had it: the kernel
+                # reads the tables at their full width, so a stale table from a
+                # differently-sized batch would misroute instead of degrading
+                # to the base model.
                 adapter_indices = torch.zeros(
                     num_tokens,
                     dtype=torch.long,
                     device=fallback_device,
                 )
-                # Rebuild the metadata from those all-base indices rather than
-                # leaving whatever the previous call left behind: the kernel
-                # reads the tables at their full width, so a stale table from a
-                # differently-sized batch would misroute instead of degrading
-                # to the base model.
-                if self.lora_ctx is not None:
-                    self.decoder_interface.prepare_kernel_meta(
-                        self.lora_meta, adapter_indices, self.lora_ctx
-                    )
+
+        # Split the index stream into a LoRA stream and a probe stream. Probe
+        # positions are zeroed in lora_indices, so the LoRA path no-ops there.
+        if self.switch is not None:
+            lora_indices, probe_indices = self.switch.split_indices(adapter_indices)
+        else:
+            lora_indices = adapter_indices
+            probe_indices = torch.zeros_like(adapter_indices)
+
+        # A probe's verdict is read only at its marker, not at the tokens that
+        # inherit its slot afterwards. Later PP ranks have no input ids, so they
+        # receive the marker-only indices from the first rank.
+        if self.probe_head is not None:
+            if not get_pp_group().is_first_rank:
+                if intermediate_tensors is not None:
+                    probe_indices = intermediate_tensors["probe_indices"]
+            elif input_ids is not None:
+                is_marker = torch.isin(input_ids, self.probe_control_token_ids_t)
+                probe_indices = torch.where(
+                    is_marker, probe_indices, torch.zeros_like(probe_indices)
+                )
+
+        # Prepare the kernel metadata ONCE for every decoder layer, on every PP
+        # rank. The fused kernel routes on the LoRA stream.
+        if self.lora_meta is not None and self.lora_ctx is not None:
+            self.decoder_interface.prepare_kernel_meta(
+                self.lora_meta, lora_indices, self.lora_ctx
+            )
 
         # Step 2: embeddings, or the hidden states from the previous PP stage.
         if get_pp_group().is_first_rank:
@@ -2979,16 +3196,54 @@ class GraniteSwitchModel(nn.Module):
         # threads (hidden_states, residual); SR re-stacks to [2M, H]
         # rank-locally in enter_decoder_stack and collapses it in
         # exit_decoder_stack. All per-forward metadata sits on the shared ctx.
+        # Probes reading an intermediate layer are scored as soon as that layer
+        # runs, so only the small score tensor is carried forward.
+        probe_scores: torch.Tensor | None = None
+        if self.probe_head is not None:
+            if intermediate_tensors is not None and not get_pp_group().is_first_rank:
+                probe_scores = intermediate_tensors["probe_scores"]
+            else:
+                probe_scores = torch.zeros(
+                    probe_indices.shape[0],
+                    self.config.max_probe_labels,
+                    device=probe_indices.device,
+                    dtype=hidden_states.dtype,
+                )
         state = self.decoder_interface.enter_decoder_stack(hidden_states, residual)
         for i in range(self.start_layer, self.end_layer):
             state = self.decoder_interface.run_layer(self.layers[i], positions, state)
+            group = self._probe_layer_groups.get(i)
+            if group is not None:
+                assert probe_scores is not None
+                probe_scores = self._score_group(
+                    group,
+                    self.decoder_interface.layer_output(state, lora_indices),
+                    probe_indices,
+                    probe_scores,
+                )
 
         if get_pp_group().is_last_rank:
             # Adaptation-specific finalize: LoRA folds the last residual through
             # rms_norm_select (honoring the fused/separate convention); SR does
             # the per-token where-merge of its two streams, then a plain norm.
-            return self.decoder_interface.exit_decoder_stack(
-                state, adapter_indices, self.norm, self.config
+            hidden_states = self.decoder_interface.exit_decoder_stack(
+                state, lora_indices, self.norm, self.config
+            )
+            if probe_scores is None:
+                return hidden_states
+            # Pack the scores and slot ids onto the hidden states, so vLLM's
+            # own logits-row gather selects them along with the rows that are
+            # sampled; compute_logits unpacks them.
+            if self._probe_final_layer_group is not None:
+                probe_scores = self._score_group(
+                    self._probe_final_layer_group,
+                    hidden_states,
+                    probe_indices,
+                    probe_scores,
+                )
+            probe_slot = probe_indices.to(hidden_states.dtype)
+            return torch.cat(
+                [hidden_states, probe_scores, probe_slot.unsqueeze(-1)], dim=-1
             )
 
         # Non-last rank: ship two token-leading [M, H] tensors so vLLM's
@@ -2999,7 +3254,29 @@ class GraniteSwitchModel(nn.Module):
         h_out, r_out = self.decoder_interface.to_intermediate(state)
         intermediate_tensors["hidden_states"] = h_out
         intermediate_tensors["residual"] = r_out
+        intermediate_tensors["adapter_indices"] = adapter_indices
+        if probe_scores is not None:
+            intermediate_tensors["probe_indices"] = probe_indices
+            intermediate_tensors["probe_scores"] = probe_scores
         return intermediate_tensors
+
+    def _score_group(
+        self,
+        group: str,
+        hidden: torch.Tensor,
+        probe_indices: torch.Tensor,
+        probe_scores: torch.Tensor,
+    ) -> torch.Tensor:
+        """Write the scores of the slots in buffer `group`, read from `hidden`.
+
+        `probe_indices` is nonzero only at this forward's marker tokens.
+        Callers must place one probe marker last in each request; a misplaced or
+        duplicate marker is not rejected.
+        """
+        assert self.probe_head is not None
+        in_group = torch.isin(probe_indices, getattr(self, group))
+        slot_logits = self.probe_head(hidden, probe_indices)
+        return torch.where(in_group.unsqueeze(-1), slot_logits, probe_scores)
 
 
 class GraniteSwitchForCausalLM(nn.Module, SupportsPP):
@@ -3121,8 +3398,55 @@ class GraniteSwitchForCausalLM(nn.Module, SupportsPP):
         sample-extracted hidden states, which are no longer aligned with the
         per-token `adapter_indices` computed in `forward`. Any suppression
         would have to act where those two still share a token dimension.
+
+        Probe exit: a probe reports its verdict as a generated token. With
+        probe slots the hidden states carry packed (scores, slot id) columns;
+        split them off, run the LM head on the real hidden state, then rewrite
+        each probe row so only the slot's label words
+        (`probe_label_token_ids`) are reachable, carrying the label scores.
+        Other rows keep their LM logits.
         """
-        return self.logits_processor(self.lm_head, hidden_states)
+        if self.model.probe_head is None:
+            return self.logits_processor(self.lm_head, hidden_states)
+        hidden_size = self.config.hidden_size
+        logits = self.logits_processor(self.lm_head, hidden_states[:, :hidden_size])
+        return self._apply_probe_verdict(
+            logits, hidden_states[:, hidden_size:-1], hidden_states[:, -1]
+        )
+
+    def _apply_probe_verdict(
+        self,
+        logits: torch.Tensor | None,
+        verdict: torch.Tensor,
+        slot: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Rewrite probe rows' logits so the row emits its label word.
+
+        Rows are classified through the slot mask, not just `slot > 0`:
+        vLLM's profiling sampler run feeds random hidden states, so the packed
+        slot column can land on a LoRA slot, which has no label ids.
+        """
+        if logits is None:
+            return None
+        slot_mask = self.model.probe_slot_mask_t
+        num_slots = slot_mask.shape[0] - 1
+        slot_int = slot.round().long()
+        # Out-of-range values land on the sentinel row 0.
+        safe_idx = slot_int.clamp(min=0, max=num_slots)
+        is_probe = (slot_int == safe_idx) & slot_mask[safe_idx]
+        if not bool(is_probe.any()):
+            return logits
+
+        # Each row writes only its own slot's real label count; the padded
+        # columns are never read.
+        per_slot_label_ids = self.config.probe_label_token_ids
+        rows = is_probe.nonzero(as_tuple=True)[0]
+        logits[rows] = float("-inf")
+        for r in rows.tolist():
+            ids = per_slot_label_ids[int(slot_int[r]) - 1]
+            label_ids = torch.tensor(ids, dtype=torch.long, device=logits.device)
+            logits[r, label_ids] = verdict[r, : len(ids)].to(logits.dtype)
+        return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the checkpoint, delegating to the adaptation's loader.
