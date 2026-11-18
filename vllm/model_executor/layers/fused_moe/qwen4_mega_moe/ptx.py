@@ -55,7 +55,7 @@ def ld_v4(addr, *, loc=None, ip=None):
 
 @dsl_user_op
 def ld_v4_pred(addr, pred, *, loc=None, ip=None):
-    """``ld_v4`` if ``pred`` != 0, else zeros without a memory access."""
+    """`ld_v4` if `pred` != 0, else zeros without a memory access."""
     res = _asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [_i64(addr, loc, ip), _i32(pred, loc, ip)],
@@ -133,6 +133,83 @@ def st_v4(addr, a, b, c, d, *, loc=None, ip=None):
         loc,
         ip,
     )
+
+
+@dsl_user_op
+def st_volatile_v4(addr, a, b, c, d, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip)] + [_i32(x, loc, ip) for x in (a, b, c, d)],
+        "st.volatile.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def ld_volatile_v4_pred(addr, pred, *, loc=None, ip=None):
+    res = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [_i64(addr, loc, ip), _i32(pred, loc, ip)],
+        "{ .reg .pred e; setp.ne.b32 e, $5, 0;"
+        " mov.b32 $0, 0; mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0;"
+        " @e ld.volatile.global.v4.b32 {$0, $1, $2, $3}, [$4]; }",
+        "=&r,=&r,=&r,=&r,l,r,~{memory}",
+        loc,
+        ip,
+    )
+    return _unpack(res, 4, loc, ip)
+
+
+@dsl_user_op
+def st_volatile_v4_pred(addr, pred, v, *, loc=None, ip=None):
+    """`pred` != 0: the word `v` into all four words of the 16 B at `addr`."""
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(pred, loc, ip), _i32(v, loc, ip)],
+        "{ .reg .pred e; setp.ne.b32 e, $1, 0;"
+        " @e st.volatile.global.v4.b32 [$0], {$2, $2, $2, $2}; }",
+        "l,r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+def wait_landed(addr, mask, nq: int, qstride: int, nvec: int, vstride: int):
+    """Spin until no word of the 16 B vectors `addr + q * qstride + i *
+    vstride` (`i < nvec`, for each set bit `q < nq` of `mask`) is the
+    sentinel -1: every load of a round is in flight before any check."""
+    return _wait_landed(addr, mask, text=_wait_landed_ptx(nq, qstride, nvec, vstride))
+
+
+def _wait_landed_ptx(nq, qstride, nvec, vstride):
+    n = nq * nvec * 4
+    t = [f"{{ .reg .pred p, e<{nq}>; .reg .b32 m, v<{n}>;"]
+    for q in range(nq):
+        t.append(f"and.b32 m, $1, {1 << q}; setp.ne.b32 e{q}, m, 0;")
+    t.append("LAB_WAIT:")
+    for q in range(nq):
+        for i in range(nvec):
+            k = 4 * (q * nvec + i)
+            regs = ", ".join(f"v{k + j}" for j in range(4))
+            t.append(
+                f"mov.b32 v{k}, 0; mov.b32 v{k + 1}, 0; mov.b32 v{k + 2}, 0;"
+                f" mov.b32 v{k + 3}, 0;"
+                f" @e{q} ld.volatile.global.v4.b32 {{{regs}}},"
+                f" [$0+{q * qstride + i * vstride}];"
+            )
+    t.append("setp.eq.b32 p, v0, -1;")
+    for k in range(1, n):
+        t.append(f"setp.eq.or.b32 p, v{k}, -1, p;")
+    t.append("@p bra LAB_WAIT; }")
+    return " ".join(t)
+
+
+@dsl_user_op
+def _wait_landed(addr, mask, *, text, loc=None, ip=None):
+    args = [_i64(addr, loc, ip), _i32(mask, loc, ip)]
+    _asm(None, args, text, "l,r,~{memory}", loc, ip)
 
 
 @dsl_user_op
@@ -377,7 +454,7 @@ def bulk_wait(n: int, *, loc=None, ip=None):
 
 @dsl_user_op
 def bulk_g2s(dst_smem, src, nbytes, mbar, *, loc=None, ip=None):
-    """Bulk copy global -> own smem, completing ``nbytes`` tx on ``mbar``."""
+    """Bulk copy global -> own smem, completing `nbytes` tx on `mbar`."""
     _asm(
         None,
         [_i32(dst_smem, loc, ip), _i64(src, loc, ip), _i32(nbytes, loc, ip)]
@@ -392,7 +469,7 @@ def bulk_g2s(dst_smem, src, nbytes, mbar, *, loc=None, ip=None):
 
 @dsl_user_op
 def bulk_prefetch_l2(addr, nbytes, *, loc=None, ip=None):
-    """L2 prefetch hint for ``nbytes`` (a multiple of 16) from ``addr``."""
+    """L2 prefetch hint for `nbytes` (a multiple of 16) from `addr`."""
     _asm(
         None,
         [_i64(addr, loc, ip), _i32(nbytes, loc, ip)],
@@ -422,7 +499,7 @@ def mbar_fence_init(*, loc=None, ip=None):
 
 @dsl_user_op
 def mbar_expect_tx(addr, nbytes, *, loc=None, ip=None):
-    """Arrive once on ``addr`` and expect ``nbytes`` of transactions."""
+    """Arrive once on `addr` and expect `nbytes` of transactions."""
     _asm(
         None,
         [_i32(addr, loc, ip), _i32(nbytes, loc, ip)],
@@ -435,7 +512,7 @@ def mbar_expect_tx(addr, nbytes, *, loc=None, ip=None):
 
 @dsl_user_op
 def mbar_try_wait(addr, parity, *, loc=None, ip=None):
-    """1 once the phase with ``parity`` of ``addr`` has completed."""
+    """1 once the phase with `parity` of `addr` has completed."""
     return Int32(
         _asm(
             T.i32(),

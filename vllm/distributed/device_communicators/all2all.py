@@ -189,7 +189,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
 
 class PassThroughAll2AllManager(AgRsAll2AllManager):
-    """Manager for ``all2all_backend="passthrough"``.
+    """Manager for `all2all_backend="passthrough"`.
 
     The MoE backend dispatches and combines itself, so it takes no handle.
     MoE layers on a regular backend in the same deployment, such as a

@@ -277,7 +277,7 @@ def _prefetch_l2_range(addr, nbytes):
 def prefetch_b_tile(
     b_raw, sfb_raw, expert, n_tile, rows: int, n_dim, k_dim, sf_vec: int
 ):
-    """qwen4_mega_moe: L2 prefetch of B rows ``[n_tile * rows, +rows)`` of one
+    """qwen4_mega_moe: L2 prefetch of B rows `[n_tile * rows, +rows)` of one
     expert and their block scales (K-major rows; scales in 128-row blocks, so
     both ranges are contiguous)."""
     row0 = cutlass.Int64(expert) * n_dim + cutlass.Int64(n_tile) * rows

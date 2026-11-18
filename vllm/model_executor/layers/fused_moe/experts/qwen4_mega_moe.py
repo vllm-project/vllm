@@ -84,10 +84,7 @@ class Qwen4MegaMoEExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-        return (
-            moe_parallel_config.use_ep
-            and not moe_parallel_config.use_batched_activation_format
-        )
+        return moe_parallel_config.use_ep
 
     @property
     def expects_unquantized_inputs(self) -> bool:
@@ -114,7 +111,7 @@ class Qwen4MegaMoEExperts(mk.FusedMoEExpertsModular):
 
         The oracle has already put the weights in the FlashInfer CuTeDSL
         layout, which the megakernel reads in place. As for
-        ``FLASHINFER_CUTEDSL``, the input scales are folded into the alphas.
+        `FLASHINFER_CUTEDSL`, the input scales are folded into the alphas.
         The first layer of a workspace also compiles every tactic.
         """
         validate_qwen4_mega_moe_layer(layer)  # type: ignore[arg-type]

@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runtime of the Qwen4 MoE megakernel on one EP rank.
 
-Per call: ``DispatchSort`` -> FC1 (gather + SwiGLU + NVFP4) -> FC2 (+ routed
-pre-sum into ``acc``) -> ``Combine``. One ``Qwen4MegaMoEWorkspace`` per EP
+Per call: `DispatchSort` -> FC1 (gather + SwiGLU + NVFP4) -> FC2 (+ routed
+pre-sum into `acc`) -> `Combine`. One `Qwen4MegaMoEWorkspace` per EP
 group holds every buffer and compiled kernel and is shared by all MoE layers;
 each layer only brings its weights. Launches never synchronize with the host
 and are CUDA-graph capturable.
@@ -76,6 +76,8 @@ _SWITCH_POINTS: dict[str, int] = {
     "TC_MAX": _TC_MAX,
     "TC_OWN_MAX": 128,
     "RED_SPLIT_MAX": 512,
+    "FEW_CTAS_MAX": 16,
+    "LAMPORT_MAX": 512,
 }
 
 # TcGemm is built for up to this many tokens per rank, its own tables for up
@@ -109,10 +111,10 @@ def _switch_point(name: str) -> int:
 class Qwen4MegaMoEWeights:
     """One layer's local experts in kernel format.
 
-    ``w13``/``w13_sf`` are the FlashInfer cute_dsl FC1 layout (up/gate rows
-    interleaved in groups of 64, MMA-layout block scales); ``w2``/``w2_sf``
-    likewise for FC2. ``fc{1,2}_alpha`` are per-local-expert GEMM scales,
-    ``a1_gscale`` quantizes the layer input and ``a2_gscale`` the SwiGLU output.
+    `w13`/`w13_sf` are the FlashInfer cute_dsl FC1 layout (up/gate rows
+    interleaved in groups of 64, MMA-layout block scales); `w2`/`w2_sf`
+    likewise for FC2. `fc{1,2}_alpha` are per-local-expert GEMM scales,
+    `a1_gscale` quantizes the layer input and `a2_gscale` the SwiGLU output.
     """
 
     w13: torch.Tensor
@@ -157,6 +159,7 @@ class Qwen4MegaMoEWorkspace:
         self.buf = symm_mem.empty(sl.nbytes, dtype=torch.uint8, device=device)
         self.handle = symm_mem.rendezvous(self.buf, group)
         self.buf.zero_()
+        self.buf[sl.lcomb :].fill_(255)
         self.peers = torch.tensor(
             [int(p) for p in self.handle.buffer_ptrs], dtype=torch.int64, device=device
         )
@@ -209,6 +212,10 @@ class Qwen4MegaMoEWorkspace:
             os.environ.get("Q4MOE_TINY_SORT", TINY_SORT_RECV_TOKENS // NUM_RANKS)
         )
         small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "48"))
+        # Up to this many tokens the small DispatchSort and Combine run on
+        # few_ctas CTAs: fewer arrivals to count, more SMs free for TcGemm.
+        self.few_ctas_max_tokens = _switch_point("FEW_CTAS_MAX")
+        self._few_ctas = int(os.environ.get("Q4MOE_FEW_CTAS", "8"))
         # From this many tokens, Combine claims rows from an atomic cursor
         # instead of a fixed stride (the chunked combine always does).
         self.dyn = os.environ.get("Q4MOE_DYN", "1") == "1"
@@ -228,6 +235,10 @@ class Qwen4MegaMoEWorkspace:
         # Up to this many tokens, the flat combine reduces each token on two
         # warps (column halves): one round of loads instead of two.
         self.red_split_max_tokens = _switch_point("RED_SPLIT_MAX")
+        # Up to this many tokens the flat combine (TcGemm's sizes) stores the
+        # rows into the home ranks' armed landing rows without completion
+        # signals.
+        self.lamport_max_tokens = min(_switch_point("LAMPORT_MAX"), sl.lrows)
         # From this many tokens, DispatchSort only exchanges routing and sorts
         # (and still sends the rows of the first stream_early local experts);
         # FC1's first push_ctas CTAs send the other rows (DispatchPush) and
@@ -367,6 +378,8 @@ class Qwen4MegaMoEWorkspace:
         }
         bounds |= {self.tc_max_tokens, self.tc_max_tokens + 1}
         bounds |= {self.red_split_max_tokens, self.red_split_max_tokens + 1}
+        bounds |= {self.few_ctas_max_tokens, self.few_ctas_max_tokens + 1}
+        bounds |= {self.lamport_max_tokens, self.lamport_max_tokens + 1}
         bounds |= {b + d for b in _TC_OWN_HINTS for d in (0, 1)}
         return sorted({min(b, self.cap) for b in bounds})
 
@@ -383,8 +396,11 @@ class Qwen4MegaMoEWorkspace:
         pdl: bool = False,
         sort: bool = True,
         red_split: bool = False,
+        lamport: bool = False,
+        few: bool = False,
     ):
-        """mode_d: 0 = 148 CTAs, 1 = 48 CTAs, 2 = 48 CTAs without a sort."""
+        """mode_d: 0 = 148 CTAs, 1 = 48 CTAs, 2 = 48 CTAs without a sort;
+        `few`: few_ctas CTAs instead of 48."""
         import cutlass.cute as cute
 
         from .comm import Combine, DispatchSort
@@ -393,8 +409,10 @@ class Qwen4MegaMoEWorkspace:
         early = self.stream_early // stream_group if stream_group else 0
         early_trigger = early_trigger and mode_d > 0
         pdl = pdl or mode_d > 0
+        small_ctas = self._few_ctas if few else self._small_ctas
         kd = (
             mode_d,
+            few,
             direct,
             stream_group,
             early,
@@ -406,7 +424,7 @@ class Qwen4MegaMoEWorkspace:
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
-                self._small_ctas if mode_d else self._big_ctas[0],
+                small_ctas if mode_d else self._big_ctas[0],
                 trace=self._trace,
                 pdl=pdl,
                 direct_write_home_rank=direct,
@@ -422,8 +440,10 @@ class Qwen4MegaMoEWorkspace:
         chunked = chunked and self.dyn and not small_c
         red_split = red_split and not chunked
         c_dyn = combine_dyn or chunked
+        lamport = lamport and not (chunked or direct or c_dyn)
         kc = (
             small_c,
+            few,
             c_dyn,
             direct,
             chunked,
@@ -431,11 +451,12 @@ class Qwen4MegaMoEWorkspace:
             self.red_warps,
             self.red_unit,
             red_split,
+            lamport,
         )
         if kc not in self._combine_fns:
             c = Combine(
                 self.cap,
-                self._small_ctas if small_c else self._big_ctas[1],
+                small_ctas if small_c else self._big_ctas[1],
                 trace=self._trace,
                 dyn=c_dyn,
                 direct_write_home_rank=direct,
@@ -444,6 +465,7 @@ class Qwen4MegaMoEWorkspace:
                 red_warps=self.red_warps,
                 red_unit=self.red_unit,
                 red_split=red_split,
+                lamport=lamport,
             )
             self._combine_fns[kc] = cute.compile(
                 c, z64, z64, z32, z64, z64, z32, z64, _stream()
@@ -568,7 +590,7 @@ class Qwen4MegaMoEWorkspace:
             )
 
     def tc_tensor_maps(self, w: Qwen4MegaMoEWeights):
-        """TMA descriptors of a layer's w13 and w2 for ``TcGemm``; build them
+        """TMA descriptors of a layer's w13 and w2 for `TcGemm`; build them
         before graph capture."""
         from .tc_gemm import tensor_maps
 
@@ -632,7 +654,7 @@ class Qwen4MegaMoEWorkspace:
         output: torch.Tensor,
         num_tokens_hint: int | None = None,
     ) -> torch.Tensor:
-        """``num_tokens_hint``: the max token count over the EP ranks."""
+        """`num_tokens_hint`: the max token count over the EP ranks."""
         I32, I64 = self._I32, self._I64
         m = hidden_states.shape[0]
         assert m <= self.cap
@@ -678,6 +700,8 @@ class Qwen4MegaMoEWorkspace:
             pdl,
             not own,
             hint <= self.red_split_max_tokens,
+            hint <= self.lamport_max_tokens,
+            hint <= self.few_ctas_max_tokens,
         )
         s = _stream()
         disp(

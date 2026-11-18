@@ -29,7 +29,7 @@ def instr_desc_nvf4(n: int) -> int:
 
 @dsl_user_op
 def ld_acc(taddr, n: int, *, loc=None, ip=None):
-    """Warp: ``n`` f32 columns of its 32 TMEM lanes (as i32 bits)."""
+    """Warp: `n` f32 columns of its 32 TMEM lanes (as i32 bits)."""
     regs = ", ".join(f"${i}" for i in range(n))
     res = ptx._asm(
         llvm.StructType.get_literal([T.i32()] * n),
@@ -86,9 +86,9 @@ def bulk_g2s(dst, src, nbytes, mbar, evict_first: bool, *, loc=None, ip=None):
 
 
 def sw64_tensor_map(w, rows_box: int, chunks_box: int):
-    """Device copy of a 3D TMA descriptor of the K-major NVFP4 rows of ``w``
-    (``[..., rows, K / 2]`` bytes): boxes of ``chunks_box`` 64 B K chunks x
-    ``rows_box`` rows, stored chunk-major with the 64 B swizzle (the UMMA
+    """Device copy of a 3D TMA descriptor of the K-major NVFP4 rows of `w`
+    (`[..., rows, K / 2]` bytes): boxes of `chunks_box` 64 B K chunks x
+    `rows_box` rows, stored chunk-major with the 64 B swizzle (the UMMA
     SW64 K-major layout, 8-row atoms 512 B apart)."""
     import torch
 

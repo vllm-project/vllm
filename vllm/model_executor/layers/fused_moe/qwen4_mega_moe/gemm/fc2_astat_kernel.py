@@ -34,10 +34,10 @@
 
 """FC2 with A-stationary tiles for qwen4_mega_moe.
 
-Same contract as ``fc2_kernel`` with fused finalize: grouped NVFP4 GEMM, then
-``bf16(alpha[e] * router_scale * acc)`` of every valid permuted row is
-bulk-reduced into its token row of ``out`` (or bulk-copied to the home rank's
-combine slot with ``direct_write_home_rank``).
+Same contract as `fc2_kernel` with fused finalize: grouped NVFP4 GEMM, then
+`bf16(alpha[e] * router_scale * acc)` of every valid permuted row is
+bulk-reduced into its token row of `out` (or bulk-copied to the home rank's
+combine slot with `direct_write_home_rank`).
 
 Difference: a cluster takes whole M tiles and walks all N tiles of each (its
 CTAs split the N tiles), so the A rows and block scales of the M tile are
@@ -54,7 +54,7 @@ experts' tiles (e.g. only full or only nearly empty last tiles). The M tiles
 of the last, partial round are split into single cluster tiles so every
 cluster ends with the same tile count +- 1.
 
-Dedicated ``red_warps`` issue the bulk reduces: the epilogue warps fill the two
+Dedicated `red_warps` issue the bulk reduces: the epilogue warps fill the two
 column halves of the output tile in smem one after the other and the reduce
 warps reduce each half while the next one is converted. The reduce is bound by
 the SMs' outbound bandwidth, so the epilogue warps do not stall on it.
@@ -103,7 +103,7 @@ class Fc2AStationaryKernel:
         cluster_shape_mn: Cluster shape; A is multicast along N.
         n: Problem N (output columns), a multiple of the cluster N extent.
         k: Problem K, a multiple of the K-tile.
-        direct_write_home_rank: See ``fc2_kernel``.
+        direct_write_home_rank: See `fc2_kernel`.
         k_blocks: MMA instructions per K-tile.
 
     """

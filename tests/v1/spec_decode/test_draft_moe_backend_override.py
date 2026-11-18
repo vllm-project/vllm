@@ -9,6 +9,7 @@ server fails to start rather than falling back.
 """
 
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -42,12 +43,12 @@ class _SpeculativeConfig:
     apply_draft_eplb_overrides = SpeculativeConfig.apply_draft_eplb_overrides
 
 
-@dataclass
+@dataclass(slots=True)
 class _ParallelConfig:
     all2all_backend: str = "allgather_reducescatter"
 
 
-@dataclass
+@dataclass(slots=True)
 class _VllmConfig:
     kernel_config: _KernelConfig
     cache_config: _CacheConfig

@@ -26,6 +26,8 @@ TILE_M = 128
 SORT_EXPERTS = max(160, (GEMM_EXPERTS + 31) // 32 * 32)
 # Token chunks of the chunked combine (push and reduce overlap per chunk).
 MAX_CHUNKS = 16
+# Landing rows per source of the Lamport combine (tokens per rank).
+LAMPORT_ROWS = 512
 # Streaming dispatch: local-expert groups with their own arrival flag; push
 # segments are (group, remote destination) pairs.
 MAX_GROUPS = 64
@@ -47,11 +49,11 @@ def max_num_tiles(num_tokens: int, tile: int = TILE_M) -> int:
 class SymmLayout:
     """Byte offsets inside one rank's symmetric buffer.
 
-    Slabs indexed ``[src_rank][token]`` are written by the source rank:
-    ``x``/``sf`` hold the NVFP4 token, ``ids``/``w`` its routing. ``comb`` is
-    indexed ``[expert_rank][token]`` and receives the expert rank's partial
+    Slabs indexed `[src_rank][token]` are written by the source rank:
+    `x`/`sf` hold the NVFP4 token, `ids`/`w` its routing. `comb` is
+    indexed `[expert_rank][token]` and receives the expert rank's partial
     sum of this rank's token. Counters are monotonic and compared to
-    ``(epoch + 1) * num_ctas``.
+    `(epoch + 1) * num_ctas`.
     """
 
     cap: int
@@ -117,8 +119,18 @@ class SymmLayout:
         return self.meta + 4096
 
     @property
+    def lrows(self) -> int:
+        return min(self.cap, LAMPORT_ROWS)
+
+    @property
+    def lcomb(self) -> int:
+        # [expert_rank][lrows] Lamport combine landing rows, each 16 B armed
+        # with -1 words until the expert rank's partial lands
+        return _align(self.rhist + NUM_EXPERTS * 4, 4096)
+
+    @property
     def nbytes(self) -> int:
-        return self.rhist + NUM_EXPERTS * 4
+        return self.lcomb + NUM_RANKS * self.lrows * ROW_BYTES
 
 
 @dataclass(frozen=True)

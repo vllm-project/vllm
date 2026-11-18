@@ -57,9 +57,9 @@ class NvFp4MoeBackend(Enum):
     HUMMING = "HUMMING"
     EMULATION = "EMULATION"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
+    QWEN4_MEGA_MOE = "QWEN4_MEGA_MOE"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
-    QWEN4_MEGA_MOE = "QWEN4_MEGA_MOE"
 
 
 # Backends whose experts quantize the MoE input themselves, with one scale per

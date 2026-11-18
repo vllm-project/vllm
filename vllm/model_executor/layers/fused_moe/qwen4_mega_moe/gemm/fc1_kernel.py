@@ -82,13 +82,13 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
     B rows are up/gate interleaved in groups of 64, so C has N / 2 columns.
     Warp roles: epilogue (0-3), LDGSTS A/SFA (4-7), MMA (8), TMA B/SFB (9),
-    scheduler (10) and, with ``sfa_warp_k``, the SFA loader (11). Launched with
+    scheduler (10) and, with `sfa_warp_k`, the SFA loader (11). Launched with
     programmatic dependent launch.
 
     Args:
         sf_vec_size: Block-scale vector size (16).
         mma_tiler_mn: MMA tile (128, 256).
-        cluster_shape_mn: (1, 1), or (mcast_tiles, 1) with ``mcast_tiles``.
+        cluster_shape_mn: (1, 1), or (mcast_tiles, 1) with `mcast_tiles`.
         topk: Experts per token in the token id mapping.
 
     """
@@ -449,9 +449,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
     ):
         """Set up the TMA atoms, shared storage and grid, then launch.
 
-        ``sfc_tensor`` receives the generated block scales of C, computed with
-        the (1,) global scale ``norm_const_tensor``; see ``wrapper`` for the
-        other tensors and ``__init__`` for the scalar arguments.
+        `sfc_tensor` receives the generated block scales of C, computed with
+        the (1,) global scale `norm_const_tensor`; see `wrapper` for the
+        other tensors and `__init__` for the scalar arguments.
         """
         # Setup static attributes before smem/grid/tma computation
         self.a_dtype: type[cutlass.Numeric] = a.element_type
@@ -680,7 +680,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
     @cute.jit
     def _stream_wait(self, expert_idx, mark, wait_flags, wait_cnt, target):
         """Lane s < stream_sources waits until source s flagged groups up to
-        expert_idx's; ``mark`` is the next unchecked group (per lane)."""
+        expert_idx's; `mark` is the next unchecked group (per lane)."""
         lane = cute.arch.lane_idx()
         g = expert_idx // self.stream_group
         res = mark
@@ -711,8 +711,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         token_ids,
         mSFA_mkl,
     ):
-        """Warp 11 with ``sfa_warp``: lane ``i`` loads the scales of rows
-        ``i + 32 j`` (16 B per row and K-tile) and stores the 4 B of its four
+        """Warp 11 with `sfa_warp`: lane `i` loads the scales of rows
+        `i + 32 j` (16 B per row and K-tile) and stores the 4 B of its four
         rows in one scale atom as one 16 B line of the atom. Then it arrives
         on the A stage. Padding rows take token 0's scales (their A rows are
         zero-filled); with the streaming dispatch, where token 0 may still be

@@ -4,12 +4,12 @@
 
 Dispatch quantizes every local token to NVFP4 once and bulk-copies it to each
 rank that owns at least one of its top-k experts, into the receiver's
-``[src_rank][token]`` slab; routing rows go to every rank. After all sources
+`[src_rank][token]` slab; routing rows go to every rank. After all sources
 have signalled, each rank sorts its local (token, expert) pairs into
 128-row expert tiles for the grouped GEMMs.
 
 Combine pushes the expert rank's pre-summed row of every received token back
-to the token's home rank, then each rank sums at most ``NUM_RANKS`` partial
+to the token's home rank, then each rank sums at most `NUM_RANKS` partial
 rows per token in fp32.
 """
 
@@ -41,6 +41,8 @@ from .layout import (
 SLOT_BYTES = X_BYTES + SF_BYTES  # 1440
 BLOCKS_PER_LANE = SF_BYTES // 32  # 5 blocks of 16 elements per lane
 NO_EXPERT = -1
+# -1 + this = 0x7FC07FC0 (two bf16 NaNs other than the landing-row sentinel)
+_NOT_SENTINEL = 0x7FC07FC1
 EPL = SORT_EXPERTS // 32  # experts per lane in the warp-0 offset scan
 
 
@@ -650,15 +652,15 @@ class DispatchSort:
 
 
 class DispatchPush:
-    """Streaming dispatch, second part, run by FC1's first ``num_ctas`` CTAs
+    """Streaming dispatch, second part, run by FC1's first `num_ctas` CTAs
     before they take GEMM tiles.
 
     Sends the rows of DispatchSort's push list (segments of (expert group,
     remote destination) in group order, 4-row units) from this rank's staged
     rows to the destinations' slabs. Once all units of a segment have landed,
-    the destination's group flag of this rank gets ``epoch + 1``. This rank's
+    the destination's group flag of this rank gets `epoch + 1`. This rank's
     own rows are already in place, so its own group flags are set up front; at
-    the end ``disp_cnt`` is bumped on every rank as by a non-streaming
+    the end `disp_cnt` is bumped on every rank as by a non-streaming
     dispatch.
     """
 
@@ -692,7 +694,7 @@ class DispatchPush:
         return (self.cap, self.num_ctas, self.num_groups, self.warps, self.ring)
 
     def smem_bytes(self) -> int:
-        """Shared memory of ``run`` besides its mbarriers (128 B aligned)."""
+        """Shared memory of `run` besides its mbarriers (128 B aligned)."""
         return self.TABLE_BYTES + self.warps * self.ring * 4 * SLOT_BYTES
 
     @cute.jit
@@ -732,9 +734,9 @@ class DispatchPush:
 
     @cute.jit
     def run(self, peers, rank, lws, pidx, s_base, s_mbar):
-        """Push on CTA ``pidx`` of ``num_ctas``; every thread of the CTA calls
-        this (warps from ``warps`` on only join its barriers). ``s_base``:
-        ``smem_bytes()`` of 128 B aligned smem, ``s_mbar``: ``warps * ring``
+        """Push on CTA `pidx` of `num_ctas`; every thread of the CTA calls
+        this (warps from `warps` on only join its barriers). `s_base`:
+        `smem_bytes()` of 128 B aligned smem, `s_mbar`: `warps * ring`
         mbarriers."""
         sl, ll = self.sl, self.ll
         cap = self.cap
@@ -903,7 +905,7 @@ class DispatchPush:
 class Combine:
     """One launch: push pre-summed rows home, signal, wait, reduce, bump epoch.
 
-    ``acc`` is the expert rank's ``[NUM_RANKS * cap, HIDDEN]`` bf16 buffer that
+    `acc` is the expert rank's `[NUM_RANKS * cap, HIDDEN]` bf16 buffer that
     the FC2 epilogue accumulates the routed outputs into; pushed rows are
     cleared for the next call.
     """
@@ -924,12 +926,20 @@ class Combine:
         red_warps: int = 3,
         red_unit: int = 2,
         red_split: bool = False,
+        lamport: bool = False,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
         self.warps = warps
         self.slots = slots
         self.trace = trace
+        # Flat combine without completion signals: rows are stored straight
+        # into the home rank's armed landing rows (`lcomb`), which the home
+        # rank polls, reads and re-arms. A row is rewritten only in the next
+        # call, after the home rank's DispatchSort (which follows this
+        # kernel) signalled its peers.
+        self.lamport = lamport
+        assert not lamport or not (chunked or direct_write_home_rank or dyn)
         # The flat combine reduces each token's two column halves on two
         # warps (one round of loads instead of two).
         self.red_split = red_split
@@ -1016,7 +1026,8 @@ class Combine:
         lws: Int64,
         stream: cuda.CUstream,
     ):
-        smem = self.warps * self.slots * ROW_BYTES + 128
+        smem = 0 if self.lamport else self.warps * self.slots * ROW_BYTES
+        smem += 128
         self.kernel(out, ids, m, acc, peers, rank, lws).launch(
             grid=[self.num_ctas, 1, 1],
             block=[self.threads, 1, 1],
@@ -1037,9 +1048,8 @@ class Combine:
         lws: Int64,
     ):
         alloc = cutlass.utils.SmemAllocator()
-        slots_ptr = alloc.allocate_array(
-            cutlass.Uint8, self.warps * self.slots * ROW_BYTES, byte_alignment=128
-        )
+        nslot = 16 if self.lamport else self.warps * self.slots * ROW_BYTES
+        slots_ptr = alloc.allocate_array(cutlass.Uint8, nslot, byte_alignment=128)
         self.body(out, ids, m, acc, peers, rank, lws, slots_ptr.toint(), self.num_ctas)
 
     @cute.jit
@@ -1055,12 +1065,18 @@ class Combine:
         s_slots: Int32,
         G: Int32,
     ):
-        """Combine on G co-resident CTAs; ``s_slots`` holds the push slots."""
+        """Combine on G co-resident CTAs; `s_slots` holds the push slots."""
         sl, ll = self.sl, self.ll
         tidx, _, _ = cute.arch.thread_idx()
 
         cute.arch.griddepcontrol_wait()
         ep = ptx.ld_volatile_b32(lws + ll.epoch)
+        if cutlass.const_expr(self.lamport):
+            # nothing in this kernel reads the epoch: advance it at once
+            bidx, _, _ = cute.arch.block_idx()
+            if bidx == 0:  # noqa: SIM102
+                if tidx == 0:
+                    ptx.st_b32(lws + ll.epoch, ep + 1)
         self._stamp(lws, 1, 0)
         local = ptx.ld_b64(peers + Int64(rank) * 8)
         lo_e = rank * LOCAL_EXPERTS
@@ -1082,6 +1098,8 @@ class Combine:
             self._combine_chunked(
                 out, ids, m, acc, rank, lws, s_slots, local, ep, pb, mr, lo_e
             )
+        elif cutlass.const_expr(self.lamport):
+            self._combine_lamport(out, ids, m, acc, rank, G, local, pb, es, total, lo_e)
         else:
             self._combine_flat(
                 out,
@@ -1103,6 +1121,13 @@ class Combine:
         # ------------------------------------------------------------------
         # Phase 2: the last CTA advances the epoch
         # ------------------------------------------------------------------
+        if cutlass.const_expr(not self.lamport):
+            self._advance_epoch(lws, ep, G)
+
+    @cute.jit
+    def _advance_epoch(self, lws, ep, G):
+        ll = self.ll
+        tidx, _, _ = cute.arch.thread_idx()
         cute.arch.barrier()
         self._stamp(lws, 1, 4)
         if tidx == 0:
@@ -1198,9 +1223,111 @@ class Combine:
                 t += G * self.warps
 
     @cute.jit
+    def _combine_lamport(self, out, ids, m, acc, rank, G, local, pb, es, total, lo_e):
+        """Store every row with a local expert into its home rank's landing
+        row, then reduce this rank's tokens as their rows land."""
+        sl, cap = self.sl, self.cap
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = tidx // 32
+        lane = tidx % 32
+        nchunk = self.CHUNKS // 32
+        j = bidx * self.warps + warp
+        while j < total:
+            si, t = _src_of(j, es)
+            s = (rank + 1 + si) % NUM_RANKS
+            tok = Int64(s * cap + t)
+            raw = Int32(NO_EXPERT)
+            if lane < SLOTS:
+                raw = ptx.ld_b32(local + sl.ids + (tok * SLOTS + lane) * 4)
+            if cute.arch.vote_any_sync(_local_of(raw, lo_e) >= 0):
+                src = acc + tok * ROW_BYTES
+                vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
+                for c in cutlass.range_constexpr(nchunk):
+                    ptx.st_v4(src + (lane + 32 * c) * 16, 0, 0, 0, 0)
+                base = pb[0]
+                for d in cutlass.range_constexpr(1, NUM_RANKS):
+                    if s == d:
+                        base = pb[d]
+                dst = base + sl.lcomb + Int64(rank * sl.lrows + t) * ROW_BYTES
+                for c in cutlass.range_constexpr(nchunk):
+                    # a word equal to the sentinel -1 (two NaNs) goes as two
+                    # other NaNs
+                    v = [x + Int32(x == -1) * _NOT_SENTINEL for x in vals[c]]
+                    ptx.st_volatile_v4(
+                        dst + (lane + 32 * c) * 16, v[0], v[1], v[2], v[3]
+                    )
+            j += G * self.warps
+        # keep the signalled combines' monotonic counters in step
+        if bidx == 0:
+            for d in cutlass.range_constexpr(NUM_RANKS):
+                if tidx == d:
+                    ptx.red_relaxed_sys_add(pb[d] + sl.comb_cnt + rank * 4, 1)
+        t = bidx * self.warps + warp
+        if cutlass.const_expr(self.red_split):
+            while t < 2 * m:
+                self._reduce_lamport(out, ids, local, t // 2, lane, t % 2, 1)
+                t += G * self.warps
+        else:
+            while t < m:
+                self._reduce_lamport(out, ids, local, t, lane)
+                t += G * self.warps
+
+    @cute.jit
+    def _reduce_lamport(self, out, ids, local, t, lane, hh0=0, npass: int = 2):
+        """Like `_reduce_token`, from the landing rows of t's expert ranks
+        (each polled until it lands, then re-armed)."""
+        sl = self.sl
+        nchunk = self.CHUNKS // 32
+        per_pass = nchunk // 2
+        r_of = Int32(NUM_RANKS)
+        if lane < TOPK:
+            e = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
+            if e >= 0:
+                r_of = _rank_of(e)
+        mask = Int32(0)
+        for q in cutlass.range_constexpr(NUM_RANKS):
+            if cute.arch.vote_any_sync(r_of == q):
+                mask = mask | (1 << q)
+        qstride = sl.lrows * ROW_BYTES
+        for hh in cutlass.range_constexpr(npass):
+            c0 = (hh0 + hh) * per_pass
+            cs = [c0 + ci for ci in range(per_pass)]
+            row0 = local + sl.lcomb + Int64(t) * ROW_BYTES + (lane + 32 * c0) * 16
+            ptx.wait_landed(row0, mask, NUM_RANKS, qstride, per_pass, 512)
+            loaded = []
+            for q in cutlass.range_constexpr(NUM_RANKS):
+                on = (mask >> q) & 1
+                loaded.append(
+                    [
+                        ptx.ld_volatile_v4_pred(row0 + q * qstride + ci * 512, on)
+                        for ci in range(per_pass)
+                    ]
+                )
+            for q in cutlass.range_constexpr(NUM_RANKS):
+                for ci in cutlass.range_constexpr(per_pass):
+                    ptx.st_volatile_v4_pred(
+                        row0 + q * qstride + ci * 512, (mask >> q) & 1, -1
+                    )
+            for ci, c in enumerate(cs):
+                acc8 = [Float32(0.0)] * 8
+                for q in cutlass.range_constexpr(NUM_RANKS):
+                    v = loaded[q][ci]
+                    for h in cutlass.range_constexpr(4):
+                        acc8[2 * h] = acc8[2 * h] + ptx.bf16x2_lo(v[h])
+                        acc8[2 * h + 1] = acc8[2 * h + 1] + ptx.bf16x2_hi(v[h])
+                ptx.st_v4(
+                    out + Int64(t) * ROW_BYTES + (lane + 32 * c) * 16,
+                    ptx.pack_bf16x2(acc8[0], acc8[1]),
+                    ptx.pack_bf16x2(acc8[2], acc8[3]),
+                    ptx.pack_bf16x2(acc8[4], acc8[5]),
+                    ptx.pack_bf16x2(acc8[6], acc8[7]),
+                )
+
+    @cute.jit
     def _reduce_token(self, out, ids, local, t, lane, hh0=0, npass: int = 2):
         """out[t] = fp32 sum of the comb slots of t's expert ranks (one warp;
-        column halves ``hh0 .. hh0 + npass - 1``)."""
+        column halves `hh0 .. hh0 + npass - 1`)."""
         sl, cap = self.sl, self.cap
         nchunk = self.CHUNKS // 32
         passes = npass
@@ -1265,9 +1392,9 @@ class Combine:
     def _chunk_done(self, lws, pb, rank, ep, cw, nu, units, lane, lag: int):
         """Count this warp's completed units of chunk cw.
 
-        The warp completing a chunk stores ``ep + 1`` into the chunk's flag on
+        The warp completing a chunk stores `ep + 1` into the chunk's flag on
         every home rank; the one completing the last chunk also bumps the flat
-        ``comb_cnt`` counter, so flat-combine receivers work too.
+        `comb_cnt` counter, so flat-combine receivers work too.
         """
         sl, ll = self.sl, self.ll
         if lane == 0:
@@ -1294,7 +1421,7 @@ class Combine:
     def _wait_chunk(self, local, c, target, lane):
         """Lanes 0..NUM_RANKS-1 wait for chunk c from one source each.
 
-        A source running the flat combine only bumps ``comb_cnt`` after all
+        A source running the flat combine only bumps `comb_cnt` after all
         its rows, which also releases every chunk.
         """
         if lane < NUM_RANKS:
@@ -1415,7 +1542,7 @@ def _push_token(base, sl, tok, s_row):
 
 @cute.jit
 def _claim(cursor, n, lane):
-    """Lane 0 takes ``n`` items from an atomic cursor; broadcast the start."""
+    """Lane 0 takes `n` items from an atomic cursor; broadcast the start."""
     v = Int32(0)
     if lane == 0:
         v = ptx.atom_add_gpu(cursor, n)
@@ -1442,7 +1569,7 @@ def _signal_peers_once(ctr, G, pb, flag_off, rank):
 
 @cute.jit
 def _signal_flag_once(ctr, G, pb, flag_off, rank, val):
-    """Like ``_signal_peers_once``, but stores ``val`` into every peer's flag."""
+    """Like `_signal_peers_once`, but stores `val` into every peer's flag."""
     tidx, _, _ = cute.arch.thread_idx()
     if tidx == 0:
         old = ptx.atom_add_acq_rel_gpu(ctr, 1)
@@ -1455,8 +1582,8 @@ def _signal_flag_once(ctr, G, pb, flag_off, rank, val):
 
 @cute.jit
 def _wait_flags_or(flags, cnts, target):
-    """Like ``_wait_flags``; a source counts as arrived once either its flag
-    or its counter reaches ``target`` (the counter is bumped by sources that
+    """Like `_wait_flags`; a source counts as arrived once either its flag
+    or its counter reaches `target` (the counter is bumped by sources that
     send everything before signalling)."""
     tidx, _, _ = cute.arch.thread_idx()
     if tidx < NUM_RANKS:
@@ -1509,7 +1636,7 @@ def _local_of(expert_id, lo_e):
 
 @cute.jit
 def _pick(vals, q):
-    """``vals[q]`` for a dynamic index ``q`` into a short list."""
+    """`vals[q]` for a dynamic index `q` into a short list."""
     res = vals[0] * Int32(q == 0)
     for k in cutlass.range_constexpr(1, len(vals)):
         res = res + vals[k] * Int32(q == k)
@@ -1518,7 +1645,7 @@ def _pick(vals, q):
 
 @cute.jit
 def _src_of(i, es):
-    """Split a flat index over the source slabs (starts ``es`` of sources
+    """Split a flat index over the source slabs (starts `es` of sources
     1..NUM_RANKS-1) into (src, rem)."""
     s = Int32(0)
     base = Int32(0)

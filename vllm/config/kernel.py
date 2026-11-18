@@ -226,8 +226,8 @@ FLASHINFER_MOE_EP_ARCHITECTURES = frozenset(
 def bind_passthrough_all2all_backend(
     moe_backend: str, parallel_config: "ParallelConfig"
 ) -> None:
-    """Bind ``all2all_backend="passthrough"`` to MoE backends that own their
-    expert-parallel communication (``SELF_DISPATCHING_MOE_BACKENDS``).
+    """Bind `all2all_backend="passthrough"` to MoE backends that own their
+    expert-parallel communication (`SELF_DISPATCHING_MOE_BACKENDS`).
 
     Such a deployment gets `passthrough` when the all2all backend is left at
     its default and rejects any other explicit choice; the value is meaningless
@@ -459,8 +459,10 @@ class KernelConfig:
       MXFP8 with `--all2all-backend deepep_low_latency` or `nixl_ep`, on
       Blackwell; unquantized bf16/fp16 on Hopper)
     - "flashinfer_moe_ep_cutedsl": Use FlashInfer's CuTeDSL MoE-EP
-      mega-kernel with NVFP4 weights (MXFP4 checkpoints are requantized at
-      load); requires Blackwell, expert parallelism, and NVSHMEM
+      mega-kernel with NVFP4 weights on Blackwell (SM100/SM103, where MXFP4
+      checkpoints are requantized at load, or SM107 for NVFP4 checkpoints
+      only), or with block-FP8 (128x128) weights on Hopper; requires expert
+      parallelism and NVSHMEM
     - "qwen4_mega_moe": Use vLLM's CuTeDSL MoE megakernel (dispatch, NVFP4
       experts and combine in one backend) for the routed experts of
       Qwen3.8-Flash-Next NVFP4 (hidden size 2560, intermediate size 640, 512

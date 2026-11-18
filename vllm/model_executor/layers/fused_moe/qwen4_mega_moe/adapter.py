@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""vLLM glue for the Qwen4 MoE megakernel (``--moe-backend qwen4_mega_moe``).
+"""vLLM glue for the Qwen4 MoE megakernel (`--moe-backend qwen4_mega_moe`).
 
 The megakernel takes vLLM's top-k routing, dispatches the bf16 tokens to the
 expert ranks, runs the local NVFP4 experts and combines the weighted outputs,
@@ -98,7 +98,7 @@ def qwen4_mega_moe_unsupported_reasons(moe: FusedMoEConfig) -> tuple[str, ...]:
 
 
 def validate_qwen4_mega_moe_layer(layer: RoutedExperts) -> None:
-    """The kernel routes global expert ``e`` to EP rank ``e // 128``."""
+    """The kernel routes global expert `e` to EP rank `e // 128`."""
     if layer.expert_map_manager.placement_strategy != "linear":
         raise ValueError(
             f"{layer.moe_config.moe_backend} requires contiguous linear "
@@ -116,7 +116,7 @@ def qwen4_mega_moe_weights(
 ) -> Qwen4MegaMoEWeights:
     """The layer's local experts as the megakernel reads them.
 
-    The oracle prepared them like ``FLASHINFER_CUTEDSL``: w13 reordered to
+    The oracle prepared them like `FLASHINFER_CUTEDSL`: w13 reordered to
     [up; gate] and interleaved in groups of 64 rows, block scales swizzled with
     MMA-layout views in the quant config, and the input scales reduced to one
     value shared by all experts, so every EP rank quantizes its tokens with the

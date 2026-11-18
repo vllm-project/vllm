@@ -5,22 +5,22 @@
 For small received batches: one persistent CTA per SM streams the weights of
 the experts DispatchSort's tile tables name through a smem ring of 128 rows x
 640 K stages; swapped-operand block-scaled UMMAs take the 128 weight rows as
-M and up to ``nb`` tokens of one expert as N (rounded up to 8). Every stage
+M and up to `nb` tokens of one expert as N (rounded up to 8). Every stage
 carries its job's B operand: an FC1 stage the K slice of the job's received
-NVFP4 rows (copied from the receive slabs through ``perm``), an FC2 stage the
+NVFP4 rows (copied from the receive slabs through `perm`), an FC2 stage the
 FC1 intermediates of the job's tokens. Each tile of the tables is split into
-virtual experts of at most ``nb`` tokens (the same list in every CTA).
+virtual experts of at most `nb` tokens (the same list in every CTA).
 
 Jobs (an FC1 job: 128 rows of w13 over K, 4 stages; an FC2 job: two 128-row
 blocks of w2 with one B operand) are claimed from a global counter, all FC1
-jobs first. An FC1 job writes its tokens' NVFP4 intermediates (by ``perm``
+jobs first. An FC1 job writes its tokens' NVFP4 intermediates (by `perm`
 position), then releases a tagged flag; an FC2 job's staging acquires the 10
 flags of its virtual expert. FC2 reduces the router-weighted bf16 rows into
-``acc`` (kept zero by Combine).
+`acc` (kept zero by Combine).
 
 Warps: 0-3 epilogues (TMEM lane quarters), 4 issues the UMMAs, 5 and 6 stage
 the B operands of alternate stages, 7 claims the jobs and issues the weight
-copies. Derived from the EP1 ``Ep1WideTc`` kernel.
+copies. Derived from the EP1 `Ep1WideTc` kernel.
 """
 
 import cuda.bindings.driver as cuda
@@ -106,7 +106,7 @@ def _align(x: int, a: int) -> int:
 
 
 def max_vexperts(max_recv: int, nb: int) -> int:
-    """Virtual experts of up to ``max_recv`` received rows."""
+    """Virtual experts of up to `max_recv` received rows."""
     return max_num_tiles(max_recv) + (max_recv * SLOTS + nb - 1) // nb
 
 
@@ -115,8 +115,8 @@ def job_flag_words(max_recv: int, nb: int = 8) -> int:
 
 
 class _Layout:
-    """Smem byte offsets for up to ``max_recv`` received rows, ``nb`` tokens
-    per virtual expert; with ``own_hint`` the tables are built from the
+    """Smem byte offsets for up to `max_recv` received rows, `nb` tokens
+    per virtual expert; with `own_hint` the tables are built from the
     received routing of up to that many tokens per source."""
 
     def __init__(self, max_recv: int, nb: int, own_hint: int):
@@ -179,7 +179,7 @@ def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int) -> str:
     address, accumulator, SFA and SFB TMEM addresses, first-UMMA accumulate
     flag, instruction descriptor, slot-free mbarrier, accumulator-full
     mbarrier (committed if nonzero). Descriptors are offsets from one base:
-    smem addresses stay below 2^18. CuTe's ``cute.gemm`` / ``cute.copy`` elect
+    smem addresses stay below 2^18. CuTe's `cute.gemm` / `cute.copy` elect
     a thread per instruction, which costs 3-11% here."""
     cpb = umma.desc_bits(0, 128, umma.SW_NONE)
     ab = umma.desc_bits(16, 512, umma.SW_64B)
@@ -260,7 +260,7 @@ def _gptr(addr, dtype=Int32, align=4):
 
 
 def _smem(addr, n, dtype=Int32, align=4):
-    """The ``n`` values at smem byte address ``addr``."""
+    """The `n` values at smem byte address `addr`."""
     return cute.make_tensor(_sptr(addr, dtype, align), cute.make_layout(n))
 
 
@@ -273,13 +273,13 @@ def _ldg(addr, dtype=Int32, **kw):
 
 
 def _atom_inc(addr):
-    """Relaxed gpu-scope fetch-and-increment of the global word at ``addr``."""
+    """Relaxed gpu-scope fetch-and-increment of the global word at `addr`."""
     return cute.arch.atomic_add(_gptr(addr), Int32(1), sem="relaxed", scope="gpu")
 
 
 @cute.jit
 def _pick(vals, q):
-    """``vals[q]`` for a dynamic index ``q`` into a short list."""
+    """`vals[q]` for a dynamic index `q` into a short list."""
     res = vals[0] * Int32(q == 0)
     for k in cutlass.range_constexpr(1, len(vals)):
         res = res + vals[k] * Int32(q == k)
@@ -287,7 +287,7 @@ def _pick(vals, q):
 
 
 class TcGemm:
-    """FC1 + FC2 of up to ``max_recv`` received rows in one launch."""
+    """FC1 + FC2 of up to `max_recv` received rows in one launch."""
 
     def __init__(
         self,
@@ -299,11 +299,11 @@ class TcGemm:
         early: bool = False,
         evict_first: bool = True,
     ):
-        """``own_hint`` > 0: the tables come from the received routing of up
+        """`own_hint` > 0: the tables come from the received routing of up
         to that many tokens per source instead of DispatchSort's tile tables
-        (which may then be empty); ``early`` (own tables only): launched at
+        (which may then be empty); `early` (own tables only): launched at
         DispatchSort's start, it waits for the exchange flags itself instead
-        of for DispatchSort; ``evict_first``: the weight copies are L2
+        of for DispatchSort; `evict_first`: the weight copies are L2
         evict-first."""
         self.G = num_ctas
         self.cap = cap
@@ -376,9 +376,9 @@ class TcGemm:
 
     @cute.jit
     def _job(self, base, k):
-        """This CTA's ``k``-th job (posted by the producer warp): FC1 jobs
-        ``c < 10 nu`` are ``(c // 10, c % 10)``, then FC2 jobs, all by
-        virtual expert; from ``20 nu`` on: no more jobs."""
+        """This CTA's `k`-th job (posted by the producer warp): FC1 jobs
+        `c < 10 nu` are `(c // 10, c % 10)`, then FC2 jobs, all by
+        virtual expert; from `20 nu` on: no more jobs."""
         qlen = self._misc(base).iterator + _M_QLEN
         while cute.arch.load(qlen, Int32, sem="acquire", scope="cta") <= k:
             pass
@@ -391,14 +391,14 @@ class TcGemm:
     @cute.jit
     def _info(self, base, v):
         """(local expert, first perm position, tokens) of virtual expert
-        ``v``."""
+        `v`."""
         x = _smem(base + self.L.vinfo, self.L.nvmax)[v]
         return x & 511, (x >> 9) & 65535, x >> 25
 
     @cute.jit
     def _pair(self, lws, base, pos):
         """(received row, expanded index row * SLOTS + slot) of list position
-        ``pos``."""
+        `pos`."""
         res = (Int32(0), Int32(0))
         if cutlass.const_expr(self.own_hint):
             p = Int32(_smem(base + self.L.list, self.L.pairs, Uint16, 2)[pos])
@@ -461,6 +461,19 @@ class TcGemm:
             if i >= LOCAL_EXPERTS:
                 src = alpha2 + Int64(i - LOCAL_EXPERTS) * 4
             alphas.append(_ldg(src, Float32))
+        # the previous call's TcGemm set them; claim before the exchange lands
+        if tidx == 0:
+            misc[_M_TAG] = _ldg(flags, sem="relaxed", scope="sys") + 1
+            misc[_M_CBASE] = _ldg(flags + _F_BASE * 4, sem="relaxed", scope="sys")
+        if warp == PROD_WARP:  # noqa: SIM102
+            if cute.arch.lane_idx() == 0:
+                misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
+        if cutlass.const_expr(self.own_hint):
+            mask = _smem(base + L.mask, LOCAL_EXPERTS * L.mw)
+            i = tidx
+            while i < LOCAL_EXPERTS * L.mw:
+                mask[i] = Int32(0)
+                i += THREADS
         _fence_before()
         cute.arch.barrier()
         _fence_after()
@@ -475,9 +488,9 @@ class TcGemm:
             if i < 2 * LOCAL_EXPERTS:
                 alpha[i] = alphas[k]
         if cutlass.const_expr(self.own_hint):
-            self._tables_own(local, rank, flags, base)
+            self._tables_own(local, rank, base)
         else:
-            self._tables(lws, flags, base)
+            self._tables(lws, base)
         nu = misc[_M_NV]
         if warp < EPI_WARPS:
             self._epilogue(local, lws, gs2_ptr, acc, rq, rs, wfl, base, nu)
@@ -513,11 +526,10 @@ class TcGemm:
         cute.arch.barrier()
 
     @cute.jit
-    def _tables(self, lws, flags, base):
-        """All threads: the call's tag, the CTA's first claimed job number
-        and the virtual experts (``vinfo``, their count in ``misc``): each
-        tile of DispatchSort's tables in chunks of up to ``nb`` tokens, in
-        tile order."""
+    def _tables(self, lws, base):
+        """All threads: the virtual experts (`vinfo`, their count in
+        `misc`): each tile of DispatchSort's tables in chunks of up to `nb`
+        tokens, in tile order."""
         L, ll = self.L, self.ll
         nb = self.nb
         tidx, _, _ = cute.arch.thread_idx()
@@ -533,13 +545,6 @@ class TcGemm:
             t = cutlass.min(tidx * L.tpt + k, L.max_tiles - 1)
             exps.append(_ldg(lws + ll.tile_expert + t * 4))
             lims.append(_ldg(lws + ll.tile_limit + t * 4))
-        ep = Int32(0)
-        cbase = Int32(0)
-        if tidx == 0:
-            ep = _ldg(flags, sem="relaxed", scope="sys")
-            cbase = _ldg(flags + _F_BASE * 4, sem="relaxed", scope="sys")
-        if warp == PROD_WARP and lane == 0:
-            misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
         cnts = []
         own = Int32(0)
         for k in cutlass.range_constexpr(L.tpt):
@@ -556,9 +561,6 @@ class TcGemm:
                 x = x + y
         if lane == 31:
             wsum[warp] = x
-        if tidx == 0:
-            misc[_M_TAG] = ep + 1
-            misc[_M_CBASE] = cbase
         cute.arch.barrier()
         pre = Int32(0)
         tot = Int32(0)
@@ -585,11 +587,11 @@ class TcGemm:
         cute.arch.barrier()
 
     @cute.jit
-    def _tables_own(self, local, rank, flags, base):
-        """All threads: like ``_tables``, but from the received routing (rows
-        ``source * own_hint + token``): a row mask per local expert, then
-        chunks of up to ``nb`` of each expert's pairs by row, the experts in
-        order, and the pair list (``list``)."""
+    def _tables_own(self, local, rank, base):
+        """All threads: like `_tables`, but from the received routing (rows
+        `source * own_hint + token`): a row mask per local expert, then
+        chunks of up to `nb` of each expert's pairs by row, the experts in
+        order, and the pair list (`list`)."""
         L, sl = self.L, self.sl
         nb = self.nb
         hm = self.own_hint
@@ -615,18 +617,6 @@ class TcGemm:
             q = r // hm
             row = Int64(q * self.cap + r - q * hm)
             ids.append(_ldg(local + sl.ids + (row * SLOTS + p - r * SLOTS) * 4))
-        ep = Int32(0)
-        cbase = Int32(0)
-        if tidx == 0:
-            ep = _ldg(flags, sem="relaxed", scope="sys")
-            cbase = _ldg(flags + _F_BASE * 4, sem="relaxed", scope="sys")
-        if warp == PROD_WARP and lane == 0:
-            misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
-        i = tidx
-        while i < LOCAL_EXPERTS * mw:
-            mask[i] = Int32(0)
-            i += THREADS
-        cute.arch.barrier()
         les = []
         for k in cutlass.range_constexpr(L.npt):
             p = tidx + THREADS * k
@@ -660,9 +650,6 @@ class TcGemm:
                 x = x + y
         if lane == 31:
             wsum[warp] = x
-        if tidx == 0:
-            misc[_M_TAG] = ep + 1
-            misc[_M_CBASE] = cbase
         cute.arch.barrier()
         pre = Int32(0)
         tot = Int32(0)
@@ -703,9 +690,9 @@ class TcGemm:
 
     @cute.jit
     def _issue(self, s, tmap, row0, z, sfsrc, base):
-        """Producer warp: weights of stage ``s`` into ring slot ``s % NSTAGES``:
-        128 rows from ``row0`` and 64 B K chunks ``z..`` of ``tmap``, then the
-        stage's 10 scale atoms from ``sfsrc``."""
+        """Producer warp: weights of stage `s` into ring slot `s % NSTAGES`:
+        128 rows from `row0` and 64 B K chunks `z..` of `tmap`, then the
+        stage's 10 scale atoms from `sfsrc`."""
         lane = cute.arch.lane_idx()
         slot = s % NSTAGES
         if s >= NSTAGES:
@@ -787,9 +774,9 @@ class TcGemm:
 
     @cute.jit
     def _mma_stage(self, s, a, acc0, last, idesc, taddr, base):
-        """MMA warp: the 10 K-64 UMMAs of stage ``s`` into accumulator ``a``
-        (``acc0``: the first one accumulates too), then frees the slot and,
-        for the job's ``last`` stage, signals the accumulator."""
+        """MMA warp: the 10 K-64 UMMAs of stage `s` into accumulator `a`
+        (`acc0`: the first one accumulates too), then frees the slot and,
+        for the job's `last` stage, signals the accumulator."""
         slot = s % NSTAGES
         self._wait(self._bar(base, slot), (s // NSTAGES) & 1)
         _fence_after()
@@ -809,7 +796,7 @@ class TcGemm:
     @cute.jit
     def _mma(self, base, nu):
         """MMA warp: an FC1 job accumulates its 4 stages into one accumulator
-        (``NACC`` of them, ``nb`` columns each), an FC2 job each stage into
+        (`NACC` of them, `nb` columns each), an FC2 job each stage into
         its own; N is the virtual expert's token count rounded up to 8."""
         taddr = self._misc(base)[_M_TMEM]
         total = nu * (FC1_JOBS + FC2_JOBS)
@@ -848,7 +835,7 @@ class TcGemm:
             else:
                 _, _, cnt = self._info(base, (c - nu * FC1_JOBS) // FC2_JOBS)
                 idesc = idesc0 | (((cnt + 7) >> 3) << 17)
-                for h in cutlass.range_constexpr(FP):
+                for _h in cutlass.range_constexpr(FP):
                     a = ka % NACC
                     if ka >= NACC:
                         self._wait(
@@ -862,7 +849,7 @@ class TcGemm:
 
     @cute.jit
     def _publish(self, s, base, fc2: bool):
-        """Staging warp: stage ``s``'s B operand is in place."""
+        """Staging warp: stage `s`'s B operand is in place."""
         slot = s % NSTAGES
         cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_warp()
@@ -878,7 +865,7 @@ class TcGemm:
 
     @cute.jit
     def _stage(self, local, lws, rq, rs, wfl, flags, base, nu):
-        """Staging warp ``k``: B operands of stages ``k, k + 2, ...``: the FC1
+        """Staging warp `k`: B operands of stages `k, k + 2, ...`: the FC1
         stages' K slices of the job's received rows, the FC2 stages' FC1
         intermediates (once the job's FC1 flags carry this call's tag)."""
         sl = self.sl
@@ -924,8 +911,8 @@ class TcGemm:
 
     @cute.jit
     def _load_b(self, src, ssrc):
-        """This lane's token's K slice (320 B at ``src``) and its scales (40 B
-        at ``ssrc``)."""
+        """This lane's token's K slice (320 B at `src`) and its scales (40 B
+        at `ssrc`)."""
         d = cute.make_rmem_tensor((4, SLICE // 16), Int32)
         cute.autovec_copy(_gmem(src, (4, SLICE // 16), align=16), d)
         sf = cute.make_rmem_tensor(SLICE_SF // 4, Int32)
@@ -934,9 +921,9 @@ class TcGemm:
 
     @cute.jit
     def _store_b(self, b, c, cnt, st):
-        """Column ``c`` (if below ``cnt``) of stage ``st``'s B operand and its
-        scale rows from ``_load_b``: 16 B K columns ``nb`` columns apart, the
-        scale rows ``sfb_pitch`` apart."""
+        """Column `c` (if below `cnt`) of stage `st`'s B operand and its
+        scale rows from `_load_b`: 16 B K columns `nb` columns apart, the
+        scale rows `sfb_pitch` apart."""
         d, sf = b
         if c < cnt:
             dst = cute.make_tensor(
@@ -952,7 +939,7 @@ class TcGemm:
 
     @cute.jit
     def _stage_fc2(self, g, s, rq, rs, wfl, flags, tag, base, nu):
-        """Staging warp: FC2 job ``g``'s intermediates into stages ``s ..``
+        """Staging warp: FC2 job `g`'s intermediates into stages `s ..`
         (one per 128-row w2 block of the job, the same B operand)."""
         lane = cute.arch.lane_idx()
         v = g // FC2_JOBS
@@ -1075,7 +1062,7 @@ class TcGemm:
 
     @cute.jit
     def _acc_wait(self, base, tl, ka):
-        """Epilogue warps: TMEM address of accumulator use ``ka`` once it is
+        """Epilogue warps: TMEM address of accumulator use `ka` once it is
         full."""
         a = ka % NACC
         self._wait(self._bar(base, 2 * NSTAGES + a), (ka // NACC) & 1)
@@ -1084,7 +1071,7 @@ class TcGemm:
 
     @cute.jit
     def _acc_free(self, base, ka):
-        """Epilogue warps: accumulator use ``ka`` is read."""
+        """Epilogue warps: accumulator use `ka` is read."""
         _fence_before()
         cute.arch.sync_warp()
         if cute.arch.lane_idx() == 0:
@@ -1092,8 +1079,8 @@ class TcGemm:
 
     @cute.jit
     def _fc1_out(self, v, g, gbuf, start, cnt, jb, a1, gs2, rq, rs):
-        """Epilogue warps: SwiGLU of intermediates ``64 jb + tidx % 64`` of
-        token group ``g`` (``v``: own rows, gbuf: the other half), NVFP4 into
+        """Epilogue warps: SwiGLU of intermediates `64 jb + tidx % 64` of
+        token group `g` (`v`: own rows, gbuf: the other half), NVFP4 into
         the intermediates of the tokens' perm positions. The group's 4 tokens
         run without branches so their shuffle and MUFU chains overlap."""
         tidx, _, _ = cute.arch.thread_idx()
@@ -1152,10 +1139,10 @@ class TcGemm:
     @cute.jit
     def _fc2_out(self, ta, ka, cnt, jo, a2, n, twl, buf, acc, base):
         """Router-weighted bf16 of the job's tokens' output columns
-        ``128 jo + tidx`` (accumulator ``ta``, freed once read) through this
-        warp's ``buf`` (token-major, 64 B per token), reduced into ``acc``
-        16 B at a time; lane ``c`` holds token ``c``'s received row ``n`` and
-        router weight ``twl``."""
+        `128 jo + tidx` (accumulator `ta`, freed once read) through this
+        warp's `buf` (token-major, 64 B per token), reduced into `acc`
+        16 B at a time; lane `c` holds token `c`'s received row `n` and
+        router weight `twl`."""
         lane = cute.arch.lane_idx()
         warp = cute.arch.thread_idx()[0] // 32
         bw = _smem(buf, self.nb * 16)
@@ -1198,7 +1185,7 @@ class TcGemm:
 
 
 def tensor_maps(w13, w2):
-    """TMA descriptors of a layer's w13 and w2 for ``TcGemm``."""
+    """TMA descriptors of a layer's w13 and w2 for `TcGemm`."""
     return (
         umma.sw64_tensor_map(w13, ROWS, KC // 128),
         umma.sw64_tensor_map(w2, ROWS, INTER // 128),
