@@ -19,6 +19,7 @@ from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
     stateless_init_torch_distributed_process_group,
 )
+from vllm.distributed.eplb.eplb_communicator import NixlEplbCommunicator
 from vllm.distributed.utils import (
     allocate_group_ports,
     enter_steady_state,
@@ -115,6 +116,7 @@ class WorkerSentinel:
     def shutdown(self) -> None:
         self._device_cleanup_executor.shutdown(wait=False, cancel_futures=True)
 
+    @torch.inference_mode()
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""
         with set_current_vllm_config(self.worker.vllm_config):
@@ -223,6 +225,11 @@ class WorkerSentinel:
             )
 
         self._redistribute_experts(dead_ep_ranks)
+
+        for model_state in model_runner.eplb_state.model_states.values():
+            communicator = model_state.communicator
+            if isinstance(communicator, NixlEplbCommunicator):
+                communicator.retire_peers(dead_ep_ranks)
 
         retired = []
         for group in (get_dp_group(), get_ep_group(), get_eplb_group()):
