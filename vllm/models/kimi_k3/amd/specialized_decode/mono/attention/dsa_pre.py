@@ -9,7 +9,8 @@ One launch a layer, ``BLOCKS`` CTAs x ``THREADS`` threads:
     attn CTAs 0 .. 55   AttnRes + input_layernorm (``kda.stage_*``) -> bf16 x
                         rows, an XRDY flag a slice
     gemv CTAs 56 ..     fused_qkv_a (132 x 16 rows), the indexer's wk (8) and
-                        wv (2), g_proj (96), task gi and gi + 200:
+                        wv (2), g_proj (96): task gi on gemv CTA gi, tasks
+                        200 .. on attn CTAs 16 .. (after their AttnRes):
                         q_c | kv_c | k_pe -> QA, wk -> IKR (bf16 pairs); wv ->
                         ``iv_out``; the gate bf16(sigmoid(bf16 g)) ->
                         ``gate_out``
@@ -142,6 +143,10 @@ IV0 = IK0 + IKD // ROWS  # wv's 2
 G0 = IV0 + IVN // ROWS  # g_proj's 96
 GEMV_TASKS = G0 + GROWS // ROWS  # 238
 GEMV_CTAS = BLOCKS - NA  # 200
+# the tasks past one a gemv CTA (38, g_proj's last): on attn CTAs XA0 .., after
+# their AttnRes (idle until q_c is normed), not in front of the gemv CTAs' q_b / wq
+XA0 = 16  # past the norm CTAs (token t on CTA t, S <= 16)
+X_TASKS = GEMV_TASKS - GEMV_CTAS
 QB_SUB = QHD // ROWS  # 12 tasks a head: 8 nope, 4 pe
 QB_TASKS = NH * QB_SUB  # 144
 QB0 = 64  # q_b's first CTA (the norm tasks on CTAs 0 .. S - 1)
@@ -151,10 +156,10 @@ UK_TASKS = NH * UK_Q  # 48
 UK0 = QB0 + QB_TASKS  # W_UK's first CTA (208)
 IQ0 = UK0  # wq: task i on CTA 208 + i (mod 256), first on the W_UK CTAs
 UK_KW = NOPE // WAVES  # 16 nope rows a wave
-# timeline points: start, slice, gate, mix, gemv0, gemv1, norm, q_b, wq, W_UK
+# timeline points: start, slice, gate, mix, gemv, extra task, norm, q_b, wq, W_UK
 TL_POINTS = 10
 
-assert GEMV_TASKS <= 2 * GEMV_CTAS and QB0 >= MAX_S and UK0 + UK_TASKS == BLOCKS
+assert X_TASKS > 0 and XA0 + X_TASKS <= NA and QB0 >= MAX_S and UK0 + UK_TASKS == BLOCKS
 assert IQ_TASKS == BLOCKS and NOPE % WAVES == 0 and QL % (4 * 384) == 0
 
 _STREAM = fx.Stream(None)
@@ -323,7 +328,7 @@ def stage_proj(c, task, ops, t0, n):
 
 @traced
 def gemv_tasks(c, gi):
-    """Gemv CTA ``gi``: task gi (weights issued before x lands), then gi + 200."""
+    """Gemv CTA ``gi``: task gi (weights issued before x lands)."""
     s, on, tls, tid = c["S"], c["on"], c["tls"], c["tid"]
     ops0 = proj_loads(c, gi)
     kda.wait_x(c)
@@ -331,12 +336,17 @@ def gemv_tasks(c, gi):
         kda.load_x(c, t0, n)
         stage_proj(c, gi, ops0, t0, n)
     stamp(on, tls, tid, 4)
-    if gi + GEMV_CTAS < GEMV_TASKS:
-        ops1 = proj_loads(c, gi + GEMV_CTAS)
-        for t0, n in gemv.token_tiles(s, XT):
-            if const_expr(s > XT):
-                kda.load_x(c, t0, n)
-            stage_proj(c, gi + GEMV_CTAS, ops1, t0, n)
+
+
+@traced
+def extra_task(c, j, ops):
+    """Attn CTA XA0 + ``j`` after its AttnRes: gemv task GEMV_CTAS + j."""
+    s, on, tls, tid = c["S"], c["on"], c["tls"], c["tid"]
+    task = GEMV_CTAS + j
+    kda.wait_x(c)
+    for t0, n in gemv.token_tiles(s, XT):
+        kda.load_x(c, t0, n)
+        stage_proj(c, task, ops, t0, n)
     stamp(on, tls, tid, 5)
 
 
@@ -511,15 +521,22 @@ def wait_qc(c):
     gpu.barrier()
 
 
+def qb_loads(c, task):
+    return gemv.loads(c["lane"], c["wave"], c["args"]["w_qb"], task * ROWS, QL)
+
+
+def iq_loads(c, task):
+    return gemv.loads(c["lane"], c["wave"], c["args"]["w_iq"], task * ROWS, QL)
+
+
 @traced
-def stage_qb(c, task):
+def stage_qb(c, task, ops):
     """q_b rows 16 task ..: head h = task / 12, its nope rows (sub < 8) -> QN or
     pe rows -> ``q_out``'s rope columns (bf16)."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     a = c["args"]
     h = task // QB_SUB
     sub = task % QB_SUB
-    ops = gemv.loads(lane, wave, a["w_qb"], task * ROWS, QL)
     wait_qc(c)
     for t0, n in gemv.token_tiles(s):
         gemv.dev_rows_to_lds(tid, c["qc"], QL, n, c["xl"], QCROW, t0=t0)
@@ -544,12 +561,11 @@ def stage_qb(c, task):
 
 
 @traced
-def stage_iq(c, task):
+def stage_iq(c, task, ops):
     """The indexer's wq rows 16 task .. against the normed q_c -> ``iq_out``
     (bf16)."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     a = c["args"]
-    ops = gemv.loads(lane, wave, a["w_iq"], task * ROWS, QL)
     wait_qc(c)
     for t0, n in gemv.token_tiles(s):
         gemv.dev_rows_to_lds(tid, c["qc"], QL, n, c["xl"], QCROW, t0=t0)
@@ -846,6 +862,7 @@ def build(key: DsaPreBuild):
         on, tls = key.timeline, lds.tls.ptr
         c["on"], c["tls"] = on, tls
         stamp_begin(on, tls, tid, TL_POINTS)
+        iq_task = first_task(bid, IQ0)  # one a CTA
         if bid < NA:
             stage_slice(c, bid)
             stamp(on, tls, tid, 1)
@@ -853,19 +870,21 @@ def build(key: DsaPreBuild):
             stamp(on, tls, tid, 2)
             stage_mix(c, bid)
             stamp(on, tls, tid, 3)
+            if (bid >= XA0) & (bid < XA0 + X_TASKS):
+                extra_task(c, bid - XA0, proj_loads(c, GEMV_CTAS + bid - XA0))
+            else:
+                for t in range(first_task(bid, 0), s, BLOCKS):
+                    stage_norm(c, t)
+                stamp(on, tls, tid, 6)
         if bid >= NA:
             gemv_tasks(c, bid - NA)
-        for t in range(first_task(bid, 0), s, BLOCKS):
-            stage_norm(c, t)
-        stamp(on, tls, tid, 6)
-        for task in range(first_task(bid, QB0), QB_TASKS, BLOCKS):
-            stage_qb(c, task)
-        stamp(on, tls, tid, 7)
-        for task in range(first_task(bid, IQ0), IQ_TASKS, BLOCKS):
-            stage_iq(c, task)
+            if (bid >= QB0) & (bid < UK0):
+                stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
+                stamp(on, tls, tid, 7)
+        stage_iq(c, iq_task, iq_loads(c, iq_task))
         stamp(on, tls, tid, 8)
-        for task in range(first_task(bid, UK0), UK_TASKS, BLOCKS):
-            stage_uk(c, task)
+        if bid >= UK0:
+            stage_uk(c, bid - UK0)
         stamp(on, tls, tid, 9)
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
