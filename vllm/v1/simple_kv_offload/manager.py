@@ -83,11 +83,19 @@ class BlockStoreMeta:
     block_size: int | None = None
 
 
+@dataclass(frozen=True)
+class StoreBlockSnapshot:
+    primary_hash: BlockHashWithGroupId | None
+    num_tokens: int | None
+    secondary_hashes: frozenset[BlockHashWithGroupId]
+
+
 @dataclass
 class TransferMeta:
     gpu_block_ids: list[int]
     cpu_block_ids: list[int]
     block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None
+    store_hashes: list[StoreBlockSnapshot] | None = None
 
 
 @dataclass
@@ -383,15 +391,11 @@ class SimpleCPUOffloadScheduler:
                 num_computed_tokens % spec.attention_chunk_size
             ):
                 return 0
-        remaining = request.block_hashes[
-            num_computed_tokens // self.hash_block_size:
-        ]
+        remaining = request.block_hashes[num_computed_tokens // self.hash_block_size :]
         limit = request.num_tokens - 1 - num_computed_tokens
         if not remaining or limit <= 0:
             return 0
-        _, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(
-            remaining, limit
-        )
+        _, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(remaining, limit)
         return hit_length
 
     def get_num_new_matched_tokens(
@@ -606,9 +610,12 @@ class SimpleCPUOffloadScheduler:
         store_gpu, store_cpu, store_req_ids, store_meta = self.prepare_store_specs(
             scheduler_output
         )
+        store_hashes = self._snapshot_store_hashes(store_gpu)
         for transfer in self._pending_finished_stores:
             store_gpu.extend(transfer.gpu_block_ids)
             store_cpu.extend(transfer.cpu_block_ids)
+            assert transfer.store_hashes is not None
+            store_hashes.extend(transfer.store_hashes)
             if store_meta is not None:
                 assert transfer.block_meta is not None
                 store_meta.extend(transfer.block_meta)
@@ -618,7 +625,7 @@ class SimpleCPUOffloadScheduler:
             store_event = self._store_event_counter
             self._store_event_counter += 1
             self._store_event_to_blocks[store_event] = TransferMeta(
-                store_gpu, store_cpu, store_meta
+                store_gpu, store_cpu, store_meta, store_hashes
             )
             if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
@@ -1140,9 +1147,10 @@ class SimpleCPUOffloadScheduler:
             transfer.gpu_block_ids,
             transfer.cpu_block_ids,
             transfer.block_meta,
+            store_hashes=transfer.store_hashes,
         )
         logger.debug(
-            "Store event %d completed: cached %d blocks to CPU",
+            "Store event %d completed: copied %d blocks to CPU",
             event_idx,
             len(transfer.cpu_block_ids),
         )
@@ -1157,31 +1165,53 @@ class SimpleCPUOffloadScheduler:
                 if state.finished and not state.store_events:
                     self._cleanup_store_request(req_id)
 
+    def _snapshot_store_hashes(self, block_ids: list[int]) -> list[StoreBlockSnapshot]:
+        pool = self._gpu_block_pool
+        assert pool is not None or not block_ids
+        if pool is None:
+            return []
+        return [
+            StoreBlockSnapshot(
+                pool.blocks[bid].block_hash,
+                pool.blocks[bid].block_hash_num_tokens,
+                frozenset(pool.cached_block_hashes_by_block.get(bid, ())),
+            )
+            for bid in block_ids
+        ]
+
     def _process_store_completion(
         self,
         gpu_block_ids: list[int],
         cpu_block_ids: list[int],
         block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None,
+        *,
+        store_hashes: list[StoreBlockSnapshot] | None,
     ) -> None:
         """Register copied blocks in the CPU prefix cache and release refs."""
         assert len(cpu_block_ids) == len(gpu_block_ids)
         assert block_meta is None or len(block_meta) == len(gpu_block_ids)
+        assert store_hashes is not None and len(store_hashes) == len(gpu_block_ids)
 
         cpu_blocks = [self.cpu_block_pool.blocks[bid] for bid in cpu_block_ids]
 
         assert self._gpu_block_pool is not None
+        current_hashes = self._snapshot_store_hashes(gpu_block_ids)
         for i, (gpu_block_id, cpu_block) in enumerate(zip(gpu_block_ids, cpu_blocks)):
-            gpu_block = self._gpu_block_pool.blocks[gpu_block_id]
-            primary_hash = gpu_block.block_hash
-            assert primary_hash is not None
+            snapshot = store_hashes[i]
+            primary_hash = snapshot.primary_hash
+            # Pinning prevents allocation reuse, but Mamba CoW can move or
+            # replace a live block's hashes before the copy is acknowledged.
+            if primary_hash is None or snapshot != current_hashes[i]:
+                logger.debug(
+                    "Discarding stale CPU store from GPU block %d", gpu_block_id
+                )
+                continue
             self.cpu_block_pool._insert_block_hash(
                 primary_hash,
                 cpu_block,
-                num_tokens=gpu_block.block_hash_num_tokens,
+                num_tokens=snapshot.num_tokens,
             )
-            secondary_hashes = self._gpu_block_pool.cached_block_hashes_by_block.get(
-                gpu_block_id, ()
-            )
+            secondary_hashes = snapshot.secondary_hashes
             for block_hash in secondary_hashes:
                 self.cpu_block_pool._insert_block_hash(
                     block_hash, cpu_block, num_tokens=None
@@ -1346,7 +1376,12 @@ class SimpleCPUOffloadScheduler:
             return
         cpu_blocks = self.cpu_block_pool.get_new_blocks(len(gpu_ids))
         self._pending_finished_stores.append(
-            TransferMeta(gpu_ids, [b.block_id for b in cpu_blocks], block_meta)
+            TransferMeta(
+                gpu_ids,
+                [b.block_id for b in cpu_blocks],
+                block_meta,
+                self._snapshot_store_hashes(gpu_ids),
+            )
         )
         self._in_flight_store_gpu_blocks.update(gpu_ids)
         gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
@@ -1445,9 +1480,7 @@ class SimpleCPUOffloadScheduler:
             block_hash = make_block_hash_with_group_id(
                 request.block_hashes[boundary_tokens // self.hash_block_size - 1], g
             )
-            if self.cpu_block_pool.cached_block_hash_to_block.get_one_block(
-                block_hash
-            ):
+            if self.cpu_block_pool.cached_block_hash_to_block.get_one_block(block_hash):
                 continue
             block_idx = boundary_tokens // g_block_size
             group_ids = block_ids[g] if g < len(block_ids) else []
@@ -1463,9 +1496,7 @@ class SimpleCPUOffloadScheduler:
                 continue
             if gpu_block.block_hash != block_hash and (
                 block_hash
-                not in gpu_pool.cached_block_hashes_by_block.get(
-                    gpu_block.block_id, ()
-                )
+                not in gpu_pool.cached_block_hashes_by_block.get(gpu_block.block_id, ())
             ):
                 continue
             sources.append(gpu_block.block_id)
