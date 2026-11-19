@@ -143,6 +143,37 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
     Ok(fps)
 }
 
+/// Convert one prepared feature into the preprocessed-media form accepted by
+/// [`from_proto`].
+pub(super) fn feature_to_proto(feature: MmFeatureSpec) -> Result<pb::MediaItem, Status> {
+    let kwargs = match feature.data {
+        Some(data) => Some(crate::mm_wire::encode_kwargs(&data).map_err(Status::internal)?),
+        None => None,
+    };
+    let is_embed = match &feature.mm_position.is_embed {
+        Some(mask) => crate::mm_wire::mask_to_bools(mask).map_err(Status::internal)?,
+        None => Vec::new(),
+    };
+    Ok(pb::MediaItem {
+        modality: match feature.modality {
+            MmModality::Image => pb::Modality::Image,
+            MmModality::Video => pb::Modality::Video,
+            MmModality::Audio => pb::Modality::Audio,
+        } as i32,
+        source: Some(pb::media_item::Source::Features(
+            pb::PreprocessedMediaFeatures {
+                kwargs,
+                identifier: feature.identifier,
+                offset: feature.mm_position.offset as u64,
+                length: feature.mm_position.length as u64,
+                mm_hash: feature.mm_hash,
+                is_embed,
+            },
+        )),
+        ..Default::default()
+    })
+}
+
 /// Reject inline kwargs totalling more than one gRPC request may carry.
 pub(super) fn check_inline_kwargs_size(encoded_bytes: usize) -> Result<(), Status> {
     if encoded_bytes > MAX_INLINE_MM_BYTES {
