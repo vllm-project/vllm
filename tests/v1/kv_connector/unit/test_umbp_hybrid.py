@@ -972,7 +972,7 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
 )
 @pytest.mark.parametrize("request_state", ["running", "finished"])
 def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
-    """A boundary inside an attention block restores byte for byte.
+    """A boundary restores target, state, and draft SWA bytes exactly.
 
     Core hands it off while the request runs, or keeps it as the finished tail.
     """
@@ -985,6 +985,13 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
             )
         )
     config = _hybrid_kv_cache_config()
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            _sliding_spec(uniform_spec(config.kv_cache_groups[0]), 32),
+            is_eagle_group=True,
+        )
+    )
     groups = config.kv_cache_groups
     config = replace(
         config,
@@ -1040,11 +1047,11 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
         num_computed_tokens=12,
         block_hashes=[b"a", b"b", b"c"],
     )
-    source_ids = ([1], [2])
+    source_ids = tuple([block_id] for block_id in range(1, len(groups) + 1))
     scheduler.update_state_after_alloc(
         request, SimpleNamespace(get_block_ids=lambda group_ids: source_ids), 0
     )
-    sources = [pool.blocks[1], pool.blocks[2]]
+    sources = [pool.blocks[block_ids[0]] for block_ids in source_ids]
     if request_state == "finished":
         pool.touch(sources)
         assert not scheduler.register_finished_partial_tail(
@@ -1065,7 +1072,7 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
         )
     try:
         metadata = scheduler.build_connector_meta(output)
-        assert len(metadata.store_plans) == 2
+        assert len(metadata.store_plans) == len(groups)
         worker.enqueue_stores(metadata)
         worker.wait_for_save()
         deadline = time.monotonic() + 10
@@ -1078,14 +1085,19 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
                 )
             )
             time.sleep(0.001)
-        assert [block.ref_cnt for block in sources] == [0, 0]
+        assert [block.ref_cnt for block in sources] == [0] * len(groups)
         for cache in caches.values():
             cache.zero_()
 
         request.request_id = "replay"
         assert scheduler.get_num_new_matched_tokens(request, 0) == (12, True)
+        destination_ids = tuple(
+            [block_id] for block_id in range(len(groups) + 1, 2 * len(groups) + 1)
+        )
         scheduler.update_state_after_alloc(
-            request, SimpleNamespace(get_block_ids=lambda group_ids: ([3], [4])), 12
+            request,
+            SimpleNamespace(get_block_ids=lambda group_ids: destination_ids),
+            12,
         )
         worker.start_load_kv(
             None, scheduler.build_connector_meta(make_scheduler_output())
@@ -1096,7 +1108,11 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
             time.sleep(0.001)
         assert finished == (None, {"replay"})
         assert worker.get_failed_recving() == set()
-        for block_id, (name, cache) in enumerate(caches.items(), 3):
+        for block_id, (name, cache) in zip(
+            range(len(groups) + 1, 2 * len(groups) + 1),
+            caches.items(),
+            strict=True,
+        ):
             expected = torch.zeros_like(cache)
             expected[block_id] = pages[name]
             assert torch.equal(cache, expected), name
