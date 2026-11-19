@@ -114,6 +114,11 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         options = SoloSpecOptions.model_validate(self.spec_config.speculator_options)
         return load_options(options, _adapter_dir(options.adapter_path))
 
+    @property
+    def replayssm_draft_state_blocks(self) -> int:
+        # The draft pass reads the committed SSM state from one more slot.
+        return 1
+
     def routes_moe_in_draft(self, router: "FusedMoERouter") -> bool:
         options = self.options
         if options.moe_routing != "shared" and options.moe_top_k is None:

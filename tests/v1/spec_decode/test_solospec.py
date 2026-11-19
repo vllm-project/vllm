@@ -708,3 +708,91 @@ def test_shared_routing_kernel_matches_torch(
     assert (ids[-block_len:] == -1).all() and not weights[-block_len:].any()
     assert (ids[:, top_k:] == -1).all() and not weights[:, top_k:].any()
     torch.testing.assert_close(weights, expected_weights)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_replay_draft_state_writes_the_committed_state_to_the_second_slot():
+    pytest.importorskip("flashinfer.mamba.replayssm_materialize")
+    from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+    from vllm.v1.worker.gpu.spec_decode.solospec.replay import ReplayDraftState
+
+    torch.manual_seed(0)
+    slots, heads, dim, dstate, groups, ring, buffer_len = 6, 8, 64, 128, 2, 28, 16
+    live, second, start, committed = 2, 4, 25, 5  # The ring wraps around.
+
+    def mixer(name):
+        # The ReplaySSM page: conv, ssm, x ring, B ring, dt ring and the ring
+        # trackers (ring_start, num_committed), which every layer holds.
+        trackers = torch.zeros(slots, 2, dtype=torch.int32, device="cuda")
+        trackers[live] = torch.tensor([start, committed], dtype=torch.int32)
+        return SimpleNamespace(
+            prefix=name,
+            kv_cache=[
+                torch.zeros(slots, 1, device="cuda"),
+                torch.randn(slots, heads, dim, dstate, device="cuda"),
+                torch.randn(slots, heads, ring, dim, device="cuda").bfloat16(),
+                torch.randn(slots, groups, ring, dstate, device="cuda").bfloat16(),
+                torch.rand(slots, heads, ring, device="cuda") * 0.1,
+                trackers,
+            ],
+            A=-torch.rand(heads, device="cuda"),
+            mamba_config=SimpleNamespace(enable_stochastic_rounding=False),
+            replayssm_buffer_len=buffer_len,
+            _replayssm_ring_start=trackers[:, 0],
+            _replayssm_prev_num_accepted=trackers[:, 1],
+        )
+
+    mixers = [mixer(f"layer{i}") for i in range(2)]
+    metadata = BaseMambaAttentionMetadata.__new__(BaseMambaAttentionMetadata)
+    # The second row is padding.
+    metadata.state_indices_tensor_d = torch.tensor(
+        [[live, second], [NULL_BLOCK_ID, NULL_BLOCK_ID]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    num_cols = 12
+    replay = ReplayDraftState([mixers], max_num_reqs=4, num_cols=num_cols)
+    before = [[t.clone() for t in m.kv_cache] for m in mixers]
+
+    read_slots = replay.prepare({m.prefix: metadata for m in mixers})
+
+    assert torch.equal(
+        read_slots[id(metadata)][0],
+        torch.full_like(read_slots[id(metadata)][0], second),
+    )
+    for m, cache in zip(mixers, before):
+        _, state, x_cache, B_cache, dt_cache, _ = cache
+        expected = state[live].clone()
+        for step in range(committed):
+            row = (start + step) % ring
+            dt = dt_cache[live, :, row]
+            x = x_cache[live, :, row].float()
+            B = B_cache[live, :, row].float().repeat_interleave(heads // groups, 0)
+            decay = torch.exp(dt * m.A)[:, None, None]
+            update = dt[:, None, None] * x[:, :, None] * B[:, None]
+            expected = expected * decay + update
+        # FlashInfer replays the ring with BF16 MMA operands.
+        torch.testing.assert_close(
+            m.kv_cache[1][second], expected, atol=1e-2, rtol=1e-2
+        )
+        # Every other slot, the rings and the trackers stay as they were.
+        for i, (old, new) in enumerate(zip(cache, m.kv_cache)):
+            others = [s for s in range(slots) if i != 1 or s != second]
+            assert torch.equal(old[others], new[others])
+
+
+def test_replay_draft_state_refuses_layers_of_another_geometry():
+    """One launch fills the slots of all layers with the geometry of the
+    first one, so a layer with another SSM state size is refused."""
+    from vllm.v1.worker.gpu.spec_decode.solospec.replay import ReplayDraftState
+
+    def mixer(heads):
+        return SimpleNamespace(
+            kv_cache=[torch.zeros(4, 1), torch.zeros(4, heads, 64, 128)],
+            A=torch.zeros(heads),
+            replayssm_buffer_len=16,
+        )
+
+    with pytest.raises(ValueError, match="geometry"):
+        ReplayDraftState([[mixer(8)], [mixer(16)]], max_num_reqs=4, num_cols=12)

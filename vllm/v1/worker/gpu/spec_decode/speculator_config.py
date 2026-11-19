@@ -140,6 +140,12 @@ class SpeculatorConfig:
         """Whether the target must also output intermediate hidden states."""
         return False
 
+    @property
+    def replayssm_draft_state_blocks(self) -> int:
+        """Mamba state blocks that each request reserves for the draft pass
+        when the target runs ReplaySSM, which itself reserves none."""
+        return 0
+
     def routes_moe_in_draft(self, router: "FusedMoERouter") -> bool:
         """Whether the speculator selects the experts of a target MoE layer
         with this router itself, in its draft pass. Such a layer then uses an

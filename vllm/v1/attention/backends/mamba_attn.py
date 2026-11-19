@@ -92,6 +92,13 @@ class BaseMambaAttentionMetadata:
     # Where decode rows store their state: in place when None. A pass that
     # points every row at the null block reads the state and stores nothing.
     dst_state_indices_tensor_d: torch.Tensor | None = None
+    # Where decode rows read their SSM state in a read-only pass
+    # (dst_state_indices_tensor_d set), in place of state_indices_tensor_d:
+    # same layout and same column, num_accepted_tokens - 1. Every column of a
+    # row holds one slot that already has the committed state, for example a
+    # state materialized from the ReplaySSM ring. The convolution state still
+    # comes from state_indices_tensor_d.
+    src_state_indices_tensor_d: torch.Tensor | None = None
 
 
 class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
@@ -648,14 +655,19 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         ):
             padded_bs = metadata.num_reqs
             assert state_indices_tensor_d is not None
+            # One column fills every column of the staging buffer. ReplaySSM with
+            # a drafter's second slot (num_speculative_blocks = 1) has two.
+            num_cols = state_indices_tensor_d.shape[1]
+            if num_cols == 1:
+                num_cols = self.state_indices_tensor_d.shape[1]
             if (
                 self.state_indices_tensor_d.data_ptr()
                 != state_indices_tensor_d.data_ptr()
             ):
-                self.state_indices_tensor_d[: metadata.num_decodes].copy_(
+                self.state_indices_tensor_d[: metadata.num_decodes, :num_cols].copy_(
                     state_indices_tensor_d, non_blocking=True
                 )
-            state_indices_tensor_d = self.state_indices_tensor_d[:padded_bs]
+            state_indices_tensor_d = self.state_indices_tensor_d[:padded_bs, :num_cols]
             state_indices_tensor_d[metadata.num_decodes :] = NULL_BLOCK_ID
 
             if self.use_spec_decode and num_accepted_tokens is not None:

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -17,6 +17,7 @@ from vllm.logger import init_logger
 from vllm.lora.utils import get_adapter_absolute_path
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -41,6 +42,7 @@ from vllm.v1.worker.gpu.spec_decode.solospec.cudagraph import (
     SoloSpecCudaGraphManager,
 )
 from vllm.v1.worker.gpu.spec_decode.solospec.draft_pass import mark_draft_pass
+from vllm.v1.worker.gpu.spec_decode.solospec.replay import ReplayDraftState
 from vllm.v1.worker.gpu.spec_decode.solospec.routing import DraftRouting
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import AttentionGroup
@@ -56,8 +58,11 @@ def unsupported_reason(vllm_config: VllmConfig) -> str | None:
     assert speculative_config is not None
     if vllm_config.lora_config is not None:
         return "request LoRA adapters change the target the draft adapter is for"
-    if cache_config.use_replayssm:
-        return "ReplaySSM stores recurrent state during the forward pass"
+    if cache_config.use_replayssm and not vllm_config.use_flashinfer_replayssm:
+        return (
+            "the Triton ReplaySSM path has no materialization of the committed "
+            "state, which the draft pass reads; use --mamba-backend flashinfer"
+        )
     if vllm_config.model_config.is_hybrid and cache_config.enable_prefix_caching:
         return (
             "prefix caching places recurrent state by sequence length, which the "
@@ -193,6 +198,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         self.pass_draft_counts = False
         # Whether the draft graph has run at its full size (see _dummy_draft).
         self._ran_full_size = False
+        self.replay_state: ReplayDraftState | None = None
         self.cudagraph_manager: SoloSpecCudaGraphManager | None = None
 
     def load_draft_model(
@@ -290,6 +296,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             remove_bytecode_hooks(draft_forward)
         self.adapter = None
         self.draft_routing = None
+        self.replay_state = None
         super().shutdown()
 
     @property
@@ -395,6 +402,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         self.sample_idx_mapping.fill_(-1)
         if not self._ran_full_size:
             self._dummy_draft()
+        self._init_replay_state()
         assert self.cudagraph_manager is not None
         self.cudagraph_manager.capture_draft(
             self._generate_draft,
@@ -488,15 +496,46 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
 
+    def _init_replay_state(self) -> None:
+        """With ReplaySSM, what gives the draft pass the committed SSM state.
+        It needs the KV caches, so it is built at the first draft pass or
+        before the capture of the draft graph. The read-only check of the
+        recurrent backends (set_attn) leaves Mamba-2 layers only."""
+        if (
+            self.replay_state is not None
+            or not self.has_recurrent_layers
+            or not self.vllm_config.cache_config.use_replayssm
+        ):
+            return
+        layers = get_layers_from_vllm_config(
+            self.vllm_config,
+            AttentionLayerBase,  # type: ignore[type-abstract]
+        )
+        groups = [
+            [cast(MambaMixer2, layers[name]) for name in group.layer_names]
+            for group in self.kv_cache_config.kv_cache_groups
+            if any(isinstance(s, MambaSpec) for s in group.distinct_specs)
+        ]
+        self.replay_state = ReplayDraftState(
+            groups, self.max_num_reqs, self.num_query_per_req
+        )
+
     def _with_read_only_state(self, attn_metadata: dict[str, Any]) -> dict[str, Any]:
         """The same metadata, with the recurrent layers reading the committed
         state and storing nothing, as their backends make it."""
+        # With ReplaySSM the committed SSM state is a checkpoint plus a ring;
+        # the draft's SSM reads a second slot that holds it.
+        read_slots: dict[int, torch.Tensor] = {}
+        self._init_replay_state()
+        if self.replay_state is not None:
+            read_slots = self.replay_state.prepare(attn_metadata)
         read_only = dict(attn_metadata)
         for group in self.recurrent_groups:
             builder = group.get_metadata_builder()
             # The layers of a group share one metadata object.
+            metadata = attn_metadata[group.layer_names[0]]
             metadata = builder.read_only_metadata(  # type: ignore[attr-defined]
-                attn_metadata[group.layer_names[0]]
+                metadata, read_slots.get(id(metadata))
             )
             for name in group.layer_names:
                 read_only[name] = metadata

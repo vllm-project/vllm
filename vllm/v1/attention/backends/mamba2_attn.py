@@ -237,12 +237,16 @@ class Mamba2AttentionMetadataBuilder(
         )
 
     def read_only_metadata(
-        self, metadata: Mamba2AttentionMetadata
+        self,
+        metadata: Mamba2AttentionMetadata,
+        src_state_indices: torch.Tensor | None = None,
     ) -> Mamba2AttentionMetadata:
         """The same decode rows, reading the committed state and storing none:
         every row stores to the null block. A drafter that runs the target's
         own layers over a draft block uses this, so that the next verification
-        starts from the state that the draft started from."""
+        starts from the state that the draft started from.
+        `src_state_indices`: the slots that the scan reads instead (see
+        `BaseMambaAttentionMetadata.src_state_indices_tensor_d`)."""
         assert metadata.num_prefills == 0, "a read-only pass has decode rows only"
         indices = metadata.state_indices_tensor_d
         assert indices is not None
@@ -260,6 +264,7 @@ class Mamba2AttentionMetadataBuilder(
         return replace(
             metadata,
             dst_state_indices_tensor_d=self._null_state_indices_d[: indices.shape[0]],
+            src_state_indices_tensor_d=src_state_indices,
         )
 
     def update_block_table(

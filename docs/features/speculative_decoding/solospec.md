@@ -114,6 +114,15 @@ pass without storing state. These layers can:
   pass they run their Triton kernels and not the fused CUDA decode kernel,
   which always stores state.
 
+With FlashInfer ReplaySSM (`--use-replayssm --mamba-backend flashinfer`), a
+Mamba2 layer holds its committed state as a checkpoint plus a ring of the
+inputs accepted since, and each verification pass appends to the ring. The
+draft pass must not, so with SoloSpec each request gets one more SSM state
+slot. Before each draft pass, one FlashInfer launch writes the committed state
+of every Mamba2 layer into that slot, and the draft pass reads it there. The
+checkpoint, the ring and its trackers stay as they are. The extra slot costs
+one SSM state for each request and layer.
+
 The draft pass is a forward of the target model, so it always runs in a full
 CUDA graph. SoloSpec refuses to start when CUDA graphs are on and the decode
 mode is not `FULL`, or when the attention backend cannot capture the draft
@@ -133,9 +142,11 @@ its model folder, selected per target type; Nemotron-H has one
 
 It also refuses to start with:
 
-- ReplaySSM (`--use-replayssm`), or prefix caching on a hybrid target (use
-  `--no-enable-prefix-caching`): both store recurrent state by position during
-  the forward pass, and the draft block must leave the committed state as it is.
+- Prefix caching on a hybrid target (use `--no-enable-prefix-caching`): it
+  stores recurrent state by position during the forward pass, and the draft
+  block must leave the committed state as it is.
+- ReplaySSM on the Triton Mamba backend, which has no kernel that writes the
+  committed state to another slot, or ReplaySSM with gated delta net layers.
 - Request LoRA adapters (`--enable-lora`): the draft adapter is trained for the
   unchanged target.
 - Tensor, pipeline, data or decode-context parallelism: the adapter is applied

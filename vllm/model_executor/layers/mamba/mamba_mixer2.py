@@ -838,6 +838,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             state_indices_tensor_p = attn_metadata.state_indices_tensor_p
             state_indices_tensor_d = attn_metadata.state_indices_tensor_d
             dst_state_indices_tensor_d = attn_metadata.dst_state_indices_tensor_d
+            src_state_indices_tensor_d = attn_metadata.src_state_indices_tensor_d
             replayssm_state_indices_d = attn_metadata.replayssm_state_indices_d
             num_accepted_tokens = attn_metadata.num_accepted_tokens
             query_start_loc_d = attn_metadata.query_start_loc_d
@@ -1051,7 +1052,10 @@ class MambaMixer2(MambaBase, PluggableLayer):
             preallocated_ssm_out_d = preallocated_ssm_out_d.view(
                 num_decode_tokens, -1, self.head_dim
             )
-            if self.use_replayssm:
+            # A read-only pass (dst_state_indices_tensor_d set) stores nothing,
+            # so it cannot run ReplaySSM, which appends to the ring; it reads
+            # a slot that already holds the committed state.
+            if self.use_replayssm and dst_state_indices_tensor_d is None:
                 assert self.replayssm_buffer_len is not None
                 if self.use_replayssm_trackers:
                     # Both kernels replay a window of ring_len - (1 + num_spec).
@@ -1199,7 +1203,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     D_d,
                     dt_bias,
                     dt_softplus=True,
-                    state_batch_indices=state_indices_tensor_d,
+                    state_batch_indices=(
+                        state_indices_tensor_d
+                        if src_state_indices_tensor_d is None
+                        else src_state_indices_tensor_d
+                    ),
                     dst_state_batch_indices=(
                         state_indices_tensor_d
                         if dst_state_indices_tensor_d is None

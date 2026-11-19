@@ -271,8 +271,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.num_spec = 0
         self.use_spec_decode: bool = self.num_spec > 0
         # The Triton decode kernels can skip their stores (see
-        # read_only_metadata); the CPU and XPU kernels always store.
-        self.supports_read_only_pass = current_platform.is_cuda_alike()
+        # read_only_metadata); the CPU and XPU kernels always store. With
+        # ReplaySSM a read-only pass needs the committed state in a slot of its
+        # own, which only Mamba2 layers have.
+        self.supports_read_only_pass = (
+            current_platform.is_cuda_alike()
+            and not vllm_config.cache_config.use_replayssm
+        )
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
 
         self.use_full_cuda_graph: bool = (
@@ -435,7 +440,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
     read_only_pass_needs_draft_counts: bool = True
 
     def read_only_metadata(
-        self, metadata: GDNAttentionMetadata
+        self,
+        metadata: GDNAttentionMetadata,
+        src_state_indices: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
         """The same speculative rows, reading the committed state and storing
         none. A drafter that runs the target's own layers over a draft block
@@ -444,6 +451,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         assert metadata.num_prefills == 0 and metadata.num_decodes == 0, (
             "a read-only pass has speculative decode rows only"
         )
+        assert src_state_indices is None, "GDN layers read their own slots"
         return replace(metadata, update_state=False)
 
     def build(  # type: ignore[override]
