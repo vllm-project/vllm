@@ -34,7 +34,7 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
         get_state_dtype=lambda: (torch.float32,),
         mamba_type=MambaAttentionBackendEnum.MAMBA2,
         is_kv_cache_tp_replicated=False,
-        use_flashinfer_replayssm=False,
+        ssu_kernel=None,
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(

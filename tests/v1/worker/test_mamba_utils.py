@@ -14,6 +14,9 @@ from tests.v1.core.utils import new_kv_cache_group
 from tests.v1.worker.test_utils import _TestReplaySSMMixer
 from vllm.config import CacheConfig
 from vllm.config.mamba import MambaConfig
+from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_base import (
+    MambaReplaySSMLayerState,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncsByType,
@@ -389,7 +392,7 @@ def _make_mock_attention(
     conv_state: torch.Tensor, temporal_state: torch.Tensor
 ) -> MagicMock:
     """Create a mock attention object with kv_cache."""
-    attention = MagicMock(use_flashinfer_replayssm=False)
+    attention = MagicMock()
     attention.kv_cache = [conv_state, temporal_state]
     return attention
 
@@ -598,7 +601,6 @@ def test_replayssm_rejects_incompatible_ring_geometry_before_materialization():
     for mixer in mixers:
         mixer.bind_kv_cache(torch.zeros((3, 1, 1, 128), dtype=torch.int8))
         mixer.A = -torch.ones(1)
-        mixer.replayssm_buffer_len = 16
 
     with pytest.raises(AssertionError, match="equal materialization geometry"):
         ReplaySSMModelContext.create(
@@ -704,7 +706,6 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
     forward_context = {}
     for name in layer_names:
         mixer = PackedReplaySSMMixer()
-        mixer.replayssm_buffer_len = 16
         mixer.A = -torch.ones(1, device=device)
         forward_context[name] = mixer
     bind_kv_cache_to_layers(pages, forward_context)
@@ -833,13 +834,13 @@ def test_mamba_groups_support_different_state_specs():
     forward_context = {}
     gdn_spec_layer_names = ["gdn.0", "gdn.1"]
     for layer_name in gdn_spec_layer_names:
-        attention = MagicMock(use_flashinfer_replayssm=False)
+        attention = MagicMock()
         attention.kv_cache = (
             torch.empty(8, 4, 4, dtype=torch.float16),
             torch.empty(8, 2, 4, 4, dtype=torch.float32),
         )
         forward_context[layer_name] = attention
-    ple_attention = MagicMock(use_flashinfer_replayssm=False)
+    ple_attention = MagicMock()
     ple_attention.kv_cache = (torch.empty(8, 12, 8, dtype=torch.float16),)
     forward_context["ple.0"] = ple_attention
     assert gdn_spec_layer_names == kv_cache_config.kv_cache_groups[0].layer_names
@@ -911,21 +912,18 @@ def test_mamba_groups_support_mixed_specs_in_uniform_group():
 
     forward_context = {
         "gdn.0": MagicMock(
-            use_flashinfer_replayssm=False,
             kv_cache=(
                 torch.empty(8, 4, 4, dtype=torch.float16),
                 torch.empty(8, 2, 4, 4, dtype=torch.float32),
             ),
         ),
         "gdn.1": MagicMock(
-            use_flashinfer_replayssm=False,
             kv_cache=(
                 torch.empty(8, 4, 4, dtype=torch.float16),
                 torch.empty(8, 2, 4, 4, dtype=torch.float32),
             ),
         ),
         "ple.0": MagicMock(
-            use_flashinfer_replayssm=False,
             kv_cache=(torch.empty(8, 12, 8, dtype=torch.float16),),
         ),
     }
@@ -1014,9 +1012,8 @@ def test_replayssm_resumed_prefill_resets_history_before_decode(
     mixer = SimpleNamespace(
         kv_cache=[torch.empty(3, 1, device=device), *cache],
         A=-torch.ones(heads, device=device),
-        use_flashinfer_replayssm=False,
-        prefix="mixer",
-        replayssm_buffer_len=16,
+        ssu_kernel=None,
+        ssu_state=MambaReplaySSMLayerState(buffer_len=16, num_spec=0),
         mamba_config=MambaConfig(),
         cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
     )
@@ -1079,7 +1076,7 @@ def test_gpu_context_ignores_auxiliary_cache_tensors() -> None:
     temporal_state = torch.empty(
         config.num_blocks, config.temporal_state_dim, dtype=config.dtype
     )
-    attention = MagicMock(use_flashinfer_replayssm=False)
+    attention = MagicMock()
     attention.kv_cache = [
         conv_state,
         temporal_state,

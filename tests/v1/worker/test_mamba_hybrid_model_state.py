@@ -19,6 +19,7 @@ from tests.v1.attention.utils import (
     create_vllm_config,
     register_mamba_layers,
 )
+from tests.v1.worker.test_utils import _TestReplaySSMMixer
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
@@ -144,6 +145,7 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
     state.prefix_caching = True
     state._use_replayssm_trackers = False
     state.recoverssm = None
+    state._step_lifecycles = []
     state._mamba_ctx = ctx
     state.num_accepted_tokens_gpu = torch.tensor(
         [2, 1, 1, 1], dtype=torch.int32, device="cuda"
@@ -272,6 +274,7 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
     state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
+    state._step_lifecycles = []
 
     positions = torch.tensor([1536], dtype=torch.int64)
     input_batch = SimpleNamespace(
@@ -341,6 +344,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     state._use_replayssm_trackers = False
     state.recoverssm = None
     state._mamba_num_accepted_tokens_batch = None
+    state._step_lifecycles = []
     state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32)
 
     # A verify decode, a padded prompt tail (128 of 129 prompt tokens already
@@ -407,6 +411,7 @@ def _mamba_hybrid_state(num_speculative_tokens: int) -> MambaHybridModelState:
     state._use_replayssm_trackers = False
     state.recoverssm = None
     state._mamba_num_accepted_tokens_batch = None
+    state._step_lifecycles = []
     # A request that accepted 3 drafts (plus the bonus token) on the previous
     # step; the others have never had a draft accepted.
     state.num_accepted_tokens_gpu = torch.tensor([4, 1, 1], dtype=torch.int32)
@@ -491,8 +496,8 @@ def test_replayssm_uses_built_mamba_decode_split(
     state_config.speculative_config = config.speculative_config
     state_config.cache_config.use_replayssm = True
     state_config.cache_config.enable_prefix_caching = False
-    state_config.mamba_config.backend = MambaBackendEnum.FLASHINFER
-    state = MambaHybridModelState(state_config, torch.nn.Module(), None, DEVICE)
+    model = torch.nn.Sequential(_TestReplaySSMMixer(MambaBackendEnum.FLASHINFER))
+    state = MambaHybridModelState(state_config, model, None, DEVICE)
     # The groups use these backend types without instantiating them.
     groups = [
         AttentionGroup(

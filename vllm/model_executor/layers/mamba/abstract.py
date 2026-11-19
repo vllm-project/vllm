@@ -3,6 +3,7 @@
 from abc import abstractmethod
 from collections.abc import Iterable
 from math import lcm, prod
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -15,6 +16,14 @@ from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.linear_attention.lifecycle import (
+        StepLifecycleOwner,
+    )
+    from vllm.model_executor.layers.linear_attention.mamba2.decode.base import (
+        MambaSSUKernel,
+    )
+
 
 class MambaBase(AttentionLayerBase):
     """Base class for Mamba-like layers which support the v1 engine.
@@ -25,10 +34,16 @@ class MambaBase(AttentionLayerBase):
     # in the shape specified by `self.get_state_shape`.
     kv_cache: tuple[torch.Tensor, ...]
     supports_dcp: bool = False
-    use_replayssm: bool = False
-    use_flashinfer_replayssm: bool = False
-    use_replayssm_trackers: bool = False
     requires_grid_checkpoint_alignment: bool = False
+    # The kernels the layer selected, which its metadata builder prepares
+    # inputs for; None for those it doesn't run.
+    ssu_kernel: "type[MambaSSUKernel] | None" = None
+
+    @property
+    def step_lifecycle_owner(self) -> "type[StepLifecycleOwner] | None":
+        """What builds this layer's per-step work outside the forward
+        (`make_step_lifecycle`): its decode kernel, if it selected one."""
+        return self.ssu_kernel
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """Unpack a raw `[B, 1, 1, C]` int8 page view into per-state views.
@@ -52,17 +67,6 @@ class MambaBase(AttentionLayerBase):
     def register_warmups(self) -> None:
         """Register the JIT warmups of the kernels this layer selected. Runs once
         its KV cache is bound, so they compile for the cache's strides."""
-
-    # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
-    # the last page state, after the conv and SSM states and the three rings. These
-    # are page-strided views, and every layer's page holds its own copy.
-    @property
-    def _replayssm_ring_start(self) -> torch.Tensor:
-        return self.kv_cache[-1][:, 0]
-
-    @property
-    def _replayssm_prev_num_accepted(self) -> torch.Tensor:
-        return self.kv_cache[-1][:, 1]
 
     @abstractmethod
     def get_state_shape(self) -> Iterable[tuple[int, ...]]:
@@ -103,9 +107,9 @@ class MambaBase(AttentionLayerBase):
             dtypes=self.get_state_dtype(),
             block_size=mamba_block_size,
             page_size_padded=page_size_padded,
-            # FlashInfer ReplaySSM reads states with 16-byte copies; keep every
-            # block's page 16-byte aligned in block-outer layouts too.
-            block_stride_alignment=16 if self.use_flashinfer_replayssm else None,
+            block_stride_alignment=(
+                self.ssu_kernel.block_stride_alignment if self.ssu_kernel else None
+            ),
             mamba_type=self.mamba_type,
             tp_replicated=self.is_kv_cache_tp_replicated,
         )
