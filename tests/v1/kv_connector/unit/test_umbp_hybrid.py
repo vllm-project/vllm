@@ -764,6 +764,48 @@ def test_scheduler_stores_exact_hybrid_boundary_state():
     assert plan.key == scheduler.codec.key(b"a", 1)
 
 
+def test_scheduler_stores_draft_sliding_page_at_hybrid_boundary():
+    config = _hybrid_kv_cache_config()
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            _sliding_spec(uniform_spec(config.kv_cache_groups[0]), 32),
+            is_eagle_group=True,
+        )
+    )
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "load_async": False}),
+        config,
+        _SchedulerHandle([]),
+        BlockIdentityCodec(UMBPNamespace("hybrid-draft")),
+    )
+    block_ids = ([1], [8], [10])
+    request = make_request(
+        "hybrid-draft",
+        block_ids=block_ids,
+        num_computed_tokens=12,
+    )
+    scheduler.update_state_after_alloc(
+        request,
+        SimpleNamespace(get_block_ids=lambda group_ids: block_ids),
+        0,
+    )
+    metadata = scheduler.build_connector_meta(
+        make_scheduler_output(
+            block_state=SimpleNamespace(
+                boundary_state_offloads={"hybrid-draft": [(1, 8, 12)]}
+            ),
+        )
+    )
+
+    assert {(plan.group_id, plan.block_id) for plan in metadata.store_plans} == {
+        (0, 1),
+        (1, 8),
+        (2, 10),
+    }
+    assert all(plan.key.endswith(b"c".hex()) for plan in metadata.store_plans)
+
+
 @pytest.mark.parametrize("local_tokens", [0, 16])
 def test_scheduler_partial_prefix_loads_full_page_at_absolute_index(
     local_tokens, monkeypatch

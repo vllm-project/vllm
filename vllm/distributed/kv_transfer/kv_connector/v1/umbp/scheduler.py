@@ -39,6 +39,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -1346,7 +1347,10 @@ class UMBPStoreConnectorScheduler:
                 self.kv_cache_config.prefix_cacheable_group_ids, tracker.block_ids
             ):
                 group = self.kv_cache_config.kv_cache_groups[group_id]
-                if not issubclass(_group_manager_cls(group), FullAttentionManager):
+                if not issubclass(
+                    _group_manager_cls(group),
+                    (FullAttentionManager, SlidingWindowManager),
+                ):
                     continue
                 block_size = self.group_block_sizes[group_id]
                 for boundary in boundaries:
