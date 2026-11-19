@@ -2968,6 +2968,18 @@ def test_finished_eager_store_caches_fa_partial_tail_for_hybrid_hit() -> None:
         mm_features=None,
         block_hasher=producer._block_hasher,
     )
+    pool = sched.cpu_block_pool
+    free_before = pool.free_block_queue.get_all_free_blocks()
+    refs_before = [block.ref_cnt for block in pool.blocks]
+    pending_before = dict(sched._pending_cpu_hits)
+    local_before = dict(sched._pending_local_hits)
+    for _ in range(3):
+        assert sched.preview_num_matched_tokens(consumer, 0) == total_cached_tokens
+        assert sched.preview_num_matched_tokens(consumer, 1) == 0
+    assert pool.free_block_queue.get_all_free_blocks() == free_before
+    assert [block.ref_cnt for block in pool.blocks] == refs_before
+    assert sched._pending_cpu_hits == pending_before
+    assert sched._pending_local_hits == local_before
     hit_tokens, is_async = sched.get_num_new_matched_tokens(
         consumer, num_computed_tokens=0
     )
