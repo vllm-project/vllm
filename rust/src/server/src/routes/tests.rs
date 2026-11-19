@@ -6883,9 +6883,13 @@ async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
     let ec_transfer_params = json!({"do_remote_encode": false});
     rendered["ec_transfer_params"] = ec_transfer_params.clone();
     let placeholder = rendered["features"]["mm_placeholders"]["image"][0].clone();
+    // An EC consumer reports that it accepts features without encoder inputs.
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
 
-    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
         b"engine-generate-metadata-only-with-ec",
+        ready,
         |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
         move |request| {
             let features = request.mm_features.as_ref().expect("multimodal features");
