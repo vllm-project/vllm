@@ -38,6 +38,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheSpec,
+    KVCacheTensor,
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
@@ -68,7 +69,7 @@ def create_scheduler(
     long_prefill_token_threshold_adaptive: bool = False,
     disable_chunked_mm_input: bool = False,
     mm_encoder_only: bool = False,
-    use_kv_connector: None | bool | str | MockKVConfig = None,
+    use_kv_connector: None | bool | str | MockKVConfig | KVTransferConfig = None,
     kv_role: str = "kv_both",
     num_blocks: int = 10000,
     block_size: int = 16,
@@ -152,7 +153,9 @@ def create_scheduler(
         enable_prefix_caching=enable_prefix_caching,
     )
     kv_transfer_config = None
-    if isinstance(use_kv_connector, MockKVConfig):
+    if isinstance(use_kv_connector, KVTransferConfig):
+        kv_transfer_config = use_kv_connector
+    elif isinstance(use_kv_connector, MockKVConfig):
         kv_transfer_config = KVTransferConfig(
             kv_connector="MockKVConnector",
             kv_role=kv_role,
@@ -234,7 +237,14 @@ def create_scheduler(
         )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,  # A large number of blocks to hold all requests
-        kv_cache_tensors=[],
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=num_blocks * kv_cache_spec.page_size_bytes,
+                layers=["layer"],
+                layer_stride=num_blocks * kv_cache_spec.page_size_bytes,
+                block_stride=kv_cache_spec.page_size_bytes,
+            )
+        ],
         kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_cache_spec)],
     )
     cache_config.num_gpu_blocks = num_blocks

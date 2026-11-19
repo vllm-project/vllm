@@ -11,7 +11,7 @@ from dataclasses import replace
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
@@ -446,7 +446,12 @@ class KimiK3ROCmKDABackend(GDNAttentionBackend):
         return "KIMI_K3_KDA_ROCM"
 
     @staticmethod
-    def get_builder_cls() -> type[KimiK3ROCmKDAMetadataBuilder]:
+    def get_builder_cls() -> type[GDNAttentionMetadataBuilder]:
+        config = get_current_vllm_config_or_none()
+        if config is not None and config.cache_config.use_kda_recoverssm:
+            from .kda_recoverssm import KimiK3ROCmRecoverSSMMetadataBuilder
+
+            return KimiK3ROCmRecoverSSMMetadataBuilder
         return KimiK3ROCmKDAMetadataBuilder
 
     @classmethod
