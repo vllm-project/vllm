@@ -46,6 +46,14 @@ MARKOVTP = "VLLM_K31_BEAT_MARKOVTP"
 # A DFlash-family draft's context K norm, RoPE and cache writes as one launch
 # (``ctxkv``).
 CTXKV = "VLLM_K31_BEAT_CTXKV"
+# The vocab-parallel input embedding as a replicated lookup (no all-reduce).
+EMBEDREP = "VLLM_K31_BEAT_EMBEDREP"
+# AITER's (fused) all-reduce of a few 7168 rows as one low-latency launch.
+DRAFTAR = "VLLM_K31_BEAT_DRAFTAR"
+# The draft levers' AITER IPC all-gathers as one low-latency launch.
+LLAG = "VLLM_K31_BEAT_LLAG"
+# The drafter's fc + context K/V on a side stream during the target's sampling.
+SIDECTX = "VLLM_K31_BEAT_SIDECTX"
 
 LEVERS = (
     MARKOV,
@@ -59,6 +67,10 @@ LEVERS = (
     LOGITSAG,
     MARKOVTP,
     CTXKV,
+    EMBEDREP,
+    DRAFTAR,
+    LLAG,
+    SIDECTX,
 )
 
 _active = False
@@ -101,7 +113,9 @@ def install() -> None:
         return
     from vllm.models.kimi_k3.amd.specialized_decode.levers import (
         ctxkv,
+        draftio,
         dspark,
+        sidectx,
         mla,
         runner,
         tpgather,
@@ -112,6 +126,8 @@ def install() -> None:
     runner.install()
     tpgather.install()
     ctxkv.install()
+    draftio.install()
+    sidectx.install()
     _installed = True
 
 

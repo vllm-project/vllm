@@ -235,6 +235,10 @@ if TYPE_CHECKING:
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K31_BEAT_MARKOV: bool = True
+    VLLM_K31_BEAT_EMBEDREP: bool = True
+    VLLM_K31_BEAT_DRAFTAR: bool = False
+    VLLM_K31_BEAT_LLAG: bool = False
+    VLLM_K31_BEAT_SIDECTX: bool = True
     VLLM_K31_BEAT_DRAFTMETA: bool = True
     VLLM_K31_BEAT_K2SYNC: bool = True
     VLLM_K31_BEAT_EAGERPREP: bool = True
@@ -1844,6 +1848,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launch over the vocabulary instead of ~9 launches. Under
     # decode_backend=latency_specialized only.
     "VLLM_K31_BEAT_MARKOV": lambda: bool(int(os.getenv("VLLM_K31_BEAT_MARKOV", "1"))),
+    # Kimi-K3.1 on ROCm: the target's (and a sharing drafter's) vocab-parallel
+    # input embedding as a replicated table lookup (no all-reduce). Bit-exact.
+    # Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_EMBEDREP": lambda: bool(
+        int(os.getenv("VLLM_K31_BEAT_EMBEDREP", "1"))
+    ),
+    # (Default 0: slower than AITER's so far.) Kimi-K3.1 on ROCm, TP8: AITER's
+    # fused all-reduce + RMSNorm and custom
+    # all-reduce for at most 16 rows of 7168 (the DSpark drafter's, layer 0's)
+    # as one low-latency launch over peer memory (no barriers). AITER's
+    # numerics, bitwise. Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_DRAFTAR": lambda: bool(int(os.getenv("VLLM_K31_BEAT_DRAFTAR", "0"))),
+    # (Default 0: slower than AITER's so far.) Kimi-K3.1 on ROCm, TP: the AITER
+    # IPC last-dim all-gathers of the c1 draft
+    # levers (DRAFTFC, LOGITSAG, MARKOVTP) as one low-latency launch over peer
+    # memory for payloads of at most 128 Ki words a rank. Bitwise. Under
+    # decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_LLAG": lambda: bool(int(os.getenv("VLLM_K31_BEAT_LLAG", "0"))),
+    # Kimi-K3.1 DSpark on ROCm, c1: the drafter's context work (fc + context K/V)
+    # on a side stream, overlapped with the target's logits / sampling /
+    # rejection; the drafter's FULL graph waits for it. Same values read.
+    # Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_SIDECTX": lambda: bool(int(os.getenv("VLLM_K31_BEAT_SIDECTX", "1"))),
     # Kimi-K3.1 DSpark on ROCm: the target step skips the attention metadata of
     # groups that only hold drafter layers (the drafter builds its own), and a
     # single uniform-qo request's AITER MLA work plan comes from a closed-form

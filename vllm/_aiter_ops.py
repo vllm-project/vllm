@@ -1206,6 +1206,14 @@ def _rocm_aiter_fused_allreduce_rmsnorm_impl(
     epsilon: float,
     gemma_norm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.models.kimi_k3.amd.specialized_decode import levers
+
+    if levers.lever_on(levers.DRAFTAR):
+        from vllm.models.kimi_k3.amd.ops import ll_allreduce
+
+        ll = ll_allreduce.get()
+        if ll is not None and ll.eligible(input_, residual, weight, gemma_norm):
+            return ll(input_, residual, weight, epsilon)
     aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
     assert aiter_ar is not None, "aiter allreduce must be initialized"
     ca = aiter_ar.aiter_ca
