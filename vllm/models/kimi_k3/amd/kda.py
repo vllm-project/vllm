@@ -241,9 +241,30 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # into one kernel, which wants a width-major fp32 conv weight staged at
         # load time. Everything else keeps the [channel, width] layout.
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()
+        self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
+        if vllm_config.cache_config.use_replayssm and not self.use_recoverssm:
+            raise ValueError(
+                "Kimi-K3 supports --use-replayssm only with speculative decoding"
+            )
+        self.recoverssm_backend = "triton"
+        self.recoverssm_records = None
+        if self.use_recoverssm:
+            from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
+
+            self.recoverssm_records = KDARecoverSSMRecords.allocate(
+                vllm_config.scheduler_config.max_num_seqs,
+                self.local_num_heads,
+                self.num_spec + 1,
+                self.head_dim,
+                vllm_config.model_config.dtype,
+                self.conv1d.weight.device,
+            )
+            logger.info_once("ROCm K3 uses Triton RecoverSSM verify and commit.")
         # AITER's Gluon kernels currently require FP32 recurrent states.
-        self.use_aiter_decode = recurrent_state_dtype == torch.float32 and bool(
-            rocm_aiter_ops.is_kda_gluon_decode_available()
+        self.use_aiter_decode = (
+            not self.use_recoverssm
+            and recurrent_state_dtype == torch.float32
+            and bool(rocm_aiter_ops.is_kda_gluon_decode_available())
         )
         self.aiter_supports_strided_state = False
         if self.use_aiter_decode:
@@ -606,7 +627,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             spec_conv_indices = spec_state_indices_tensor[:, 0][: m.num_spec_decodes]
-            spec_max_query_len = spec_state_indices_tensor.size(-1)
+            spec_max_query_len = (
+                self.num_spec + 1
+                if self.use_recoverssm
+                else spec_state_indices_tensor.size(-1)
+            )
 
             # Sibling beta and, for full-rank gates, output-gate views remain
             # live, so write the convolution output separately.
@@ -647,22 +672,45 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 if m.num_prefills == 0 and m.num_decodes == 0
                 else None
             )
-            core_attn_out_spec, _ = fused_recurrent_kda(
-                q=q_spec,
-                k=k_spec,
-                v=v_spec,
-                raw_g=g1_spec,
-                raw_beta=beta_spec,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                lower_bound=self.gate_lower_bound,
-                initial_state=recurrent_state,
-                cu_seqlens=spec_cu_seqlens,
-                ssm_state_indices=spec_state_indices_tensor,
-                num_accepted_tokens=num_accepted_tokens,
-                uniform_sequence_length=uniform_sequence_length,
-                out=spec_out,
-            )
+            if self.use_recoverssm:
+                from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
+                    kda_recoverssm_verify,
+                )
+
+                assert self.recoverssm_records is not None
+                core_attn_out_spec = kda_recoverssm_verify(
+                    q=q_spec,
+                    k=k_spec,
+                    v=v_spec,
+                    raw_g=g1_spec,
+                    raw_beta=beta_spec,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    lower_bound=self.gate_lower_bound,
+                    checkpoint_state=recurrent_state,
+                    records=self.recoverssm_records,
+                    query_start_loc=spec_cu_seqlens,
+                    state_indices=spec_conv_indices,
+                    spec_query_len=self.num_spec + 1,
+                    out=spec_out,
+                )
+            else:
+                core_attn_out_spec, _ = fused_recurrent_kda(
+                    q=q_spec,
+                    k=k_spec,
+                    v=v_spec,
+                    raw_g=g1_spec,
+                    raw_beta=beta_spec,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    lower_bound=self.gate_lower_bound,
+                    initial_state=recurrent_state,
+                    cu_seqlens=spec_cu_seqlens,
+                    ssm_state_indices=spec_state_indices_tensor,
+                    num_accepted_tokens=num_accepted_tokens,
+                    uniform_sequence_length=uniform_sequence_length,
+                    out=spec_out,
+                )
 
         # ---------- non-spec path (prefill or plain decode) ----------
         core_attn_out_non_spec = None

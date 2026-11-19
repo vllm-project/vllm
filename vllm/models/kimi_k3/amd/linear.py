@@ -65,6 +65,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MixtureOfExperts,
     SupportsPP,
+    SupportsReplaySSM,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -1271,6 +1272,7 @@ class KimiLinearForCausalLM(
     MixtureOfExperts,
     IsHybrid,
     SpecializedDecodeMixin,
+    SupportsReplaySSM,
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # raises for an unsupported deployment before any weight is allocated

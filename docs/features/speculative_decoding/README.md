@@ -229,6 +229,24 @@ can occur due to following factors:
 
 For mitigation strategies, please refer to the FAQ entry *Can the output of a prompt vary across runs in vLLM?* in the [FAQs](../../usage/faq.md).
 
+## Experimental ROCm Kimi-K3 RecoverSSM
+
+For ROCm Kimi-K3 and Kimi-K3.1 with speculative decoding, `--use-replayssm`
+enables the existing KDA RecoverSSM verify/commit protocol. It is disabled by
+default. The verifier records compact per-token corrections instead of keeping
+a full recurrent-state slot for every speculative token, and commits only the
+accepted prefix after sampling. Convolution history remains in the ordinary
+KV page; the correction records are separate from the transferable KV state.
+
+Use Model Runner V2, pipeline parallelism 1, and `--mamba-backend triton`.
+Aligned prefix caching (`--mamba-cache-mode align`) and KV connectors retain
+their ordinary conv/SSM state format. On a disaggregated deployment the decode
+instance can opt in while the prefill instance keeps its default path.
+This ROCm implementation uses the portable Triton verifier instead of AITER's
+fused speculative kernel, so lower state residency does not by itself imply a
+throughput gain. End-to-end model accuracy and performance qualification remain
+necessary before production use.
+
 ## Known Feature Incompatibility
 
 1. Pipeline parallelism is not composable with speculative decoding as of `vllm<=0.15.0`
@@ -241,3 +259,17 @@ For mitigation strategies, please refer to the FAQ entry *Can the output of a pr
 - [What is Lookahead Scheduling in vLLM?](https://docs.google.com/document/d/1Z9TvqzzBPnh5WHcRwjvK2UEeFeq5zMZb5mFE8jR0HCs/edit#heading=h.1fjfb0donq5a)
 - [Information on batch expansion](https://docs.google.com/document/d/1T-JaS2T1NRfdP51qzqpyakoCXxSXTtORppiwaj5asxA/edit#heading=h.kk7dq05lc6q8)
 - [Dynamic speculative decoding](https://github.com/vllm-project/vllm/issues/4565)
+
+
+### AMD RecoverSSM verification tiling
+
+With `--use-replayssm`, gfx950 uses a 64-wide value tile for BF16 KDA
+verification when the batch has at least 32 requests, query length is 4,
+there are 12 local heads, key/value dimensions are 128, and checkpoint state
+is FP32. Other hardware, smaller batches and other shapes retain the
+32-wide tile. This changes launch geometry, not accepted-state commit or
+speculative acceptance semantics. No additional flag is required.
+
+The geometry was exercised in the frozen K3/AL2.88 TP8/DCP8 PD stack; the
+new PR tree has not been GPU-requalified. The recorded 19,134.80 tok/s/GPU
+FAST result is a multi-change integration result, not an isolated BV64 gain.
