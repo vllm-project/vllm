@@ -1814,13 +1814,13 @@ class UMBPStoreConnectorScheduler:
         }
         if not sources.keys() <= prefix_groups:
             return False
-        # Core hands off Mamba state pages. Include the matching FA tail page
-        # so every group can resolve the same fine-grained prefix boundary.
+        # Core hands off Mamba state pages. Include matching target and draft
+        # attention tail pages so every group resolves the same boundary.
         for group_id in prefix_groups:
             if (
                 issubclass(
                     _group_manager_cls(self.kv_cache_config.kv_cache_groups[group_id]),
-                    FullAttentionManager,
+                    (FullAttentionManager, SlidingWindowManager),
                 )
                 and boundary % self.group_block_sizes[group_id]
             ):
