@@ -591,6 +591,62 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize(
+    "prompt,expected",
+    [
+        (1, [30]),
+        (11, [30, 31, 32]),
+        (12, [31, 32]),
+        (13, [31, 32]),
+        (15, [31, 32, 33]),
+        (16, [32, 33]),
+    ],
+)
+def test_hybrid_write_swa_peers_transfer_same_prefix_before_last_token(
+    prompt, expected
+):
+    swa = SlidingWindowSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        sliding_window=8,
+        dcp_sharded=False,
+    )
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=["target"], kv_cache_spec=_mamba_spec()),
+            KVCacheGroupSpec(layer_names=["draft"], kv_cache_spec=swa),
+        ],
+    )
+    for producer in (True, False):
+        vllm_config = VllmConfig(
+            cache_config=CacheConfig(block_size=16, mamba_cache_mode="align"),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MoRIIOConnector",
+                kv_role="kv_producer" if producer else "kv_consumer",
+                kv_connector_extra_config={
+                    "read_mode": False,
+                    "host_ip": "127.0.0.1",
+                    "handshake_port": 6001,
+                    "notify_port": 6002,
+                },
+            ),
+        )
+        sched = moriio_connector.MoRIIOConnectorScheduler(vllm_config, "engine", config)
+        req = _mk_request(list(range(prompt)), params={"do_remote_decode": producer})
+        sched.on_new_request(req)
+        # Includes speculative tail allocations. P's admission truncates N to
+        # N-1 while D retains N; the paired SWA block positions must still agree.
+        assert (
+            sched._clamp_to_prompt_blocks(req, ([20], [30, 31, 32, 33, 34, 35]))[1]
+            == expected
+        )
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
 def test_hybrid_write_keeps_separate_draft_groups_and_their_block_spans():
     config = _dspark_wrapped_attention_config()
     # A disabled cache is absent from the wire. Target and draft may have

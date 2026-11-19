@@ -36,13 +36,31 @@ def select_read_attention_blocks(
         raise ValueError("Invalid computed length or DCP size for READ")
     block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
     end = (num_computed_tokens + block_size - 1) // block_size
+    if end > len(block_ids):
+        raise ValueError("READ block table does not cover the computed prefix")
+    return select_prompt_attention_blocks(
+        block_ids, spec, num_computed_tokens, dcp_size
+    )
+
+
+def select_prompt_attention_blocks(
+    block_ids: list[int],
+    spec: KVCacheSpec,
+    num_prompt_tokens: int,
+    dcp_size: int,
+) -> list[int]:
+    """Select the prompt's retained span from an absolute-position block table.
+
+    Trim speculative tail allocations before selecting the sliding window;
+    selecting a suffix of the allocation would shift it into the lookahead.
+    """
+    block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
+    end = (num_prompt_tokens + block_size - 1) // block_size
     start = 0
     if isinstance(spec, SlidingWindowSpec) and not isinstance(
         spec, SlidingWindowMLASpec
     ):
-        start = max(0, num_computed_tokens - spec.num_retained_tokens) // block_size
-    if end > len(block_ids):
-        raise ValueError("READ block table does not cover the computed prefix")
+        start = max(0, num_prompt_tokens - spec.num_retained_tokens) // block_size
     return list(block_ids[start:end])
 
 

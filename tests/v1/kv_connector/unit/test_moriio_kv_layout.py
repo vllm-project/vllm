@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
 )
 
 from .utils import make_moriio_writer
@@ -1112,3 +1113,47 @@ def test_remote_mamba_slots_must_be_non_negative():
 
     with pytest.raises(ValueError, match="must be non-negative"):
         moriio_layout.apply_mamba_offset_template(template, [1], [-1])
+
+
+@pytest.mark.parametrize(
+    "prompt,extra,expected",
+    [
+        (3, 0, [10]),
+        (4, 0, [10]),
+        (8, 0, [10, 11]),
+        (12, 0, [11, 12]),
+        (15, 0, [12, 13]),
+        (16, 0, [12, 13]),
+        (15, 2, [11, 12, 13]),
+    ],
+)
+def test_prompt_window_excludes_speculative_tail(prompt, extra, expected):
+    spec = SlidingWindowSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+        sliding_window=8,
+        extra_retained_tokens=extra,
+        dcp_sharded=False,
+    )
+    # Absolute token-position table includes allocations beyond the prompt.
+    assert (
+        moriio_layout.select_prompt_attention_blocks(
+            [10, 11, 12, 13, 14, 15], spec, prompt, 2
+        )
+        == expected
+    )
+
+
+def test_prompt_full_attention_preserves_dcp_span():
+    spec = FullAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+        dcp_sharded=True,
+    )
+    assert moriio_layout.select_prompt_attention_blocks(
+        [10, 11, 12, 13], spec, 9, 2
+    ) == [10, 11]

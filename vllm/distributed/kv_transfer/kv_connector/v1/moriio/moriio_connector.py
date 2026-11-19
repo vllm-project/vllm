@@ -83,6 +83,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
     is_mla_cache_layer,
     iter_layer_registration_regions,
     kda_conv_ssm,
+    select_prompt_attention_blocks,
     select_read_attention_blocks,
     validate_transfer_block_ids,
 )
@@ -634,10 +635,14 @@ class MoRIIOConnectorScheduler:
                     "--disable-hybrid-kv-cache-manager to run without HMA."
                 )
             # SlidingWindowMLASpec slots are MLA latents — WRITE handles them.
-            if self.mode == MoRIIOMode.WRITE and any(
-                isinstance(g.kv_cache_spec, SlidingWindowSpec)
-                and not isinstance(g.kv_cache_spec, SlidingWindowMLASpec)
-                for g in kv_cache_config.transfer_groups
+            if (
+                self.mode == MoRIIOMode.WRITE
+                and not self._has_mamba
+                and any(
+                    isinstance(g.kv_cache_spec, SlidingWindowSpec)
+                    and not isinstance(g.kv_cache_spec, SlidingWindowMLASpec)
+                    for g in kv_cache_config.transfer_groups
+                )
             ):
                 raise NotImplementedError(
                     "MoRIIO WRITE mode does not support sliding-window "
@@ -663,11 +668,11 @@ class MoRIIOConnectorScheduler:
             getattr(g.kv_cache_spec, "block_size", self.block_size)
             for g in kv_cache_config.transfer_groups
         ]
-        # The WRITE-mode prompt-block clamp only covers full-attention groups, so
-        # MoRIIO + speculative decoding is not yet safe on sliding-window /
-        # hybrid models. TODO: lift once SWA + spec is validated end-to-end.
+        # Only the grouped Mamba WRITE path applies prompt-relative SWA clipping
+        # to both the producer table and the consumer's allocation notification.
         if (
             self.mode == MoRIIOMode.WRITE
+            and not self._has_mamba
             and vllm_config.speculative_config is not None
             and any(bps != 0 for bps in self.blocks_per_sw)
         ):
@@ -1324,7 +1329,8 @@ class MoRIIOConnectorScheduler:
         Returns:
             ``block_ids`` with every full-attention group truncated to
             ``ceil(num_prompt_tokens / block_size)`` leading blocks;
-            sliding-window groups are left unchanged.
+            grouped Mamba transfers additionally clip ordinary SWA groups to
+            their retained prompt window, excluding speculative tail blocks.
 
         """
         if self._has_mamba:
@@ -1342,9 +1348,20 @@ class MoRIIOConnectorScheduler:
                         clip_ssm_state_blocks(list(blocks), spec.num_speculative_blocks)
                     )
                 else:
-                    block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
+                    num_prompt_tokens = req.num_prompt_tokens
+                    if (
+                        isinstance(spec, SlidingWindowSpec)
+                        and not isinstance(spec, SlidingWindowMLASpec)
+                        and not self.is_producer
+                    ):
+                        # P truncates the final token before computing hybrid
+                        # state; D recomputes it. Both SWA tables must describe
+                        # that same prefix, including at window/block boundaries.
+                        num_prompt_tokens = max(1, num_prompt_tokens - 1)
                     clamped_hybrid.append(
-                        list(blocks[: cdiv(req.num_prompt_tokens, block_size)])
+                        select_prompt_attention_blocks(
+                            list(blocks), spec, num_prompt_tokens, dcp_size
+                        )
                     )
             return clamped_hybrid
         clamped = list(block_ids)
