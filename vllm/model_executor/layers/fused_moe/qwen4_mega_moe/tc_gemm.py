@@ -37,6 +37,7 @@ from .layout import (
     INTER,
     LOCAL_EXPERTS,
     NUM_RANKS,
+    RECV_M_SET,
     SF_BYTES,
     SLOTS,
     TILE_M,
@@ -468,7 +469,10 @@ class TcGemm:
         if warp == PROD_WARP:  # noqa: SIM102
             if cute.arch.lane_idx() == 0:
                 misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
+        par = Int32(0)
         if cutlass.const_expr(self.own_hint):
+            # the previous Combine set the epoch; read before the exchange lands
+            par = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") & 1
             mask = _smem(base + L.mask, LOCAL_EXPERTS * L.mw)
             i = tidx
             while i < LOCAL_EXPERTS * L.mw:
@@ -488,7 +492,7 @@ class TcGemm:
             if i < 2 * LOCAL_EXPERTS:
                 alpha[i] = alphas[k]
         if cutlass.const_expr(self.own_hint):
-            self._tables_own(local, rank, base)
+            self._tables_own(local, par, rank, base)
         else:
             self._tables(lws, base)
         nu = misc[_M_NV]
@@ -587,7 +591,7 @@ class TcGemm:
         cute.arch.barrier()
 
     @cute.jit
-    def _tables_own(self, local, rank, base):
+    def _tables_own(self, local, par, rank, base):
         """All threads: like `_tables`, but from the received routing (rows
         `source * own_hint + token`): a row mask per local expert, then
         chunks of up to `nb` of each expert's pairs by row, the experts in
@@ -606,17 +610,16 @@ class TcGemm:
         pbase = _smem(base + L.pbase, LOCAL_EXPERTS)
         plist = _smem(base + L.list, L.pairs, Uint16, 2)
         lo_e = rank * LOCAL_EXPERTS
-        ms = [
-            _ldg(local + sl.recv_m + q * 4, sem="relaxed", scope="sys")
-            for q in range(NUM_RANKS)
-        ]
+        rm = local + sl.recv_m + par * RECV_M_SET
+        ms = [_ldg(rm + q * 4, sem="relaxed", scope="sys") for q in range(NUM_RANKS)]
+        lids = local + sl.ids + Int64(par) * sl.ids_set
         ids = []
         for k in cutlass.range_constexpr(L.npt):
             p = cutlass.min(tidx + THREADS * k, L.pairs - 1)
             r = p // SLOTS
             q = r // hm
             row = Int64(q * self.cap + r - q * hm)
-            ids.append(_ldg(local + sl.ids + (row * SLOTS + p - r * SLOTS) * 4))
+            ids.append(_ldg(lids + (row * SLOTS + p - r * SLOTS) * 4))
         les = []
         for k in cutlass.range_constexpr(L.npt):
             p = tidx + THREADS * k

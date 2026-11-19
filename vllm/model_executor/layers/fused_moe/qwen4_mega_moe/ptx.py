@@ -176,23 +176,6 @@ def st_volatile_v4_pred(addr, pred, v, *, loc=None, ip=None):
     )
 
 
-@dsl_user_op
-def poll_reached(addr, pred, target, *, loc=None, ip=None):
-    """Warp-wide: spin until the counter at `addr` of every lane with `pred`
-    != 0 is at least `target` (relaxed system-scope loads)."""
-    _asm(
-        None,
-        [_i64(addr, loc, ip), _i32(pred, loc, ip), _i32(target, loc, ip)],
-        "{ .reg .pred p, q; .reg .b32 v; setp.ne.b32 p, $1, 0; LAB_REACH:"
-        " mov.b32 v, 0; @p ld.relaxed.sys.global.b32 v, [$0]; sub.s32 v, v, $2;"
-        " setp.lt.s32 q, v, 0; and.pred q, q, p;"
-        " vote.sync.any.pred q, q, 0xffffffff; @q bra LAB_REACH; }",
-        "l,r,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
 def wait_landed(addr, mask, nq: int, qstride: int, nvec: int, vstride: int):
     """Spin until no word of the 16 B vectors `addr + q * qstride + i *
     vstride` (`i < nvec`, for each set bit `q < nq` of `mask`) is the

@@ -28,6 +28,9 @@ SORT_EXPERTS = max(160, (GEMM_EXPERTS + 31) // 32 * 32)
 MAX_CHUNKS = 16
 # Landing rows per source of the Lamport combine (tokens per rank).
 LAMPORT_ROWS = 512
+# Bytes between the two epoch-parity sets of `recv_m` and `rhist`.
+RECV_M_SET = 64
+RHIST_SET = NUM_EXPERTS * 4
 # Streaming dispatch: local-expert groups with their own arrival flag; push
 # segments are (group, remote destination) pairs.
 MAX_GROUPS = 64
@@ -54,6 +57,11 @@ class SymmLayout:
     indexed `[expert_rank][token]` and receives the expert rank's partial
     sum of this rank's token. Counters are monotonic and compared to
     `(epoch + 1) * num_ctas`.
+
+    Every source writes `ids`, `recv_m` and `rhist` to all ranks, also to
+    those it does not wait for in the Lamport combine: these have two sets
+    indexed by epoch parity. A set is rewritten two calls later, after the
+    exchange that follows the reader's combine.
     """
 
     cap: int
@@ -71,6 +79,11 @@ class SymmLayout:
         return self.sf + NUM_RANKS * self.cap * SF_BYTES
 
     @property
+    def ids_set(self) -> int:
+        # the second set follows the Lamport landing rows
+        return _align(self.lcomb + NUM_RANKS * self.lrows * ROW_BYTES, 4096) - self.ids
+
+    @property
     def w(self) -> int:
         return self.ids + NUM_RANKS * self.cap * SLOTS * 4
 
@@ -84,6 +97,7 @@ class SymmLayout:
 
     @property
     def recv_m(self) -> int:
+        # [2][NUM_RANKS], RECV_M_SET bytes apart
         return self.meta
 
     @property
@@ -113,9 +127,17 @@ class SymmLayout:
         return self.meta + 1024
 
     @property
+    def call_m(self) -> int:
+        # [NUM_RANKS] tokens per source of the running call, then its epoch
+        # parity: this rank's DispatchSort's copies for its Combine (the
+        # Lamport combine advances the epoch at its start); Combine's first
+        # loads are slower from the private workspace
+        return self.meta + 3072
+
+    @property
     def rhist(self) -> int:
-        # [NUM_RANKS][LOCAL_EXPERTS]: the source rank's pairs per local expert
-        # here (sent by DispatchSort's counting warp)
+        # [2][NUM_RANKS][LOCAL_EXPERTS]: the source rank's pairs per local
+        # expert here (sent by DispatchSort's counting warp)
         return self.meta + 4096
 
     @property
@@ -126,11 +148,11 @@ class SymmLayout:
     def lcomb(self) -> int:
         # [expert_rank][lrows] Lamport combine landing rows, each 16 B armed
         # with -1 words until the expert rank's partial lands
-        return _align(self.rhist + NUM_EXPERTS * 4, 4096)
+        return _align(self.rhist + 2 * RHIST_SET, 4096)
 
     @property
     def nbytes(self) -> int:
-        return self.lcomb + NUM_RANKS * self.lrows * ROW_BYTES
+        return self.ids + self.ids_set + NUM_RANKS * self.cap * SLOTS * 4
 
 
 @dataclass(frozen=True)
