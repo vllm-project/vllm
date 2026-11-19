@@ -20,9 +20,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-from tests.v1.core.utils import new_kv_cache_group
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.outputs import KVConnectorOutput
 
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockTransferPlan,
@@ -42,11 +39,35 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.factory import (
     UMBPRuntimeFactory,
 )
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
+    FullAttentionSpec,
     KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
 )
+from vllm.v1.outputs import KVConnectorOutput
+
+
+def new_kv_cache_group(
+    layer_names: list[str],
+    spec: KVCacheSpec,
+    *,
+    is_eagle_group: bool = False,
+    enable_kv_transfer: bool = True,
+) -> KVCacheGroupSpec:
+    """Build a cache group on tracking bases predating the test helper."""
+    return KVCacheGroupSpec(
+        layer_names=layer_names,
+        kv_cache_spec=spec,
+        is_eagle_group=is_eagle_group,
+        enable_kv_transfer=enable_kv_transfer,
+    )
+
+
+def uniform_spec(group: KVCacheGroupSpec) -> KVCacheSpec:
+    """Return the single cache spec represented by an old-style group."""
+    return group.kv_cache_spec
 
 
 class _EmbeddedStore:
@@ -343,7 +364,7 @@ def handshake(scheduler_connector, worker_connector) -> None:
 
 
 def _kv_cache_config() -> KVCacheConfig:
-    spec = AttentionSpec(
+    spec = FullAttentionSpec(
         block_size=16, num_kv_heads=2, head_size=8, dtype=torch.float16
     )
     return KVCacheConfig(
@@ -361,11 +382,13 @@ def _kv_cache_config() -> KVCacheConfig:
 
 
 def _hybrid_kv_cache_config() -> KVCacheConfig:
-    full = AttentionSpec(
+    full = FullAttentionSpec(
         block_size=16, num_kv_heads=2, head_size=8, dtype=torch.float16
     )
-    mamba = MambaManager.layer_config(
-        MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,)),
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((4,),),
+        dtypes=(torch.float32,),
         mamba_cache_mode="align",
     )
     return KVCacheConfig(
