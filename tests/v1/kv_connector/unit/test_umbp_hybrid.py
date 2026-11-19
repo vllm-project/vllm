@@ -8,17 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from tests.v1.core.utils import new_kv_cache_group, uniform_spec
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.platforms import current_platform
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
-from vllm.v1.core.single_type_kv_cache_manager import (
-    ChunkedLocalAttentionManager,
-    SlidingWindowManager,
-)
 
+from tests.v1.core.utils import new_kv_cache_group, uniform_spec
 from tests.v1.kv_connector.umbp_test_utils import (
     MemoryRuntime,
     _EmbeddedRuntime,
@@ -31,6 +22,7 @@ from tests.v1.kv_connector.umbp_test_utils import (
     make_scheduler_output,
     mori_has_umbp,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     scheduler as umbp_scheduler,
 )
@@ -62,6 +54,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
+)
+from vllm.platforms import current_platform
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import KVCacheTensor, MLAAttentionSpec, SparseCacheRole
 
@@ -734,6 +734,50 @@ def test_scheduler_stores_exact_hybrid_boundary_state():
     assert plan.group_id == 1
     assert plan.block_id == 9
     assert plan.key == scheduler.codec.key(b"a", 1)
+
+
+def test_scheduler_stores_draft_sliding_page_at_hybrid_boundary():
+    config = _hybrid_kv_cache_config()
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            SlidingWindowManager.layer_config(
+                uniform_spec(config.kv_cache_groups[0]), sliding_window=32
+            ),
+            is_eagle_group=True,
+        )
+    )
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "load_async": False}),
+        config,
+        _SchedulerHandle([]),
+        BlockIdentityCodec(UMBPNamespace("hybrid-draft")),
+    )
+    block_ids = ([1], [8], [10])
+    request = make_request(
+        "hybrid-draft",
+        block_ids=block_ids,
+        num_computed_tokens=12,
+    )
+    scheduler.update_state_after_alloc(
+        request,
+        SimpleNamespace(get_block_ids=lambda group_ids: block_ids),
+        0,
+    )
+    metadata = scheduler.build_connector_meta(
+        make_scheduler_output(
+            block_state=SimpleNamespace(
+                boundary_state_offloads={"hybrid-draft": [(1, 8, 12)]}
+            ),
+        )
+    )
+
+    assert {(plan.group_id, plan.block_id) for plan in metadata.store_plans} == {
+        (0, 1),
+        (1, 8),
+        (2, 10),
+    }
+    assert all(plan.key.endswith(b"c".hex()) for plan in metadata.store_plans)
 
 
 @pytest.mark.parametrize("local_tokens", [0, 16])
