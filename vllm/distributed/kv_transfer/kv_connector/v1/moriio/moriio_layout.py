@@ -16,8 +16,34 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+
+
+def select_read_attention_blocks(
+    block_ids: list[int],
+    spec: KVCacheSpec,
+    num_computed_tokens: int,
+    dcp_size: int,
+) -> list[int]:
+    """Select a computed prefix's live span from an absolute block table.
+
+    Both peers must use the producer's computed length, not the consumer's
+    allocation length (which also includes the final token and draft slots).
+    """
+    if num_computed_tokens < 0 or dcp_size < 1:
+        raise ValueError("Invalid computed length or DCP size for READ")
+    block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
+    end = (num_computed_tokens + block_size - 1) // block_size
+    start = 0
+    if isinstance(spec, SlidingWindowSpec) and not isinstance(
+        spec, SlidingWindowMLASpec
+    ):
+        start = max(0, num_computed_tokens - spec.num_retained_tokens) // block_size
+    if end > len(block_ids):
+        raise ValueError("READ block table does not cover the computed prefix")
+    return list(block_ids[start:end])
 
 
 class LayerTransferGeometry(NamedTuple):

@@ -18,6 +18,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm import SamplingParams
+from vllm.config import CacheConfig, KVTransferConfig, VllmConfig
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -25,8 +27,10 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.request import Request
 
 moriio_connector = importlib.import_module(
     "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector"
@@ -44,6 +48,52 @@ moriio_common = importlib.import_module(
 )
 get_role = moriio_common.get_role
 set_role = moriio_common.set_role
+
+
+@pytest.mark.parametrize("computed", [7, 8, 9, 10, 11, 12, 15, 16, 17])
+def test_read_draft_window_pairs_same_prefix_despite_decode_lookahead(computed):
+    spec = SlidingWindowSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        sliding_window=8,
+    )
+    producer = list(range(20))
+    consumer = list(range(100, 124))
+    select = moriio_layout.select_read_attention_blocks
+    src = select(producer, spec, computed, 1)
+    dst = select(consumer, spec, computed, 1)
+    start = max(0, computed - spec.num_retained_tokens) // 4
+    end = (computed + 3) // 4
+    assert src == list(range(start, end))
+    assert dst == list(range(100 + start, 100 + end))
+
+
+@pytest.mark.parametrize("dcp_sharded", [False, True])
+def test_read_attention_uses_each_groups_own_dcp_block_span(dcp_sharded):
+    spec = FullAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        dcp_sharded=dcp_sharded,
+    )
+    blocks = list(range(10, 18))
+    assert moriio_layout.select_read_attention_blocks(blocks, spec, 9, 2) == (
+        [10, 11] if dcp_sharded else [10, 11, 12]
+    )
+
+
+def test_read_attention_rejects_incomplete_source_table():
+    spec = FullAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+    )
+    with pytest.raises(ValueError, match="does not cover"):
+        moriio_layout.select_read_attention_blocks([1], spec, 9, 1)
 
 
 @pytest.fixture
@@ -261,19 +311,68 @@ def test_exchange_blocks_ignore_transfer_disabled_group():
     ]
 
 
-def test_scheduler_rejects_multiple_attention_groups_with_mamba():
-    """A drafter owning its own transfer group is refused, with a hint."""
-    config = SimpleNamespace(
+@pytest.mark.parametrize("prompt", [1, 2, 8, 9, 11, 13, 16, 17])
+def test_scheduler_transfers_draft_groups_at_the_producers_prefix(
+    prompt, restore_moriio_role
+):
+    """Draft window, target attention and recurrent state remain distinct."""
+    swa = SlidingWindowSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        sliding_window=8,
+    )
+    full = FullAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+    )
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
         kv_cache_groups=[
-            SimpleNamespace(enable_kv_transfer=True, kv_cache_spec=object()),
-            SimpleNamespace(enable_kv_transfer=True, kv_cache_spec=object()),
-            SimpleNamespace(enable_kv_transfer=True, kv_cache_spec=_mamba_spec()),
+            KVCacheGroupSpec(["kda"], _mamba_spec()),
+            KVCacheGroupSpec(["draft"], swa),
+            KVCacheGroupSpec(["target"], full),
         ],
     )
-    config.transfer_groups = tuple(config.kv_cache_groups)
-
-    with pytest.raises(moriio_common.MoRIIOError, match="separate attention group"):
-        moriio_connector.MoRIIOConnectorScheduler(_gate_vllm_config(), "engine", config)
+    results = []
+    for producer in (True, False):
+        vconfig = VllmConfig(
+            cache_config=CacheConfig(block_size=16, mamba_cache_mode="align"),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MoRIIOConnector",
+                kv_role="kv_producer" if producer else "kv_consumer",
+                kv_connector_extra_config={
+                    "read_mode": True,
+                    "host_ip": "127.0.0.1",
+                    "handshake_port": 6001,
+                    "notify_port": 6002,
+                },
+            ),
+        )
+        scheduler = moriio_connector.MoRIIOConnectorScheduler(vconfig, "test", config)
+        request = Request(
+            "test",
+            list(range(max(1, prompt - int(producer)))),
+            SamplingParams(max_tokens=1),
+            None,
+        )
+        results.append(
+            scheduler.grouped_read_blocks(
+                request, [[50], list(range(10, 30)), list(range(30, 50))]
+            )
+        )
+    computed = max(1, prompt - 1)
+    start = max(0, computed - swa.num_retained_tokens) // 4
+    end = (computed + 3) // 4
+    assert (
+        results
+        == [[list(range(10 + start, 10 + end)), list(range(30, 30 + end)), [50]]] * 2
+    )
+    assert config.transfer_group_ids == (0, 1, 2)
 
 
 def test_split_block_groups_preserves_multiple_mamba_groups():

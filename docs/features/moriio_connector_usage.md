@@ -142,7 +142,7 @@ WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Us
 
 For DSpark, configure the same draft model on both instances through `--speculative-config`. Target and draft attention groups retain their own block IDs and token spans; only the running recurrent state is transferred, not speculative scratch slots. The producer transfers the state after the first N-1 prompt tokens, and the consumer recomputes the last prompt token. Convolution and SSM transfers must both finish before the layer is complete.
 
-Hybrid READ supports packed uniform cache groups containing Mamba/KDA state and keeps its single-transferable-attention-group requirement. Plain-attention WRITE retains its existing notification format.
+Hybrid READ supports packed Mamba/KDA groups and separate target/draft attention groups. Configure the same DSpark draft and cache layout on both peers, and retain `enable_kv_transfer` for draft groups. Multiple-attention-group READ requires both peers to support the grouped payload: attention groups first, followed by Mamba groups. Each attention group uses its own block size and DCP sharding; sliding-window groups transfer the retained producer prompt span without consumer speculative tail blocks. Only the running Mamba state is transferred. Single-attention-group READ and WRITE keep their existing payload formats.
 
 ### Kimi-K3 specialized decode
 
