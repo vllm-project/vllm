@@ -40,10 +40,6 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
 )
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
-from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import Request
-
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
@@ -54,6 +50,9 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
     iter_layer_specs,
 )
+from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import Request
 
 from .data import (
     BlockIdentityCodec,
@@ -116,8 +115,8 @@ def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
     """Free blocks so they are the first cached blocks the pool evicts.
 
     Core keeps uncached blocks at the front of the free queue, to be reused
-    first. `evict_first` alone would put these blocks ahead of them and drop a
-    prefix-cache hit while empty blocks are still free.
+    first. Preserve that prefix while moving the newly freed blocks ahead of
+    the other cached blocks.
     """
     queue = pool.free_block_queue
     uncached = 0
@@ -126,9 +125,12 @@ def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
             break
         uncached += 1
     front = queue.popleft_n(uncached)
-    pool.free_blocks(
-        (pool.blocks[block_id] for block_id in block_ids), evict_first=True
-    )
+    blocks = [pool.blocks[block_id] for block_id in block_ids]
+    pool.free_blocks(blocks)
+    freed = [block for block in blocks if block.ref_cnt == 0]
+    for block in freed:
+        queue.remove(block)
+    queue.prepend_n(freed)
     queue.prepend_n(front)
 
 
@@ -219,11 +221,11 @@ class _LookupBlockPool(BlockPool):
             return None
         block = self.hit_blocks.get(block_hash)
         if block is None:
-            block = KVCacheBlock(
-                block_id=len(self.hit_blocks) + 1,
-                block_hash=make_block_hash_with_group_id(
+            block = KVCacheBlock(block_id=len(self.hit_blocks) + 1)
+            block.set_block_hash(
+                make_block_hash_with_group_id(
                     BlockHash(block_hash), kv_cache_group_ids[0]
-                ),
+                )
             )
             self.hit_blocks[block_hash] = block
         return [block] * len(kv_cache_group_ids)
@@ -1643,7 +1645,6 @@ class UMBPStoreConnectorScheduler:
                 num_prompt_tokens,
                 self.block_size,
                 use_eagle=self.use_eagle,
-                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             )
         )
         spec = _unwrap_group_spec(group)

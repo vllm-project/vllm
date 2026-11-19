@@ -8,8 +8,8 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import torch
+
 from vllm.config import KVTransferConfig, VllmConfig
-from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -45,9 +45,8 @@ from .worker import UMBPStoreConnectorWorker
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.request import Request
-
     from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
 
 
 class UMBPStoreKVEvents(KVConnectorKVEvents):
@@ -100,11 +99,6 @@ class UMBPStoreKVEvents(KVConnectorKVEvents):
 
 class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     """vLLM connector lifecycle shared by every UMBP runtime mode."""
-
-    @classmethod
-    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
-        # Registers the device KV cache with an RDMA engine.
-        return KVCacheAccess.REGISTERS
 
     @classmethod
     def only_restores_canonical_kv(cls, kv_transfer_config: KVTransferConfig) -> bool:
