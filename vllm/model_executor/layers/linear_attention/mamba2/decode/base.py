@@ -43,7 +43,9 @@ class MambaSSUKernel(LinearAttnKernel):
     speculative decoding) that reads and writes the cached SSM state."""
 
     # The model runner commits each slot's ring position after every step.
-    uses_ring_trackers: ClassVar[bool] = False  # unref: ignore[unused-attribute]
+    uses_ring_trackers: ClassVar[bool] = False
+    # Byte alignment of each block's page in block-outer KV cache layouts.
+    block_stride_alignment: ClassVar[int | None] = None
 
     @classmethod
     def extra_state_shapes(
@@ -68,9 +70,10 @@ class MambaSSUKernel(LinearAttnKernel):
         return None
 
     @classmethod
-    def is_replayssm(cls) -> bool:  # unref: ignore[unused-method]
+    def is_replayssm(cls) -> bool:
         """Whether this kernel also reads and fills the layer's input rings
-        (`--use-replayssm`)."""
+        (`--use-replayssm`): plain kernels can't run on a ReplaySSM cache, and
+        ReplaySSM kernels need one."""
         return False
 
     @classmethod
@@ -96,6 +99,10 @@ class MambaSSUKernel(LinearAttnKernel):
     @classmethod
     def validate_configuration(cls, cfg: LinearAttnSelectorConfig) -> list[str]:
         reasons = super().validate_configuration(cfg)
+        if cfg.use_replayssm and not cls.is_replayssm():
+            reasons.append("--use-replayssm not supported")
+        if cls.is_replayssm() and not cfg.use_replayssm:
+            reasons.append("requires --use-replayssm")
         if cfg.use_stochastic_rounding and not cls.supports_stochastic_rounding():
             reasons.append("stochastic rounding not supported")
         if cfg.use_ssu_algorithm and not cls.supports_ssu_algorithm():
@@ -109,9 +116,7 @@ class MambaSSUKernel(LinearAttnKernel):
         return reasons
 
     @classmethod
-    def uses_rand_seed_slot(  # unref: ignore[unused-method]
-        cls, mamba_config: MambaConfig
-    ) -> bool:
+    def uses_rand_seed_slot(cls, mamba_config: MambaConfig) -> bool:
         """Whether the layer reads its stochastic-rounding seed from a slot of
         a buffer the model runner binds and refreshes once per step."""
         return False
