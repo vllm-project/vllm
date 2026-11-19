@@ -84,6 +84,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
     is_mla_cache_layer,
     iter_layer_registration_regions,
     kda_conv_ssm,
+    select_prompt_attention_blocks,
+    select_read_attention_blocks,
     validate_transfer_block_ids,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_tp_mapping import (
@@ -386,6 +388,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         if (
             self.connector_scheduler._has_mamba
             and self.connector_scheduler.mode == MoRIIOMode.READ
+            and len(self.connector_scheduler._attn_group_ids) == 1
         ):
             attn_block_ids, mamba_block_groups = (
                 self.connector_scheduler.split_block_groups(block_ids)
@@ -582,14 +585,6 @@ class MoRIIOConnectorScheduler:
         if self._has_mamba:
             if not self._attn_group_ids:
                 raise MoRIIOError("MoRIIO hybrid transfer requires an attention group")
-            if self.mode == MoRIIOMode.READ and len(self._attn_group_ids) != 1:
-                raise MoRIIOError(
-                    "MoRIIO hybrid READ requires exactly one transferable "
-                    "attention group, got "
-                    f"{len(self._attn_group_ids)}; a drafter that owns a "
-                    "separate attention group is not supported, give it the "
-                    "target's group or disable KV transfer for it"
-                )
             mamba_specs = [
                 cast(MambaSpec, spec)
                 for group_id in self._mamba_group_ids
@@ -648,10 +643,14 @@ class MoRIIOConnectorScheduler:
                     "--disable-hybrid-kv-cache-manager to run without HMA."
                 )
             # SlidingWindowMLASpec slots are MLA latents — WRITE handles them.
-            if self.mode == MoRIIOMode.WRITE and any(
-                isinstance(g.kv_cache_spec, SlidingWindowSpec)
-                and not isinstance(g.kv_cache_spec, SlidingWindowMLASpec)
-                for g in kv_cache_config.transfer_groups
+            if (
+                self.mode == MoRIIOMode.WRITE
+                and not self._has_mamba
+                and any(
+                    isinstance(g.kv_cache_spec, SlidingWindowSpec)
+                    and not isinstance(g.kv_cache_spec, SlidingWindowMLASpec)
+                    for g in kv_cache_config.transfer_groups
+                )
             ):
                 raise NotImplementedError(
                     "MoRIIO WRITE mode does not support sliding-window "
@@ -677,11 +676,11 @@ class MoRIIOConnectorScheduler:
             getattr(g.kv_cache_spec, "block_size", self.block_size)
             for g in kv_cache_config.transfer_groups
         ]
-        # The WRITE-mode prompt-block clamp only covers full-attention groups, so
-        # MoRIIO + speculative decoding is not yet safe on sliding-window /
-        # hybrid models. TODO: lift once SWA + spec is validated end-to-end.
+        # Only the grouped Mamba WRITE path applies prompt-relative SWA clipping
+        # to both the producer table and the consumer's allocation notification.
         if (
             self.mode == MoRIIOMode.WRITE
+            and not self._has_mamba
             and vllm_config.speculative_config is not None
             and any(bps != 0 for bps in self.blocks_per_sw)
         ):
@@ -1067,7 +1066,33 @@ class MoRIIOConnectorScheduler:
                     if "remote_engine_id" in params:
                         adjusted_remote_block_ids = remote_block_ids
                         if num_external_tokens > 0:
-                            if self._has_mamba:
+                            if self._has_mamba and len(self._attn_group_ids) > 1:
+                                local_block_ids = self.grouped_read_blocks(
+                                    request, blocks.get_block_ids()
+                                )
+                                if len(local_block_ids) != len(remote_block_ids):
+                                    raise MoRIIOError(
+                                        "Hybrid READ group count mismatch"
+                                    )
+                                adjusted_remote_block_ids = []
+                                for gid, (local, remote) in enumerate(
+                                    zip(local_block_ids, remote_block_ids, strict=True)
+                                ):
+                                    # Attention spans were clipped to the same computed
+                                    # prefix on both peers; never shift a window.
+                                    if gid >= len(self._attn_group_ids):
+                                        local, remote = self._align_read_blocks(
+                                            local,
+                                            list(remote),
+                                            _MAX_LOCAL_MAMBA_TAIL_BLOCKS,
+                                        )
+                                    elif len(local) != len(remote):
+                                        raise MoRIIOError(
+                                            "Hybrid READ attention span mismatch"
+                                        )
+                                    local_block_ids[gid] = local
+                                    adjusted_remote_block_ids.append(list(remote))
+                            elif self._has_mamba:
                                 # READ is synchronous, so allocate_slots may hash
                                 # destination blocks before this hook runs. Pair
                                 # the attention and recurrent-state suffixes
@@ -1141,7 +1166,11 @@ class MoRIIOConnectorScheduler:
                                     adjusted_remote_block_ids.append(aligned_remote)
                                 local_block_ids = aligned_local_block_ids
                         else:
-                            if self._has_mamba:
+                            if self._has_mamba and len(self._attn_group_ids) > 1:
+                                local_block_ids = self.grouped_read_blocks(
+                                    request, blocks.get_block_ids(), attention=False
+                                )
+                            elif self._has_mamba:
                                 # Attention can be a complete local hit, but the
                                 # recurrent state is never prefix-cacheable.
                                 _, mamba_block_groups = self.split_block_groups(
@@ -1317,7 +1346,8 @@ class MoRIIOConnectorScheduler:
         Returns:
             ``block_ids`` with every full-attention group truncated to
             ``ceil(num_prompt_tokens / block_size)`` leading blocks;
-            sliding-window groups are left unchanged.
+            grouped Mamba transfers additionally clip ordinary SWA groups to
+            their retained prompt window, excluding speculative tail blocks.
 
         """
         if self._has_mamba:
@@ -1335,9 +1365,20 @@ class MoRIIOConnectorScheduler:
                         clip_ssm_state_blocks(list(blocks), spec.num_speculative_blocks)
                     )
                 else:
-                    block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
+                    num_prompt_tokens = req.num_prompt_tokens
+                    if (
+                        isinstance(spec, SlidingWindowSpec)
+                        and not isinstance(spec, SlidingWindowMLASpec)
+                        and not self.is_producer
+                    ):
+                        # P truncates the final token before computing hybrid
+                        # state; D recomputes it. Both SWA tables must describe
+                        # that same prefix, including at window/block boundaries.
+                        num_prompt_tokens = max(1, num_prompt_tokens - 1)
                     clamped_hybrid.append(
-                        list(blocks[: cdiv(req.num_prompt_tokens, block_size)])
+                        select_prompt_attention_blocks(
+                            list(blocks), spec, num_prompt_tokens, dcp_size
+                        )
                     )
             return clamped_hybrid
         clamped = list(block_ids)
@@ -1494,6 +1535,34 @@ class MoRIIOConnectorScheduler:
             except Exception as e:
                 logger.warning("Error closing ZMQ socket for path %s: %s", path, e)
         self.paths.clear()
+
+    def grouped_read_blocks(
+        self, request: "Request", block_ids: BlockIds, *, attention: bool = True
+    ) -> list[list[int]]:
+        """Keep attention groups first, then recurrent state, including draft KV."""
+        computed = (
+            request.num_prompt_tokens
+            if self.is_producer
+            else max(1, request.num_prompt_tokens - 1)
+        )
+        dcp = self.vllm_config.parallel_config.decode_context_parallel_size
+        result = []
+        transfer_blocks = self.kv_cache_config.select_transfer_block_ids(block_ids)
+        for gid in [*self._attn_group_ids, *self._mamba_group_ids]:
+            group = self.kv_cache_config.transfer_groups[gid]
+            blocks = transfer_blocks[gid]
+            spec = next(iter(iter_layer_specs(group.kv_cache_spec)))
+            if isinstance(spec, MambaSpec):
+                result.append(
+                    clip_ssm_state_blocks(list(blocks), spec.num_speculative_blocks)
+                )
+            else:
+                result.append(
+                    select_read_attention_blocks(list(blocks), spec, computed, dcp)
+                    if attention
+                    else []
+                )
+        return result
 
     def split_block_groups(
         self, block_ids: list[list[int]] | tuple[list[int], ...]
@@ -1667,6 +1736,10 @@ class MoRIIOConnectorScheduler:
             computed_block_ids = self._clamp_to_prompt_blocks(
                 request, cast(BlockIds, block_ids)
             )
+        elif self._has_mamba and len(self._attn_group_ids) > 1:
+            computed_block_ids = self.grouped_read_blocks(
+                request, cast(BlockIds, block_ids)
+            )
         elif self._has_mamba:
             raise MoRIIOError("Hybrid request completion requires all KV cache groups")
         else:
@@ -1803,6 +1876,8 @@ class MoRIIOConnectorScheduler:
 class MoRIIOConnectorWorker:
     """Implementation of Worker side methods."""
 
+    _grouped_hybrid_read = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1836,11 +1911,26 @@ class MoRIIOConnectorWorker:
         # we transfer by layer, but store by kv cache group
         self.layer_to_group = dict(kv_cache_config.transfer_group_index_by_layer)
         self._transfer_layer_names = set(self.layer_to_group)
-        _, mamba_transfer_group_ids = _split_kv_cache_group_kinds(kv_cache_config)
+        attn_transfer_group_ids, mamba_transfer_group_ids = _split_kv_cache_group_kinds(
+            kv_cache_config
+        )
         self._num_mamba_transfer_groups = len(mamba_transfer_group_ids)
+        self._grouped_hybrid_read = (
+            bool(mamba_transfer_group_ids) and len(attn_transfer_group_ids) > 1
+        )
+        self._read_attention_group_ids = attn_transfer_group_ids
+        self._read_payload_index_by_layer = {
+            layer_name: payload_index
+            for payload_index, group_id in enumerate(
+                [*attn_transfer_group_ids, *mamba_transfer_group_ids]
+            )
+            for layer_name in kv_cache_config.transfer_groups[group_id].layer_names
+        }
         self._mamba_payload_index_by_layer = {
             layer_name: group_id if self.mode == MoRIIOMode.WRITE else payload_index
-            for payload_index, group_id in enumerate(mamba_transfer_group_ids, start=1)
+            for payload_index, group_id in enumerate(
+                mamba_transfer_group_ids, start=len(attn_transfer_group_ids)
+            )
             for layer_name in kv_cache_config.transfer_groups[group_id].layer_names
         }
 
@@ -4120,7 +4210,9 @@ class MoRIIOConnectorWorker:
             return
 
         if self._has_mamba:
-            expected_groups = 1 + self._num_mamba_transfer_groups
+            expected_groups = (
+                len(self._read_attention_group_ids) if self._grouped_hybrid_read else 1
+            ) + self._num_mamba_transfer_groups
             if (
                 len(local_block_ids) != expected_groups
                 or len(remote_block_ids) != expected_groups
@@ -4130,8 +4222,17 @@ class MoRIIOConnectorWorker:
                     f"expected={expected_groups}, local={len(local_block_ids)}, "
                     f"remote={len(remote_block_ids)}"
                 )
-            local_attn = list(local_block_ids[0])
-            remote_attn = list(remote_block_ids[0])
+            attention_groups = (
+                range(len(self._read_attention_group_ids))
+                if self._grouped_hybrid_read
+                else [0]
+            )
+            local_attn = [
+                block for gid in attention_groups for block in local_block_ids[gid]
+            ]
+            remote_attn = [
+                block for gid in attention_groups for block in remote_block_ids[gid]
+            ]
             self._mamba_tp_ratio(remote_tp_size)
         else:
             local_attn = remote_attn = []
@@ -4187,11 +4288,15 @@ class MoRIIOConnectorWorker:
                     remote_dp_engine_id,
                 )
             else:
-                if self._has_mamba:
+                if self._has_mamba and not self._grouped_hybrid_read:
                     local_layer_blocks = local_attn
                     remote_layer_blocks = remote_attn
                 else:
-                    group_idx = self.layer_to_group[layer_name]
+                    group_idx = (
+                        self._read_payload_index_by_layer[layer_name]
+                        if self._grouped_hybrid_read
+                        else self.layer_to_group[layer_name]
+                    )
                     local_layer_blocks = local_block_ids[group_idx]
                     remote_layer_blocks = remote_block_ids[group_idx]
                 offs = self._compute_read_attention_offsets(
