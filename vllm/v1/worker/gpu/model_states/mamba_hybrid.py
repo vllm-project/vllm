@@ -40,7 +40,10 @@ from vllm.v1.worker.mamba_utils import (
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
 )
-from vllm.v1.worker.replayssm_utils import bind_replayssm_rand_seeds
+from vllm.v1.worker.replayssm_utils import (
+    bind_replayssm_rand_seeds,
+    uses_ring_trackers,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -105,7 +108,9 @@ class MambaHybridModelState(DefaultModelState):
             if self.prefix_caching and vllm_config.num_speculative_tokens > 0
             else None
         )
-        self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
+        self._use_replayssm_trackers = any(
+            uses_ring_trackers(layer) for layer in model.modules()
+        )
         if self._use_replayssm_trackers:
             self._is_prefilling_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.bool, device=self.device
