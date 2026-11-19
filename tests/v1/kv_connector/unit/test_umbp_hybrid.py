@@ -3,21 +3,11 @@
 
 import importlib.util
 import time
-from dataclasses import replace
+from dataclasses import fields, replace
 from types import SimpleNamespace
 
 import pytest
 import torch
-from tests.v1.core.utils import new_kv_cache_group, uniform_spec
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.platforms import current_platform
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
-from vllm.v1.core.single_type_kv_cache_manager import (
-    ChunkedLocalAttentionManager,
-    SlidingWindowManager,
-)
 
 from tests.v1.kv_connector.umbp_test_utils import (
     MemoryRuntime,
@@ -30,7 +20,10 @@ from tests.v1.kv_connector.umbp_test_utils import (
     make_request,
     make_scheduler_output,
     mori_has_umbp,
+    new_kv_cache_group,
+    uniform_spec,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     scheduler as umbp_scheduler,
 )
@@ -63,7 +56,21 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
 )
-from vllm.v1.kv_cache_interface import KVCacheTensor, MLAAttentionSpec, SparseCacheRole
+from vllm.platforms import current_platform
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+from vllm.v1.core.single_type_kv_cache_manager import (
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    ChunkedLocalAttentionSpec,
+    KVCacheSpec,
+    KVCacheTensor,
+    MLAAttentionSpec,
+    SlidingWindowSpec,
+    SparseCacheRole,
+)
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -71,6 +78,33 @@ pytestmark = pytest.mark.skipif(
     not (current_platform.is_rocm() and mori_available),
     reason="UMBP is only available on ROCm with the mori package installed",
 )
+
+
+def _specialize_spec(
+    spec: KVCacheSpec, cls: type[KVCacheSpec], **overrides
+) -> KVCacheSpec:
+    """Convert a cache spec using fields shared with an older tracking base."""
+    values = {
+        field.name: getattr(spec, field.name)
+        for field in fields(cls)
+        if field.init and hasattr(spec, field.name)
+    }
+    values.update(overrides)
+    return cls(**values)
+
+
+def _sliding_spec(spec: KVCacheSpec, sliding_window: int) -> SlidingWindowSpec:
+    return _specialize_spec(spec, SlidingWindowSpec, sliding_window=sliding_window)  # type: ignore[return-value]
+
+
+def _chunked_spec(
+    spec: KVCacheSpec, attention_chunk_size: int
+) -> ChunkedLocalAttentionSpec:
+    return _specialize_spec(
+        spec,
+        ChunkedLocalAttentionSpec,
+        attention_chunk_size=attention_chunk_size,
+    )  # type: ignore[return-value]
 
 
 def test_mamba_align_states_store_only_from_boundary_handoffs():
@@ -189,9 +223,7 @@ def test_store_plans_store_each_groups_complete_blocks():
 
 def test_store_plans_apply_core_reachable_block_mask(monkeypatch):
     config = _kv_cache_config()
-    sliding = SlidingWindowManager.layer_config(
-        uniform_spec(config.kv_cache_groups[0]), sliding_window=32
-    )
+    sliding = _sliding_spec(uniform_spec(config.kv_cache_groups[0]), 32)
     config.kv_cache_groups.append(new_kv_cache_group(["sliding"], sliding))
 
     def reachable_block_mask(cls, **kwargs):
@@ -227,8 +259,8 @@ def test_store_plans_apply_core_reachable_block_mask(monkeypatch):
 @pytest.mark.parametrize("use_eagle", [False, True])
 def test_single_sliding_window_stores_a_replayable_tail(use_eagle):
     config = _kv_cache_config()
-    config.kv_cache_groups[0].manager_config = SlidingWindowManager.config(
-        sliding_window=32
+    config.kv_cache_groups[0].kv_cache_spec = _sliding_spec(
+        uniform_spec(config.kv_cache_groups[0]), 32
     )
     config.prefix_cache_retention_interval = 0
     vllm_config = _vllm_config({})
@@ -279,9 +311,7 @@ def test_external_chunked_local_hit_preserves_absolute_positions(
     config.kv_cache_groups.append(
         new_kv_cache_group(
             ["chunked"],
-            ChunkedLocalAttentionManager.layer_config(
-                uniform_spec(config.kv_cache_groups[0]), attention_chunk_size=64
-            ),
+            _chunked_spec(uniform_spec(config.kv_cache_groups[0]), 64),
         )
     )
     codec = BlockIdentityCodec(UMBPNamespace("absolute-chunk"))
@@ -337,9 +367,7 @@ def test_eagle_lookup_includes_the_aligned_prompt_proof_block():
     config.kv_cache_groups.append(
         new_kv_cache_group(
             ["sliding"],
-            SlidingWindowManager.layer_config(
-                uniform_spec(config.kv_cache_groups[0]), sliding_window=32
-            ),
+            _sliding_spec(uniform_spec(config.kv_cache_groups[0]), 32),
             is_eagle_group=True,
         )
     )
@@ -384,8 +412,8 @@ def test_eagle_lookup_includes_the_aligned_prompt_proof_block():
 
 def test_chunk_boundary_hit_without_transfers_is_synchronous():
     config = _kv_cache_config()
-    config.kv_cache_groups[0].manager_config = ChunkedLocalAttentionManager.config(
-        attention_chunk_size=64
+    config.kv_cache_groups[0].kv_cache_spec = _chunked_spec(
+        uniform_spec(config.kv_cache_groups[0]), 64
     )
     scheduler = UMBPStoreConnectorScheduler(
         _vllm_config({}),
@@ -920,10 +948,10 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
         config,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=8 * group.page_size_bytes,
+                size=8 * group.kv_cache_spec.page_size_bytes,
                 layers=group.layer_names,
-                layer_stride=8 * group.page_size_bytes,
-                block_stride=group.page_size_bytes,
+                layer_stride=8 * group.kv_cache_spec.page_size_bytes,
+                block_stride=group.kv_cache_spec.page_size_bytes,
             )
             for group in groups
         ],
@@ -947,7 +975,7 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
     scheduler.bind_gpu_block_pool(pool)
     caches = {
         group.layer_names[0]: torch.zeros(
-            (8, group.page_size_bytes), dtype=torch.uint8, device=device
+            (8, group.kv_cache_spec.page_size_bytes), dtype=torch.uint8, device=device
         )
         for group in groups
     }
@@ -1031,7 +1059,7 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
             expected[block_id] = pages[name]
             assert torch.equal(cache, expected), name
         counters = worker.get_kv_connector_stats().reduce()
-        page_bytes = sum(group.page_size_bytes for group in groups)
+        page_bytes = sum(group.kv_cache_spec.page_size_bytes for group in groups)
         assert counters["load_num_bytes"] == page_bytes
         assert counters["store_num_bytes"] == page_bytes
     finally:
