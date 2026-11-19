@@ -342,3 +342,26 @@ def test_preview_bounds_materialized_pending_lookups():
     finally:
         gate.set()
         preview.close()
+
+
+def test_preview_bounds_completed_unconsumed_replies():
+    """A request leaving the queue must not free its unreduced reply's slot."""
+    materialized = []
+
+    def objects():
+        materialized.append("query")
+        return (("a",),)
+
+    preview = LookupPreview(capacity=3, ttl=30, pending_limit=1)
+    try:
+        assert preview.get("one", lambda keys: [True], objects, sum) is None
+        # Wait for completion without consuming/reducing the reply.
+        preview._entries["one"].result(timeout=5)
+        assert preview.get("two", lambda keys: [True], objects, sum) is None
+        assert materialized == ["query"]
+
+        assert preview.get("one", lambda keys: [True], objects, sum) == 1
+        assert preview.get("two", lambda keys: [True], objects, sum) is None
+        assert materialized == ["query", "query"]
+    finally:
+        preview.close()

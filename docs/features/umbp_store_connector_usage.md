@@ -121,6 +121,25 @@ other's objects.
 | Engine restarts | Objects remain in the server and are restored by the new engine. |
 | `POST /reset_prefix_cache?reset_external=true` | Clears the whole server pool, for every attached engine. |
 
+## Shortest-prefill-first scheduling
+
+In this fork, add `--scheduling-policy shortest-prefill-first` to the serving
+command to include UMBP prefix residency in the estimated remaining prefill
+work. This policy is opt-in. `VLLM_K3_SP_PREFILL` controls K3 sequence-parallel
+prefill kernels; it does not enable or disable the scheduling policy.
+
+The preview performs asynchronous lookup only. Pending or unavailable results
+contribute no external-hit estimate. At most two unreduced lookup replies are
+retained, including completed replies awaiting consumption; reduced hit counts
+are cached for ten seconds. If a request leaves the queue, its unconsumed reply
+can occupy a slot until expiry, temporarily limiting previews for other requests.
+
+Before scheduling a request for execution, the connector repeats the
+authoritative lookup and prepares any KV load. A preview does not reserve cache
+objects or guarantee they will remain resident. Eviction after a preview can
+therefore reduce ordering accuracy without promising an invalid cache hit.
+The preview uses the shared scheduler path for embedded and standalone pools.
+
 ## Shared options
 
 Set these options in `kv_connector_extra_config`:

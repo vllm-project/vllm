@@ -87,8 +87,9 @@ class LookupPreview:
                 del self._entries[key]
         if len(self._entries) >= self.capacity:
             return None
+        # Completed futures still retain a large reply until it is reduced.
         pending = len(self._retired) + sum(
-            isinstance(old, Future) and not old.done() for old in self._entries.values()
+            isinstance(old, Future) for old in self._entries.values()
         )
         if pending >= self.pending_limit:
             return None
