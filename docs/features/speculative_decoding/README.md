@@ -285,3 +285,17 @@ Validated scope is TP8/DCP8, PCP1, K3.1 BF16 query projection and AITER
 multistream decode. Replicated weights cost about 1.39 GiB per GPU in this
 configuration. Other quantized projection and PCP configurations need validation.
 This does not change speculative acceptance settings.
+
+### Native 96-head CPRR on ROCm
+
+`VLLM_K31_CPRR_NATIVE96=1` opts into AITER's native 96-head CPRR path
+for FP8-KV DCP verification with a configured maximum query length of 3 or 4.
+The installed AITER capability API must report native 96-head decode and
+reduction support. Otherwise, vLLM keeps its existing padded-head path.
+The flag defaults to off and must not be combined with the experimental
+`VLLM_K31_CPRR_SPLIT96` flag. Metadata and runtime head counts change together;
+attention coverage, speculative acceptance and model semantics do not change.
+
+AITER owns the temporary partial-output allocation. A compact-workspace AITER
+build can additionally reduce that allocation; this vLLM switch alone does
+not change AITER's workspace allocator.
