@@ -15,6 +15,8 @@ The test process itself never imports this module.
 """
 
 import os
+import time
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -53,3 +55,46 @@ class WideDummyModelLoader(DummyModelLoader):
 
 class WideDummyWeights:
     """Worker extension that only exists to import this module in workers."""
+
+
+def _install_write_fault(directory: Path, *, hold: bool = False) -> None:
+    """Fail or pause the external MoRI call after it posted real RDMA work."""
+    from mori.io import IOEngine
+
+    create_session = IOEngine.create_session
+
+    class Session:
+        def __init__(self, session):
+            self.session = session
+
+        def __getattr__(self, name):
+            return getattr(self.session, name)
+
+        def batch_write(self, *args):
+            status = self.session.batch_write(*args)
+            if (directory / "armed").exists():
+                (directory / "posted").write_text(str(args[-1]))
+                if not hold:
+                    raise RuntimeError(
+                        "injected failure after native MoRI WRITE submission"
+                    )
+                # Delay publication, not native completion: real RDMA may have
+                # completed, but no terminal notification can reach decode yet.
+                deadline = time.monotonic() + 90
+                while not (directory / "release").exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("test did not release posted WRITE")
+                    time.sleep(0.01)
+            return status
+
+    def faulty_session(engine, *args, **kwargs):
+        return Session(create_session(engine, *args, **kwargs))
+
+    IOEngine.create_session = faulty_session
+
+
+if fault_dir := os.environ.get("MORIIO_TEST_WRITE_FAULT_DIR"):
+    _install_write_fault(Path(fault_dir))
+
+if hold_dir := os.environ.get("MORIIO_TEST_WRITE_HOLD_DIR"):
+    _install_write_fault(Path(hold_dir), hold=True)

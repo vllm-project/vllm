@@ -84,6 +84,18 @@ class WriteTask:
 
 
 @dataclass
+class WriteCancelTask:
+    request_id: ReqId
+    transfer_id: TransferId
+    remote_notify_port: int
+    remote_ip: str
+    multi_pod_hosts: list[str]
+    remote_dp_size_local: int
+    remote_dp_size: int
+    tp_mapping: "MoRIIOWriteTPMapping | None" = None
+
+
+@dataclass
 class LayerTransferPlan:
     """Plan for transferring a single layer."""
 
@@ -536,6 +548,7 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
         self.reqs_to_save: dict[ReqId, ReqMeta] = {}
+        self.reqs_to_cancel: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
 
