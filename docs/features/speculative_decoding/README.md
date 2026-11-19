@@ -273,6 +273,19 @@ The geometry was exercised in the frozen K3/AL2.88 TP8/DCP8 PD stack; the
 new PR tree has not been GPU-requalified. The recorded 19,134.80 tok/s/GPU
 FAST result is a multi-change integration result, not an isolated BV64 gain.
 
+## Experimental K3.1 DSA query replication on ROCm
+
+For the AMD K3.1 sparse-MLA path, `VLLM_DCP_Q_REPLICATE=1` selects
+DCP-group query projection and skips the decode query all-gather. The existing
+parallel configuration also applies when the environment variable is unset.
+DCP1 retains normal TP sharding. Sparse mixed/prefill batches keep their
+original KV-gather route, and the gate/output projection keep local heads.
+
+Validated scope is TP8/DCP8, PCP1, K3.1 BF16 query projection and AITER
+multistream decode. Replicated weights cost about 1.39 GiB per GPU in this
+configuration. Other quantized projection and PCP configurations need validation.
+This does not change speculative acceptance settings.
+
 ### Native 96-head CPRR on ROCm
 
 `VLLM_K31_CPRR_NATIVE96=1` opts into AITER's native 96-head CPRR path

@@ -1095,7 +1095,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
         if num_mqa_tokens > 0:
             # A DCP ShardQ step exchanges the local heads' query (shard_q).
-            if q_dcp_replicated is not None and gathered_context is None:
+            # Sparse prefill can gather KV instead of queries. Keep that path
+            # for mixed/recovery batches; replicated Q is a decode optimization.
+            if (
+                q_dcp_replicated is not None
+                and gathered_context is None
+                and (not self.impl.is_sparse or attn_metadata.num_prefills == 0)
+            ):
                 mqa_q = q_dcp_replicated[:num_mqa_tokens]
                 qrep_decode = True
             else:
