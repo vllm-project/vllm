@@ -241,6 +241,7 @@ if TYPE_CHECKING:
     VLLM_K31_BEAT_DRAFTAR: bool = False
     VLLM_K31_BEAT_LLAG: bool = False
     VLLM_K31_BEAT_SIDECTX: bool = True
+    VLLM_K31_BEAT_SIDEPREP: bool = True
     VLLM_K31_BEAT_DRAFTMETA: bool = True
     VLLM_K31_BEAT_K2SYNC: bool = True
     VLLM_K31_BEAT_EAGERPREP: bool = True
@@ -1886,6 +1887,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rejection; the drafter's FULL graph waits for it. Same values read.
     # Under decode_backend=latency_specialized only.
     "VLLM_K31_BEAT_SIDECTX": lambda: bool(int(os.getenv("VLLM_K31_BEAT_SIDECTX", "1"))),
+    # Kimi-K3.1 on ROCm, c1: the next target step's input prep on a side stream
+    # while the drafter runs; the drafter's block-table / slot-mapping rows kept
+    # apart, the draft-token combine right before the target replay. Same
+    # launches and inputs. Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_SIDEPREP": lambda: bool(
+        int(os.getenv("VLLM_K31_BEAT_SIDEPREP", "1"))
+    ),
     # Kimi-K3.1 DSpark on ROCm: the target step skips the attention metadata of
     # groups that only hold drafter layers (the drafter builds its own), and a
     # single uniform-qo request's AITER MLA work plan comes from a closed-form

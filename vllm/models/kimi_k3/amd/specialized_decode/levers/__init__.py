@@ -56,6 +56,8 @@ DRAFTAR = "VLLM_K31_BEAT_DRAFTAR"
 LLAG = "VLLM_K31_BEAT_LLAG"
 # The drafter's fc + context K/V on a side stream during the target's sampling.
 SIDECTX = "VLLM_K31_BEAT_SIDECTX"
+# The next target step's input prep on a side stream, overlapping the drafter.
+SIDEPREP = "VLLM_K31_BEAT_SIDEPREP"
 
 LEVERS = (
     MARKOV,
@@ -74,6 +76,7 @@ LEVERS = (
     DRAFTAR,
     LLAG,
     SIDECTX,
+    SIDEPREP,
 )
 
 _active = False
@@ -119,6 +122,7 @@ def install() -> None:
         draftio,
         dspark,
         sidectx,
+        sideprep,
         mla,
         runner,
         tpgather,
@@ -130,7 +134,9 @@ def install() -> None:
     tpgather.install()
     ctxkv.install()
     draftio.install()
+    sideprep.install()
     sidectx.install()
+    sideprep.install_late()
     _installed = True
 
 
