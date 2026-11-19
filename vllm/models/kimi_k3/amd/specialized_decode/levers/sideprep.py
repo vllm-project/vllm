@@ -50,6 +50,7 @@ class _Prep:
         self.ready = torch.cuda.Event()  # drafter inputs consumed (before replay)
         self.done = torch.cuda.Event()  # drafter (and its eager tail) done
         self.have_ready = False
+        self.ready_reqs = ()
         self.active = False
         self.serial = False
         self.pending = None
@@ -143,6 +144,12 @@ def _wrap_execute_model(stock):
         if p is None or not p.have_ready:
             return stock(self, *args, **kwargs)
         p.have_ready = False
+        so = kwargs.get("scheduler_output", args[0] if args else None)
+        if not _pure_decode(so, self.speculator, p.ready_reqs):
+            # A new / finished / resumed request, a prefill chunk, a batch
+            # change: its request-state, block and KV-cache updates must not
+            # run beside the drafter. Stock order.
+            return stock(self, *args, **kwargs)
         main = torch.cuda.current_stream()
         if _PROBE:
             _probe(p)
@@ -163,6 +170,26 @@ def _wrap_execute_model(stock):
         return out
 
     return execute_model
+
+
+def _pure_decode(so, spec, ready_reqs) -> bool:
+    """The next step is the same single request's pure verify step (its
+    num_speculative_tokens drafts + 1), nothing added, finished or resumed."""
+    if so is None:
+        return False
+    n = spec.num_speculative_steps + 1
+    if so.scheduled_new_reqs or so.finished_req_ids or so.preempted_req_ids:
+        return False
+    if getattr(so.scheduled_cached_reqs, "resumed_req_ids", None):
+        return False
+    if so.scheduled_encoder_inputs or so.kv_connector_metadata is not None:
+        return False
+    if len(so.num_scheduled_tokens) != 1 or so.total_num_scheduled_tokens != n:
+        return False
+    (rid,) = so.num_scheduled_tokens
+    if (rid,) != ready_reqs:
+        return False
+    return len(so.scheduled_spec_decode_tokens.get(rid, ())) == n - 1
 
 
 def _flush(p) -> None:
@@ -329,8 +356,15 @@ def _wrap_prepare_graph_replay(stock):
             # Everything the drafter replay reads from the target's buffers has
             # been read by the eager work queued so far (SIDECTX's side work is
             # waited for in there too): the next prep may start from here.
-            p.ready.record(torch.cuda.current_stream())
-            p.have_ready = True
+            batch = kwargs.get("input_batch", args[0] if args else None)
+            dummy = kwargs.get("dummy_run", args[5] if len(args) > 5 else False)
+            ids = tuple(getattr(batch, "req_ids", ()) or ())
+            if not dummy and len(ids) == 1:
+                p.ready.record(torch.cuda.current_stream())
+                p.have_ready = True
+                p.ready_reqs = ids
+            else:
+                p.have_ready = False
         return out
 
     return _prepare_graph_replay
