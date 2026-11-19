@@ -21,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     LoadSpec,
     UMBPNamespace,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.preview import LookupPreview
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
     UMBPStoreConnectorScheduler,
 )
@@ -261,7 +262,8 @@ def test_preview_failure_is_unknown_and_does_not_publish_state():
         for _ in range(20):
             assert scheduler.preview_num_matched_tokens(request, 0) == 0
             if scheduler._preview is not None and all(
-                future.done() for future in scheduler._preview._entries.values()
+                not isinstance(entry, Future) or entry.done()
+                for entry in scheduler._preview._entries.values()
             ):
                 break
             threading.Event().wait(0.001)
@@ -269,3 +271,74 @@ def test_preview_failure_is_unknown_and_does_not_publish_state():
         assert scheduler._pending_loads == {}
     finally:
         scheduler.close()
+
+
+def test_preview_reduces_once_and_caches_the_small_result():
+    calls = 0
+
+    def lookup(objects):
+        nonlocal calls
+        calls += 1
+        return [True, False]
+
+    preview = LookupPreview(capacity=1, ttl=30, pending_limit=1)
+    try:
+        result = preview.get("one", lookup, (("a", "b"),), sum)
+        deadline = time.monotonic() + 5
+        while result is None and time.monotonic() < deadline:
+            threading.Event().wait(0.001)
+            result = preview.get("one", lookup, (("a", "b"),), sum)
+        assert result == 1
+        assert preview.get("one", lookup, (("a", "b"),), sum) == 1
+        assert calls == 1
+        entry = preview._entries["one"]
+        assert not isinstance(entry, Future)
+        assert entry[1] == 1
+    finally:
+        preview.close()
+
+
+def test_preview_does_not_evict_a_fresh_result_and_thrash():
+    calls = []
+
+    def lookup(objects):
+        calls.append(objects)
+        return [True]
+
+    preview = LookupPreview(capacity=1, ttl=30, pending_limit=1)
+    try:
+        assert preview.get("one", lookup, (("a",),), sum) is None
+        deadline = time.monotonic() + 5
+        result = None
+        while result is None and time.monotonic() < deadline:
+            threading.Event().wait(0.001)
+            result = preview.get("one", lookup, (("a",),), sum)
+        assert result == 1
+        assert preview.get("two", lookup, (("b",),), sum) is None
+        assert preview.get("one", lookup, (("a",),), sum) == 1
+        assert calls == [(("a",),)]
+    finally:
+        preview.close()
+
+
+def test_preview_bounds_materialized_pending_lookups():
+    gate = threading.Event()
+    started = threading.Event()
+    calls = []
+
+    def lookup(objects):
+        calls.append(objects)
+        started.set()
+        gate.wait(timeout=5)
+        return [True]
+
+    preview = LookupPreview(capacity=3, ttl=30, pending_limit=1)
+    try:
+        assert preview.get("one", lookup, (("a",),), sum) is None
+        assert started.wait(timeout=5)
+        assert preview.get("two", lookup, (("b",),), sum) is None
+        assert preview.get("three", lookup, (("c",),), sum) is None
+        assert calls == [(("a",),)]
+    finally:
+        gate.set()
+        preview.close()

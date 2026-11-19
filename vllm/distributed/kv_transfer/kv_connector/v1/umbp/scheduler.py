@@ -417,6 +417,10 @@ class UMBPStoreConnectorScheduler:
             thread_name_prefix="umbp-lookup",
         )
         self._preview: LookupPreview | None = None
+        max_num_seqs = getattr(
+            getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 32
+        )
+        self._preview_capacity = min(128, max(32, int(max_num_seqs)))
         self._requests: dict[str, Request] = {}
         self._request_trackers: dict[str, RequestTracker] = {}
         self._pending_finished_stores: dict[str, list[BlockTransferPlan]] = {}
@@ -544,13 +548,20 @@ class UMBPStoreConnectorScheduler:
             hashes,
         )
         if self._preview is None:
-            self._preview = LookupPreview()
-        hits = self._preview.get(identity, self._lookup_all_ranks, build_objects)
-        if hits is None:
-            return 0
-        if context is None:
-            context = self._build_lookup_context(request, local_tokens, hashes)
-        return self._reduce_lookup_hits(context, hits)[0]
+            self._preview = LookupPreview(capacity=self._preview_capacity)
+
+        def reduce_hits(hits: list[bool]) -> int:
+            nonlocal context
+            if context is None:
+                context = self._build_lookup_context(request, local_tokens, hashes)
+            return self._reduce_lookup_hits(context, hits)[0]
+
+        return (
+            self._preview.get(
+                identity, self._lookup_all_ranks, build_objects, reduce_hits
+            )
+            or 0
+        )
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
