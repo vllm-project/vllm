@@ -260,6 +260,19 @@ necessary before production use.
 - [Information on batch expansion](https://docs.google.com/document/d/1T-JaS2T1NRfdP51qzqpyakoCXxSXTtORppiwaj5asxA/edit#heading=h.kk7dq05lc6q8)
 - [Dynamic speculative decoding](https://github.com/vllm-project/vllm/issues/4565)
 
+### AMD RecoverSSM verification tiling
+
+With `--use-replayssm`, gfx950 uses a 64-wide value tile for BF16 KDA
+verification when the batch has at least 32 requests, query length is 4,
+there are 12 local heads, key/value dimensions are 128, and checkpoint state
+is FP32. Other hardware, smaller batches and other shapes retain the
+32-wide tile. This changes launch geometry, not accepted-state commit or
+speculative acceptance semantics. No additional flag is required.
+
+The geometry was exercised in the frozen K3/AL2.88 TP8/DCP8 PD stack; the
+new PR tree has not been GPU-requalified. The recorded 19,134.80 tok/s/GPU
+FAST result is a multi-change integration result, not an isolated BV64 gain.
+
 ## Experimental K3.1 DSA query replication on ROCm
 
 For the AMD K3.1 sparse-MLA path, `VLLM_DCP_Q_REPLICATE=1` selects
@@ -273,15 +286,16 @@ multistream decode. Replicated weights cost about 1.39 GiB per GPU in this
 configuration. Other quantized projection and PCP configurations need validation.
 This does not change speculative acceptance settings.
 
-### AMD RecoverSSM verification tiling
+### Native 96-head CPRR on ROCm
 
-With `--use-replayssm`, gfx950 uses a 64-wide value tile for BF16 KDA
-verification when the batch has at least 32 requests, query length is 4,
-there are 12 local heads, key/value dimensions are 128, and checkpoint state
-is FP32. Other hardware, smaller batches and other shapes retain the
-32-wide tile. This changes launch geometry, not accepted-state commit or
-speculative acceptance semantics. No additional flag is required.
+`VLLM_K31_CPRR_NATIVE96=1` opts into AITER's native 96-head CPRR path
+for FP8-KV DCP verification with a configured maximum query length of 3 or 4.
+The installed AITER capability API must report native 96-head decode and
+reduction support. Otherwise, vLLM keeps its existing padded-head path.
+The flag defaults to off and must not be combined with the experimental
+`VLLM_K31_CPRR_SPLIT96` flag. Metadata and runtime head counts change together;
+attention coverage, speculative acceptance and model semantics do not change.
 
-The geometry was exercised in the frozen K3/AL2.88 TP8/DCP8 PD stack; the
-new PR tree has not been GPU-requalified. The recorded 19,134.80 tok/s/GPU
-FAST result is a multi-change integration result, not an isolated BV64 gain.
+AITER owns the temporary partial-output allocation. A compact-workspace AITER
+build can additionally reduce that allocation; this vLLM switch alone does
+not change AITER's workspace allocator.

@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
 )
 
 from .utils import make_moriio_writer
@@ -93,14 +94,7 @@ def _remote_meta(num_blocks: int = 16) -> SimpleNamespace:
 
 
 def _wrapper_for_messages() -> Any:
-    wrapper = MoRIIOWrapper.__new__(MoRIIOWrapper)
-    wrapper.lock = threading.Lock()
-    wrapper.done_remote_allocate_req_dict = {}
-    wrapper.done_req_ids = []
-    wrapper.done_write_cache_req_ids = []
-    wrapper._write_done_counts = {}
-    wrapper._terminal_transfer_ids = OrderedDict()
-    return wrapper
+    return MoRIIOWrapper()
 
 
 def _write_task(layer_name: str, transfer_id: str = "xfer") -> Any:
@@ -467,6 +461,9 @@ def test_hybrid_write_posts_both_regions_before_layer_completion():
     worker._mamba_blocks_for_layer = lambda name, blocks: (
         MoRIIOConnectorWorker._mamba_blocks_for_layer(worker, name, blocks)
     )
+    worker._mamba_region_mr_offsets = (
+        MoRIIOConnectorWorker._mamba_region_mr_offsets.__get__(worker)
+    )
     writer = make_moriio_writer(worker)
     task = _write_task("kda")
     task.local_block_ids = [[], [1], [3]]
@@ -547,7 +544,15 @@ def test_write_completion_notifies_once_after_all_sealed_writes_finish():
     writer._mark_write_done("xfer", request_info)
     writer._finalize_if_complete("xfer", request_info)
 
-    assert wrapper.notifications == [("xfer", "127.0.0.1", 7002, "write_done", None)]
+    assert wrapper.notifications == [
+        (
+            "xfer",
+            "127.0.0.1",
+            7002,
+            "write_done",
+            {"num_writers": 1, "writer_rank": 2},
+        )
+    ]
     assert wrapper.done_req_ids == [MoRIIOTransferAck("xfer")]
     assert wrapper.done_remote_allocate_req_dict == {}
     assert wrapper.wait_count == 1
@@ -583,7 +588,7 @@ def test_moriio_wrapper_waits_scoped_statuses_without_global_drain():
     assert wrapper.transfer_status == [global_status]
 
 
-def test_write_failure_marks_terminal_and_clears_scheduled_state():
+def test_write_failure_preserves_ownership_and_surfaces_to_engine():
     wrapper = _wrapper_for_messages()
     wrapper.done_remote_allocate_req_dict["xfer"] = RemoteAllocInfo(block_ids=[[4, 5]])
     writer = make_moriio_writer(SimpleNamespace(moriio_wrapper=wrapper))
@@ -591,14 +596,18 @@ def test_write_failure_marks_terminal_and_clears_scheduled_state():
     writer._scheduled_layers["xfer"] = {"dense0", "indexer"}
     writer._sealed_writes["xfer"] = 2
 
-    writer._mark_request_done("xfer")
+    failure = RuntimeError("RDMA fence failed")
+    writer._record_write_error(failure)
 
-    assert wrapper.done_req_ids == [MoRIIOTransferAck("xfer")]
-    assert wrapper.done_remote_allocate_req_dict == {}
-    assert wrapper._is_transfer_terminal_locked("xfer")
-    assert "xfer" not in writer._scheduled_writes
-    assert "xfer" not in writer._scheduled_layers
-    assert "xfer" not in writer._sealed_writes
+    assert wrapper.done_req_ids == []
+    assert "xfer" in wrapper.done_remote_allocate_req_dict
+    assert not wrapper._is_transfer_terminal_locked("xfer")
+    assert writer._scheduled_writes["xfer"] == 2
+    assert writer._scheduled_layers["xfer"] == {"dense0", "indexer"}
+    assert writer._sealed_writes["xfer"] == 2
+    with pytest.raises(MoRIIOError, match="transfers remain held") as caught:
+        writer.check_health()
+    assert caught.value.__cause__ is failure
 
 
 def test_schedule_write_rejects_terminal_transfer_without_recreating_state():
@@ -609,7 +618,9 @@ def test_schedule_write_rejects_terminal_transfer_without_recreating_state():
     writer._scheduled_layers["xfer"] = {"dense0"}
     writer._sealed_writes["xfer"] = 1
 
-    writer._mark_request_done("xfer")
+    with wrapper.lock:
+        wrapper._mark_transfer_terminal_locked("xfer")
+    writer._clear_transfer_state("xfer")
 
     assert not writer.schedule_write(_write_task("indexer"))
     assert writer._write_task_q.empty()
@@ -1112,3 +1123,47 @@ def test_remote_mamba_slots_must_be_non_negative():
 
     with pytest.raises(ValueError, match="must be non-negative"):
         moriio_layout.apply_mamba_offset_template(template, [1], [-1])
+
+
+@pytest.mark.parametrize(
+    "prompt,extra,expected",
+    [
+        (3, 0, [10]),
+        (4, 0, [10]),
+        (8, 0, [10, 11]),
+        (12, 0, [11, 12]),
+        (15, 0, [12, 13]),
+        (16, 0, [12, 13]),
+        (15, 2, [11, 12, 13]),
+    ],
+)
+def test_prompt_window_excludes_speculative_tail(prompt, extra, expected):
+    spec = SlidingWindowSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+        sliding_window=8,
+        extra_retained_tokens=extra,
+        dcp_sharded=False,
+    )
+    # Absolute token-position table includes allocations beyond the prompt.
+    assert (
+        moriio_layout.select_prompt_attention_blocks(
+            [10, 11, 12, 13, 14, 15], spec, prompt, 2
+        )
+        == expected
+    )
+
+
+def test_prompt_full_attention_preserves_dcp_span():
+    spec = FullAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+        dcp_sharded=True,
+    )
+    assert moriio_layout.select_prompt_attention_blocks(
+        [10, 11, 12, 13], spec, 9, 2
+    ) == [10, 11]

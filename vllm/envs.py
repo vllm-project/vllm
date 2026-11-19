@@ -143,6 +143,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_DCP_VUP_RS: bool = False
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
     VLLM_ROCM_MEM_HEADROOM_GIB: float = 0.0
+    VLLM_SWA_FINE_GRAINED_PREFIX_HITS: bool = True
+    VLLM_SWA_FINE_GRAINED_PREFIX_HITS_LOG: bool = False
     VLLM_PREFILL_CADENCE_NO_ESCAPE: bool = False
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
@@ -235,9 +237,13 @@ if TYPE_CHECKING:
     VLLM_K31_BEAT_MARKOV: bool = True
     VLLM_K31_BEAT_DRAFTMETA: bool = True
     VLLM_K31_BEAT_K2SYNC: bool = True
-    VLLM_K31_DCP_PREFILL_PACK_QUERY: bool = False
     VLLM_K31_BEAT_EAGERPREP: bool = True
     VLLM_K31_BEAT_KDAK1: bool = True
+    VLLM_K31_BEAT_DRAFTFC: bool = True
+    VLLM_K31_BEAT_LOGITSAG: bool = True
+    VLLM_K31_BEAT_MARKOVTP: bool = True
+    VLLM_K31_BEAT_CTXKV: bool = True
+    VLLM_K31_DRAFT_FLYDSL_ATTN: bool = True
     VLLM_KIMI_SD_DSA: Literal["off", "split", "fused", "auto"] = "auto"
     VLLM_KIMI_SD_DSA_SPLITS: int = 16
     VLLM_KIMI_SD_DSA_FOLD: bool = True
@@ -1356,6 +1362,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # After KV cache and CUDA graph allocation, cap the torch caching
     # allocator so >= this many GiB of device memory stay free for ROCr queue
     # scratch and RCCL buffers, which grow lazily. 0 disables the cap.
+    # Let sliding-window KV cache groups serve fine-grained (prefix_match_unit)
+    # prefix-cache hits, so hybrid models keep sub-block hits with an SWA group.
+    "VLLM_SWA_FINE_GRAINED_PREFIX_HITS": lambda: bool(
+        int(os.getenv("VLLM_SWA_FINE_GRAINED_PREFIX_HITS", "1"))
+    ),
+    # Log every fine-grained sliding-window / offload-tier hit (debug).
+    "VLLM_SWA_FINE_GRAINED_PREFIX_HITS_LOG": lambda: bool(
+        int(os.getenv("VLLM_SWA_FINE_GRAINED_PREFIX_HITS_LOG", "0"))
+    ),
     "VLLM_ROCM_MEM_HEADROOM_GIB": lambda: float(
         os.getenv("VLLM_ROCM_MEM_HEADROOM_GIB", "0")
     ),
@@ -1834,10 +1849,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # single uniform-qo request's AITER MLA work plan comes from a closed-form
     # kernel (checked against get_mla_metadata_v1 once per shape) instead of
     # AITER's one-wavefront serial planner. Under
-    # Pack valid sparse DCP indices for K3 prefill batches of at least 64 rows.
-    "VLLM_K31_DCP_PREFILL_PACK_QUERY": lambda: bool(
-        int(os.getenv("VLLM_K31_DCP_PREFILL_PACK_QUERY", "0"))
-    ),
     # decode_backend=latency_specialized only.
     "VLLM_K31_BEAT_DRAFTMETA": lambda: bool(
         int(os.getenv("VLLM_K31_BEAT_DRAFTMETA", "1"))
@@ -1861,6 +1872,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of draining from L2 at kernel end. Bit-exact. Under
     # decode_backend=latency_specialized only.
     "VLLM_K31_BEAT_KDAK1": lambda: bool(int(os.getenv("VLLM_K31_BEAT_KDAK1", "1"))),
+    # Kimi-K3.1 DSpark on ROCm: a DFlash-family draft's replicated aux-hidden
+    # fc (5 x 7168 -> 7168 bf16, ~0.5 GB a rank) keeps 1 / TP of its output
+    # columns a rank and all-gathers the outputs. Under
+    # decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_DRAFTFC": lambda: bool(int(os.getenv("VLLM_K31_BEAT_DRAFTFC", "1"))),
+    # Kimi-K3.1 on ROCm: the lm_head logits all-gather (target and draft) over
+    # the TP group's AITER IPC all-gather instead of RCCL when it fits its
+    # buffer. Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_LOGITSAG": lambda: bool(
+        int(os.getenv("VLLM_K31_BEAT_LOGITSAG", "1"))
+    ),
+    # Kimi-K3.1 DSpark on ROCm: the fused Markov launches (one request) split
+    # the vocabulary over TP, all-gathering the step maxima between launches.
+    # Same tokens and logits. Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_MARKOVTP": lambda: bool(
+        int(os.getenv("VLLM_K31_BEAT_MARKOVTP", "1"))
+    ),
+    # Kimi-K3.1 on ROCm: a DFlash-family draft's context K norm, RoPE and
+    # per-layer cache writes as one launch (bf16 TRITON_ATTN-layout caches).
+    # Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_CTXKV": lambda: bool(int(os.getenv("VLLM_K31_BEAT_CTXKV", "1"))),
+    # Kimi-K3.1 on ROCm: a GQA sliding-window draft (the release DSpark) gets
+    # KIMI_K3_FLYDSL_SWA_GQA, TRITON_ATTN with a FlyDSL decode/verify kernel
+    # (gfx950; calls outside it fall back to Triton and log why). 0 keeps
+    # TRITON_ATTN.
+    "VLLM_K31_DRAFT_FLYDSL_ATTN": lambda: bool(
+        int(os.getenv("VLLM_K31_DRAFT_FLYDSL_ATTN", "1"))
+    ),
     # Kimi-K3.1 specialized decode on MI355X: how the DSA layers' sparse
     # attention runs. "off" keeps vLLM's attention ops then K2; "split" runs
     # it as a split-K launch whose partials K2 combines (with W_UV and the

@@ -234,7 +234,9 @@ def _query_buffers(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return payload, scales
 
 
-def quantize_queries(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize_queries(
+    q: torch.Tensor, heads_per_program: int = 16
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize [rows, heads, 128] without folding scales into head weights."""
     payload, scales = _query_buffers(q)
     rows, heads, _ = q.shape
