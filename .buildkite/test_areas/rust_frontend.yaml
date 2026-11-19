@@ -202,7 +202,7 @@ steps:
 - label: ":nvidia: (H200 MIG 18GB) Rust Frontend Core Correctness"
   key: rust-frontend-core-correctness
   automatic_shard: true
-  timeout_in_minutes: 20
+  timeout_in_minutes: 25
   device: h200_18gb
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
@@ -211,11 +211,13 @@ steps:
   - tests/utils.py
   - tests/entrypoints/openai/correctness/test_lmeval.py
   - tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
+  - tests/v1/determinism/test_online_batch_invariance.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
   - pytest -v -s tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
+  - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
   mirror:
     amd:
       automatic_shard: true
@@ -231,6 +233,7 @@ steps:
       - tests/utils.py
       - tests/entrypoints/openai/correctness/test_lmeval.py
       - tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
+      - tests/v1/determinism/test_online_batch_invariance.py
       - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) Rust Frontend Chat Completions"
