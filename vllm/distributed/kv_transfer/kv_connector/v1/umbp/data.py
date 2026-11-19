@@ -19,13 +19,12 @@ from enum import StrEnum
 from typing import Any, NamedTuple, overload
 
 import torch
+
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
-from vllm.v1.kv_cache_layout import KVCacheLayout
-
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -36,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
     compute_layer_kv_cache_shape_bytes,
     compute_layout_strides,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
 def _layer_specs(group: KVCacheGroupSpec) -> dict[str, KVCacheSpec]:
@@ -220,9 +220,16 @@ def _engine_may_load_foreign_kv(vllm_config: Any) -> bool:
     while they create their connector.
     """
     from vllm.config import get_current_vllm_config_or_none
-    from vllm.distributed.kv_transfer.kv_connector.utils import (
-        kv_connector_may_load_foreign_kv,
+    from vllm.distributed.kv_transfer.kv_connector import utils as connector_utils
+
+    kv_connector_may_load_foreign_kv = getattr(
+        connector_utils, "kv_connector_may_load_foreign_kv", None
     )
+    if kv_connector_may_load_foreign_kv is None:
+        # Older tracking bases do not have MultiConnector or its canonical-KV
+        # contract. On those bases UMBP is the only configured connector, so
+        # every byte it restores came from vLLM's own cache writer.
+        return False
 
     engine_config = get_current_vllm_config_or_none()
     if engine_config is None or engine_config.kv_transfer_config is None:
