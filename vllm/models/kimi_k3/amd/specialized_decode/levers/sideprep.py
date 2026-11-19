@@ -25,6 +25,7 @@ inputs. Any step that is not a one-request FULL replay waits for the drafter
 before its prep (stock order). Under decode_backend=latency_specialized only."""
 
 import functools
+import os
 
 import torch
 
@@ -34,6 +35,10 @@ from vllm.models.kimi_k3.amd.specialized_decode.levers import SIDEPREP, lever_on
 logger = init_logger(__name__)
 
 _MARK = "__sd_sideprep__"
+# VLLM_K31_SIDEPREP_PROBE=1: when the host reaches execute_model, relative to the
+# drafter's end (an event on an idle stream vs the drafter-done event), logged
+# every 256 steps: > 0 = the host was early (overlap possible).
+_PROBE = os.getenv("VLLM_K31_SIDEPREP_PROBE", "0") == "1"
 
 
 class _Prep:
@@ -139,6 +144,8 @@ def _wrap_execute_model(stock):
             return stock(self, *args, **kwargs)
         p.have_ready = False
         main = torch.cuda.current_stream()
+        if _PROBE:
+            _probe(p)
         p.done.record(main)
         p.stream.wait_event(p.ready)
         p.active, p.serial, p.pending, p.staged = True, False, None, False
@@ -327,3 +334,28 @@ def _wrap_prepare_graph_replay(stock):
         return out
 
     return _prepare_graph_replay
+
+
+def _probe(p) -> None:
+    if not hasattr(p, "_pr"):
+        p._pr = {"idle": torch.cuda.Stream(device=p.staging[0].device), "q": [],
+                 "lead": [], "n": 0}  # fmt: skip
+    pr = p._pr
+    # Finished pairs from earlier steps (both events long done by now).
+    while pr["q"] and pr["q"][0][1].query():
+        a, b = pr["q"].pop(0)
+        pr["lead"].append(a.elapsed_time(b) * 1000.0)  # us host-arrival -> drafter end
+    a = torch.cuda.Event(enable_timing=True)
+    b = torch.cuda.Event(enable_timing=True)
+    a.record(pr["idle"])  # completes ~when the host issues it (idle stream)
+    b.record(torch.cuda.current_stream())  # completes when the drafter is done
+    pr["q"].append((a, b))
+    pr["n"] += 1
+    if pr["n"] % 256 == 0 and pr["lead"]:
+        v = sorted(pr["lead"])
+        logger.info(
+            "SIDEPREP probe: host reaches execute_model %.0f us before the drafter "
+            "ends (median of %d; p10 %.0f, p90 %.0f)",
+            v[len(v) // 2], len(v), v[len(v) // 10], v[9 * len(v) // 10],
+        )  # fmt: skip
+        pr["lead"].clear()
