@@ -8,13 +8,14 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
-from vllm.platforms import current_platform
 
 from tests.v1.kv_connector.umbp_test_utils import (
+    _hybrid_kv_cache_config,
     _kv_cache_config,
     _SchedulerHandle,
     _vllm_config,
 )
+from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockIdentityCodec,
     LoadSpec,
@@ -23,6 +24,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
     UMBPStoreConnectorScheduler,
 )
+from vllm.platforms import current_platform
+from vllm.v1.request import Request
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -193,5 +196,76 @@ def test_async_lookup_failure_recomputes_and_allows_retry(failure):
                 result = scheduler.get_num_new_matched_tokens(request, 0)
             assert result == expected
             handle.hits = [True]
+    finally:
+        scheduler.close()
+
+
+def _preview_request(request_id="preview", length=49):
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=list(range(length)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=lambda request: [
+            bytes([index]) for index in range(request.num_tokens // 16)
+        ],
+    )
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_preview_is_advisory_and_admission_rechecks_eviction(hybrid):
+    class _MutableHandle(_SchedulerHandle):
+        present = True
+
+        def lookup(self, keys):
+            return [self.present] * len(keys)
+
+    handle = _MutableHandle([])
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded"}),
+        _hybrid_kv_cache_config() if hybrid else _kv_cache_config(),
+        handle,
+        BlockIdentityCodec(UMBPNamespace("preview")),
+    )
+    request = _preview_request()
+    try:
+        deadline = time.monotonic() + 5
+        matched = scheduler.preview_num_matched_tokens(request, 0)
+        while not matched and time.monotonic() < deadline:
+            threading.Event().wait(0.001)
+            matched = scheduler.preview_num_matched_tokens(request, 0)
+        assert matched > 0
+        assert scheduler._load_specs == {}
+        assert scheduler._pending_loads == {}
+
+        handle.present = False
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert scheduler._load_specs == {}
+    finally:
+        scheduler.close()
+
+
+def test_preview_failure_is_unknown_and_does_not_publish_state():
+    class _FailingHandle(_SchedulerHandle):
+        def lookup(self, keys):
+            raise TimeoutError("preview timeout")
+
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded"}),
+        _kv_cache_config(),
+        _FailingHandle([]),
+        BlockIdentityCodec(UMBPNamespace("preview-failure")),
+    )
+    request = _preview_request()
+    try:
+        for _ in range(20):
+            assert scheduler.preview_num_matched_tokens(request, 0) == 0
+            if scheduler._preview is not None and all(
+                future.done() for future in scheduler._preview._entries.values()
+            ):
+                break
+            threading.Event().wait(0.001)
+        assert scheduler._load_specs == {}
+        assert scheduler._pending_loads == {}
     finally:
         scheduler.close()

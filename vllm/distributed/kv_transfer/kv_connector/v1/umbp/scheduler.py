@@ -67,6 +67,7 @@ from .data import (
     UMBPConnectorMetadata,
     UMBPConnectorWorkerMetadata,
 )
+from .preview import LookupPreview
 from .runtime import UMBPSchedulerHandle
 
 logger = init_logger(__name__)
@@ -415,6 +416,7 @@ class UMBPStoreConnectorScheduler:
             max_workers=int(extra.get("lookup_workers", 2)),
             thread_name_prefix="umbp-lookup",
         )
+        self._preview: LookupPreview | None = None
         self._requests: dict[str, Request] = {}
         self._request_trackers: dict[str, RequestTracker] = {}
         self._pending_finished_stores: dict[str, list[BlockTransferPlan]] = {}
@@ -509,6 +511,47 @@ class UMBPStoreConnectorScheduler:
         self.runtime = runtime
         self.codec = codec
 
+    def preview_num_matched_tokens(self, request: Request, local_tokens: int) -> int:
+        """Estimate external hits without publishing admission state."""
+        align = (
+            self.hash_block_size if self.enable_partial_hash_hits else self.block_size
+        )
+        if (
+            not self.enable_lookup
+            or self.runtime is None
+            or getattr(request, "skip_reading_external_kv", False)
+            or local_tokens % self.block_size
+            or request.num_tokens < align
+            or not request.block_hashes
+            or not self.kv_cache_config.prefix_cacheable_group_ids
+            or request.num_tokens - 1 <= local_tokens
+        ):
+            return 0
+
+        hashes = tuple(request.block_hashes)
+        context: _LookupContext | None = None
+
+        def build_objects() -> tuple[tuple[str, ...], ...]:
+            nonlocal context
+            context = self._build_lookup_context(request, local_tokens, hashes)
+            return tuple(context.object_keys)
+
+        identity = (
+            id(request),
+            request.request_id,
+            local_tokens,
+            request.num_tokens,
+            hashes,
+        )
+        if self._preview is None:
+            self._preview = LookupPreview()
+        hits = self._preview.get(identity, self._lookup_all_ranks, build_objects)
+        if hits is None:
+            return 0
+        if context is None:
+            context = self._build_lookup_context(request, local_tokens, hashes)
+        return self._reduce_lookup_hits(context, hits)[0]
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -575,14 +618,50 @@ class UMBPStoreConnectorScheduler:
         except Exception as exc:
             logger.debug("UMBP lookup failed request=%s: %s", request.request_id, exc)
             return 0, False
+        need_to_load, block_hashes_by_group = self._reduce_lookup_hits(context, hits)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "UMBP lookup result request=%s keys=%s rank_hits=%s load_tokens=%d",
+                request.request_id,
+                context.keys,
+                hits,
+                need_to_load,
+            )
+        matched_tokens = num_computed_tokens + need_to_load
+        if need_to_load <= 0:
+            return 0, False
+        self._load_specs[request.request_id] = LoadSpec(
+            local_tokens=num_computed_tokens,
+            external_tokens=matched_tokens,
+            block_hashes_by_group=block_hashes_by_group,
+        )
+        load_async = self.load_async
+        if block_hashes_by_group and not any(
+            block_hash is not None
+            for group_id, group_hashes in zip(
+                group_ids, block_hashes_by_group, strict=True
+            )
+            for index, block_hash in enumerate(group_hashes)
+            if index >= num_computed_tokens // self.group_block_sizes[group_id]
+        ):
+            load_async = False
+        return need_to_load, load_async
+
+    def _reduce_lookup_hits(
+        self, context: _LookupContext, hits: list[bool]
+    ) -> tuple[int, tuple[tuple[bytes | None, ...], ...]]:
+        """Reduce residency results without creating load or transfer state."""
+        group_ids = self.kv_cache_config.prefix_cacheable_group_ids
+        num_computed_tokens = context.local_tokens
+        max_external_token = context.num_tokens - 1
         keys = context.keys
         logical_objects_by_group = context.objects
         if len(hits) != len(keys):
             logger.debug(
                 "UMBP lookup returned an invalid result length request=%s",
-                request.request_id,
+                context.request.request_id,
             )
-            return 0, False
+            return 0, ()
         assert self.codec is not None
         offset = 0
         logical_hits_by_group: dict[int, list[bool]] = {}
@@ -622,43 +701,14 @@ class UMBPStoreConnectorScheduler:
             if self.use_eagle:
                 # As core's coordinator: the drafter recomputes the last block.
                 matched_units = max(0, matched_units - units_per_block)
-            need_to_load = matched_units * self._lookup_units[group_id]
-            block_hashes_by_group: tuple[tuple[bytes | None, ...], ...] = ()
-        else:
-            need_to_load, block_hashes_by_group = self._coordinate_external_hits(
-                list(context.hashes),
-                num_computed_tokens,
-                max_external_token - num_computed_tokens,
-                logical_objects_by_group,
-                logical_hits_by_group,
-            )
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "UMBP lookup result request=%s keys=%s group_hits=%s load_tokens=%d",
-                request.request_id,
-                keys,
-                logical_hits_by_group,
-                need_to_load,
-            )
-        matched_tokens = num_computed_tokens + need_to_load
-        if need_to_load <= 0:
-            return 0, False
-        self._load_specs[request.request_id] = LoadSpec(
-            local_tokens=num_computed_tokens,
-            external_tokens=matched_tokens,
-            block_hashes_by_group=block_hashes_by_group,
+            return matched_units * self._lookup_units[group_id], ()
+        return self._coordinate_external_hits(
+            list(context.hashes),
+            num_computed_tokens,
+            max_external_token - num_computed_tokens,
+            logical_objects_by_group,
+            logical_hits_by_group,
         )
-        load_async = self.load_async
-        if block_hashes_by_group and not any(
-            block_hash is not None
-            for group_id, group_hashes in zip(
-                group_ids, block_hashes_by_group, strict=True
-            )
-            for index, block_hash in enumerate(group_hashes)
-            if index >= num_computed_tokens // self.group_block_sizes[group_id]
-        ):
-            load_async = False
-        return need_to_load, load_async
 
     def _build_lookup_context(
         self, request: Request, local_tokens: int, hashes: tuple[bytes, ...]
@@ -2093,6 +2143,8 @@ class UMBPStoreConnectorScheduler:
         for pending in self._pending_lookups.values():
             pending.future.cancel()
         self._pending_lookups.clear()
+        if self._preview is not None:
+            self._preview.clear()
         self._load_specs.clear()
         self._pending_loads.clear()
         self._lazy_scan_pending = False
@@ -2114,6 +2166,8 @@ class UMBPStoreConnectorScheduler:
         return cleared
 
     def close(self) -> None:
+        if self._preview is not None:
+            self._preview.close()
         self._lookup_executor.shutdown(wait=True, cancel_futures=True)
         self._pending_lookups.clear()
         if self.runtime is not None:

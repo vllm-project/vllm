@@ -181,6 +181,11 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 ),
             )
 
+    @property
+    def scheduler_manager(self) -> UMBPStoreConnectorScheduler | None:
+        """Expose the read-only preview interface used by private SPF."""
+        return self.connector_scheduler
+
     def _codec(self, namespace: UMBPNamespace) -> BlockIdentityCodec:
         topology = self._topology
         return BlockIdentityCodec(
