@@ -130,6 +130,25 @@ vllm serve <model> \
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
+## Shared Memory (`/dev/shm`)
+
+With `CPUOffloadingSpec` on CUDA and XPU, and with `TieringOffloadingSpec` on
+any platform, the CPU tier is backed by files in `/dev/shm` rather than private
+process memory. A single-node engine needs up to `cpu_bytes_to_use` of free
+space there (`--kv-offloading-size` sets it in GiB), plus room for other users
+of `/dev/shm`; data-parallel engines on the same node each allocate their own
+tier. vLLM checks the free space at startup, before allocating the tier, and
+fails with an `Insufficient space in /dev/shm` error if the tier does not fit.
+
+Containers often get a small `/dev/shm`; Docker's default is 64 MiB. Raise it
+with `--shm-size`, or share the host's with `--ipc=host`. On Kubernetes, mount
+an `emptyDir` with `medium: Memory` at `/dev/shm`, as in the
+[Kubernetes examples](../deployment/k8s.md#deployment-with-gpus), and set its
+`sizeLimit` to fit the tier. Files in a memory-backed `/dev/shm` count toward
+the memory limit of the container that writes them, so raise that limit too;
+vLLM logs a warning at startup when less memory is left under the limit than
+the tier needs.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |
