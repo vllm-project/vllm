@@ -4,8 +4,9 @@
 
 ROCm exposes the same `torch.cuda` and `CudaRTLibrary` (HIP) surface, so only
 the differences live here: ROCm host mappings are not dereferenceable by the
-Triton kernel, and neither the shared mmap region nor deferred host setup is
-used.
+Triton kernel, and deferred host setup is not used. CPUOffloadingSpec uses the
+shared mmap region only when its host registrations fit the amdkfd system memory
+limit.
 """
 
 from collections.abc import Callable, Sequence
@@ -19,7 +20,7 @@ class RocmRuntime(CudaRuntime):
     """Platform services for ROCm GPUs."""
 
     # Deferred host setup, the only caller of capture relaxation, is off.
-    capabilities = RuntimeCapabilities(cpu_offload=True)
+    capabilities = RuntimeCapabilities(cpu_offload=True, shared_region=True)
 
     def _select_copy_fn(
         self,

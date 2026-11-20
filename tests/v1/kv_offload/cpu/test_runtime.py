@@ -28,7 +28,8 @@ PAGE = 0x100
         (
             PlatformEnum.ROCM,
             RocmRuntime,
-            RuntimeCapabilities(cpu_offload=True),
+            # CPUOffloadingSpec still checks the amdkfd limit before using it.
+            RuntimeCapabilities(cpu_offload=True, shared_region=True),
         ),
         (
             PlatformEnum.XPU,

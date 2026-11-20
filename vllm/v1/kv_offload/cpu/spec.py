@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import mmap
 from typing import Any
 
+import psutil
+import torch
 from typing_extensions import override
 
 from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingCounterMetadata,
@@ -25,11 +30,52 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
-from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
+from vllm.v1.kv_offload.cpu.worker import (
+    MIN_HOST_REGISTER_SAVED_BYTES,
+    CPUOffloadingWorker,
+)
 
 logger = init_logger(__name__)
 
 _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
+
+# AMDGPU_RESERVE_MEM_LIMIT in drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gpuvm.c
+_KFD_RESERVE_MEM_LIMIT = 3 << 29
+_KFD_NO_SYSTEM_MEM_LIMIT = "/sys/module/amdgpu/parameters/no_system_mem_limit"
+# Left for each worker's other amdkfd-charged host memory. With GLM-5.3 FP8 at TP8 on
+# MI308X, those allocations held about 62 GiB of the limit, or 7.8 GiB per worker.
+_KFD_WORKER_HEADROOM = 10 << 30
+
+
+def _rocm_kfd_system_mem_limit() -> int | None:
+    """The amdkfd node-wide limit on system memory mapped for GPU access, in
+    bytes, or None when `amdgpu.no_system_mem_limit` lifts it.
+
+    Mirrors amdgpu_amdkfd_gpuvm_init_mem_limits(). Every host registration is
+    charged its full length against this one limit, per registering process."""
+    try:
+        with open(_KFD_NO_SYSTEM_MEM_LIMIT) as f:
+            if f.read().strip() in ("Y", "1"):
+                return None
+    except OSError:
+        pass
+    mem = psutil.virtual_memory().total
+    limit = mem - (mem >> 6)
+    if limit < 2 * _KFD_RESERVE_MEM_LIMIT:
+        return limit >> 1
+    return limit - _KFD_RESERVE_MEM_LIMIT
+
+
+def _all_workers_group():
+    from vllm.distributed.parallel_state import (
+        get_inner_dp_world_group,
+        get_world_group,
+    )
+
+    try:
+        return get_inner_dp_world_group()
+    except AssertionError:
+        return get_world_group()
 
 
 def _all_workers_barrier() -> None:
@@ -37,16 +83,18 @@ def _all_workers_barrier() -> None:
 
     A superset of the node-local mmap openers suffices: once the barrier
     releases, every worker sharing the region file has mapped it."""
-    from vllm.distributed.parallel_state import (
-        get_inner_dp_world_group,
-        get_world_group,
-    )
+    _all_workers_group().barrier()
 
-    try:
-        group = get_inner_dp_world_group()
-    except AssertionError:
-        group = get_world_group()
-    group.barrier()
+
+def _all_workers_min_max(value: int) -> tuple[int, int]:
+    """The smallest and largest `value` over every worker rank (gloo cpu group)."""
+    values = torch.tensor([-value, value], dtype=torch.int64)
+    torch.distributed.all_reduce(
+        values,
+        op=torch.distributed.ReduceOp.MAX,
+        group=_all_workers_group().cpu_group,
+    )
+    return -int(values[0]), int(values[1])
 
 
 class CPUOffloadingSpec(OffloadingSpec):
@@ -275,7 +323,90 @@ class CPUOffloadingSpec(OffloadingSpec):
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private
         per-rank tensor); replicated-layout dedup is gated on this being True."""
-        return self._runtime.capabilities.shared_region
+        if not self._runtime.capabilities.shared_region:
+            return False
+        if current_platform.is_rocm():
+            # Count every DP engine as if on this node: overcounting only keeps
+            # the private buffers.
+            reason = self._rocm_shared_region_over_kfd_limit(
+                whole_region=False,
+                num_engines=self.config.parallel.data_parallel_size,
+            )
+            if reason is not None and self.config.parallel.rank == 0:
+                logger.warning_once(
+                    "CPU KV offload on ROCm: %s. Falling back to a private "
+                    "buffer per worker, without replicated-layout deduplication.",
+                    reason,
+                )
+            return reason is None
+        return True
+
+    def _rocm_shared_region_over_kfd_limit(
+        self, whole_region: bool, num_engines: int
+    ) -> str | None:
+        """Why host-registering the shared regions of `num_engines` DP engines
+        would exceed the amdkfd system memory limit, or None when they fit.
+
+        amdkfd charges every registration, per process, against one node-wide
+        limit that each worker's other host allocations share, so the check
+        leaves _KFD_WORKER_HEADROOM per local worker. The charge per host
+        follows what pin_mmap_region() registers."""
+        config = self.config
+        world_size = config.parallel.world_size
+        local_world_size = config.parallel.local_world_size
+        if (
+            config.worker_kv_bytes_per_block <= 0
+            or world_size <= 0
+            or local_world_size <= 0
+        ):
+            return None
+        cpu_bytes_to_use = int(self.extra_config["cpu_bytes_to_use"])
+        # Same sizing as __init__, assuming the shared region.
+        region_copies = (
+            world_size // local_world_size if config.replicated_layout else 1
+        )
+        region_budget = cpu_bytes_to_use // region_copies
+        num_copies = 1 if config.replicated_layout else world_size
+        slot = config.worker_kv_bytes_per_block * self.blocks_per_chunk
+        row = round_up(slot * num_copies, self.BLOCK_SIZE_ALIGNMENT)
+        num_rows = region_budget // row
+        page = mmap.PAGESIZE
+        if self.SHARED_REGION_PER_RANK and not config.replicated_layout:
+            # Each local rank registers only its own region.
+            rank_row = round_up(slot, self.BLOCK_SIZE_ALIGNMENT)
+            num_rows = region_budget // (world_size * rank_row)
+            row_bytes = local_world_size * rank_row
+        elif whole_region or row - slot < max(page, MIN_HOST_REGISTER_SAVED_BYTES):
+            row_bytes = local_world_size * row
+        else:
+            row_bytes = max(
+                sum(
+                    round_up(rank * slot % page + slot, page)
+                    for rank in range(start, min(start + local_world_size, world_size))
+                )
+                for start in range(0, world_size, local_world_size)
+            )
+        charged = num_rows * row_bytes * num_engines
+        limit = _rocm_kfd_system_mem_limit()
+        if limit is None or charged == 0:
+            return None
+        budget = limit - num_engines * local_world_size * _KFD_WORKER_HEADROOM
+        if charged <= budget:
+            return None
+        fits = (
+            f"cpu_bytes_to_use up to about "
+            f"{cpu_bytes_to_use * budget / charged / GiB_bytes:.1f} GiB fits, or "
+            if budget > 0
+            else "no cpu_bytes_to_use fits; "
+        )
+        return (
+            f"host-registering cpu_bytes_to_use={cpu_bytes_to_use / GiB_bytes:.1f} "
+            f"GiB charges {charged / GiB_bytes:.1f} GiB per host against "
+            f"the amdkfd system memory limit of {limit / GiB_bytes:.1f} GiB, "
+            f"{budget / GiB_bytes:.1f} GiB after "
+            f"{_KFD_WORKER_HEADROOM / GiB_bytes:.0f} GiB per worker for other host "
+            f"allocations; {fits}boot with amdgpu.no_system_mem_limit=1"
+        )
 
     @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
@@ -286,6 +417,23 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         runtime = self._runtime
+        parallel = self.config.parallel
+        if (
+            current_platform.is_rocm()
+            and parallel.local_world_size < parallel.world_size
+        ):
+            # Each node checks its own amdkfd limit, so nodes that differ in RAM or
+            # amdgpu.no_system_mem_limit can size the CPU tier differently from the
+            # scheduler, which sized it on the first node.
+            fewest, most = _all_workers_min_max(self.num_chunks)
+            if fewest != most:
+                raise RuntimeError(
+                    f"CPU KV offload on ROCm: nodes sized the CPU tier from "
+                    f"{fewest} to {most} chunks (this node: {self.num_chunks}) "
+                    "because their amdkfd system memory limits differ. Use the "
+                    "same RAM and amdgpu.no_system_mem_limit on every node, or a "
+                    "cpu_bytes_to_use that fits the shared region on all of them."
+                )
         mmap_region: SharedOffloadRegion | None = None
         prefault_shard: tuple[int, int] | None = None
         # num_chunks == 0 would size the region to zero bytes, which cannot be
