@@ -51,10 +51,12 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.shortest_prefill_first import ShortestPrefillFirstOrder
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import (
@@ -242,15 +244,9 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
-        # Experimental, opt-in SimpleCPU cache-aware prefill ordering.
-        self._cache_aware_spf = (
-            self.scheduler_config.policy == "shortest-prefill-first"
-        )
         # Scheduling policy
         try:
-            self.policy = SchedulingPolicy(
-                "fcfs" if self._cache_aware_spf else self.scheduler_config.policy
-            )
+            self.policy = SchedulingPolicy(self.scheduler_config.policy)
         except ValueError as e:
             raise ValueError(
                 f"Unknown scheduling policy: {self.scheduler_config.policy}"
@@ -418,6 +414,11 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        self.shortest_prefill_first = (
+            ShortestPrefillFirstOrder(self.connector)
+            if self.policy == SchedulingPolicy.SHORTEST_PREFILL_FIRST
+            else None
+        )
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -758,6 +759,15 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if self.shortest_prefill_first is not None:
+            assert isinstance(self.waiting, FCFSRequestQueue)
+            assert isinstance(self.kv_holding_waiting, FCFSRequestQueue)
+            self.shortest_prefill_first.reorder(
+                self.running,
+                self.kv_holding_waiting,
+                # This runtime keeps deferred requests in its waiting queues.
+                (self.waiting,),
+            )
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -807,10 +817,6 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
-        if self._cache_aware_spf:
-            from vllm.v1.core.sched.prefill_order import refresh_prefill_order
-
-            refresh_prefill_order(self)
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -911,15 +917,6 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if self._cache_aware_spf:
-                from vllm.v1.core.sched.prefill_order import running_chunk_budget
-
-                num_new_tokens = min(
-                    num_new_tokens,
-                    running_chunk_budget(
-                        self, request, min(token_budget, input_budget - draft_slots)
-                    ),
-                )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(

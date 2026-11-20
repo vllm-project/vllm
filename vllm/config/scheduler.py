@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority", "shortest-prefill-first"]
+SchedulerPolicy = Literal["fcfs", "priority", "shortest_prefill_first"]
 
 
 @config
@@ -163,9 +163,9 @@ class SchedulerConfig:
       of arrival.
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties).
-    - "shortest-prefill-first" experimentally orders ready prefills by estimated
-      uncached tokens. It requires SimpleCPU offload and reserves page-aligned
-      chunk budget for shorter waiting work. It has no starvation bound."""
+    - "shortest_prefill_first" orders requests with known remaining prefill
+      lengths within each queue. Other requests keep their positions and
+      ties keep their order."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to

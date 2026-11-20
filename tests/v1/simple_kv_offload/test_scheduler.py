@@ -549,15 +549,23 @@ def test_eager_store_and_load_roundtrip() -> None:
         mm_features=None,
         block_hasher=req._block_hasher,
     )
+    assert sched.get_known_num_matched_tokens(req2) is None
     hit_tokens, is_async = sched.get_num_new_matched_tokens(req2, num_computed_tokens=0)
     # make_request pads num_tokens by +1 beyond the last full block, so the
     # manager's max_hit_len = num_tokens - 1 cap leaves all full blocks intact.
     assert hit_tokens == num_blocks * BLOCK_SIZE
     assert is_async is True
+    refs = [block.ref_cnt for block in sched.cpu_block_pool.blocks]
+    free_blocks = sched.cpu_block_pool.get_num_free_blocks()
+    assert sched.get_known_num_matched_tokens(req2) == hit_tokens
+    assert sched.get_known_num_matched_tokens(req2) == hit_tokens
+    assert [block.ref_cnt for block in sched.cpu_block_pool.blocks] == refs
+    assert sched.cpu_block_pool.get_num_free_blocks() == free_blocks
 
     gpu_blocks2 = fix.gpu_block_pool.get_new_blocks(num_blocks)
     kv_blocks2 = KVCacheBlocks(blocks=(gpu_blocks2,))
     sched.update_state_after_alloc(req2, kv_blocks2, num_external_tokens=hit_tokens)
+    assert sched.get_known_num_matched_tokens(req2) is None
 
     block_ids2 = kv_blocks2.get_block_ids()
     sched_out2 = make_scheduler_output(
@@ -2968,18 +2976,7 @@ def test_finished_eager_store_caches_fa_partial_tail_for_hybrid_hit() -> None:
         mm_features=None,
         block_hasher=producer._block_hasher,
     )
-    pool = sched.cpu_block_pool
-    free_before = pool.free_block_queue.get_all_free_blocks()
-    refs_before = [block.ref_cnt for block in pool.blocks]
-    pending_before = dict(sched._pending_cpu_hits)
-    local_before = dict(sched._pending_local_hits)
-    for _ in range(3):
-        assert sched.preview_num_matched_tokens(consumer, 0) == total_cached_tokens
-        assert sched.preview_num_matched_tokens(consumer, 1) == 0
-    assert pool.free_block_queue.get_all_free_blocks() == free_before
-    assert [block.ref_cnt for block in pool.blocks] == refs_before
-    assert sched._pending_cpu_hits == pending_before
-    assert sched._pending_local_hits == local_before
+    assert sched.get_known_num_matched_tokens(consumer) is None
     hit_tokens, is_async = sched.get_num_new_matched_tokens(
         consumer, num_computed_tokens=0
     )

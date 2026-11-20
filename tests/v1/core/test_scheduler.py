@@ -8838,3 +8838,34 @@ def test_dcp_shardq_context_imports_without_cutedsl():
         "assert 'cutlass' not in sys.modules"
     )
     subprocess.check_call([sys.executable, "-c", code])
+
+
+def test_upstream_spf_orders_running_prefills():
+    """The upstream policy reorders running chunks without reserving budget."""
+    results = {}
+    for policy in ("fcfs", "shortest_prefill_first"):
+        scheduler = create_scheduler(
+            max_num_batched_tokens=40,
+            long_prefill_token_threshold=32,
+            scheduling_policy=policy,
+        )
+        long_req = create_requests(num_requests=1, num_tokens=200, req_ids=["long"])[0]
+        short_req = create_requests(num_requests=1, num_tokens=40, req_ids=["short"])[0]
+        scheduler.add_request(long_req)
+        scheduler.add_request(short_req)
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"long": 32, "short": 8}
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=["long", "short"],
+                req_id_to_index={"long": 0, "short": 1},
+                sampled_token_ids=[[], []],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        results[policy] = scheduler.schedule().num_scheduled_tokens
+    assert results["fcfs"] == {"long": 32, "short": 8}
+    assert results["shortest_prefill_first"] == {"short": 32, "long": 8}
