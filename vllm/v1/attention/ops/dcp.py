@@ -1358,6 +1358,15 @@ def get_direct_dcp_a2a_workspace(
         group, dtype, envs.VLLM_USE_DIRECT_DCP_A2A, _A2A_SUPPORTED_DTYPES
     ):
         return None
+    # XPU kernels ship in vllm-xpu-kernels; older releases lack this op.
+    if current_platform.is_xpu() and not hasattr(
+        torch.ops._C, "direct_dcp_a2a_lse_reduce"
+    ):
+        logger.warning_once(
+            "Direct DCP A2A is disabled because the installed kernels do not "
+            "provide direct_dcp_a2a_lse_reduce."
+        )
+        return None
     return DirectDCPA2AWorkspace(
         group.device_group,
         device,
