@@ -7,9 +7,11 @@ batch is captured: an eager segment of a breakable (piecewise) graph cannot
 wait on an event recorded inside a captured segment. The moved kernels and
 their inputs are unchanged, so the outputs are bit-identical.
 
-Deferred top-k (Kimi K3.1): the layer runs its indexer on another stream, and
-the indexer op returns without joining; the index group's conversion, the first
-reader of the kept tokens, waits for them.
+Deferred top-k (Kimi K3.1): the layer runs its indexer on another stream (the
+stock indexer on one high-priority stream; the die-local indexer's scans and
+top-ks on the locality domains' streams), and the indexer op returns without
+joining; the index group's conversion, the first reader of the kept tokens,
+waits for them.
 
 Deferred candidates (DeepSeek-V4.1): the candidate source layer selects its
 candidate blocks, and expands them into its first consumer's sparse block ids,
