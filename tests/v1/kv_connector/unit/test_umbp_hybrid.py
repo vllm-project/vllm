@@ -71,6 +71,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
+    MambaSpec,
     MLAAttentionSpec,
     SlidingWindowSpec,
     SparseCacheRole,
@@ -272,6 +273,74 @@ def test_unsharded_draft_keeps_replay_window(dcp_size):
         assert scheduler.block_size == 9216
         # The 2048-token window ending at 9216 spans draft pages 6 and 7.
         assert mask is not None and mask[6] and mask[7], mask
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("partial_hits", [False, True])
+@pytest.mark.parametrize("length", [2047, 9215, 10191, 16383, 32511])
+def test_store_mask_keeps_coordinator_replay_window(length, partial_hits):
+    """A partial checkpoint still needs full draft pages before its tail page."""
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=64, enable_prefix_caching=True, prefix_match_unit=128
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=8,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"enable_partial_hash_hits": partial_hits},
+        ),
+    )
+    target = FullAttentionSpec(
+        block_size=1152, num_kv_heads=1, head_size=128, dtype=torch.float16
+    )
+    state = MambaSpec(
+        block_size=1152,
+        shapes=((4,),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+    )
+    draft = SlidingWindowSpec(
+        block_size=1152,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float16,
+        sliding_window=2048,
+        dcp_sharded=False,
+    )
+    cache = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["target"], target),
+            new_kv_cache_group(["state"], state),
+            new_kv_cache_group(["draft"], draft),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    scheduler = UMBPStoreConnectorScheduler(config, cache, None, None)
+    request = Request("replay", [42] * length, SamplingParams(max_tokens=8), None)
+    try:
+        fine_grained = (
+            partial_hits and SlidingWindowManager.supports_fine_grained_hash_lookup
+        )
+        assert scheduler._lookup_coordinator is not None
+        assert scheduler._lookup_coordinator.enable_partial_hash_hits == fine_grained
+        unit = 128 if fine_grained else 9216
+        boundary = (length - 1) // unit * unit
+        # Only full pages are positional stores; the partial tail is handed off.
+        first = max(0, boundary - 2047) // 1152
+        end = boundary // 1152
+        mask = scheduler._store_mask(request, 2, range(length // 1152))
+        assert mask is not None
+        assert {index for index, kept in enumerate(mask) if kept} == set(
+            range(first, end)
+        )
     finally:
         scheduler.close()
 

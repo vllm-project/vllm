@@ -247,6 +247,7 @@ steps:
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s -rs v1/kv_connector/unit/test_umbp_*.py
+  - VLLM_SWA_FINE_GRAINED_PREFIX_HITS=1 pytest -v -s v1/kv_connector/unit/test_umbp_hybrid.py -k store_mask_keeps_coordinator_replay_window
 
 - label: ":amd: (MI355) MoRIIO READ/WRITE RDMA Contracts"
   key: amd-moriio-write-rdma-contracts

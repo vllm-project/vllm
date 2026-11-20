@@ -1652,10 +1652,18 @@ class UMBPStoreConnectorScheduler:
             )
         )
         spec = _unwrap_group_spec(group)
+        # Match the coordinator's restore granularity. A fine-grained hit can
+        # end inside a scheduler block and still needs the preceding SWA pages.
+        alignment_tokens = self.block_size
+        if (
+            self._lookup_coordinator is not None
+            and self._lookup_coordinator.enable_partial_hash_hits
+        ):
+            alignment_tokens = self.hash_block_size
         mask = _group_manager_cls(group).reachable_block_mask(
             start_block=indices.start,
             end_block=indices.stop,
-            alignment_tokens=self.block_size,
+            alignment_tokens=alignment_tokens,
             kv_cache_spec=spec,
             use_eagle=group_id in self._eagle_store_groups,
             retention_interval=self._retention_interval,

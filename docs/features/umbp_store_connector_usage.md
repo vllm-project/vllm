@@ -13,6 +13,9 @@ For hybrid speculative models, UMBP retains each cache group's replay window
 using that group's DCP sharding. An unsharded draft keeps its original token
 block size even when the target uses DCP; its sliding-window pages are required
 alongside the target checkpoint for a reusable prefix.
+When fine-grained hybrid prefix hits are enabled, retention follows the hash
+boundary used by the restore coordinator. A checkpoint inside a larger
+scheduler block still needs the full sliding-window pages before its tail.
 
 ## Embedded mode
 
