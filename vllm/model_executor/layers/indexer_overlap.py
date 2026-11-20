@@ -7,9 +7,11 @@ segment of a breakable (piecewise) graph cannot wait on an event recorded
 inside a captured segment. The moved kernels and their inputs are unchanged,
 so the outputs are bit-identical.
 
-Deferred top-k (Kimi K3.1): the layer runs its indexer on another stream, and
-the indexer op returns without joining; the index group's conversion, the first
-reader of the kept tokens, waits for them.
+Deferred top-k (Kimi K3.1): the layer runs its indexer on another stream (the
+stock indexer on one high-priority stream; the die-local indexer's scans and
+top-ks on the locality domains' streams), and the indexer op returns without
+joining; the index group's conversion, the first reader of the kept tokens,
+waits for them.
 
 Deferred candidates (DeepSeek-V4.1): the candidate source layer selects its
 candidate blocks, and expands them into its first consumer's sparse block ids,
@@ -168,6 +170,12 @@ def candidate_defer_allowed() -> bool:
     """Whether the candidate source may defer: its readers created the candidate
     stream, and a FULL CUDA graph is being captured."""
     return _candidates is not None and full_cuda_graph_capture()
+
+
+def candidate_stream_enabled() -> bool:
+    """Whether the candidate source's readers created the candidate stream, so
+    its FULL CUDA graph decode steps defer the candidate work."""
+    return _candidates is not None
 
 
 def defer_candidates(work: Callable[[], None], keep: tuple) -> None:
