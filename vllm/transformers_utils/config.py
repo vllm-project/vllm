@@ -190,6 +190,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     cohere_dspark="CohereDSparkConfig",
     ultravbert="ColUltraVBertConfig",
     colqwen3="ColQwen3Config",
+    cosmos4_text="Cosmos4TextConfig",
     ops_colqwen3="OpsColQwen3Config",
     qwen3_vl_nemotron_embed="Qwen3VLNemotronEmbedConfig",
     deepseek_vl_v2="DeepseekVLV2Config",
