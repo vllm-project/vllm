@@ -439,7 +439,7 @@ class Scheduler(SchedulerInterface):
         self.prefill_estimator = WaitingPrefillEstimator(
             self.kv_cache_manager, self.prefix_replay_tokens
         )
-        # Cross-DP prefill hold; replaces `throttle_prefills` when set.
+        # Prefill hold; replaces `throttle_prefills` when set.
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
         )
@@ -800,6 +800,9 @@ class Scheduler(SchedulerInterface):
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
         hold = self.prefill_hold
+        if hold is not None and hold.local:
+            # No DP state sync updates the hold between steps.
+            hold.update_local()
         defer_prefills = (
             hold.hold
             if hold is not None
@@ -3415,7 +3418,8 @@ class Scheduler(SchedulerInterface):
         return max(threshold, max_num_batched_tokens // num_eligible_reqs)
 
     def collect_dp_state(self) -> Sequence[float] | None:
-        return None if self.prefill_hold is None else self.prefill_hold.local_row()
+        hold = self.prefill_hold
+        return None if hold is None or hold.local else hold.local_row()
 
     def update_dp_state(
         self, scheduler_states: list[list[float]], all_idle: bool
@@ -3534,6 +3538,10 @@ class Scheduler(SchedulerInterface):
         self._free_request_blocks(request)
         del self.requests[request.request_id]
         self._kv_transfer_req_ids.discard(request.request_id)
+        hold = self.prefill_hold
+        if hold is not None and hold.local and not self.requests:
+            # Do not time a step across the idle gap, as at a DP wave's end.
+            hold.reset()
 
     @property
     def pause_state(self) -> PauseState:

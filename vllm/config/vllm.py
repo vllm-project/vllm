@@ -1463,16 +1463,8 @@ class VllmConfig:
             return
 
     def _verify_prefill_hold(self) -> None:
-        # Only the DP engine core feeds the hold; anywhere else it never holds.
         if not self.scheduler_config.enable_prefill_hold:
             return
-        if self.parallel_config.data_parallel_size == 1 or (
-            self.model_config is not None and not self.model_config.is_moe
-        ):
-            raise ValueError(
-                "enable_prefill_hold requires data parallelism "
-                "(data_parallel_size > 1) on a MoE model."
-            )
         if self.parallel_config.pipeline_parallel_size > 1:
             raise ValueError(
                 "enable_prefill_hold cannot be combined with "

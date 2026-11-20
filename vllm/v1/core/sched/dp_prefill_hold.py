@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cost-based cross-DP prefill hold for MoE models with DP attention + EP.
+"""Cost-based prefill hold, across DP ranks where they step together.
 
-Because all DP ranks step in lockstep, a prefill on any rank slows the step
-for every rank's running decodes. Each rank reports a compact `_RankRow`
-piggybacked on the DP state sync all-reduce; every rank runs the same
-deterministic `PrefillHoldPolicy.update` so all ranks hold or release prefills
-together without extra RPCs.
+With DP attention + EP on a MoE model all DP ranks step in lockstep, so a
+prefill on any rank slows the step for every rank's running decodes. Each rank
+reports a compact `_RankRow` piggybacked on the DP state sync all-reduce; every
+rank runs the same deterministic `PrefillHoldPolicy.update` so all ranks hold
+or release prefills together without extra RPCs. Anywhere else an engine steps
+alone, and its scheduler feeds the policy its own row before each step.
 
 The hold fits an online non-negative 3-parameter mixed-step overhead model
 `extra_ms(M, S) = F + a * M + b * S` (fixed overhead, slowest-rank tokens `M`,
-total tokens `S`), then applies Online Ski-Rental against the amortizable waste
-`(F, a)`, with no hold lasting longer than `T`.
+total tokens `S`; `F + a * M` on a single rank, where `M == S`), then applies
+Online Ski-Rental against the amortizable waste `(F, a)`, with no hold lasting
+longer than `T`.
 """
 
 import heapq
@@ -125,10 +127,20 @@ class _Cost3D:
         self.b = 0.0
         self.sig: float | None = None
         self.s_minus_m_sq = 0.0
+        self.has_2d = False
         self.has_3d = False
 
     def predict_ms(self, m_ktok: float, s_ktok: float) -> float:
         return self.f + self.a * m_ktok + self.b * s_ktok
+
+    def _rescale(self, m_bar: float, s_bar: float) -> None:
+        """Scale the fit to `mean_y`, preserving its ratios."""
+        pred_bar = self.predict_ms(m_bar, s_bar)
+        if pred_bar > 1e-6 and self.mean_y > 0.0:
+            scale = self.mean_y / pred_bar
+            self.f *= scale
+            self.a *= scale
+            self.b *= scale
 
     def update(self, m_ktok: float, s_ktok: float, y_ms: float) -> None:
         y_ms = max(0.0, y_ms)
@@ -167,18 +179,16 @@ class _Cost3D:
         if self.has_3d:
             # Steady-state collinearity (e.g. repeated full batches): preserve
             # the learned (F, a, b) ratios and rescale gently to mean_y.
-            pred_bar = self.predict_ms(m_bar, s_bar)
-            if pred_bar > 1e-6 and self.mean_y > 0.0:
-                scale = self.mean_y / pred_bar
-                self.f *= scale
-                self.a *= scale
-                self.b *= scale
+            self._rescale(m_bar, s_bar)
             return
 
-        # Cold-start fallback before multi-rank variation: 2D (F + a * M) -> 1D (F).
+        # A single rank, or before multi-rank variation: 2D (F + a * M) -> 1D (F).
         var_m = self.a_mat[1][1] / self.w - m_bar * m_bar
         if self.w < 2.0 or var_m <= 1e-4:
-            self.f, self.a, self.b = max(0.0, self.mean_y), 0.0, 0.0
+            if self.has_2d:
+                self._rescale(m_bar, s_bar)
+            else:
+                self.f, self.a, self.b = max(0.0, self.mean_y), 0.0, 0.0
             return
         cov_my = self.b_vec[1] / self.w - m_bar * self.mean_y
         a = max(0.0, cov_my / var_m)
@@ -187,6 +197,7 @@ class _Cost3D:
             f = 0.0
             a = max(0.0, self.b_vec[1] / max(self.a_mat[1][1], 1e-12))
         self.f, self.a, self.b = f, a, 0.0
+        self.has_2d = True
 
     def _nnls_active_set(self) -> tuple[float, float, float]:
         """Exact non-negative least squares over 1- and 2-variable subsets."""
@@ -231,7 +242,7 @@ class _Cost3D:
 
 class PrefillHoldPolicy:
     """Decides from every DP rank's `_RankRow` whether all ranks hold their
-    prefills on the next step.
+    prefills on the next step; an engine that steps alone is the only rank.
 
     Its state advances only from the rows, so every rank that feeds `update`
     the same rows reaches the same decision.
@@ -460,7 +471,7 @@ class PrefillHoldPolicy:
         self._logged_at = self._clock
         c = self._cost
         logger.info(
-            "DP prefill hold: %s | t_dec=%.1fms F=%.1fms a=%.1fms/ktok "
+            "Prefill hold: %s | t_dec=%.1fms F=%.1fms a=%.1fms/ktok "
             "b=%.1fms/ktok w=%.0f",
             " ".join(f"{k}={v}" for k, v in sorted(self._reasons.items())),
             (self._t_dec or 0.0) * 1e3,
@@ -476,8 +487,9 @@ class PrefillHold:
     """Holds a scheduler's prefills as `PrefillHoldPolicy` decides.
 
     Reports what this rank's scheduler would prefill next as its `_RankRow`,
-    and takes the decision on every rank's rows from the DP state sync; the
-    DP engine core drives both each step, and without it this never holds.
+    and takes the decision on every rank's rows. Where DP ranks step together
+    the DP engine core drives both each step through the DP state sync; where
+    an engine steps alone (`local`), its scheduler does before each step.
 
     Args:
         scheduler: The scheduler whose queues and configuration the hold reads.
@@ -500,6 +512,9 @@ class PrefillHold:
             log_stats=scheduler.parallel_config.data_parallel_rank == 0,
         )
         self.hold = False
+        # Only the DP ranks of a MoE model sync their rows; a dense model's
+        # ranks run independently, each with a DP size of 1.
+        self.local = scheduler.parallel_config.data_parallel_size == 1
 
         self._last_sync: float | None = None
         # `(output, prefill_tokens)` of scheduled steps awaiting their output,
@@ -640,8 +655,19 @@ class PrefillHold:
     def on_dp_sync(self, rows: Sequence[Sequence[float]], idle: bool) -> None:
         """Apply all ranks' rows from a DP state sync, resetting if all idle."""
         self.policy.update(rows)
-        if idle:
-            self.policy.reset()
-            self._pending.clear()
-            self._done_tokens = None
         self.hold = self.policy.hold
+        if idle:
+            self.reset()
+
+    def update_local(self) -> None:
+        """Decide from this rank's row alone, as a DP state sync would."""
+        self.policy.update([self.local_row()])
+        self.hold = self.policy.hold
+
+    def reset(self) -> None:
+        """Called when every rank goes idle, so that the idle gap is not timed
+        as a step."""
+        self.policy.reset()
+        self._pending.clear()
+        self._done_tokens = None
+        self.hold = False
