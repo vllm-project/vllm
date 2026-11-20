@@ -23,6 +23,7 @@ from tests.v1.kv_connector.umbp_test_utils import (
     new_kv_cache_group,
     uniform_spec,
 )
+from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     scheduler as umbp_scheduler,
@@ -57,6 +58,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
 )
 from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
@@ -65,12 +67,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
+    FullAttentionSpec,
+    KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
     MLAAttentionSpec,
     SlidingWindowSpec,
     SparseCacheRole,
 )
+from vllm.v1.request import Request
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -219,6 +224,56 @@ def test_store_plans_store_each_groups_complete_blocks():
     request.block_ids[0].append(6)
     plans = scheduler._store_plans(request, tracker, 64)
     assert sorted((plan.group_id, plan.block_id) for plan in plans) == [(0, 6), (1, 5)]
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2, 8])
+def test_unsharded_draft_keeps_replay_window(dcp_size):
+    """Target DCP must not change the draft pages retained before a checkpoint."""
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=64, enable_prefix_caching=True, prefix_match_unit=128
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector", kv_role="kv_both"
+        ),
+    )
+    target = FullAttentionSpec(
+        block_size=9216 // dcp_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float16,
+    )
+    draft = SlidingWindowSpec(
+        block_size=1152,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float16,
+        sliding_window=2048,
+        dcp_sharded=False,
+    )
+    cache = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["target"], target),
+            new_kv_cache_group(["draft"], draft),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    scheduler = UMBPStoreConnectorScheduler(config, cache, None, None)
+    request = Request("replay", [42] * 10191, SamplingParams(max_tokens=8), None)
+    try:
+        mask = scheduler._store_mask(request, 1, range(8))
+        assert scheduler.block_size == 9216
+        # The 2048-token window ending at 9216 spans draft pages 6 and 7.
+        assert mask is not None and mask[6] and mask[7], mask
+    finally:
+        scheduler.close()
 
 
 def test_store_plans_apply_core_reachable_block_mask(monkeypatch):
@@ -774,7 +829,7 @@ def test_scheduler_stores_draft_sliding_page_at_hybrid_boundary():
         )
     )
     scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config({"mode": "embedded", "load_async": False}),
+        _vllm_config({"mode": "embedded", "load_async": False}, prefix_match_unit=4),
         config,
         _SchedulerHandle([]),
         BlockIdentityCodec(UMBPNamespace("hybrid-draft")),
@@ -783,7 +838,9 @@ def test_scheduler_stores_draft_sliding_page_at_hybrid_boundary():
     request = make_request(
         "hybrid-draft",
         block_ids=block_ids,
+        num_tokens=12,
         num_computed_tokens=12,
+        block_hashes=[b"a", b"b", b"c"],
     )
     scheduler.update_state_after_alloc(
         request,
