@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// fp16 GEMM for a few tokens (5..32) on gfx1100: out[N, M] = x[N, K] @ w[M,
+// fp16 GEMM for a few tokens (5..48) on gfx1100: out[N, M] = x[N, K] @ w[M,
 // K]^T.
 //
 // Decode with several sequences and speculative tokens hands the dense layers
-// 8..32 rows. wvSplitK stops at 16 and re-reads the weight per chunk above it,
+// 8..48 rows. wvSplitK stops at 16 and re-reads the weight per chunk above it,
 // hipBLASLt picks slow tiles for these shapes; both read the weight more than
 // once or at a fraction of the bandwidth. Here every weight byte is read once:
 // one v_wmma_f32_16x16x16_f16 multiplies 16 output features by 16 tokens over
-// 16 K, and a second one reuses the same weight fragment for tokens 16..31.
+// 16 K, and one more per further 16 tokens reuses the same weight fragment.
 //
 // Block: 8 waves = RT row tiles (16 features each) x WK waves splitting K.
 // Grid: (row tiles / RT, split). With split > 1 every block writes fp32
@@ -74,7 +74,7 @@ __global__ void __launch_bounds__(kWaves * 32)
                        const _Float16* __restrict__ w,
                        _Float16* __restrict__ out, float* __restrict__ part,
                        int* __restrict__ count, const int N, const int M,
-                       const int K, const int k_per_block) {
+                       const int K, const int ldw, const int k_per_block) {
 #ifdef SKINNY_WMMA_BODY
   constexpr int WK = kWaves / RT;
   const int lane = threadIdx.x & 31;
@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(kWaves * 32)
   const int k_end = min(K, k_begin + k_per_block);
 
   const bool row_ok = f0 + r < M;
-  const _Float16* wrow = w + (int64_t)(row_ok ? f0 + r : 0) * K;
+  const _Float16* wrow = w + (int64_t)(row_ok ? f0 + r : 0) * ldw;
   const _Float16* xrow[NT];
   bool tok_ok[NT];
   #pragma unroll
@@ -195,11 +195,11 @@ __global__ void __launch_bounds__(kWaves * 32)
 
 template <int NT, int RT>
 void launch(const _Float16* x, const _Float16* w, _Float16* out, float* part,
-            int* count, int N, int M, int K, int split, int k_per_block,
-            hipStream_t stream) {
+            int* count, int N, int M, int K, int ldw, int split,
+            int k_per_block, hipStream_t stream) {
   const dim3 grid((M + 16 * RT - 1) / (16 * RT), split);
   skinny_wmma_kernel<NT, RT><<<grid, kWaves * 32, 0, stream>>>(
-      x, w, out, part, count, N, M, K, k_per_block);
+      x, w, out, part, count, N, M, K, ldw, k_per_block);
 }
 
 // Per-tile arrival counters for the split-K epilogue, zeroed once and left at
@@ -221,7 +221,8 @@ int* tile_counters(const c10::Device& dev, int tiles) {
 }  // namespace skinny_wmma
 }  // namespace vllm
 
-// x [N, K] and w [M, K] fp16 contiguous, 1 <= N <= 32, K % 16 == 0.
+// x [N, K] fp16 contiguous and w [M, K] fp16 with unit column stride (rows
+// may be padded, as for cache aliasing), 1 <= N <= 48, K % 16 == 0.
 // Returns [N, M]. split > 1 splits K over that many blocks per row tile.
 torch::Tensor skinny_wmma_f16(const torch::Tensor& x, const torch::Tensor& w,
                               int64_t split) {
@@ -230,24 +231,20 @@ torch::Tensor skinny_wmma_f16(const torch::Tensor& x, const torch::Tensor& w,
               "skinny_wmma_f16: x [N, K], w [M, K]");
   TORCH_CHECK(x.scalar_type() == at::kHalf && w.scalar_type() == at::kHalf,
               "skinny_wmma_f16: fp16 only");
-  TORCH_CHECK(x.is_contiguous() && w.is_contiguous(),
-              "skinny_wmma_f16: contiguous operands");
-  const int N = x.size(0), K = x.size(1), M = w.size(0);
-  TORCH_CHECK(N >= 1 && N <= 32, "skinny_wmma_f16: 1 <= N <= 32");
+  TORCH_CHECK(x.is_contiguous() && w.stride(1) == 1 && w.stride(0) % 8 == 0,
+              "skinny_wmma_f16: contiguous x, w rows 16-byte aligned");
+  const int N = x.size(0), K = x.size(1), M = w.size(0), ldw = w.stride(0);
+  TORCH_CHECK(N >= 1 && N <= 48, "skinny_wmma_f16: 1 <= N <= 48");
   TORCH_CHECK(K % 16 == 0, "skinny_wmma_f16: K % 16 == 0");
   const at::cuda::OptionalCUDAGuard guard(device_of(x));
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   auto out = torch::empty({N, M}, x.options());
-  // K per block, a multiple of the 64-K load group; split <= 0 aims at ~2
-  // blocks per CU with at least one group per wave.
+  // K per block, a multiple of the 64-K load group. split <= 0 splits K only
+  // past 5120: the fp32 partials and the last block's sum cost more than the
+  // occupancy they buy (HC down 336 x 10240 at N=36: 70 us in hipBLASLt, 26
+  // in two splits; router+shared 705 x 2560 at N=24: 19 us in ten, 8 in one).
   const bool tall = M >= 16 * 2 * 384;
-  const int row_blocks = (M + 16 * (tall ? 2 : 1) - 1) / (16 * (tall ? 2 : 1));
-  if (split <= 0)
-    split = row_blocks >= 96
-                ? 1
-                : std::max<int64_t>(
-                      1, std::min<int64_t>((192 + row_blocks - 1) / row_blocks,
-                                           K / (kWaves * kGroupK)));
+  if (split <= 0) split = (K + 5119) / 5120;
   int kpb = (K + split - 1) / split;
   kpb = (kpb + kGroupK - 1) / kGroupK * kGroupK;
   const int s = (K + kpb - 1) / kpb;
@@ -261,14 +258,19 @@ torch::Tensor skinny_wmma_f16(const torch::Tensor& x, const torch::Tensor& w,
   // One row tile per block, 8 waves along K; two for very tall weights.
   if (N <= 16) {
     if (tall)
-      launch<1, 2>(xp, wp, op, pp, cp, N, M, K, s, kpb, stream);
+      launch<1, 2>(xp, wp, op, pp, cp, N, M, K, ldw, s, kpb, stream);
     else
-      launch<1, 1>(xp, wp, op, pp, cp, N, M, K, s, kpb, stream);
+      launch<1, 1>(xp, wp, op, pp, cp, N, M, K, ldw, s, kpb, stream);
+  } else if (N <= 32) {
+    if (tall)
+      launch<2, 2>(xp, wp, op, pp, cp, N, M, K, ldw, s, kpb, stream);
+    else
+      launch<2, 1>(xp, wp, op, pp, cp, N, M, K, ldw, s, kpb, stream);
   } else {
     if (tall)
-      launch<2, 2>(xp, wp, op, pp, cp, N, M, K, s, kpb, stream);
+      launch<3, 2>(xp, wp, op, pp, cp, N, M, K, ldw, s, kpb, stream);
     else
-      launch<2, 1>(xp, wp, op, pp, cp, N, M, K, s, kpb, stream);
+      launch<3, 1>(xp, wp, op, pp, cp, N, M, K, ldw, s, kpb, stream);
   }
   return out;
 }

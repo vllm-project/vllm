@@ -372,10 +372,11 @@ def test_rocm_unquantized_gemm_gfx1x_n16_dispatch(monkeypatch, m, k, wvsplitk_ca
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("n", [24, 48])
 @pytest.mark.parametrize("k,uses_wmma", [(2560, True), (320, False)])
-def test_rocm_unquantized_gemm_gfx1100_n24_wmma(monkeypatch, k, uses_wmma):
-    # At N = 17..32 the WMMA kernel takes K >= 512; shorter K stays elsewhere.
-    x = torch.randn(24, k, dtype=torch.float16)
+def test_rocm_unquantized_gemm_gfx1100_wmma(monkeypatch, n, k, uses_wmma):
+    # At N = 17..48 the WMMA kernel takes K >= 512; shorter K stays elsewhere.
+    x = torch.randn(n, k, dtype=torch.float16)
     weight = torch.randn(256, k, dtype=torch.float16)
 
     monkeypatch.setattr(utils, "use_aiter_triton_gemm", lambda *args: False)

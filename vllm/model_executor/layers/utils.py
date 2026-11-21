@@ -446,19 +446,21 @@ def _gfx11_skinny_gemm(
     n = x.numel() // x.size(-1)
     m, k = weight.shape
     wvsplitk_ok = weight_ok_for_wvsplitk and (bias is None or bias.is_contiguous())
-    # N = 17..32 on gfx1100: the WMMA kernel reads every weight byte once,
-    # where wvSplitK stops at 16 and hipBLASLt picks slow tiles (N=24: HC
-    # down 51 -> 27 us, router 18 -> 10). With K < 512 rocBLAS stays ahead.
-    # At N = 13..16 it beats wvSplitK on the tall weights up to K = 2560
-    # (GDN in_proj 39 -> 33 us, out_proj 20 -> 16).
+    # N = 17..48 on gfx1100: the WMMA kernel reads every weight byte once,
+    # where wvSplitK stops at 16 and hipBLASLt picks slow tiles (N=36: HC
+    # down 70 -> 25 us, router 17 -> 9, GDN in_proj 49 -> 39). With K < 512
+    # rocBLAS stays ahead. At N = 13..16 it beats wvSplitK on the tall weights
+    # up to K = 2560 (GDN in_proj 39 -> 33 us, out_proj 20 -> 16).
     if (
         (
-            (16 < n <= 32 and k >= 512)
+            (16 < n <= 48 and k >= 512)
             or (12 < n <= 16 and m >= 2048 and 512 <= k <= 2560)
         )
         and bias is None
         and x.dtype == torch.float16
-        and weight.is_contiguous()
+        # Rows padded against cache aliasing (HC down) keep a unit stride.
+        and weight.stride(1) == 1
+        and weight.stride(0) % 8 == 0
         and on_gfx1100()
         and hasattr(torch.ops._rocm_C, "skinny_wmma_f16")
     ):
