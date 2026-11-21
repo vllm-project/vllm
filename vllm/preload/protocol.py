@@ -32,6 +32,7 @@ from vllm.platforms import current_platform
 from vllm.preload.ipc_backends.base import StorageRecord
 from vllm.preload.ipc_backends.serial_utils import _LEN_STRUCT, _recv_exact
 from vllm.preload.utils import format_socket_role_suffix
+from vllm.transformers_utils.utils import read_safetensors_header
 from vllm.utils.hashing import safe_hash
 from vllm.utils.network_utils import split_host_port
 
@@ -286,10 +287,7 @@ def _safetensors_header(path: str) -> bytes:
     The header carries tensor names, dtypes, shapes and byte offsets, so it is
     a content fingerprint of the shard without reading any weight bytes.
     """
-    with open(path, "rb") as f:
-        size_bytes = f.read(8)
-        (header_len,) = struct.unpack("<Q", size_bytes)
-        return size_bytes + f.read(header_len)
+    return read_safetensors_header(path)
 
 
 def hash_checkpoint(model: str) -> str | None:
