@@ -473,6 +473,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         known = [c.get_known_num_matched_tokens(request) for c in self._connectors]
         return max((k for k in known if k is not None), default=None)
 
+    def estimate_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        estimates = [
+            c.estimate_num_new_matched_tokens(request, num_computed_tokens)
+            for c in self._connectors
+        ]
+        return max((n for n in estimates if n is not None), default=None)
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",

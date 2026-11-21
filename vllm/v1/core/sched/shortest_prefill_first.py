@@ -14,8 +14,10 @@ A request whose remaining length is unknown (no or unfinished external lookup,
 external reads skipped, or a decode) keeps its exact position: known requests
 are only permuted among the positions they already hold, and ties keep their
 current order. Only the order changes; budgets, chunking, lookups, loads,
-allocation and preemption follow the scheduler unchanged, so the preemption
-victim (the last running request) is now the one with the most prefill left.
+allocation and preemption follow the scheduler unchanged by default, so the
+preemption victim (the last running request) has the most prefill left.
+An optional estimator supplies bounded read-only hints for fresh requests;
+the scheduler may then explicitly request a shared admission reservation.
 """
 
 from collections.abc import Callable, MutableSequence
@@ -24,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
@@ -61,8 +63,14 @@ def _sorted_slots(
 class ShortestPrefillFirstOrder:
     """Sorts the scheduler's queues by known remaining prefill tokens."""
 
-    def __init__(self, connector: "KVConnectorBase_V1 | None" = None) -> None:
+    def __init__(
+        self,
+        connector: "KVConnectorBase_V1 | None" = None,
+        estimate_remaining: Callable[[Request], int | None] | None = None,
+    ) -> None:
         self.connector = connector
+        self.estimate_remaining = estimate_remaining
+        self._waiting_estimates: dict[str, int | None] = {}
         logger.info("Shortest-prefill-first ordering ACTIVE (window=%d)", WINDOW)
 
     @staticmethod
@@ -75,6 +83,12 @@ class ShortestPrefillFirstOrder:
         return request.num_tokens - request.num_computed_tokens
 
     def _waiting_key(self, request: Request) -> int | None:
+        if self.estimate_remaining is not None:
+            if request.request_id not in self._waiting_estimates:
+                self._waiting_estimates[request.request_id] = self.estimate_remaining(
+                    request
+                )
+            return self._waiting_estimates[request.request_id]
         if self.connector is None or request.skip_reading_external_kv:
             return None
         if request.num_computed_tokens:
@@ -106,9 +120,50 @@ class ShortestPrefillFirstOrder:
         kv_holding_waiting: FCFSRequestQueue,
         waiting_queues: tuple[FCFSRequestQueue, ...],
     ) -> None:
+        self._waiting_estimates.clear()
         self._sort_list(running, self._running_key)
         if len(kv_holding_waiting) > 1:
             self._sort_queue(kv_holding_waiting, self._holding_key, None)
         for queue in waiting_queues:
             if len(queue) > 1:
                 self._sort_queue(queue, self._waiting_key, WINDOW)
+
+    def admission_reserve(
+        self,
+        running: list[Request],
+        waiting_queues: tuple[FCFSRequestQueue, ...],
+        budget: int,
+        alignment: int,
+        available_slots: int,
+    ) -> tuple[int, int]:
+        """Reserve once across running prefills, not again for each request.
+
+        The returned shortest work excludes loading/blocked requests. A full
+        aligned chunk remains available for progress by a longer prefill.
+        """
+        if (
+            self.estimate_remaining is None
+            or budget < 2 * alignment
+            or available_slots <= 0
+        ):
+            return 0, 0
+        longest = max((self._running_key(r) or 0 for r in running), default=0)
+        work = []
+        for queue in waiting_queues:
+            for request in islice(queue, WINDOW):
+                if request.status not in (
+                    RequestStatus.WAITING,
+                    RequestStatus.PREEMPTED,
+                ):
+                    continue
+                remaining = self._waiting_key(request)
+                if remaining is not None and 0 < remaining < longest:
+                    work.append(remaining)
+        work.sort()
+        reserved = 0
+        for remaining in work[:available_slots]:
+            charge = -(-remaining // alignment) * alignment
+            if reserved + charge > budget - alignment:
+                break
+            reserved += charge
+        return reserved, work[0] if reserved else 0

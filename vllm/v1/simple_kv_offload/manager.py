@@ -382,6 +382,25 @@ class SimpleCPUOffloadScheduler:
         """Read the previous lookup result without touching the CPU block pool."""
         return self._known_prefix_hits.get(request)
 
+    def estimate_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int:
+        """Scan CPU metadata without pinning, touching LRU or publishing a hit."""
+        if request.skip_reading_external_kv or num_computed_tokens % self.block_size:
+            return 0
+        for group_id in self.prefix_cacheable_group_ids:
+            spec = self.cpu_kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
+            if isinstance(spec, ChunkedLocalAttentionSpec) and (
+                num_computed_tokens % spec.attention_chunk_size
+            ):
+                return 0
+        remaining = request.block_hashes[num_computed_tokens // self.hash_block_size :]
+        limit = request.num_tokens - 1 - num_computed_tokens
+        if not remaining or limit <= 0:
+            return 0
+        _, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(remaining, limit)
+        return hit_length
+
     def _get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:

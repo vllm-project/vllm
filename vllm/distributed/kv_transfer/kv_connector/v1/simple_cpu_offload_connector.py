@@ -310,6 +310,15 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return self.scheduler_manager.get_known_num_matched_tokens(request)
 
+    def estimate_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        if self.scheduler_manager is None:
+            return None
+        return self.scheduler_manager.estimate_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",

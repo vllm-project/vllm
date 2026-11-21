@@ -4,9 +4,18 @@
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
+from transformers import OPTConfig
+
+from tests.v1.core.utils import create_scheduler
+from vllm.config import KVTransferConfig, SchedulerConfig
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched import shortest_prefill_first as spf
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.core.sched.shortest_prefill_first import ShortestPrefillFirstOrder
+from vllm.v1.request import Request, RequestStatus
 
 
 class _Req:
@@ -130,3 +139,147 @@ def test_queue_order_preserved_end_to_end():
     hits = {"0": 0, "1": 100, "2": 900}
     _, _, ids = _reorder(_order(hits), waiting=waiting)
     assert ids == ["2", "1", "0", "3", "4"]
+
+
+@pytest.fixture
+def admission_scheduler(tmp_path):
+    OPTConfig(
+        hidden_size=64,
+        ffn_dim=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        vocab_size=128,
+        max_position_embeddings=2048,
+        architectures=["OPTForCausalLM"],
+    ).save_pretrained(tmp_path)
+    init_none_hash(sha256)
+
+    def create(enabled, **kwargs):
+        return create_scheduler(
+            model=str(tmp_path),
+            max_model_len=2048,
+            max_num_batched_tokens=64,
+            num_blocks=256,
+            enable_prefix_caching=True,
+            scheduling_policy="shortest_prefill_first",
+            cache_aware_prefill_admission=enabled,
+            use_kv_connector=KVTransferConfig(
+                kv_connector="SimpleCPUOffloadConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "num_cpu_blocks": 64,
+                    "cpu_bytes_to_use_per_rank": 65536,
+                },
+            ),
+            **kwargs,
+        )
+
+    return create
+
+
+def _admission_request(name, token, length, arrival):
+    return Request(
+        name,
+        [token] * length,
+        SamplingParams(max_tokens=1),
+        None,
+        arrival_time=arrival,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enabled", [False, True])
+def test_fresh_gpu_hit_can_bypass_cold_waiter(admission_scheduler, enabled):
+    scheduler = admission_scheduler(enabled)
+    cache = scheduler.kv_cache_manager
+    seed = _admission_request("seed", 1, 512, 0)
+    assert cache.allocate_slots(seed, 480) is not None
+    cache.cache_blocks(seed, 480)
+    cache.free(seed)
+    scheduler.add_request(_admission_request("cold", 2, 128, 1))
+    scheduler.add_request(_admission_request("hot", 1, 512, 2))
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == (
+        {"hot": 32, "cold": 32} if enabled else {"cold": 64}
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("running_count", [1, 2])
+def test_running_prefills_preserve_one_shared_admission_reserve(
+    admission_scheduler,
+    enabled,
+    running_count,
+):
+    scheduler = admission_scheduler(
+        enabled, long_prefill_token_threshold=64 // running_count
+    )
+    for i in range(running_count):
+        scheduler.add_request(_admission_request(f"long{i}", i + 1, 512, i))
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {
+        f"long{i}": 64 // running_count for i in range(running_count)
+    }
+    scheduler.scheduler_config.long_prefill_token_threshold = 0
+    scheduler.add_request(_admission_request("short", 8, 16, 3))
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == (
+        {"long0": 48, "short": 16} if enabled else {"long0": 64}
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enabled", [False, True])
+def test_cpu_estimate_does_not_pin_and_admission_rechecks(admission_scheduler, enabled):
+    scheduler = admission_scheduler(enabled)
+    hot = _admission_request("hot", 5, 512, 2)
+    manager = scheduler.connector.scheduler_manager
+    pool = manager.cpu_block_pool
+    blocks = pool.get_new_blocks(30)
+    pool.cache_full_blocks(hot, blocks, 0, 30, 16, 0)
+    pool.free_blocks(blocks)
+    before_refs = [b.ref_cnt for b in pool.blocks]
+    before_lru = [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+    assert scheduler.connector.estimate_num_new_matched_tokens(hot, 0) == 480
+    assert manager.get_known_num_matched_tokens(hot) is None
+    assert [b.ref_cnt for b in pool.blocks] == before_refs
+    assert [
+        b.block_id for b in pool.free_block_queue.get_all_free_blocks()
+    ] == before_lru
+    scheduler.add_request(_admission_request("cold", 6, 128, 1))
+    scheduler.add_request(hot)
+    scheduler.schedule()
+    assert hot.status == (
+        RequestStatus.WAITING_FOR_REMOTE_KVS if enabled else RequestStatus.WAITING
+    )
+    assert hot.num_computed_tokens == (480 if enabled else 0)
+
+
+@pytest.mark.cpu_test
+def test_admission_extension_requires_chunked_spf():
+    with pytest.raises(ValueError, match="requires shortest_prefill_first"):
+        SchedulerConfig(
+            cache_aware_prefill_admission=True,
+            policy="fcfs",
+            max_model_len=2048,
+            is_encoder_decoder=False,
+        )
+    with pytest.raises(ValueError, match="requires shortest_prefill_first"):
+        SchedulerConfig(
+            cache_aware_prefill_admission=True,
+            policy="shortest_prefill_first",
+            enable_chunked_prefill=False,
+            max_model_len=2048,
+            is_encoder_decoder=False,
+        )
+
+
+@pytest.mark.cpu_test
+def test_full_sequence_slots_do_not_reserve_unused_tokens(admission_scheduler):
+    scheduler = admission_scheduler(True, max_num_seqs=1)
+    scheduler.add_request(_admission_request("long", 1, 512, 0))
+    assert scheduler.schedule().num_scheduled_tokens == {"long": 64}
+    scheduler.add_request(_admission_request("short", 2, 16, 1))
+    assert scheduler.schedule().num_scheduled_tokens == {"long": 64}

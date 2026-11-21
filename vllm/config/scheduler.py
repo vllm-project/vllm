@@ -156,6 +156,11 @@ class SchedulerConfig:
     NOTE: This is not currently configurable. It will be overridden by
     max_num_batched_tokens in case max multimodal embedding size is larger."""
 
+    cache_aware_prefill_admission: bool = False
+    """With shortest_prefill_first, estimate waiting work from local cache
+    metadata and reserve an aligned admission chunk for shorter prefills.
+    Estimates do not pin blocks or start external loads."""
+
     policy: SchedulerPolicy = "fcfs"
     """The scheduling policy to use:
 
@@ -296,6 +301,15 @@ class SchedulerConfig:
         return None if value is None else handler(value)
 
     def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
+        if self.cache_aware_prefill_admission and (
+            self.policy != "shortest_prefill_first"
+            or not self.enable_chunked_prefill
+            or is_encoder_decoder
+        ):
+            raise ValueError(
+                "cache_aware_prefill_admission requires shortest_prefill_first "
+                "and chunked prefill on a decoder-only model"
+            )
         if is_encoder_decoder:
             # Chunked prefill should be disabled for encoder-decoder models.
             self.disable_chunked_mm_input = True

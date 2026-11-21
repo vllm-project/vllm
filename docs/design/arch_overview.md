@@ -162,9 +162,16 @@ Policies are selected via `--scheduling-policy`:
     SimpleCPU supplies passive hints from normal lookup; other connectors
     without hints retain their waiting order. FCFS remains the default.
 
-    This replaces the private `shortest-prefill-first` policy. Update recipes
-    to the underscore spelling; the earlier active cache preview and chunk
-    reservation behavior is no longer enabled.
+    `--cache-aware-prefill-admission` optionally extends this policy with
+    bounded, read-only local metadata estimates for new waiting requests and
+    a shared token reservation for shorter prefills. It requires chunked
+    prefill. Estimates do not initiate network requests, pin blocks, update LRU
+    order or authorize cache reuse; normal admission repeats the authoritative
+    lookup. Unknown requests retain their positions. The reservation is shared
+    across running long prefills so a later one cannot consume it again.
+    Existing decodes keep their normal budget priority. No reservation is made
+    without an available request slot or enough budget for two aligned chunks.
+    The extension is disabled by default and does not change FCFS.
 
 ### Preemption
 
