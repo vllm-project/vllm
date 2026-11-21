@@ -51,10 +51,12 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.shortest_prefill_first import ShortestPrefillFirstOrder
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import (
@@ -242,15 +244,9 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
-        # Experimental, opt-in SimpleCPU cache-aware prefill ordering.
-        self._cache_aware_spf = (
-            self.scheduler_config.policy == "shortest-prefill-first"
-        )
         # Scheduling policy
         try:
-            self.policy = SchedulingPolicy(
-                "fcfs" if self._cache_aware_spf else self.scheduler_config.policy
-            )
+            self.policy = SchedulingPolicy(self.scheduler_config.policy)
         except ValueError as e:
             raise ValueError(
                 f"Unknown scheduling policy: {self.scheduler_config.policy}"
@@ -418,6 +414,16 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        self.shortest_prefill_first = (
+            ShortestPrefillFirstOrder(
+                self.connector,
+                self._estimate_remaining_prefill_tokens
+                if self.scheduler_config.cache_aware_prefill_admission
+                else None,
+            )
+            if self.policy == SchedulingPolicy.SHORTEST_PREFILL_FIRST
+            else None
+        )
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -756,8 +762,43 @@ class Scheduler(SchedulerInterface):
         page = self.prefill_context_page_tokens
         return -(-(num_computed_tokens + num_new_tokens) // page)
 
+    def _estimate_remaining_prefill_tokens(self, request: Request) -> int | None:
+        if request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+            return None
+        if request.skip_reading_external_kv or request.has_encoder_inputs:
+            return None
+        if request.num_computed_tokens:
+            return max(1, request.num_tokens - request.num_computed_tokens)
+        cache = self.kv_cache_manager
+        local = 0
+        if cache.prefix_cache_lookup_enabled(request):
+            _, local, _ = cache.coordinator.find_longest_cache_hit(
+                request.block_hashes, request.get_max_cache_hit_length()
+            )
+        matched = local
+        if self.connector is not None:
+            aligned = local - local % self.block_size
+            external = self.connector.estimate_num_new_matched_tokens(request, aligned)
+            if external is not None:
+                matched = max(matched, aligned + external)
+            else:
+                known = self.connector.get_known_num_matched_tokens(request)
+                if known is None and not local:
+                    return None
+                matched = max(matched, known or 0)
+        return max(1, request.num_tokens - matched)
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if self.shortest_prefill_first is not None:
+            assert isinstance(self.waiting, FCFSRequestQueue)
+            assert isinstance(self.kv_holding_waiting, FCFSRequestQueue)
+            self.shortest_prefill_first.reorder(
+                self.running,
+                self.kv_holding_waiting,
+                # This runtime keeps deferred requests in its waiting queues.
+                (self.waiting,),
+            )
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -807,10 +848,6 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
-        if self._cache_aware_spf:
-            from vllm.v1.core.sched.prefill_order import refresh_prefill_order
-
-            refresh_prefill_order(self)
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -862,6 +899,19 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
+        reserved_prefill_tokens, shortest_waiting_prefill = 0, 0
+        if self.shortest_prefill_first is not None and not defer_prefills:
+            reserved_prefill_tokens, shortest_waiting_prefill = (
+                self.shortest_prefill_first.admission_reserve(
+                    self.running,
+                    (self.kv_holding_waiting, self.waiting),
+                    min(token_budget, max(0, input_budget - draft_slots)),
+                    self.block_size,
+                    self.max_num_active_reqs
+                    - len(self.running)
+                    - self.num_waiting_for_streaming_input,
+                )
+            )
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
@@ -911,13 +961,16 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if self._cache_aware_spf:
-                from vllm.v1.core.sched.prefill_order import running_chunk_budget
-
+            if reserved_prefill_tokens and (
+                request.num_prompt_tokens - request.num_computed_tokens
+                > shortest_waiting_prefill
+            ):
                 num_new_tokens = min(
                     num_new_tokens,
-                    running_chunk_budget(
-                        self, request, min(token_budget, input_budget - draft_slots)
+                    max(
+                        0,
+                        min(token_budget, input_budget - draft_slots)
+                        - reserved_prefill_tokens,
                     ),
                 )
             if 0 < long_prefill_token_threshold < num_new_tokens:
