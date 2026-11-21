@@ -987,12 +987,14 @@ class UMBPConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     """Worker completion metadata aggregated across ranks."""
 
     store_events: dict[int, StoreEventResult] = field(default_factory=dict)
+    evicted_objects: set[tuple[int, bytes]] = field(default_factory=set)
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
     ) -> UMBPConnectorWorkerMetadata:
         if not isinstance(other, UMBPConnectorWorkerMetadata):
             raise TypeError("cannot aggregate incompatible UMBP worker metadata")
+        self.evicted_objects.update(other.evicted_objects)
         for event, result in other.store_events.items():
             self.store_events.setdefault(event, StoreEventResult()).merge(result)
         return self

@@ -10,23 +10,19 @@ from types import SimpleNamespace
 import pytest
 
 from tests.v1.kv_connector.umbp_test_utils import (
-    _hybrid_kv_cache_config,
     _kv_cache_config,
     _SchedulerHandle,
     _vllm_config,
 )
-from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockIdentityCodec,
     LoadSpec,
     UMBPNamespace,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.umbp.preview import LookupPreview
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
     UMBPStoreConnectorScheduler,
 )
 from vllm.platforms import current_platform
-from vllm.v1.request import Request
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -199,169 +195,3 @@ def test_async_lookup_failure_recomputes_and_allows_retry(failure):
             handle.hits = [True]
     finally:
         scheduler.close()
-
-
-def _preview_request(request_id="preview", length=49):
-    return Request(
-        request_id=request_id,
-        prompt_token_ids=list(range(length)),
-        sampling_params=SamplingParams(max_tokens=1),
-        pooling_params=None,
-        block_hasher=lambda request: [
-            bytes([index]) for index in range(request.num_tokens // 16)
-        ],
-    )
-
-
-@pytest.mark.parametrize("hybrid", [False, True])
-def test_preview_is_advisory_and_admission_rechecks_eviction(hybrid):
-    class _MutableHandle(_SchedulerHandle):
-        present = True
-
-        def lookup(self, keys):
-            return [self.present] * len(keys)
-
-    handle = _MutableHandle([])
-    scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config({"mode": "embedded"}),
-        _hybrid_kv_cache_config() if hybrid else _kv_cache_config(),
-        handle,
-        BlockIdentityCodec(UMBPNamespace("preview")),
-    )
-    request = _preview_request()
-    try:
-        deadline = time.monotonic() + 5
-        matched = scheduler.preview_num_matched_tokens(request, 0)
-        while not matched and time.monotonic() < deadline:
-            threading.Event().wait(0.001)
-            matched = scheduler.preview_num_matched_tokens(request, 0)
-        assert matched > 0
-        assert scheduler._load_specs == {}
-        assert scheduler._pending_loads == {}
-
-        handle.present = False
-        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-        assert scheduler._load_specs == {}
-    finally:
-        scheduler.close()
-
-
-def test_preview_failure_is_unknown_and_does_not_publish_state():
-    class _FailingHandle(_SchedulerHandle):
-        def lookup(self, keys):
-            raise TimeoutError("preview timeout")
-
-    scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config({"mode": "embedded"}),
-        _kv_cache_config(),
-        _FailingHandle([]),
-        BlockIdentityCodec(UMBPNamespace("preview-failure")),
-    )
-    request = _preview_request()
-    try:
-        for _ in range(20):
-            assert scheduler.preview_num_matched_tokens(request, 0) == 0
-            if scheduler._preview is not None and all(
-                not isinstance(entry, Future) or entry.done()
-                for entry in scheduler._preview._entries.values()
-            ):
-                break
-            threading.Event().wait(0.001)
-        assert scheduler._load_specs == {}
-        assert scheduler._pending_loads == {}
-    finally:
-        scheduler.close()
-
-
-def test_preview_reduces_once_and_caches_the_small_result():
-    calls = 0
-
-    def lookup(objects):
-        nonlocal calls
-        calls += 1
-        return [True, False]
-
-    preview = LookupPreview(capacity=1, ttl=30, pending_limit=1)
-    try:
-        result = preview.get("one", lookup, (("a", "b"),), sum)
-        deadline = time.monotonic() + 5
-        while result is None and time.monotonic() < deadline:
-            threading.Event().wait(0.001)
-            result = preview.get("one", lookup, (("a", "b"),), sum)
-        assert result == 1
-        assert preview.get("one", lookup, (("a", "b"),), sum) == 1
-        assert calls == 1
-        entry = preview._entries["one"]
-        assert not isinstance(entry, Future)
-        assert entry[1] == 1
-    finally:
-        preview.close()
-
-
-def test_preview_does_not_evict_a_fresh_result_and_thrash():
-    calls = []
-
-    def lookup(objects):
-        calls.append(objects)
-        return [True]
-
-    preview = LookupPreview(capacity=1, ttl=30, pending_limit=1)
-    try:
-        assert preview.get("one", lookup, (("a",),), sum) is None
-        deadline = time.monotonic() + 5
-        result = None
-        while result is None and time.monotonic() < deadline:
-            threading.Event().wait(0.001)
-            result = preview.get("one", lookup, (("a",),), sum)
-        assert result == 1
-        assert preview.get("two", lookup, (("b",),), sum) is None
-        assert preview.get("one", lookup, (("a",),), sum) == 1
-        assert calls == [(("a",),)]
-    finally:
-        preview.close()
-
-
-def test_preview_bounds_materialized_pending_lookups():
-    gate = threading.Event()
-    started = threading.Event()
-    calls = []
-
-    def lookup(objects):
-        calls.append(objects)
-        started.set()
-        gate.wait(timeout=5)
-        return [True]
-
-    preview = LookupPreview(capacity=3, ttl=30, pending_limit=1)
-    try:
-        assert preview.get("one", lookup, (("a",),), sum) is None
-        assert started.wait(timeout=5)
-        assert preview.get("two", lookup, (("b",),), sum) is None
-        assert preview.get("three", lookup, (("c",),), sum) is None
-        assert calls == [(("a",),)]
-    finally:
-        gate.set()
-        preview.close()
-
-
-def test_preview_bounds_completed_unconsumed_replies():
-    """A request leaving the queue must not free its unreduced reply's slot."""
-    materialized = []
-
-    def objects():
-        materialized.append("query")
-        return (("a",),)
-
-    preview = LookupPreview(capacity=3, ttl=30, pending_limit=1)
-    try:
-        assert preview.get("one", lambda keys: [True], objects, sum) is None
-        # Wait for completion without consuming/reducing the reply.
-        preview._entries["one"].result(timeout=5)
-        assert preview.get("two", lambda keys: [True], objects, sum) is None
-        assert materialized == ["query"]
-
-        assert preview.get("one", lambda keys: [True], objects, sum) == 1
-        assert preview.get("two", lambda keys: [True], objects, sum) is None
-        assert materialized == ["query", "query"]
-    finally:
-        preview.close()

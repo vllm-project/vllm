@@ -131,22 +131,24 @@ other's objects.
 
 ## Shortest-prefill-first scheduling
 
-In this fork, add `--scheduling-policy shortest-prefill-first` to the serving
-command to include UMBP prefix residency in the estimated remaining prefill
-work. This policy is opt-in. `VLLM_K3_SP_PREFILL` controls K3 sequence-parallel
-prefill kernels; it does not enable or disable the scheduling policy.
+With the cache-aware admission extension, use
+`--scheduling-policy shortest_prefill_first --cache-aware-prefill-admission`.
+The estimator reads local observations from completed all-rank stores and
+normal lookups. It does not issue IPC/RPC queries, consume pending replies,
+pin blocks, update cache LRU state, or create load plans. `VLLM_K3_SP_PREFILL`
+controls K3 sequence-parallel kernels and is independent of this policy.
 
-The preview performs asynchronous lookup only. Pending or unavailable results
-contribute no external-hit estimate. At most two unreduced lookup replies are
-retained, including completed replies awaiting consumption; reduced hit counts
-are cached for ten seconds. If a request leaves the queue, its unconsumed reply
-can occupy a slot until expiry, temporarily limiting previews for other requests.
+Up to 65,536 logical object observations are retained, oldest observation first.
+Estimation does not refresh their recency. A fresh request can reuse observations
+for the same content hashes. Failed stores and reported evictions invalidate
+them; reset and namespace changes clear them. Partial-rank store completions
+do not establish residency. Hybrid estimates use the normal hit-window rules.
 
-Before scheduling a request for execution, the connector repeats the
-authoritative lookup and prepares any KV load. A preview does not reserve cache
-objects or guarantee they will remain resident. Eviction after a preview can
-therefore reduce ordering accuracy without promising an invalid cache hit.
-The preview uses the shared scheduler path for embedded and standalone pools.
+These are advisory observations, not a synchronized inventory of a shared pool.
+Remote-only objects that this scheduler has never observed remain unknown.
+Backends without eviction notifications can leave stale positive observations.
+Normal admission always rechecks residency and handles misses; estimates never
+authorize a load. The same interface supports embedded and standalone pools.
 
 ## Shared options
 
@@ -170,6 +172,21 @@ examples above. An object can be evicted between lookup and load; the default
 `fail` policy fails the request instead of recomputing it.
 
 With `kv_role: "kv_consumer"` the connector only restores and never stores.
+
+## Scheduling hints
+
+The connector exposes `get_known_num_matched_tokens` for cache-aware request
+ordering. This optional hook reads the usable prefix length from a previous
+normal lookup; it performs no lookup, allocation, pinning, or KV transfer.
+An unqueried request returns `None`, while a completed miss returns its local
+prefix length (zero when there is no local hit).
+
+With `lookup_async`, a returned runtime reply remains unknown to this hook until
+the normal scheduler path has reduced it across cache groups. This includes
+hybrid attention/state layouts. Reading the hint does not consume the reply or
+run that reduction. Hints are discarded after allocation, request completion,
+or reset, and rejected if the request identity or token/hash context changes.
+They are advisory: the ordinary lookup/load path remains authoritative.
 
 ## Limitations
 

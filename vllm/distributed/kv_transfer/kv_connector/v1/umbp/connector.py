@@ -181,11 +181,6 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 ),
             )
 
-    @property
-    def scheduler_manager(self) -> UMBPStoreConnectorScheduler | None:
-        """Expose the read-only preview interface used by private SPF."""
-        return self.connector_scheduler
-
     def _codec(self, namespace: UMBPNamespace) -> BlockIdentityCodec:
         topology = self._topology
         return BlockIdentityCodec(
@@ -248,6 +243,20 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 f"{sorted(namespaces)}"
             )
         self._bind_scheduler_namespace(UMBPNamespace(namespaces.pop()))
+
+    def get_known_num_matched_tokens(self, request: Request) -> int | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.get_known_num_matched_tokens(request)
+
+    def estimate_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> int | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.estimate_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int

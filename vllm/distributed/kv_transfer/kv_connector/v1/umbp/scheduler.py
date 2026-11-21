@@ -16,6 +16,7 @@ from typing import Any, cast
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.known_prefix import KnownPrefixHits
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -67,7 +68,7 @@ from .data import (
     UMBPConnectorMetadata,
     UMBPConnectorWorkerMetadata,
 )
-from .preview import LookupPreview
+from .preview import ResidencyHints
 from .runtime import UMBPSchedulerHandle
 
 logger = init_logger(__name__)
@@ -412,15 +413,12 @@ class UMBPStoreConnectorScheduler:
             for group_id in kv_cache_config.prefix_cacheable_group_ids
         }
         self._pending_lookups: dict[str, _PendingLookup] = {}
+        self._known_prefix_hits = KnownPrefixHits()
         self._lookup_executor = ThreadPoolExecutor(
             max_workers=int(extra.get("lookup_workers", 2)),
             thread_name_prefix="umbp-lookup",
         )
-        self._preview: LookupPreview | None = None
-        max_num_seqs = getattr(
-            getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 32
-        )
-        self._preview_capacity = min(128, max(32, int(max_num_seqs)))
+        self._admission_hints = ResidencyHints()
         self._requests: dict[str, Request] = {}
         self._request_trackers: dict[str, RequestTracker] = {}
         self._pending_finished_stores: dict[str, list[BlockTransferPlan]] = {}
@@ -512,60 +510,61 @@ class UMBPStoreConnectorScheduler:
     def bind_namespace(
         self, runtime: UMBPSchedulerHandle, codec: BlockIdentityCodec
     ) -> None:
+        self._admission_hints.clear()
+        self._known_prefix_hits.clear()
         self.runtime = runtime
         self.codec = codec
 
-    def preview_num_matched_tokens(self, request: Request, local_tokens: int) -> int:
-        """Estimate external hits without publishing admission state."""
-        align = (
-            self.hash_block_size if self.enable_partial_hash_hits else self.block_size
-        )
+    def get_known_num_matched_tokens(self, request: Request) -> int | None:
+        """Read a reduced normal-lookup result without consuming pending work."""
+        return self._known_prefix_hits.get(request)
+
+    def estimate_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> int | None:
+        """Reduce locally observed residency without querying the store."""
         if (
             not self.enable_lookup
             or self.runtime is None
-            or getattr(request, "skip_reading_external_kv", False)
-            or local_tokens % self.block_size
-            or request.num_tokens < align
+            or self.codec is None
+            or request.skip_reading_external_kv
+            or num_computed_tokens % self.block_size
             or not request.block_hashes
             or not self.kv_cache_config.prefix_cacheable_group_ids
-            or request.num_tokens - 1 <= local_tokens
+            or request.num_tokens - 1 <= num_computed_tokens
         ):
-            return 0
-
-        hashes = tuple(request.block_hashes)
-        context: _LookupContext | None = None
-
-        def build_objects() -> tuple[tuple[str, ...], ...]:
-            nonlocal context
-            context = self._build_lookup_context(request, local_tokens, hashes)
-            return tuple(context.object_keys)
-
-        identity = (
-            id(request),
-            request.request_id,
-            local_tokens,
-            request.num_tokens,
-            hashes,
+            return None
+        context = self._build_lookup_context(
+            request, num_computed_tokens, tuple(request.block_hashes)
         )
-        if self._preview is None:
-            self._preview = LookupPreview(capacity=self._preview_capacity)
+        hits: list[bool] = []
+        complete = True
+        for group_id, objects in context.objects.items():
+            for block_hash, keys in objects:
+                hit = self._admission_hints.get((group_id, block_hash))
+                complete &= hit is not None
+                hits.extend([bool(hit)] * len(keys))
+        if not hits:
+            return None
+        matched = self._reduce_lookup_hits(context, hits)[0]
+        # Unobserved objects are not evidence of a miss. A complete observed
+        # prefix can still provide a conservative estimate for a longer prompt.
+        return matched if matched or complete else None
 
-        def reduce_hits(hits: list[bool]) -> int:
-            nonlocal context
-            if context is None:
-                context = self._build_lookup_context(request, local_tokens, hashes)
-            return self._reduce_lookup_hits(context, hits)[0]
-
-        return (
-            self._preview.get(
-                identity, self._lookup_all_ranks, build_objects, reduce_hits
-            )
-            or 0
-        )
+    def _record_lookup_hints(self, context: _LookupContext, hits: list[bool]) -> None:
+        offset = 0
+        for group_id, objects in context.objects.items():
+            for block_hash, keys in objects:
+                end = offset + len(keys)
+                self._admission_hints.record(
+                    (group_id, block_hash), all(hits[offset:end])
+                )
+                offset = end
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
+        self._known_prefix_hits.discard(request.request_id)
         if not self.enable_lookup:
             return 0, False
         if self.runtime is None:
@@ -629,6 +628,9 @@ class UMBPStoreConnectorScheduler:
         except Exception as exc:
             logger.debug("UMBP lookup failed request=%s: %s", request.request_id, exc)
             return 0, False
+        if len(hits) != len(context.keys):
+            return 0, False
+        self._record_lookup_hints(context, hits)
         need_to_load, block_hashes_by_group = self._reduce_lookup_hits(context, hits)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
@@ -639,6 +641,7 @@ class UMBPStoreConnectorScheduler:
                 need_to_load,
             )
         matched_tokens = num_computed_tokens + need_to_load
+        self._known_prefix_hits.record(request, matched_tokens)
         if need_to_load <= 0:
             return 0, False
         self._load_specs[request.request_id] = LoadSpec(
@@ -843,6 +846,7 @@ class UMBPStoreConnectorScheduler:
         blocks: KVCacheBlocks,
         num_external_tokens: int,
     ) -> None:
+        self._known_prefix_hits.discard(request.request_id)
         self._requests[request.request_id] = request
         block_groups = blocks.get_block_ids(
             group_ids=self.kv_cache_config.prefix_cacheable_group_ids
@@ -882,6 +886,7 @@ class UMBPStoreConnectorScheduler:
             key for event in self._store_events.values() for key in event.iter_keys()
         }
         for request_id in scheduler_output.finished_req_ids:
+            self._known_prefix_hits.discard(request_id)
             self._pending_loads.pop(request_id, None)
             self._load_specs.pop(request_id, None)
             self._request_trackers.pop(request_id, None)
@@ -1741,6 +1746,7 @@ class UMBPStoreConnectorScheduler:
     def request_finished(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
+        self._known_prefix_hits.discard(request.request_id)
         self._register_finished_lookahead_save(request, block_ids)
         self._pending_loads.pop(request.request_id, None)
         self._load_specs.pop(request.request_id, None)
@@ -1935,6 +1941,12 @@ class UMBPStoreConnectorScheduler:
             if event.result.completed_workers < self._num_workers:
                 continue
             del self._store_events[event_id]
+            for plan in event.iter_plans():
+                if plan.group_id is not None and plan.block_hash is not None:
+                    identity = (plan.group_id, plan.block_hash)
+                    self._admission_hints.record(
+                        identity, identity not in event.result.failed_objects
+                    )
             if event.lazy_block_ids:
                 self._record_lazy_store(event)
             if pool is not None:
@@ -1960,6 +1972,8 @@ class UMBPStoreConnectorScheduler:
                     _free_to_cached_front(pool, event.lazy_window_block_ids)
             if self.enable_kv_cache_events:
                 self._queue_event_objects(event)
+        for identity in metadata.evicted_objects:
+            self._admission_hints.record(identity, False)
         self._reconcile_kv_events()
 
     def _queue_event_objects(self, event: _StoreEvent) -> None:
@@ -2157,13 +2171,13 @@ class UMBPStoreConnectorScheduler:
         )
 
     def reset_store(self) -> bool:
+        self._known_prefix_hits.clear()
         if self._store_events or self._pending_finished_stores:
             return False
         for pending in self._pending_lookups.values():
             pending.future.cancel()
         self._pending_lookups.clear()
-        if self._preview is not None:
-            self._preview.clear()
+        self._admission_hints.clear()
         self._load_specs.clear()
         self._pending_loads.clear()
         self._lazy_scan_pending = False
@@ -2185,8 +2199,8 @@ class UMBPStoreConnectorScheduler:
         return cleared
 
     def close(self) -> None:
-        if self._preview is not None:
-            self._preview.close()
+        self._admission_hints.clear()
+        self._known_prefix_hits.clear()
         self._lookup_executor.shutdown(wait=True, cancel_futures=True)
         self._pending_lookups.clear()
         if self.runtime is not None:
