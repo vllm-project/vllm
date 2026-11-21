@@ -20,7 +20,7 @@ An optional estimator supplies bounded read-only hints for fresh requests;
 the scheduler may then explicitly request a shared admission reservation.
 """
 
-from collections.abc import Callable, MutableSequence
+from collections.abc import Callable, Iterable, MutableSequence
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -131,7 +131,7 @@ class ShortestPrefillFirstOrder:
     def admission_reserve(
         self,
         running: list[Request],
-        waiting_queues: tuple[FCFSRequestQueue, ...],
+        waiting_queues: tuple[Iterable[Request], ...],
         budget: int,
         alignment: int,
         available_slots: int,
