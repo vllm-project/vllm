@@ -278,6 +278,25 @@ def test_qwen_gdn_models_declare_replayssm_support(cls):
     assert supports_replayssm(cls)
 
 
+def test_amd_qwen4exp_classes_declare_replayssm_support():
+    """The AMD Qwen4Exp model, its MTP head and its vision-language wrapper take
+    --use-replayssm like the NVIDIA model, since the RecoverSSM kernels are Triton."""
+    from vllm.models.qwen4_exp.amd.model import (
+        Qwen4ExpForCausalLM as AmdQwen4ExpForCausalLM,
+    )
+    from vllm.models.qwen4_exp.amd.model import (
+        Qwen4ExpForConditionalGeneration as AmdQwen4ExpForConditionalGeneration,
+    )
+    from vllm.models.qwen4_exp.amd.mtp import Qwen4ExpMTP as AmdQwen4ExpMTP
+
+    for cls in (
+        AmdQwen4ExpForCausalLM,
+        AmdQwen4ExpForConditionalGeneration,
+        AmdQwen4ExpMTP,
+    ):
+        assert supports_replayssm(cls), cls.__name__
+
+
 @pytest.mark.parametrize(
     "cls",
     [
