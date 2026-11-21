@@ -152,16 +152,26 @@ Policies are selected via `--scheduling-policy`:
 - **Priority**: requests carry an integer `priority` field. When the KV cache
     is exhausted, the running request with the lowest priority (highest
     `priority` value, then latest arrival time) is preempted.
-- **shortest-prefill-first** (experimental, opt-in): with a
-    `SimpleCPUOffloadConnector`, estimate the uncached tokens in ready waiting
-    requests from GPU and CPU prefix hits, then order each waiting queue by
-    that estimate and arrival time. Estimates do not pin blocks or update LRU;
-    admission performs the authoritative lookup again. KV-holding requests
-    retain precedence over the ordinary waiting queue. Running long prefills
-    reserve page-aligned token budget for shorter waiting work when admission
-    slots exist; a lone long prefill keeps the full budget. There is no fixed
-    4096-token cap and no starvation bound. Other external stores are not
-    supported by this experimental policy. FCFS remains the default.
+- **shortest_prefill_first** (opt-in): before each step, sort requests with
+    known remaining prefill lengths within their existing queue positions.
+    Running prefills use uncomputed prompt tokens; KV-holding requests use
+    their remaining tokens; ordinary waiting requests use completed external
+    lookup hints. Requests without a known hint and decode requests retain
+    their positions. Ties preserve order. The policy does not issue cache
+    lookups, reserve short-job budget, or change the admission/loading path.
+    SimpleCPU supplies passive hints from normal lookup; other connectors
+    without hints retain their waiting order. FCFS remains the default.
+
+    `--cache-aware-prefill-admission` optionally extends this policy with
+    bounded, read-only local metadata estimates for new waiting requests and
+    a shared token reservation for shorter prefills. It requires chunked
+    prefill. Estimates do not initiate network requests, pin blocks, update LRU
+    order or authorize cache reuse; normal admission repeats the authoritative
+    lookup. Unknown requests retain their positions. The reservation is shared
+    across running long prefills so a later one cannot consume it again.
+    Existing decodes keep their normal budget priority. No reservation is made
+    without an available request slot or enough budget for two aligned chunks.
+    The extension is disabled by default and does not change FCFS.
 
 ### Preemption
 
