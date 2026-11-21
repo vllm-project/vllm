@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     TransferBatchState,
     TransferError,
     TransferId,
+    WriteCancelTask,
     WriteTask,
     fold_local_rank,
     get_port_offset,
@@ -101,11 +102,13 @@ class MoRIIOWriter:
 
         """
         self._worker_ref: weakref_ref[MoRIIOConnectorWorker] = weakref_ref(worker)
-        self._write_task_q: Queue[WriteTask] = Queue()
+        self._write_task_q: Queue[WriteTask | WriteCancelTask] = Queue()
         self._write_worker_started = False
         self._write_worker_lock = threading.Lock()
         self._write_state_lock = threading.Lock()
+        self._write_error: Exception | None = None
         self._deferred_tasks: list[WriteTask] = []
+        self._cancel_requested: set[TransferId] = set()
         self._scheduled_writes: dict[TransferId, int] = defaultdict(int)
         self._scheduled_layers: dict[TransferId, set[str]] = defaultdict(set)
         self._sealed_writes: dict[TransferId, int] = {}
@@ -129,6 +132,7 @@ class MoRIIOWriter:
 
     def ensure_worker_started(self) -> None:
         """Ensure the background write worker is running."""
+        self.check_health()
         if self._write_worker_started:
             return
         self._write_worker_started = True
@@ -138,6 +142,21 @@ class MoRIIOWriter:
             )
             thread.start()
             logger.info("Started MoRIIO write worker thread")
+
+    def check_health(self) -> None:
+        """Surface background failures without acknowledging unfenced writes."""
+        with self._write_state_lock:
+            error = self._write_error
+        if error is not None:
+            raise MoRIIOError(
+                "MoRIIO WRITE worker failed; transfers remain held"
+            ) from error
+
+    def _record_write_error(self, error: Exception) -> None:
+        with self._write_state_lock:
+            if self._write_error is None:
+                self._write_error = error
+        logger.exception("MoRIIO WRITE worker failed; retaining transfer ownership")
 
     def schedule_write(self, task: WriteTask) -> bool:
         """Schedule a write task.
@@ -153,12 +172,67 @@ class MoRIIOWriter:
         with self._write_state_lock:
             if self._is_transfer_terminal(task.transfer_id):
                 return False
+            if task.transfer_id in self._cancel_requested:
+                return False
             if task.layer_name in self._scheduled_layers[task.transfer_id]:
                 return False
             self._scheduled_layers[task.transfer_id].add(task.layer_name)
             self._scheduled_writes[task.transfer_id] += 1
         self._write_task_q.put(task)
         return True
+
+    def schedule_cancel(self, task: WriteCancelTask) -> None:
+        self.ensure_worker_started()
+        with self._write_state_lock:
+            if self._is_transfer_terminal(task.transfer_id):
+                return
+            info = self.worker.moriio_wrapper.done_remote_allocate_req_dict.get(
+                task.transfer_id
+            )
+            if info is not None and info.completion_notified:
+                # A normal finalizer already owns the fence and notifications.
+                return
+            if task.transfer_id in self._cancel_requested:
+                return
+            self._cancel_requested.add(task.transfer_id)
+        self._write_task_q.put(task)
+
+    def _is_cancel_requested(self, transfer_id: TransferId) -> bool:
+        with self._write_state_lock:
+            return transfer_id in self._cancel_requested
+
+    def _execute_cancel(self, task: WriteCancelTask) -> None:
+        # The shared writer thread records all posted statuses before this fence;
+        # cancellation suppresses queued and deferred writes.
+        if self._is_transfer_terminal(task.transfer_id):
+            # Terminal cleanup may have removed the status table.
+            return
+        wrapper = self.worker.moriio_wrapper
+        with self._write_state_lock:
+            info = wrapper.done_remote_allocate_req_dict.get(task.transfer_id)
+            statuses = list(info.transfer_statuses) if info is not None else []
+        # A failed fence must retain both sides' blocks.
+        wrapper.waiting_for_transfer_complete(statuses)
+        with wrapper.lock:
+            wrapper._mark_transfer_terminal_locked(task.transfer_id)
+            wrapper.done_remote_allocate_req_dict.pop(task.transfer_id, None)
+        for dp_rank in range(max(task.remote_dp_size, 1)):
+            for (ip, port), writers in self._resolve_notify_endpoints(
+                task, dp_rank
+            ).items():
+                wrapper.send_notify(
+                    task.transfer_id,
+                    ip,
+                    port,
+                    message_type="write_cancelled",
+                    message_fields={
+                        "num_writers": writers,
+                        "writer_rank": self.worker.tp_rank,
+                    },
+                )
+        with wrapper.lock:
+            wrapper.done_req_ids.append(MoRIIOTransferAck(task.transfer_id))
+        self._clear_transfer_state(task.transfer_id)
 
     def is_scheduled(self, transfer_id: TransferId, layer_name: str) -> bool:
         with self._write_state_lock:
@@ -172,6 +246,7 @@ class MoRIIOWriter:
         cache tensors than the number of hooks that fire in a forward, so WRITE
         completion must be based on the tasks actually queued for the transfer.
         """
+        self.check_health()
         pending: list[tuple[TransferId, RemoteAllocInfo]] = []
         with self._write_state_lock:
             for transfer_id, write_count in self._scheduled_writes.items():
@@ -194,7 +269,11 @@ class MoRIIOWriter:
         """Main loop for the write worker thread."""
         while True:
             # Process deferred tasks first
-            self._process_deferred_tasks()
+            try:
+                self._process_deferred_tasks()
+            except Exception as error:
+                self._record_write_error(error)
+                return
 
             # Get new task
             try:
@@ -202,7 +281,16 @@ class MoRIIOWriter:
             except Empty:
                 continue
 
-            if self._is_transfer_terminal(task.transfer_id):
+            if isinstance(task, WriteCancelTask):
+                try:
+                    self._execute_cancel(task)
+                except Exception as error:
+                    self._record_write_error(error)
+                    return
+                continue
+            if self._is_transfer_terminal(
+                task.transfer_id
+            ) or self._is_cancel_requested(task.transfer_id):
                 continue
 
             # Check if remote blocks are ready
@@ -218,12 +306,9 @@ class MoRIIOWriter:
             # Execute the task
             try:
                 self._execute_write_task(task)
-            except Exception:
-                logger.exception(
-                    "Write task failed for request %s, marking done",
-                    task.request_id,
-                )
-                self._mark_request_done(task.transfer_id)
+            except Exception as error:
+                self._record_write_error(error)
+                return
 
     def _process_deferred_tasks(self) -> None:
         """Process tasks that were previously deferred."""
@@ -235,17 +320,12 @@ class MoRIIOWriter:
         still_deferred: list[WriteTask] = []
 
         for task in self._deferred_tasks:
-            if self._is_transfer_terminal(task.transfer_id):
+            if self._is_transfer_terminal(
+                task.transfer_id
+            ) or self._is_cancel_requested(task.transfer_id):
                 continue
             if self._is_remote_ready(task):
-                try:
-                    self._execute_write_task(task)
-                except Exception:
-                    logger.exception(
-                        "Deferred write task failed for request %s, marking done",
-                        task.request_id,
-                    )
-                    self._mark_request_done(task.transfer_id)
+                self._execute_write_task(task)
             elif (
                 now - task.enqueue_time > defer_timeout
                 and self.worker.moriio_wrapper.fail_unallocated_write(task.transfer_id)
@@ -286,6 +366,7 @@ class MoRIIOWriter:
 
     def _clear_transfer_state(self, transfer_id: TransferId) -> None:
         with self._write_state_lock:
+            self._cancel_requested.discard(transfer_id)
             self._scheduled_writes.pop(transfer_id, None)
             self._scheduled_layers.pop(transfer_id, None)
             self._sealed_writes.pop(transfer_id, None)
@@ -294,15 +375,6 @@ class MoRIIOWriter:
         wrapper = self.worker.moriio_wrapper
         with wrapper.lock:
             return wrapper._is_transfer_terminal_locked(transfer_id)
-
-    def _mark_request_done(self, transfer_id: str) -> None:
-        """Mark a request done so its blocks are freed, even on transfer failure."""
-        wrapper = self.worker.moriio_wrapper
-        with wrapper.lock:
-            wrapper.done_req_ids.append(MoRIIOTransferAck(transfer_id))
-            wrapper.done_remote_allocate_req_dict.pop(transfer_id, None)
-            wrapper._mark_transfer_terminal_locked(transfer_id)
-        self._clear_transfer_state(transfer_id)
 
     def _is_remote_ready(self, task: WriteTask) -> bool:
         """Check if remote blocks are allocated for this task.
@@ -610,6 +682,8 @@ class MoRIIOWriter:
     ) -> None:
         """Finalize transfer if all scheduled writes are complete."""
         with self._write_state_lock:
+            if transfer_id in self._cancel_requested:
+                return
             expected = request_info.writes_expected
             if expected is None or request_info.writes_done < expected:
                 return
@@ -628,11 +702,12 @@ class MoRIIOWriter:
                     return
                 notify_targets = {(remote_ip, remote_port): 1}
             transfer_statuses = list(request_info.transfer_statuses)
-            request_info.transfer_statuses.clear()
             request_info.completion_notified = True
 
         # Wait for this request's transfers to complete.
         self.worker.moriio_wrapper.waiting_for_transfer_complete(transfer_statuses)
+        with self._write_state_lock:
+            request_info.transfer_statuses.clear()
 
         # Consider using RDMA immediate data in decode side
         # to eliminate the need for this notification.
@@ -647,7 +722,7 @@ class MoRIIOWriter:
                 message_type="write_done",
                 # The consumer rank has its KV once every writer reported.
                 message_fields=(
-                    {"num_writers": num_writers} if num_writers != 1 else None
+                    {"num_writers": num_writers, "writer_rank": self.worker.tp_rank}
                 ),
             )
         # mark request as done, then we can free the blocks
@@ -669,7 +744,7 @@ class MoRIIOWriter:
 
     def _resolve_notify_endpoint(
         self,
-        task: WriteTask,
+        task: WriteTask | WriteCancelTask,
         decode_dp_rank: int,
         tp_rank: int | None = None,
     ) -> tuple[str, int]:
@@ -694,7 +769,7 @@ class MoRIIOWriter:
         return remote_ip, remote_port
 
     def _resolve_notify_endpoints(
-        self, task: WriteTask, decode_dp_rank: int
+        self, task: WriteTask | WriteCancelTask, decode_dp_rank: int
     ) -> dict[tuple[str, int], int]:
         """Notify endpoint of every target -> producer ranks writing into it."""
         if task.tp_mapping is None:
@@ -765,6 +840,9 @@ class MoRIIOWrapper:
         self.failed_write_cache_req_ids: list[str] = []
         # write_done messages received per transfer whose writers are not all in.
         self._write_done_counts: dict[TransferId, int] = {}
+        self._write_terminal_contributors: dict[str, dict[int, bool]] = {}
+        self._write_terminal_expected: dict[str, int] = {}
+        self._completed_write_terminals: OrderedDict[str, None] = OrderedDict()
         self._terminal_transfer_ids: OrderedDict[TransferId, None] = OrderedDict()
         self._transfer_timeout = transfer_timeout
         self.notify_thread: threading.Thread | None = None
@@ -1057,6 +1135,8 @@ class MoRIIOWrapper:
             self._handle_remote_blocks_message(data)
         elif message_type == "write_done":
             self._handle_write_done_message(data)
+        elif message_type == "write_cancelled":
+            self._handle_write_terminal_message(data, cancelled=True)
         elif message_type == "write_failed":
             self._handle_write_failed_message(data)
         elif message_type == "release":
@@ -1090,7 +1170,42 @@ class MoRIIOWrapper:
                 decode_dp_rank=decode_dp_rank,
             )
 
+    def _handle_write_terminal_message(self, data: dict, cancelled: bool) -> None:
+        assert get_role() != ROLE.PRODUCER
+        transfer_id = data["transfer_id"]
+        expected = int(data["num_writers"])
+        rank = int(data["writer_rank"])
+        if expected < 1 or rank < 0:
+            raise MoRIIOError("Invalid WRITE terminal contributor")
+        with self.lock:
+            if transfer_id in self._completed_write_terminals:
+                return
+            previous = self._write_terminal_expected.setdefault(transfer_id, expected)
+            if previous != expected:
+                raise MoRIIOError("Inconsistent WRITE terminal contributor count")
+            contributors = self._write_terminal_contributors.setdefault(transfer_id, {})
+            if rank in contributors and contributors[rank] != cancelled:
+                raise MoRIIOError("Conflicting WRITE terminal contributor state")
+            contributors[rank] = cancelled
+            if len(contributors) < expected:
+                return
+            if len(contributors) != expected:
+                raise MoRIIOError("Too many WRITE terminal contributors")
+            (
+                self.failed_write_cache_req_ids
+                if any(contributors.values())
+                else self.done_write_cache_req_ids
+            ).append(transfer_id)
+            del self._write_terminal_contributors[transfer_id]
+            del self._write_terminal_expected[transfer_id]
+            self._completed_write_terminals[transfer_id] = None
+            while len(self._completed_write_terminals) > _MAX_TERMINAL_TRANSFER_IDS:
+                self._completed_write_terminals.popitem(last=False)
+
     def _handle_write_done_message(self, data: dict):
+        if "writer_rank" in data:
+            self._handle_write_terminal_message(data, cancelled=False)
+            return
         assert get_role() != ROLE.PRODUCER, (
             "Only decode can get WRITE completion messages"
         )

@@ -40,6 +40,154 @@ EPS = 1e-5
 DTYPE = torch.bfloat16
 
 
+@pytest.mark.parametrize("tokens", [287, 288, 384, 576, 577])
+@torch.inference_mode()
+def test_front_pair_preserves_router_and_latent_under_graph(tokens):
+    """The fused front must preserve both projections at its dispatch edges."""
+    from vllm.models.kimi_k3.amd.ops import moe_front  # noqa: F401
+
+    experts = 896
+    torch.manual_seed(0)
+    hidden = torch.randn(tokens, HIDDEN_SIZE, device="cuda", dtype=DTYPE)
+    weight = (
+        torch.randn(experts + LATENT_SIZE, HIDDEN_SIZE, device="cuda", dtype=DTYPE)
+        / HIDDEN_SIZE**0.5
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        torch.ops.vllm.k3_moe_front_pair(hidden, weight, experts)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        router, latent = torch.ops.vllm.k3_moe_front_pair(hidden, weight, experts)
+    for seed in (1, 2):
+        torch.manual_seed(seed)
+        hidden.normal_()
+        graph.replay()
+        expected_router = torch.ops.vllm.fp32_router_gemm_dispatch(
+            hidden, weight[:experts], False
+        )
+        expected_latent = torch.ops.vllm.rocm_unquantized_gemm(
+            hidden, weight[experts:], None
+        )
+        torch.testing.assert_close(router, expected_router, atol=1e-5, rtol=1e-4)
+        # BF16 rounding can differ by one ulp across GEMM tilings.
+        torch.testing.assert_close(latent, expected_latent, atol=2e-2, rtol=1e-2)
+
+
+def _front_pair_reload_worker(rank: int, port: int) -> None:
+    from vllm.config import (
+        KVTransferConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed import (
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.models.kimi_k3.amd.linear import KimiMoE
+    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.accelerator.set_device_index(rank)
+    torch.manual_seed(7)
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8, decode_context_parallel_size=8
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=4096,
+            max_num_seqs=144,
+            max_num_batched_tokens=576,
+            is_encoder_decoder=False,
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MoRIIOConnector", kv_role="kv_consumer"
+        ),
+        additional_config={"k31_moe_front_pair": True},
+    )
+    with set_current_vllm_config(config), set_default_torch_dtype(DTYPE):
+        init_distributed_environment(
+            world_size=8,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method=f"tcp://127.0.0.1:{port}",
+            backend=current_platform.dist_backend,
+        )
+        initialize_model_parallel(
+            tensor_model_parallel_size=8, decode_context_model_parallel_size=8
+        )
+        # Keep the production front dimensions and real TP/DCP constructors.
+        # Expert MLP width is irrelevant to the two front projections.
+        hf_config = KimiLinearConfig(
+            hidden_size=HIDDEN_SIZE,
+            routed_expert_hidden_size=LATENT_SIZE,
+            latent_moe_use_norm=True,
+            num_experts=896,
+            num_experts_per_token=8,
+            num_shared_experts=1,
+            moe_intermediate_size=8,
+            min_moe_intermediate_per_partition=1,
+        )
+        with torch.device(f"cuda:{rank}"), torch.inference_mode():
+            layer = KimiMoE(hf_config, prefix="model.layers.0.mlp")
+            assert layer.routed_expert_down_proj is not None
+            gate, down = layer.gate.weight, layer.routed_expert_down_proj.weight
+            expected_gate = torch.randn_like(gate) / HIDDEN_SIZE**0.5
+            expected_down = torch.randn_like(down) / HIDDEN_SIZE**0.5
+            gate.weight_loader(gate, expected_gate)
+            down.weight_loader(down, expected_down)
+            layer.prepare_front_pair()
+            assert layer._front_pair_enabled
+            merged_ptr = layer._front_pair_weight.data_ptr()
+            hidden = torch.randn(288, HIDDEN_SIZE, device=f"cuda:{rank}")
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                torch.ops.vllm.k3_moe_front_pair(hidden, layer._front_pair_weight, 896)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                router, latent = torch.ops.vllm.k3_moe_front_pair(
+                    hidden, layer._front_pair_weight, 896
+                )
+            for _ in range(2):
+                expected_gate.normal_(std=HIDDEN_SIZE**-0.5)
+                expected_down.normal_(std=HIDDEN_SIZE**-0.5)
+                gate.weight_loader(gate, expected_gate)
+                down.weight_loader(down, expected_down)
+                layer.prepare_front_pair()
+                assert layer._front_pair_enabled
+                assert layer.gate.weight is gate
+                assert layer.routed_expert_down_proj.weight is down
+                assert layer._front_pair_weight.data_ptr() == merged_ptr
+                graph.replay()
+                expected_router = torch.ops.vllm.fp32_router_gemm_dispatch(
+                    hidden, expected_gate, False
+                )
+                expected_latent = torch.ops.vllm.rocm_unquantized_gemm(
+                    hidden, expected_down, None
+                )
+                torch.testing.assert_close(
+                    router, expected_router, atol=1e-5, rtol=1e-4
+                )
+                torch.testing.assert_close(
+                    latent, expected_latent, atol=2e-2, rtol=1e-2
+                )
+        dist.barrier()
+        destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+@multi_gpu_test(num_gpus=8)
+def test_front_pair_real_constructor_reloads_graph_visible_weights() -> None:
+    spawn(_front_pair_reload_worker, args=(get_open_port(),), nprocs=8, join=True)
+
+
 def _build_transform(
     device: torch.device, *, row_sharded: bool = False
 ) -> tuple[KimiRoutedOutputTransform, torch.Tensor]:

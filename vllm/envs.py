@@ -1863,7 +1863,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # spec-decode staging, the sparse-MLA indptr, the num_accepted gather each
     # as one launch, and a slice for the logits rows when logits_indices is
     # the identity (a pure verify batch). Under
-    # decode_backend=latency_specialized only.
+    # decode_backend=latency_specialized or opt-in k31_pd_preparation.
     "VLLM_K31_BEAT_EAGERPREP": lambda: bool(
         int(os.getenv("VLLM_K31_BEAT_EAGERPREP", "1"))
     ),

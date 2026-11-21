@@ -481,6 +481,7 @@ steps:
       - tests/kernels/attention/test_rocm_triton_attn_dsv4.py
       - tests/kernels/attention/test_dcp_indexer_rocm.py
       - tests/kernels/attention/test_kimi_mxfp4_indexer.py
+      - tests/kernels/attention/test_kimi_fp4_indexer_fused_prep.py
       - tests/kernels/attention/test_rocm_aiter_flydsl_sparse_mla.py
       - vllm/models/kimi_k3/amd/ops/flydsl_sparse_mla.py
       - vllm/models/kimi_k3/amd/ops/flydsl_sparse_mla_gfx950.py
@@ -497,15 +498,18 @@ steps:
       - tests/kernels/attention/test_rocm_aiter_mla_decode_metadata.py
       - tests/kernels/attention/test_rocm_aiter_mla_fp8_support.py
       - tests/kernels/attention/test_rocm_aiter_mla_op_registration.py
+      - tests/v1/attention/test_rocm_aiter_mla_dcp_cprr_numerics.py
       commands:
       - amd-smi
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_decode_metadata.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_decode.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_fp8_support.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_op_registration.py
+      - pytest -v -s tests/v1/attention/test_rocm_aiter_mla_dcp_cprr_numerics.py
       - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py::test_dsv41_adaptive_mla_swa_metadata_graph_replay
       - pytest -v -s tests/kernels/attention/test_dcp_indexer_rocm.py
       - pytest -v -s tests/kernels/attention/test_kimi_mxfp4_indexer.py
+      - pytest -v -s tests/kernels/attention/test_kimi_fp4_indexer_fused_prep.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_flydsl_sparse_mla.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_sparse_index_remap.py
 

@@ -26,7 +26,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     MoRIIOAgentMetadata,
     MoRIIOConnectorMetadata,
     MoRIIOConstants,
-    MoRIIOMode,
     resolve_host_ip,
     set_role,
     zmq_ctx,
@@ -61,11 +60,11 @@ def _find_free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _make_test_kv_cache_config() -> KVCacheConfig:
+def _make_test_kv_cache_config(block_size: int = 16) -> KVCacheConfig:
     layer_names = ["layer0", "layer1", "layer2"]
     num_blocks = 2
     spec = FullAttentionSpec(
-        block_size=16,
+        block_size=block_size,
         num_kv_heads=4,
         head_size=64,
         dtype=torch.float16,
@@ -142,35 +141,24 @@ def _setup_kv_transfer_request(
 
 
 def _write_consumer_scheduler_for_finished_request(tp_size: int = 2):
-    scheduler = MoRIIOConnectorScheduler.__new__(MoRIIOConnectorScheduler)
-    scheduler.is_producer = False
-    scheduler.mode = MoRIIOMode.WRITE
-    scheduler.tp_size = tp_size
-    scheduler._has_mamba = False
-    scheduler._reqs_need_recv = {}
-    scheduler.unmap_request_id = MagicMock()  # type: ignore[method-assign]
+    config = create_vllm_config(role="kv_consumer")
+    config.parallel_config.tensor_parallel_size = tp_size
+    connector = MoRIIOConnector(
+        config, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config()
+    )
+    scheduler = connector.connector_scheduler
+    assert scheduler is not None
     return scheduler
 
 
 def _write_producer_scheduler(block_size: int = 1) -> Any:
-    """Bare WRITE-mode PRODUCER scheduler exercising the save path without a
-    real engine/RDMA stack. Uses a single full-attention KV group (index 0)."""
-    scheduler = MoRIIOConnectorScheduler.__new__(MoRIIOConnectorScheduler)
-    scheduler.mode = MoRIIOMode.WRITE
-    scheduler.is_producer = True
-    scheduler.block_size = block_size
-    scheduler._has_mamba = False
-    scheduler.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]
+    """Exercise real WRITE scheduler state without starting a worker/RDMA."""
+    config = create_vllm_config(role="kv_producer", block_size=block_size)
+    connector = MoRIIOConnector(
+        config, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config(block_size)
     )
-    scheduler.blocks_per_sw = [0]
-    scheduler._group_block_sizes = [block_size]
-    scheduler.transfer_id_to_request_id = {}
-    scheduler._reqs_need_recv = {}
-    scheduler._reqs_need_save = {}
-    scheduler._reqs_need_pending_save = {}
-    scheduler._req_kv_params = {}
-    scheduler._reqs_need_send = {}
+    scheduler = connector.connector_scheduler
+    assert scheduler is not None
     return scheduler
 
 

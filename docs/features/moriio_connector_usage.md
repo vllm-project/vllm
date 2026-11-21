@@ -2,6 +2,52 @@
 
 `MoRIIOConnector` is a high-performance KV connector used for KV cache transfer in PD disaggregated deployments, built on ROCm's [MoRI-IO](https://github.com/rocm/mori) communication library for point-to-point communication with ultra-low overhead.
 
+## WRITE completion and cancellation
+
+Both peers must use compatible WRITE lifecycle handling. Terminal messages
+identify contributing writers; the new cancellation messages are not a
+mixed-version rolling-upgrade protocol.
+
+1. D allocates destination blocks; P loads/prefills and posts writes.
+2. P serializes cancellation on its writer thread, suppresses queued writes,
+   and waits for already-posted work before sending terminal notifications.
+3. D preserves the transfer mapping until all writers report completion or
+   cancellation. A cancelled P request with both a CPU receive and an outgoing
+   transfer retains its blocks until both directions complete.
+
+A rejected retry sharing an admitted request's transfer ID does not own that
+receive. Its cleanup must preserve the original mapping and cannot release the
+producer's blocks while the WRITE is pending. Rejection before any receive was
+admitted still releases the producer normally.
+
+If posting, fencing or notification fails, worker polling raises the recorded
+error. It does not send a successful ACK for unfenced writes. This is fail-stop,
+not a transparent request retry: a dead peer can leave blocks held until
+coordinated restart. Heartbeats and timeouts do not fence WRITE operations.
+Restart both peers together after replacing a worker; retained connections do
+not provide transparent peer recovery.
+
+Check `/proc/<worker-pid>/limits` for the actual process's memlock allowance,
+and use node-local, version-specific AITER JIT caches on both peers. The tested
+setup used unlimited worker memlock and unmodified vLLM Router0.1.17. No private
+Router patch is required.
+
+The configured two-GPU ROCm RDMA contract suite is:
+
+```sh
+MORIIO_DUMMY_E2E_BACKEND=rdma MORI_DISABLE_AUTO_XGMI=1 MORI_RDMA_TC=104 \
+  .venv/bin/python -m pytest -v -s \
+  tests/v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py
+```
+
+Use the traffic class appropriate to the cluster;104 is the validated test
+environment's value. The suite covers READ compatibility, normal WRITE,
+corrupted-state negative controls, submission failure and receiver abort.
+Historical runs used two GPUs on one host and a reduced model with
+FULL_DECODE_ONLY fallback. Delaying terminal delivery does not prove RDMA
+physically remains in flight. Exact-source cross-node fault qualification
+remains pending; the split itself introduces no new GPU result.
+
 ## Prerequisites
 
 ### Installation
@@ -138,11 +184,11 @@ WRITE mode is used by default. READ mode can be configured by setting `--kv-tran
 
 ### Hybrid attention and recurrent state
 
-WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, `--mamba-cache-mode align`, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. Sliding-window WRITE and hybrid speculative methods other than DSpark remain unsupported.
+WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, `--mamba-cache-mode align`, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. Ordinary sliding-window attention is supported within this grouped hybrid path; ordinary sliding-window WRITE without Mamba/KDA and hybrid speculative methods other than DSpark remain unsupported.
 
 For DSpark, configure the same draft model on both instances through `--speculative-config`. Target and draft attention groups retain their own block IDs and token spans; only the running recurrent state is transferred, not speculative scratch slots. The producer transfers the state after the first N-1 prompt tokens, and the consumer recomputes the last prompt token. Convolution and SSM transfers must both finish before the layer is complete.
 
-Hybrid READ supports packed uniform cache groups containing Mamba/KDA state and keeps its single-transferable-attention-group requirement. Plain-attention WRITE retains its existing notification format.
+Hybrid READ supports packed Mamba/KDA groups and separate target/draft attention groups. Configure the same DSpark draft and cache layout on both peers, and retain `enable_kv_transfer` for draft groups. Multiple-attention-group READ requires both peers to support the grouped payload: attention groups first, followed by Mamba groups. Each attention group uses its own block size and DCP sharding; sliding-window groups transfer the retained producer prompt span without consumer speculative tail blocks. Only the running Mamba state is transferred. Single-attention-group READ and WRITE keep their existing payload formats.
 
 ### Kimi-K3 specialized decode
 

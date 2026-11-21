@@ -22,7 +22,7 @@ import torch
 from vllm.models.kimi_k3.amd.specialized_decode.levers import (
     DRAFTMETA,
     EAGERPREP,
-    lever_on,
+    preparation_on,
     wrap,
 )
 
@@ -59,7 +59,7 @@ def target_step():
 def _wrap_execute_model(stock):
     @functools.wraps(stock)
     def execute_model(self, *args, **kwargs):
-        if not lever_on(DRAFTMETA):
+        if not preparation_on(DRAFTMETA):
             return stock(self, *args, **kwargs)
         with target_step():
             return stock(self, *args, **kwargs)
@@ -101,7 +101,7 @@ def _wrap_prepare_inputs(stock):
         setattr(
             input_batch,
             IDENTITY,
-            lever_on(EAGERPREP)
+            preparation_on(EAGERPREP)
             and not (
                 self.adaptive_verification is not None
                 and scheduler_output.scheduled_spec_decode_tokens
@@ -124,7 +124,7 @@ def _wrap_sample(stock):
     def sample(self, hidden_states, input_batch, grammar_output):
         if (
             self.batch_sharder is not None
-            or not lever_on(EAGERPREP)
+            or not preparation_on(EAGERPREP)
             or not getattr(input_batch, IDENTITY, False)
         ):
             return stock(self, hidden_states, input_batch, grammar_output)

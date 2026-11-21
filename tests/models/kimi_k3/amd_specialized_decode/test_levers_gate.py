@@ -15,6 +15,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMi
 def gate(monkeypatch):
     """The gate off and nothing installed, restored after the test."""
     monkeypatch.setattr(levers, "_active", False)
+    monkeypatch.setattr(levers, "_preparation_active", False)
     monkeypatch.setattr(levers, "_installed", False)
     for name in levers.LEVERS:
         monkeypatch.delenv(name, raising=False)
@@ -130,3 +131,18 @@ def test_nothing_patched_without_the_gate():
 
     env = {k: v for k, v in os.environ.items() if k not in levers.LEVERS}
     subprocess.run([sys.executable, "-c", _UNPATCHED], env=env, check=True)
+
+
+def test_pd_preparation_does_not_enable_specialized_algorithms(gate):
+    levers.activate_preparation(install_patches=False)
+    assert not levers.is_active()
+    assert not any(levers.lever_on(name) for name in levers.LEVERS)
+    for name in levers.LEVERS:
+        assert levers.preparation_on(name) == (
+            name in (levers.EAGERPREP, levers.DRAFTMETA)
+        )
+    gate.setenv(levers.EAGERPREP, "0")
+    assert not levers.preparation_on(levers.EAGERPREP)
+    assert levers.preparation_on(levers.DRAFTMETA)
+    levers.deactivate()
+    assert not any(levers.preparation_on(name) for name in levers.LEVERS)

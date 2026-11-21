@@ -62,6 +62,7 @@ LEVERS = (
 )
 
 _active = False
+_preparation_active = False
 _installed = False
 # Set on the functions ``wrap`` installs.
 _MARK = "__sd_lever__"
@@ -76,11 +77,28 @@ def lever_on(name: str) -> bool:
     return _active and bool(getattr(envs, name))
 
 
+def preparation_on(name: str) -> bool:
+    """Ordinary Kimi PD may reuse preparation without enabling C1 levers."""
+    return lever_on(name) or (
+        _preparation_active
+        and name in (EAGERPREP, DRAFTMETA)
+        and bool(getattr(envs, name))
+    )
+
+
+def activate_preparation(install_patches: bool = True) -> None:
+    global _preparation_active
+    if install_patches:
+        install()
+    _preparation_active = True
+
+
 def activate(install_patches: bool = True) -> None:
     """Turns the gate on for this process (the patches first: an install that
     raises leaves the gate as it was). ``install_patches``: False for tests that
     call the levers directly."""
-    global _active
+    global _active, _preparation_active
+    _preparation_active = False
     if install_patches:
         install()
     _active = True
@@ -89,8 +107,9 @@ def activate(install_patches: bool = True) -> None:
 def deactivate() -> None:
     """The gate off: a stock model's build. Installed patches stay; off, they
     run stock."""
-    global _active
+    global _active, _preparation_active
     _active = False
+    _preparation_active = False
 
 
 def install() -> None:

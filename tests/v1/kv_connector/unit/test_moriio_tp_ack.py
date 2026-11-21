@@ -10,6 +10,7 @@ import pytest
 
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
+    MoRIIOConnectorMetadata,
     MoRIIOMode,
     MoRIIOTransferAck,
     TransferError,
@@ -744,7 +745,7 @@ def test_producer_start_load_kv_posts_no_read():
     worker._completed_consumer_notifications = set()
     worker.moriio_wrapper = RecordingWrapper()
 
-    worker.start_load_kv(SimpleNamespace(transfer_id_to_request_id={}))
+    worker.start_load_kv(MoRIIOConnectorMetadata())
 
     assert worker._reads_issued_this_step == []
     assert worker.moriio_wrapper.async_waited is True
