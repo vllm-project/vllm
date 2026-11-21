@@ -14,9 +14,15 @@ from vllm.v1.core.kv_cache_coordinator import (
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    resolve_block_hashes,
+    trim_null_head,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     get_kv_cache_kind,
@@ -24,6 +30,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    MLAAttentionSpec,
+    SparseCacheRole,
     get_reusable_prefix_length,
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
@@ -375,6 +383,47 @@ class KVCacheManager:
 
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
+
+    def extend_main_replay_hit(
+        self,
+        request: Request,
+        hits: KVCacheBlocks,
+        start: int,
+        end: int,
+    ) -> KVCacheBlocks:
+        """Attach the aligned Main-only hit to a complete local prefill step."""
+        managers = self.coordinator.single_type_managers
+        if (
+            len(managers) != 2
+            or type(managers[0]) is not FullAttentionManager
+            or type(managers[1]) is not DFlashSlidingWindowManager
+        ):
+            return hits
+        main, draft = managers
+        block_size = main.block_size
+        if block_size != draft.block_size or start % block_size or end % block_size:
+            return hits
+
+        # Sparse attention can regenerate different KV during replay. Retain
+        # the original replay path for groups with an index cache.
+        main_group = self.kv_cache_config.kv_cache_groups[0]
+        if any(
+            isinstance(spec, MLAAttentionSpec)
+            and spec.cache_role is SparseCacheRole.INDEXER
+            for spec in main_group.kv_cache_specs.values()
+        ):
+            return hits
+
+        block_hashes = resolve_block_hashes(
+            request.block_hashes, self.block_pool.hash_block_size, block_size
+        )
+        main_blocks = list(hits.blocks[0])
+        for index in range(start // block_size, end // block_size):
+            cached = self.block_pool.get_cached_block(block_hashes[index], [0])
+            if cached is None:
+                return hits
+            main_blocks.extend(cached)
+        return KVCacheBlocks((main_blocks, hits.blocks[1]))
 
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None

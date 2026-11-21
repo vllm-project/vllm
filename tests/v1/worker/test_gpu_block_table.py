@@ -184,6 +184,31 @@ def test_slot_mapping_rows_are_aligned(max_num_batched_tokens: int):
     ]
 
 
+def test_replay_masks_only_main_slots_below_cached_endpoint():
+    device = torch.device("cuda")
+    block_tables = BlockTables(
+        block_sizes=[16, 16],
+        max_num_reqs=2,
+        max_num_batched_tokens=16,
+        max_num_blocks_per_group=[2, 2],
+        device=device,
+    )
+    block_tables.append_block_ids(0, ([1, 2], [3, 4]), overwrite=True)
+    block_tables.append_block_ids(1, ([5], [6]), overwrite=True)
+    block_tables.apply_staged_writes()
+    slots = block_tables.compute_slot_mappings(
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        torch.tensor([0, 3, 4], dtype=torch.int32, device=device),
+        torch.tensor([14, 15, 16, 0], dtype=torch.int64, device=device),
+        num_tokens_padded=5,
+        main_hit_ends=torch.tensor([16, 0], dtype=torch.int32, device=device),
+    )
+    assert slots.tolist() == [
+        [PAD_SLOT_ID, PAD_SLOT_ID, 32, 80, PAD_SLOT_ID],
+        [62, 63, 64, 96, PAD_SLOT_ID],
+    ]
+
+
 def test_block_tables_skip_custom_slot_mapping_groups():
     device = torch.device("cuda")
     block_tables = BlockTables(
