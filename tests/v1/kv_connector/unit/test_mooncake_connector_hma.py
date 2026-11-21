@@ -10,6 +10,7 @@ import asyncio
 import ctypes
 from unittest.mock import AsyncMock, patch
 
+import msgspec
 import pytest
 import torch
 
@@ -26,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     SendBlockMeta,
     TransferRegion,
 )
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -40,11 +42,165 @@ from .test_mooncake_connector import (
     patch_worker_dependencies,
 )
 from .utils import (
+    create_model_runner_output,
     create_request,
+    create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
     maybe_update_block_size,
 )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("tail_tokens", [0, 1])
+def test_mooncake_reuses_draft_pages_after_a_window_gap(sparse, tail_tokens):
+    """Decode keeps complete Draft pages on both sides of an interior gap."""
+    block_size = 16
+    config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        block_size=block_size,
+        disable_hybrid_kv_cache_manager=False,
+        kv_connector_extra_config={"reuse_draft_window_pages": sparse},
+    )
+    cache_config = make_kv_cache_config(block_size)
+    cache_config.kv_cache_groups.append(
+        make_kv_cache_group(
+            ["draft"],
+            DFlashSlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=4,
+                    head_size=16,
+                    dtype=torch.float16,
+                ),
+                sliding_window=4 * block_size,
+            ),
+        )
+    )
+    scheduler = create_scheduler(config, kv_cache_config=cache_config)
+    cache = scheduler.kv_cache_manager
+    prompt_len = 8 * block_size + tail_tokens
+    warmup = create_request(num_tokens=prompt_len, common_prefix_len=prompt_len)
+    assert cache.allocate_slots(warmup, prompt_len) is not None
+    target_ids, draft_ids = cache.get_block_ids(warmup.request_id)
+    cache.free(warmup)
+    cache.evict_blocks({draft_ids[4], draft_ids[6]})
+
+    req = create_request(
+        num_tokens=prompt_len,
+        common_prefix_len=prompt_len,
+        do_remote_prefill=True,
+    )
+    req.kv_transfer_params = {
+        "do_remote_prefill": True,
+        "remote_engine_id": "prefill",
+        "remote_bootstrap_addr": "http://prefill:1234",
+        "transfer_id": "prefill-request",
+    }
+    scheduler.add_request(req)
+    output = scheduler.schedule()
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, MooncakeConnectorMetadata)
+    pull = meta.reqs_to_recv["prefill"][req.request_id]
+    target, draft = cache.get_block_ids(req.request_id)
+    assert target[:4] == target_ids[:4]
+    assert len(pull.local_block_ids[1]) == (3 if sparse else 4 + tail_tokens)
+    if sparse:
+        assert draft[5] == draft_ids[5]
+        # The last prompt token is recomputed. Its page must stay private
+        # even when the full page was resident on a block-aligned prompt.
+        assert (draft[7] == draft_ids[7]) == bool(tail_tokens)
+        missing = [4, 6, 7 + tail_tokens]
+        assert pull.local_block_ids[1] == [draft[index] for index in missing]
+        assert pull.sparse_draft_blocks == {
+            1: [(len(draft) - index, draft[index]) for index in missing]
+        }
+
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output([], finished_recving={req.request_id}),
+    )
+    assert scheduler.schedule().num_scheduled_tokens[req.request_id] == 1
+    assert cache.get_block_ids(req.request_id)[1] == draft
+
+
+@pytest.mark.cpu_test
+@pytest.mark.asyncio
+async def test_mooncake_pairs_sparse_draft_blocks_by_position():
+    """P sends exactly the selected Draft pages with unchanged Main pairing."""
+    block_size = 16
+    config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        block_size=block_size,
+        kv_connector_extra_config={"bootstrap_server_address": "localhost:1234"},
+    )
+    cache_config = make_kv_cache_config(block_size, swa_enabled=True)
+    draft = cache_config.kv_cache_groups[1]
+    draft.manager_config = DFlashSlidingWindowManager.config(
+        sliding_window=4 * block_size
+    )
+    with set_current_vllm_config(config), patch_worker_dependencies():
+        connector = MooncakeConnector(config, KVConnectorRole.WORKER, cache_config)
+    worker = connector.connector_worker
+    assert worker is not None
+    try:
+        send = SendBlockMeta(
+            p_req_id="p",
+            transfer_id="transfer",
+            local_block_ids=[[11, 12], [21, 22, 23, 24]],
+            ready=asyncio.Event(),
+        )
+        block_len = 128
+        xfer = MooncakeXferMetadata(
+            remote_hostname="decode",
+            remote_port=1234,
+            remote_tp_size=1,
+            remote_tp_rank=0,
+            req_blocks={"d": ("transfer", [[31], []])},
+            kv_caches_base_addr=[0x3000, 0x4000],
+            block_lens=[block_len, block_len],
+            kv_block_lens=[block_len, block_len],
+            sparse_draft_blocks={"d": {1: [(4, 41), (2, 43)]}},
+        )
+        xfer = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(xfer), type=MooncakeXferMetadata
+        )
+        src_regions = [
+            TransferRegion("main", 0, 0x1000, block_len, block_len, 0),
+            TransferRegion("draft", 1, 0x2000, block_len, block_len, 1),
+        ]
+        dst_regions = [
+            TransferRegion("main", 0, 0x3000, block_len, block_len, 0),
+            TransferRegion("draft", 1, 0x4000, block_len, block_len, 1),
+        ]
+        src, dst, lengths, errors, err = await worker._build_transfer_params(
+            [("d", send)], xfer, src_regions, dst_regions
+        )
+        assert errors == [] and err is None
+        assert src.tolist() == [
+            0x1000 + 12 * block_len,
+            0x2000 + 21 * block_len,
+            0x2000 + 23 * block_len,
+        ]
+        assert dst.tolist() == [
+            0x3000 + 31 * block_len,
+            0x4000 + 41 * block_len,
+            0x4000 + 43 * block_len,
+        ]
+        assert lengths.tolist() == [block_len] * 3
+
+        xfer.sparse_draft_blocks["d"][1] = [(5, 41)]
+        src, dst, lengths, errors, err = await worker._build_transfer_params(
+            [("d", send)], xfer, src_regions, dst_regions
+        )
+        assert errors == ["d"]
+        assert err == "Invalid sparse Draft page selection"
+        assert src.size == dst.size == lengths.size == 0
+    finally:
+        worker.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -565,6 +721,29 @@ def test_worker_failed_recv_reports_block_ids_without_hma():
     results = worker.get_transfer_results()
     assert results.failed_recving == set()
     assert results.finished_recving == {"d-req-1"}
+
+
+def test_mooncake_old_peer_cannot_complete_a_sparse_draft_pull():
+    worker = _make_kv_consumer_worker(swa_enabled=True)
+    try:
+        pull = _make_pull_meta("decode", [[1, 2], [3, 4]])
+        pull.sparse_draft_blocks = {1: [(3, 3), (1, 4)]}
+        pending = {"decode": pull}
+        wire = worker._build_pull_metadata(pending, include_layout=False)
+        assert wire.req_blocks["decode"][1] == [[1, 2], []]
+        assert wire.sparse_draft_blocks == {"decode": pull.sparse_draft_blocks}
+
+        worker.process_pulling_result(
+            MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.FINISH,
+                ok_reqs=["decode"],
+            ),
+            pending,
+        )
+        result = worker.get_transfer_results()
+        assert result.failed_recving == result.finished_recving == {"decode"}
+    finally:
+        worker.shutdown()
 
 
 @pytest.mark.parametrize("swa_enabled", [False, True])

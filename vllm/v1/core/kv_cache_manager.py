@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     get_kv_cache_kind,
@@ -791,6 +792,16 @@ class KVCacheManager:
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
         """Get the blocks of a request."""
         return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
+
+    def reuse_cached_draft_pages(
+        self, request: Request, group_id: int, window_blocks: int
+    ) -> bool:
+        """Reuse complete Draft pages before submitting an async KV load."""
+        manager = self.coordinator.single_type_managers[group_id]
+        assert isinstance(manager, DFlashSlidingWindowManager)
+        if not manager.enable_caching or not self.prefix_cache_lookup_enabled(request):
+            return False
+        return manager.reuse_cached_pages_for_load(request, window_blocks)
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""

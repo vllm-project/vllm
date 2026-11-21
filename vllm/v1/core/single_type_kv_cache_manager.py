@@ -1422,6 +1422,63 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         self.tail_tokens = params.tail_tokens
         # req_id -> length of the block-table prefix known to be all null.
         self._num_null_prefix_blocks: dict[str, int] = {}
+        self._external_draft_hits: dict[str, set[int]] = {}
+
+    def reuse_cached_pages_for_load(self, request: Request, window_blocks: int) -> bool:
+        """Replace untouched external-load destinations with full local hits."""
+        slots = self.req_to_blocks[request.request_id]
+        hashes = resolve_block_hashes(
+            request.block_hashes, self.block_pool.hash_block_size, self.block_size
+        )
+        # The last prompt token may be recomputed after the handoff. Never
+        # adopt a shared page which that forward pass could write into.
+        end = min(
+            len(slots),
+            len(hashes),
+            request.get_max_cache_hit_length() // self.block_size,
+        )
+        start = max(len(slots) - window_blocks, 0)
+        group_ids = [self.kv_cache_group_id]
+        reused: set[int] = set()
+        for index in range(start, end):
+            destination = slots[index]
+            if not self.block_pool.is_block_writable(destination):
+                continue
+            hits = self.block_pool.get_cached_block(hashes[index], group_ids)
+            if (
+                not hits
+                or hits[0].block_hash_num_tokens != (index + 1) * self.block_size
+            ):
+                continue
+            self.block_pool.touch(hits)
+            slots[index] = hits[0]
+            self.block_pool.free_blocks((destination,))
+            reused.add(index)
+        if reused:
+            self._external_draft_hits[request.request_id] = reused
+        return bool(reused)
+
+    def _refine_block_mask(
+        self,
+        request: Request,
+        start_block: int,
+        end_block: int,
+        block_mask: list[bool] | None,
+    ) -> list[bool] | None:
+        reused = self._external_draft_hits.get(request.request_id)
+        if not reused:
+            return block_mask
+        mask = (
+            block_mask if block_mask is not None else [True] * (end_block - start_block)
+        )
+        for index in reused.copy():
+            if start_block <= index < end_block:
+                mask[index - start_block] = False
+            if index < end_block:
+                reused.remove(index)
+        if not reused:
+            del self._external_draft_hits[request.request_id]
+        return mask
 
     def _remove_blocks_in_range(
         self,
@@ -1448,6 +1505,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._num_null_prefix_blocks.pop(request_id, None)
+        self._external_draft_hits.pop(request_id, None)
         return super().pop_blocks_for_free(request_id)
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
