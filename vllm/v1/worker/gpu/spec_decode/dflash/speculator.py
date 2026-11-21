@@ -3,6 +3,7 @@
 import copy
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -12,6 +13,7 @@ from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -465,6 +467,42 @@ class DFlashSpeculator(DraftModelSpeculator):
             hidden_states = last_hidden_states[start:num_tokens]
         self.hidden_states[start:num_tokens].copy_(hidden_states)
 
+    def _project_new_context_rows(
+        self,
+        input_batch: InputBatch,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> None:
+        assert input_batch.reused_draft_spans
+        assert len(self.draft_kv_cache_group_ids) == 1
+        project = np.ones(input_batch.num_tokens, dtype=bool)
+        for index, req_id in enumerate(input_batch.req_ids):
+            spans = input_batch.reused_draft_spans.get(req_id)
+            if spans:
+                query_start = int(input_batch.query_start_loc_np[index])
+                query_end = int(input_batch.query_start_loc_np[index + 1])
+                computed = int(input_batch.num_computed_tokens_np[index])
+                for start, end in spans:
+                    first = query_start + start - computed
+                    last = query_start + end - computed
+                    assert query_start <= first < last <= query_end
+                    project[first:last] = False
+
+        rows = async_tensor_h2d(np.flatnonzero(project), device=self.device)
+        if aux_hidden_states:
+            states = self.model.combine_hidden_states(
+                torch.cat(
+                    [state.index_select(0, rows) for state in aux_hidden_states], -1
+                )
+            )
+        else:
+            states = last_hidden_states.index_select(0, rows)
+        self.model.precompute_and_store_context_kv(
+            states,
+            self.context_positions.index_select(0, rows),
+            self._context_slot_mappings[0].index_select(0, rows),
+        )
+
     def prepare_context_anchor(
         self,
         num_reqs: int,
@@ -600,7 +638,15 @@ class DFlashSpeculator(DraftModelSpeculator):
                 num_reqs,
             )
 
-        if num_speculative_tokens == 0:
+        reuse_draft = bool(input_batch.reused_draft_spans)
+        # The captured context projection would write the reused pages again.
+        if reuse_draft:
+            self._project_new_context_rows(
+                input_batch, last_hidden_states, aux_hidden_states
+            )
+            if num_speculative_tokens == 0:
+                return self.draft_tokens[:num_reqs]
+        elif num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
             self._store_hidden_states(
@@ -626,7 +672,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             uniform_token_count=self.num_query_per_req,
             dp_size=self.dp_size,
             dp_rank=self.dp_rank,
-            need_eager=is_profile,
+            need_eager=is_profile or reuse_draft,
             dp_sync_state=batch_sync,
             parallel_config=self.vllm_config.parallel_config,
         )
@@ -645,7 +691,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 num_rejected,
                 dummy_run,
             )
-        else:
+        elif not reuse_draft:
             self._store_hidden_states(
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )
