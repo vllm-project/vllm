@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
+from functools import cached_property
 from typing import Any, cast
 
 from openai.types.chat import ChatCompletionFunctionToolParam
@@ -38,14 +39,19 @@ _K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
 
 def _merge_k3_media_io_kwargs(
     media_io_kwargs: dict[str, dict[str, Any]] | None,
+    video_defaults: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
-    return merge_media_io_kwargs(_K3_MEDIA_IO_DEFAULTS, media_io_kwargs)
-
-
-def _with_k3_media_io_defaults(params: ChatParams) -> ChatParams:
-    return replace(
-        params, media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs)
-    )
+    defaults = _K3_MEDIA_IO_DEFAULTS
+    if video_defaults:
+        defaults = {**defaults, "video": video_defaults}
+    merged = merge_media_io_kwargs(defaults, media_io_kwargs)
+    if merged and video_defaults:
+        # The frame plan must use the checkpoint config, not a request's.
+        merged["video"] = {
+            **merged["video"],
+            "media_proc_cfg": video_defaults["media_proc_cfg"],
+        }
+    return merged
 
 
 def _dump_k3_template_value(value: Any) -> Any:
@@ -280,6 +286,21 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         # XTML closes the last message before optionally opening an assistant turn.
         return False
 
+    @cached_property
+    def _video_media_io_defaults(self) -> dict[str, Any] | None:
+        if self.mm_processor is None:
+            return None
+        get_kwargs = getattr(self.mm_processor.info, "get_video_loader_kwargs", None)
+        return get_kwargs() if get_kwargs is not None else None
+
+    def _with_k3_media_io_defaults(self, params: ChatParams) -> ChatParams:
+        return replace(
+            params,
+            media_io_kwargs=_merge_k3_media_io_kwargs(
+                params.media_io_kwargs, self._video_media_io_defaults
+            ),
+        )
+
     def _apply_chat_template(
         self,
         conversation: list[ConversationMessage],
@@ -344,7 +365,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, _with_k3_media_io_defaults(params), content_format="openai"
+            messages, self._with_k3_media_io_defaults(params), content_format="openai"
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
@@ -364,7 +385,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, _with_k3_media_io_defaults(params), content_format="openai"
+            messages, self._with_k3_media_io_defaults(params), content_format="openai"
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
