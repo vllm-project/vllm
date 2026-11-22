@@ -169,6 +169,8 @@ Policies are selected via `--scheduling-policy`:
     order or authorize cache reuse; normal admission repeats the authoritative
     lookup. Unknown requests retain their positions. The reservation is shared
     across running long prefills so a later one cannot consume it again.
+    Completed KV restores are finalized before this reservation is calculated,
+    so their remaining prefill work can participate in admission immediately.
     Existing decodes keep their normal budget priority. No reservation is made
     without an available request slot or enough budget for two aligned chunks.
     The extension is disabled by default and does not change FCFS.
