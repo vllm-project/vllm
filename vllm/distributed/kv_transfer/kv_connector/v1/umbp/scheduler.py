@@ -419,6 +419,7 @@ class UMBPStoreConnectorScheduler:
             max_workers=int(extra.get("lookup_workers", 2)),
             thread_name_prefix="umbp-lookup",
         )
+        self._touch_future: Future | None = None
         self._admission_hints = ResidencyHints()
         self._requests: dict[str, Request] = {}
         self._request_trackers: dict[str, RequestTracker] = {}
@@ -859,6 +860,66 @@ class UMBPStoreConnectorScheduler:
     def _reset_lookup_coordinator(self) -> None:
         self._lookup_pool.clear_lookup()
 
+    def _gpu_hit_keys(self, request: Request, hit_tokens: int) -> list[str]:
+        """Select actual GPU-resident objects using the core hybrid hit windows."""
+        if hit_tokens <= 0 or self.codec is None:
+            return []
+        group_ids = self.kv_cache_config.prefix_cacheable_group_ids
+        if not group_ids:
+            return []
+        hashes: list[bytes] = list(request.block_hashes)
+        # Eagle may prove a hit using one additional block before dropping it.
+        margin = (
+            max(self.group_block_sizes.values())
+            if self.use_eagle and self._lookup_coordinator is not None
+            else 0
+        )
+        limit = min(hit_tokens + margin, len(hashes) * self.hash_block_size)
+        objects: dict[int, list[tuple[bytes, tuple[str, ...]]]] = {
+            group_id: [
+                (self._object_hash_at_token_end(hashes, end), ())
+                for end in range(
+                    self._lookup_units[group_id],
+                    limit + 1,
+                    self._lookup_units[group_id],
+                )
+            ]
+            for group_id in group_ids
+        }
+        hits = {
+            group_id: [self._has_local_block(group_id, h) for h, _ in group_objects]
+            for group_id, group_objects in objects.items()
+        }
+        if self._lookup_coordinator is not None:
+            matched, selected = self._coordinate_external_hits(
+                hashes, 0, hit_tokens, objects, hits
+            )
+            # CoW or eviction can remove an identity after core admitted it.
+            # A recency hint must not invent replacement checkpoints.
+            if matched != hit_tokens:
+                return []
+        else:
+            selected = tuple(
+                tuple(h for (h, _), held in zip(objects[gid], hits[gid]) if held)
+                for gid in group_ids
+            )
+        return [
+            key
+            for group_id, group_hashes in zip(group_ids, selected, strict=True)
+            for block_hash in group_hashes
+            if block_hash is not None
+            for key in _rank_keys(self.codec, self.topology, block_hash, group_id)
+        ]
+
+    @staticmethod
+    def _touch_pool(
+        touch: Callable[[Sequence[str]], None], keys: Sequence[str]
+    ) -> None:
+        try:
+            touch(keys)
+        except Exception:
+            logger.debug("UMBP recency hints failed", exc_info=True)
+
     def update_state_after_alloc(
         self,
         request: Request,
@@ -914,9 +975,24 @@ class UMBPStoreConnectorScheduler:
             pending = self._pending_lookups.pop(request_id, None)
             if pending is not None:
                 pending.future.cancel()
+        touch = getattr(self.runtime, "touch", None)
+        can_touch = (
+            self.enable_lookup
+            and callable(touch)
+            and (self._touch_future is None or self._touch_future.done())
+        )
+        touch_keys: list[str] = []
         for request in scheduler_output.scheduled_new_reqs:
             load_plans = self._pending_loads.pop(request.req_id, [])
             self._load_specs.pop(request.req_id, None)
+            tracked_request = self._requests.get(request.req_id)
+            if can_touch and tracked_request is not None:
+                tracker = self._request_trackers.get(request.req_id)
+                spec = tracker.load_spec if tracker is not None else None
+                local_tokens = request.num_computed_tokens
+                if spec is not None:
+                    local_tokens = min(local_tokens, spec.local_tokens)
+                touch_keys.extend(self._gpu_hit_keys(tracked_request, local_tokens))
             if load_plans:
                 meta.load_requests[request.req_id] = load_plans
             else:
@@ -925,7 +1001,6 @@ class UMBPStoreConnectorScheduler:
                     request.num_computed_tokens
                     + scheduler_output.num_scheduled_tokens[request.req_id]
                 )
-                tracked_request = self._requests.get(request.req_id)
                 selected_block_ids = tuple(
                     request.block_ids[group_id]
                     for group_id in (self.kv_cache_config.prefix_cacheable_group_ids)
@@ -955,6 +1030,12 @@ class UMBPStoreConnectorScheduler:
                 if store_plans:
                     meta.store_requests[request.req_id] = store_plans
                     reserved_store_keys.update(store_plans.keys)
+
+        if touch_keys and callable(touch):
+            # Hints are lossy: never queue behind an earlier slow hint batch.
+            self._touch_future = self._lookup_executor.submit(
+                self._touch_pool, touch, tuple(dict.fromkeys(touch_keys))
+            )
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
         cached_reqs = scheduler_output.scheduled_cached_reqs

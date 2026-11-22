@@ -23,6 +23,7 @@ from concurrent.futures import wait as wait_futures
 from typing import Any
 
 import torch
+
 from vllm.logger import init_logger
 
 from ..data import (
@@ -263,6 +264,14 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             )
             return [None] * len(keys)
         return result
+
+    def touch(self, keys: Sequence[str]) -> None:
+        if not keys or not callable(getattr(self._client, "batch_touch", None)):
+            return
+        try:
+            self._call("batch_touch", list(keys))
+        except Exception as exc:
+            self._log_failure("touch", exc)
 
     def clear(self) -> bool:
         try:
