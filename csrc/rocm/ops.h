@@ -61,6 +61,15 @@ void moe_octw3_wmma_gemm_rdna3(
     torch::Tensor expert_ids, torch::Tensor num_tokens_post_padded,
     int64_t a_div, int64_t output_topk, int64_t block_size_m);
 
+void moe_q4_wmma_gemm_rdna3(torch::Tensor a, torch::Tensor c, torch::Tensor w,
+                            torch::Tensor scales, torch::Tensor qzeros,
+                            torch::Tensor topk_weights,
+                            torch::Tensor sorted_token_ids,
+                            torch::Tensor expert_ids,
+                            torch::Tensor num_tokens_post_padded, int64_t a_div,
+                            int64_t output_topk, int64_t block_size_m,
+                            bool use_v2_format);
+
 void qsa_index_scores_rdna3(torch::Tensor q, torch::Tensor k_cache,
                             torch::Tensor page_table,
                             torch::Tensor token_to_req,

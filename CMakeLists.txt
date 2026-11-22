@@ -1667,6 +1667,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/moe_q_gemm_rdna3.cu"
       "csrc/rocm/moe_octw3_rdna3.cu"
       "csrc/rocm/moe_octw3_wmma_rdna3.cu"
+      "csrc/rocm/moe_q4_wmma_rdna3.cu"
       "csrc/rocm/qwen4_hc_rdna3.cu"
       "csrc/rocm/qsa_index_rdna3.cu"
       "csrc/rocm/qsa_norm_rope_rdna3.cu"
