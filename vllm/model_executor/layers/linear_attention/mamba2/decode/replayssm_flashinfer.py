@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 
 from vllm.config.mamba import MambaBackendEnum, MambaConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear_attention.kernel import LinearAttnSelectorConfig
 from vllm.platforms.interface import PlatformEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -18,6 +19,8 @@ from .replayssm_tracker import TrackerBuffers, TrackerReplaySSMKernel
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
 
 # FlashInfer's checkpointing_ssu replays at most this many cached tokens.
 MAX_BUFFER_LEN = 16
@@ -33,6 +36,13 @@ def flashinfer_replayssm_autotune_supported() -> bool:
     except ImportError:
         return False
     return True
+
+
+class TunableReplaySSMLayer(ReplaySSMLayer, Protocol):
+    def warmup_ssu_inputs(self, num_tokens: int) -> tuple[torch.Tensor, ...]:
+        """Random `(x, dt, A, B, C, D, dt_bias)` shaped like `num_tokens`
+        decode tokens."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +121,59 @@ class FlashInferReplaySSMKernel(TrackerReplaySSMKernel):
     @classmethod
     def uses_rand_seed_slot(cls, mamba_config: MambaConfig) -> bool:
         return mamba_config.enable_stochastic_rounding
+
+    @classmethod
+    def needs_autotune(cls) -> bool:
+        if flashinfer_replayssm_autotune_supported():
+            return True
+        logger.info_once(
+            "Skipping FlashInfer ReplaySSM autotuning because "
+            "flashinfer.mamba.checkpointing_ssu.CheckpointingSSURunner "
+            "is unavailable."
+        )
+        return False
+
+    @classmethod
+    def autotune(cls, layer: SSULayer, num_reqs: int) -> None:
+        # FlashInfer tunes only dense calls with scratch, and profiles every
+        # smaller batch bucket from one call at the largest.
+        from flashinfer.mamba.checkpointing_ssu import (
+            allocate_checkpointing_ssu_scratch,
+        )
+
+        layer = cast(TunableReplaySSMLayer, layer)
+        query_len = 1 + layer.ssu_state.num_spec
+        x, dt, A, B, C, D, dt_bias = layer.warmup_ssu_inputs(num_reqs * query_len)
+        scratch = allocate_checkpointing_ssu_scratch(
+            batch_size=num_reqs,
+            num_heads=x.size(1),
+            num_predicted_tokens=query_len,
+            max_window=layer.ssu_state.buffer_len,
+            dtype=x.dtype,
+            device=x.device,
+        )
+        cb_scaled, cumAdt_vec, cb_old = scratch
+        metadata = FlashInferReplaySSMDecodeMetadata(
+            torch.arange(1, num_reqs + 1, dtype=torch.int32, device=x.device),
+            None,
+            None,
+            cb_scaled=cb_scaled,
+            cumAdt_vec=cumAdt_vec,
+            cb_old=cb_old,
+        )
+        cls.forward(
+            layer,
+            metadata,
+            layer.kv_cache[1],
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias,
+            torch.empty_like(x),
+        )
 
     @classmethod
     def allocate_buffers(
