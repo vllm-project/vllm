@@ -13,6 +13,8 @@
 //                     suma y reenvia el resultado a los 3. Mitad de bytes, 2 latencias.
 //   algo 3 = rsag LL128-lite (16 B: 7 valores + etiqueta) · algo 5 = oneshot LL128-lite
 //   algo 6 = auto (1 hasta 12k elementos, 3 por encima) · 8 = ping · 9 = kernel vacio
+//   algo 10 = rsag LL128-lite INT8 (12 valores + escala por paquete); con
+//            VLLM_JART_AR_INT8=1 el auto y el fusionado lo usan en lugar del 3 (fp16).
 //   algo 2 = rsag_simple: lo mismo con datos EN CRUDO (1,5x el tamano, el minimo de
 //                     un all-reduce) y UNA bandera por bloque y fase en vez de una
 //                     etiqueta por paquete. En la caja local cada GPU cuelga a Gen4 x4
@@ -458,6 +460,101 @@ __global__ void __launch_bounds__(kThreads, 1)
   if (threadIdx.x == 0) ep[blockIdx.x] = epoch + 1;
 }
 
+// ---------- algo 10: rsag LL128-lite con INT8: paquete de 16 B = 12 valores int8 + escala
+// fp16 + etiqueta de 16 bits (la etiqueta en el mismo sitio que en rsag7, asi que get7 vale).
+// Escala por paquete (absmax / 127). El dueno suma su entrada fp16 exacta y los 3 trozos
+// decuantizados en orden de rank, recuantiza y escribe en su salida el valor DECUANTIZADO
+// de lo que manda: los 4 ranks acaban con el mismo resultado bit a bit.
+__device__ __forceinline__ v4 qpack12(const float* a, uint32_t tag) {
+  float amax = 0.f;
+#pragma unroll
+  for (int e = 0; e < 12; ++e) amax = fmaxf(amax, fabsf(a[e]));
+  const __half sh = __float2half(amax * (1.f / 127.f));
+  const float sc = __half2float(sh);
+  const float inv = sc > 0.f ? 1.f / sc : 0.f;
+  v4 r;
+  int8_t* q = reinterpret_cast<int8_t*>(&r);
+#pragma unroll
+  for (int e = 0; e < 12; ++e) q[e] = static_cast<int8_t>(fminf(fmaxf(rintf(a[e] * inv), -127.f), 127.f));
+  r[3] = (tag << 16) | static_cast<uint32_t>(__half_as_ushort(sh));
+  return r;
+}
+
+__device__ __forceinline__ void qunpack12(v4 v, float* a) {
+  const float sc = __half2float(__ushort_as_half(static_cast<unsigned short>(v[3] & 0xffffu)));
+  const int8_t* q = reinterpret_cast<const int8_t*>(&v);
+#pragma unroll
+  for (int e = 0; e < 12; ++e) a[e] = static_cast<float>(q[e]) * sc;
+}
+
+__device__ __forceinline__ void load12(const __half* in, int i, int numel, float* a) {
+#pragma unroll
+  for (int e = 0; e < 12; ++e) a[e] = 12 * i + e < numel ? __half2float(in[12 * i + e]) : 0.f;
+}
+
+__device__ __forceinline__ void store12(__half* out, int i, int numel, const float* a) {
+#pragma unroll
+  for (int e = 0; e < 12; ++e)
+    if (12 * i + e < numel) out[12 * i + e] = __float2half(a[e]);
+}
+
+__global__ void __launch_bounds__(kThreads, 1)
+    rsag12q(Ptrs P, const __half* __restrict__ in, __half* __restrict__ out, int rank, int numel) {
+  uint32_t* ep = P.ep;
+  const uint32_t epoch = ep[blockIdx.x];
+  const uint32_t tag = epoch % 65535u + 1;
+  const int par = epoch & 1;
+  const int pk = (numel + 11) / 12;
+  const int first = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  auto s7 = [&](char* base, int fase, int src) {
+    return reinterpret_cast<v4*>(slot(base, par, fase, src));
+  };
+  for (int i = first; i < pk; i += stride) {
+    const int own = (i / kThreads) & 3;
+    if (own == rank) continue;
+    float a[12];
+    load12(in, i, numel, a);
+    __builtin_nontemporal_store(qpack12(a, tag), s7(P.p[own], 0, rank) + i);
+  }
+  for (int i = first; i < pk; i += stride) {
+    if (((i / kThreads) & 3) != rank) continue;
+    v4 o[3];
+    get7_otros(s7(P.p[rank], 0, (rank + 1) & 3) + i, s7(P.p[rank], 0, (rank + 2) & 3) + i,
+               s7(P.p[rank], 0, (rank + 3) & 3) + i, tag, o);
+    float a[12] = {}, b[12];
+#pragma unroll
+    for (int s = 0; s < kWorld; ++s) {
+      if (s == rank) load12(in, i, numel, b);
+      else qunpack12(o[(s - rank + 3) & 3], b);
+#pragma unroll
+      for (int e = 0; e < 12; ++e) a[e] += b[e];
+    }
+    const v4 r = qpack12(a, tag);
+#pragma unroll
+    for (int d = 1; d < kWorld; ++d) __builtin_nontemporal_store(r, s7(P.p[(rank + d) & 3], 1, rank) + i);
+    qunpack12(r, a);
+    store12(out, i, numel, a);
+  }
+  for (int i = first; i < pk; i += stride) {
+    const int own = (i / kThreads) & 3;
+    if (own == rank) continue;
+    float a[12];
+    qunpack12(get7(s7(P.p[rank], 1, own) + i, tag), a);
+    store12(out, i, numel, a);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) ep[blockIdx.x] = epoch + 1;
+}
+
+static bool q8_env() {
+  static const bool q = [] {
+    const char* s = std::getenv("VLLM_JART_AR_INT8");
+    return s != nullptr && std::atoi(s) != 0;
+  }();
+  return q;
+}
+
 // ---------- algo 5: oneshot LL128-lite: cada rank manda su vector a los 3 (un salto),
 // cada uno suma los 4. 3x los bytes del rsag: gana cuando manda la latencia.
 template <typename T>
@@ -889,7 +986,10 @@ void ar_add_rms(fptr_t ctx, at::Tensor& inp, at::Tensor& res, at::Tensor& w, dou
   if (M > 8 && std::getenv("JART_RMS_GRID") == nullptr) {
     at::Tensor ar = at::empty_like(inp);
     const int n = M * H;
-    if (inp.scalar_type() == at::kHalf) {
+    if (inp.scalar_type() == at::kHalf && q8_env()) {
+      rsag12q<<<bl, kThreads, 0, stream>>>(c->ptrs, (const __half*)inp.data_ptr(),
+                                           (__half*)ar.data_ptr(), c->rank, n);
+    } else if (inp.scalar_type() == at::kHalf) {
       rsag7<__half><<<bl, kThreads, 0, stream>>>(c->ptrs, (const __half*)inp.data_ptr(),
                                                   (__half*)ar.data_ptr(), c->rank, n);
     } else {
@@ -1052,7 +1152,7 @@ void all_reduce(fptr_t ctx, at::Tensor& inp, at::Tensor& out, int64_t algo) {
   const int n = static_cast<int>(inp.numel());
   // algo 6 = auto (medido en la caja local, grafo, TP4): rsag LL de 8 B hasta ~12k
   // elementos (1-2 filas de 5120), LL128-lite por encima
-  if (algo == 6) algo = n <= 12288 ? 1 : 3;
+  if (algo == 6) algo = n <= 12288 ? 1 : (q8_env() && inp.scalar_type() == at::kHalf ? 10 : 3);
   const int blocks = blocks_env();
   TORCH_CHECK(blocks > 0 && blocks <= kMaxBlocks);
 #define LANZA(T)                                                                   \
@@ -1076,7 +1176,11 @@ void all_reduce(fptr_t ctx, at::Tensor& inp, at::Tensor& out, int64_t algo) {
   else                                                                             \
     rsag<T><<<blocks, kThreads, 0, stream>>>(c->ptrs, (const T*)inp.data_ptr(),    \
                                              (T*)out.data_ptr(), c->rank, n);
-  if (algo == 9) {
+  if (algo == 10) {
+    TORCH_CHECK(inp.scalar_type() == at::kHalf, "jart_ar int8: fp16 only");
+    rsag12q<<<blocks, kThreads, 0, stream>>>(c->ptrs, (const __half*)inp.data_ptr(),
+                                             (__half*)out.data_ptr(), c->rank, n);
+  } else if (algo == 9) {
     nop<<<blocks, kThreads, 0, stream>>>(c->ptrs, c->rank);
   } else if (algo == 8) {
     ping<<<blocks, kThreads, 0, stream>>>(c->ptrs, c->rank);

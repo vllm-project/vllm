@@ -264,6 +264,7 @@ if TYPE_CHECKING:
     VLLM_JART_AR_ALGO: int = 6
     VLLM_JART_AR_FUSE: bool = False
     VLLM_JART_AR_MAX_NUMEL: int = 131072
+    VLLM_JART_AR_INT8: bool = False
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: Literal[
         "FP", "INT8", "INT6", "INT4", "INT3", "NONE"
     ] = "NONE"
@@ -1928,6 +1929,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_JART_AR_MAX_NUMEL": lambda: int(
         os.getenv("VLLM_JART_AR_MAX_NUMEL", "131072")
     ),
+    # fp16 payloads above 12k elements go over the wire as int8 with one fp16
+    # scale per 12 values (read by csrc/rocm/jart_ar.cu).
+    "VLLM_JART_AR_INT8": lambda: bool(int(os.getenv("VLLM_JART_AR_INT8", "0"))),
     # Timeout (in seconds) for MooncakeConnector in PD disaggregated setup.
     "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT": lambda: int(
         os.getenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "480")
