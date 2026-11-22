@@ -72,7 +72,7 @@ template <int NT, int RT>
 __global__ void __launch_bounds__(kWaves * 32)
     skinny_wmma_kernel(const _Float16* __restrict__ x,
                        const _Float16* __restrict__ w,
-                       _Float16* __restrict__ out, float* __restrict__ part,
+                       _Float16* __restrict__ out, float* part,
                        int* __restrict__ count, const int N, const int M,
                        const int K, const int ldw, const int k_per_block) {
 #ifdef SKINNY_WMMA_BODY
@@ -167,6 +167,7 @@ __global__ void __launch_bounds__(kWaves * 32)
   if (split == 1) return;
   // The last block of a row tile to finish sums the partials of all splits
   // in split order and leaves the tile's counter at zero for the next launch.
+  // Plain loads after the acquire fence: atomic loads would serialize.
   __threadfence();
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -185,8 +186,7 @@ __global__ void __launch_bounds__(kWaves * 32)
       if (f >= M || tok >= N) continue;
       float v = 0.f;
       for (int s = 0; s < split; ++s)
-        v += __hip_atomic_load(&part[((int64_t)s * N + tok) * M + f],
-                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        v += part[((int64_t)s * N + tok) * M + f];
       out[(int64_t)tok * M + f] = (_Float16)v;
     }
   }
