@@ -151,10 +151,15 @@ steps:
   - vllm/v1/attention/backends/mla/indexer.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
   - tests/models/deepseek_v41/nvidia/test_candidate_indexer.py
+  - vllm/models/deepseek_v41/nvidia/ops/mhc.py
+  - vllm/models/deepseek_v41/nvidia/ops/mhc_boundary.py
+  - tests/kernels/mhc/test_mhc_kernels.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py
+    # DeepSeek V4.1 CuTe DSL mHC boundary on SM90.
+    - pytest -v -s tests/kernels/mhc/test_mhc_kernels.py -k boundary
     - >-
       pytest -v -s
       tests/model_executor/layers/test_mla_short_prefill_indexer.py
