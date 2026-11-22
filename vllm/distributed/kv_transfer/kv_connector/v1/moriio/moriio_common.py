@@ -322,6 +322,7 @@ class MoRIIOConfig:
     post_batch_size: int = -1
     num_workers: int = 1
     backend: str = "rdma"
+    use_dmabuf_kv: bool = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> "MoRIIOConfig":
@@ -374,6 +375,14 @@ class MoRIIOConfig:
                 "must be one of 'rdma' or 'xgmi'."
             )
 
+        use_dmabuf_kv = extra_config.get("use_dmabuf_kv", False)
+        if not isinstance(use_dmabuf_kv, bool):
+            raise ValueError(
+                "kv_connector_extra_config.use_dmabuf_kv must be a boolean"
+            )
+        if use_dmabuf_kv and backend != "rdma":
+            raise ValueError("use_dmabuf_kv requires the RDMA backend")
+
         transfer_timeout = _positive_finite_timeout(
             "kv_connector_extra_config.transfer_timeout",
             extra_config.get(
@@ -420,6 +429,7 @@ class MoRIIOConfig:
             post_batch_size=int(extra_config.get("post_batch_size", -1)),
             num_workers=int(extra_config.get("num_workers", 1)),
             backend=backend,
+            use_dmabuf_kv=use_dmabuf_kv,
             transfer_timeout=transfer_timeout,
             defer_timeout=defer_timeout,
             recv_abort_timeout=recv_abort_timeout,

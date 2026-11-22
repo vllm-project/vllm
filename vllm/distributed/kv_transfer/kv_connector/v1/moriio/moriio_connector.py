@@ -326,6 +326,11 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             role.value,
         )
 
+    def get_mem_pool_context(self) -> contextlib.AbstractContextManager | None:
+        if self.connector_worker is None:
+            return None
+        return self.connector_worker.moriio_wrapper.get_mem_pool_context()
+
     ############################################################
     # Scheduler Side Methods
     ############################################################
@@ -2007,6 +2012,7 @@ class MoRIIOConnectorWorker:
             tp_rank=self.tp_rank,
             dp_rank=self.dp_rank,
             transfer_timeout=self.moriio_config.transfer_timeout,
+            use_dmabuf_kv=self.moriio_config.use_dmabuf_kv,
         )
         self.moriio_wrapper.set_moriio_engine(self.moriio_engine)
         backend = (

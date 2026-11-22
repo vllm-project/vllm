@@ -3,6 +3,7 @@
 import threading
 import time
 from collections import OrderedDict, defaultdict
+from contextlib import AbstractContextManager
 from math import ceil
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any
@@ -823,10 +824,19 @@ class MoRIIOWrapper:
         tp_rank: int = 0,
         dp_rank: int = 0,
         transfer_timeout: float = MoRIIOConstants.DEFAULT_TRANSFER_TIMEOUT,
+        use_dmabuf_kv: bool = False,
     ):
         self.tp_rank = tp_rank
         self.dp_rank = dp_rank
         self.moriio_engine = moriio_engine
+        self._dmabuf_pool = None
+        self._dmabuf_device: int | None = None
+        self._registered_tensors: list[torch.Tensor] = []
+        if use_dmabuf_kv:
+            from mori.io import make_hip_gem_mem_pool
+
+            self._dmabuf_device = torch.accelerator.current_device_index()
+            self._dmabuf_pool = make_hip_gem_mem_pool(self._dmabuf_device)
         self.remote_memory_metadata = None
         self.local_memory_registered = False
         self.local_memory_metadata = None
@@ -905,6 +915,16 @@ class MoRIIOWrapper:
     def register_local_tensor(self, tensor: torch.Tensor):
         assert self.moriio_engine is not None, "MoRIIO engine must be set first"
         try:
+            if self._dmabuf_pool is not None:
+                from mori.io import hip_gem_lookup
+
+                allocation = hip_gem_lookup(tensor.data_ptr())
+                if allocation is None:
+                    raise ValueError("KV tensor was not allocated by MoRI HIP GEM")
+                base, size, device = allocation
+                end = tensor.data_ptr() + tensor.numel() * tensor.element_size()
+                if device != self._dmabuf_device or end > base + size:
+                    raise ValueError("KV tensor exceeds its MoRI HIP GEM allocation")
             self.local_memory_metadata = self.moriio_engine.register_torch_tensor(
                 tensor
             )
@@ -912,10 +932,17 @@ class MoRIIOWrapper:
                 "register_torch_tensor returned None"
             )
             local_memory_metadata_packed = self.local_memory_metadata.pack()
+            # The native registration contains pointers, not tensor references.
+            self._registered_tensors.append(tensor)
         except Exception as e:
             raise MoRIIOError(f"Failed to register local memory: {e}") from e
         self.local_memory_registered = True
         return local_memory_metadata_packed
+
+    def get_mem_pool_context(self) -> AbstractContextManager | None:
+        if self._dmabuf_pool is None:
+            return None
+        return torch.cuda.use_mem_pool(self._dmabuf_pool, device=self._dmabuf_device)
 
     def get_unpack_memory_metadata(self, packed_memory_metadata):
         return MemoryDesc.unpack(packed_memory_metadata)

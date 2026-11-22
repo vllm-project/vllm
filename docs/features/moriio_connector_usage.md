@@ -306,6 +306,26 @@ docker run \
 
 ## Troubleshooting
 
+### RDMA registration counts KV memory twice
+
+Some AMDGPU drivers count NIC-registered HIP allocations again against the
+process's GPU allocation limit. MoRI's HIP GEM allocator avoids this accounting
+path by importing GEM buffers through DMA-BUF. This still uses RDMA for transfer.
+
+With a MoRI build that provides `make_hip_gem_mem_pool` (ROCm/mori#1051), set
+`"use_dmabuf_kv": true` in the MoRIIO connector's `kv_connector_extra_config`
+on both prefill and decode. The default is `false`. The option requires the
+`rdma` backend, DMA-BUF-capable RDMA NICs, and access to the GPU render devices.
+It does not support XGMI or HIP IPC. `MORI_HIP_GEM_PIN_DEVICE` can select the
+NIC MoRI uses for the allocator's residency registration.
+
+The connector retains the memory pool and registered tensors for its lifetime.
+Only KV allocations inside the connector's memory-pool context use this
+allocator; model weights and normal workspaces keep their original allocator.
+Registration rejects KV tensors outside that pool instead of falling back to
+the HIP allocation path. Do not combine it with another connector that also
+requests a custom memory pool.
+
 ### `availDevices.size() > 0` assertion failure
 
 **Problem:** vLLM fails to launch with the following log:
