@@ -8,6 +8,12 @@ from typing import Any, ClassVar, TypeVar
 import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeMetadata,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillMetadata,
+)
 from vllm.model_executor.layers.linear_attention.kernel import group_kernel
 from vllm.model_executor.layers.linear_attention.mamba2.decode.base import (
     SSUBuffers,
@@ -67,8 +73,12 @@ class BaseMambaAttentionMetadata:
     nums_dict: dict | None = None
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
+    # The prefills as the layers' conv1d prefill kernel reads them.
+    conv1d_prefill: Conv1dPrefillMetadata | None = None
     # The decode rows as the layers' SSU kernel reads them.
     ssu_decode: SSUDecodeMetadata | None = None
+    # The decode rows as the layers' conv1d decode kernel reads them.
+    conv1d_decode: Conv1dDecodeMetadata | None = None
 
 
 class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
@@ -127,10 +137,21 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             layer_names,
         ).values()
         self.ssu_kernel = group_kernel([layer.ssu_kernel for layer in layers])
-        # The decode kernel's persistent buffers, which it slices each step.
+        self.conv_prefill_kernel = group_kernel(
+            [layer.conv_prefill_kernel for layer in layers]
+        )
+        self.conv_decode_kernel = group_kernel(
+            [layer.conv_decode_kernel for layer in layers]
+        )
+        # The decode kernels' persistent buffers, which they slice each step.
         self.ssu_buffers: SSUBuffers | None = None
         if self.ssu_kernel is not None:
             self.ssu_buffers = self.ssu_kernel.allocate_buffers(
+                vllm_config, kv_cache_spec, self.decode_cudagraph_max_bs, device
+            )
+        self.conv_decode_buffers: torch.Tensor | None = None
+        if self.conv_decode_kernel is not None:
+            self.conv_decode_buffers = self.conv_decode_kernel.allocate_buffers(
                 vllm_config, kv_cache_spec, self.decode_cudagraph_max_bs, device
             )
 
@@ -426,9 +447,6 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         query_start_loc_p = None
         query_start_loc_d = None
 
-        # for causal_conv1d
-        nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
-
         state_indices_tensor = getattr(self, "mamba_aligned_state_indices", None)
         if state_indices_tensor is None:
             state_indices_tensor = mamba_get_block_table_tensor(
@@ -472,18 +490,6 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 num_computed_tokens[num_reqs - num_prefills : num_reqs] > 0
             )
 
-            if self.needs_causal_conv1d_metadata:
-                query_start_loc_p_cpu = (
-                    common_attn_metadata.query_start_loc_cpu[-num_prefills - 1 :]
-                    - num_decode_tokens
-                )
-                nums_dict, batch_ptr, token_chunk_offset_ptr = (
-                    compute_causal_conv1d_metadata(
-                        query_start_loc_p_cpu,
-                        device=common_attn_metadata.query_start_loc.device,
-                    )
-                )
-
         metadata = self.metadata_cls(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -497,10 +503,35 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             query_start_loc_d=query_start_loc_d,
             num_reqs=num_reqs,
             seq_lens=common_attn_metadata.seq_lens,
-            nums_dict=nums_dict,
-            batch_ptr=batch_ptr,
-            token_chunk_offset_ptr=token_chunk_offset_ptr,
         )
+        if num_prefills > 0:
+            query_start_loc_p_cpu = (
+                common_attn_metadata.query_start_loc_cpu[-num_prefills - 1 :]
+                - num_decode_tokens
+            )
+            if self.conv_prefill_kernel is not None:
+                assert query_start_loc_p is not None
+                assert has_initial_states_p is not None
+                metadata.conv1d_prefill = self.conv_prefill_kernel.prepare_metadata(
+                    query_start_loc_p,
+                    query_start_loc_p_cpu,
+                    state_indices_tensor_p,
+                    has_initial_states_p,
+                )
+            elif self.needs_causal_conv1d_metadata:
+                # ShortConv calls the conv op directly.
+                nums_dict, batch_ptr, token_chunk_offset_ptr = (
+                    compute_causal_conv1d_metadata(
+                        query_start_loc_p_cpu,
+                        device=common_attn_metadata.query_start_loc.device,
+                    )
+                )
+                metadata = replace(
+                    metadata,
+                    nums_dict=nums_dict,
+                    batch_ptr=batch_ptr,
+                    token_chunk_offset_ptr=token_chunk_offset_ptr,
+                )
 
         return self._update_metadata_for_cudagraph_capture(metadata)
 
@@ -578,6 +609,24 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             num_accepted_tokens=num_accepted_tokens,
             ssu_decode=ssu_decode,
         )
+        if self.conv_decode_kernel is not None and num_decode_rows > 0:
+            assert state_indices_tensor_d is not None
+            slots = state_indices_tensor_d[:, 0]
+            source = metadata.conv1d_decode
+            # From update_block_table: the source group's rows, this group's slots.
+            metadata.conv1d_decode = (
+                self.conv_decode_kernel.prepare_metadata(
+                    self.conv_decode_buffers,
+                    slots,
+                    query_start_loc_d,
+                    num_accepted_tokens,
+                    padded,
+                )
+                if source is None
+                else self.conv_decode_kernel.with_state_indices(
+                    source, self.conv_decode_buffers, slots, padded
+                )
+            )
         return metadata
 
     def update_block_table(
@@ -615,10 +664,17 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         state_indices_tensor_d = state_indices_tensor_d[:, : 1 + self.num_spec_tokens]
         state_indices_tensor_p = state_indices_tensor_p[:, 0]
 
+        conv1d_prefill = metadata.conv1d_prefill
+        if conv1d_prefill is not None:
+            assert self.conv_prefill_kernel is not None
+            conv1d_prefill = self.conv_prefill_kernel.with_state_indices(
+                conv1d_prefill, state_indices_tensor_p
+            )
         new_metadata = replace(
             metadata,
             state_indices_tensor_d=state_indices_tensor_d,
             state_indices_tensor_p=state_indices_tensor_p,
+            conv1d_prefill=conv1d_prefill,
         )
 
         return self._update_metadata_for_cudagraph_capture(new_metadata)

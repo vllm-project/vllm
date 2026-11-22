@@ -21,6 +21,18 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.decode.selector import (
+    select_conv1d_decode_kernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.selector import (
+    select_conv1d_prefill_kernel,
+)
 from vllm.model_executor.layers.linear_attention.mamba2.decode.base import (
     MambaSSUKernel,
 )
@@ -36,10 +48,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
-)
-from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
-    causal_conv1d_fn,
-    causal_conv1d_update,
 )
 from vllm.model_executor.layers.mamba.ops.layernorm_gated import rms_norm_gated
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -257,6 +265,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
     # --8<-- [end:mamba_mixer2]
 
     ssu_kernel: type[MambaSSUKernel]
+    conv_prefill_kernel: type[Conv1dPrefillKernel]
+    conv_decode_kernel: type[Conv1dDecodeKernel]
 
     def __init__(
         self,
@@ -542,6 +552,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
         if model_config is None:
             self.ssd_kernel = select_mamba2_ssd_kernel(vllm_config, None)
+            self.conv_prefill_kernel = select_conv1d_prefill_kernel(vllm_config, None)
+            self.conv_decode_kernel = select_conv1d_decode_kernel(vllm_config, None)
         else:
             layer_config = self.get_kv_cache_config(vllm_config)
             assert layer_config is not None
@@ -549,6 +561,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
             assert isinstance(spec, MambaSpec)
             self.ssd_kernel = select_mamba2_ssd_kernel(vllm_config, spec)
             self.ssu_kernel = select_mamba_ssu_kernel(vllm_config, spec)
+            self.conv_prefill_kernel = select_conv1d_prefill_kernel(vllm_config, spec)
+            self.conv_decode_kernel = select_conv1d_decode_kernel(vllm_config, spec)
 
     def register_warmups(self) -> None:
         if self.model_config is None:
@@ -561,6 +575,23 @@ class MambaMixer2(MambaBase, PluggableLayer):
         scheduler_config = self.vllm_config.scheduler_config
         # The prefills' slots are a column of the builder's slot table.
         state_indices_stride = 1 + params.num_speculative_blocks
+        conv_state = self.kv_cache[0]
+        conv_bias = self.conv1d.bias
+        self.conv_prefill_kernel.register_warmup(
+            conv_state=(
+                conv_state
+                if is_conv_state_dim_first()
+                else conv_state.transpose(-1, -2)
+            ),
+            x_row_stride=self.in_proj.output_size_per_partition,
+            weight_dtype=self.conv1d.weight.dtype,
+            bias_dtype=None if conv_bias is None else conv_bias.dtype,
+            width=self.conv_kernel_size,
+            activation=self.activation,
+            state_indices_strides=(state_indices_stride,),
+            max_num_seqs=scheduler_config.max_num_seqs,
+            max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+        )
         num_heads, head_dim, state_size = spec.shapes[1]
         self.ssd_kernel.register_warmup(
             num_heads=num_heads,
@@ -655,12 +686,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 else self.kv_cache[0].transpose(-1, -2)
             )
             ssm_state = self.kv_cache[1]
-            has_initial_states_p = attn_metadata.has_initial_states_p
             query_start_loc_p = attn_metadata.query_start_loc_p
-            state_indices_tensor_p = attn_metadata.state_indices_tensor_p
-            state_indices_tensor_d = attn_metadata.state_indices_tensor_d
-            num_accepted_tokens = attn_metadata.num_accepted_tokens
-            query_start_loc_d = attn_metadata.query_start_loc_d
             num_decodes = attn_metadata.num_decodes
             num_decode_tokens = attn_metadata.num_decode_tokens
             checkpoint_meta = attn_metadata.checkpoint_meta
@@ -699,24 +725,17 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # Process prefill requests
         if has_prefill:
             # 2. Convolution sequence transformation
-            # - It will read the initial states for every sequence,
-            #   that has "has_initial_states_p" == True,
-            #   from "cache_indices", using "state_indices_tensor_p".
-            # - It writes the state at the sequence end to the "conv_state"
-            #   cache in positions pointed to by "state_indices_tensor_p".
             x = hidden_states_B_C_p.transpose(
                 0, 1
             )  # this is the form that causal-conv see
-            hidden_states_B_C_p = causal_conv1d_fn(
+            assert attn_metadata.conv1d_prefill is not None
+            hidden_states_B_C_p = self.conv_prefill_kernel.forward(
                 x,
+                conv_state,
                 self.conv_weights,
                 self.conv1d.bias,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=has_initial_states_p,
-                cache_indices=state_indices_tensor_p,
-                metadata=attn_metadata,
-                query_start_loc=query_start_loc_p,
+                self.activation,
+                attn_metadata.conv1d_prefill,
             ).transpose(0, 1)[:num_prefill_tokens]
 
             hidden_states_p, B_p, C_p = self.split_hidden_states_B_C_fn(
@@ -755,18 +774,15 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
         # Process decode requests
         if has_decode:
-            assert state_indices_tensor_d is not None
-
             # 2. Convolution sequence transformation
-            hidden_states_B_C_d = causal_conv1d_update(
+            assert attn_metadata.conv1d_decode is not None
+            hidden_states_B_C_d = self.conv_decode_kernel.forward(
                 hidden_states_B_C_d,
                 conv_state,
                 self.conv_weights,
                 self.conv1d.bias,
                 self.activation,
-                conv_state_indices=state_indices_tensor_d,
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=query_start_loc_d,
+                attn_metadata.conv1d_decode,
                 # The full verify window, even when the decode kernel keeps one
                 # state block per request.
                 max_query_len=1 + self.num_spec,

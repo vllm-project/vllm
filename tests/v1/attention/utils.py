@@ -22,6 +22,12 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.model import ModelDType
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillKernel,
+)
 from vllm.model_executor.layers.linear_attention.mamba2.decode.base import (
     MambaSSUKernel,
 )
@@ -229,6 +235,8 @@ def register_mamba_layers(
     checkpoint_alignment: int | None,
     *,
     ssu_kernel: type[MambaSSUKernel] | None = None,
+    conv_prefill_kernel: type[Conv1dPrefillKernel] | None = None,
+    conv_decode_kernel: type[Conv1dDecodeKernel] | None = None,
 ) -> None:
     """Register stand-in Mamba layers for builders that read their prefill
     checkpoint alignment and kernels from their group's layers."""
@@ -236,6 +244,8 @@ def register_mamba_layers(
     for name in layer_names:
         layer = CheckpointingMambaLayer(checkpoint_alignment)
         layer.ssu_kernel = ssu_kernel
+        layer.conv_prefill_kernel = conv_prefill_kernel
+        layer.conv_decode_kernel = conv_decode_kernel
         forward_context[name] = layer
 
 

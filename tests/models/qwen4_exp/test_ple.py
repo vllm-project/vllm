@@ -206,9 +206,7 @@ def test_ple_metadata_preserves_request_and_token_order(
     else:
         assert metadata.spec_token_indx is None
         assert metadata.non_spec_token_indx is None
-    assert metadata.nums_dict is None
-    assert metadata.batch_ptr is None
-    assert metadata.token_chunk_offset_ptr is None
+    assert metadata.conv1d_prefill is None
 
 
 def _mock_etp_group(
