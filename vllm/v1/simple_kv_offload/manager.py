@@ -18,6 +18,7 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
+from vllm.distributed.kv_transfer.kv_connector.v1.known_prefix import KnownPrefixHits
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
@@ -257,6 +258,7 @@ class SimpleCPUOffloadScheduler:
         # Eager mode: local prefix length from get_num_new_matched_tokens(),
         # whose CPU copy update_state_after_alloc() refreshes.
         self._pending_local_hits: dict[str, int] = {}
+        self._known_prefix_hits = KnownPrefixHits()
 
         # Store metadata
         self._lazy_mode = lazy_offload
@@ -375,15 +377,24 @@ class SimpleCPUOffloadScheduler:
         Called by Scheduler after kv_cache_manager is ready."""
         self._gpu_block_pool = gpu_block_pool
 
-    def preview_num_matched_tokens(self, request, num_computed_tokens: int) -> int:
-        """Read-only CPU suffix estimate; admission must look up and pin again.
+    def get_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        self._known_prefix_hits.discard(request.request_id)
+        result = self._get_num_new_matched_tokens(request, num_computed_tokens)
+        if result[0] is not None:
+            self._known_prefix_hits.record(request, num_computed_tokens + result[0])
+        return result
 
-        This does not touch LRU/refcounts, publish pending hits or submit copies.
-        A hit can disappear between this estimate and actual admission.
-        """
-        if request.skip_reading_external_kv:
-            return 0
-        if num_computed_tokens % self.block_size:
+    def get_known_num_matched_tokens(self, request: "Request") -> int | None:
+        """Read the previous lookup result without touching the CPU block pool."""
+        return self._known_prefix_hits.get(request)
+
+    def estimate_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int:
+        """Scan CPU metadata without pinning, touching LRU or publishing a hit."""
+        if request.skip_reading_external_kv or num_computed_tokens % self.block_size:
             return 0
         for group_id in self.prefix_cacheable_group_ids:
             spec = self.cpu_kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
@@ -398,7 +409,7 @@ class SimpleCPUOffloadScheduler:
         _, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(remaining, limit)
         return hit_length
 
-    def get_num_new_matched_tokens(
+    def _get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         """Return (num_new_tokens, is_async) from consecutive CPU cache hits."""
@@ -485,6 +496,7 @@ class SimpleCPUOffloadScheduler:
         num_external_tokens: int,
     ) -> None:
         req_id = request.request_id
+        self._known_prefix_hits.discard(req_id)
         block_ids_by_group = blocks.get_block_ids()
         num_groups = len(block_ids_by_group)
 
@@ -1311,6 +1323,7 @@ class SimpleCPUOffloadScheduler:
         """Always returns (False, None). GPU blocks are protected by ref_cnt,
         so the scheduler can free blocks immediately."""
         req_id = request.request_id
+        self._known_prefix_hits.discard(req_id)
 
         # Release any temp CPU hit pin from get_num_new_matched_tokens()
         # if request is canceled or preempted before update_state_after_alloc()
@@ -1588,6 +1601,7 @@ class SimpleCPUOffloadScheduler:
         the transfer finished, then release refs without caching abandoned
         store results.
         """
+        self._known_prefix_hits.clear()
         for pending in self._pending_cpu_hits.values():
             self._free_pending_cpu_hit(pending)
         self._pending_cpu_hits.clear()
