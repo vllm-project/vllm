@@ -702,8 +702,7 @@ class Scheduler(SchedulerInterface):
                 sorted(self._nan_pending),
             )
             self._nan_pending.clear()
-            if not self.reset_prefix_cache(reset_running_requests=True):
-                logger.error("Prefix cache reset after NaN logits failed")
+            self._reset_after_nan()
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -3136,6 +3135,31 @@ class Scheduler(SchedulerInterface):
             self.aux_output_connector.reset()
 
         return reset_successful
+
+    def _reset_after_nan(self) -> None:
+        """Preempt every running request and drop the prefix cache.
+
+        Async KV loads still in flight (e.g. prefill lane jobs) hold blocks, so
+        a full reset cannot succeed then; evict the cached blocks nobody holds
+        instead of failing the engine.
+        """
+        timestamp = time.monotonic()
+        while self.running:
+            request = self.running.pop()
+            self._preempt_request(request, timestamp, drop_stale_output=True)
+        self.prev_step_scheduled_req_ids.clear()
+        if self.kv_cache_manager.reset_prefix_cache():
+            if self.aux_output_connector is not None:
+                self.aux_output_connector.reset()
+            return
+        managers = self.kv_cache_manager.coordinator.single_type_managers
+        for pool in dict.fromkeys(manager.block_pool for manager in managers):
+            pool.evict_blocks(
+                {block.block_id for block in pool.blocks if block.ref_cnt == 0}
+            )
+        logger.warning(
+            "Blocks still held after NaN logits; evicted the free cached blocks"
+        )
 
     def reset_connector_cache(self) -> bool:
         if self.connector is None:

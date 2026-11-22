@@ -1748,6 +1748,35 @@ def test_nan_logits_recompute(monkeypatch: pytest.MonkeyPatch):
     assert all(req.num_preemptions == 1 for req in requests)
 
 
+def test_nan_logits_recompute_with_async_kv_load(monkeypatch: pytest.MonkeyPatch):
+    """Blocks held by an async KV load in flight (e.g. a prefill lane job) make
+    a full prefix cache reset impossible; the NaN guard must not kill the
+    engine then, and must leave the load's blocks alone."""
+    monkeypatch.setenv("VLLM_NAN_LOGITS_RECOMPUTE", "1")
+    scheduler = create_scheduler()
+    bad, loading = create_requests(num_requests=2, max_tokens=10)
+    scheduler.add_request(bad)
+    output = scheduler.schedule()
+    scheduler.kv_cache_manager.allocate_slots(loading, loading.num_tokens)
+    loading.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    held = scheduler.kv_cache_manager.get_block_ids(loading.request_id)
+    model_output = ModelRunnerOutput(
+        req_ids=[bad.request_id],
+        req_id_to_index={bad.request_id: 0},
+        sampled_token_ids=[[0]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+        num_nans_in_logits={bad.request_id: 5},
+    )
+    scheduler.update_from_output(output, model_output)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[bad.request_id] == bad.num_tokens
+    assert bad.num_preemptions == 1
+    assert scheduler.kv_cache_manager.get_block_ids(loading.request_id) == held
+
+
 def test_update_from_output_routes_multi_position_sampling_masks():
     scheduler = create_scheduler()
     scheduler.return_sampling_mask = True
