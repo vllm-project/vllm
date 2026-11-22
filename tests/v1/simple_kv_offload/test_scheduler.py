@@ -518,6 +518,50 @@ def _alloc_and_register(
 # ---------------------------------------------------------------------------
 # Test 1a: Eager store-and-load roundtrip
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("rekey", [False, True])
+def test_eager_store_drops_source_changed_by_cow(rekey: bool) -> None:
+    """A delayed store must not publish an invalidated or newly keyed source."""
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
+    sched, pool = fix.scheduler, fix.gpu_block_pool
+    req = make_request(num_blocks=2)
+    blocks = _alloc_and_register(fix, req, 2)
+    sched.update_state_after_alloc(req, blocks, num_external_tokens=0)
+    free_before = get_cpu_free_blocks(sched)
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {req.request_id: BLOCK_SIZE},
+            new_reqs={req.request_id: blocks.get_block_ids()},
+        )
+    )
+    source, stable = blocks.blocks[0]
+    assert set(meta.store_gpu_blocks) == {source.block_id, stable.block_id}
+    assert source.ref_cnt == 2
+
+    # The running Mamba request keeps its source address while its old cache
+    # entries move to a private copy, before the store acknowledgement arrives.
+    cow = pool.get_new_blocks(1)[0]
+    pool.move_block_hashes(source, cow)
+    replacement = make_request(num_blocks=1)
+    if rekey:
+        pool.cache_full_blocks(
+            request=replacement,
+            blocks=[source],
+            num_cached_blocks=0,
+            num_full_blocks=1,
+            block_size=BLOCK_SIZE,
+            kv_cache_group_id=0,
+        )
+    simulate_store_completion(sched, meta.store_event)
+
+    assert sched.cpu_block_pool.get_cached_block(req.block_hashes[0], [0]) is None
+    assert (
+        sched.cpu_block_pool.get_cached_block(replacement.block_hashes[0], [0]) is None
+    )
+    assert sched.cpu_block_pool.get_cached_block(req.block_hashes[1], [0]) is not None
+    assert source.ref_cnt == stable.ref_cnt == 1
+    assert get_cpu_free_blocks(sched) == free_before
+
+
 def test_eager_store_and_load_roundtrip() -> None:
     """Eager mode: store blocks on compute, complete store, verify cache hit."""
     fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
