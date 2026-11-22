@@ -29,8 +29,7 @@ steps:
   - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
   - tests/entrypoints/openai/completion/test_token_in_token_out.py
   - tests/entrypoints/openai/test_chunked_prompt.py
-
-  # - tests/entrypoints/openai/completion/test_prompt_validation.py
+  - tests/entrypoints/openai/completion/test_prompt_validation.py
   - tests/entrypoints/launchers/test_shutdown.py
   - tests/entrypoints/openai/test_return_token_ids.py
   - tests/entrypoints/openai/test_return_tokens_as_ids.py
@@ -59,8 +58,7 @@ steps:
   - pytest -v -s tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
   - pytest -v -s tests/entrypoints/openai/completion/test_token_in_token_out.py
   - pytest -v -s tests/entrypoints/openai/test_chunked_prompt.py
-
-  # - pytest -v -s entrypoints/openai/completion/test_prompt_validation.py -k "not prompt_embeds"
+  - pytest -v -s tests/entrypoints/openai/completion/test_prompt_validation.py -k "not prompt_embeds"
   # test_shutdown_on_engine_failure launches the Python API server directly, not the Rust frontend.
   - pytest -v -s tests/entrypoints/launchers/test_shutdown.py -k "not engine_failure"
   - pytest -v -s tests/entrypoints/openai/test_return_token_ids.py
@@ -100,6 +98,7 @@ steps:
       - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
       - tests/entrypoints/openai/completion/test_token_in_token_out.py
       - tests/entrypoints/openai/test_chunked_prompt.py
+      - tests/entrypoints/openai/completion/test_prompt_validation.py
       - tests/entrypoints/launchers/test_shutdown.py
       - tests/entrypoints/openai/test_return_token_ids.py
       - tests/entrypoints/openai/test_return_tokens_as_ids.py
