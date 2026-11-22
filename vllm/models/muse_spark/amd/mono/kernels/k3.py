@@ -901,12 +901,23 @@ def build(key: Build):
                 bo.buffer_store(
                     hw, rsrc(pb + fx.Int64(play["hraw"][0])), idx, cache_modifier=CM_SYS
                 )
-        rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
-        gpu.barrier()
-        if tid == 0:
-            fidx = (par * W + rank) * BLOCKS + bid
-            for pb in pl:
-                mb_put_sys(tag, pb + fx.Int64(play["hf"][0]), fidx, fx.Int32(1))
+        if const_expr(S == 8):
+            # 8 rows: only the K part 0 CTAs (the h_raw writers) drain and set their hf flag;
+            # the others go on to the route
+            if kq == 0:
+                rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
+            gpu.barrier()
+            if (tid == 0) & (kq == 0):
+                fidx = (par * W + rank) * BLOCKS + bid
+                for pb in pl:
+                    mb_put_sys(tag, pb + fx.Int64(play["hf"][0]), fidx, fx.Int32(1))
+        else:
+            rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
+            gpu.barrier()
+            if tid == 0:
+                fidx = (par * W + rank) * BLOCKS + bid
+                for pb in pl:
+                    mb_put_sys(tag, pb + fx.Int64(play["hf"][0]), fidx, fx.Int32(1))
         return bias_v
 
     @traced
@@ -932,15 +943,17 @@ def build(key: Build):
         of every token) from the local peer buffer and its w_pre values."""
         par = tag_par(tag)
         NSRC = W
-        nf = NSRC * BLOCKS
+        # 8 rows: the flags of the K part 0 CTAs (bid < NG) only
+        NFLG = NG if S == 8 else BLOCKS
+        nf = NSRC * NFLG
         specs, oks = [], []
         for i in range_constexpr((nf + THREADS - 1) // THREADS):
             f = fx.min(tid + THREADS * i, nf - 1)
-            src = f // BLOCKS
+            src = f // NFLG
             specs.append(
                 (
                     peer + fx.Int64(play["hf"][0]),
-                    (par * W + src) * BLOCKS + f % BLOCKS,
+                    (par * W + src) * BLOCKS + f % NFLG,
                     1,
                 )
             )
