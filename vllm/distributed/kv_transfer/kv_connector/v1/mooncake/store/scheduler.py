@@ -40,7 +40,7 @@ from vllm.v1.kv_cache_interface import (
     get_mamba_prefill_checkpoint_position,
 )
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -199,6 +199,8 @@ class MooncakeStoreScheduler:
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
+        # Bypass stale hits for the request lifetime, including preemption.
+        self._load_failure_bypass_req_ids: set[str] = set()
         self._request_trackers: dict[str, RequestTracker] = {}  # scheduled new requests
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
         self._unfinished_request_ids: set[str] = set()
@@ -217,6 +219,14 @@ class MooncakeStoreScheduler:
         Returns ``(None, False)`` when an async lookup is still in flight,
         signaling the scheduler to retry this request on a later step.
         """
+        if request.request_id in self._load_failure_bypass_req_ids:
+            self.load_specs.pop(request.request_id, None)
+            logger.info(
+                "Skipping Mooncake lookup for request %s after KV load failure",
+                request.request_id,
+            )
+            return 0, False
+
         if not self.enable_lookup:
             return 0, False
 
@@ -310,6 +320,7 @@ class MooncakeStoreScheduler:
 
         for finished_req_id in scheduler_output.finished_req_ids:
             self.client.discard(finished_req_id)
+            self._load_failure_bypass_req_ids.discard(finished_req_id)
             self.load_specs.pop(finished_req_id, None)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
@@ -317,6 +328,9 @@ class MooncakeStoreScheduler:
 
         preempted_ids = scheduler_output.preempted_req_ids or set()
         for req_id in preempted_ids:
+            entry = self._unfinished_requests.get(req_id)
+            if entry is not None and entry[0].status != RequestStatus.PREEMPTED:
+                continue  # Already re-admitted; the state is the new attempt's.
             self.load_specs.pop(req_id, None)
             if request_tracker := self._request_trackers.get(req_id):
                 request_tracker.reset()
@@ -725,6 +739,13 @@ class MooncakeStoreScheduler:
                     completed_token_len=tracker.token_len,
                 )
             )
+
+    def on_load_failure(self, request_ids: set[str]) -> None:
+        """Keep failed requests local through allocation and later preemption."""
+        self._load_failure_bypass_req_ids.update(request_ids)
+        for request_id in request_ids:
+            self.load_specs.pop(request_id, None)
+            self.client.discard(request_id)
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Drop the block references of store jobs every rank has finished."""
