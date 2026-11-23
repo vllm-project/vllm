@@ -46,14 +46,18 @@ class LogprobsLists(NamedTuple):
     # different for each request.
     cu_num_generated_tokens: list[int] | None = None
 
-    def slice_request(self, req_idx: int, num_positions: int):
-        if self.cu_num_generated_tokens is not None:
-            req_idx = self.cu_num_generated_tokens[req_idx]
-        end_idx = req_idx + num_positions
+    def slice_request(self, req_idx: int, num_positions: int | None = None):
+        cu = self.cu_num_generated_tokens
+        start_idx = req_idx if cu is None else cu[req_idx]
+        if num_positions is not None:
+            end_idx = start_idx + num_positions
+        else:
+            assert cu is not None
+            end_idx = cu[req_idx + 1] if req_idx + 1 < len(cu) else len(self.logprobs)
         return LogprobsLists(
-            self.logprob_token_ids[req_idx:end_idx],
-            self.logprobs[req_idx:end_idx],
-            self.sampled_token_ranks[req_idx:end_idx],
+            self.logprob_token_ids[start_idx:end_idx],
+            self.logprobs[start_idx:end_idx],
+            self.sampled_token_ranks[start_idx:end_idx],
             None,
         )
 

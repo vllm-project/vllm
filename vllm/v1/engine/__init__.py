@@ -384,10 +384,9 @@ class EngineCoreOutputs(
     weight_version: str | None = None
 
     # Per-output sample logprobs batched for transport (see pack_for_transport):
-    # the outputs' rows concatenated in output order, and the row count per
-    # output (-1 for none).
+    # the outputs' rows concatenated in output order, with each output's first
+    # row in cu_num_generated_tokens.
     packed_logprobs: LogprobsLists | None = None
-    packed_logprobs_rows: list[int] | None = None
 
     def __post_init__(self):
         if self.timestamp == 0.0:
@@ -401,40 +400,41 @@ class EngineCoreOutputs(
         output handling at high concurrency. Batched, they are three arrays per
         step. If the arrays differ in dtype or trailing shape within the
         message, they are sent per output as before.
+
+        An output's logprobs are restored only if it has rows; the scheduler
+        never emits empty ones.
         """
         lps = [o.new_logprobs for o in self.outputs if o.new_logprobs is not None]
-        if len(lps) >= 2 and all(
-            p.cu_num_generated_tokens is None
-            and all(
-                a.dtype == b.dtype and a.shape[1:] == b.shape[1:]
-                for a, b in zip(p[:3], lps[0][:3])
-            )
+        if len(lps) < 2 or not all(
+            a.dtype == b.dtype and a.shape[1:] == b.shape[1:]
             for p in lps
+            for a, b in zip(p[:3], lps[0][:3])
         ):
-            self.packed_logprobs = LogprobsLists(
-                *(np.concatenate([p[i] for p in lps]) for i in range(3))
-            )
-            self.packed_logprobs_rows = [
-                -1 if o.new_logprobs is None else len(o.new_logprobs.logprobs)
-                for o in self.outputs
-            ]
-            for o in self.outputs:
+            return
+        starts = []
+        num_rows = 0
+        for o in self.outputs:
+            starts.append(num_rows)
+            if o.new_logprobs is not None:
+                num_rows += len(o.new_logprobs.logprobs)
                 o.new_logprobs = None
+        self.packed_logprobs = LogprobsLists(  # type: ignore[misc]
+            *(np.concatenate([p[i] for p in lps]) for i in range(3)),
+            cu_num_generated_tokens=starts,
+        )
 
     def unpack_after_transport(self) -> None:
         """Give each output its rows of the batched logprobs back, as views."""
-        if self.packed_logprobs is not None and self.packed_logprobs_rows is not None:
-            token_ids, logprobs, ranks = self.packed_logprobs[:3]
-            start = 0
-            for output, n in zip(self.outputs, self.packed_logprobs_rows):
-                if n >= 0:
-                    end = start + n
-                    output.new_logprobs = LogprobsLists(
-                        token_ids[start:end], logprobs[start:end], ranks[start:end]
-                    )
-                    start = end
+        packed = self.packed_logprobs
+        if packed is None:
+            return
         self.packed_logprobs = None
-        self.packed_logprobs_rows = None
+        starts = packed.cu_num_generated_tokens
+        assert starts is not None and len(starts) == len(self.outputs)
+        for i, output in enumerate(self.outputs):
+            logprobs = packed.slice_request(i)
+            if len(logprobs.logprobs):
+                output.new_logprobs = logprobs
 
 
 class EngineCoreRequestType(enum.Enum):

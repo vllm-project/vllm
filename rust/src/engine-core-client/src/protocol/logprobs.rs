@@ -190,7 +190,7 @@ impl WireLogprobs {
     /// This exists mainly so Rust-side tests can inject semantic logprobs into
     /// mocked engine-core outputs without manually building ndarray
     /// raw-view tuples.
-    fn from_direct(value: &Logprobs) -> std::result::Result<Self, String> {
+    pub(super) fn from_direct(value: &Logprobs) -> std::result::Result<Self, String> {
         let rows = value.positions.len();
         let cols = value.positions.first().map(|position| position.entries.len()).unwrap_or(0);
 
@@ -240,7 +240,7 @@ impl WireLogprobs {
     /// Resolve the wire-format logprobs into semantic [`Logprobs`] records by
     /// looking up aux frames, decoding raw views, and grouping each row
     /// into one [`PositionLogprobs`].
-    fn resolve(self, frames: &[Bytes], field_prefix: &str) -> Result<Logprobs> {
+    pub(super) fn resolve(self, frames: &[Bytes], field_prefix: &str) -> Result<Logprobs> {
         if let Some(indices) = self.cu_num_generated_tokens {
             bail_ext_value_decode!(
                 "{field_prefix}.cu_num_generated_tokens: \

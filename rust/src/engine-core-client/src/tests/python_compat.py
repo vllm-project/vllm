@@ -164,7 +164,6 @@ class EngineCoreOutputs(
     start_wave: int | None = None
     weight_version: str | None = None
     packed_logprobs: object | None = None
-    packed_logprobs_rows: list[int] | None = None
 
 
 def token_ids(ids: list[int]) -> list:
@@ -457,7 +456,7 @@ multipart_logprobs = engine_outputs_wire(
 
 def packed_logprobs_outputs_wire():
     # EngineCoreOutputs.pack_for_transport: the outputs' sample logprobs rows
-    # concatenated, and the row count per output (-1 for none).
+    # concatenated, with each output's first row as cu_num_generated_tokens.
     return [
         0,
         [engine_output_wire(f"req-{i}") for i in range(1, 4)],
@@ -472,9 +471,8 @@ def packed_logprobs_outputs_wire():
             np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.int32),
             np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.float32),
             np.array([1, 2, 3], dtype=np.int32),
-            None,
+            [0, 2, 2],
         ),
-        [2, -1, 1],
     ]
 
 
@@ -773,10 +771,16 @@ print(msgspec.msgpack.encode(lora_request).hex())
 print(msgspec.msgpack.encode(inplace_lora_request).hex())
 print(msgspec.msgpack.encode(simple_cpu_offload_stats).hex())
 print(msgspec.msgpack.encode(kv_offload_stats).hex())
-print(" ".join(frame.hex() for frame in encode_output_frames(packed_logprobs_outputs_wire())))
+print(
+    " ".join(
+        frame.hex() for frame in encode_output_frames(packed_logprobs_outputs_wire())
+    )
+)
 print(
     " ".join(
         frame.hex()
-        for frame in encode_output_frames(packed_logprobs_outputs_wire(), size_threshold=1)
+        for frame in encode_output_frames(
+            packed_logprobs_outputs_wire(), size_threshold=1
+        )
     )
 )

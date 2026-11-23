@@ -590,7 +590,7 @@ def test_zero_copy_frames_survive_without_caller_side_references():
     ("rows_per_output", "widths", "packed"),
     [
         # Mixed: outputs without logprobs, and multi-token (spec decode) outputs.
-        ([1, None, 3, 1, None, 2], [1] * 6, True),
+        ([None, 1, None, 3, 1, None, 2, None], [1] * 8, True),
         ([1, 1, 1], [6, 6, 6], True),
         # Nothing to batch.
         ([1], [1], False),
@@ -621,6 +621,8 @@ def test_packed_logprobs_roundtrip(rows_per_output, widths, packed):
     sent = EngineCoreOutputs(outputs=outputs)
     sent.pack_for_transport()
     assert (sent.packed_logprobs is not None) == packed
+    if packed:
+        assert all(o.new_logprobs is None for o in sent.outputs)
 
     received = MsgpackDecoder(EngineCoreOutputs).decode(MsgpackEncoder().encode(sent))
     received.unpack_after_transport()

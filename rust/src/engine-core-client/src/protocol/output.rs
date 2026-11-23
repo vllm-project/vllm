@@ -15,7 +15,7 @@ use serde_with::serde_as;
 use super::serde_utils::AllowTrailingFields;
 use super::utility::UtilityOutput;
 use crate::error::{Error, Result, bail_ext_value_decode, ext_value_decode};
-use crate::protocol::logprobs::{Logprobs, MaybeWireLogprobs};
+use crate::protocol::logprobs::{Logprobs, MaybeWireLogprobs, WireLogprobs};
 use crate::protocol::sampling_mask::MaybeWireSamplingMask;
 use crate::protocol::stats::{PrefillStats, SchedulerStats};
 use crate::protocol::tensor::WireNdArray;
@@ -303,61 +303,52 @@ struct WireEngineCoreOutputs {
     #[serde(default)]
     weight_version: Option<String>,
     /// The outputs' sample logprobs batched for transport: every output's rows
-    /// concatenated in output order. [`Self::unpack_logprobs`] gives each
-    /// output its rows back as `new_logprobs`.
+    /// concatenated in output order, with each output's first row in
+    /// `cu_num_generated_tokens`. [`Self::unpack_logprobs`] gives each output
+    /// its rows back as `new_logprobs`.
     #[serde(default)]
-    packed_logprobs: Option<MaybeWireLogprobs>,
-    /// Row count per output in `packed_logprobs`, or -1 for an output without
-    /// sample logprobs.
-    #[serde(default)]
-    packed_logprobs_rows: Option<Vec<i64>>,
+    packed_logprobs: Option<WireLogprobs>,
 }
 
 impl WireEngineCoreOutputs {
     /// Give each output its rows of the batched sample logprobs back as
-    /// `new_logprobs`. Needs the message frames: large arrays travel in
-    /// auxiliary frames.
+    /// `new_logprobs`; an output with no rows gets none. Needs the message
+    /// frames: large arrays travel in auxiliary frames.
     fn unpack_logprobs(&mut self, frames: &[Bytes]) -> Result<()> {
-        let Some(packed) = self.packed_logprobs.take() else {
+        let Some(mut packed) = self.packed_logprobs.take() else {
             return Ok(());
         };
-        let Some(rows) = self.packed_logprobs_rows.take() else {
-            bail_ext_value_decode!("packed_logprobs is set without packed_logprobs_rows");
+        let Some(starts) = packed.cu_num_generated_tokens.take() else {
+            bail_ext_value_decode!("packed_logprobs.cu_num_generated_tokens is missing");
         };
-        if rows.len() != self.outputs.len() {
+        if starts.len() != self.outputs.len() {
             bail_ext_value_decode!(
-                "packed_logprobs_rows has {} entries for {} outputs",
-                rows.len(),
+                "packed_logprobs.cu_num_generated_tokens has {} entries for {} outputs",
+                starts.len(),
                 self.outputs.len()
             );
         }
-        let Ok(Logprobs { positions }) = packed.resolve(frames, "packed_logprobs")?.into_direct()
-        else {
-            unreachable!("MaybeWireLogprobs::resolve returns decoded logprobs");
-        };
+        let Logprobs { positions } = packed.resolve(frames, "packed_logprobs")?;
         let total = positions.len();
         let mut positions = positions.into_iter();
-        for (output, &count) in self.outputs.iter_mut().zip(&rows) {
-            if count == -1 {
-                continue;
-            }
-            let Ok(count) = usize::try_from(count) else {
-                bail_ext_value_decode!("packed_logprobs_rows has row count {count}");
-            };
-            let output_positions: Vec<_> = positions.by_ref().take(count).collect();
-            if output_positions.len() != count {
+        let mut next_start = 0;
+        for (index, output) in self.outputs.iter_mut().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(total);
+            if starts[index] != next_start || end < next_start || end > total {
                 bail_ext_value_decode!(
-                    "packed_logprobs has {total} rows, fewer than packed_logprobs_rows lists"
+                    "packed_logprobs.cu_num_generated_tokens {starts:?} does not \
+                     split {total} rows"
                 );
             }
-            output.new_logprobs = Some(MaybeWireLogprobs::Direct(Logprobs {
-                positions: output_positions,
-            }));
+            if end > next_start {
+                output.new_logprobs = Some(MaybeWireLogprobs::Direct(Logprobs {
+                    positions: positions.by_ref().take(end - next_start).collect(),
+                }));
+            }
+            next_start = end;
         }
-        if positions.next().is_some() {
-            bail_ext_value_decode!(
-                "packed_logprobs has {total} rows, more than packed_logprobs_rows lists"
-            );
+        if next_start != total {
+            bail_ext_value_decode!("packed_logprobs has {total} rows for no outputs");
         }
         Ok(())
     }
@@ -867,7 +858,7 @@ mod tests {
             ],
         };
         let positions: Vec<_> = (0..3).map(|i| position(10 * i)).collect();
-        let packed = |rows: Vec<i64>| WireEngineCoreOutputs {
+        let packed = |starts: Vec<usize>| WireEngineCoreOutputs {
             outputs: ["a", "b", "c"]
                 .map(|request_id| EngineCoreOutput {
                     request_id: request_id.into(),
@@ -875,17 +866,20 @@ mod tests {
                     ..Default::default()
                 })
                 .into(),
-            packed_logprobs: Some(MaybeWireLogprobs::Direct(Logprobs {
-                positions: positions.clone(),
-            })),
-            packed_logprobs_rows: Some(rows),
+            packed_logprobs: Some(WireLogprobs {
+                cu_num_generated_tokens: Some(starts),
+                ..WireLogprobs::from_direct(&Logprobs {
+                    positions: positions.clone(),
+                })
+                .unwrap()
+            }),
             ..Default::default()
         };
         let decode = |wire: &WireEngineCoreOutputs| {
             EngineCoreOutputs::from_frames(&[Bytes::from(encode_msgpack(wire).unwrap())])
         };
 
-        let decoded = decode(&packed(vec![2, -1, 1])).unwrap();
+        let decoded = decode(&packed(vec![0, 2, 2])).unwrap();
         let unpacked: Vec<_> = decoded
             .as_request_batch()
             .unwrap()
@@ -902,12 +896,12 @@ mod tests {
             ]
         );
 
-        // Row counts that disagree with the batched rows or the outputs fail.
-        for rows in [vec![2, -1, 2], vec![1, -1, 1], vec![2, 1], vec![2, -2, 1]] {
-            assert!(decode(&packed(rows)).is_err());
+        // Start rows that do not split the batched rows across the outputs fail.
+        for starts in [vec![1, 2, 2], vec![0, 2, 1], vec![0, 2, 4], vec![0, 2]] {
+            assert!(decode(&packed(starts)).is_err());
         }
         // Without the frames the batched logprobs would be dropped, so this fails.
-        let bytes = encode_msgpack(&packed(vec![2, -1, 1])).unwrap();
+        let bytes = encode_msgpack(&packed(vec![0, 2, 2])).unwrap();
         let without_frames: Result<EngineCoreOutputs> = decode_msgpack(&bytes);
         assert!(without_frames.is_err());
     }
