@@ -245,6 +245,8 @@ steps:
   - tests/v1/kv_connector/unit/test_umbp_
   - tests/v1/kv_connector/unit/test_kv_load_failure_recovery.py
   - tests/v1/kv_connector/unit/test_mooncake_store_scheduler.py
+  - tests/v1/kv_connector/unit/test_mooncake_store_connector.py
+  - tests/v1/kv_connector/unit/test_mooncake_store_worker.py
   - tests/v1/kv_connector/unit/test_error_propagation.py
   - tests/v1/kv_connector/unit/test_multi_connector.py
   - tests/v1/kv_connector/umbp_test_utils.py
@@ -262,6 +264,11 @@ steps:
     pytest -v -s
     v1/kv_connector/unit/test_multi_connector.py
     -k 'load_failure_notifies or overrides_all_base_methods'
+  - >-
+    pytest -v -s
+    v1/kv_connector/unit/test_mooncake_store_connector.py
+    v1/kv_connector/unit/test_mooncake_store_worker.py
+    -k 'preempt or reset_running_requests_resumes'
   - pytest -v -s -rs v1/kv_connector/unit/test_umbp_*.py
 
 - label: ":amd: (MI355) MoRIIO READ/WRITE RDMA Contracts"

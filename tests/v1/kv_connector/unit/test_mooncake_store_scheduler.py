@@ -957,6 +957,9 @@ class _StubLookupClient:
         self._hit_tokens = hit_tokens
         self.num_tokens: list[int] = []
 
+    def discard(self, req_id: str) -> None:
+        pass  # This synchronous lookup stub has no pending request state.
+
     def lookup(
         self,
         req_id: str,
