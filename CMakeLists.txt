@@ -735,6 +735,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS "csrc/quantization/w8a8/cutlass/scaled_mm_c2x.cu"
     DEFINES ENABLE_SCALED_MM_C2X=1
   )
+  # The SM89 kernels in scaled_mm_c2x.cu trap on any other arch, so only
+  # dispatch to them when that file gets an sm_89 (or compute_89 PTX) image.
+  cuda_archs_for_compiler(SCALED_MM_SM89_ARCHS "${CUDA_ARCHS}" 8.9+PTX)
+  if(SCALED_MM_SM89_ARCHS)
+    list(APPEND VLLM_STABLE_EXT_DEFINES ENABLE_SCALED_MM_SM89=1)
+  endif()
 
   #
   # CUTLASS MoE kernels
