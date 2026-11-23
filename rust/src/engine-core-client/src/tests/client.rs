@@ -657,24 +657,23 @@ where
     UtilityResultEnvelope::without_type_info(rmpv::ext::to_value(value).unwrap())
 }
 
-/// Only engines that do not chunk prefills limit the prompt length, and the
-/// smallest of their single-step budgets applies to every request.
+/// Only engines that do not chunk prefills report a prompt limit, and the
+/// smallest of them applies to every request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn max_unchunked_prompt_len_comes_from_unchunked_engines() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();
     let mut engines = Vec::new();
-    for (engine_id, enable_chunked_prefill, max_num_batched_tokens) in [
-        ([0x00, 0x00], true, 2048),
-        ([0x01, 0x00], false, 4096),
-        ([0x02, 0x00], false, 8192),
+    for (engine_id, max_unchunked_prompt_len) in [
+        ([0x00, 0x00], None),
+        ([0x01, 0x00], Some(4096)),
+        ([0x02, 0x00], Some(8192)),
     ] {
         engines.push(spawn_mock_engine_task_with_ready(
             ipc.handshake_endpoint(),
             engine_id.to_vec(),
             EngineCoreReadyResponse {
-                enable_chunked_prefill,
-                max_num_batched_tokens,
+                max_unchunked_prompt_len,
                 ..default_ready_response()
             },
             |_, _| Box::pin(async {}),
@@ -4435,7 +4434,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
     legacy_ready.as_object_mut().unwrap().remove("device_type");
-    legacy_ready.as_object_mut().unwrap().remove("enable_chunked_prefill");
+    legacy_ready.as_object_mut().unwrap().remove("max_unchunked_prompt_len");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
@@ -4444,7 +4443,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
     assert!(legacy_ready.device_type.is_none());
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
-    assert!(legacy_ready.enable_chunked_prefill);
+    assert!(legacy_ready.max_unchunked_prompt_len.is_none());
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
     assert_eq!(
@@ -4466,7 +4465,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         ..ready_response.clone()
     };
     assert_eq!(cuda_ready.kv_cache_device(), "GPU");
-    assert!(!ready_response.enable_chunked_prefill);
+    assert_eq!(ready_response.max_unchunked_prompt_len, Some(512));
     assert_eq!(
         ready_response.cache_config_info,
         Some(BTreeMap::from([
