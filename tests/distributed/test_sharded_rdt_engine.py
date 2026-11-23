@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import vllm.distributed.weight_transfer.sharded_engine as shared_mod
 import vllm.distributed.weight_transfer.sharded_rdt_engine as engine_mod
 from tests.distributed.sharded_rdt_utils import make_server, patch_for_cpu
 from tests.model_executor.model_loader.test_load_plan import (
@@ -25,16 +26,15 @@ from tests.model_executor.model_loader.test_load_plan import (
     _state,
     _toy_model,
 )
-from vllm.distributed.weight_transfer.sharded_rdt_common import (
+from vllm.distributed.weight_transfer.sharded_common import (
     RdtRouter,
     gather_units,
 )
+from vllm.distributed.weight_transfer.sharded_engine import _Bucket, _PullHooks
 from vllm.distributed.weight_transfer.sharded_rdt_engine import (
     ShardedRDTWeightTransferEngine,
     ShardedRDTWeightTransferInitInfo,
     ShardedRDTWeightTransferUpdateInfo,
-    _Bucket,
-    _PullHooks,
 )
 from vllm.model_executor.model_loader.reload import lifecycle
 from vllm.model_executor.model_loader.reload.direct import track_loaded_params
@@ -386,10 +386,10 @@ def test_a_row_over_buffer_bytes_is_refused_at_plan_time(monkeypatch):
 def test_rows_round_down_to_whole_rows_within_the_cap():
     t = torch.zeros(10, 3, dtype=BF16)  # rows of 6 B: 6 fit in 40 B, 5 in 32
     piece = ("w", ((0, 10), (0, 3)), BF16, [t])
-    segs = engine_mod._rows(piece, 40)
+    segs = shared_mod._rows(piece, 40)
     assert [seg[1][0] for seg in segs] == [(0, 5), (5, 10)]
     assert [seg[3][0].data_ptr() for seg in segs] == [t.data_ptr(), t[5].data_ptr()]
-    assert engine_mod._rows(piece, 64) == [piece]
+    assert shared_mod._rows(piece, 64) == [piece]
 
 
 def test_receive_arena_is_pinned_once_per_plan(monkeypatch):
@@ -498,14 +498,14 @@ def test_a_failed_sync_leaves_no_partial_fallback(monkeypatch):
 def test_ray_version_floor(monkeypatch, installed, ok):
     import importlib.metadata
 
-    from vllm.distributed.weight_transfer import sharded_rdt_common
+    from vllm.distributed.weight_transfer import sharded_rdt_trainer
 
     monkeypatch.setattr(importlib.metadata, "version", lambda pkg: installed)
     if ok:
-        sharded_rdt_common.check_ray_rdt_version()
+        sharded_rdt_trainer.check_ray_rdt_version()
     else:
         with pytest.raises(ValueError, match="requires Ray"):
-            sharded_rdt_common.check_ray_rdt_version()
+            sharded_rdt_trainer.check_ray_rdt_version()
 
 
 def test_gather_units():

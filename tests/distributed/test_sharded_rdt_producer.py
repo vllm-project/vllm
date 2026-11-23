@@ -17,12 +17,11 @@ import pytest
 import torch
 
 import vllm.distributed.weight_transfer.sharded_rdt_trainer as trainer_mod
+import vllm.distributed.weight_transfer.sharded_trainer as shared_mod
 from tests.distributed.sharded_rdt_utils import make_server, patch_for_cpu
 from vllm.distributed.nixl_utils import alias_nixl_for_ray
-from vllm.distributed.weight_transfer.sharded_rdt_common import (
-    flat_view,
-    register_nixl_memory,
-)
+from vllm.distributed.weight_transfer.sharded_common import flat_view
+from vllm.distributed.weight_transfer.sharded_rdt_engine import register_nixl_memory
 from vllm.distributed.weight_transfer.sharded_rdt_trainer import (
     ShardedRDTTrainerInitInfo,
     ShardedRDTTrainerWeightTransferEngine,
@@ -150,7 +149,7 @@ WHOLE_N = [(N, ((0, 8), (0, 4)))]  # 64 B
 @pytest.fixture
 def server(monkeypatch):
     patch_for_cpu(monkeypatch)
-    monkeypatch.setattr(trainer_mod, "_STALL_POLL_S", 0.05)
+    monkeypatch.setattr(shared_mod, "_STALL_POLL_S", 0.05)
 
     def make(cls=None, arena_bytes=1 << 20, **kw):
         kw = {"bucket_bytes": arena_bytes, "stall_timeout_s": 30} | kw
@@ -280,7 +279,7 @@ def test_a_failed_pack_gives_its_block_back(server, monkeypatch):
     def boom(*a):
         raise RuntimeError("pack failed")
 
-    monkeypatch.setattr(trainer_mod, "_sources", boom)
+    monkeypatch.setattr(shared_mod, "_sources", boom)
     with pytest.raises(RuntimeError, match="pack failed"):
         s.bucket(0, 0, 0)
     assert s._blocks == {}
@@ -438,7 +437,7 @@ def test_a_gather_error_releases_every_wait(server):
 
 def test_a_dead_consumer_trips_the_watchdog(server, monkeypatch):
     """A pull ahead of its sync is not a stall."""
-    monkeypatch.setattr(trainer_mod, "_STALL_POLL_S", 0.05)
+    monkeypatch.setattr(shared_mod, "_STALL_POLL_S", 0.05)
     s = server(stall_timeout_s=0.2)
     for c in (0, 1):
         s.register_consumer(c, [WHOLE_N])
@@ -510,8 +509,8 @@ def test_buckets_freed_as_soon_as_served_all_count(server):
 def test_strided_boxes_of_consecutive_experts_pack_as_one_copy():
     w = torch.arange(4 * 3 * 8, dtype=torch.float32).view(4, 3, 8)
     boxes = [((e, e + 1), (0, 3), (2, 6)) for e in range(4)]
-    layout = trainer_mod.flat_layout(boxes, [torch.float32] * 4)
-    src = trainer_mod._sources(0, [w[e, :, 2:6] for e in range(4)], layout, 4 * 48)
+    layout = shared_mod.flat_layout(boxes, [torch.float32] * 4)
+    src = shared_mod._sources(0, [w[e, :, 2:6] for e in range(4)], layout, 4 * 48)
     assert src.typed_idx == ((0, 4),) and torch.equal(src.typed_srcs[0], w[:, :, 2:6])
 
 
@@ -519,8 +518,8 @@ def test_aligned_contiguous_boxes_copy_as_words():
     w = torch.zeros(8, 8, dtype=torch.bfloat16)
     views = [w[0:4], w[4:8].view(-1)[:3].view(1, 3)]  # 64 B; 6 B
     boxes = [((0, 4), (0, 8)), ((4, 5), (0, 3))]
-    layout = trainer_mod.flat_layout(boxes, [torch.bfloat16] * 2)
-    src = trainer_mod._sources(0, views, layout, 80)
+    layout = shared_mod.flat_layout(boxes, [torch.bfloat16] * 2)
+    src = shared_mod._sources(0, views, layout, 80)
     # odd chunks: words 0:8 (piece 0), bytes 64:70 (piece 1)
     assert src.word_splits == (0, 8, 2) and src.word_srcs[0].dtype == torch.int64
     assert src.byte_splits == (64, 6, 10) and src.byte_srcs[0].dtype == torch.uint8

@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Sharded RDT: the wire protocol, and what both sides compute from it.
+"""Sharded weight transfer: the wire protocol, and what both sides compute
+from it, whatever the transport.
 
-Each inference worker (consumer) pulls, over NIXL through Ray Direct Transport
-(RDT), the boxes of each checkpoint tensor its load plan names from the
-trainer ranks (producers) that own them. Both sides cut the metadata into the
-same gather units, route each name the same way (`RdtRouter`), and lay a
-bucket out the same way (`flat_layout`). The protocol is described in
-docs/training/weight_updates/engines/sharded_rdt.md.
+Each inference worker (consumer) pulls the boxes of each checkpoint tensor its
+load plan names from the trainer ranks (producers) that own them. Both sides
+cut the metadata into the same gather units, route each name the same way
+(`RdtRouter`), and lay a bucket out the same way (`flat_layout`). The protocol
+is described in docs/training/weight_updates/engines/sharded_rdt.md.
 """
 
 import itertools
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -22,9 +22,6 @@ from vllm.utils.math_utils import round_up
 if TYPE_CHECKING:
     from vllm.distributed.weight_transfer.base import ParamMeta
 
-# `register_nixl_memory`, `set_target_for_ref` and concurrent `ray.get` on
-# lists, all in Ray 2.56.
-RDT_MIN_RAY_VERSION = "2.56.0"
 DEFAULT_BUFFER_BYTES = 1 << 30
 DEFAULT_NUM_BUFFERS = 2
 
@@ -39,46 +36,6 @@ def validate_int(name: str, value: object, *, minimum: int) -> None:
     """Reject a non-int (bools included) or an int below `minimum`."""
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ValueError(f"{name}={value!r}: must be an integer >= {minimum}")
-
-
-def check_ray_rdt_version() -> None:
-    """Refuse an installed Ray older than `RDT_MIN_RAY_VERSION`, which would
-    otherwise fail deep in the first pull.
-
-    Raises:
-        ValueError: the installed Ray is too old.
-
-    """
-    import importlib.metadata
-
-    from packaging import version
-
-    current = version.parse(importlib.metadata.version("ray"))
-    if current < version.parse(RDT_MIN_RAY_VERSION):
-        raise ValueError(
-            f"The 'sharded_rdt' weight transfer backend requires Ray >= "
-            f"{RDT_MIN_RAY_VERSION}; found {current}. "
-            f"Run `pip install -U 'ray>={RDT_MIN_RAY_VERSION}'`."
-        )
-
-
-def _ray_experimental() -> Any:
-    from vllm.distributed.nixl_utils import alias_nixl_for_ray
-
-    alias_nixl_for_ray()
-    import ray.experimental
-
-    return ray.experimental
-
-
-def register_nixl_memory(tensor: torch.Tensor) -> None:
-    """Register `tensor`'s whole storage with NIXL (reference counted)."""
-    _ray_experimental().register_nixl_memory(tensor)
-
-
-def deregister_nixl_memory(tensor: torch.Tensor) -> None:
-    """Drop one registration `register_nixl_memory` took on `tensor`'s storage."""
-    _ray_experimental().deregister_nixl_memory(tensor)
 
 
 def box_shape(box: Box) -> tuple[int, ...]:
