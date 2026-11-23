@@ -25,6 +25,27 @@ llm = LLM(model="ibm-granite/granite-3.1-8b-instruct", tensor_parallel_size=2)
 
     You can convert the model checkpoint to a sharded checkpoint using [examples/features/sharded_state/load_sharded_state_offline.py](../../examples/features/sharded_state/load_sharded_state_offline.py). The conversion process might take some time, but later you can load the sharded checkpoint much faster. The model loading time should remain constant regardless of the size of tensor parallelism.
 
+### ROCm communication buffers
+
+The Torch distributed backend and PyNccl can allocate separate RCCL buffers for
+the same parallel group. Two opt-in settings reuse the existing PyNccl
+communicator for operations that otherwise use the Torch backend:
+
+```bash
+export VLLM_ROCM_ALL_GATHER_USE_PYNCCL=1
+export VLLM_DCP_A2A_USE_PYNCCL=1
+```
+
+Both default to disabled. The first covers ROCm all-gather, including nonzero
+dimensions, with a Torch fallback for unsupported dtypes or unavailable PyNccl.
+The second covers packed DCP all-to-all using grouped send/recv and falls back
+when PyNccl is unavailable. Neither removes the parallel groups or changes their
+membership. Other operations can still initialize the Torch backend.
+
+Validate latency and bandwidth for your message sizes before enabling these
+settings. `NCCL_BUFFSIZE` can independently reduce RCCL buffer sizes, but smaller
+buffers may hurt communication performance; vLLM does not override its default.
+
 ## Quantization
 
 Quantized models take less memory at the cost of lower precision.
