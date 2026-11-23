@@ -39,5 +39,5 @@ class Server(_RDTProducerServer):
         """Ray freed the oldest `n` served buckets (all by default)."""
         n = len(self.outstanding) if n is None else n
         for key in self.outstanding[:n]:
-            self._freed_bucket(*key)
+            self.release(*key)
         del self.outstanding[:n]

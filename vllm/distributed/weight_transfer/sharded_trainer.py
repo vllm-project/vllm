@@ -16,6 +16,7 @@ import itertools
 import os
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -177,7 +178,26 @@ class _Published:
     exports: dict[Any, tuple]
 
 
-class _TrainerServer:
+class ServerAPI(ABC):
+    """What a server of buckets offers the workers that pull from it. The
+    server implements it once; a transport only carries the three calls."""
+
+    @abstractmethod
+    def register_consumer(self, consumer_id: int, buckets: list[WireBucket]) -> None:
+        """Record the buckets `consumer_id` pulls from here, in pull order."""
+
+    @abstractmethod
+    def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
+        """Serve bucket `seq` of `consumer_id` in sync `sync_idx`, once it is
+        there to serve."""
+
+    @abstractmethod
+    def release(self, offset: int) -> None:
+        """A reader is done with the served copy at `offset`; called once per
+        reader."""
+
+
+class _TrainerServer(ServerAPI):
     """One trainer rank's serve surface, on the rank's GPU. The engine
     publishes gathered units into it; workers register their buckets and pull
     them.
@@ -669,11 +689,11 @@ class _TrainerServer:
         return flat
 
     def _track_free(self, flat: torch.Tensor, offset: int) -> None:
-        """Arrange for `_freed_bucket(offset)` to run once the consumer's read
+        """Arrange for `release(offset)` to run once the consumer's read
         of `flat` is done. The transport's."""
         raise NotImplementedError
 
-    def _freed_bucket(self, offset: int) -> None:
+    def release(self, offset: int) -> None:
         """Ray freed a served copy of the block at `offset`."""
         with self._lock:
             block = self._holds.get(offset)

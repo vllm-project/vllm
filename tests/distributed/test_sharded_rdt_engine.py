@@ -69,7 +69,7 @@ class _Handle:
 
     def __del__(self):
         # dropping the last ref frees the object, and with it the block
-        self.server._freed_bucket(*self.key)
+        self.server.release(*self.key)
 
 
 class _Loopback(RDTConsumerAPI):

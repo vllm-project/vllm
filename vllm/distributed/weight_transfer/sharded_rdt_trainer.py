@@ -170,7 +170,7 @@ class _RDTProducerServer(_TrainerServer):
     def _track_free(self, flat: torch.Tensor, offset: int) -> None:
         """Release this copy of the block at `offset` once Ray drops its last
         reference to `flat` (the consumer's read is done)."""
-        weakref.finalize(flat, self._freed_bucket, offset)
+        weakref.finalize(flat, self.release, offset)
 
     def shutdown(self) -> None:
         if self._arena is not None and self._arena.is_cuda:
