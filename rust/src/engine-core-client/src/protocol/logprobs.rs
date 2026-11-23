@@ -177,10 +177,17 @@ impl MaybeWireLogprobs {
     /// list.
     pub(super) fn extract_aux_frames(&mut self, aux_frames: &mut Vec<Bytes>, threshold: usize) {
         if let Self::Wire(value) = self {
-            value.logprob_token_ids.extract_aux_frame(aux_frames, threshold);
-            value.logprobs.extract_aux_frame(aux_frames, threshold);
-            value.token_ranks.extract_aux_frame(aux_frames, threshold);
+            value.extract_aux_frames(aux_frames, threshold);
         }
+    }
+}
+
+impl WireLogprobs {
+    /// Move the large arrays into the ordered auxiliary-frame list.
+    pub(super) fn extract_aux_frames(&mut self, aux_frames: &mut Vec<Bytes>, threshold: usize) {
+        self.logprob_token_ids.extract_aux_frame(aux_frames, threshold);
+        self.logprobs.extract_aux_frame(aux_frames, threshold);
+        self.token_ranks.extract_aux_frame(aux_frames, threshold);
     }
 }
 

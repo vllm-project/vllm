@@ -122,7 +122,6 @@ class EngineCoreOutput(
 ):
     request_id: str
     new_token_ids: list[int]
-    new_logprobs: object | None = None
     new_prompt_logprobs_tensors: object | None = None
     pooling_output: object | None = None
     finish_reason: FinishReason | None = None
@@ -412,45 +411,43 @@ def encode_output_frames(obj, *, size_threshold: int = 256) -> list[bytes]:
 def engine_output_wire(
     request_id: str,
     *,
-    new_logprobs=None,
     new_prompt_logprobs_tensors=None,
 ):
     return [
         request_id,
         [7, 8],
-        new_logprobs,
         new_prompt_logprobs_tensors,
         None,
         int(FinishReason.LENGTH),
     ]
 
 
-def engine_outputs_wire(output):
-    return [0, [output], None, 0.0, None, ["req-1"]]
+def engine_outputs_wire(output, packed_logprobs=None):
+    wire = [0, [output], None, 0.0, None, ["req-1"]]
+    if packed_logprobs is not None:
+        wire += [None, None, None, packed_logprobs]
+    return wire
 
 
+# One output's sample logprobs, batched in EngineCoreOutputs.packed_logprobs.
 inline_logprobs = engine_outputs_wire(
-    engine_output_wire(
-        "req-1",
-        new_logprobs=(
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
-            np.array([1, 2], dtype=np.int64),
-            None,
-        ),
-    )
+    engine_output_wire("req-1"),
+    packed_logprobs=(
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
+        np.array([1, 2], dtype=np.int64),
+        [0],
+    ),
 )
 
 multipart_logprobs = engine_outputs_wire(
-    engine_output_wire(
-        "req-1",
-        new_logprobs=(
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
-            np.array([1, 2], dtype=np.int64),
-            None,
-        ),
-    )
+    engine_output_wire("req-1"),
+    packed_logprobs=(
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
+        np.array([1, 2], dtype=np.int64),
+        [0],
+    ),
 )
 
 

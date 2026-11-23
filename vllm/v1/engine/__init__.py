@@ -295,7 +295,6 @@ class EngineCoreOutput(
     request_id: str
     new_token_ids: list[int]
 
-    new_logprobs: LogprobsLists | None = None
     new_prompt_logprobs_tensors: LogprobsTensors | None = None
 
     pooling_output: torch.Tensor | None = None
@@ -385,26 +384,12 @@ class EngineCoreOutputs(
 
     # The outputs' sample logprobs, gathered into one batch by the scheduler:
     # each output's rows in output order, with its first row in
-    # cu_num_generated_tokens. unpack_logprobs() gives them back per output.
+    # cu_num_generated_tokens; slice_request(i) gives output i's rows.
     packed_logprobs: LogprobsLists | None = None
 
     def __post_init__(self):
         if self.timestamp == 0.0:
             self.timestamp = time.monotonic()
-
-    def unpack_logprobs(self) -> None:
-        """Give each output with rows in `packed_logprobs` its rows back as
-        `new_logprobs`, as views."""
-        packed = self.packed_logprobs
-        if packed is None:
-            return
-        self.packed_logprobs = None
-        starts = packed.cu_num_generated_tokens
-        assert starts is not None and len(starts) == len(self.outputs)
-        for i, output in enumerate(self.outputs):
-            logprobs = packed.slice_request(i)
-            if len(logprobs.logprobs):
-                output.new_logprobs = logprobs
 
 
 class EngineCoreRequestType(enum.Enum):

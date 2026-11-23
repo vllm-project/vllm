@@ -618,17 +618,12 @@ fn ndarray_value(dtype: &str, shape: &[usize], data: Value) -> Value {
 }
 
 fn multipart_logprob_output_frames(request_id: &str) -> Vec<bytes::Bytes> {
+    // The sample logprobs travel batched in `packed_logprobs`.
     let main = Value::Array(vec![
         Value::from(0),
         Value::Array(vec![Value::Array(vec![
             Value::from(request_id),
             Value::Array(vec![Value::from(7), Value::from(8)]),
-            Value::Array(vec![
-                ndarray_value("<i4", &[2, 3], Value::from(1)),
-                ndarray_value("<f4", &[2, 3], Value::from(2)),
-                ndarray_value("<i4", &[2], Value::from(3)),
-                Value::Nil,
-            ]),
             Value::Nil,
             Value::Nil,
             Value::from(EngineCoreFinishReason::Length as u8),
@@ -637,6 +632,15 @@ fn multipart_logprob_output_frames(request_id: &str) -> Vec<bytes::Bytes> {
         Value::from(0.0),
         Value::Nil,
         Value::Array(vec![Value::from(request_id)]),
+        Value::Nil,
+        Value::Nil,
+        Value::Nil,
+        Value::Array(vec![
+            ndarray_value("<i4", &[2, 3], Value::from(1)),
+            ndarray_value("<f4", &[2, 3], Value::from(2)),
+            ndarray_value("<i4", &[2], Value::from(3)),
+            Value::Array(vec![Value::from(0)]),
+        ]),
     ]);
 
     vec![

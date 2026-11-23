@@ -624,14 +624,14 @@ def test_packed_logprobs_roundtrip(rows_per_output, width):
     )
 
     received = MsgpackDecoder(EngineCoreOutputs).decode(MsgpackEncoder().encode(sent))
-    received.unpack_logprobs()
 
-    assert received.packed_logprobs is None
-    for i, (n, output) in enumerate(zip(rows_per_output, received.outputs)):
+    assert received.packed_logprobs is not None
+    for i, n in enumerate(rows_per_output):
+        got = received.packed_logprobs.slice_request(i)
         if n is None:
-            assert output.new_logprobs is None
+            assert len(got.logprobs) == 0
             continue
         want = batch.slice_request(num_outputs - i, n)
-        for want_arr, got_arr in zip(want[:3], output.new_logprobs[:3]):
+        for want_arr, got_arr in zip(want[:3], got[:3]):
             assert got_arr.dtype == want_arr.dtype
             np.testing.assert_array_equal(got_arr, want_arr)
