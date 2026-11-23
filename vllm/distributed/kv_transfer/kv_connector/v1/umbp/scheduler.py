@@ -524,6 +524,8 @@ class UMBPStoreConnectorScheduler:
         self, request: Request, num_computed_tokens: int
     ) -> int | None:
         """Reduce locally observed residency without querying the store."""
+        if request.request_id in self._load_failure_bypass_req_ids:
+            return 0
         if (
             not self.enable_lookup
             or self.runtime is None
@@ -566,6 +568,7 @@ class UMBPStoreConnectorScheduler:
         """Keep failed requests local through allocation and later preemption."""
         self._load_failure_bypass_req_ids.update(request_ids)
         for request_id in request_ids:
+            self._known_prefix_hits.discard(request_id)
             self._load_specs.pop(request_id, None)
             self._pending_loads.pop(request_id, None)
             tracker = self._request_trackers.get(request_id)

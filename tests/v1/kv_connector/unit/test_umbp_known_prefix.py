@@ -198,6 +198,48 @@ def test_admission_estimates_fresh_request_from_observed_prefix(hybrid):
         scheduler.close()
 
 
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_failed_load_does_not_keep_advisory_hit_for_local_recompute(hybrid):
+    """Recovery must invalidate ordering hints for this request, not its peers."""
+    from vllm.v1.request import Request
+
+    config = _make_vllm_config()
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="UMBPStoreConnector", kv_role="kv_both"
+    )
+    handle = _SchedulerHandle({})
+    scheduler = UMBPStoreConnectorScheduler(
+        config,
+        _hybrid_kv_cache_config() if hybrid else _kv_cache_config(),
+        handle,
+        BlockIdentityCodec(UMBPNamespace("recovery-ordering")),
+    )
+    request = make_request(num_blocks=2)
+    peer = Request(
+        "unaffected-peer",
+        list(request.prompt_token_ids),
+        request.sampling_params,
+        None,
+        block_hasher=lambda _: list(request.block_hashes),
+    )
+    try:
+        context = scheduler._build_lookup_context(
+            request, 0, tuple(request.block_hashes)
+        )
+        handle.hits = dict.fromkeys(context.keys, True)
+        assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 32
+        assert scheduler.get_known_num_matched_tokens(request) == 32
+        queries = list(handle.queries)
+        scheduler.on_load_failure({request.request_id})
+        assert scheduler.get_known_num_matched_tokens(request) is None
+        assert scheduler.estimate_num_new_matched_tokens(request, 0) == 0
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert scheduler.estimate_num_new_matched_tokens(peer, 0) == 32
+        assert handle.queries == queries
+    finally:
+        scheduler.close()
+
+
 @pytest.mark.parametrize("failed", [False, True])
 def test_admission_waits_for_all_store_workers_and_tracks_eviction(failed):
     from tests.v1.simple_kv_offload.test_scheduler import make_scheduler_output
@@ -285,15 +327,17 @@ def test_observation_bound_is_not_refreshed_by_estimation():
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_real_scheduler_admits_observed_umbp_prefix(enabled, tmp_path):
+def test_real_scheduler_admits_observed_umbp_prefix(enabled, tmp_path, monkeypatch):
     from transformers import OPTConfig
 
     from tests.v1.core.utils import create_scheduler
+    from vllm.platforms.cpu import CpuPlatform
     from vllm.sampling_params import SamplingParams
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
     from vllm.v1.request import Request, RequestStatus
 
+    monkeypatch.setattr("vllm.platforms.current_platform", CpuPlatform())
     OPTConfig(
         hidden_size=64,
         ffn_dim=128,

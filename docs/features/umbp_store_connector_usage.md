@@ -162,6 +162,10 @@ Backends without eviction notifications can leave stale positive observations.
 Normal admission always rechecks residency and handles misses; estimates never
 authorize a load. The same interface supports embedded and standalone pools.
 
+After a load failure under `recompute`, that request's completed-lookup hint is
+discarded and its external-hit estimate stays zero through preemption. Other
+requests can still use the shared residency observations.
+
 ## Shared options
 
 Set these options in `kv_connector_extra_config`:
