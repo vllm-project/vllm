@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
+    MambaSpec,
     UniformTypeKVCacheSpecs,
     compute_layer_kv_cache_shape_bytes,
     compute_layout_strides,
@@ -108,10 +109,14 @@ def tp_replicated_group_ids(
 
 def _spec_fingerprint(spec: KVCacheSpec) -> dict[str, str]:
     """Every field that shapes a layer's stored bytes, in a stable form."""
-    return {
+    fingerprint = {
         "kind": type(spec).__name__,
         **{item.name: str(getattr(spec, item.name)) for item in dataclass_fields(spec)},
     }
+    if isinstance(spec, MambaSpec):
+        # Reserved speculative pages do not change a stored checkpoint's bytes.
+        fingerprint.pop("num_speculative_blocks")
+    return fingerprint
 
 
 def _model_fingerprint(model_config: Any) -> dict[str, Any]:

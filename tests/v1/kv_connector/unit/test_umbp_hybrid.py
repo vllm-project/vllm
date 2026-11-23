@@ -23,7 +23,13 @@ from tests.v1.kv_connector.umbp_test_utils import (
     new_kv_cache_group,
     uniform_spec,
 )
-from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    KVTransferConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     scheduler as umbp_scheduler,
@@ -69,6 +75,7 @@ from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
     FullAttentionSpec,
     KVCacheConfig,
+    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -1375,3 +1382,44 @@ def test_several_cache_groups_report_failed_loads_per_request(several_groups):
     assert worker.get_finished(set()) == (None, {"req"})
     assert worker.get_failed_recving() == ({"req"} if several_groups else set())
     assert worker.get_block_ids_with_load_errors() == (set() if several_groups else {3})
+
+
+@pytest.mark.parametrize(
+    ("changes", "compatible"),
+    [
+        ({"num_speculative_blocks": 0}, True),
+        ({"shapes": ((2, 8), (4, 4, 8))}, False),
+        ({"dtypes": (torch.float32, torch.float32)}, False),
+        ({"block_size": 32}, False),
+        ({"mamba_cache_mode": "all"}, False),
+    ],
+    ids=["reservations", "same-byte-size-shape", "dtype", "boundary", "cache-mode"],
+)
+def test_mamba_checkpoint_identity_ignores_only_reservations(changes, compatible):
+    """Capacity reservations may differ; checkpoint interpretation must match."""
+    config = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        cache_config=CacheConfig(block_size=16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector", kv_role="kv_both"
+        ),
+    )
+    spec = MambaSpec(
+        block_size=16,
+        shapes=((2, 8), (2, 8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+        num_speculative_blocks=3,
+    )
+
+    def key(state_spec):
+        cache = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["state"], state_spec)],
+            kv_cache_layout="BLHNC",
+        )
+        namespace = UMBPNamespace.from_vllm_config(config, cache)
+        return BlockIdentityCodec(namespace).key(b"same-prefix", group_id=0)
+
+    assert (key(spec) == key(replace(spec, **changes))) is compatible
