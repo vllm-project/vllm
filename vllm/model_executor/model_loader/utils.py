@@ -38,9 +38,9 @@ from vllm.tracing import instrument
 from vllm.utils.mem_utils import release_device_memory_under_pressure
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
-    get_accelerator_view_from_cpu_tensor,
     set_default_torch_dtype,
 )
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -255,7 +255,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
                 cpu_data = torch.empty_like(
                     p.data, device="cpu", pin_memory=use_pin_memory
                 ).copy_(p.data)
-                p.data = get_accelerator_view_from_cpu_tensor(cpu_data)
+                p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
 
 
