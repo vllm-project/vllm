@@ -46,7 +46,10 @@ from vllm.distributed.weight_transfer.sharded_trainer import (
     ShardedTrainerWeightTransferEngine,
     _TrainerServer,
 )
+from vllm.logger import init_logger
 from vllm.utils.math_utils import round_up
+
+logger = init_logger(__name__)
 
 # Storages at most this large share one export slot and CUDA-IPC handle.
 _EXPORT_RING_MAX_BYTES = 64 << 20
@@ -112,6 +115,9 @@ class _RDTProducerServer(_TrainerServer):
 
     A plain class; the engine wraps it with `ray.remote` at spawn.
     """
+
+    backend_label = "Sharded RDT"
+    backend_tag = "rdt"
 
     def warmup_nixl(self) -> None:  # unref: ignore[unused-method]
         """Create the NIXL agent and register the arena now, while the rank's
@@ -185,6 +191,8 @@ class ShardedRDTTrainerWeightTransferEngine(
     """Trainer-side engine for the sharded-RDT backend, on every trainer rank."""
 
     init_info_cls = ShardedRDTTrainerInitInfo
+    backend_label = "Sharded RDT"
+    backend_tag = "rdt"
 
     def __init__(
         self,
@@ -257,6 +265,12 @@ class ShardedRDTTrainerWeightTransferEngine(
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
         ii = self._init_info
+        if "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
+            logger.warning(
+                "Sharded-RDT trainer: PYTORCH_CUDA_ALLOC_CONF enables "
+                "expandable_segments, which makes CUDA-IPC publishing several "
+                "times slower; disable it around weight sync."
+            )
         # The trainer is often a separate install from the workers.
         check_ray_rdt_version()
         self._server_name = f"vllm_rdt_producer_{uuid.uuid4().hex[:12]}_rk{ii.rank}"

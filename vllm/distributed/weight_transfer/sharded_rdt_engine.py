@@ -214,6 +214,7 @@ class ShardedRDTWeightTransferEngine(
 
     init_info_cls = ShardedRDTWeightTransferInitInfo
     update_info_cls = ShardedRDTWeightTransferUpdateInfo
+    backend_label = "Sharded RDT"
 
     def __init__(
         self,

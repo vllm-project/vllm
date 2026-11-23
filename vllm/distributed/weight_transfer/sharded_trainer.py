@@ -6,14 +6,13 @@ Every trainer rank owns a producer server, which serves the workers' pulls,
 each packed into a block of an arena registered with NIXL. Each sync, the rank
 gathers its owned names unit by unit and publishes each unit to its server;
 the sender also drives the inference-side start/update/finish calls. A
-transport (`sharded_rdt_trainer`) supplies how the rank reaches its server and
-how the server reaches the workers. The protocol is in `sharded_common`.
+transport supplies how the rank reaches its server and how the server reaches
+the workers. The protocol is in `sharded_common`.
 """
 
 import contextlib
 import gc
 import itertools
-import os
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -34,7 +33,7 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.distributed.weight_transfer.sharded_common import (
     FlatPiece,
-    RdtRouter,
+    ShardedRouter,
     WireBucket,
     arena_bytes,
     box_slices,
@@ -72,7 +71,7 @@ class _Block:
     offset: int
     sync_idx: int
     pending: int  # live sharers yet to pull it
-    out: int = 0  # served copies Ray still holds
+    out: int = 0  # served copies their readers still hold
     flat: torch.Tensor | None = None  # None while its pack is in flight
 
 
@@ -202,10 +201,13 @@ class _TrainerServer(ServerAPI):
     publishes gathered units into it; workers register their buckets and pull
     them.
 
-    A plain class with no transport in it; a transport subclasses it (see
-    `_RDTProducerServer`) to say how a unit comes in, how a bucket goes out
-    and how its release comes back.
+    A plain class with no transport in it; a transport subclasses it to say
+    how a unit comes in, how a bucket goes out and how its release comes back.
     """
+
+    # How a backend names itself in messages and in log tags; each sets them.
+    backend_label: str
+    backend_tag: str
 
     def __init__(
         self,
@@ -313,16 +315,17 @@ class _TrainerServer(ServerAPI):
             begun = sync_idx is None or sync_idx <= self._sync_idx
             if blocked() and not failed() and begun and stalled >= self._stall_timeout:
                 msg = (
-                    f"RDT stall: no progress for {stalled:.0f}s waiting for "
-                    f"{what}. A consumer most likely died mid-sync: "
+                    f"{self.backend_tag.upper()} stall: no progress for "
+                    f"{stalled:.0f}s waiting for {what}. "
+                    "A consumer most likely died mid-sync: "
                     f"{len(self._resident)} unit(s) published and unreleased."
                 )
-                logger.error("[rdt-stall] %s", msg)
+                logger.error("[%s-stall] %s", self.backend_tag, msg)
                 self._error = RuntimeError(msg)
                 self._failed_sync = self._sync_idx
                 self._notify_all()
         if failed():
-            raise RuntimeError(f"sharded RDT sync failed: {self._error!r}")
+            raise RuntimeError(f"{self.backend_label} sync failed: {self._error!r}")
 
     # ---------------- engine-facing ----------------
 
@@ -395,7 +398,7 @@ class _TrainerServer(ServerAPI):
             return freed
 
     def end_sync(self) -> list[int]:
-        """Block until every published unit is released and Ray freed every
+        """Block until every published unit is released and its readers freed every
         served block (workers may still read them); return the released."""
         with self._cond:
             self._wait_for(
@@ -404,14 +407,15 @@ class _TrainerServer(ServerAPI):
             self._wait_for(
                 self._room,
                 lambda: any(b.out > 0 for b in self._holds.values()),
-                "Ray's frees of the served buckets",
+                "the readers' frees of the served buckets",
             )
             freed, self._freed_pending = self._freed_pending, []
             self._base_cache.clear()
             logger.info(
-                "Sharded RDT producer sync %d: served %d buckets (%d packed), "
+                "%s producer sync %d: served %d buckets (%d packed), "
                 "which waited %.2f s in total for their unit or arena room; "
                 "%d of %d units reused their cached sources",
+                self.backend_label,
                 self._sync_idx,
                 self._served_count,
                 self._packed_count,
@@ -607,7 +611,7 @@ class _TrainerServer(ServerAPI):
         return consumer_id % self._share_every if self._share_every else consumer_id
 
     def _maybe_free(self, block: _Block) -> None:
-        """Free `block` once Ray holds no copy and no live sharer will pull it
+        """Free `block` once no reader holds a copy and no live sharer will pull it
         (or its sync is over). Caller holds `_lock`."""
         if block.out > 0 or (block.pending > 0 and block.sync_idx == self._sync_idx):
             return
@@ -683,7 +687,7 @@ class _TrainerServer(ServerAPI):
                     )
                 torch._foreach_copy_(dsts, src.typed_srcs)
         if flat.is_cuda:
-            # Ray synchronizes the device under its cache lock; do it here so
+            # A transport may synchronize the device before it sends; do it here so
             # its wait is empty.
             torch.cuda.current_stream(flat.device).synchronize()
         return flat
@@ -694,7 +698,7 @@ class _TrainerServer(ServerAPI):
         raise NotImplementedError
 
     def release(self, offset: int) -> None:
-        """Ray freed a served copy of the block at `offset`."""
+        """A reader is done with a served copy of the block at `offset`."""
         with self._lock:
             block = self._holds.get(offset)
             if block is not None:
@@ -745,6 +749,10 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
     the inference-side calls. Ownership comes from `ParamMeta.owners`, the
     same on every rank, so no exchange is needed to plan who serves what.
     """
+
+    # How a backend names itself in messages and in log tags; each sets them.
+    backend_label: str
+    backend_tag: str
 
     def __init__(
         self,
@@ -826,11 +834,11 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
     ) -> Self:
         if source is None:
             raise ValueError(
-                "Sharded RDT trainer weight transfer requires a WeightSource."
+                f"{cls.backend_label} trainer weight transfer requires a WeightSource."
             )
         if not source.implements_iter_full():
             raise TypeError(
-                "Sharded RDT serves full tensors, but "
+                f"{cls.backend_label} serves full tensors, but "
                 f"{type(source).__name__} does not implement iter_full()."
             )
         engine = cls(
@@ -839,12 +847,6 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             is_sender=init_info.is_sender,
             init_info=init_info,
         )
-        if "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
-            logger.warning(
-                "Sharded-RDT trainer: PYTORCH_CUDA_ALLOC_CONF enables "
-                "expandable_segments, which makes CUDA-IPC publishing several "
-                "times slower; disable it around weight sync."
-            )
         world = engine._world_size()
         engine._plan(world, engine.rank)
         engine._spawn_server()
@@ -860,8 +862,8 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             if torch.distributed.get_rank() != self.rank:
                 raise ValueError(
-                    f"Sharded RDT needs TrainerInitInfo.rank ({self.rank}) to be "
-                    f"the default process group rank "
+                    f"{self.backend_label} needs TrainerInitInfo.rank "
+                    f"({self.rank}) to be the default process group rank "
                     f"({torch.distributed.get_rank()})."
                 )
             return torch.distributed.get_world_size()
@@ -941,7 +943,7 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
     def _pullers(self) -> list[int]:
         """Consumers that may pull from this rank."""
         ii = self._init_info
-        router = RdtRouter(
+        router = ShardedRouter(
             self._world,
             ii.num_consumers,
             self._owner_sets,
@@ -966,7 +968,8 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         else:
             live = sorted(set(int(c) for c in live_consumer_ids))
             logger.warning(
-                "[rdt-degraded] serving %d/%d live consumers",
+                "[%s-degraded] serving %d/%d live consumers",
+                self.backend_tag,
                 len(live),
                 self._init_info.num_consumers,
             )
@@ -1037,8 +1040,9 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             t0 = time.perf_counter()
             self._drop_inflight(self._rpc("end_sync"))
             logger.info(
-                "Sharded RDT rank %d sync %d: %d units in %.2f s (waiting for "
+                "%s rank %d sync %d: %d units in %.2f s (waiting for "
                 "releases %.2f s, gathering %.2f s, publishing %.2f s, end %.2f s)",
+                self.backend_label,
                 self.rank,
                 self._sync_idx,
                 len(self._owned_units),

@@ -26,7 +26,7 @@ from tests.model_executor.model_loader.test_load_plan import (
     _toy_model,
 )
 from vllm.distributed.weight_transfer.sharded_common import (
-    RdtRouter,
+    ShardedRouter,
     gather_units,
 )
 from vllm.distributed.weight_transfer.sharded_engine import _Bucket
@@ -493,13 +493,17 @@ def test_a_failed_sync_leaves_no_partial_fallback(monkeypatch):
 )
 def test_shared_files_import_no_transport(name):
     """The shared logic serves every transport, so it imports neither Ray nor
-    NIXL nor a transport's file, at module level or inside a function."""
+    NIXL nor a transport's file, at module level or inside a function, and
+    names neither Ray nor RDT anywhere, comments and messages included."""
     import ast
     import importlib
+    import re
 
     module = importlib.import_module(f"vllm.distributed.weight_transfer.{name}")
     with open(module.__file__) as f:
-        tree = ast.parse(f.read())
+        source = f.read()
+    assert not re.findall(r"\bray\b|rdt", source, re.IGNORECASE)
+    tree = ast.parse(source)
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -536,9 +540,9 @@ def test_gather_units():
 @pytest.mark.parametrize(
     "router,expected",
     [
-        (RdtRouter(4, 4), [0, 1, 2, 3]),  # identity
-        (RdtRouter(2, 4), [0, 0, 1, 1]),  # fan-in
-        (RdtRouter(2, 4, workers_per_replica=2), [0, 1, 0, 1]),  # two deployments
+        (ShardedRouter(4, 4), [0, 1, 2, 3]),  # identity
+        (ShardedRouter(2, 4), [0, 0, 1, 1]),  # fan-in
+        (ShardedRouter(2, 4, workers_per_replica=2), [0, 1, 0, 1]),  # two deployments
     ],
 )
 def test_router_spreads_consumers(router, expected):
@@ -546,13 +550,13 @@ def test_router_spreads_consumers(router, expected):
 
 
 def test_router_owner_sets_fan_in_and_components():
-    assert {RdtRouter(4, 2).producer_for(0, "w", u) for u in range(4)} == {0, 1}
-    r = RdtRouter(4, 2, [[0, 1], [2, 3], [3]], [0, 1, 2], ["s0", "s1", "e"])
+    assert {ShardedRouter(4, 2).producer_for(0, "w", u) for u in range(4)} == {0, 1}
+    r = ShardedRouter(4, 2, [[0, 1], [2, 3], [3]], [0, 1, 2], ["s0", "s1", "e"])
     assert r.producer_for(1, "s0", 0) in (0, 1) and r.producer_for(0, "s1", 0) in (2, 3)
     assert r.producer_for(0, "e", 0) == r.producer_for(1, "e", 5) == 3
     assert r.consumers_of(0) == [0] and r.consumers_of(3) == [0, 1]
     assert r.components() == [0, 0, 2, 2]
-    assert len(set(RdtRouter(3, 1).components())) == 1
+    assert len(set(ShardedRouter(3, 1).components())) == 1
 
 
 @pytest.mark.parametrize(
@@ -561,6 +565,6 @@ def test_router_owner_sets_fan_in_and_components():
 )
 def test_router_validate(owner_sets, classes, match):
     with pytest.raises(ValueError, match=match):
-        RdtRouter(2, 1, owner_sets, classes, ["w"]).validate()
+        ShardedRouter(2, 1, owner_sets, classes, ["w"]).validate()
     with pytest.raises(ValueError, match="uniform"):
-        RdtRouter(2, 3, workers_per_replica=2)
+        ShardedRouter(2, 3, workers_per_replica=2)

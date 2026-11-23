@@ -6,8 +6,9 @@ from it, whatever the transport.
 Each inference worker (consumer) pulls the boxes of each checkpoint tensor its
 load plan names from the trainer ranks (producers) that own them. Both sides
 cut the metadata into the same gather units, route each name the same way
-(`RdtRouter`), and lay a bucket out the same way (`flat_layout`). The protocol
-is described in docs/training/weight_updates/engines/sharded_rdt.md.
+(`ShardedRouter`), and lay a bucket out the same way (`flat_layout`). The
+protocol is described in the docs, under
+docs/training/weight_updates/engines/.
 """
 
 import itertools
@@ -91,7 +92,7 @@ def gather_units(nbytes: Sequence[int], budget: int) -> list[int]:
     return units
 
 
-class RdtRouter:
+class ShardedRouter:
     """Which producer serves each name to each consumer; both sides derive
     the same answers from the same wire tables."""
 

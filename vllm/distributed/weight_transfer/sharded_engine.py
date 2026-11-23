@@ -5,7 +5,7 @@ shares.
 
 Each worker pulls only the boxes of each checkpoint tensor that its load plan
 names, from the trainer ranks that own them, and writes them where the plan
-says. A transport (`sharded_rdt_engine`) supplies how a pull travels. The
+says. A transport supplies how a pull travels (`ConsumerAPI`). The
 protocol is described in `sharded_common`.
 """
 
@@ -32,7 +32,7 @@ from vllm.distributed.weight_transfer.sharded_common import (
     PIECE_ALIGNMENT,
     Box,
     FlatPiece,
-    RdtRouter,
+    ShardedRouter,
     WireBucket,
     box_shape,
     flat_layout,
@@ -189,6 +189,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
 
     # The plan belongs to one model's tensors.
     supports_draft_weight_update = False
+    # How a backend names itself in messages; each backend sets it.
+    backend_label: str
 
     def __init__(
         self,
@@ -203,7 +205,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         self._api = api
         self._metas: list[ParamMeta] | None = None
         self._units: dict[str, int] = {}
-        self._router: RdtRouter | None = None
+        self._router: ShardedRouter | None = None
         self._consumer_id = 0
         self._buffer_bytes = DEFAULT_BUFFER_BYTES
         self._num_buffers = DEFAULT_NUM_BUFFERS
@@ -238,9 +240,10 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             check_plannable(self.model)
         except RuntimeError as e:
             raise RuntimeError(
-                f"The 'sharded_rdt' weight transfer backend cannot plan this model: {e}"
+                f"The {self.config.backend!r} weight transfer backend cannot plan "
+                f"this model: {e}"
             ) from e
-        metas = _metas(init_info)
+        metas = _metas(init_info, self.backend_label)
         num_consumers = init_info.num_consumers or (
             self.parallel_config.world_size_across_dp
         )
@@ -249,8 +252,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             per_replica * init_info.num_replicas != num_consumers
         ):
             raise ValueError(
-                f"Sharded RDT: num_replicas={init_info.num_replicas}, but the "
-                f"trainer splits {num_consumers} workers {per_replica} per "
+                f"{self.backend_label}: num_replicas={init_info.num_replicas}, but "
+                f"the trainer splits {num_consumers} workers {per_replica} per "
                 "deployment; set the trainer's workers_per_replica"
             )
         if len(init_info.name_owner_class) not in (0, len(metas)):
@@ -268,13 +271,13 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             or consumer_id >= num_consumers
         ):
             raise ValueError(
-                f"Sharded RDT: this worker is worker {local} of deployment "
-                f"{init_info.replica_rank}, but the trainer expects "
+                f"{self.backend_label}: this worker is worker {local} of "
+                f"deployment {init_info.replica_rank}, but the trainer expects "
                 f"{num_consumers} workers, {per_replica} per deployment; check "
                 "num_consumers, workers_per_replica and replica_rank"
             )
         num_producers = self._api.connect(init_info, consumer_id)
-        router = RdtRouter(
+        router = ShardedRouter(
             num_producers,
             num_consumers,
             init_info.owner_sets or None,
@@ -297,7 +300,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         self._num_buffers = init_info.num_buffers
         self._num_producers = num_producers
         logger.info(
-            "Sharded RDT engine: consumer %d of %d, %d producers, %d names",
+            "%s engine: consumer %d of %d, %d producers, %d names",
+            self.backend_label,
             self._consumer_id,
             num_consumers,
             num_producers,
@@ -316,7 +320,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
 
         if self._metas is None:
             raise RuntimeError(
-                "Sharded RDT engine not initialized; call init_transfer_engine()."
+                f"{self.backend_label} engine not initialized; call "
+                "init_transfer_engine()."
             )
         start_reload(self.model)
         if self._planned:
@@ -337,14 +342,15 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         except Exception as e:
             self._drop_plan()
             e.add_note(
-                "Sharded RDT: planning failed after start_reload, so the model "
-                "is mid-reload; the next start_weight_update plans again"
+                f"{self.backend_label}: planning failed after start_reload, so "
+                "the model is mid-reload; the next start_weight_update plans again"
             )
             raise
         self._planned, self._buckets = True, buckets
         logger.info(
-            "Sharded RDT plan: %d buckets, %d pieces (%d loaded in full), "
+            "%s plan: %d buckets, %d pieces (%d loaded in full), "
             "%.1f MiB, receive arena %.1f MiB, in %.2f s",
+            self.backend_label,
             len(buckets),
             sum(len(b.pieces) for b in buckets),
             sum(len(b.staged) for b in buckets),
@@ -377,8 +383,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             for box, tensor in dest:
                 if box not in boxes:
                     raise RuntimeError(
-                        f"Sharded RDT: {meta.name!r} writes box {box}, which is "
-                        f"not one of its plan boxes {boxes}"
+                        f"{self.backend_label}: {meta.name!r} writes box {box}, "
+                        f"which is not one of its plan boxes {boxes}"
                     )
                 by_box[box].append(tensor)
             for box in boxes:
@@ -396,7 +402,9 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         cap = self._bucket_cap(groups)
         buckets: list[_Bucket] = []
         for (producer, unit), pieces in groups.items():
-            pieces = [seg for piece in pieces for seg in _rows(piece, cap)]
+            pieces = [
+                seg for piece in pieces for seg in _rows(piece, cap, self.backend_label)
+            ]
             for chunk in _cut(pieces, cap):
                 bucket = _Bucket(
                     producer=producer,
@@ -449,8 +457,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 row = piece_nbytes(((0, 1), *box[1:]), dtype)
                 if row > limit:
                     raise RuntimeError(
-                        f"Sharded RDT: one row of {name!r} (box {box}) is "
-                        f"{row} B, over buffer_bytes={limit}; raise buffer_bytes"
+                        f"{self.backend_label}: one row of {name!r} (box {box}) "
+                        f"is {row} B, over buffer_bytes={limit}; raise buffer_bytes"
                     )
                 cap = max(cap, row)
         return cap
@@ -499,7 +507,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         validate_int("sync_idx", update_info.sync_idx, minimum=0)
         if not self._planned or not direct_reload_active(self.model):
             raise RuntimeError(
-                "Sharded RDT: no load plan; call start_weight_update() first."
+                f"{self.backend_label}: no load plan; call start_weight_update() first."
             )
         api, sync_idx = self._api, update_info.sync_idx
         for bucket in self._buckets:  # a failed sync may have left some partial
@@ -561,8 +569,9 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         for name in self._written:  # for direct reload's completeness check
             mark_loaded(self.model, name)
         logger.info(
-            "Sharded RDT sync %d: %d pulls, %.1f MiB, %d fallbacks, in %.2f s "
+            "%s sync %d: %d pulls, %.1f MiB, %d fallbacks, in %.2f s "
             "(waiting %.2f s, fetching %.2f s, applying %.2f s)",
+            self.backend_label,
             sync_idx,
             len(self._buckets),
             sum(b.nbytes for b in self._buckets) / (1 << 20),
@@ -628,11 +637,11 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         self._router = None
 
 
-def _metas(init_info: Any) -> list[ParamMeta]:
+def _metas(init_info: Any, label: str) -> list[ParamMeta]:
     names, dtypes, shapes = init_info.names, init_info.dtype_names, init_info.shapes
     if not len(names) == len(dtypes) == len(shapes):
         raise ValueError(
-            f"Sharded RDT init info: {len(names)} names, {len(dtypes)} dtypes, "
+            f"{label} init info: {len(names)} names, {len(dtypes)} dtypes, "
             f"{len(shapes)} shapes"
         )
     metas = []
@@ -661,7 +670,9 @@ def _by_destination(piece: _Piece, storages: dict[int, int]) -> tuple[int, int, 
     return (1, 0, 0)
 
 
-def _rows(piece: _Piece, cap: int) -> list[_Piece]:
+def _rows(
+    piece: _Piece, cap: int, label: str = "Sharded weight transfer"
+) -> list[_Piece]:
     """A piece over `cap` cut along dim 0 into segments of whole rows that
     fit `cap`, each a view on both sides.
 
@@ -680,7 +691,7 @@ def _rows(piece: _Piece, cap: int) -> list[_Piece]:
         if isinstance(dest, torch.Tensor) and tuple(dest.shape) != shape:
             if not dest.is_contiguous():
                 raise RuntimeError(
-                    f"Sharded RDT: {name!r} (box {box}) is over the {cap} B "
+                    f"{label}: {name!r} (box {box}) is over the {cap} B "
                     "bucket cap and its destination is not laid out by rows "
                     "of it; raise buffer_bytes"
                 )
@@ -710,7 +721,7 @@ def _cut(pieces: list[_Piece], budget: int) -> list[list[_Piece]]:
 def _component_unit_rank(
     metas: list[ParamMeta],
     units: dict[str, int],
-    router: RdtRouter,
+    router: ShardedRouter,
     components: list[int],
 ) -> dict[int, dict[int, int]]:
     """Per coupling component, each unit's index in its ranks' gather order,
