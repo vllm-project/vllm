@@ -10,17 +10,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.platforms import current_platform
-from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    SlidingWindowManager,
-)
-from vllm.v1.kv_cache_layout import KVCacheLayout
-from vllm.v1.request import RequestStatus
-from vllm.v1.worker.utils import allocate_kv_cache
 
 from tests.v1.kv_connector.umbp_test_utils import (
     _kv_cache_config,
@@ -29,6 +18,7 @@ from tests.v1.kv_connector.umbp_test_utils import (
     install_memory_runtime,
     make_kv_caches,
     mori_has_umbp,
+    new_kv_cache_group,
 )
 from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
@@ -36,6 +26,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_scheduler,
     create_vllm_config,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
     UMBPStoreConnector,
 )
@@ -66,12 +57,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.embedded import (
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
 )
+from vllm.platforms import current_platform
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
+    FullAttentionSpec,
     KVCacheConfig,
-    KVCacheGroup,
     KVCacheTensor,
+    SlidingWindowSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.request import RequestStatus
+from vllm.v1.worker.utils import allocate_kv_cache
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -163,14 +159,19 @@ def test_every_kv_cache_layout_restores_blocks_exactly(
 ):
     """Restoring a stored block equals copying each layer's block, whatever the
     layout interleaves with it (LHBNC and BHLNC split pages per head)."""
-    spec = AttentionSpec(
+    spec = FullAttentionSpec(
         block_size=16, num_kv_heads=2, head_size=16, dtype=torch.float16
     )
-    full = FullAttentionManager.layer_config(spec)
-    window = SlidingWindowManager.layer_config(spec, sliding_window=32)
+    window = SlidingWindowSpec(
+        block_size=spec.block_size,
+        num_kv_heads=spec.num_kv_heads,
+        head_size=spec.head_size,
+        dtype=spec.dtype,
+        sliding_window=32,
+    )
     groups = [
-        KVCacheGroup.from_layers({"a0": full, "a1": full}),
-        KVCacheGroup.from_layers({"s0": window, "s1": window}),
+        new_kv_cache_group(["a0", "a1"], spec),
+        new_kv_cache_group(["s0", "s1"], window),
     ]
     planner_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -228,7 +229,7 @@ def test_every_kv_cache_layout_restores_blocks_exactly(
         raw = torch.empty(0, dtype=torch.int8).set_(
             next(iter(kv_caches.values())).untyped_storage()
         )
-        set_random_seed(0)
+        torch.manual_seed(0)
         raw.copy_(torch.randint(-128, 128, raw.shape, dtype=torch.int8))
         before = raw.clone()
         for cache in kv_caches.values():
@@ -787,16 +788,23 @@ def _run_to_completion(scheduler, worker) -> dict[str, int]:
 
 
 def _attention_and_sliding_window_config() -> KVCacheConfig:
-    spec = AttentionSpec(
+    spec = FullAttentionSpec(
         block_size=16, num_kv_heads=2, head_size=8, dtype=torch.float16
     )
     groups = [
-        KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(spec)}),
-        KVCacheGroup.from_layers(
-            {"window": SlidingWindowManager.layer_config(spec, sliding_window=64)}
+        new_kv_cache_group(["full"], spec),
+        new_kv_cache_group(
+            ["window"],
+            SlidingWindowSpec(
+                block_size=spec.block_size,
+                num_kv_heads=spec.num_kv_heads,
+                head_size=spec.head_size,
+                dtype=spec.dtype,
+                sliding_window=64,
+            ),
         ),
     ]
-    page_bytes = groups[0].page_size_bytes
+    page_bytes = groups[0].kv_cache_spec.page_size_bytes
     return KVCacheConfig(
         num_blocks=16,
         kv_cache_groups=groups,

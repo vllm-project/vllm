@@ -8,24 +8,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 from transformers import PreTrainedConfig
-from vllm.config import KVTransferConfig
-from vllm.config.kv_events import KVEventsConfig
-from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.platforms import current_platform
-from vllm.utils.hashing import sha256
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
-    get_request_block_hasher,
-    init_none_hash,
-)
-from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.request import Request
-from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from tests.v1.kv_connector.umbp_test_utils import (
     MemoryRuntime,
@@ -44,9 +26,14 @@ from tests.v1.kv_connector.umbp_test_utils import (
     make_kv_caches,
     make_request,
     make_scheduler_output,
+    new_kv_cache_group,
 )
-from tests.v1.kv_connector.unit.utils import create_vllm_config, set_mtp_config
+from tests.v1.kv_connector.unit.utils import create_vllm_config
 from vllm import SamplingParams
+from vllm.config import KVTransferConfig, SpeculativeConfig
+from vllm.config.kv_events import KVEventsConfig
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
     UMBPStoreConnector,
 )
@@ -81,13 +68,26 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
 )
+from vllm.platforms import current_platform
+from vllm.utils.hashing import sha256
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import (
+    generate_scheduler_kv_cache_config,
+    get_request_block_hasher,
+    init_none_hash,
+)
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
+    FullAttentionSpec,
     KVCacheConfig,
-    KVCacheGroup,
     KVCacheTensor,
     KVQuantMode,
+    UniformTypeKVCacheSpecs,
 )
+from vllm.v1.request import Request
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -96,7 +96,7 @@ pytestmark = pytest.mark.skipif(
     reason="UMBP is only available on ROCm with the mori package installed",
 )
 
-_LAYER1_SPEC = AttentionSpec(
+_LAYER1_SPEC = FullAttentionSpec(
     block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
 )
 _LAYER2_SPEC = replace(_LAYER1_SPEC, num_kv_heads=2)
@@ -107,10 +107,13 @@ _LAYER2_SPEC = replace(_LAYER1_SPEC, num_kv_heads=2)
     [(True, False), (False, False), (True, True)],
     ids=["computed", "pending-load", "preempted"],
 )
-def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
-    """The last sample makes a hash reusable; a pending load supplies no KV."""
+def test_legacy_hash_finish_does_not_queue_lookahead_save(scheduled_compute, preempted):
+    """Connector legacy hashes need no extra save after the final sample."""
     config = create_vllm_config(kv_connector="UMBPStoreConnector", kv_role="kv_both")
-    set_mtp_config(config)
+    config.speculative_config = SpeculativeConfig(
+        model="ngram", num_speculative_tokens=1
+    )
+    assert config.num_hash_lookahead_tokens == 0
     config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
     kv_config = _kv_cache_config()
     kv_config.hash_block_size = 16
@@ -130,13 +133,15 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
         list(range(32)),
         SamplingParams(max_tokens=1),
         None,
-        block_hasher=get_request_block_hasher(16, sha256, 1),
+        block_hasher=get_request_block_hasher(
+            16, sha256, config.num_hash_lookahead_tokens
+        ),
     )
     scheduler.update_state_after_alloc(request, KVCacheBlocks((blocks,)), 0)
     if scheduled_compute:
         output = SchedulerOutput.make_empty()
         output.scheduled_new_reqs = [
-            NewRequestData.from_request(request, block_ids, request.prefill_token_ids)
+            NewRequestData.from_request(request, block_ids, request.prompt_token_ids)
         ]
         output.num_scheduled_tokens = {"r": 32}
         output.total_num_scheduled_tokens = 32
@@ -145,27 +150,29 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
         output = SchedulerOutput.make_empty()
         output.preempted_req_ids = {"r"}
         scheduler.build_connector_meta(output)
-    # The sampled token completes the second block's hash.
+    # The final sample must not add a speculative-tail save for legacy hashes.
+    retained_before_finish = [block.ref_cnt for block in blocks]
     request.num_computed_tokens = 32
     request.append_output_token_ids(32)
     scheduler.request_finished(request, block_ids)
     output = SchedulerOutput.make_empty()
     output.finished_req_ids = {"r"}
     plans = list(scheduler.build_connector_meta(output).iter_store_plans())
-    if scheduled_compute and not preempted:
-        assert [plan.block_hash for plan in plans] == [request.block_hashes[1]]
-        assert plans[0].token_ids == tuple(range(16, 33))
-        assert blocks[1].ref_cnt == 2
-    else:
-        assert plans == []
-        assert blocks[1].ref_cnt == 1
+    assert plans == []
+    assert [block.ref_cnt for block in blocks] == retained_before_finish
     scheduler.close()
 
 
 @pytest.mark.parametrize("disable_lookahead", [False, True])
-def test_external_hit_uses_the_same_lookahead_policy_as_core(disable_lookahead):
+def test_external_hit_uses_connector_legacy_hashes(disable_lookahead):
     config = create_vllm_config(kv_connector="UMBPStoreConnector", kv_role="kv_both")
-    set_mtp_config(config, disable_lookahead_block_hashes=disable_lookahead)
+    spec = SpeculativeConfig(model="ngram", num_speculative_tokens=1)
+    spec.method = "mtp"
+    spec.draft_model_config = config.model_config
+    spec.disable_lookahead_block_hashes = disable_lookahead
+    config.speculative_config = spec
+    # This branch disables lookahead hashes whenever a connector is configured.
+    assert config.num_hash_lookahead_tokens == 0
     kv_config = _kv_cache_config()
     kv_config.hash_block_size = 16
     # Force the hybrid coordinator path, including an explicitly marked draft group.
@@ -173,7 +180,7 @@ def test_external_hit_uses_the_same_lookahead_policy_as_core(disable_lookahead):
     kv_config.kv_cache_groups.append(
         replace(
             group,
-            kv_cache_specs={"draft": group.distinct_specs[0]},
+            layer_names=["draft"],
             is_eagle_group=True,
         )
     )
@@ -195,19 +202,19 @@ def test_external_hit_uses_the_same_lookahead_policy_as_core(disable_lookahead):
         }
     )
     scheduler = UMBPStoreConnectorScheduler(config, kv_config, runtime, codec)
-    # Drop recomputes the last block; lookahead reuses it.
+    # Both settings follow the core connector policy and drop the last block.
     assert scheduler.get_num_new_matched_tokens(stored, 0) == (
-        16 if disable_lookahead else 32,
+        16,
         True,
     )
-    # A different token after the block invalidates its lookahead hash.
+    # Legacy hashes do not depend on the token after the block.
     changed = request([*range(32), 99])
     assert scheduler.get_num_new_matched_tokens(changed, 0) == (16, True)
     scheduler.close()
 
 
 def _uniform_type_kv_cache_config(
-    layer2: AttentionSpec = _LAYER2_SPEC,
+    layer2: FullAttentionSpec = _LAYER2_SPEC,
     *,
     block_stride: int | None = None,
     num_blocks: int = 8,
@@ -232,8 +239,8 @@ def _uniform_type_kv_cache_config(
             )
         )
         offset += spec.page_size_bytes
-    group = KVCacheGroup.from_layers(
-        {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    group = new_kv_cache_group(
+        list(specs), UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=specs)
     )
     return KVCacheConfig(
         num_blocks=num_blocks,
@@ -2159,12 +2166,8 @@ def _replicated_kv_cache_config() -> KVCacheConfig:
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroup.from_layers(
-                {"mla": FullAttentionManager.layer_config(replicated)}
-            ),
-            KVCacheGroup.from_layers(
-                {"gqa": FullAttentionManager.layer_config(_LAYER2_SPEC)}
-            ),
+            new_kv_cache_group(["mla"], replicated),
+            new_kv_cache_group(["gqa"], _LAYER2_SPEC),
         ],
     )
 
