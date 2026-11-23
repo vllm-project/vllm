@@ -383,48 +383,18 @@ class EngineCoreOutputs(
     # Weight version used for this step.
     weight_version: str | None = None
 
-    # Per-output sample logprobs batched for transport (see pack_for_transport):
-    # the outputs' rows concatenated in output order, with each output's first
-    # row in cu_num_generated_tokens.
+    # The outputs' sample logprobs, gathered into one batch by the scheduler:
+    # each output's rows in output order, with its first row in
+    # cu_num_generated_tokens. unpack_logprobs() gives them back per output.
     packed_logprobs: LogprobsLists | None = None
 
     def __post_init__(self):
         if self.timestamp == 0.0:
             self.timestamp = time.monotonic()
 
-    def pack_for_transport(self) -> None:
-        """Batch the outputs' sample logprobs before serialization.
-
-        Sent per output, sample logprobs cost three small arrays per request
-        per step to encode, send and decode, which dominates the front end's
-        output handling at high concurrency. Batched, they are three arrays per
-        step. If the arrays differ in dtype or trailing shape within the
-        message, they are sent per output as before.
-
-        An output's logprobs are restored only if it has rows; the scheduler
-        never emits empty ones.
-        """
-        lps = [o.new_logprobs for o in self.outputs if o.new_logprobs is not None]
-        if len(lps) < 2 or not all(
-            a.dtype == b.dtype and a.shape[1:] == b.shape[1:]
-            for p in lps
-            for a, b in zip(p[:3], lps[0][:3])
-        ):
-            return
-        starts = []
-        num_rows = 0
-        for o in self.outputs:
-            starts.append(num_rows)
-            if o.new_logprobs is not None:
-                num_rows += len(o.new_logprobs.logprobs)
-                o.new_logprobs = None
-        self.packed_logprobs = LogprobsLists(  # type: ignore[misc]
-            *(np.concatenate([p[i] for p in lps]) for i in range(3)),
-            cu_num_generated_tokens=starts,
-        )
-
-    def unpack_after_transport(self) -> None:
-        """Give each output its rows of the batched logprobs back, as views."""
+    def unpack_logprobs(self) -> None:
+        """Give each output with rows in `packed_logprobs` its rows back as
+        `new_logprobs`, as views."""
         packed = self.packed_logprobs
         if packed is None:
             return

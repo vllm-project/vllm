@@ -61,6 +61,31 @@ class LogprobsLists(NamedTuple):
             None,
         )
 
+    def gather_requests(
+        self, requests: list[tuple[int, int, int]], num_outputs: int
+    ) -> "LogprobsLists":
+        """Gather `requests`, `(output_idx, req_idx, num_positions)` in output
+        order, into one batch for `num_outputs` outputs, with each output's
+        first row in `cu_num_generated_tokens`; unlisted outputs get no rows."""
+        cu = self.cu_num_generated_tokens
+        rows: list[int] = []
+        starts: list[int] = []
+        for output_idx, req_idx, num_positions in requests:
+            starts.extend([len(rows)] * (output_idx + 1 - len(starts)))
+            start = req_idx if cu is None else cu[req_idx]
+            if num_positions == 1:
+                rows.append(start)
+            else:
+                rows.extend(range(start, start + num_positions))
+        starts.extend([len(rows)] * (num_outputs - len(starts)))
+        idx = np.array(rows, dtype=np.intp)
+        return LogprobsLists(
+            self.logprob_token_ids[idx],
+            self.logprobs[idx],
+            self.sampled_token_ranks[idx],
+            starts,
+        )
+
 
 class SamplingMaskLists(NamedTuple):
     """CSR sampling masks; a request slice may contain multiple positions."""

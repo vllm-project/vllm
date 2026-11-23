@@ -455,8 +455,9 @@ multipart_logprobs = engine_outputs_wire(
 
 
 def packed_logprobs_outputs_wire():
-    # EngineCoreOutputs.pack_for_transport: the outputs' sample logprobs rows
-    # concatenated, with each output's first row as cu_num_generated_tokens.
+    # EngineCoreOutputs.packed_logprobs: the outputs' sample logprobs rows
+    # gathered by the scheduler, with each output's first row as
+    # cu_num_generated_tokens.
     return [
         0,
         [engine_output_wire(f"req-{i}") for i in range(1, 4)],

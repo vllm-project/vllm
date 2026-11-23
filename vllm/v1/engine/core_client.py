@@ -433,7 +433,9 @@ class InprocClient(EngineCoreClient):
         self.engine_core.post_step(model_executed=model_executed)
         # Read by LLMEngine.step() to keep the DP ranks' collectives aligned.
         self.last_step_model_executed = model_executed
-        return outputs and outputs.get(0) or EngineCoreOutputs()
+        client_outputs = outputs and outputs.get(0) or EngineCoreOutputs()
+        client_outputs.unpack_logprobs()
+        return client_outputs
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.engine_core.get_supported_tasks()
@@ -1045,7 +1047,7 @@ class SyncMPClient(MPClient):
                     frames = out_socket.recv_multipart(copy=False)
                     resources.validate_alive(frames)
                     outputs: EngineCoreOutputs = decoder.decode(frames)
-                    outputs.unpack_after_transport()
+                    outputs.unpack_logprobs()
                     if outputs.utility_output:
                         _process_utility_output(outputs.utility_output, utility_results)
                     else:
@@ -1260,7 +1262,7 @@ class AsyncMPClient(MPClient):
                     frames = await output_socket.recv_multipart(copy=False)
                     resources.validate_alive(frames)
                     outputs: EngineCoreOutputs = decoder.decode(frames)
-                    outputs.unpack_after_transport()
+                    outputs.unpack_logprobs()
                     if outputs.utility_output:
                         if (
                             outputs.utility_output.call_id == EEP_NOTIFICATION_CALL_ID

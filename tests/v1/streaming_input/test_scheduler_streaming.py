@@ -137,7 +137,9 @@ class TestStreamingScheduler(unittest.TestCase):
                     pooler_output=[],
                 )
                 outputs = scheduler.update_from_output(scheduled, runner_output)
-                [output] = outputs[session.client_index].outputs
+                client_outputs = outputs[session.client_index]
+                client_outputs.unpack_logprobs()
+                [output] = client_outputs.outputs
 
                 if not continuation_queued:
                     assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
