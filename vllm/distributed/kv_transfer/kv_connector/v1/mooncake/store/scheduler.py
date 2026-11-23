@@ -199,8 +199,7 @@ class MooncakeStoreScheduler:
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
-        # A failed load can rewind a request to token zero. Bypass lookups
-        # until local allocation succeeds so stale metadata cannot cause a livelock.
+        # Bypass stale hits for the request lifetime, including preemption.
         self._load_failure_bypass_req_ids: set[str] = set()
         self._request_trackers: dict[str, RequestTracker] = {}  # scheduled new requests
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
@@ -290,7 +289,6 @@ class MooncakeStoreScheduler:
 
         self._unfinished_requests[request.request_id] = (request, local_block_ids)
         self._unfinished_request_ids.add(request.request_id)
-        self._load_failure_bypass_req_ids.discard(request.request_id)
 
         if request.request_id not in self.load_specs:
             return
@@ -740,8 +738,11 @@ class MooncakeStoreScheduler:
             )
 
     def on_load_failure(self, request_ids: set[str]) -> None:
-        """Skip external lookups until requests are allocated for recompute."""
+        """Keep failed requests local through allocation and later preemption."""
         self._load_failure_bypass_req_ids.update(request_ids)
+        for request_id in request_ids:
+            self.load_specs.pop(request_id, None)
+            self.client.discard(request_id)
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Drop the block references of store jobs every rank has finished."""
