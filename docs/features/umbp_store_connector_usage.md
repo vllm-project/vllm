@@ -112,6 +112,11 @@ share objects. Different layouts use different keys. Use `key_namespace` to
 separate weight versions that share a model path. There is no per-engine quota; engines can evict each
 other's objects.
 
+Mixed-connector engines must use the same canonical-KV classification when
+sharing a pool. If an older version stored mixed-connector objects without this
+classification, clear that pool or use a fresh `key_namespace` before sharing
+it with updated engines. Old objects cannot be classified retroactively.
+
 | Event | Behavior |
 | --- | --- |
 | Server not reachable at engine startup | Engine startup fails. |
