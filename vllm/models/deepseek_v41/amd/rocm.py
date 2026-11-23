@@ -615,7 +615,7 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
     """The indexer on aiter's paged MXFP4 cache: its K store and Q quant write
     in the order aiter's MQA-logits kernel reads, and its layers score with it.
     `_produce_k` and `forward_q` mirror `DeepseekV4Indexer`'s except for
-    those two calls, and the Q quant can also compute the head weights."""
+    those two calls."""
 
     mqa_cls = RocmSparseMQAIndexer
     attn_cls = RocmSparseAttnIndexer
@@ -1005,10 +1005,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
         Each fork/join is a HIP event pair per side stream on ROCm, so the
         base three-fork pipeline is expensive there; the compressor chain and
-        the indexer weights projection (unless the Q quant computes the
-        weights) run fully in parallel with the default chain. The indexer K
-        write and q-side stay serial after the join: `wk` consumes the aux-0
-        latent and the q-side's wq_b consumes the default-stream qr.
+        the indexer weights projection run fully in parallel with the default
+        chain. The indexer K write and q-side stay serial after the join:
+        `wk` consumes the aux-0 latent and the q-side's wq_b consumes the
+        default-stream qr.
         """
         attn_metadata = get_forward_context().attn_metadata
         compressor = self.compressor
