@@ -106,9 +106,16 @@ class TieringMetricsTracker:
                     lookup_duration,
                     start_time,
                 )
-        elif result is LookupResult.RETRY and state.observed_lookups is not None:
-            observed = state.observed_lookups.setdefault(tier_label, {})
-            observed.setdefault(key, time.monotonic() - lookup_duration)
+        elif state.observed_lookups is not None:
+            # Unresolved lookup (RETRY or HIT_PENDING).
+            self._stats.increase_counter(
+                TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
+                lookup_duration,
+                labelvalues=tier_label,
+            )
+            if result is LookupResult.RETRY:
+                observed = state.observed_lookups.setdefault(tier_label, {})
+                observed.setdefault(key, time.monotonic() - lookup_duration)
 
     def on_job_registered(self, job_metadata: _JobMetadataLike) -> None:
         transfer_job = job_metadata.transfer_job
@@ -339,10 +346,6 @@ class TieringMetricsTracker:
         self._stats.increase_counter(
             TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
             lookup_duration,
-            labelvalues=tier_label,
-        )
-        self._stats.increase_counter(
-            TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
             labelvalues=tier_label,
         )
         if async_start_time is not None:

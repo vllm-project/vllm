@@ -61,15 +61,18 @@ def test_tiering_metrics_tracker_records_lookup_sync_time():
         primary_chunk_size=16,
     )
     tracker.on_new_request(_CTX)
-    label = tracker.primary_tier_label
-    for key, duration in zip(to_keys([1, 2]), (0.25, 0.5)):
-        tracker.on_lookup(_CTX, key, label, LookupResult.MISS, duration)
+    label = tracker.tier_label(0)
+    key1, key2 = to_keys([1, 2])
+    tracker.on_lookup(_CTX, key1, label, LookupResult.MISS, 0.25)
+    tracker.on_lookup(_CTX, key2, label, LookupResult.RETRY, 0.125)
+    tracker.on_lookup(_CTX, key2, label, LookupResult.MISS, 0.5)
 
     stats = tracker.take_stats()
     assert stats is not None
     values = stats.data["data"]
-    assert values[TieringOffloadingMetrics.LOOKUP_SYNC_TIME][label] == 0.75
-    assert values[TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED][label] == 2
+    # Unresolved lookups add to the sync time but not to the queries.
+    assert values[TieringOffloadingMetrics.LOOKUP_SYNC_TIME][label] == 0.875
+    assert values[TieringOffloadingMetrics.CHUNK_QUERIES][label] == 2
     # The deprecated histogram keeps one sample per chunk.
     assert values[TieringOffloadingMetrics.LOOKUP_SYNC_DELAY][label] == [0.25, 0.5]
 
