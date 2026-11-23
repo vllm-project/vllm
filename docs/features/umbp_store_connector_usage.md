@@ -17,6 +17,13 @@ When fine-grained hybrid prefix hits are enabled, retention follows the hash
 boundary used by the restore coordinator. A checkpoint inside a larger
 scheduler block still needs the full sliding-window pages before its tail.
 
+The automatic namespace ignores Mamba speculative-page reservations, allowing
+engines with different reservation counts to share compatible checkpoints.
+State shapes, dtypes, token boundaries, cache mode, model and draft settings,
+and parallel layout still distinguish incompatible caches. Updating from a
+version that included reservations in the namespace leaves its old entries
+unmatched; no manual namespace override is needed.
+
 ## Embedded mode
 
 Embedded mode is the default. Each vLLM worker owns a private DRAM pool in its
