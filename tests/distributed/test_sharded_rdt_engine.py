@@ -4,7 +4,6 @@
 servers through a loopback for Ray, and must equal a cold start after two
 syncs, byte for byte and address for address."""
 
-import dataclasses
 import weakref
 from types import SimpleNamespace
 
@@ -30,8 +29,9 @@ from vllm.distributed.weight_transfer.sharded_common import (
     RdtRouter,
     gather_units,
 )
-from vllm.distributed.weight_transfer.sharded_engine import _Bucket, _PullHooks
+from vllm.distributed.weight_transfer.sharded_engine import _Bucket
 from vllm.distributed.weight_transfer.sharded_rdt_engine import (
+    RDTConsumerAPI,
     ShardedRDTWeightTransferEngine,
     ShardedRDTWeightTransferInitInfo,
     ShardedRDTWeightTransferUpdateInfo,
@@ -72,20 +72,16 @@ class _Handle:
         self.server._freed_bucket(*self.key)
 
 
-class _Loopback:
-    """Ray's part of a pull, in process."""
+class _Loopback(RDTConsumerAPI):
+    """Ray's part of a pull, in process; the startup calls are RDT's own."""
 
     def __init__(self, servers, consumer_id):
+        super().__init__()
         self.servers, self.consumer_id = servers, consumer_id
         self.pulls: list[_Bucket] = []
 
-    def hooks(self) -> _PullHooks:
-        return _PullHooks(
-            issue=self.issue,
-            wait=lambda hs: list(hs),
-            get=self.get,
-            register=self.register,
-        )
+    def wait(self, handles):
+        return list(handles)
 
     def register(self, per_producer):
         for server, buckets in zip(self.servers, per_producer):
@@ -180,6 +176,7 @@ class _Fleet:
             torch.device("cpu"),
             model,
         )
+        self.engine._api = self.loopback
         self.engine.init_transfer_engine(
             ShardedRDTWeightTransferInitInfo(
                 trainer_actor_names=[f"p{p}" for p in range(num_producers)],
@@ -191,7 +188,6 @@ class _Fleet:
                 **_metas_info(shapes),
             )
         )
-        self.engine._hooks = self.loopback.hooks()
 
     def sync(self, weights, sync_idx):
         self.engine.start_weight_update()
@@ -349,16 +345,16 @@ def test_expert_tp_two_boxes_per_name(monkeypatch, tp_rank, buffer_bytes):
 
 def test_plan_failure_leaves_a_note_and_retries(monkeypatch):
     fleet = _toy_fleet(monkeypatch)
-    hooks = fleet.engine._hooks
+    register = fleet.loopback.register
 
     def boom(_):
         raise RuntimeError("producers unreachable")
 
-    fleet.engine._hooks = dataclasses.replace(hooks, register=boom)
+    fleet.loopback.register = boom
     with pytest.raises(RuntimeError, match="unreachable") as info:
         fleet.engine.start_weight_update()
     assert "mid-reload" in "".join(info.value.__notes__)
-    fleet.engine._hooks = hooks
+    fleet.loopback.register = register
     _check_equals_cold_start(fleet, _toy_model, _TOY_SHAPES)
 
 
@@ -375,7 +371,7 @@ def test_a_pull_that_misses_its_slot_fails_the_sync(monkeypatch):
     monkeypatch.setattr(ray.experimental, "set_target_for_ref", lambda ref, ts: None)
     monkeypatch.setattr(ray, "get", lambda refs: [[target.clone()] for _ in refs])
     with pytest.raises(RuntimeError, match="did not land"):
-        fleet.engine._ray_hooks().get(["ref"], [target])
+        RDTConsumerAPI.get(fleet.loopback, ["ref"], [target])
 
 
 def test_a_row_over_buffer_bytes_is_refused_at_plan_time(monkeypatch):
@@ -481,17 +477,41 @@ def test_a_failed_sync_leaves_no_partial_fallback(monkeypatch):
         get(handles, targets)
 
     fleet.loopback.get = get_then_fail
-    fleet.engine._hooks = fleet.loopback.hooks()
     with pytest.raises(RuntimeError, match="pull failed"):
         fleet.sync(_checkpoint(_TOY_SHAPES, seed=5), 5)
     with pytest.raises(RuntimeError, match="did not load"):  # a partial update
         fleet.engine.finish_weight_update()
     fleet.loopback.get = get
-    fleet.engine._hooks = fleet.loopback.hooks()
     _check_equals_cold_start(fleet, _toy_model, _TOY_SHAPES)
 
 
 # ------------------------------------------------------------ common
+
+
+@pytest.mark.parametrize(
+    "name", ["sharded_common", "sharded_engine", "sharded_trainer"]
+)
+def test_shared_files_import_no_transport(name):
+    """The shared logic serves every transport, so it imports neither Ray nor
+    NIXL nor a transport's file, at module level or inside a function."""
+    import ast
+    import importlib
+
+    module = importlib.import_module(f"vllm.distributed.weight_transfer.{name}")
+    with open(module.__file__) as f:
+        tree = ast.parse(f.read())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+    transport = {
+        m
+        for m in imported
+        if "ray" in m.split(".") or "nixl" in m or "sharded_rdt" in m
+    }
+    assert not transport
 
 
 @pytest.mark.parametrize("installed,ok", [("2.56.0", True), ("2.55.1", False)])

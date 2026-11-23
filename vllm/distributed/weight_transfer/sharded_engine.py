@@ -12,8 +12,8 @@ protocol is described in `sharded_common`.
 import itertools
 import math
 import time
+from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -131,25 +131,55 @@ class _Bucket:
                     self.typed_dsts.append(dest)
 
 
-@dataclass(slots=True)
-class _PullHooks:
-    """The transport, injected so tests can run the engine without Ray."""
+class ConsumerAPI(ABC):
+    """The transport of a worker: how it reaches the producers and how one
+    pull travels. The engine holds one and knows nothing else about it."""
 
-    # Issue a pull of `bucket` in sync `sync_idx`, to land in `target`;
-    # return its handle.
-    issue: "Callable[[_Bucket, int, torch.Tensor], Any]"
-    # Block until at least one handle is ready; return every ready one.
-    wait: "Callable[[list[Any]], list[Any]]"
-    # Fetch ready handles into their targets (the same order); raise if one
-    # did not land there.
-    get: "Callable[[list[Any], list[torch.Tensor]], None]"
-    # Send each producer (by index) this worker's buckets; wait for all.
-    register: "Callable[[list[list[WireBucket]]], None]"
+    @abstractmethod
+    def connect(self, init_info: Any, consumer_id: int) -> int:
+        """Reach every producer `init_info` names, as worker `consumer_id`;
+        return how many there are.
+
+        Raises:
+            RuntimeError: a producer cannot be found.
+            ValueError: what the transport needs is missing or too old.
+
+        """
+
+    @abstractmethod
+    def close(self) -> None:
+        """Undo `connect`: let go of the producers."""
+
+    @abstractmethod
+    def pin(self, arena: torch.Tensor) -> None:
+        """Register the receive arena with the transport."""
+
+    @abstractmethod
+    def unpin(self, arena: torch.Tensor) -> None:
+        """Drop the registration `pin` took."""
+
+    @abstractmethod
+    def register(self, per_producer: list[list[WireBucket]]) -> None:
+        """Send each producer (by index) this worker's buckets; wait for all."""
+
+    @abstractmethod
+    def issue(self, bucket: _Bucket, sync_idx: int, target: torch.Tensor) -> Any:
+        """Issue a pull of `bucket` in sync `sync_idx`, to land in `target`;
+        return its handle."""
+
+    @abstractmethod
+    def wait(self, handles: list[Any]) -> list[Any]:
+        """Block until at least one handle is ready; return every ready one."""
+
+    @abstractmethod
+    def get(self, handles: list[Any], targets: list[torch.Tensor]) -> None:
+        """Fetch ready handles into their targets (the same order); raise if
+        one did not land there."""
 
 
 class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
     """Pull-based backend that moves only the boxes each worker's load plan
-    needs, over the transport a subclass supplies. Requires direct reload
+    needs, over the transport it is given (`api`). Requires direct reload
     (`VLLM_RELOAD_MODE` auto or direct).
 
     Every inference deployment must call `start_weight_update` before any
@@ -166,16 +196,18 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         vllm_config: "VllmConfig",
         device: torch.device,
         model: torch.nn.Module,
+        *,
+        api: ConsumerAPI,
     ) -> None:
         super().__init__(config, vllm_config, device, model)
+        self._api = api
         self._metas: list[ParamMeta] | None = None
         self._units: dict[str, int] = {}
         self._router: RdtRouter | None = None
         self._consumer_id = 0
         self._buffer_bytes = DEFAULT_BUFFER_BYTES
         self._num_buffers = DEFAULT_NUM_BUFFERS
-        self._producers: list[Any] = []
-        self._hooks: _PullHooks | None = None
+        self._num_producers = 0
         # Built at the first start_weight_update after an init.
         self._planned = False
         self._buckets: list[_Bucket] = []
@@ -185,34 +217,6 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         # dropped.
         self._arena: torch.Tensor | None = None
         self._slot_bytes = 0
-
-    # ---------------- the transport, supplied by a subclass ----------------
-
-    def _check_transport(self) -> None:
-        """Raise if what the transport needs is missing."""
-        raise NotImplementedError
-
-    def _num_producers(self, init_info: Any) -> int:
-        """Trainer ranks named by `init_info`."""
-        raise NotImplementedError
-
-    def _connect(self, init_info: Any) -> list[Any]:
-        """One handle per producer, by trainer rank."""
-        raise NotImplementedError
-
-    def _pull_hooks(self) -> _PullHooks:
-        """The four calls of a pull, bound to this worker's producers."""
-        raise NotImplementedError
-
-    def _pin(self, arena: torch.Tensor) -> None:
-        """Register the receive arena with the transport."""
-        raise NotImplementedError
-
-    def _unpin(self, arena: torch.Tensor) -> None:
-        """Drop the registration `_pin` took."""
-        raise NotImplementedError
-
-    # ---------------- shared logic ----------------
 
     def init_transfer_engine(self, init_info: Any) -> None:
         """Check the configuration and bind the producers. Touches no model
@@ -236,7 +240,6 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             raise RuntimeError(
                 f"The 'sharded_rdt' weight transfer backend cannot plan this model: {e}"
             ) from e
-        self._check_transport()
         metas = _metas(init_info)
         num_consumers = init_info.num_consumers or (
             self.parallel_config.world_size_across_dp
@@ -255,15 +258,6 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 f"{len(init_info.name_owner_class)} owner classes for "
                 f"{len(metas)} names"
             )
-        router = RdtRouter(
-            self._num_producers(init_info),
-            num_consumers,
-            init_info.owner_sets or None,
-            init_info.name_owner_class or None,
-            [m.name for m in metas],
-            workers_per_replica=per_replica,
-        )
-        router.validate()
         # distinct per worker of the fleet: deployment, DP index, rank in TP*PP
         pc = self.parallel_config
         local = pc.data_parallel_index * pc.world_size + pc.rank
@@ -279,7 +273,16 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 f"{num_consumers} workers, {per_replica} per deployment; check "
                 "num_consumers, workers_per_replica and replica_rank"
             )
-        producers = self._connect(init_info)
+        num_producers = self._api.connect(init_info, consumer_id)
+        router = RdtRouter(
+            num_producers,
+            num_consumers,
+            init_info.owner_sets or None,
+            init_info.name_owner_class or None,
+            [m.name for m in metas],
+            workers_per_replica=per_replica,
+        )
+        router.validate()
 
         self._drop_plan()
         self._metas = metas
@@ -292,13 +295,12 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         self._consumer_id = consumer_id
         self._buffer_bytes = init_info.buffer_bytes
         self._num_buffers = init_info.num_buffers
-        self._producers = producers
-        self._hooks = self._pull_hooks()
+        self._num_producers = num_producers
         logger.info(
             "Sharded RDT engine: consumer %d of %d, %d producers, %d names",
             self._consumer_id,
             num_consumers,
-            len(producers),
+            num_producers,
             len(metas),
         )
 
@@ -457,11 +459,10 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         """Tell every producer, including those this worker pulls nothing
         from, which buckets it will pull: a producer releases a unit only
         once every live worker has registered."""
-        assert self._hooks is not None
-        per_producer: list[list[WireBucket]] = [[] for _ in self._producers]
+        per_producer: list[list[WireBucket]] = [[] for _ in range(self._num_producers)]
         for b in buckets:
             per_producer[b.producer].append(b.wire())
-        self._hooks.register(per_producer)
+        self._api.register(per_producer)
 
     def _pin_arena(self, buckets: list[_Bucket]) -> None:
         """Allocate and register the receive arena: per pull in flight, one
@@ -474,7 +475,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         arena = torch.empty(
             self._num_buffers * slot, dtype=torch.uint8, device=self.device
         )
-        self._pin(arena)
+        self._api.pin(arena)
         self._arena = arena
         for b in buckets:
             b.targets = [
@@ -496,15 +497,11 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         )
 
         validate_int("sync_idx", update_info.sync_idx, minimum=0)
-        if (
-            not self._planned
-            or self._hooks is None
-            or not direct_reload_active(self.model)
-        ):
+        if not self._planned or not direct_reload_active(self.model):
             raise RuntimeError(
                 "Sharded RDT: no load plan; call start_weight_update() first."
             )
-        hooks, sync_idx = self._hooks, update_info.sync_idx
+        api, sync_idx = self._api, update_info.sync_idx
         for bucket in self._buckets:  # a failed sync may have left some partial
             for _, staging, _ in bucket.staged:
                 staging.landed, staging.tensor = 0, None
@@ -523,7 +520,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 if bucket is None:
                     return
                 slot = free.pop()
-                handle = hooks.issue(bucket, sync_idx, bucket.targets[slot])
+                handle = api.issue(bucket, sync_idx, bucket.targets[slot])
                 inflight[handle] = (bucket, slot)
 
         # seconds spent waiting for producers, fetching, and applying
@@ -538,7 +535,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                     pending[slot] = False
             t0 = time.perf_counter()
             landed = [inflight.pop(handle) for handle in ready]
-            hooks.get(ready, [bucket.targets[slot] for bucket, slot in landed])
+            api.get(ready, [bucket.targets[slot] for bucket, slot in landed])
             t1 = time.perf_counter()
             # drop the handles (frees the producers' blocks) and issue the next
             # pulls before copying out
@@ -558,7 +555,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         refill()
         while inflight:
             t0 = time.perf_counter()
-            ready = hooks.wait(list(inflight))
+            ready = api.wait(list(inflight))
             spent[0] += time.perf_counter() - t0
             land(ready)
         for name in self._written:  # for direct reload's completeness check
@@ -620,14 +617,14 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         self._planned = False
         self._buckets, self._written = [], []
         if self._arena is not None:
-            self._unpin(self._arena)
+            self._api.unpin(self._arena)
             self._arena = None
 
     def shutdown(self) -> None:
         self._drop_plan()
+        self._api.close()
         self._metas = None
-        self._producers = []
-        self._hooks = None
+        self._num_producers = 0
         self._router = None
 
 

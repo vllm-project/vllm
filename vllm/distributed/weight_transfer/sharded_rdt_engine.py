@@ -22,9 +22,9 @@ from vllm.distributed.weight_transfer.sharded_common import (
     WireBucket,
 )
 from vllm.distributed.weight_transfer.sharded_engine import (
+    ConsumerAPI,
     ShardedWeightTransferEngine,
     _Bucket,
-    _PullHooks,
 )
 
 if TYPE_CHECKING:
@@ -132,6 +132,75 @@ class ShardedRDTWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     sync it names."""
 
 
+class RDTConsumerAPI(ConsumerAPI):
+    """A worker's pulls as Ray actor calls that land, over NIXL, in a slot of
+    its receive arena."""
+
+    def __init__(self) -> None:
+        self._consumer_id = 0
+        self._producers: list[Any] = []
+
+    def connect(self, init_info: Any, consumer_id: int) -> int:
+        check_ray_rdt_version()
+        self._producers = _resolve_producers(init_info)
+        self._consumer_id = consumer_id
+        return len(self._producers)
+
+    def close(self) -> None:
+        """Drop the producers' actor handles."""
+        self._producers = []
+
+    def pin(self, arena: torch.Tensor) -> None:
+        register_nixl_memory(arena)
+
+    def unpin(self, arena: torch.Tensor) -> None:
+        deregister_nixl_memory(arena)
+
+    def register(self, per_producer: list[list[WireBucket]]) -> None:
+        import ray
+
+        ray.get(
+            [
+                actor.register_consumer.remote(self._consumer_id, buckets)
+                for actor, buckets in zip(self._producers, per_producer)
+            ]
+        )
+
+    def issue(self, bucket: _Bucket, sync_idx: int, target: torch.Tensor) -> Any:
+        from ray.experimental import set_target_for_ref
+
+        ref = self._producers[bucket.producer].bucket.remote(
+            self._consumer_id, bucket.seq, sync_idx
+        )
+        # A slice of the pinned arena, so Ray registers nothing per pull.
+        # Ray limitation: it holds a target only weakly; the plan keeps
+        # every target alive.
+        set_target_for_ref(ref, [target])
+        return ref
+
+    def wait(self, handles: list[Any]) -> list[Any]:
+        import ray
+
+        # a pull lands in its slot only in `get`
+        ready, rest = ray.wait(handles, num_returns=1, fetch_local=False)
+        if rest:
+            ready += ray.wait(
+                rest, num_returns=len(rest), timeout=0, fetch_local=False
+            )[0]
+        return ready
+
+    def get(self, handles: list[Any], targets: list[torch.Tensor]) -> None:
+        import ray
+
+        for tensors, target in zip(ray.get(handles), targets, strict=True):
+            # Ray limitation: it receives into a buffer of its own,
+            # silently, when it cannot use the target.
+            if len(tensors) != 1 or tensors[0].data_ptr() != target.data_ptr():
+                raise RuntimeError(
+                    "Sharded RDT: a pull did not land in its receive slot"
+                )
+
+
 class ShardedRDTWeightTransferEngine(
     ShardedWeightTransferEngine[
         ShardedRDTWeightTransferInitInfo,
@@ -153,7 +222,7 @@ class ShardedRDTWeightTransferEngine(
         device: torch.device,
         model: torch.nn.Module,
     ) -> None:
-        super().__init__(config, vllm_config, device, model)
+        super().__init__(config, vllm_config, device, model, api=RDTConsumerAPI())
         backend = vllm_config.parallel_config.distributed_executor_backend
         # A custom Executor subclass is a deliberate override we cannot judge.
         if isinstance(backend, str) and backend != "ray":
@@ -162,68 +231,6 @@ class ShardedRDTWeightTransferEngine(
                 f"distributed_executor_backend='ray', got {backend!r}: the "
                 "workers must be Ray actors with tensor transport."
             )
-
-    def _check_transport(self) -> None:
-        check_ray_rdt_version()
-
-    def _num_producers(self, init_info: ShardedRDTWeightTransferInitInfo) -> int:
-        return len(init_info.trainer_actor_names)
-
-    def _connect(self, init_info: ShardedRDTWeightTransferInitInfo) -> list[Any]:
-        return _resolve_producers(init_info)
-
-    def _pull_hooks(self) -> _PullHooks:
-        return self._ray_hooks()
-
-    def _pin(self, arena: torch.Tensor) -> None:
-        register_nixl_memory(arena)
-
-    def _unpin(self, arena: torch.Tensor) -> None:
-        deregister_nixl_memory(arena)
-
-    def _ray_hooks(self) -> _PullHooks:
-        import ray
-        from ray.experimental import set_target_for_ref
-
-        consumer_id, producers = self._consumer_id, self._producers
-
-        def issue(bucket: _Bucket, sync_idx: int, target: torch.Tensor) -> Any:
-            ref = producers[bucket.producer].bucket.remote(
-                consumer_id, bucket.seq, sync_idx
-            )
-            # A slice of the pinned arena, so Ray registers nothing per pull.
-            # Ray limitation: it holds a target only weakly; the plan keeps
-            # every target alive.
-            set_target_for_ref(ref, [target])
-            return ref
-
-        def wait(refs: list[Any]) -> list[Any]:
-            # a pull lands in its slot only in `get`
-            ready, rest = ray.wait(refs, num_returns=1, fetch_local=False)
-            if rest:
-                ready += ray.wait(
-                    rest, num_returns=len(rest), timeout=0, fetch_local=False
-                )[0]
-            return ready
-
-        def get(refs: list[Any], targets: list[torch.Tensor]) -> None:
-            for tensors, target in zip(ray.get(refs), targets, strict=True):
-                # Ray limitation: it receives into a buffer of its own,
-                # silently, when it cannot use the target.
-                if len(tensors) != 1 or tensors[0].data_ptr() != target.data_ptr():
-                    raise RuntimeError(
-                        "Sharded RDT: a pull did not land in its receive slot"
-                    )
-
-        def register(per_producer: list[list[WireBucket]]) -> None:
-            ray.get(
-                [
-                    actor.register_consumer.remote(consumer_id, buckets)
-                    for actor, buckets in zip(producers, per_producer)
-                ]
-            )
-
-        return _PullHooks(issue=issue, wait=wait, get=get, register=register)
 
 
 def _resolve_producers(init_info: ShardedRDTWeightTransferInitInfo) -> list[Any]:
