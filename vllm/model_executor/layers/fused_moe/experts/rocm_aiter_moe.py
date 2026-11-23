@@ -280,6 +280,7 @@ _AITER_ACTIVATION_NAMES = {
     MoEActivation.SWIGLUOAI: "swiglu",
     MoEActivation.SWIGLUOAI_UNINTERLEAVE: "swiglu",
     MoEActivation.SITU: "situ",
+    MoEActivation.SWIGLUSTEP: "swiglustep",
 }
 
 
@@ -709,6 +710,19 @@ class AiterFp8BlockExperts(AiterExperts):
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_128x128
     _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        if activation == MoEActivation.SWIGLUSTEP:
+            # AITER ships SwigluStep rows for gfx942 FP8 block scales only, and
+            # only in builds that define ActivationType.SwigluStep.
+            from vllm.platforms.rocm import on_gfx942
+
+            return (
+                on_gfx942()
+                and rocm_aiter_ops.get_aiter_activation_type("swiglustep") is not None
+            )
+        return AiterExperts._supports_activation(activation)
 
     @staticmethod
     def _supports_quant_scheme(

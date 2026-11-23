@@ -313,6 +313,7 @@ class Step5MoE(nn.Module):
             renormalize=config.norm_expert_weight,
             quant_config=vllm_config.quant_config,
             activation="swiglustep" if limit else "silu",
+            swiglu_limit=limit,
             prefix=f"{prefix}.experts",
             scoring_func=config.moe_router_activation,
             e_score_correction_bias=self.router_bias,
