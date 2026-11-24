@@ -338,6 +338,7 @@ class SecondaryTierManager(ABC):
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
     # None when the tier emits no events, also for an instance without __init__.
     events: list[OffloadingEvent] | None = None
+    locality: Locality | None = None
 
     def __init__(
         self,

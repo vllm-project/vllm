@@ -530,6 +530,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             if dest is not None and dest.kv_request_id and not self._init_failed:
                 self._skipped_prefill_ids.add(dest.kv_request_id)
             return context
+        may_load_async = False
         if source is not None:
             session = self._get_or_create_session(source.peer_id)
             self._fetching[req_context.req_id] = _FetchingRequest(
@@ -537,10 +538,18 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             )
             if session is None:
                 self._failed_req_ids.add(req_context.req_id)
+            else:
+                may_load_async = True
         dest = _parse_dest(req_context.kv_transfer_params)
         if dest is not None and dest.kv_request_id:
-            return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
-        return SecondaryTierRequestContext(receives_stores=dest is not None)
+            return SecondaryTierRequestContext(
+                policy=OffloadPolicy.REQUEST_LEVEL,
+                may_load_async=may_load_async,
+            )
+        return SecondaryTierRequestContext(
+            may_load_async=may_load_async,
+            receives_stores=dest is not None,
+        )
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
