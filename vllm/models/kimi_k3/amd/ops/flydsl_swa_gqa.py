@@ -198,7 +198,7 @@ def _swa_gqa_combine(
     qsl_ptr,
     sl_ptr,
     vsc_ptr,
-    stride_ot,
+    stride_out_token,
     stride_oh,
     n_split,
     max_rows,
@@ -248,7 +248,7 @@ def _swa_gqa_combine(
     if HAS_VSC:
         scale = scale * tl.load(vsc_ptr)
     tl.store(
-        out_ptr + (q_start + row) * stride_ot + h * stride_oh + d,
+        out_ptr + (q_start + row) * stride_out_token + h * stride_oh + d,
         (acc * scale).to(out_ptr.dtype.element_ty),
     )
 

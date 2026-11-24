@@ -230,7 +230,7 @@ def test_cuda_graph_padded_requests(dtype, bs, ctxs, qlens):
     run_sl.copy_(sl)
     out.zero_()
     graph.replay()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     ref = _reference(q, kv, bt, sl, qsl, kf, vf)
     torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=0)
 
@@ -321,10 +321,15 @@ def test_impl_matches_triton_attn(cache_dtype, ctxs, rows, monkeypatch):
     tri = TritonAttentionImpl(**_impl_args(cache_dtype))
     calls = []
     real_fwd = flydsl_swa_gqa_attn.flydsl_swa_gqa_fwd
+
+    def tracked_fwd(*args):
+        calls.append(1)
+        return real_fwd(*args)
+
     monkeypatch.setattr(
         flydsl_swa_gqa_attn,
         "flydsl_swa_gqa_fwd",
-        lambda *a: calls.append(1) or real_fwd(*a),
+        tracked_fwd,
     )
 
     dtype = FP8 if cache_dtype == "fp8" else torch.bfloat16

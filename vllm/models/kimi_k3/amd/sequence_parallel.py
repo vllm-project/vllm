@@ -451,6 +451,7 @@ def _layer(
         prefix_sum = None
     attn = layer.self_attn
     in_proj = _input_proj(attn) if not isinstance(x, QuantizedActivation) else None
+    override_in: contextlib.AbstractContextManager
     if in_proj is not None:
         x_all, evs = sp.ag_async(x, "x")
         override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))

@@ -562,7 +562,11 @@ class KimiMoE(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
-        if self._akr_state is not None and akr_moe.eligible(self, hidden_states):
+        if (
+            not self._front_pair_enabled
+            and self._akr_state is not None
+            and akr_moe.eligible(self, hidden_states)
+        ):
             return akr_moe.forward(self, hidden_states).view(num_tokens, hidden_size)
         if self._front_pair_enabled:
             router_logits, routed_input = torch.ops.vllm.k3_moe_front_pair(

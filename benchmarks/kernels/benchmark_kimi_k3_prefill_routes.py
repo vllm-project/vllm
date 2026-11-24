@@ -7,14 +7,17 @@ prefill routes, stock vs integrated.
   KDA: KimiK3DeltaAttention._forward (conv + gates + chunk_kda + o_norm) with
   VLLM_KIMI_AKR_KDA_PREFILL 0 / 1 INDEXER: one DCP-rank tile loop (score + top-k +
   epilogue) with the aiter path vs score_rows / topk_rows
-usage: python bench_prefill_routes.py kda|indexer"""
+usage: python benchmarks/kernels/benchmark_kimi_k3_prefill_routes.py kda|indexer"""
 
 import os
 import sys
+from pathlib import Path
 
 import torch
 
-sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2] / "tests/models/kimi_k3/amd_prefill")
+)
 dev = "cuda"
 flush = torch.empty(1 << 30, dtype=torch.uint8, device=dev)
 

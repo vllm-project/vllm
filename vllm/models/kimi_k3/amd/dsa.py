@@ -377,7 +377,7 @@ def _fp4_indexer(
     # keys, reset the top-k rows and quantized the query (MXFP4, with its FP32
     # head weights times weight_scale) for one tile of every decode row.
     prepped = q_payload is not None
-    if prepped:
+    if q_payload is not None:
         assert q_scales is not None and q_weights is not None
         # pure decode, every key and decode row the caller's; padding rows
         # past them still get the reset
@@ -935,8 +935,8 @@ def _ms_active(layer: "KimiK3DSAMultiStreamMLAWrapper") -> bool:
     md = ctx.attn_metadata
     if not isinstance(md, dict):
         return False
-    im = md.get(ind.k_cache.prefix)
-    mm = md.get(layer.mla_attn.layer_name)
+    im = cast(DeepseekV32IndexerMetadata | None, md.get(ind.k_cache.prefix))
+    mm = cast(Any, md.get(layer.mla_attn.layer_name))
     if im is None or mm is None:
         return False
     if im.num_prefills or not im.num_decodes:
@@ -1028,10 +1028,20 @@ def _ms_prologue(
         st.ev_q.record()  # q_c and the key are ready for the aux stream
         st.ev_q_done = True
         return q_c, kv_c, idx_w
-    q_c = layer.q_a_layernorm(qkv[:, : layer.q_lora_rank])
-    kv_c = layer.kv_a_layernorm(
-        qkv[:, layer.q_lora_rank : layer.q_lora_rank + layer.kv_lora_rank]
-    )
+    q_c = qkv[:, : layer.q_lora_rank]
+    kv_c = qkv[:, layer.q_lora_rank : layer.q_lora_rank + layer.kv_lora_rank]
+    if layer.fuse_qkv_rmsnorm:
+        q_c, kv_c = torch.ops.vllm.mla_bounded_q_kv_rmsnorm(
+            q_c,
+            kv_c,
+            layer.q_a_layernorm.weight.data,
+            layer.kv_a_layernorm.weight.data,
+            layer.q_a_layernorm.variance_epsilon,
+            layer.fuse_qkv_rmsnorm_max_tokens,
+        )
+    else:
+        q_c = layer.q_a_layernorm(q_c)
+        kv_c = layer.kv_a_layernorm(kv_c)
     return (
         q_c,
         kv_c,
@@ -1318,6 +1328,7 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
     """
 
     # Set for this wrapper (asserted in __init__ / by the DSA model).
+    fused_qkv_a_proj: Any
     q_lora_rank: int
     indexer: Any
     q_a_layernorm: Any
@@ -1406,7 +1417,6 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
             if self.dcp_q_replicate:
                 heads *= self.q_b_proj.group_size
             q = self.q_b_proj(q_c)[0].view(-1, heads, self.qk_head_dim)
-            q_dcp_replicated = None
             if self.dcp_q_replicate:
                 # Preserve the local output/gate contract while letting decode
                 # consume group-wide Q without a query all-gather.
@@ -1701,7 +1711,7 @@ class KimiK3DSAAttention(nn.Module):
         )
         if isinstance(self.mla_attn, KimiK3DSAMultiStreamMLAWrapper):
             # The sparse MLA backend takes the aux-stream merge from here.
-            self.mla_attn.mla_attn.impl._dsa_ms_state = self.mla_attn.ms_state
+            self.mla_attn.mla_attn.impl._dsa_ms_state = self.mla_attn.ms_state  # type: ignore[attr-defined]
         # The sparse MLA backend's amd_kernels hooks (score gather + merge, decode
         # kernel) for this layer only; each falls back to the stock ops on its own.
         self.mla_attn.mla_attn.impl._akr_dsa = akr_dsa  # type: ignore[attr-defined]

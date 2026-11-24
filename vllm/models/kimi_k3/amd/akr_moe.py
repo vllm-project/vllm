@@ -100,6 +100,8 @@ def static_unsupported_reason(moe, config) -> str | None:
     """Config-level reasons (known at construction) this layer cannot run the chain: the
     routing / activation semantics the kernels implement, and an experts shape the entry
     covers."""
+    if moe.experts.moe_config.ep_size != 1:
+        return "needs tensor-parallel experts, not expert parallelism"
     if moe.routed_scaling_factor != 1.0 or not config.moe_renormalize:
         return "needs renormalised top-k with scale 1.0"
     if config.moe_router_activation_func != "sigmoid":

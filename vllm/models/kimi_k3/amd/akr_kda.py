@@ -28,6 +28,8 @@ def _lib():
 
 def layer_unsupported_reason(layer) -> str | None:
     """None when this KDA layer can run the kernel (static properties), else why not."""
+    if getattr(layer, "use_recoverssm", False):
+        return "RecoverSSM needs verify records and an explicit state commit"
     lib = _lib()
     if not lib.available():
         return "needs gfx950 with FlyDSL"

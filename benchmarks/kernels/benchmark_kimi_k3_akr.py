@@ -10,7 +10,7 @@ graph replay over rotating weight sets > LLC, min of 15 replays, us per layer):
         vs  router(+aux) + down_quant + experts (reduce=True), and with the 16-slot
         sum left to the latent kernel (reduce=False + a separate sum kernel stand-in)
 
-    HIP_VISIBLE_DEVICES=0 python tests/models/kimi_k3/akr/bench_akr_single.py [kda,moe]
+    HIP_VISIBLE_DEVICES=0 python benchmarks/kernels/benchmark_kimi_k3_akr.py [kda,moe]
 """
 
 import os

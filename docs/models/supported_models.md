@@ -5,6 +5,9 @@ vLLM supports [generative](./generative_models.md) and [pooling](./pooling_model
 For each task, we list the model architectures that have been implemented in vLLM.
 Alongside each architecture, we include some popular models that use it.
 
+For Kimi-K3.1-Pro on MI355X, see the optional
+[AMD kernel routes](hardware_supported_models/amd_kimi_k3.md).
+
 ## Model Implementation
 
 ### vLLM

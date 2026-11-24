@@ -89,6 +89,8 @@ def _check_q_replication(rank, model_path, port, dcp):
                         layer.mla_attn.dcp_q_replicate,
                     )
                     assert layer.mla_attn.dcp_q_replicate == (dcp > 1)
+                    if dcp > 1:
+                        assert not getattr(layer.mla_attn, "akr_qg", False)
 
                     reference = ColumnParallelLinear(256, 96 * 192, bias=False)
                     weights = torch.zeros(96 * 192, 256, dtype=torch.bfloat16)

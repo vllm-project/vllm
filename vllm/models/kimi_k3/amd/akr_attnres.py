@@ -31,6 +31,8 @@ logger = init_logger(__name__)
 
 def unsupported_reason(vllm_config) -> str | None:
     pc = vllm_config.parallel_config
+    if pc.enable_expert_parallel:
+        return "expert-parallel outputs do not follow the TP-partial contract"
     if pc.pipeline_parallel_size != 1 or pc.data_parallel_size != 1:
         return "needs PP 1 and DP 1 (the final reduce runs in the next layer's norm)"
     hf = vllm_config.model_config.hf_text_config

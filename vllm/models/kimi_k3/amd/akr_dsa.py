@@ -519,6 +519,8 @@ def prologue_static_ok(w) -> bool:
 def qgather_static_ok(w) -> bool:
     if not on("QGATHER"):
         return False
+    if getattr(w, "dcp_q_replicate", False):
+        return not _fallback("QGATHER", "DCP query projection is replicated")
     why = _eligible_deployment()
     if why is None:
         if qgather_comm() is None:
