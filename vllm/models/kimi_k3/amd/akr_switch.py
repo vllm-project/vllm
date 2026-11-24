@@ -15,6 +15,8 @@ from vllm.models.kimi_k3.amd import akr_config
 SWITCHES: dict[str, str] = {
     # attention/kda_common.kda_decode_fb_gate_spec (f_b + spec decode)
     "KDA_DECODE": "kda",
+    # Post-convolution RecoverSSM verification with compact commit records.
+    "RECOVERSSM_VERIFY": "kda",
     "ROUTER": "moe",  # moe/latent_moe_common.router_sigmoid_bias_topk (+ aux sort)
     # moe/latent_moe_common.mxfp4_moe_experts (own routed experts chain)
     "EXPERTS": "moe",
@@ -32,7 +34,7 @@ SWITCHES: dict[str, str] = {
     # gemm/bf16_skinny_* (TODO: no final version on the branch yet)
     "SKINNY_GEMM": "gemm",
 }
-DEFAULT_OFF = frozenset({"K1", "K2", "SKINNY_GEMM"})
+DEFAULT_OFF = frozenset({"K1", "K2", "SKINNY_GEMM", "RECOVERSSM_VERIFY"})
 _OFF = ("0", "false", "off", "no", "none")
 
 

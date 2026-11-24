@@ -110,6 +110,60 @@ def run(
     return True
 
 
+def setup_recoverssm() -> bool:
+    if not akr_switch.on("RECOVERSSM_VERIFY"):
+        return False
+    lib = _lib()
+    return all(
+        callable(getattr(lib, name, None))
+        for name in ("kda_verify_rmsnorm", "kda_verify_rmsnorm_unsupported_reason")
+    )
+
+
+def try_recoverssm_verify(
+    qkv,
+    gate,
+    beta,
+    out_gate,
+    a_log,
+    bias,
+    state,
+    offsets,
+    slots,
+    weight,
+    records,
+    out,
+    lower_bound,
+    eps,
+) -> bool:
+    """Write the normalized output and the records consumed by sampling commit."""
+    lib = _lib()
+    args = (
+        qkv,
+        gate,
+        beta,
+        out_gate,
+        a_log,
+        bias,
+        state,
+        offsets,
+        slots,
+        weight,
+        records.correction,
+        records.key_gate,
+        out,
+        lower_bound,
+        eps,
+    )
+    if akr_config.call_unsupported(
+        "kda", lib.kda_verify_rmsnorm_unsupported_reason(*args)
+    ):
+        return False
+    lib.kda_verify_rmsnorm(*args)
+    logger.info_once("amd_kernels kda: RecoverSSM verify and gated RMSNorm enabled")
+    return True
+
+
 def warm_up(layer, tokens_per_seq: int) -> None:
     """Compile the kernel variants a spec decode step of `tokens_per_seq` rows per
     request can take (uniform / ragged) and launch each once on a padding sequence

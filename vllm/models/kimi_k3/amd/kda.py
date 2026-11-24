@@ -249,6 +249,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
         self.recoverssm_backend = "triton"
         self.recoverssm_records = None
+        self._akr_recoverssm = self.use_recoverssm and akr_kda.setup_recoverssm()
         if self.use_recoverssm:
             from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
 
@@ -260,7 +261,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 vllm_config.model_config.dtype,
                 self.conv1d.weight.device,
             )
-            logger.info_once("ROCm K3 uses Triton RecoverSSM verify and commit.")
+            logger.info_once("ROCm K3 uses Triton RecoverSSM commit.")
         # AITER's Gluon kernels currently require FP32 recurrent states.
         self.use_aiter_decode = (
             not self.use_recoverssm
@@ -687,6 +688,28 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 validate_data=False,
                 out=spec_conv_out,
             )
+            if (
+                self._akr_recoverssm
+                and m.num_prefills == 0
+                and m.num_decodes == 0
+                and akr_kda.try_recoverssm_verify(
+                    qkv=mixed_qkv_spec,
+                    gate=g1_spec[0],
+                    beta=beta_spec[0],
+                    out_gate=g2[:num_actual_tokens],
+                    a_log=self.A_log,
+                    bias=self.dt_bias,
+                    state=recurrent_state,
+                    offsets=spec_query_start_loc[: m.num_spec_decodes + 1],
+                    slots=spec_conv_indices,
+                    weight=self.o_norm.weight,
+                    records=self.recoverssm_records,
+                    out=core_attn_out[0, :num_actual_tokens],
+                    lower_bound=self.gate_lower_bound,
+                    eps=self.o_norm.eps,
+                )
+            ):
+                return
             q_spec, k_spec, v_spec = (
                 rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
                 for x in mixed_qkv_spec.split(self.local_projection_size, dim=-1)
