@@ -591,9 +591,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # FULL CUDA graph decode steps of indexer layers reorder their front
         # end around the indexer.
         self.reorder_front_end = (
-            not self.use_pcp
-            and not vllm_config.parallel_config.use_ubatching
-            and vllm_config.speculative_config is None
+            not self.use_pcp and not vllm_config.parallel_config.use_ubatching
         )
         # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
         # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins

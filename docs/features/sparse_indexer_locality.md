@@ -73,7 +73,7 @@ fallback is logged once as a warning.
 
 The indexer overlap needs no flag: decode steps captured as FULL CUDA graphs
 overlap the indexer with independent work of the same layer wherever its
-conditions hold. With the die split:
+conditions hold, also with speculative decoding. With the die split:
 
 - Kimi K3.1: the indexer's per-domain scans and top-ks run on the domains'
   streams, beside the layer's other work; sparse attention waits for the merged
