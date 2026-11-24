@@ -87,6 +87,11 @@ from vllm.models.kimi_k3.amd import (
 from vllm.models.kimi_k3.amd.dsa import KimiK3DSAAttention
 from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.amd.latent_moe_runner import ROCmLatentMoERunner
+from vllm.models.kimi_k3.amd.mega_moe import (
+    K3MegaMoERoutedExperts,
+    use_k3_mega_moe,
+    validate_k3_mega_moe,
+)
 from vllm.models.kimi_k3.amd.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
 from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMixin
@@ -501,6 +506,12 @@ class KimiMoE(nn.Module):
             self.routed_expert_up_proj = None
             self.routed_output_transform = None
 
+        # --moe-backend aiter_mega_moe (P/D prefill node): EP over the TP
+        # group through AITER MegaMoEV2 for the routed experts only.
+        routed_experts_cls = None
+        if self.use_latent_moe and use_k3_mega_moe():
+            validate_k3_mega_moe(get_current_vllm_config())
+            routed_experts_cls = K3MegaMoERoutedExperts
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             num_experts=num_experts,
@@ -522,6 +533,7 @@ class KimiMoE(nn.Module):
             routed_input_transform=self.routed_expert_down_proj,
             routed_output_transform=self.routed_output_transform,
             runner_cls=ROCmLatentMoERunner if self.use_latent_moe else None,
+            routed_experts_cls=routed_experts_cls,
         )
         # amd_kernels moe/gemm routes (akr_moe): the decode chain of this layer
         self._akr_moe = self.use_latent_moe and akr_moe.setup(self, config)
@@ -1531,6 +1543,11 @@ class KimiLinearForCausalLM(
                 module.process_weights_after_loading()
             elif isinstance(module, KimiMoE):
                 module.prepare_front_pair()
+                # No-op unless VLLM_ROCM_K31_LATENT_UP_PROJ_DP or
+                # VLLM_ROCM_K31_SHARED_EXPERT_DP is set on a MegaMoE prefill
+                # node. Collective: every rank runs the modules in the same
+                # order.
+                sequence_parallel.prepare_mega_local(module)
         # amd_kernels: kdamoe layer routes, then the non-layer routes (both are TP
         # collectives: same order on every rank)
         self._akr_setup()
