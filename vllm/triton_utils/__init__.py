@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
 from typing import TYPE_CHECKING
+
+from packaging.version import Version
 
 import vllm.envs as envs
 from vllm.triton_utils.importing import (
@@ -40,6 +43,13 @@ if envs.VLLM_TRITON_FORCE_FIRST_CONFIG:
 
     _install_force_first_config()
 
+
+@functools.cache
+def triton_version_at_least(version: str) -> bool:
+    """Whether Triton is at least `version`."""
+    return Version(triton.__version__) >= Version(version)
+
+
 LOG2E = 1.4426950408889634
 LOGE2 = 0.6931471805599453
 
@@ -55,4 +65,5 @@ __all__ = [
     "aggregate",
     "tensor_descriptor_compatible",
     "use_tensor_descriptor",
+    "triton_version_at_least",
 ]
