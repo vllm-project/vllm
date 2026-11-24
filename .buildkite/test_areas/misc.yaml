@@ -246,6 +246,9 @@ steps:
   - vllm/v1/kv_cache_interface.py
   - tests/v1/kv_connector/unit/test_umbp_
   - tests/v1/kv_connector/umbp_test_utils.py
+  - tests/v1/kv_connector/unit/utils.py
+  - tests/v1/kv_connector/conftest.py
+  - docker/Dockerfile.rocm_base
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s -rs v1/kv_connector/unit/test_umbp_*.py
@@ -276,6 +279,47 @@ steps:
     v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py::test_receiver_abort_holds_blocks_until_sender_terminal
     'v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py::test_read_matches_direct_serve[kimi_linear-ROCM_AITER_MLA-P_FULL_AND_PIECEWISE-D_FULL_AND_PIECEWISE-READ]'
     'v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py::test_corrupted_prefill_state_is_detected_read[kimi_linear]'
+
+- label: ":amd: (MI355 DPX) UMBP Connector Integration"
+  key: amd-umbp-connector-integration-mi355
+  dind: false
+  device: mi355_dpx
+  num_devices: 1
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/distributed/kv_transfer/kv_connector/v1/umbp/
+  - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+  - tests/v1/kv_connector/umbp_integration/
+  - tests/v1/kv_connector/umbp_test_utils.py
+  - tests/v1/kv_connector/conftest.py
+  - tests/v1/kv_connector/rocm_pd_accuracy_utils.py
+  - docker/Dockerfile.rocm_base
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s -rs v1/kv_connector/umbp_integration
+
+- label: ":amd: (MI355) UMBP Standalone Integration"
+  key: amd-umbp-standalone-integration-mi355
+  dind: false
+  device: mi355_2
+  num_devices: 2
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/distributed/kv_transfer/kv_connector/v1/umbp/
+  - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+  - tests/v1/kv_connector/umbp_integration/test_mori_standalone_gpu.py
+  - tests/v1/kv_connector/umbp_test_utils.py
+  - tests/v1/kv_connector/conftest.py
+  - docker/Dockerfile.rocm_base
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s -rs v1/kv_connector/umbp_integration/test_mori_standalone_gpu.py
 
 # Single-node MoRIIO P/D on dummy weights, WRITE and READ mode: prefill and
 # decode on separate GPUs over xGMI, compared exactly against a direct serve.
