@@ -72,6 +72,34 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
         "vllm.v1.attention.backends.rocm_aiter_fa_dspark."
         "AiterFlashAttentionDSparkBackend"
     )
+    # DFlash draft beside an UltraQuant target. Opt-in through
+    # speculative_config.attention_backend only.
+    # AITER draft FA that also accepts UltraQuant's LBNHC layout.
+    ROCM_AITER_FA_UQ_COMPAT = (
+        "vllm.v1.attention.backends.rocm_aiter_fa_uq_compat."
+        "AiterFlashAttentionUQCompatBackend"
+    )
+    # Dense (lcm-padded 784) draft pages for a higher UltraQuant pool utilization.
+    ROCM_AITER_FA_UQ_DENSE = (
+        "vllm.v1.attention.backends.rocm_aiter_fa_uq_dense."
+        "AiterFlashAttentionUQDenseBackend"
+    )
+    # DFlash SWA window page table, so the draft does not read null blocks.
+    ROCM_AITER_FA_DFLASH_SWA = (
+        "vllm.v1.attention.backends.rocm_aiter_fa_dflash_swa."
+        "AiterFlashAttentionDFlashSwaBackend"
+    )
+    # Triton draft with a capped page so an UltraQuant target keeps its dense
+    # 64-token split.
+    TRITON_ATTN_UQ_COMPAT = (
+        "vllm.v1.attention.backends.triton_attn_uq_compat."
+        "TritonAttentionUQCompatBackend"
+    )
+    # TRITON_ATTN_UQ_COMPAT with a dense draft page (manager-block divisor), so a
+    # full-attention draft does not pad the UltraQuant pool 3x.
+    TRITON_ATTN_UQ_DENSE = (
+        "vllm.v1.attention.backends.triton_attn_uq_dense.TritonAttentionUQDenseBackend"
+    )
     ROCM_AITER_MLA_SPARSE = (
         "vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse.ROCMAiterMLASparseBackend"
     )
@@ -180,6 +208,12 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
         "vllm.v1.attention.backends.rocm_octave_attn.RocmOctaveAttentionBackend"
     )
     ULTRAQUANT = "vllm.v1.attention.backends.ultraquant_attn.UltraQuantAttentionBackend"
+    # UltraQuant target for DFlash/DSpark hybrid KV. Kernel blocks are 64 only, so a
+    # hybrid manager page splits at 64 instead of 16. ULTRAQUANT is unchanged.
+    ULTRAQUANT_SPEC_COMPAT = (
+        "vllm.v1.attention.backends.ultraquant_spec_compat_attn."
+        "UltraQuantSpecCompatAttentionBackend"
+    )
     # Placeholder for third-party/custom backends - must be registered before use
     # set to None to avoid alias with other backend, whose value is an empty string
     CUSTOM = None
