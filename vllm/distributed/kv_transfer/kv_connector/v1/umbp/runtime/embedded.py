@@ -20,6 +20,7 @@ import msgspec
 import numpy as np
 import regex as re
 import torch
+
 from vllm.logger import init_logger
 
 from ..data import (
@@ -158,6 +159,11 @@ class _MoriLookupServer:
                             break
                         request += chunk
                     payload = msgspec.json.decode(request)
+                    if isinstance(payload, dict) and payload.get("op") == "touch":
+                        touch = getattr(self.client, "batch_touch", None)
+                        count = touch(payload["keys"]) if callable(touch) else 0
+                        connection.sendall(msgspec.json.encode(count) + b"\n")
+                        continue
                     if isinstance(payload, dict) and payload.get("op") == "clear":
                         connection.sendall(
                             msgspec.json.encode(bool(self.client.clear())) + b"\n"
@@ -263,6 +269,21 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
             except (OSError, ValueError):
                 continue
         return self._lookup_result(keys, result, unavailable)
+
+    def touch(self, keys: Sequence[str]) -> None:
+        by_path: dict[str, list[str]] = {}
+        for key in keys:
+            rank = _rank_namespace_from_key_prefix(key.rpartition(":")[0] + ":")
+            paths = (
+                (self._paths[rank],) if rank in self._paths else self._paths.values()
+            )
+            for path in paths:
+                by_path.setdefault(path, []).append(key)
+        for path, batch in by_path.items():
+            try:
+                self._request(path, {"op": "touch", "keys": batch})
+            except (OSError, ValueError):
+                logger.debug("UMBP recency hint unavailable at %s", path)
 
     def _lookup_result(
         self,
@@ -495,6 +516,10 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
 
     def batch_exists(self, keys: Sequence[str]) -> Sequence[bool]:
         return [bool(value) for value in self.client.batch_exists(keys)]
+
+    def batch_touch(self, keys: Sequence[str]) -> int:
+        touch = getattr(self.client, "batch_touch", None)
+        return int(touch(keys)) if callable(touch) else 0
 
     def clear(self) -> bool:
         return bool(self.client.clear())

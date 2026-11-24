@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockIdentityCodec,
+    RankTopology,
     UMBPConnectorMetadata,
     UMBPNamespace,
 )
@@ -396,5 +397,296 @@ def test_real_scheduler_admits_observed_umbp_prefix(enabled, tmp_path, monkeypat
             RequestStatus.WAITING_FOR_REMOTE_KVS if enabled else RequestStatus.WAITING
         )
         assert hot.num_computed_tokens == (480 if enabled else 0)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("tp_size", [1, 8])
+def test_gpu_hit_recency_selects_only_used_checkpoint(hybrid, tp_size):
+    from vllm.v1.core.block_pool import BlockPool
+
+    config = _make_vllm_config()
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="UMBPStoreConnector", kv_role="kv_both"
+    )
+    codec = BlockIdentityCodec(UMBPNamespace("recency"))
+    topology = RankTopology(tp_size=tp_size)
+    store = UMBPStoreConnectorScheduler(
+        config,
+        _hybrid_kv_cache_config() if hybrid else _kv_cache_config(),
+        _SchedulerHandle({}),
+        codec,
+        topology,
+    )
+    pool = BlockPool(32, True, 16, False)
+    store.bind_gpu_block_pool(pool)
+    request = make_request(num_blocks=4)
+    for group in range(2 if hybrid else 1):
+        blocks = pool.get_new_blocks(4)
+        pool.cache_full_blocks(request, blocks, 0, 4, 16, group)
+    try:
+        expected = set(codec.keys_for_topology(request.block_hashes[0], topology, (0,)))
+        expected.update(
+            codec.keys_for_topology(request.block_hashes[1], topology, (0,))
+        )
+        if hybrid:
+            expected.update(
+                codec.keys_for_topology(request.block_hashes[1], topology, (1,))
+            )
+        # Earlier Mamba states and later GPU-resident prefixes were not used.
+        assert set(store._gpu_hit_keys(request, 32)) == expected
+        assert store._gpu_hit_keys(request, 0) == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_gpu_hit_recency_is_admission_only_and_has_bounded_backlog(enabled):
+    from dataclasses import replace
+
+    from tests.v1.simple_kv_offload.test_scheduler import make_scheduler_output
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+
+    started = threading.Event()
+    release = threading.Event()
+    touched = []
+
+    class Handle(_SchedulerHandle):
+        def touch(self, keys):
+            touched.append(tuple(keys))
+            started.set()
+            assert release.wait(timeout=10)
+
+    config = _make_vllm_config()
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="UMBPStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"enable_lookup": enabled},
+    )
+    handle = Handle({})
+    codec = BlockIdentityCodec(UMBPNamespace("admitted-recency"))
+    store = UMBPStoreConnectorScheduler(config, _kv_cache_config(), handle, codec)
+    pool = BlockPool(32, True, 16, False)
+    store.bind_gpu_block_pool(pool)
+    request = make_request(num_blocks=2)
+    blocks = pool.get_new_blocks(3)
+    pool.cache_full_blocks(request, blocks, 0, 2, 16, 0)
+    try:
+        store.estimate_num_new_matched_tokens(request, 0)
+        store.get_num_new_matched_tokens(request, 32)
+        assert touched == []
+        store.update_state_after_alloc(request, KVCacheBlocks((blocks,)), 0)
+        assert touched == []
+        output = make_scheduler_output(
+            {request.request_id: 1},
+            new_reqs={request.request_id: ([b.block_id for b in blocks],)},
+        )
+        output = replace(
+            output,
+            scheduled_new_reqs=[
+                replace(output.scheduled_new_reqs[0], num_computed_tokens=32)
+            ],
+        )
+        store.build_connector_meta(output)
+        if enabled:
+            assert started.wait(timeout=10)
+            # A slow pool cannot accumulate more hint tasks on later steps.
+            store.build_connector_meta(output)
+        release.set()
+        store.close()
+        expected = [tuple(codec.key(h, 0) for h in request.block_hashes[:2])]
+        assert touched == (expected if enabled else [])
+    finally:
+        release.set()
+        store.close()
+
+
+def test_embedded_recency_bridge_uses_native_touch_without_lookup(tmp_path):
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.embedded import (
+        _lookup_socket_path,
+        _MoriLookupServer,
+        _MoriSchedulerHandle,
+    )
+
+    class Client:
+        def __init__(self):
+            self.touched = []
+
+        def batch_touch(self, keys):
+            self.touched.extend(keys)
+            return len(keys)
+
+        def batch_exists(self, keys):
+            raise AssertionError("recency must not turn into lookup")
+
+    client = Client()
+    topology = RankTopology()
+    server = _MoriLookupServer(
+        _lookup_socket_path("touch", topology.local_namespace, str(tmp_path)), client
+    )
+    handle = _MoriSchedulerHandle("touch", topology, str(tmp_path))
+    key = BlockIdentityCodec(UMBPNamespace("touch")).key(b"prefix", 0)
+    server.start()
+    try:
+        handle.touch([key])
+        assert client.touched == [key]
+    finally:
+        handle.close()
+        server.close()
+
+
+def test_gpu_hit_recency_uses_partial_hybrid_sliding_window():
+    import torch
+
+    from tests.v1.kv_connector.umbp_test_utils import new_kv_cache_group
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+    from vllm.v1.request import Request
+
+    config = _make_vllm_config()
+    config.cache_config.prefix_match_unit = 4
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="UMBPStoreConnector", kv_role="kv_both"
+    )
+    kv = _hybrid_kv_cache_config()
+    kv.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            SlidingWindowSpec(
+                block_size=16,
+                num_kv_heads=2,
+                head_size=8,
+                dtype=torch.float16,
+                sliding_window=20,
+            ),
+            is_eagle_group=True,
+        )
+    )
+    codec = BlockIdentityCodec(UMBPNamespace("partial-recency"))
+    store = UMBPStoreConnectorScheduler(config, kv, _SchedulerHandle({}), codec)
+    pool = BlockPool(32, True, 4, False)
+    store.bind_gpu_block_pool(pool)
+    request = Request(
+        "partial",
+        list(range(65)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    for group in range(3):
+        blocks = pool.get_new_blocks(4)
+        if group != 1:
+            pool.cache_full_blocks(request, blocks, 0, 4, 16, group)
+        for block, boundary in zip(blocks, (12, 28, 44, 60), strict=True):
+            pool.cache_partial_block(request, block, boundary, group, 16)
+    try:
+        # Full attention retains its prefix; SSM only its resume state; SWA
+        # only its window. Earlier retained SSM/SWA checkpoints stay cold.
+        expected = {
+            codec.key(request.block_hashes[end // 4 - 1], group)
+            for group, ends in ((0, (16, 32, 48, 60)), (1, (60,)), (2, (48, 60)))
+            for end in ends
+        }
+        assert set(store._gpu_hit_keys(request, 60)) == expected
+    finally:
+        store.close()
+
+
+def test_gpu_hit_recency_excludes_external_load_tokens():
+    from dataclasses import replace
+
+    from tests.v1.simple_kv_offload.test_scheduler import make_scheduler_output
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+
+    touched = []
+
+    class Handle(_SchedulerHandle):
+        def lookup(self, keys):
+            return [True] * len(keys)
+
+        def touch(self, keys):
+            touched.extend(keys)
+
+    config = _make_vllm_config()
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="UMBPStoreConnector", kv_role="kv_both"
+    )
+    codec = BlockIdentityCodec(UMBPNamespace("mixed-load-recency"))
+    store = UMBPStoreConnectorScheduler(config, _kv_cache_config(), Handle({}), codec)
+    pool = BlockPool(32, True, 16, False)
+    store.bind_gpu_block_pool(pool)
+    request = make_request(num_blocks=4)
+    blocks = pool.get_new_blocks(5)
+    pool.cache_full_blocks(request, blocks, 0, 1, 16, 0)
+    try:
+        external, _ = store.get_num_new_matched_tokens(request, 16)
+        assert external == 48
+        store.update_state_after_alloc(request, KVCacheBlocks((blocks,)), external)
+        # Restored blocks are now resident too, but the load already updates
+        # their recency. They are not GPU-hit hints for this admission.
+        pool.cache_full_blocks(request, blocks, 1, 4, 16, 0)
+        output = make_scheduler_output(
+            {request.request_id: 1},
+            new_reqs={request.request_id: ([b.block_id for b in blocks],)},
+        )
+        output = replace(
+            output,
+            scheduled_new_reqs=[
+                replace(output.scheduled_new_reqs[0], num_computed_tokens=64)
+            ],
+        )
+        store.build_connector_meta(output)
+        store.close()
+        assert touched == [codec.key(request.block_hashes[0], 0)]
+    finally:
+        store.close()
+
+
+def test_gpu_hit_recency_excludes_eagle_proof_block(tmp_path):
+    from transformers import LlamaConfig
+
+    from vllm.config import ModelConfig, SpeculativeConfig
+    from vllm.v1.core.block_pool import BlockPool
+
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    ).save_pretrained(tmp_path)
+    config = _make_vllm_config()
+    config.model_config = ModelConfig(model=str(tmp_path), dtype="float16")
+    config.speculative_config = SpeculativeConfig(
+        model=str(tmp_path),
+        method="eagle",
+        num_speculative_tokens=3,
+        target_model_config=config.model_config,
+        target_parallel_config=config.parallel_config,
+    )
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="UMBPStoreConnector", kv_role="kv_both"
+    )
+    codec = BlockIdentityCodec(UMBPNamespace("eagle-recency"))
+    store = UMBPStoreConnectorScheduler(
+        config, _kv_cache_config(), _SchedulerHandle({}), codec
+    )
+    pool = BlockPool(32, True, 16, False)
+    store.bind_gpu_block_pool(pool)
+    request = make_request(num_blocks=4)
+    blocks = pool.get_new_blocks(4)
+    pool.cache_full_blocks(request, blocks, 0, 4, 16, 0)
+    try:
+        assert store.use_eagle
+        assert set(store._gpu_hit_keys(request, 32)) == {
+            codec.key(h, 0) for h in request.block_hashes[:2]
+        }
     finally:
         store.close()

@@ -24,6 +24,15 @@ and parallel layout still distinguish incompatible caches. Updating from a
 version that included reservations in the namespace leaves its old entries
 unmatched; no manual namespace override is needed.
 
+GPU prefix hits do not read the DRAM pool. On admission, the connector sends
+asynchronous recency hints for the GPU-resident objects selected by the hybrid
+cache windows, when the runtime supports `batch_touch`. Advisory scheduling
+estimates do not send these hints. Only one hint batch can be outstanding;
+hints arriving while it is busy are dropped rather than delaying admission.
+They do not pin objects, reserve capacity or guarantee a later cache hit.
+With MORI's default local eviction policy, hints refresh local pool copies;
+they do not propagate recency to copies held only on another pool node.
+
 ## Embedded mode
 
 Embedded mode is the default. Each vLLM worker owns a private DRAM pool in its

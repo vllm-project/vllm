@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from transformers import OPTConfig
@@ -13,8 +13,10 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched import shortest_prefill_first as spf
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.core.sched.shortest_prefill_first import ShortestPrefillFirstOrder
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 
@@ -283,3 +285,94 @@ def test_full_sequence_slots_do_not_reserve_unused_tokens(admission_scheduler):
     assert scheduler.schedule().num_scheduled_tokens == {"long": 64}
     scheduler.add_request(_admission_request("short", 2, 16, 1))
     assert scheduler.schedule().num_scheduled_tokens == {"long": 64}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("load_finished", [False, True])
+def test_completed_restore_gets_admission_budget(
+    admission_scheduler, enabled, load_finished
+):
+    scheduler = admission_scheduler(enabled)
+    hot = _admission_request("restored", 5, 512, 0)
+    pool = scheduler.connector.scheduler_manager.cpu_block_pool
+    blocks = pool.get_new_blocks(30)
+    pool.cache_full_blocks(hot, blocks, 0, 30, 16, 0)
+    pool.free_blocks(blocks)
+    scheduler.add_request(hot)
+    scheduler.schedule()
+    assert hot.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert hot.num_computed_tokens == 480
+
+    scheduler.add_request(_admission_request("long", 6, 512, 1))
+    assert scheduler.schedule().num_scheduled_tokens == {"long": 64}
+    if load_finished:
+        scheduler._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving={hot.request_id})
+        )
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == (
+        {"long": 32, "restored": 32} if enabled and load_finished else {"long": 64}
+    )
+    if enabled and load_finished:
+        assert hot.status == RequestStatus.RUNNING
+        assert hot.request_id not in scheduler.finished_recving_kv_req_ids
+    else:
+        assert hot.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("case", ["preempted", "failed", "replay", "paused"])
+def test_ready_restore_finalizes_once_before_admission(admission_scheduler, case):
+    scheduler = admission_scheduler(True)
+    hot = _admission_request("restored", 5, 512, 0)
+    pool = scheduler.connector.scheduler_manager.cpu_block_pool
+    blocks = pool.get_new_blocks(30)
+    pool.cache_full_blocks(hot, blocks, 0, 30, 16, 0)
+    pool.free_blocks(blocks)
+    scheduler.add_request(hot)
+    scheduler.schedule()
+    assert hot.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.add_request(_admission_request("long", 6, 512, 1))
+    assert scheduler.schedule().num_scheduled_tokens == {"long": 64}
+    if case == "preempted":
+        hot.num_preemptions = 1
+    elif case == "failed":
+        # The invalid-block handler has discarded the entire loaded prefix.
+        hot.num_computed_tokens = 0
+        scheduler.failed_recving_kv_req_ids.add(hot.request_id)
+    elif case == "replay":
+        scheduler.prefix_replay_tokens = 16
+    else:
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(finished_recving={hot.request_id})
+    )
+    with patch.object(
+        scheduler,
+        "_update_waiting_for_remote_kv",
+        wraps=scheduler._update_waiting_for_remote_kv,
+    ) as finalize:
+        output = scheduler.schedule()
+        finalize.assert_called_once_with(hot)
+        assert hot.request_id not in scheduler.finished_recving_kv_req_ids
+        assert hot.request_id not in scheduler.failed_recving_kv_req_ids
+        if case == "failed":
+            # A retry can load the still-present CPU entry, but may not compute
+            # against the failed transfer before that retry completes.
+            assert hot.request_id not in output.num_scheduled_tokens
+            assert hot.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        elif case == "replay":
+            assert hot.replay_start == 464
+            assert output.num_scheduled_tokens == {"long": 16, "restored": 48}
+        elif case == "preempted":
+            assert hot.num_preemptions == 1
+            assert output.num_scheduled_tokens == {"long": 32, "restored": 32}
+        else:
+            assert not output.num_scheduled_tokens
+            scheduler.set_pause_state(PauseState.UNPAUSED)
+            assert scheduler.schedule().num_scheduled_tokens == {
+                "long": 32,
+                "restored": 32,
+            }
+            finalize.assert_called_once_with(hot)

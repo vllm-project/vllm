@@ -799,6 +799,13 @@ class Scheduler(SchedulerInterface):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         if self.shortest_prefill_first is not None:
+            if self.scheduler_config.cache_aware_prefill_admission:
+                # Finalize completed loads before estimating admission work;
+                # otherwise running prefills can consume their entire budget.
+                for request_id in tuple(self.finished_recving_kv_req_ids):
+                    request = self.requests[request_id]
+                    if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                        self._handle_blocked_waiting_request(request)
             assert isinstance(self.waiting, FCFSRequestQueue)
             assert isinstance(self.kv_holding_waiting, FCFSRequestQueue)
             self.shortest_prefill_first.reorder(

@@ -18,6 +18,9 @@ from ..data import (
 
 
 class UMBPSchedulerHandle(Protocol):
+    def touch(self, keys: Sequence[str]) -> None:
+        """Best-effort recency hints for objects reused without a pool read."""
+
     def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
         """Return one answer per key.
 
