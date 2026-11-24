@@ -614,16 +614,28 @@ class PrefillHold:
     def _startable_waiting(self) -> Iterator["Request"]:
         """Those of the first `_MAX_QUEUE_SCAN` waiting requests that can start
         now, in the order `schedule` admits them: `kv_holding_waiting` first,
-        then `waiting` and `async_kv_waiting` merged as `_next_waiting_queue`
-        picks."""
+        then `promoted_waiting`, `waiting`, and `async_kv_waiting` merged as
+        `_next_waiting_queue` picks."""
         sched = self._scheduler
-        merged = heapq.merge(
+        unpromoted = heapq.merge(
             sched.waiting,
             sched.async_kv_waiting,
             key=None
             if sched.policy == SchedulingPolicy.PRIORITY
             else lambda r: r.arrival_time,
         )
+        if sched.promoted_waiting:
+            merged = heapq.merge(
+                sched.promoted_waiting,
+                unpromoted,
+                key=(
+                    (lambda r: (r.status != RequestStatus.PREEMPTED, r.priority))
+                    if sched.policy == SchedulingPolicy.PRIORITY
+                    else (lambda r: r.status != RequestStatus.PREEMPTED)
+                ),
+            )
+        else:
+            merged = unpromoted
         head = itertools.islice(
             itertools.chain(sched.kv_holding_waiting, merged), _MAX_QUEUE_SCAN
         )
