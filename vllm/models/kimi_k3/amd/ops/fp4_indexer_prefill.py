@@ -47,6 +47,12 @@ def _local_key_cu(chunk, world, interleave):
     )
 
 
+def _page_table_width(pages: int) -> int:
+    # Scorer kernels are specialized per table width: bucket it.
+    # +4: the scorer prefetches page IDs one block past the last iteration.
+    return max(1024, 1 << (-(-pages // 4) * 4 + 4 - 1).bit_length())
+
+
 def _prepare_chunk(chunk, world, rank, interleave):
     from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_prefill import (
         compute_prefill_schedule,
@@ -55,9 +61,9 @@ def _prepare_chunk(chunk, world, rank, interleave):
     device = chunk.cu_seq_lens.device
     pages = triton.cdiv(chunk.total_seq_lens, 64)
     width = pages * 64
-    # The scorer prefetches page IDs one block beyond the final iteration.
+    # Entries past `pages` stay 0 and are never read as keys.
     table = torch.zeros(
-        (1, triton.cdiv(pages, 4) * 4 + 4), device=device, dtype=torch.int32
+        (1, _page_table_width(pages)), device=device, dtype=torch.int32
     )
     table[0, :pages] = torch.arange(pages, device=device, dtype=torch.int32)
     ks, ke = (
