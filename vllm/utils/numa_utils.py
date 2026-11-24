@@ -704,7 +704,7 @@ def enginecore_memory_nodes() -> list[int] | None:
     return None
 
 
-def export_enginecore_memory_nodes(parallel_config) -> None:
+def export_enginecore_memory_nodes(parallel_config: "ParallelConfig") -> None:
     """Record the EngineCore NUMA nodes for this process and the frontend
     processes it starts later (API servers rebuild their config from CLI args,
     where `numa_bind` is unresolved)."""
