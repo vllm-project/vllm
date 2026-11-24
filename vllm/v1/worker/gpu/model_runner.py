@@ -1150,6 +1150,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         capture_decoder = self.cudagraph_manager.needs_capture()
         if not capture_encoder and not capture_decoder:
+            if not profile_only:
+                _cap_allocator_headroom()
             logger.warning(
                 "Skipping encoder and decoder CUDA graph capture. To enable "
                 "encoder capture, ensure `cudagraph_mm_encoder` is enabled; "
