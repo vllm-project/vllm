@@ -24,6 +24,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
@@ -42,7 +43,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
-from .utils import create_requests, new_kv_cache_group
+from .utils import create_requests, create_scheduler, mamba_layer, new_kv_cache_group
 
 pytestmark = pytest.mark.cpu_test
 
@@ -1006,3 +1007,102 @@ def test_mamba_prefill_split_declarative_matrix(
                 < blk.block_hash_num_tokens
                 <= (slot + 1) * spec.block_size
             )
+
+
+def _aligned_scheduler(block_size=64, prefix_caching=False, **kwargs):
+    spec = MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,))
+    return create_scheduler(
+        **{"max_num_batched_tokens": 200, "max_model_len": 2048, **kwargs},
+        block_size=block_size,
+        enable_prefix_caching=prefix_caching,
+        mamba_layer_config=mamba_layer(
+            spec,
+            enable_prefix_caching=prefix_caching,
+            num_prefill_checkpoint_blocks=int(prefix_caching),
+            prefill_checkpoint_alignment=64 if prefix_caching else None,
+            prefill_chunk_alignment=64,
+        ),
+    )
+
+
+def _prefill_chunks(scheduler, *requests) -> list[list[tuple[int, int]]]:
+    """Run to the last request's first token; each request's prefill chunks."""
+    for request in requests:
+        scheduler.add_request(request)
+    chunks: dict[str, list[tuple[int, int]]] = {r.request_id: [] for r in requests}
+    for _ in range(50):
+        if all(r.num_output_tokens for r in requests):
+            return list(chunks.values())
+        out = scheduler.schedule()
+        ids = list(out.num_scheduled_tokens)
+        sampled = []
+        for req_id, num_tokens in out.num_scheduled_tokens.items():
+            request = scheduler.requests[req_id]
+            end = request.num_computed_tokens
+            if request.num_output_tokens == 0:
+                chunks[req_id].append((end - num_tokens, end))
+            sampled.append([0] if end >= request.num_tokens else [])
+        scheduler.update_from_output(
+            out, ModelRunnerOutput(req_ids=ids, sampled_token_ids=sampled)
+        )
+    pytest.fail(f"a prefill never finished: {chunks}")
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+@pytest.mark.parametrize("num_tokens", [64, 65, 129, 500])
+@pytest.mark.parametrize("num_left", [1, 50, 64, 100, 128])
+def test_prefill_chunks_end_on_the_alignment(num_tokens, num_left, prefix_caching):
+    """Whatever budget another prompt leaves, and then beside its decode."""
+    scheduler = _aligned_scheduler(prefix_caching=prefix_caching)
+    (a,) = create_requests(num_requests=1, num_tokens=200 - num_left, req_ids=["a"])
+    (b,) = create_requests(num_requests=1, num_tokens=num_tokens, req_ids=["b"])
+    _, chunks = _prefill_chunks(scheduler, a, b)
+    assert all(end % 64 == 0 for _, end in chunks[:-1]), chunks
+    start, end = chunks[-1]
+    assert end == num_tokens and end - start > 1, chunks
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "expected"),
+    [(129, [(0, 64), (64, 129)]), (130, [(128, 130)]), (200, [(128, 200)])],
+)
+def test_cache_hit_leaves_more_than_one_token(num_tokens, expected):
+    scheduler = _aligned_scheduler(prefix_caching=True)
+    cold, warm = (
+        create_requests(1, num_tokens=n, req_ids=[str(n)], block_size=64)[0]
+        for n in (150, num_tokens)
+    )
+    assert _prefill_chunks(scheduler, cold) == [[(0, 150)]]
+    assert _prefill_chunks(scheduler, warm) == [expected]
+
+
+def test_encoder_cap_keeps_the_alignment():
+    """The second image waits for the encoder budget, 100 tokens into "b"."""
+    scheduler = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf", max_num_batched_tokens=1024
+    )
+    scheduler.max_num_encoder_input_tokens = 100
+    requests = create_requests(
+        num_requests=2,
+        num_tokens=400,
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=100)],
+            [PlaceholderRange(offset=100, length=100)],
+        ],
+    )
+    _, chunks = _prefill_chunks(scheduler, *requests)
+    assert chunks == [(0, 64), (64, 400)]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"max_num_batched_tokens": 79}, "max_num_batched_tokens >= 80"),
+        ({"long_prefill_token_threshold": 64}, "long_prefill_token_threshold"),
+        ({"disable_chunked_mm_input": True}, "disable_chunked_mm_input"),
+        ({"block_size": 48, "prefix_caching": True}, "Prefix caching every 48"),
+    ],
+)
+def test_configs_that_would_stall_an_aligned_prefill_are_rejected(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        _aligned_scheduler(**kwargs)
