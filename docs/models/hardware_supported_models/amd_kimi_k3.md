@@ -121,3 +121,7 @@ An explicit KV budget retains manual control. The final allocator cap rejects
 startup if live torch allocations already exceed its allowance. Initialization
 profiling skips attention, so a high-GMU recipe also needs validation of its
 history-dependent attention workspaces and ragged long-context batches.
+
+Kimi amd_kernels prefill variants are warmed before persistent KV allocation and
+graph capture: their compilation inputs can exceed the serving batch size.
+Runtime compilation monitoring starts after the remaining startup work.

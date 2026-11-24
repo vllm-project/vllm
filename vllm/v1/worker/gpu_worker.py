@@ -641,6 +641,14 @@ class Worker(WorkerBase):
         # valid when requests arrive.
         set_torch_threads_for_runtime()
 
+        if "vllm.models.kimi_k3.amd.kda" in sys.modules:
+            # Route warmup constructs up to 8192-token scratch inputs even on
+            # decode workers. Do this before persistent KV and graph pools use
+            # the profiled memory budget.
+            from vllm.models.kimi_k3.amd import akr_prefill_warmup
+
+            akr_prefill_warmup.run(self.vllm_config)
+
     def update_config(self, overrides: dict[str, Any]) -> None:
         """Apply config overrides to the worker, its model runner and the
         shared VllmConfig."""
@@ -1122,10 +1130,9 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
 
         if "vllm.models.kimi_k3.amd.kda" in sys.modules:
-            # Kimi-K3.1 on ROCm: compile the amd_kernels prefill routes before serving
             from vllm.models.kimi_k3.amd import akr_prefill_warmup
 
-            akr_prefill_warmup.run(self.vllm_config)
+            akr_prefill_warmup.arm_compile_watch()
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
