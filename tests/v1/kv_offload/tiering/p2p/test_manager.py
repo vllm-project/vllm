@@ -168,6 +168,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._fetching = {}
     mgr._sessions = {}
     mgr._reaped_sessions = []
+    mgr._source_owners = {}
     mgr._reconnect_backoff = {}
     mgr._data_plane_faults = {}
     mgr._kv_to_session = {}
@@ -447,6 +448,46 @@ def test_primary_store_only_cascades_to_p2p_for_producers(
         assert bool(p2p._unbound_stores) is expect_p2p_store
     finally:
         tiering.shutdown()
+
+
+def test_duplicate_source_id_falls_back_without_finishing_owner(monkeypatch):
+    """A shared transfer ID must not share mutable state across requests."""
+    mgr = _make_manager()
+    peer_id = "10.0.0.1:8000"
+    session = _FakeSession(peer_id=peer_id)
+    mgr._sessions[peer_id] = session
+    monkeypatch.setattr(mgr, "_get_or_create_session", lambda _: session)
+    params = _remote_kv_source_kv_params(kv_request_id="shared")
+    owner = ReqContext(req_id="batch-0", kv_transfer_params=params)
+    duplicate = ReqContext(req_id="batch-1", kv_transfer_params=params)
+
+    mgr.on_new_request(owner)
+    mgr.on_new_request(duplicate)
+
+    assert mgr._fetching[owner.req_id].remote_load_enabled
+    assert not mgr._fetching[duplicate.req_id].remote_load_enabled
+    assert mgr.lookup(OffloadKey(b"key"), duplicate) is LookupResult.MISS
+    duplicate_job = TieringTransferJob(
+        job_id=1,
+        keys=[OffloadKey(b"key")],
+        is_promotion=True,
+        req_context=duplicate,
+        alloc_fn=lambda keys, _: (list(keys), np.array([0])),
+    )
+    mgr.submit_load(duplicate_job)
+    assert mgr._finished_jobs == [JobResult(job_id=1, success=False)]
+    assert session.requests == []
+
+    mgr.on_request_finished(duplicate)
+    assert session.finishes == []
+
+    mgr.on_request_finished(owner)
+    assert session.finishes == ["shared"]
+    assert mgr._source_owners == {}
+
+    later = ReqContext(req_id="later", kv_transfer_params=params)
+    mgr.on_new_request(later)
+    assert mgr._fetching[later.req_id].remote_load_enabled
 
 
 # ---------------------------------------------------------------------------
