@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The NIXL transport's own layer: the NIXL agent of a process, the thread
+that reads its incoming messages, and one read of a peer's memory."""
+
+import ctypes
+import json
+import multiprocessing
+import queue
+import threading
+import time
+
+import pytest
+import torch
+
+from vllm.distributed import nixl_utils
+from vllm.distributed.weight_transfer import sharded_nixl_engine
+from vllm.distributed.weight_transfer.sharded_nixl_engine import (
+    _NIXLAgent,
+    decode,
+    encode,
+)
+
+WAIT_S = 20.0
+
+
+class _Sync:
+    NIXL_THREAD_SYNC_STRICT = "strict"
+
+
+class _Config:
+    def __init__(self, backends=None, sync_mode=None):
+        self.backends, self.sync_mode = backends, sync_mode
+
+
+class _Wrapper:
+    """A stand-in for NIXL's agent, among agents of one process: a message
+    goes to the peer's list, and a read copies the bytes in the process. As
+    with NIXL, a blob names the memory pinned when it was made, and a read
+    of any other memory of that peer is refused."""
+
+    agents: dict[str, "_Wrapper"] = {}
+
+    def __init__(self, name, config):
+        self.name, self.config, self.backend = name, config, None
+        self.inbox: list[tuple[str, bytes]] = []
+        self.lock = threading.Lock()
+        self.pinned: list[torch.Tensor] = []
+        self.known: dict[str, list[list[int]]] = {}
+        self.polls = 0
+        _Wrapper.agents[name] = self
+
+    def create_backend(self, name, params):
+        self.backend = name
+
+    def get_agent_metadata(self):
+        regions = [[m.data_ptr(), m.numel()] for m in self.pinned]
+        return json.dumps([self.name, regions]).encode()
+
+    def add_remote_agent(self, blob):
+        name, regions = json.loads(blob)
+        self.known[name] = regions
+        return name.encode()  # NIXL names a loaded agent in bytes
+
+    def make_connection(self, peer):
+        assert isinstance(peer, str) and peer in _Wrapper.agents
+
+    def send_notif(self, peer, message):
+        target = _Wrapper.agents[peer]
+        with target.lock:
+            target.inbox.append((self.name, message))
+
+    def get_new_notifs(self):
+        self.polls += 1
+        with self.lock:
+            got, self.inbox = self.inbox, []
+        out: dict[str, list[bytes]] = {}
+        for sender, message in got:
+            out.setdefault(sender, []).append(message)
+        return out
+
+    def get_reg_descs(self, memory):
+        return memory
+
+    def register_memory(self, registration):
+        self.pinned.append(registration)
+
+    def deregister_memory(self, registration):
+        self.pinned = [m for m in self.pinned if m is not registration]
+
+    def get_xfer_descs(self, descs, kind):
+        return descs
+
+    def initialize_xfer(self, op, local, remote, peer, release):
+        assert op == "READ"
+        source, nbytes, _ = remote[0]
+        end = source + nbytes
+        if not any(a <= source and end <= a + n for a, n in self.known[peer]):
+            raise RuntimeError("NIXL_ERR_NOT_FOUND")
+        return {"local": local, "remote": remote, "peer": peer, "release": release}
+
+    def transfer(self, handle):
+        return "PROC"
+
+    def check_xfer_state(self, handle):
+        (address, nbytes, _), (source, _, _) = handle["local"][0], handle["remote"][0]
+        ctypes.memmove(address, source, nbytes)
+        self.send_notif(handle["peer"], handle["release"])
+        return "DONE"
+
+    def release_xfer_handle(self, handle):
+        handle["released"] = True
+
+
+@pytest.fixture
+def standin(monkeypatch):
+    _Wrapper.agents = {}
+    monkeypatch.setattr(nixl_utils, "NixlWrapper", _Wrapper, raising=False)
+    monkeypatch.setattr(nixl_utils, "nixl_agent_config", _Config, raising=False)
+    monkeypatch.setattr(nixl_utils, "nixl_thread_sync_t", _Sync, raising=False)
+    monkeypatch.setattr(nixl_utils, "check_nixl_version", lambda minimum: None)
+    made: list[_NIXLAgent] = []
+
+    def make(name, on_message=lambda *message: None):
+        made.append(_NIXLAgent(name, on_message))
+        return made[-1]
+
+    yield make
+    for agent in made:
+        agent.close()
+
+
+def _pair(make, on_a=lambda *m: None, on_b=lambda *m: None):
+    a, b = make("a", on_a), make("b", on_b)
+    assert a.add_peer(b.blob) == "b" and b.add_peer(a.blob) == "a"
+    return a, b
+
+
+def test_a_message_keeps_its_fields_and_body():
+    body = b"line\nbreak\x00\xff"
+    assert decode(encode("ready", 3, 0, 41, body=body)) == ("ready", [3, 0, 41], body)
+    assert decode(encode("hello")) == ("hello", [], b"")
+    # NIXL hands a message over as text on some paths
+    assert decode(encode("issue", 7).decode("latin-1")) == ("issue", [7], b"")
+    with pytest.raises(ValueError, match="not a message"):
+        decode(b"no line end")
+
+
+def test_the_agent_is_made_in_strict_mode_on_ucx(standin):
+    standin("a")
+    made = _Wrapper.agents["a"]
+    assert made.config.sync_mode == _Sync.NIXL_THREAD_SYNC_STRICT
+    assert made.backend == "UCX"
+
+
+def test_messages_arrive_in_order_both_ways(standin):
+    got_a: queue.SimpleQueue = queue.SimpleQueue()
+    replies: list[_NIXLAgent] = []
+
+    def answer(sender, kind, fields, body):
+        # the reader thread itself sends, as a server answers a request
+        replies[0].send(sender, "ready", *fields, body=body)
+
+    a, b = _pair(standin, on_a=lambda *m: got_a.put(m), on_b=answer)
+    replies.append(b)
+    a.set_in_sync(True)
+    b.set_in_sync(True)
+    for i in range(50):
+        a.send("b", "issue", i, body=bytes([i]))
+    got = [got_a.get(timeout=WAIT_S) for _ in range(50)]
+    assert got == [("b", "ready", [i], bytes([i])) for i in range(50)]
+
+
+def test_a_read_moves_pinned_memory_and_releases_the_source(standin):
+    got_b: queue.SimpleQueue = queue.SimpleQueue()
+    a, b = standin("a"), standin("b", lambda *m: got_b.put(m))
+    source = torch.arange(256, dtype=torch.uint8).repeat(16)
+    target = torch.zeros_like(source)
+    pinned = [b.pin(source), a.pin(target)]
+    assert a.add_peer(b.blob) == "b" and b.add_peer(a.blob) == "a"
+    handle = a.read("b", target, source.data_ptr(), 0, encode("release", 4, 1))
+    deadline = time.monotonic() + WAIT_S
+    while not a.read_done(handle):
+        assert time.monotonic() < deadline
+    assert torch.equal(target, source)
+    b.set_in_sync(True)
+    assert got_b.get(timeout=WAIT_S) == ("a", "release", [4, 1], b"")
+    b.unpin(pinned[0])
+    a.unpin(pinned[1])
+    assert not _Wrapper.agents["a"].pinned and not _Wrapper.agents["b"].pinned
+
+
+def test_a_blob_names_only_the_memory_pinned_before_it(standin):
+    """So a side pins its memory before it hands its blob out (seen on real
+    NIXL: a read of memory pinned after the blob finds no backend)."""
+    a, b = _pair(standin)
+    source = torch.ones(64, dtype=torch.uint8)
+    target = torch.zeros_like(source)
+    b.pin(source)
+    a.pin(target)
+    with pytest.raises(RuntimeError, match="NOT_FOUND"):
+        a.read("b", target, source.data_ptr(), 0, encode("release", 0))
+
+
+def test_a_sync_wakes_the_reader_from_its_idle_sleep(standin, monkeypatch):
+    monkeypatch.setattr(sharded_nixl_engine, "_POLL_IDLE_S", 3600.0)
+    got_b: queue.SimpleQueue = queue.SimpleQueue()
+    a, b = _pair(standin, on_b=lambda *m: got_b.put(m))
+    deadline = time.monotonic() + WAIT_S
+    while _Wrapper.agents["b"].polls == 0:  # its first poll, then the long sleep
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    time.sleep(0.05)
+    a.send("b", "issue", 1)
+    with pytest.raises(queue.Empty):
+        got_b.get(timeout=0.3)
+    b.set_in_sync(True)
+    assert got_b.get(timeout=WAIT_S) == ("a", "issue", [1], b"")
+
+
+def test_a_failed_reader_thread_fails_the_next_call(standin):
+    def refuse(*message):
+        raise ValueError("cannot take this")
+
+    a, b = _pair(standin, on_b=refuse)
+    b.set_in_sync(True)
+    a.send("b", "issue", 1)
+    deadline = time.monotonic() + WAIT_S
+    while b._reader.is_alive():
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    with pytest.raises(RuntimeError, match="reader thread failed"):
+        b.check()
+    with pytest.raises(RuntimeError, match="reader thread failed"):
+        b.send("a", "ready", 1)
+
+
+def test_close_stops_the_reader_thread(standin):
+    a = standin("a")
+    assert a._reader.is_alive()
+    a.close()
+    assert not a._reader.is_alive()
+
+
+def _peer_process(conn) -> None:
+    """The other process of the test below: it answers a hello, then offers
+    pinned GPU memory and reports the release it gets for the read."""
+    got: queue.SimpleQueue = queue.SimpleQueue()
+    agent = _NIXLAgent("peer", lambda *message: got.put(message))
+    memory = torch.full((1 << 20,), 7, dtype=torch.uint8, device="cuda")
+    registration = agent.pin(memory)  # before the blob, which names it
+    conn.send(agent.blob)
+    main = agent.add_peer(conn.recv())
+    agent.set_in_sync(True)
+    _, _, fields, body = got.get(timeout=60)
+    agent.send(main, "hello-back", *fields, body=body[::-1])
+    agent.send(main, "ready", memory.data_ptr(), memory.device.index)
+    conn.send(got.get(timeout=60)[1:3])
+    agent.unpin(registration)
+    agent.close()
+
+
+@pytest.mark.skipif(
+    not (nixl_utils.is_nixl_available() and torch.cuda.is_available()),
+    reason="needs NIXL and a GPU",
+)
+def test_two_processes_exchange_messages_and_one_reads_the_other():
+    """The real thing, with no stand-in: two processes on one node, each
+    with its own NIXL agent, send messages both ways, and one reads the
+    other's pinned GPU memory with the release attached to the read."""
+    ctx = multiprocessing.get_context("spawn")
+    here, there = ctx.Pipe()
+    child = ctx.Process(target=_peer_process, args=(there,), daemon=True)
+    child.start()
+    got: queue.SimpleQueue = queue.SimpleQueue()
+    agent = _NIXLAgent("main", lambda *message: got.put(message))
+    try:
+        assert here.poll(120), "the other process did not start"
+        peer = agent.add_peer(here.recv())
+        here.send(agent.blob)
+        agent.set_in_sync(True)
+
+        agent.send(peer, "hello", 1, 2, body=b"abc\n\x00")
+        assert got.get(timeout=60) == (peer, "hello-back", [1, 2], b"\x00\ncba")
+
+        sender, kind, (address, device_index), _ = got.get(timeout=60)
+        assert (sender, kind) == (peer, "ready")
+        target = torch.zeros(1 << 20, dtype=torch.uint8, device="cuda")
+        registration = agent.pin(target)
+        handle = agent.read(peer, target, address, device_index, encode("release", 5))
+        deadline = time.monotonic() + 60
+        while not agent.read_done(handle):
+            assert time.monotonic() < deadline
+            time.sleep(0.0005)
+        assert int(target.min()) == 7 and int(target.max()) == 7
+        assert here.poll(60), "the other process got no release"
+        assert here.recv() == ("release", [5])
+        agent.unpin(registration)
+    finally:
+        agent.close()
+        child.join(30)
+        if child.is_alive():
+            child.kill()
