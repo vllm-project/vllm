@@ -62,6 +62,9 @@ class KVConnector:
     # once the scheduler has that step's output.
     requires_step_completion: bool = False
 
+    def prepare_kv_writes(self, scheduler_output: "SchedulerOutput") -> None:
+        pass
+
     def pre_forward(
         self,
         scheduler_output: "SchedulerOutput",
@@ -158,6 +161,12 @@ class ActiveKVConnector(KVConnector):
         self._model_thread = threading.get_ident()
         self._last_step_time = 0.0
         self._next_poll_time = 0.0
+
+    def prepare_kv_writes(self, scheduler_output: "SchedulerOutput") -> None:
+        if not self._disabled:
+            metadata = scheduler_output.kv_connector_metadata
+            assert metadata is not None
+            self.kv_connector.prepare_kv_writes(metadata)
 
     def pre_forward(
         self,
