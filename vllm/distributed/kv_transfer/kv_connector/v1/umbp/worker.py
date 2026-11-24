@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TypeVar, cast
 
 import torch
+
 from vllm.distributed.kv_events import BlockRemoved, KVCacheEvent
 from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
@@ -365,20 +366,22 @@ class UMBPStoreConnectorWorker:
         return failed
 
     def build_connector_worker_meta(self) -> UMBPConnectorWorkerMetadata:
+        self._collect_evicted_keys()
         result = self._worker_meta
         self._worker_meta = UMBPConnectorWorkerMetadata()
         return result
 
-    def get_kv_events(self) -> list[KVCacheEvent]:
+    def _collect_evicted_keys(self) -> None:
         take_evicted = getattr(self.runtime, "take_evicted_keys", None)
         if callable(take_evicted):
             for key in take_evicted():
-                if not self.enable_kv_cache_events:
-                    continue
                 parsed = self._parse_key(key)
                 if parsed is None:
                     continue
                 group_id, block_hash = parsed
+                self._worker_meta.evicted_objects.add((group_id, block_hash))
+                if not self.enable_kv_cache_events:
+                    continue
                 self._kv_events.append(
                     BlockRemoved(
                         block_hashes=[
@@ -389,6 +392,9 @@ class UMBPStoreConnectorWorker:
                         locality="LOCAL",
                     )
                 )
+
+    def get_kv_events(self) -> list[KVCacheEvent]:
+        self._collect_evicted_keys()
         events = self._kv_events
         self._kv_events = []
         return events

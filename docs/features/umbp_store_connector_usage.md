@@ -9,6 +9,21 @@ restores them when a later request shares a prefix that has left GPU memory.
 - MORI built with UMBP (`BUILD_UMBP=ON`), importable as `mori`.
 - Prefix caching enabled.
 
+For hybrid speculative models, UMBP retains each cache group's replay window
+using that group's DCP sharding. An unsharded draft keeps its original token
+block size even when the target uses DCP; its sliding-window pages are required
+alongside the target checkpoint for a reusable prefix.
+When fine-grained hybrid prefix hits are enabled, retention follows the hash
+boundary used by the restore coordinator. A checkpoint inside a larger
+scheduler block still needs the full sliding-window pages before its tail.
+
+The automatic namespace ignores Mamba speculative-page reservations, allowing
+engines with different reservation counts to share compatible checkpoints.
+State shapes, dtypes, token boundaries, cache mode, model and draft settings,
+and parallel layout still distinguish incompatible caches. Updating from a
+version that included reservations in the namespace leaves its old entries
+unmatched; no manual namespace override is needed.
+
 ## Embedded mode
 
 Embedded mode is the default. Each vLLM worker owns a private DRAM pool in its
@@ -126,6 +141,31 @@ it with updated engines. Old objects cannot be classified retroactively.
 | Engine restarts | Objects remain in the server and are restored by the new engine. |
 | `POST /reset_prefix_cache?reset_external=true` | Clears the whole server pool, for every attached engine. |
 
+## Shortest-prefill-first scheduling
+
+With the cache-aware admission extension, use
+`--scheduling-policy shortest_prefill_first --cache-aware-prefill-admission`.
+The estimator reads local observations from completed all-rank stores and
+normal lookups. It does not issue IPC/RPC queries, consume pending replies,
+pin blocks, update cache LRU state, or create load plans. `VLLM_K3_SP_PREFILL`
+controls K3 sequence-parallel kernels and is independent of this policy.
+
+Up to 65,536 logical object observations are retained, oldest observation first.
+Estimation does not refresh their recency. A fresh request can reuse observations
+for the same content hashes. Failed stores and reported evictions invalidate
+them; reset and namespace changes clear them. Partial-rank store completions
+do not establish residency. Hybrid estimates use the normal hit-window rules.
+
+These are advisory observations, not a synchronized inventory of a shared pool.
+Remote-only objects that this scheduler has never observed remain unknown.
+Backends without eviction notifications can leave stale positive observations.
+Normal admission always rechecks residency and handles misses; estimates never
+authorize a load. The same interface supports embedded and standalone pools.
+
+After a load failure under `recompute`, that request's completed-lookup hint is
+discarded and its external-hit estimate stays zero through preemption. Other
+requests can still use the shared residency observations.
+
 ## Shared options
 
 Set these options in `kv_connector_extra_config`:
@@ -147,7 +187,27 @@ Use `kv_load_failure_policy: "recompute"` in `kv_transfer_config`, as in the
 examples above. An object can be evicted between lookup and load; the default
 `fail` policy fails the request instead of recomputing it.
 
+After a reported load failure under `recompute`, that request bypasses external
+lookup until it finishes, including if it is preempted. Local GPU prefix-cache
+reuse and stores remain available. Other requests still look up the pool
+normally; this does not invalidate shared objects or prevent eviction races.
+
 With `kv_role: "kv_consumer"` the connector only restores and never stores.
+
+## Scheduling hints
+
+The connector exposes `get_known_num_matched_tokens` for cache-aware request
+ordering. This optional hook reads the usable prefix length from a previous
+normal lookup; it performs no lookup, allocation, pinning, or KV transfer.
+An unqueried request returns `None`, while a completed miss returns its local
+prefix length (zero when there is no local hit).
+
+With `lookup_async`, a returned runtime reply remains unknown to this hook until
+the normal scheduler path has reduced it across cache groups. This includes
+hybrid attention/state layouts. Reading the hint does not consume the reply or
+run that reduction. Hints are discarded after allocation, request completion,
+or reset, and rejected if the request identity or token/hash context changes.
+They are advisory: the ordinary lookup/load path remains authoritative.
 
 ## Limitations
 

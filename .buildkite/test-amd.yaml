@@ -5604,6 +5604,7 @@ steps:
   # Fail loudly instead of skipping every test if the image lacks mori.
   - python3 -c "import mori"
   - pytest -v -s -rs v1/kv_connector/unit/test_umbp_*.py
+  - VLLM_SWA_FINE_GRAINED_PREFIX_HITS=1 pytest -v -s v1/kv_connector/unit/test_umbp_hybrid.py -k store_mask_keeps_coordinator_replay_window
 
 # Disabled until the KV connectors installation is locked.
 # - label: ":amd: (MI355) MoRIIO WRITE P/D Dummy-Weight E2E Shard %N"
