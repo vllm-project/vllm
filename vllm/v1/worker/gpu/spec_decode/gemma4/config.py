@@ -14,4 +14,5 @@ class Gemma4MTPSpeculatorConfig(MTPSpeculatorConfig):
         "draft_early_exit",
     }
     # The Q-only drafter reads the target's KV and writes none of its own.
+    has_own_kv_cache = False
     draft_kv_depends_on_lookahead = False
