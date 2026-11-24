@@ -107,3 +107,17 @@ same DI build with `VLLM_KIMI_AKR=0`. Include RecoverSSM and replicated-Q cases
 when those features are enabled. Multi-rank scripts under `tests/models/kimi_k3/akr`
 and `tests/kimi_dsams/run_dsa_akr.py` require separate 8-GPU execution; skipped
 tests without the package do not count as GPU validation.
+
+## ROCm memory headroom
+
+With `VLLM_ROCM_MEM_HEADROOM_GIB` enabled, automatic KV sizing limits the
+process's growth budget to the smaller of the GMU quota and initial free memory
+minus the requested headroom. The initial snapshot is taken after communication
+and BLAS initialization; profiling measures subsequent consumption relative to
+that snapshot. GMU is an upper bound, so the physical headroom constraint can
+reduce the automatically selected KV capacity without an explicit KV override.
+
+An explicit KV budget retains manual control. The final allocator cap rejects
+startup if live torch allocations already exceed its allowance. Initialization
+profiling skips attention, so a high-GMU recipe also needs validation of its
+history-dependent attention workspaces and ragged long-context batches.

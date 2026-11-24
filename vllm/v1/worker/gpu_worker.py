@@ -548,8 +548,25 @@ class Worker(WorkerBase):
             # take current memory snapshot after external weights are ready
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
             self.requested_memory = request_memory(
-                init_snapshot, self.cache_config, external_weight_memory
+                init_snapshot,
+                self.cache_config,
+                external_weight_memory,
+                memory_headroom_bytes=(
+                    max(0, int(envs.VLLM_ROCM_MEM_HEADROOM_GIB * GiB_bytes))
+                    if current_platform.is_rocm()
+                    and self.cache_config.kv_cache_memory_bytes is None
+                    else 0
+                ),
             )
+            if current_platform.is_rocm() and envs.VLLM_ROCM_MEM_HEADROOM_GIB > 0:
+                logger.info(
+                    "Headroom-aware memory budget: %.2f GiB; initial free %.2f GiB, "
+                    "GMU %.4f, requested headroom %.1f GiB",
+                    self.requested_memory / GiB_bytes,
+                    init_snapshot.free_memory / GiB_bytes,
+                    self.cache_config.gpu_memory_utilization,
+                    envs.VLLM_ROCM_MEM_HEADROOM_GIB,
+                )
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
                 "worker requested memory: %sGiB", format_gib(self.requested_memory)
