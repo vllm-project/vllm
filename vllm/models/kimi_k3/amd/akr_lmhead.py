@@ -201,6 +201,9 @@ def logits(kind: str, lm_head, normed: torch.Tensor) -> torch.Tensor | None:
     if ex is None or normed.dim() != 2:
         return None
     rows = normed.shape[0]
+    # Slicing arange can hide oversized prompt batches from the entry's row gate.
+    if not 1 <= rows <= ex.max_rows:
+        return None
     buf = 0 if kind == "draft" else ex.buf
     reason = _lib().logits_gemm_exchange_unsupported_reason(
         ex.comm, normed, lm_head.weight, ex.arange[:rows], None, buf

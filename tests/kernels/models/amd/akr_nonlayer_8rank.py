@@ -196,6 +196,48 @@ def test_lmhead(rank):
     return "lmhead ok"
 
 
+def test_lmhead_capacity(rank, capacity=256):
+    """Oversized prompt logits fall back before the exchange truncates row indices."""
+    from vllm.config import SchedulerConfig, VllmConfig
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+    from vllm.models.kimi_k3.amd import akr_lmhead
+
+    torch.manual_seed(200 + rank)
+    lm_head = ParallelLMHead(VOCAB, HIDDEN)
+    lm_head.weight.data.copy_(torch.randn_like(lm_head.weight) * 0.02)
+    lp = LogitsProcessor(VOCAB)
+    cfg = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=capacity,
+            max_num_batched_tokens=1024,
+            max_model_len=1024,
+            is_encoder_decoder=False,
+        )
+    )
+    for kind in ("target", "draft"):
+        assert akr_lmhead.setup(kind, lm_head, lp, cfg)
+        # At capacity the optimized route still computes all rows. Above it,
+        # return None so compute_logits uses the stock path for the whole batch.
+        for rows in (capacity, capacity + 1, 288, 318, 320, 384, 1024, 0):
+            x = torch.randn(rows, HIDDEN, device="cuda", dtype=torch.bfloat16)
+            out = akr_lmhead.logits(kind, lm_head, x)
+            if rows == capacity:
+                ref = lp(lm_head, x)
+                assert out is not None and out.shape == ref.shape
+                cos, rel = _cos_rel(out, ref)
+                assert cos > 0.99999 and rel < 2e-3, (kind, rows, cos, rel)
+            else:
+                assert out is None, (kind, rows)
+        if rank == 0:
+            print(
+                f"{kind}: capacity{capacity} optimized; "
+                f"0/{capacity + 1}/288/318/320/384/1024 fallback",
+                flush=True,
+            )
+    return "lmhead capacity ok"
+
+
 def test_ctx(rank):
     from vllm.model_executor.layers.layernorm import RMSNorm
     from vllm.models.kimi_k3.amd import akr_draft
@@ -431,6 +473,8 @@ def test_ctx_release(rank):
 TESTS = {
     "embed": test_embed,
     "lmhead": test_lmhead,
+    "lmhead_capacity": test_lmhead_capacity,
+    "lmhead_capacity240": lambda rank: test_lmhead_capacity(rank, 240),
     "ctx": test_ctx,
     "ctx_release": test_ctx_release,
 }
