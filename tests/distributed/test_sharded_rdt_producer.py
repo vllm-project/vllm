@@ -16,7 +16,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-import vllm.distributed.weight_transfer.sharded_rdt_trainer as trainer_mod
 import vllm.distributed.weight_transfer.sharded_trainer as shared_mod
 from tests.distributed.sharded_rdt_utils import make_server, patch_for_cpu
 from vllm.distributed.nixl_utils import alias_nixl_for_ray
@@ -197,7 +196,7 @@ def test_cached_sources_follow_the_published_memory(server, monkeypatch, moved):
     keeps a bucket's cached sources, a moved one rebuilds them."""
     bases: dict[str, torch.Tensor] = {}
     monkeypatch.setattr(
-        trainer_mod,
+        shared_mod,
         "rebuild_cuda_tensor",
         lambda *a: bases.setdefault(a[7], torch.zeros(80, dtype=torch.uint8)),
     )
@@ -526,7 +525,7 @@ def test_aligned_contiguous_boxes_copy_as_words():
 
 
 def test_small_tensors_pack_into_an_export_slot_as_publish_rebuilds_them(monkeypatch):
-    monkeypatch.setattr(trainer_mod, "reduce_tensor", lambda base: (None, ()))
+    monkeypatch.setattr(shared_mod, "reduce_tensor", lambda base: (None, ()))
     eng = ShardedRDTTrainerWeightTransferEngine(
         client=Mock(),
         source=None,

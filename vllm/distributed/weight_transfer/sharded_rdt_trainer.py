@@ -17,22 +17,14 @@ from typing import Any, ClassVar
 
 import ray
 import torch
-from torch.multiprocessing.reductions import (
-    StorageWeakRef,
-    rebuild_cuda_tensor,
-    reduce_tensor,
-)
 
 from vllm.distributed.weight_transfer.base import (
     TrainerInitInfo,
-    VLLMWeightSyncClient,
-    WeightSource,
 )
 from vllm.distributed.weight_transfer.packed_tensor import dtype_name
 from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_BUFFER_BYTES,
     DEFAULT_NUM_BUFFERS,
-    PIECE_ALIGNMENT,
     validate_int,
 )
 from vllm.distributed.weight_transfer.sharded_rdt_engine import (
@@ -47,12 +39,8 @@ from vllm.distributed.weight_transfer.sharded_trainer import (
     _TrainerServer,
 )
 from vllm.logger import init_logger
-from vllm.utils.math_utils import round_up
 
 logger = init_logger(__name__)
-
-# Storages at most this large share one export slot and CUDA-IPC handle.
-_EXPORT_RING_MAX_BYTES = 64 << 20
 
 
 @dataclass
@@ -101,13 +89,6 @@ class ShardedRDTTrainerInitInfo(TrainerInitInfo):
         validate_int("num_consumers", self.num_consumers, minimum=1)
 
 
-def _reduce_storage(ust: torch.UntypedStorage, device: torch.device) -> tuple:
-    """CUDA-IPC reduce args for the whole storage `ust`."""
-    base = torch.empty(0, dtype=torch.uint8, device=device)
-    base.set_(ust, 0, (ust.nbytes(),))
-    return reduce_tensor(base)[1]
-
-
 class _RDTProducerServer(_TrainerServer):
     """One trainer rank's serve surface: an internal Ray actor on the rank's
     GPU. The engine publishes gathered units into it over CUDA IPC; workers
@@ -127,47 +108,6 @@ class _RDTProducerServer(_TrainerServer):
         arena = torch.empty(self._arena_bytes, dtype=torch.uint8, device=device)
         register_nixl_memory(arena)
         self._arena = arena
-
-    def publish_unit(self, unit: int, entries: tuple) -> None:
-        """Rebuild one gathered unit's CUDA-IPC tensors and make them
-        servable; never blocks. `entries` is `(storages, views, event, keep)`,
-        as `_export` returns them.
-
-        Raises:
-            ValueError: a tensor does not match its metadata.
-
-        """
-        storages, views, event, keep = entries
-        self._ready[unit] = (
-            torch.cuda.Event.from_ipc_handle(
-                torch.device("cuda", self._device_index), event
-            )
-            if event is not None
-            else None
-        )
-        # where the tensors are: allocation, size and offset of each storage
-        signature = (
-            tuple((sid, args[7], args[8], args[9]) for sid, args in storages.items()),
-            views,
-        )
-        bases: dict[Any, torch.Tensor] = {}
-        for sid, reduce_args in storages.items():
-            cached = self._base_cache.get(reduce_args)
-            if cached is None:
-                args = list(reduce_args)
-                args[6] = self._device_index  # the exporter's device index
-                # packs wait on the unit's ready event; torch's export event would
-                # make freeing the import wait on a gather that may need rank 0
-                args[14] = False  # event_sync_required
-                cached = self._base_cache[reduce_args] = rebuild_cuda_tensor(*args)
-            bases[sid] = cached
-        rebuilt: dict[str, torch.Tensor] = {}
-        for name, (sid, wire_dtype, shape, stride, offset) in views.items():
-            dtype = getattr(torch, wire_dtype)
-            rebuilt[name] = torch.as_strided(
-                bases[sid].view(dtype), shape, stride, offset
-            )
-        self._publish(unit, rebuilt, signature, bases, storages, frozenset(keep))
 
     @ray.method(tensor_transport="nixl")
     def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
@@ -193,32 +133,6 @@ class ShardedRDTTrainerWeightTransferEngine(
     init_info_cls = ShardedRDTTrainerInitInfo
     backend_label = "Sharded RDT"
     backend_tag = "rdt"
-
-    def __init__(
-        self,
-        *,
-        client: VLLMWeightSyncClient,
-        source: WeightSource,
-        is_sender: bool = True,
-        init_info: ShardedRDTTrainerInitInfo,
-    ) -> None:
-        super().__init__(
-            client=client, source=source, is_sender=is_sender, init_info=init_info
-        )
-        # In `_inflight`: the gathered tensors shared with the server and the
-        # event that orders the server's reads after them. A CUDA-IPC export
-        # must outlive its import, so they stay until released.
-        # Reusable export slots for small tensors, one per resident unit; kept
-        # across syncs, since reallocating them each sync fragments the
-        # caching allocator.
-        self._export_ring: list[torch.Tensor | None] = []
-        self._export_ring_args: list[tuple | None] = []
-        self._slot_of_unit: dict[int, int] = {}
-        # last sync's exported storages: one still alive is not a temporary
-        self._last_exported: dict[int, StorageWeakRef] = {}
-        # data_ptr -> (storage weakref, reduce args), this sync only; the
-        # weakref catches an address reused by a new allocation.
-        self._handle_cache: dict[int, tuple] = {}
 
     def _remote(self, method: str, *args: Any) -> Any:
         """Call a server method; return its ref. The seam tests replace."""
@@ -341,153 +255,6 @@ class ShardedRDTTrainerWeightTransferEngine(
                     name, namespace=self._init_info.trainer_actor_namespace
                 )
                 actor.set_gather_error.remote(message, self._sync_idx)
-
-    def _begin_gather(self, nslots: int) -> None:
-        if len(self._export_ring) != nslots:
-            self._export_ring = [None] * nslots
-            self._export_ring_args = [None] * nslots
-        self._slot_of_unit = {}
-        self._handle_cache = {}
-
-    def _publish_unit(
-        self, unit: int, names: list[str], tensors: list[torch.Tensor]
-    ) -> Any:
-        entries, refs, ready = self._export(unit, names, tensors, self._handle_cache)
-        tensors.clear()
-        self._inflight[unit] = (refs, ready)
-        return self._remote("publish_unit", unit, entries)
-
-    def _end_gather(self) -> None:
-        # the server's IPC base cache is per sync, so the handles are too
-        self._export_ring_args = [None] * len(self._export_ring)
-        self._last_exported = {sid: ref for sid, (ref, _) in self._handle_cache.items()}
-
-    def _drop_inflight(self, released: list) -> None:
-        """Drop released units' tensors and return their export slots."""
-        super()._drop_inflight(released)
-        for unit in released:
-            self._slot_of_unit.pop(int(unit), None)
-
-    def _export(
-        self,
-        unit: int,
-        names: list[str],
-        tensors: list[torch.Tensor],
-        handle_cache: dict[int, tuple],
-    ) -> tuple[tuple, dict[str, torch.Tensor], Any]:
-        """Share one unit's tensors over CUDA IPC: each large storage once,
-        the small ones packed into an export slot. Returns the entries for
-        `publish_unit`, the tensors to keep alive, and the event that marks
-        them written."""
-        storages: dict[int, tuple] = {}
-        views: dict[str, tuple] = {}
-        refs: dict[str, torch.Tensor] = {}
-        small: list = []
-        slot_sid = None
-        for name, tensor in zip(names, tensors):
-            tensor = tensor.detach()
-            if not tensor.is_cuda:
-                tensor = tensor.cuda()
-            # by storage: many small views of one large buffer are not small
-            if tensor.untyped_storage().nbytes() <= _EXPORT_RING_MAX_BYTES:
-                small.append((name, tensor))
-                continue
-            tensor = tensor.contiguous()
-            refs[name] = tensor
-            ust = tensor.untyped_storage()
-            sid = ust.data_ptr()
-            if sid not in storages:
-                cached = handle_cache.get(sid)
-                if cached is not None and not cached[0].expired():
-                    reduce_args = cached[1]
-                else:
-                    reduce_args = _reduce_storage(ust, tensor.device)
-                    handle_cache[sid] = (StorageWeakRef(ust), reduce_args)
-                storages[sid] = reduce_args
-            views[name] = (
-                sid,
-                dtype_name(tensor.dtype),
-                list(tensor.shape),
-                list(tensor.stride()),
-                tensor.storage_offset(),
-            )
-        if small:
-            # the credit gate leaves at most `gather_lookahead` units holding one
-            taken = set(self._slot_of_unit.values())
-            free = [i for i in range(len(self._export_ring)) if i not in taken]
-            assert free, "no free export slot past the credit gate"
-            # the same slot each sync, so the producer's cached sources fit
-            want = self._unit_ordinal[unit] % len(self._export_ring)
-            slot = self._slot_of_unit[unit] = want if want in free else free[0]
-            st, vw, rf = self._pack_for_export(small, slot)
-            ((slot_sid, reduce_args),) = st.items()
-            ust = next(iter(rf.values())).untyped_storage()
-            handle_cache[slot_sid] = (StorageWeakRef(ust), reduce_args)
-            storages.update(st)
-            views.update(vw)
-            refs.update(rf)
-        # The server reads these from another process, which nothing orders
-        # after the gather's and the packing's kernels: an interprocess event
-        # it waits for on its own stream, instead of a device sync here.
-        ready = handle = None
-        device = next((t.device for t in refs.values() if t.is_cuda), None)
-        if device is not None:
-            ready = torch.cuda.Event(interprocess=True)
-            ready.record(torch.cuda.current_stream(device))
-            handle = ready.ipc_handle()
-        # Storages exported last sync too (parameters, export slots) stay
-        # imported; only temporaries are dropped, so the trainer can reuse them.
-        # Export slots are reused within a sync, so they are always kept.
-        keep = tuple(
-            sid
-            for sid in storages
-            if sid == slot_sid
-            or (
-                (last := self._last_exported.get(sid)) is not None
-                and not last.expired()
-                and last == handle_cache[sid][0]
-            )
-        )
-        return (storages, views, handle, keep), refs, ready
-
-    def _pack_for_export(self, held: list, slot_idx: int) -> tuple:
-        """Copy `held` into export slot `slot_idx` and describe them as views
-        of its one storage, the way `publish_unit` rebuilds them. A slot is
-        handed back only when its unit is released (`_drop_inflight`)."""
-        offsets: list[int] = []
-        cur = 0
-        for _, t in held:
-            cur = round_up(cur, PIECE_ALIGNMENT)
-            offsets.append(cur)
-            cur += t.numel() * t.element_size()
-        need = max(PIECE_ALIGNMENT, round_up(cur, PIECE_ALIGNMENT))
-        slot = self._export_ring[slot_idx]
-        device = held[0][1].device
-        if slot is None or slot.numel() < need or slot.device != device:
-            self._export_ring[slot_idx] = self._export_ring_args[slot_idx] = None
-            slot = torch.empty(need, dtype=torch.uint8, device=device)
-            self._export_ring[slot_idx] = slot
-        ust = slot.untyped_storage()
-        sid = ust.data_ptr()
-        reduce_args = self._export_ring_args[slot_idx]
-        if reduce_args is None:
-            reduce_args = _reduce_storage(ust, device)
-            self._export_ring_args[slot_idx] = reduce_args
-        views: dict[str, tuple] = {}
-        refs: dict[str, torch.Tensor] = {}
-        for (name, t), off in zip(held, offsets):
-            ref = slot[off : off + t.nbytes].view(t.dtype).view(t.shape)
-            refs[name] = ref
-            views[name] = (
-                sid,
-                dtype_name(t.dtype),
-                list(ref.shape),
-                list(ref.stride()),
-                ref.storage_offset(),
-            )
-        # ordered before the server's reads by the unit's event (`_export`)
-        torch._foreach_copy_(list(refs.values()), [t for _, t in held])
-        return {sid: reduce_args}, views, refs
 
     def shutdown(self) -> None:
         if self._server is None:

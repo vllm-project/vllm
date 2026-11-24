@@ -13,6 +13,7 @@ import pytest
 import torch
 
 import vllm.distributed.weight_transfer.sharded_rdt_trainer as trainer_mod
+import vllm.distributed.weight_transfer.sharded_trainer as shared_mod
 from tests.distributed.sharded_rdt_utils import make_server, patch_for_cpu
 from tests.distributed.test_weight_transfer import RecordingClient
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
@@ -68,8 +69,8 @@ def cpu_ipc(monkeypatch):
         # rebuild_cuda_tensor's 15 arguments: [7:10] locate the allocation
         return None, (ptr, *(0,) * 6, ptr, base.nbytes, 0, *(None,) * 4, True)
 
-    monkeypatch.setattr(trainer_mod, "reduce_tensor", reduce)
-    monkeypatch.setattr(trainer_mod, "rebuild_cuda_tensor", lambda *a: registry[a[0]])
+    monkeypatch.setattr(shared_mod, "reduce_tensor", reduce)
+    monkeypatch.setattr(shared_mod, "rebuild_cuda_tensor", lambda *a: registry[a[0]])
     monkeypatch.setattr(torch.Tensor, "cuda", lambda self: self)
     # server calls run inline: a call's "ref" is its result
     monkeypatch.setattr(trainer_mod.ray, "get", lambda result: result)
@@ -211,7 +212,7 @@ def test_metadata_disagreement_across_ranks_fails_at_init(monkeypatch):
 
 
 def test_the_sender_drives_the_workers_around_its_gathers(cpu_ipc, monkeypatch):
-    monkeypatch.setattr(trainer_mod, "_EXPORT_RING_MAX_BYTES", 0)  # no export slot
+    monkeypatch.setattr(shared_mod, "_EXPORT_RING_MAX_BYTES", 0)  # no export slot
     client = RecordingClient()
     engine = _engine(_Source(_pairs(2)), client=client, num_consumers=2)
     server = _attach_server(engine)
