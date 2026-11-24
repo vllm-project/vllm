@@ -179,6 +179,11 @@ WRITE mode is used by default. READ mode can be configured by setting `--kv-tran
     - WRITE mode: **Block allocation:** the decoder notifies the prefiller about its block ids, so the prefiller can push its computed KV blocks into the correct place on the decoder instance. **Completion:** once all blocks have been transferred, the prefiller notifies the decoder that it's safe to use its blocks.
     - READ mode: **Completion:** once the decoder has read all blocks from the prefiller, it notifies the prefiller so it can free its KV cache blocks.
 
+- `alloc_signal` (WRITE mode, optional, set the same value on prefiller and decoder): by default the decoder allocates a request's KV blocks as soon as the request arrives, and holds them while the prefiller still queues, restores and computes it. With `"prefill_finish"` the decoder allocates only when the prefiller has computed the request (its per-layer writes wait for the block list, as they already do when the decoder is out of blocks); with `"prefill_admit"` when the prefiller first allocates the request. Until then the decoder scheduler skips the request and it holds no blocks.
+    - `alloc_signal_port_offset` (default `500`): the decoder scheduler listens on `notify_port + alloc_signal_port_offset`.
+    - `alloc_signal_max_wait` (seconds, default `900`): a request without a signal for this long is allocated as in the default mode.
+    - A configured listener that cannot bind fails startup. Local send failures are retried by subsequent scheduler steps for up to `defer_timeout`; cancellation or transfer cleanup removes pending retries. Successful enqueue is not a delivery acknowledgment, so the decoder's maximum-wait fallback still applies.
+
 !!! note
     `notify_port` is used as a *base* port: each (DP rank, TP rank) pair within an instance uses `notify_port + offset` where the offset is based on the rank. Make sure the range starting at `notify_port` is free on the host.
 

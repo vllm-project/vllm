@@ -211,6 +211,7 @@ steps:
   - tests/v1/kv_connector/unit/test_moriio_kv_layout.py
   - tests/v1/kv_connector/unit/test_moriio_write_done_routing.py
   - tests/v1/kv_connector/unit/test_moriio_unmap.py
+  - tests/v1/kv_connector/unit/test_moriio_deferred_alloc.py
   - tests/v1/kv_connector/unit/utils.py
   commands:
   - python -c 'import mori.io'
@@ -223,6 +224,7 @@ steps:
     v1/kv_connector/unit/test_moriio_kv_layout.py
     v1/kv_connector/unit/test_moriio_write_done_routing.py
     v1/kv_connector/unit/test_moriio_unmap.py
+    v1/kv_connector/unit/test_moriio_deferred_alloc.py
 
 # UMBP is built on mori, so its tests skip on CUDA. Run them on MI355 whenever
 # the connector or its tests change.

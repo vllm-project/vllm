@@ -569,6 +569,9 @@ def _validate_mamba_specs(specs: Collection[MambaSpec]) -> MambaSpec | None:
 class MoRIIOConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
+    # Deferred decode allocation; off unless `alloc_signal` is configured.
+    _alloc_signal_when: str | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -774,6 +777,7 @@ class MoRIIOConnectorScheduler:
         # every worker reports terminal completion. Preserve its identity too.
         self._reqs_need_cancel: dict[ReqId, tuple[BlockIds, dict[str, Any]]] = {}
         self._pending_write_receives: set[ReqId] = set()
+        self._init_alloc_signal()
         self._cancelled_write_receives: set[ReqId] = set()
 
     def get_exchange_clipped_blocks(
@@ -806,6 +810,10 @@ class MoRIIOConnectorScheduler:
     ):
         """Unmap request_id/transfer_id. Uses transfer_id for lookup if
         exact request_id match fails (handles input_processor mutation)."""
+        if getattr(self, "_alloc_signal_when", None) is not None and self.is_producer:
+            tid = self.request_id_to_transfer_id.get(request_id, transfer_id)
+            if tid is not None:
+                self._alloc_pending.pop(tid, None)
         if request_id in self.request_id_to_transfer_id:
             tid = self.request_id_to_transfer_id[request_id]
             del self.request_id_to_transfer_id[request_id]
@@ -862,6 +870,13 @@ class MoRIIOConnectorScheduler:
         params = request.kv_transfer_params or {}
         if not params.get("do_remote_prefill"):
             return 0, False
+        if (
+            self._alloc_signal_when is not None
+            and num_external_tokens > 0
+            and self._alloc_deferred(request, params)
+        ):
+            # Lookup not ready: the scheduler skips the request this step.
+            return None, False  # type: ignore[return-value]
         if self.mode == MoRIIOMode.WRITE:
             if self._has_mamba:
                 # P pushes h(N-1). Do not publish it under the N-token hash
@@ -876,6 +891,178 @@ class MoRIIOConnectorScheduler:
         # same step, and the connector blocks in start_load_kv, before the
         # forward, until the KV is really there.
         return max(num_external_tokens - 1, 0), False
+
+    # Deferred decode allocation (WRITE mode, opt-in via `alloc_signal`)
+    def _init_alloc_signal(self) -> None:
+        extra = self.kv_transfer_config.kv_connector_extra_config
+        when = extra.get("alloc_signal")
+        if when not in (None, "prefill_admit", "prefill_finish"):
+            raise ValueError(
+                "alloc_signal must be 'prefill_admit' or 'prefill_finish', "
+                f"got {when!r}"
+            )
+        if self.mode != MoRIIOMode.WRITE:
+            when = None
+        self._alloc_signal_when = when
+        self._alloc_signal_port_offset = int(extra.get("alloc_signal_port_offset", 500))
+        self._alloc_signal_max_wait = float(extra.get("alloc_signal_max_wait", 900))
+        # Consumer: signalled transfer ids (bounded), first-seen time and
+        # pass mark per request.
+        self._alloc_signalled: OrderedDict[str, None] = OrderedDict()
+        self._alloc_first_seen: dict[ReqId, float] = {}
+        self._alloc_passed: set[ReqId] = set()
+        # Producer: transfer ids already signalled (bounded).
+        self._alloc_sent: OrderedDict[str, None] = OrderedDict()
+        self._alloc_pending: dict[TransferId, tuple[ReqId, float]] = {}
+        self._alloc_out: dict[str, zmq.Socket] = {}
+        self._alloc_in: zmq.Socket | None = None
+        # by signal, by timeout, summed wait s, received, sent, send failures
+        self._alloc_stats = [0, 0, 0.0, 0, 0, 0]
+        self._alloc_last_log = time.monotonic()
+        if when is None:
+            return
+        if (
+            not math.isfinite(self._alloc_signal_max_wait)
+            or self._alloc_signal_max_wait <= 0
+        ):
+            raise ValueError("alloc_signal_max_wait must be finite and positive")
+        if self.is_producer:
+            return
+        port = int(self.side_notify_port) + self._alloc_signal_port_offset
+        if not 0 < port < 65536:
+            raise ValueError(f"alloc_signal listener port is out of range: {port}")
+        sock = zmq.Context.instance().socket(zmq.PULL)
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.setsockopt(zmq.RCVHWM, 100000)
+        try:
+            sock.bind(make_zmq_path("tcp", "*", port))
+        except zmq.ZMQError as error:
+            sock.close()
+            raise RuntimeError(
+                f"MoRIIO alloc_signal cannot bind port {port}"
+            ) from error
+        self._alloc_in = sock
+        logger.info(
+            "MoRIIO alloc_signal=%s: decode allocates on the prefill signal "
+            "(port %d, max wait %.0f s)",
+            when,
+            port,
+            self._alloc_signal_max_wait,
+        )
+
+    def _drain_alloc_signals(self) -> None:
+        sock = self._alloc_in
+        if sock is None:
+            return
+        while True:
+            try:
+                raw = sock.recv(zmq.NOBLOCK)
+            except zmq.Again:
+                break
+            try:
+                transfer_id = msgpack.loads(raw)["transfer_id"]
+            except Exception:
+                continue
+            self._alloc_signalled[transfer_id] = None
+            self._alloc_stats[3] += 1
+        while len(self._alloc_signalled) > 8192:
+            self._alloc_signalled.popitem(last=False)
+
+    def _alloc_deferred(self, request: "Request", params: dict[str, Any]) -> bool:
+        """Consumer: True while the request must not take blocks yet."""
+        request_id = request.request_id
+        if request_id in self._alloc_passed:
+            return False
+        transfer_id = params.get("transfer_id")
+        if transfer_id is None:
+            return False
+        self._drain_alloc_signals()
+        now = time.monotonic()
+        first_seen = self._alloc_first_seen.setdefault(request_id, now)
+        stats = self._alloc_stats
+        if transfer_id in self._alloc_signalled:
+            stats[0] += 1
+        elif now - first_seen >= self._alloc_signal_max_wait:
+            stats[1] += 1
+        else:
+            self._log_alloc_stats(now)
+            return True
+        stats[2] += now - first_seen
+        self._alloc_signalled.pop(transfer_id, None)
+        self._alloc_first_seen.pop(request_id, None)
+        self._alloc_passed.add(request_id)
+        self._log_alloc_stats(now)
+        return False
+
+    def _log_alloc_stats(self, now: float) -> None:
+        if now - self._alloc_last_log < 60:
+            return
+        self._alloc_last_log = now
+        by_signal, by_timeout, wait_s, received = self._alloc_stats[:4]
+        opened = by_signal + by_timeout
+        logger.info(
+            "MoRIIO alloc_signal: deferred=%d by_signal=%d by_timeout=%d "
+            "mean_wait_s=%.2f received=%d receiving=%d",
+            len(self._alloc_first_seen),
+            by_signal,
+            by_timeout,
+            wait_s / opened if opened else 0.0,
+            received,
+            len(self._pending_write_receives),
+        )
+
+    def _send_alloc_signal(self, request_id: ReqId, transfer_id: TransferId) -> None:
+        """Producer: tell the consumer scheduler to allocate. Never blocks."""
+        if transfer_id in self._alloc_sent:
+            return
+        self._alloc_pending.setdefault(
+            transfer_id, (request_id, time.monotonic() + self._defer_timeout)
+        )
+        self._try_send_alloc_signal(request_id, transfer_id)
+
+    def _try_send_alloc_signal(
+        self, request_id: ReqId, transfer_id: TransferId
+    ) -> None:
+        stats = self._alloc_stats
+        try:
+            peer_zmq = get_peer_zmq_from_request_id(request_id, is_producer=True)
+            if peer_zmq is None:
+                stats[5] += 1
+                return
+            host, _, notify_port = parse_moriio_zmq_address(peer_zmq)
+            path = make_zmq_path(
+                "tcp", host, int(notify_port) + self._alloc_signal_port_offset
+            )
+            sock = self._alloc_out.get(path)
+            if sock is None:
+                sock = zmq.Context.instance().socket(zmq.PUSH)
+                sock.setsockopt(zmq.LINGER, 0)
+                sock.setsockopt(zmq.SNDHWM, 100000)
+                sock.connect(path)
+                self._alloc_out[path] = sock
+            sock.send(msgpack.dumps({"transfer_id": transfer_id}), zmq.NOBLOCK)
+            stats[4] += 1
+            self._alloc_pending.pop(transfer_id, None)
+            self._alloc_sent[transfer_id] = None
+            while len(self._alloc_sent) > 8192:
+                self._alloc_sent.popitem(last=False)
+        except Exception as error:  # consumer falls back after max wait
+            stats[5] += 1
+            if stats[5] in (1, 10, 100) or stats[5] % 1000 == 0:
+                logger.warning(
+                    "MoRIIO alloc_signal not sent (%d so far): %r", stats[5], error
+                )
+
+    def _retry_alloc_signals(self) -> None:
+        if self._alloc_signal_when is None or not self.is_producer:
+            return
+        now = time.monotonic()
+        for transfer_id, (request_id, deadline) in list(self._alloc_pending.items()):
+            if now >= deadline:
+                self._alloc_pending.pop(transfer_id)
+                logger.warning("MoRIIO alloc_signal expired for %s", transfer_id)
+            else:
+                self._try_send_alloc_signal(request_id, transfer_id)
 
     def on_new_request(self, request: "Request") -> None:
         """Scheduler hook fired when a request is admitted.
@@ -1058,6 +1245,8 @@ class MoRIIOConnectorScheduler:
         if params.get("do_remote_decode") and self.mode == MoRIIOMode.WRITE:
             local_block_ids: BlockIds = blocks.get_block_ids()
             self._reqs_need_save[request.request_id] = (request, local_block_ids)
+            if self._alloc_signal_when == "prefill_admit":
+                self._send_alloc_signal(request.request_id, transfer_id)
             # Snapshot params now so chunked-prefill build_connector_meta
             # can recover them on the final chunk even if the live
             # request.kv_transfer_params has been mutated/cleared.
@@ -1428,6 +1617,8 @@ class MoRIIOConnectorScheduler:
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
+        if getattr(self, "_alloc_signal_when", None) is not None:
+            self._retry_alloc_signals()
         meta = MoRIIOConnectorMetadata()
         meta.transfer_id_to_request_id = self.transfer_id_to_request_id
         for req_id, (blocks, params) in self._reqs_need_cancel.items():
@@ -1540,6 +1731,14 @@ class MoRIIOConnectorScheduler:
             except Exception as e:
                 logger.warning("Error closing ZMQ socket for path %s: %s", path, e)
         self.paths.clear()
+        for sock in getattr(self, "_alloc_out", {}).values():
+            sock.close(linger=0)
+        self._alloc_out = {}
+        listener = getattr(self, "_alloc_in", None)
+        if listener is not None:
+            listener.close(linger=0)
+            self._alloc_in = None
+        self._alloc_pending = {}
 
     def grouped_read_blocks(
         self, request: "Request", block_ids: BlockIds, *, attention: bool = True
@@ -1637,8 +1836,18 @@ class MoRIIOConnectorScheduler:
         """
         request_id = request.request_id
         params = request.kv_transfer_params
+        if (
+            self.is_producer
+            and getattr(self, "_alloc_signal_when", None) is not None
+            and request.status != RequestStatus.FINISHED_LENGTH_CAPPED
+        ):
+            transfer_id = (params or {}).get("transfer_id") or f"sidecar-{request_id}"
+            self._alloc_pending.pop(transfer_id, None)
         # Keep cancelled WRITE mappings resolvable until terminal delivery.
         if not self.is_producer:
+            if getattr(self, "_alloc_signal_when", None) is not None:
+                self._alloc_first_seen.pop(request_id, None)
+                self._alloc_passed.discard(request_id)
             transfer_id = params.get("transfer_id") if params else None
             owner = (
                 self.transfer_id_to_request_id.get(transfer_id)
@@ -1732,6 +1941,11 @@ class MoRIIOConnectorScheduler:
             return False, None
 
         # On producer
+        if getattr(self, "_alloc_signal_when", None) == "prefill_finish":
+            # Writes deferred so far run once the block list arrives.
+            self._send_alloc_signal(
+                request_id, params.get("transfer_id") or f"sidecar-{request_id}"
+            )
         if mamba_block_groups is not None:
             computed_block_ids: BlockIds = [
                 list(cast(list[int], block_ids)),
