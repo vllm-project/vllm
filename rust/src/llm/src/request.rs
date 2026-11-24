@@ -65,6 +65,17 @@ pub struct GenerateRequest {
     pub lora_request: Option<LoraRequest>,
 }
 
+/// The internal engine-core request ID for an external request ID, with a
+/// random suffix when randomized.
+pub(crate) fn engine_request_id(external_request_id: &str, randomize: bool) -> String {
+    if randomize {
+        let random_suffix = Uuid::new_v4().simple().to_string();
+        format!("{external_request_id}-{}", &random_suffix[..8])
+    } else {
+        external_request_id.to_string()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedGenerateRequest {
     pub engine_request: EngineCoreRequest,
@@ -98,12 +109,7 @@ impl GenerateRequest {
         } = self;
 
         let external_request_id = request_id;
-        let engine_request_id = if randomize_request_id {
-            let random_suffix = Uuid::new_v4().simple().to_string();
-            format!("{external_request_id}-{}", &random_suffix[..8])
-        } else {
-            external_request_id.clone()
-        };
+        let engine_request_id = engine_request_id(&external_request_id, randomize_request_id);
         Ok(PreparedGenerateRequest {
             prompt_token_ids: prompt_token_ids.as_slice().into(),
             engine_request: EngineCoreRequest {

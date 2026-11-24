@@ -160,7 +160,7 @@ impl FinishReason {
     }
 }
 
-fn finish_reason_from_engine(
+pub(crate) fn finish_reason_from_engine(
     finish_reason: Option<EngineCoreFinishReason>,
     stop_reason: Option<StopReason>,
     error: Option<Box<RequestError>>,
