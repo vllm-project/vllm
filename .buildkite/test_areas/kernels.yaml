@@ -2,6 +2,40 @@ group: Kernels
 depends_on: 
   - image-build
 steps:
+- label: ":amd: (MI355) Kimi RecoverSSM verification"
+  key: amd-kimi-recoverssm-verify
+  device: mi355_1
+  dind: false
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/
+  depends_on:
+    - image-build-amd
+  source_file_dependencies:
+    - vllm/models/kimi_k3/amd/akr_kda.py
+    - vllm/models/kimi_k3/amd/akr_switch.py
+    - vllm/models/kimi_k3/amd/kda.py
+    - vllm/models/kimi_k3/nvidia/ops/recoverssm.py
+    - tests/models/kimi_k3/akr/test_akr_kda.py
+    - tests/models/kimi_k3/akr/test_akr_switch.py
+  commands:
+    - uv pip install --system --no-deps flydsl==0.5.0 'git+https://github.com/Inferact/amd-kernels.git@e267aaac3a7417c0c57ff73c2fb2f9f265cb78c2'
+    - pytest -q tests/models/kimi_k3/akr/test_akr_switch.py tests/models/kimi_k3/akr/test_akr_kda.py
+
+- label: ":amd: (MI355) Kimi LM Head Capacity"
+  key: amd-kimi-lmhead-capacity
+  device: mi355_8
+  dind: false
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/
+  depends_on:
+    - image-build-amd
+  source_file_dependencies:
+    - vllm/models/kimi_k3/amd/akr_lmhead.py
+    - tests/kernels/models/amd/akr_nonlayer_8rank.py
+  commands:
+    - uv pip install --system --no-deps flydsl==0.5.0 'git+https://github.com/Inferact/amd-kernels.git@b22dee33c1629ac51802f002cf5abaf1b7a9b4bf'
+    - python tests/kernels/models/amd/akr_nonlayer_8rank.py lmhead_capacity
+
 - label: ":nvidia: (H200 MIG 18GB) vLLM IR"
   key: vllm-ir-tests
   timeout_in_minutes: 35

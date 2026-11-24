@@ -86,7 +86,7 @@ class _SPState:
             get_tensor_model_parallel_rank(),
             tp.world_size,
         )
-        self.dev = torch.device("cuda", torch.cuda.current_device())
+        self.dev = torch.device("cuda", torch.accelerator.current_device_index())
         self.max_rows = max_rows
         # Symmetric buffers: "x" for all-gathers, "p" for reduce-scatter slots
         # and the routing all-gather, "v" for the fp32 vector all-reduce.
@@ -673,6 +673,7 @@ def _layer(
         prefix_sum = None
     attn = layer.self_attn
     in_proj = _input_proj(attn) if not isinstance(x, QuantizedActivation) else None
+    override_in: contextlib.AbstractContextManager
     if in_proj is not None:
         x_all, evs = sp.ag_async(x, "x")
         override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
@@ -793,6 +794,8 @@ def forward(
         nblocks,
         delta=prefix_delta,
     )
+    if lin.akr_final.applied(model):  # compute_logits skips the final norm then
+        out = model.norm(out, None)
     out = sp.ag(out)[:T]
     if aux:
         return out, aux

@@ -665,6 +665,12 @@ def test_recoverssm_verifies_and_commits_accepted_prefix(
     with set_current_vllm_config(config), torch.device("cuda"):
         layer = KimiK3DeltaAttention(model_config, config, prefix="model.layers.0")
     assert layer.use_recoverssm and not layer.use_aiter_decode
+    from vllm.models.kimi_k3.amd import akr_kda
+
+    assert not layer._akr_decode
+    assert akr_kda.layer_unsupported_reason(layer) == (
+        "RecoverSSM needs verify records and an explicit state commit"
+    )
     sb = SpecBatch(query_lens, [1] * batch, num_heads=12, num_spec=num_spec, seed=42)
     inp = sb.inp
     with torch.no_grad():
