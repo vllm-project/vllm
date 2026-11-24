@@ -147,6 +147,7 @@ def warm_kda(layer) -> None:
     torch.accelerator.synchronize()
 
 
+@torch.inference_mode()
 def run(vllm_config) -> None:
     if not akr_config.routes():
         return
