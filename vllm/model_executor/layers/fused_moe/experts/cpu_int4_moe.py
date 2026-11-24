@@ -122,6 +122,11 @@ class CPUExpertsInt4(mk.FusedMoEExpertsMonolithic):
         return moe_parallel_config.ep_size == 1
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        """w13/w2 biases are packed into the int4 weights with the scales."""
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
