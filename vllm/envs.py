@@ -235,6 +235,12 @@ if TYPE_CHECKING:
     VLLM_K3_LATENT_NORM_UP_PROJ: bool = True
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
+    VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
+    VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
+    VLLM_ROCM_K31_MEGA_MOE_SMALL_M_MAX_ROWS: int = 256
+    VLLM_ROCM_K31_LATENT_UP_PROJ_DP: bool = False
+    VLLM_ROCM_K31_SHARED_EXPERT_DP: bool = False
+    VLLM_ROCM_K31_SHARED_EXPERT_MXFP4: bool = False
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K31_BEAT_MARKOV: bool = True
@@ -1844,6 +1850,44 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_K3_SP_PREFILL": lambda: bool(int(os.getenv("VLLM_K3_SP_PREFILL", "0"))),
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
+    ),
+    # Kimi-K3 routed experts on AITER MegaMoEV2 (--moe-backend aiter_mega_moe,
+    # vllm/models/kimi_k3/amd/mega_moe.py). Capacity in rows per rank: a power
+    # of two; 0 picks max(2048, the next power of two of a full batch's share).
+    "VLLM_ROCM_K31_MEGA_MOE_MTPR": lambda: int(
+        os.getenv("VLLM_ROCM_K31_MEGA_MOE_MTPR", "0")
+    ),
+    # Calls of at least this many rows per rank take aiter's large-input path
+    # when it was built (AITER_MEGA_LARGE_M=1); never under graph capture.
+    "VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS", "1024")
+    ),
+    # Calls of at most this many rows per rank take aiter's small-input path
+    # when it was built (AITER_MEGA_SMALL_M=1). 0 turns it off.
+    "VLLM_ROCM_K31_MEGA_MOE_SMALL_M_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_ROCM_K31_MEGA_MOE_SMALL_M_MAX_ROWS", "256")
+    ),
+    # Sequence-parallel prefill with MegaMoE (VLLM_K3_SP_PREFILL=1 and
+    # --moe-backend aiter_mega_moe): MegaMoE returns whole latent rows for each
+    # rank's own tokens, so the routed latent RMSNorm and up_proj run on those
+    # rows with a full up_proj copy per rank (+~4.7 GB). This drops the latent
+    # column reduce-scatter. Has no effect without MegaMoE.
+    "VLLM_ROCM_K31_LATENT_UP_PROJ_DP": lambda: bool(
+        int(os.getenv("VLLM_ROCM_K31_LATENT_UP_PROJ_DP", "0"))
+    ),
+    # Needs VLLM_ROCM_K31_LATENT_UP_PROJ_DP=1. The shared experts also run on
+    # own rows, from a full copy of their weights per rank (bf16 by default,
+    # +~24 GB; see VLLM_ROCM_K31_SHARED_EXPERT_MXFP4). This drops the shared
+    # input all-gather and the output reduce-scatter, so the MoE block has no
+    # collective except MegaMoE's own dispatch / combine.
+    "VLLM_ROCM_K31_SHARED_EXPERT_DP": lambda: bool(
+        int(os.getenv("VLLM_ROCM_K31_SHARED_EXPERT_DP", "0"))
+    ),
+    # With VLLM_ROCM_K31_SHARED_EXPERT_DP=1 on ROCm: the replicated shared expert
+    # stays bf16 by default (no online quantization, ~24 GB more per rank).
+    # Set to 1 to quantize it online to MXFP4 instead (a4w4 GEMM, ~6.5 GB).
+    "VLLM_ROCM_K31_SHARED_EXPERT_MXFP4": lambda: bool(
+        int(os.getenv("VLLM_ROCM_K31_SHARED_EXPERT_MXFP4", "0"))
     ),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight
