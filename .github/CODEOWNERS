@@ -208,6 +208,7 @@ mkdocs.yaml @hmellor
 
 # Nemotron-specific files
 /vllm/model_executor/models/*nemotron* @tomeras91
+/vllm/models/nemotron_h @tomeras91
 /vllm/transformers_utils/configs/*nemotron* @tomeras91
 /tests/**/*nemotron* @tomeras91
 

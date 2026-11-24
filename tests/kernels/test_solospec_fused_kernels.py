@@ -23,7 +23,7 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.mamba.ops import ssu_dispatch
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
-from vllm.model_executor.models.nemotron_h import NemotronHMLP
+from vllm.models.nemotron_h.common.model import NemotronHMLP
 from vllm.models.nemotron_h.nvidia import solospec_fused_mamba as fused_mamba
 from vllm.models.nemotron_h.nvidia import solospec_fused_moe as fused_moe
 from vllm.utils.torch_utils import set_default_torch_dtype

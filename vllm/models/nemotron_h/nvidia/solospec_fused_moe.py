@@ -43,7 +43,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     prepare_fp4_layer_for_marlin,
 )
-from vllm.model_executor.models.nemotron_h import NemotronHMoEDecoderLayer
+from vllm.models.nemotron_h.common.model import NemotronHMoEDecoderLayer
 from vllm.scalar_type import scalar_types
 from vllm.utils.torch_utils import direct_register_custom_op
 
