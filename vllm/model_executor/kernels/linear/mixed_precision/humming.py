@@ -5,6 +5,7 @@
 import torch
 
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
     kFp8DynamicTokenSym,
     kInt8DynamicTokenSym,
 )
@@ -40,6 +41,18 @@ class HummingLinearKernel(MPLinearKernel):
     def supports_batch_invariance(cls) -> bool:
         return True
 
+    @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        # Humming reads the layer's input quant config (_humming_input_quant_config).
+        if activation_quant_key is not None and activation_quant_key.dtype in (
+            torch.int8,
+            torch.float8_e4m3fn,
+        ):
+            return activation_quant_key
+        return None
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.quantization.utils.humming import (
             convert_linear_layer_to_humming_standard,
@@ -74,6 +87,7 @@ class HummingLinearKernel(MPLinearKernel):
             quant_config,
             input_quant_config=input_quant_config,
             input_schema=input_schema,
+            allow_groupwise_fallback=input_quant_config is None,
         )
         self.compute_config = get_humming_linear_compute_config()
         self.locks = create_humming_locks(layer.weight.device)
