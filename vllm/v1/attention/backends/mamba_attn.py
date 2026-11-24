@@ -33,7 +33,6 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
-    compute_causal_conv1d_metadata,
     mamba_get_block_table_tensor,
     split_decodes_and_prefills,
 )
@@ -69,10 +68,6 @@ class BaseMambaAttentionMetadata:
     # The following tensor is only used for prefix caching
     seq_lens: torch.Tensor
 
-    # The following attributes are for triton implementation of causal_conv1d
-    nums_dict: dict | None = None
-    batch_ptr: torch.Tensor | None = None
-    token_chunk_offset_ptr: torch.Tensor | None = None
     # The prefills as the layers' conv1d prefill kernel reads them.
     conv1d_prefill: Conv1dPrefillMetadata | None = None
     # The decode rows as the layers' SSU kernel reads them.
@@ -89,7 +84,6 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
 
     # Will be disabled if speculative decoding is used
     supports_update_block_table: bool = True
-    needs_causal_conv1d_metadata: bool = True
 
     def __init__(
         self,
@@ -504,34 +498,19 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             num_reqs=num_reqs,
             seq_lens=common_attn_metadata.seq_lens,
         )
-        if num_prefills > 0:
+        if num_prefills > 0 and self.conv_prefill_kernel is not None:
+            assert query_start_loc_p is not None
+            assert has_initial_states_p is not None
             query_start_loc_p_cpu = (
                 common_attn_metadata.query_start_loc_cpu[-num_prefills - 1 :]
                 - num_decode_tokens
             )
-            if self.conv_prefill_kernel is not None:
-                assert query_start_loc_p is not None
-                assert has_initial_states_p is not None
-                metadata.conv1d_prefill = self.conv_prefill_kernel.prepare_metadata(
-                    query_start_loc_p,
-                    query_start_loc_p_cpu,
-                    state_indices_tensor_p,
-                    has_initial_states_p,
-                )
-            elif self.needs_causal_conv1d_metadata:
-                # ShortConv calls the conv op directly.
-                nums_dict, batch_ptr, token_chunk_offset_ptr = (
-                    compute_causal_conv1d_metadata(
-                        query_start_loc_p_cpu,
-                        device=common_attn_metadata.query_start_loc.device,
-                    )
-                )
-                metadata = replace(
-                    metadata,
-                    nums_dict=nums_dict,
-                    batch_ptr=batch_ptr,
-                    token_chunk_offset_ptr=token_chunk_offset_ptr,
-                )
+            metadata.conv1d_prefill = self.conv_prefill_kernel.prepare_metadata(
+                query_start_loc_p,
+                query_start_loc_p_cpu,
+                state_indices_tensor_p,
+                has_initial_states_p,
+            )
 
         return self._update_metadata_for_cudagraph_capture(metadata)
 
