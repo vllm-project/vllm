@@ -533,6 +533,7 @@ steps:
   - tests/models/kimi_k3/amd_specialized_decode/
   - tests/models/kimi_k3/test_amd_kda_eagerprep.py
   - tests/models/kimi_k3/test_amd_latent_moe_runner.py
+  - tests/models/kimi_k3/test_amd_mega_moe_capacity.py
   - tests/models/kimi_k3/test_amd_q_replication.py
   # The v1 code the levers (specialized_decode/levers/) wrap or copy.
   - vllm/v1/worker/gpu/model_runner.py
@@ -544,6 +545,7 @@ steps:
   commands:
   - pytest -v -s tests/models/kimi_k3/amd_specialized_decode
   - pytest -v -s tests/models/kimi_k3/test_amd_kda_eagerprep.py
+  - pytest -v -s tests/models/kimi_k3/test_amd_mega_moe_capacity.py
   - >-
     pytest -v -s
     tests/models/kimi_k3/test_amd_latent_moe_runner.py::test_front_pair_real_constructor_reloads_graph_visible_weights

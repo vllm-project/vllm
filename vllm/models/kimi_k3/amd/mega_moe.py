@@ -32,7 +32,12 @@ import torch
 
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    CUDAGraphMode,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -119,6 +124,35 @@ def _select_mtpr(vllm_config: VllmConfig, world: int) -> int:
     return mtpr
 
 
+def _select_main_mtpr(compilation: CompilationConfig, world: int, mtpr: int) -> int:
+    main = envs.VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR
+    if main == 0:
+        return mtpr
+    if main < 0 or main & (main - 1) or main > mtpr:
+        raise ValueError(
+            "VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR must be 0 or a positive "
+            f"power of two <= {mtpr}; got {main}"
+        )
+    if main == mtpr:
+        return main
+    uncaptured_rows = min(
+        mtpr, max(0, envs.VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS - 1)
+    )
+    captured_rows = 0
+    if compilation.cudagraph_mode != CUDAGraphMode.NONE:
+        capture_tokens = compilation.max_cudagraph_capture_size
+        if capture_tokens is None:
+            raise ValueError("MegaMoE main capacity requires resolved graph sizes")
+        captured_rows = cdiv(cdiv(capture_tokens, _SP_ROW_ALIGN) * _SP_ROW_ALIGN, world)
+    required = max(uncaptured_rows, captured_rows)
+    if main < required:
+        raise ValueError(
+            f"MegaMoE main capacity {main} cannot hold {required} rows/rank "
+            "required by the large-input threshold or graph captures"
+        )
+    return main
+
+
 _SHMEM_READY = False
 
 
@@ -157,6 +191,8 @@ class _K3MegaMoERuntime:
 
         vllm_config = get_current_vllm_config()
         moe = method.moe
+        assert moe.activation_situ_beta is not None
+        assert moe.activation_situ_linear_beta is not None
         self.rank, self.world = method.ep_rank, method.ep_size
         if torch.accelerator.current_device_index() != self.rank:
             # MegaMoEV2 places its buffers on cuda:<rank>.
@@ -167,6 +203,14 @@ class _K3MegaMoERuntime:
             )
         _ensure_mori_shmem()
         self.mtpr = _select_mtpr(vllm_config, self.world)
+        self.main_mtpr = _select_main_mtpr(
+            vllm_config.compilation_config, self.world, self.mtpr
+        )
+        capacity_args = (
+            {"large_m_max_tok_per_rank": self.mtpr}
+            if self.main_mtpr != self.mtpr
+            else {}
+        )
         small_max = envs.VLLM_ROCM_K31_MEGA_MOE_SMALL_M_MAX_ROWS
         small_mtprs = tuple(m for m in _SMALL_M_MTPRS if m <= max(small_max, 256))
         hf = vllm_config.model_config.hf_text_config
@@ -183,22 +227,27 @@ class _K3MegaMoERuntime:
             w1_scale=layer.w13_weight_scale,
             w2=layer.w2_weight,
             w2_scale=layer.w2_weight_scale,
-            max_tok_per_rank=self.mtpr,
+            max_tok_per_rank=self.main_mtpr,
             swiglu_limit=0.0,
             act="situv2",
             situ_beta=float(moe.activation_situ_beta),
             situ_linear_beta=float(moe.activation_situ_linear_beta),
             large_m_state_slots=self.layer_slots,
             small_m_mtprs=small_mtprs,
+            **capacity_args,
         )
+        if self.main_mtpr < self.mtpr and not self.mega.large_m_available:
+            raise ValueError("Separate MegaMoE main capacity requires the large-M path")
         # 0 when aiter did not build the small-input path (AITER_MEGA_SMALL_M).
         self.small_rows = min(self.mega.small_m_mtpr, small_max)
         logger.info(
             "Kimi-K3 AITER MegaMoE: EP%d, %d experts/rank, max_tok_per_rank=%d, "
-            "large-input path %s, small-input path up to %d rows/rank",
+            "main capacity=%d, large-input path %s, "
+            "small-input path up to %d rows/rank",
             self.world,
             method.num_local_experts,
             self.mtpr,
+            self.main_mtpr,
             "on" if self.mega.large_m_available else "off",
             self.small_rows,
         )
@@ -240,13 +289,20 @@ class _K3MegaMoERuntime:
                 x, topk_weights, topk_ids, max_tokens=rows, slice_output=False
             )
             return out[:rows]
+        use_large = (
+            self.mega.large_m_available
+            and rows >= envs.VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if rows > self.main_mtpr and not use_large:
+            raise ValueError(
+                f"{rows} rows/rank exceed MegaMoE main capacity {self.main_mtpr} "
+                "without an eligible large-M path"
+            )
         if self.mega.large_m_available:
             # Every rank sees the same rows and capture state, so all take the
             # same path. Captured graphs keep the main path, as SGLang does.
-            self.mega.set_large_m_enabled(
-                rows >= envs.VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS
-                and not torch.cuda.is_current_stream_capturing()
-            )
+            self.mega.set_large_m_enabled(use_large)
         return self.mega.forward(
             x,
             topk_weights,

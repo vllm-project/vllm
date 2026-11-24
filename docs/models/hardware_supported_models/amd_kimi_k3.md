@@ -125,3 +125,20 @@ history-dependent attention workspaces and ragged long-context batches.
 Kimi amd_kernels prefill variants are warmed before persistent KV allocation and
 graph capture: their compilation inputs can exceed the serving batch size.
 Runtime compilation monitoring starts after the remaining startup work.
+
+## MegaMoE main and large-input capacity
+
+For `--moe-backend aiter_mega_moe`, `VLLM_ROCM_K31_MEGA_MOE_MTPR`
+retains the full per-rank input capacity. Set
+`VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR` to a smaller power of two to size the
+main-path workspace independently, while retaining the full capacity for
+the large-input path. Zero keeps the existing shared capacity.
+
+For example, TP8 with `max-num-batched-tokens=18432` requires 2304 rows per
+rank: a full capacity of 4096 can be paired with a main capacity of 1024.
+This requires an AITER build supporting `large_m_max_tok_per_rank` and an
+eligible large-M path. Main capacity must cover graph captures and calls
+below the large-input threshold. Unsupported combinations fail rather than
+passing an oversized batch to the main workspace. This configuration does
+not change expert placement or numerical precision; measure memory and
+performance on the actual workload before adopting it.

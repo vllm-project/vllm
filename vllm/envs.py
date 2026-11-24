@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
     VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
+    VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
     VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
     VLLM_ROCM_K31_MEGA_MOE_SMALL_M_MAX_ROWS: int = 256
     VLLM_ROCM_K31_LATENT_UP_PROJ_DP: bool = False
@@ -1870,6 +1871,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # max(2048, the next power of two of a full batch's share).
     "VLLM_ROCM_K31_MEGA_MOE_MTPR": lambda: int(
         os.getenv("VLLM_ROCM_K31_MEGA_MOE_MTPR", "0")
+    ),
+    # Separate main-path workspace from the full large-input capacity.
+    # 0 keeps the existing shared capacity; smaller values require large-M.
+    "VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR": lambda: int(
+        os.getenv("VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR", "0")
     ),
     # Calls of at least this many rows per rank take aiter's large-input path
     # when it was built (AITER_MEGA_LARGE_M=1); never under graph capture.
