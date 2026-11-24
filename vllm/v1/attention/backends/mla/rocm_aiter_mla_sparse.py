@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig, get_current_vllm_config
@@ -1509,6 +1510,49 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         rows_u8 = rows_u8.view(torch.uint8)
         lloc = cdiv(md.prefill_max_seq_len, il * w) * il
 
+        # VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES=X: gather the KV of a few requests
+        # at a time, so the gathered buffer stays near X instead of
+        # w * n_req * (longest request) bytes (every request is padded to the
+        # longest). Requests are grouped the same way on every rank.
+        budget = envs.VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES
+        row_bytes = rows_u8.shape[1]
+        if budget > 0 and n_req > 1 and w * n_req * lloc * row_bytes > budget:
+            groups = getattr(md, "_dcp_kvgather_groups", None)
+            if groups is None:
+                seq_cpu = cast(torch.Tensor, md.seq_lens)[d0 : d0 + n_req].tolist()
+                qsl_cpu = md.query_start_loc[d0 : d0 + n_req + 1].tolist()
+                groups, a, mx = [], 0, 0
+                for r in range(n_req):
+                    m2 = max(mx, cdiv(seq_cpu[r], il * w) * il)
+                    if r > a and w * (r + 1 - a) * m2 * row_bytes > budget:
+                        groups.append((a, r, mx))
+                        a, m2 = r, cdiv(seq_cpu[r], il * w) * il
+                    mx = m2
+                groups.append((a, n_req, mx))
+                q0 = qsl_cpu[0]
+                groups = [
+                    (a, b, gl, qsl_cpu[a] - q0, qsl_cpu[b] - q0) for a, b, gl in groups
+                ]
+                md._dcp_kvgather_groups = groups  # type: ignore[attr-defined]
+            out = torch.empty(
+                (t, q.shape[1], self.kv_lora_rank),
+                dtype=md.attn_out_dtype,
+                device=dev,
+            )
+            for a, b, gl, ra, rb in groups:
+                self._kvgather_attend(
+                    q[ra:rb],
+                    out[ra:rb],
+                    rows_u8,
+                    stride_rows,
+                    md,
+                    row0 + ra,
+                    d0 + a,
+                    b - a,
+                    gl,
+                )
+            return out
+
         # This rank's local rows of each prefill request at a fixed stride lloc.
         # They depend only on the step's metadata, which every sparse MLA
         # layer of the group shares: build them once per metadata object.
@@ -1562,6 +1606,76 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 has_invalid=True,
             )
         return out
+
+    def _kvgather_attend(
+        self,
+        q: torch.Tensor,
+        out: torch.Tensor,
+        rows_u8: torch.Tensor,
+        stride_rows: int,
+        md: ROCMAiterMLASparseMetadata,
+        row0: int,
+        req0: int,
+        n_req: int,
+        lloc: int,
+    ) -> None:
+        """sparse_dcp_prefill_kvgather for requests [req0, req0 + n_req) only,
+        whose query rows are q (batch rows row0...), padded to lloc."""
+        from vllm.distributed import get_dcp_group
+
+        assert self.topk_indices_buffer is not None
+        w, me = self.dcp_world_size, self.dcp_rank
+        il, bs = md.cp_kv_cache_interleave_size, md.block_size
+        t, dev = q.shape[0], q.device
+        cache = getattr(md, "_dcp_kvgather_gslots", None)
+        if cache is None:
+            cache = {}
+            md._dcp_kvgather_gslots = cache  # type: ignore[attr-defined]
+        slots = cache.get(req0)
+        if slots is None:
+            seq = cast(torch.Tensor, md.seq_lens)[req0 : req0 + n_req]
+            local_len = get_dcp_local_seq_lens(seq, w, me, il)
+            lp = torch.arange(lloc, device=dev, dtype=torch.int64)
+            bt = md.block_table[req0 : req0 + n_req]
+            blk = torch.gather(
+                bt, 1, (lp // bs).clamp(max=bt.shape[1] - 1).expand(n_req, -1)
+            ).to(torch.int64)
+            slots = blk * stride_rows + lp % bs
+            slots = torch.where(lp[None, :] < local_len[:, None], slots, 0).flatten()
+            cache[req0] = slots
+        local = rows_u8.index_select(0, slots)
+        gathered = get_dcp_group().all_gather(local, dim=0)  # [w*n_req*lloc, B]
+        del local
+        if not t:
+            return
+        pos = self.topk_indices_buffer[row0 : row0 + t, : md.topk_tokens]
+        idx = torch.empty((t, md.topk_tokens), dtype=torch.int32, device=dev)
+        _kvgather_rows_kernel[(t, triton.cdiv(md.topk_tokens, 512))](
+            pos,
+            pos.stride(0),
+            md.req_id_per_token[row0:],
+            idx,
+            req0,
+            n_req * lloc,
+            lloc,
+            il,
+            w,
+            md.topk_tokens,
+            512,
+        )
+        indptr = torch.arange(t + 1, dtype=torch.int32, device=dev) * md.topk_tokens
+        with _prefill_sparse_mla_launch():
+            rocm_aiter_ops.triton_sparse_mla_fwd(
+                q,
+                gathered.unsqueeze(1),
+                out,
+                self.scale,
+                indptr,
+                idx.flatten(),
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                has_invalid=True,
+            )
 
     def forward_mqa(
         self,

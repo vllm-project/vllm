@@ -1000,6 +1000,12 @@ class Worker(WorkerBase):
         if not self.model_config.enforce_eager:
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+        elif self.use_v2_model_runner:
+            # No capture to cap the allocator after; eager mode still needs the
+            # headroom for lazy scratch / RCCL growth (VLLM_ROCM_MEM_HEADROOM_GIB).
+            from vllm.v1.worker.gpu.model_runner import _cap_allocator_headroom
+
+            _cap_allocator_headroom()
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (

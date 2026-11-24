@@ -58,8 +58,9 @@ MOE_BACKEND = "aiter_mega_moe"
 # Sequence-parallel prefill pads the batch to this many rows (see
 # sequence_parallel._ROW_ALIGN); the capacity must hold its per-rank share.
 _SP_ROW_ALIGN = 128
-# Capacities the aiter large-input path can be built at (LARGE_M_MTPRS).
-_LARGE_M_MTPRS = (2048, 4096, 8192)
+# Capacities the aiter large-input path is built at (a subset of aiter's LARGE_M_MTPRS).
+# 1280 holds a 10240-token prefill over 8 ranks (needs aiter with 1024 / 1280).
+_LARGE_M_MTPRS = (1024, 1280, 2048, 4096, 8192)
 _SMALL_M_MTPRS = (256, 512)
 
 
@@ -102,9 +103,14 @@ def _select_mtpr(vllm_config: VllmConfig, world: int) -> int:
     need = _required_rows_per_rank(vllm_config, world)
     mtpr = envs.VLLM_ROCM_K31_MEGA_MOE_MTPR
     if mtpr <= 0:
-        mtpr = max(_LARGE_M_MTPRS[0], next_power_of_2(need))
-    if mtpr & (mtpr - 1):
-        raise ValueError(f"VLLM_ROCM_K31_MEGA_MOE_MTPR={mtpr} must be a power of two")
+        # 1024 / 1280 need an aiter with non-power-of-two MegaMoE capacities, so
+        # they are only used when set explicitly.
+        mtpr = max(2048, next_power_of_2(need))
+    if mtpr not in _LARGE_M_MTPRS and mtpr & (mtpr - 1):
+        raise ValueError(
+            f"VLLM_ROCM_K31_MEGA_MOE_MTPR={mtpr} must be one of {_LARGE_M_MTPRS} "
+            "or a power of two"
+        )
     if mtpr < need:
         raise ValueError(
             f"VLLM_ROCM_K31_MEGA_MOE_MTPR={mtpr} is below the {need} rows per rank "

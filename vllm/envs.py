@@ -139,6 +139,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
     VLLM_ROCM_ALL_GATHER_USE_PYNCCL: bool = False
     VLLM_DCP_A2A_USE_PYNCCL: bool = False
+    VLLM_ROCM_DCP_A2A_CHUNK_ROWS: int = 0
+    VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES: int = 0
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_DCP_AITER_ALLGATHER: bool = False
@@ -1344,6 +1346,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DCP_A2A_USE_PYNCCL": lambda: (
         os.getenv("VLLM_DCP_A2A_USE_PYNCCL", "0").lower() in ("1", "true")
     ),
+    # Eager DCP all-to-all combine in chunks of this many rows (0 = one shot).
+    # Keeps the two packed buffers at a fixed size instead of ~1 GiB per large
+    # prefill step, which fragments the caching allocator.
+    "VLLM_ROCM_DCP_A2A_CHUNK_ROWS": lambda: int(
+        os.getenv("VLLM_ROCM_DCP_A2A_CHUNK_ROWS", "0")
+    ),
+    # ROCm sparse-MLA DCP prefill KV gather: gather a few requests at a time so
+    # the gathered buffer stays near this many bytes (0 = all requests at once).
+    "VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES": lambda: int(
+        os.getenv("VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES", "0")
+    ),
     # Use AITER's CustomAllreduce as the custom-allreduce backend inside vLLM's
     # CudaCommunicator on ROCm. Also enables AITER AG/RS for DP communication.
     "VLLM_ROCM_USE_AITER_CUSTOM_AR": lambda: (
@@ -1852,8 +1865,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
     ),
     # Kimi-K3 routed experts on AITER MegaMoEV2 (--moe-backend aiter_mega_moe,
-    # vllm/models/kimi_k3/amd/mega_moe.py). Capacity in rows per rank: a power
-    # of two; 0 picks max(2048, the next power of two of a full batch's share).
+    # vllm/models/kimi_k3/amd/mega_moe.py). Capacity in rows per rank: 1024,
+    # 1280 (both need an aiter that supports them) or a power of two; 0 picks
+    # max(2048, the next power of two of a full batch's share).
     "VLLM_ROCM_K31_MEGA_MOE_MTPR": lambda: int(
         os.getenv("VLLM_ROCM_K31_MEGA_MOE_MTPR", "0")
     ),
