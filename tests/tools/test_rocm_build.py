@@ -179,6 +179,7 @@ if [[ $1 == meta-data && $2 == exists ]]; then  # the base step records at META_
   n=$(( $(cat "$CALLS.n" 2>/dev/null || echo 0) + 1 )); echo $n > "$CALLS.n"
   exit $(( n < ${META_AFTER:-1} ? 100 : 0 ))
 fi
+[[ $1 == step && $BASE_STATE == missing ]] && exit 1  # not in this build
 [[ $1 == step ]] && { echo "${BASE_STATE:-finished}"; exit 0; }
 [[ $1 == meta-data ]] && { echo "ref@sha256:$(printf '0%.0s' {1..64})"; exit 0; }
 echo "upload ${PWD##*/}/$3" >> "$CALLS"
@@ -348,14 +349,15 @@ def test_ci_build_skips_the_kernel_symbol_map_by_default(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "base, expected", [("running", 0), ("failed", 1), ("hung", 76)]
+    "base, expected", [("running", 0), ("failed", 1), ("hung", 76), ("missing", 1)]
 )
 def test_the_image_build_waits_for_the_base_step(tmp_path, base, expected):
     # The steps start together: build once the base step records the images, fail
-    # if it finished without them, and leave a long one (a stack rebuild) to a retry.
+    # if it finished without them or is not in this build (nothing to wait for),
+    # and leave a long one (a stack rebuild) to a retry.
     status, stderr, calls = run_ci_build(
         tmp_path,
-        BASE_STATE="finished" if base == "failed" else "running",
+        BASE_STATE={"failed": "finished", "missing": "missing"}.get(base, "running"),
         META_AFTER="3" if base == "running" else "99",
         ROCM_BASE_WAIT_MINUTES="0" if base == "hung" else "120",
     )
