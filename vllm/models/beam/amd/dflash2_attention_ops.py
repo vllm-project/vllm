@@ -8,8 +8,8 @@ KV head, segment) walks a slice of the *visible* key range, with all query
 heads that share the KV head packed into the MMA rows; a second kernel merges
 the per-segment partials with log-sum-exp weights.
 
-KV cache: logical ``[num_blocks, num_kv_heads, block_size, 2 * head_size]``
-with K in ``[..., :head_size]`` and V in ``[..., head_size:]``; any stride
+KV cache: logical `[num_blocks, num_kv_heads, block_size, 2 * head_size]`
+with K in `[..., :head_size]` and V in `[..., head_size:]`; any stride
 order whose innermost dimension is contiguous is accepted. The cache is the
 query dtype or per-tensor-scaled fp8.
 """
@@ -207,8 +207,8 @@ def _dflash2_split_kv_merge(
 def split_kv_workspace(
     max_rows: int, num_heads: int, head_size: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """fp32 partial (O, m, l) buffers for up to ``max_rows`` (token,
-    segment) pairs of ``num_heads`` heads."""
+    """fp32 partial (O, m, l) buffers for up to `max_rows` (token,
+    segment) pairs of `num_heads` heads."""
     head_pad = triton.next_power_of_2(head_size)
     part_o = torch.empty(
         max_rows * num_heads * head_pad, dtype=torch.float32, device=device
@@ -226,7 +226,7 @@ def choose_num_segments(
     max_rows: int,
     target_programs: int,
 ) -> int:
-    """Smallest power-of-two segment count that fills ``target_programs``
+    """Smallest power-of-two segment count that fills `target_programs`
     partial programs, capped by the workspace."""
     base = max(1, num_seqs * num_q_blocks * num_kv_heads)
     segments = 1
@@ -254,9 +254,9 @@ def dflash2_split_kv_attention(
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
 ) -> None:
-    """``query``/``output``: ``[num_tokens, num_heads, head_size]``.
+    """`query`/`output`: `[num_tokens, num_heads, head_size]`.
 
-    An fp8 ``kv_cache`` holds ``K / k_scale`` and ``V / v_scale``; the scales
+    An fp8 `kv_cache` holds `K / k_scale` and `V / v_scale`; the scales
     are one-element fp32 tensors.
     """
     num_tokens, num_heads, head_size = query.shape

@@ -186,7 +186,7 @@ def test_split_kv_graph_replay():
     ]:
         fill(context_lens, query_lens)
         graph.replay()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         num_tokens = sum(query_lens)
         expected = _reference(
             q, kv, query_start_loc, seq_lens, block_table, scale, window, False

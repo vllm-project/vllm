@@ -3,13 +3,13 @@
 """Model-local attention backend for the Beam DFlash2 drafter on ROCm.
 
 The drafter runs a handful of query tokens per request against a long context
-under a non-causal sliding window. Generic prefix-prefill kernels walk the
-whole context serially from position 0 with one program per (request, head);
-this backend splits only the visible window across segments instead (see
-``dflash2_attention_ops``).
+under a non-causal sliding window. The generic prefix-prefill kernel walks the
+visible window serially with one program per (request, head), which leaves
+most of the GPU idle at decode batch sizes; this backend splits the window
+across segments instead (see `dflash2_attention_ops`).
 
-The KV cache uses the default ``[num_blocks, num_kv_heads, block_size,
-2 * head_size]`` layout so the fused QK-norm/RoPE/KV-insert path can write it.
+The KV cache uses the default `[num_blocks, num_kv_heads, block_size,
+2 * head_size]` layout so the fused QK-norm/RoPE/KV-insert path can write it.
 """
 
 from dataclasses import dataclass
@@ -20,6 +20,7 @@ import torch
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.platforms import current_platform
+from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -195,10 +196,9 @@ class BeamDFlash2AttentionImpl(AttentionImpl[BeamDFlash2AttentionMetadata]):
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
-        device = torch.device("cuda", torch.cuda.current_device())
-        self.target_programs = (
-            2 * torch.cuda.get_device_properties(device).multi_processor_count
-        )
+        device_index = torch.accelerator.current_device_index()
+        device = torch.device("cuda", device_index)
+        self.target_programs = 2 * num_compute_units(device_index)
         max_num_seqs = get_current_vllm_config().scheduler_config.max_num_seqs
         rows = max(_MIN_WORKSPACE_ROWS, 16 * max_num_seqs)
         self.workspace = _workspace(rows, num_heads, head_size, device)
