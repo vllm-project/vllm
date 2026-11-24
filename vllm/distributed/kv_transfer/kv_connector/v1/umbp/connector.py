@@ -244,6 +244,24 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
         self._bind_scheduler_namespace(UMBPNamespace(namespaces.pop()))
 
+    def get_known_num_matched_tokens(self, request: Request) -> int | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.get_known_num_matched_tokens(request)
+
+    def estimate_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> int | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.estimate_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+
+    def on_load_failure(self, request_ids: set[str]) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.on_load_failure(request_ids)
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:

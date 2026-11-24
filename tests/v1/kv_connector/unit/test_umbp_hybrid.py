@@ -23,6 +23,13 @@ from tests.v1.kv_connector.umbp_test_utils import (
     new_kv_cache_group,
     uniform_spec,
 )
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    KVTransferConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     scheduler as umbp_scheduler,
@@ -57,6 +64,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
 )
 from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
@@ -65,12 +73,17 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
+    MambaSpec,
     MLAAttentionSpec,
     SlidingWindowSpec,
     SparseCacheRole,
 )
+from vllm.v1.request import Request
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -219,6 +232,124 @@ def test_store_plans_store_each_groups_complete_blocks():
     request.block_ids[0].append(6)
     plans = scheduler._store_plans(request, tracker, 64)
     assert sorted((plan.group_id, plan.block_id) for plan in plans) == [(0, 6), (1, 5)]
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2, 8])
+def test_unsharded_draft_keeps_replay_window(dcp_size):
+    """Target DCP must not change the draft pages retained before a checkpoint."""
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=64, enable_prefix_caching=True, prefix_match_unit=128
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector", kv_role="kv_both"
+        ),
+    )
+    target = FullAttentionSpec(
+        block_size=9216 // dcp_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float16,
+    )
+    draft = SlidingWindowSpec(
+        block_size=1152,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float16,
+        sliding_window=2048,
+        dcp_sharded=False,
+    )
+    cache = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["target"], target),
+            new_kv_cache_group(["draft"], draft),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    scheduler = UMBPStoreConnectorScheduler(config, cache, None, None)
+    request = Request("replay", [42] * 10191, SamplingParams(max_tokens=8), None)
+    try:
+        mask = scheduler._store_mask(request, 1, range(8))
+        assert scheduler.block_size == 9216
+        # The 2048-token window ending at 9216 spans draft pages 6 and 7.
+        assert mask is not None and mask[6] and mask[7], mask
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("partial_hits", [False, True])
+@pytest.mark.parametrize("length", [2047, 9215, 10191, 16383, 32511])
+def test_store_mask_keeps_coordinator_replay_window(length, partial_hits):
+    """A partial checkpoint still needs full draft pages before its tail page."""
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=64, enable_prefix_caching=True, prefix_match_unit=128
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=8,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"enable_partial_hash_hits": partial_hits},
+        ),
+    )
+    target = FullAttentionSpec(
+        block_size=1152, num_kv_heads=1, head_size=128, dtype=torch.float16
+    )
+    state = MambaSpec(
+        block_size=1152,
+        shapes=((4,),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+    )
+    draft = SlidingWindowSpec(
+        block_size=1152,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float16,
+        sliding_window=2048,
+        dcp_sharded=False,
+    )
+    cache = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["target"], target),
+            new_kv_cache_group(["state"], state),
+            new_kv_cache_group(["draft"], draft),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    scheduler = UMBPStoreConnectorScheduler(config, cache, None, None)
+    request = Request("replay", [42] * length, SamplingParams(max_tokens=8), None)
+    try:
+        fine_grained = (
+            partial_hits and SlidingWindowManager.supports_fine_grained_hash_lookup
+        )
+        assert scheduler._lookup_coordinator is not None
+        assert scheduler._lookup_coordinator.enable_partial_hash_hits == fine_grained
+        unit = 128 if fine_grained else 9216
+        boundary = (length - 1) // unit * unit
+        # Only full pages are positional stores; the partial tail is handed off.
+        first = max(0, boundary - 2047) // 1152
+        end = boundary // 1152
+        mask = scheduler._store_mask(request, 2, range(length // 1152))
+        assert mask is not None
+        assert {index for index, kept in enumerate(mask) if kept} == set(
+            range(first, end)
+        )
+    finally:
+        scheduler.close()
 
 
 def test_store_plans_apply_core_reachable_block_mask(monkeypatch):
@@ -764,6 +895,50 @@ def test_scheduler_stores_exact_hybrid_boundary_state():
     assert plan.key == scheduler.codec.key(b"a", 1)
 
 
+def test_scheduler_stores_draft_sliding_page_at_hybrid_boundary():
+    config = _hybrid_kv_cache_config()
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            _sliding_spec(uniform_spec(config.kv_cache_groups[0]), 32),
+            is_eagle_group=True,
+        )
+    )
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "load_async": False}, prefix_match_unit=4),
+        config,
+        _SchedulerHandle([]),
+        BlockIdentityCodec(UMBPNamespace("hybrid-draft")),
+    )
+    block_ids = ([1], [8], [10])
+    request = make_request(
+        "hybrid-draft",
+        block_ids=block_ids,
+        num_tokens=12,
+        num_computed_tokens=12,
+        block_hashes=[b"a", b"b", b"c"],
+    )
+    scheduler.update_state_after_alloc(
+        request,
+        SimpleNamespace(get_block_ids=lambda group_ids: block_ids),
+        0,
+    )
+    metadata = scheduler.build_connector_meta(
+        make_scheduler_output(
+            block_state=SimpleNamespace(
+                boundary_state_offloads={"hybrid-draft": [(1, 8, 12)]}
+            ),
+        )
+    )
+
+    assert {(plan.group_id, plan.block_id) for plan in metadata.store_plans} == {
+        (0, 1),
+        (1, 8),
+        (2, 10),
+    }
+    assert all(plan.key.endswith(b"c".hex()) for plan in metadata.store_plans)
+
+
 @pytest.mark.parametrize("local_tokens", [0, 16])
 def test_scheduler_partial_prefix_loads_full_page_at_absolute_index(
     local_tokens, monkeypatch
@@ -930,7 +1105,7 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
 )
 @pytest.mark.parametrize("request_state", ["running", "finished"])
 def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
-    """A boundary inside an attention block restores byte for byte.
+    """A boundary restores target, state, and draft SWA bytes exactly.
 
     Core hands it off while the request runs, or keeps it as the finished tail.
     """
@@ -943,6 +1118,13 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
             )
         )
     config = _hybrid_kv_cache_config()
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            _sliding_spec(uniform_spec(config.kv_cache_groups[0]), 32),
+            is_eagle_group=True,
+        )
+    )
     groups = config.kv_cache_groups
     config = replace(
         config,
@@ -998,11 +1180,11 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
         num_computed_tokens=12,
         block_hashes=[b"a", b"b", b"c"],
     )
-    source_ids = ([1], [2])
+    source_ids = tuple([block_id] for block_id in range(1, len(groups) + 1))
     scheduler.update_state_after_alloc(
         request, SimpleNamespace(get_block_ids=lambda group_ids: source_ids), 0
     )
-    sources = [pool.blocks[1], pool.blocks[2]]
+    sources = [pool.blocks[block_ids[0]] for block_ids in source_ids]
     if request_state == "finished":
         pool.touch(sources)
         assert not scheduler.register_finished_partial_tail(
@@ -1023,7 +1205,7 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
         )
     try:
         metadata = scheduler.build_connector_meta(output)
-        assert len(metadata.store_plans) == 2
+        assert len(metadata.store_plans) == len(groups)
         worker.enqueue_stores(metadata)
         worker.wait_for_save()
         deadline = time.monotonic() + 10
@@ -1036,14 +1218,19 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
                 )
             )
             time.sleep(0.001)
-        assert [block.ref_cnt for block in sources] == [0, 0]
+        assert [block.ref_cnt for block in sources] == [0] * len(groups)
         for cache in caches.values():
             cache.zero_()
 
         request.request_id = "replay"
         assert scheduler.get_num_new_matched_tokens(request, 0) == (12, True)
+        destination_ids = tuple(
+            [block_id] for block_id in range(len(groups) + 1, 2 * len(groups) + 1)
+        )
         scheduler.update_state_after_alloc(
-            request, SimpleNamespace(get_block_ids=lambda group_ids: ([3], [4])), 12
+            request,
+            SimpleNamespace(get_block_ids=lambda group_ids: destination_ids),
+            12,
         )
         worker.start_load_kv(
             None, scheduler.build_connector_meta(make_scheduler_output())
@@ -1054,7 +1241,11 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
             time.sleep(0.001)
         assert finished == (None, {"replay"})
         assert worker.get_failed_recving() == set()
-        for block_id, (name, cache) in enumerate(caches.items(), 3):
+        for block_id, (name, cache) in zip(
+            range(len(groups) + 1, 2 * len(groups) + 1),
+            caches.items(),
+            strict=True,
+        ):
             expected = torch.zeros_like(cache)
             expected[block_id] = pages[name]
             assert torch.equal(cache, expected), name
@@ -1191,3 +1382,44 @@ def test_several_cache_groups_report_failed_loads_per_request(several_groups):
     assert worker.get_finished(set()) == (None, {"req"})
     assert worker.get_failed_recving() == ({"req"} if several_groups else set())
     assert worker.get_block_ids_with_load_errors() == (set() if several_groups else {3})
+
+
+@pytest.mark.parametrize(
+    ("changes", "compatible"),
+    [
+        ({"num_speculative_blocks": 0}, True),
+        ({"shapes": ((2, 8), (4, 4, 8))}, False),
+        ({"dtypes": (torch.float32, torch.float32)}, False),
+        ({"block_size": 32}, False),
+        ({"mamba_cache_mode": "all"}, False),
+    ],
+    ids=["reservations", "same-byte-size-shape", "dtype", "boundary", "cache-mode"],
+)
+def test_mamba_checkpoint_identity_ignores_only_reservations(changes, compatible):
+    """Capacity reservations may differ; checkpoint interpretation must match."""
+    config = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        cache_config=CacheConfig(block_size=16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector", kv_role="kv_both"
+        ),
+    )
+    spec = MambaSpec(
+        block_size=16,
+        shapes=((2, 8), (2, 8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+        num_speculative_blocks=3,
+    )
+
+    def key(state_spec):
+        cache = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["state"], state_spec)],
+            kv_cache_layout="BLHNC",
+        )
+        namespace = UMBPNamespace.from_vllm_config(config, cache)
+        return BlockIdentityCodec(namespace).key(b"same-prefix", group_id=0)
+
+    assert (key(spec) == key(replace(spec, **changes))) is compatible
