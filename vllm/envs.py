@@ -137,6 +137,8 @@ if TYPE_CHECKING:
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
+    VLLM_ROCM_ALL_GATHER_USE_PYNCCL: bool = False
+    VLLM_DCP_A2A_USE_PYNCCL: bool = False
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_DCP_AITER_ALLGATHER: bool = False
@@ -1325,6 +1327,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         .strip()
         .lower()
         in ("1", "true")
+    ),
+    # Opt in to reusing PyNccl for ROCm all-gather on any dimension. Falls back
+    # to the Torch backend if PyNccl is unavailable or the dtype is unsupported.
+    "VLLM_ROCM_ALL_GATHER_USE_PYNCCL": lambda: (
+        os.getenv("VLLM_ROCM_ALL_GATHER_USE_PYNCCL", "0").lower() in ("1", "true")
+    ),
+    # Opt in to grouped PyNccl send/recv for DCP packed all-to-all, reusing
+    # the DCP communicator instead of initializing the Torch NCCL/RCCL backend.
+    "VLLM_DCP_A2A_USE_PYNCCL": lambda: (
+        os.getenv("VLLM_DCP_A2A_USE_PYNCCL", "0").lower() in ("1", "true")
     ),
     # Use AITER's CustomAllreduce as the custom-allreduce backend inside vLLM's
     # CudaCommunicator on ROCm. Also enables AITER AG/RS for DP communication.

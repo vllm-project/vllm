@@ -1003,13 +1003,29 @@ def dcp_a2a_lse_reduce(
         query_start_loc=query_start_loc,
     )
 
-    work = dist.all_to_all_single(
-        recv_buffer.view(-1),
-        send_buffer.view(-1),
-        group=cp_group.device_group,
-        async_op=True,
+    pynccl_comm = getattr(
+        getattr(cp_group, "device_communicator", None), "pynccl_comm", None
     )
-    work.wait()
+    if (
+        envs.VLLM_DCP_A2A_USE_PYNCCL
+        and pynccl_comm is not None
+        and not pynccl_comm.disabled
+    ):
+        sends = send_buffer.view(world_size, -1)
+        recvs = recv_buffer.view(world_size, -1)
+        pynccl_comm.group_start()
+        for peer in range(world_size):
+            pynccl_comm.send(sends[peer], peer)
+            pynccl_comm.recv(recvs[peer], peer)
+        pynccl_comm.group_end()
+    else:
+        work = dist.all_to_all_single(
+            recv_buffer.view(-1),
+            send_buffer.view(-1),
+            group=cp_group.device_group,
+            async_op=True,
+        )
+        work.wait()
 
     return _dcp_a2a_unpack_combine(
         recv_buffer, D, lse_pack_dim, return_lse, is_lse_base_on_e
