@@ -381,7 +381,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         )
         # amd_kernels kda route: spec-only decode runs f_b + conv + recurrence + norm
         # in one launch (g1 is then only computed for batches that take the stock path).
-        self._akr_decode = akr_kda.setup(self)
+        self._akr_decode = not self.use_recoverssm and akr_kda.setup(self)
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:

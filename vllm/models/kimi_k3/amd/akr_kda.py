@@ -14,6 +14,7 @@ Sub-switch: VLLM_KIMI_AKR_KDA_DECODE=0 turns it off.
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd import akr_config, akr_switch
 
@@ -111,7 +112,7 @@ def run(
 
 
 def setup_recoverssm() -> bool:
-    if not akr_switch.on("RECOVERSSM_VERIFY"):
+    if envs.VLLM_BATCH_INVARIANT or not akr_config.on("kda"):
         return False
     lib = _lib()
     return all(

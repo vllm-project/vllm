@@ -66,9 +66,10 @@ main model's attention backend.
 
 ## DI compatibility
 
-- For RecoverSSM, set `VLLM_KIMI_AKR_RECOVERSSM_VERIFY=1` on the decode
-  worker to fuse post-convolution verification and gated RMSNorm on spec-only
-  batches. This switch defaults off and works with `VLLM_KIMI_AKR_KDA_DECODE=0`.
+- With RecoverSSM, the `kda` route automatically selects compact verification
+  and gated RMSNorm on supported spec-only batches. `VLLM_KIMI_AKR=0` or
+  disabling the `kda` route selects native verification. The existing
+  `KDA_DECODE` sub-switch controls the snapshot-based decode kernel.
   The compact-record entry is available in amd-kernels revision
   `e267aaac3a7417c0c57ff73c2fb2f9f265cb78c2`. Older packages, unsupported
   layouts and mixed batches use the existing verification path. Sampling

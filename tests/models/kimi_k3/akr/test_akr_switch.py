@@ -49,19 +49,20 @@ def test_kda_prefill_default_on(monkeypatch):
     assert akr_kda_prefill._env_on()
 
 
-def test_recoverssm_opt_in_with_snapshot_decode_off(monkeypatch):
+def test_recoverssm_follows_kda_route(monkeypatch):
+    from vllm import envs
     from vllm.models.kimi_k3.amd import akr_kda
 
     lib = SimpleNamespace()
     monkeypatch.setattr(akr_kda, "_lib", lambda: lib)
-    monkeypatch.setenv("VLLM_KIMI_AKR_KDA_DECODE", "0")
-    assert not akr_kda.setup_recoverssm()
-    monkeypatch.setenv("VLLM_KIMI_AKR_RECOVERSSM_VERIFY", "1")
     assert not akr_kda.setup_recoverssm()  # Package predates compact records.
     lib.kda_verify_rmsnorm = lambda *args: None
     lib.kda_verify_rmsnorm_unsupported_reason = lambda *args: None
+    monkeypatch.setenv("VLLM_KIMI_AKR_KDA_DECODE", "0")
     assert akr_kda.setup_recoverssm()
-    assert not akr_switch.on("KDA_DECODE")
+    with monkeypatch.context() as patch:
+        patch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+        assert not akr_kda.setup_recoverssm()
     monkeypatch.setattr(akr_config, "_routes", frozenset())
     assert not akr_kda.setup_recoverssm()
 
