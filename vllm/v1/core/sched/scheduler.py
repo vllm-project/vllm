@@ -56,6 +56,9 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.shortest_prefill_first import (
+    WINDOW as PREFILL_ORDER_WINDOW,
+)
 from vllm.v1.core.sched.shortest_prefill_first import ShortestPrefillFirstOrder
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
@@ -455,6 +458,11 @@ class Scheduler(SchedulerInterface):
         # VLLM_PREFILL_CADENCE_NO_ESCAPE: keep the hold when the waiting queue
         # does not drain (see the local cadence gate in schedule()).
         self.prefill_cadence_no_escape = envs.VLLM_PREFILL_CADENCE_NO_ESCAPE
+        # Share of a step kept for the waiting queue when the
+        # shortest-prefill-first admission reserve is empty.
+        self.prefill_admission_share = min(
+            max(envs.VLLM_PREFILL_ADMISSION_SHARE, 0.0), 0.9
+        )
         # A full interval back, so the first step is never gated.
         self.last_prefill_step = -self.local_prefill_interval
         # Steps that actually scheduled tokens. `current_step` counts every
@@ -912,6 +920,29 @@ class Scheduler(SchedulerInterface):
                     - self.num_waiting_for_streaming_input,
                 )
             )
+            if (
+                not reserved_prefill_tokens
+                and self.prefill_admission_share > 0
+                and self.running
+                and len(self.running) + self.num_waiting_for_streaming_input
+                < self.max_num_active_reqs
+                and any(
+                    r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                    for r in itertools.islice(self.waiting, PREFILL_ORDER_WINDOW)
+                )
+            ):
+                # No estimate-based reserve: without one the running prefills
+                # take the whole step and the waiting loop never runs.
+                admission_budget = min(token_budget, max(0, input_budget - draft_slots))
+                admission_reserve = (
+                    int(admission_budget * self.prefill_admission_share)
+                    // self.block_size
+                    * self.block_size
+                )
+                if admission_reserve >= self.block_size:
+                    # shortest = 0: applies to every running prefill.
+                    reserved_prefill_tokens = admission_reserve
+                    shortest_waiting_prefill = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:

@@ -146,6 +146,7 @@ if TYPE_CHECKING:
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS: bool = True
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS_LOG: bool = False
     VLLM_PREFILL_CADENCE_NO_ESCAPE: bool = False
+    VLLM_PREFILL_ADMISSION_SHARE: float = 0.0
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -1380,6 +1381,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # never drains, so without this the interval is not applied.
     "VLLM_PREFILL_CADENCE_NO_ESCAPE": lambda: (
         os.getenv("VLLM_PREFILL_CADENCE_NO_ESCAPE", "0").lower() in ("true", "1")
+    ),
+    # shortest_prefill_first with cache-aware admission: when no waiting
+    # request yields an admission reserve, keep this share of a step's token
+    # budget for the waiting queue instead of the running prefills.
+    # 0 disables it (default).
+    "VLLM_PREFILL_ADMISSION_SHARE": lambda: float(
+        os.getenv("VLLM_PREFILL_ADMISSION_SHARE", "0")
     ),
     # use aiter linear op if aiter ops are enabled
     # The following list of related ops

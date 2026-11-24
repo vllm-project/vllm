@@ -203,6 +203,8 @@ steps:
   depends_on:
   - image-build-amd
   source_file_dependencies:
+  - vllm/v1/core/sched/scheduler.py
+  - tests/v1/core/test_prefill_admission_share.py
   - vllm/distributed/kv_transfer/kv_connector/v1/moriio/
   - vllm/v1/kv_cache_interface.py
   - tests/v1/kv_connector/unit/test_moriio_hma_scheduler.py
@@ -216,6 +218,7 @@ steps:
   commands:
   - python -c 'import mori.io'
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s v1/core/test_prefill_admission_share.py
   - >-
     pytest -v -s
     v1/kv_connector/unit/test_moriio_hma_scheduler.py
