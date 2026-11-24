@@ -52,10 +52,17 @@ For example, `KDA_DECODE`, `KDA_PREFILL`, `QGATHER`, `SCORE_TOPK`, `EXPERTS`,
 `CTXPROJ`, and `MARKOV` control the corresponding operations above. See
 `akr_switch.py`, `akr_dsa.py`, and `akr_nonlayer.py` for the full dispatch tables.
 `K1` and `K2` default off and require `decode_backend=latency_specialized`.
+They select the specialized c4 kernels, not speculative K1/K2 or the general
+AKR integration. Ordinary high-throughput serving does not need either switch.
 `FINALNORM` and `SHARDED` also default off; `SHARDED` additionally requires
 `--enable-batch-sharded-sampling`. `SKINNY_GEMM` has no implementation in this
 revision. KDA prefill accepts `VLLM_KIMI_AKR_KDA_PREFILL_IMPL=auto|mega|staged`;
 short mixed decode/prefill steps remain on the existing path.
+
+For released DSpark with FP8 draft KV, select
+`"attention_backend": "KIMI_K3_FLYDSL_SWA_GQA"` inside `--speculative-config`.
+This selects draft attention independently of K1/K2; it does not select the
+main model's attention backend.
 
 ## DI compatibility
 
