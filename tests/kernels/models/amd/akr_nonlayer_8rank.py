@@ -499,6 +499,8 @@ def worker(rank, port, names):
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(TESTS)
-    port = 29500 + (hash(tuple(names)) % 400)
-    mp.spawn(worker, args=(port, names), nprocs=8)
+    # Communicators cache their capacity per process; isolate different scenarios.
+    for name in names:
+        port = 29500 + (hash(name) % 400)
+        mp.spawn(worker, args=(port, [name]), nprocs=8)
     print("PASS", names)
