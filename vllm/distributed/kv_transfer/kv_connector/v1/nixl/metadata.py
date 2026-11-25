@@ -332,9 +332,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): KV checksums of push_finished_blocks requests,
         # sent to D on the WRITE completion notif.
         self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
-        # Push mode (D side): requests whose registration deadline expired
-        # this step without a push completion, for the D worker to record.
-        self.push_registration_expired: list[ReqId] = []
 
     def _add_new_req(
         self,
