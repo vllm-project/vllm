@@ -7,19 +7,14 @@
 
 #include "dispatch_utils.h"
 #include "cutlass_extensions/common.hpp"
+#include "grouped_mm_swap_ab.hpp"
 
 #include <iostream>
 
 constexpr uint64_t THREADS_PER_EXPERT = 512;
-// Swap-AB thresholds on the number of routed rows. They must match the
-// dispatch logic in run_cutlass_moe_mm_sm90() / run_cutlass_moe_mm_sm120()
-// and swap_ab in run_cutlass_moe_fp8().
-constexpr int SWAP_AB_THRESHOLD = 64;
-constexpr int SWAP_AB_THRESHOLD_SM120 = 128;
 
 static int swap_ab_threshold() {
-  int32_t const sm = get_sm_version_num();
-  return sm >= 120 && sm < 130 ? SWAP_AB_THRESHOLD_SM120 : SWAP_AB_THRESHOLD;
+  return cutlass_moe_swap_ab_threshold(get_sm_version_num());
 }
 
 template <bool SWAP_AB>

@@ -7,6 +7,7 @@
 #include "cutlass/cutlass.h"
 #include "cutlass_extensions/common.hpp"
 #include "grouped_mm_c3x.cuh"
+#include "grouped_mm_swap_ab.hpp"
 
 using namespace cute;
 
@@ -85,8 +86,8 @@ void run_cutlass_moe_mm_sm120(torch::stable::Tensor& out_tensors,
   // tiles, which load less data per output than 64-row tiles.
   static bool const is_sm121 = get_sm_version_num() == 121;
 
-  // Swap-AB for m <= SWAP_AB_THRESHOLD_SM120 (moe_data.cu) to reduce padding
-  if (m <= 128) {
+  // Swap-AB for small M (see grouped_mm_swap_ab.hpp) to reduce padding
+  if (m <= SWAP_AB_THRESHOLD_SM120) {
     cutlass_group_gemm_caller<Cutlass3xGemmM128>(
         out_tensors, a_tensors, b_tensors, a_scales, b_scales, expert_offsets,
         problem_sizes, a_strides, b_strides, c_strides, per_act_token,

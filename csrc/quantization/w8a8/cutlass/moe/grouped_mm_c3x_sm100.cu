@@ -6,6 +6,7 @@
 
 #include "cutlass/cutlass.h"
 #include "grouped_mm_c3x.cuh"
+#include "grouped_mm_swap_ab.hpp"
 
 using namespace cute;
 
@@ -95,7 +96,7 @@ void run_cutlass_moe_mm_sm100(torch::stable::Tensor& out_tensors,
   uint32_t const m = a_tensors.size(0);
   uint32_t const n = out_tensors.size(1);
 
-  if (m <= 64) {
+  if (m <= SWAP_AB_THRESHOLD) {
     cutlass_group_gemm_caller<Cutlass3xGemmM64>(
         out_tensors, a_tensors, b_tensors, a_scales, b_scales, expert_offsets,
         problem_sizes, a_strides, b_strides, c_strides, per_act_token,

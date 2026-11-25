@@ -56,8 +56,8 @@ from vllm.scalar_type import scalar_types
 
 @functools.cache
 def _swap_ab_threshold() -> int:
-    # Swap-AB reduces padding for small M. Must match SWAP_AB_THRESHOLD{,_SM120}
-    # in csrc/quantization/w8a8/cutlass/moe/moe_data.cu.
+    # Swap-AB reduces padding for small M. Must match cutlass_moe_swap_ab_threshold()
+    # in csrc/quantization/w8a8/cutlass/moe/grouped_mm_swap_ab.hpp.
     return 128 if current_platform.is_device_capability_family(120) else 64
 
 
