@@ -421,6 +421,12 @@ class ShardedNIXLTrainerWeightTransferEngine(
         # no route: every deployment pulls from the trainer, as the default
         return {k: v for k, v in asdict(info).items() if v is not None}
 
+    def _fail_producers(self, message: str) -> None:
+        """Fail this sync on this rank's server. Telling the other ranks'
+        servers is not written yet."""
+        with contextlib.suppress(Exception):
+            self._rpc("set_gather_error", message, self._sync_idx)
+
     def shutdown(self) -> None:
         if self._server is None:
             return
