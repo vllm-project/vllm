@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Sharded NIXL weight transfer engine (trainer side).
+
+The NIXL transport of `sharded_trainer`: every trainer rank's server is a
+child process of the rank that shares the rank's GPU over CUDA IPC, and the
+rank calls it over a socket that only the two of them hold.
+"""
+
+import contextlib
+import itertools
+import os
+import socket
+import subprocess
+import sys
+import threading
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from multiprocessing.connection import Connection
+from typing import Any
+
+import torch
+
+from vllm.distributed.weight_transfer.base import TrainerInitInfo
+from vllm.distributed.weight_transfer.packed_tensor import dtype_name
+from vllm.distributed.weight_transfer.sharded_nixl_engine import _NIXLAgent
+from vllm.distributed.weight_transfer.sharded_trainer import (
+    ShardedTrainerWeightTransferEngine,
+    _TrainerServer,
+)
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+# Calls of its rank a server runs at once: the publishes not yet confirmed,
+# one wait for released units, and the reports of a failed sync.
+_LINK_CALLS = 8
+_STOP_TIMEOUT_S = 30.0
+_SERVER_PROGRAM = (
+    "from vllm.distributed.weight_transfer.sharded_nixl_trainer import "
+    "_run_server; _run_server()"
+)
+_GONE = "Sharded NIXL: the trainer server stopped"
+
+# On the link, a call is `(id, method, args)` and its answer is
+# `(id, error, result)`, where `error` is None or the server's words.
+
+
+class _ServerLink:
+    """A trainer rank's end of the socket to its server. Any thread may call
+    it, and the answers come back in any order."""
+
+    def __init__(
+        self, sock: socket.socket, process: subprocess.Popen | None = None
+    ) -> None:
+        self._sock = sock
+        self._process = process
+        # its own descriptor: `close` ends its reads through `_sock`
+        self._conn = Connection(os.dup(sock.fileno()))
+        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._ids = itertools.count()
+        self._calls: dict[int, tuple[str, Future]] = {}
+        self._down = False
+        self._reader = threading.Thread(
+            target=self._read, name="server-link", daemon=True
+        )
+        self._reader.start()
+
+    def call(self, method: str, *args: Any) -> Future:
+        """Send one call to the server; return the future of its answer.
+
+        Raises:
+            RuntimeError: the server stopped.
+
+        """
+        future: Future = Future()
+        with self._lock:
+            if self._down:
+                raise RuntimeError(_GONE)
+            call_id = next(self._ids)
+            self._calls[call_id] = (method, future)
+        try:
+            with self._send_lock:
+                self._conn.send((call_id, method, args))
+        except BaseException as e:
+            with self._lock:
+                self._calls.pop(call_id, None)
+            if isinstance(e, OSError):
+                raise RuntimeError(_GONE) from e
+            raise
+        return future
+
+    def _read(self) -> None:
+        try:
+            while True:
+                call_id, error, result = self._conn.recv()
+                with self._lock:
+                    method, future = self._calls.pop(call_id)
+                if error is None:
+                    future.set_result(result)
+                else:
+                    future.set_exception(
+                        RuntimeError(
+                            f"Sharded NIXL: the trainer server failed in "
+                            f"{method}: {error}"
+                        )
+                    )
+        except (EOFError, OSError):
+            pass
+        except BaseException:
+            logger.exception("Sharded NIXL: the link to the trainer server failed")
+        with self._lock:
+            self._down = True
+            calls, self._calls = self._calls, {}
+        for _, future in calls.values():
+            future.set_exception(RuntimeError(_GONE))
+
+    def close(self) -> int | None:
+        """Close the rank's end, which stops the server; return the exit code
+        of the server's process, if this link started one."""
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+        self._reader.join(timeout=5)
+        self._conn.close()
+        self._sock.close()
+        if self._process is None:
+            return None
+        try:
+            return self._process.wait(_STOP_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            logger.warning("Sharded NIXL: the trainer server did not stop; killing it")
+            self._process.kill()
+            return self._process.wait()
+
+
+def _start_server() -> _ServerLink:
+    """Start the server's program as a child of this process; return the link
+    to it. The child gets only the other end of the link's socket."""
+    ours, theirs = socket.socketpair()
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-c", _SERVER_PROGRAM, str(theirs.fileno())],
+            pass_fds=[theirs.fileno()],
+            stdin=subprocess.DEVNULL,
+        )
+    except BaseException:
+        ours.close()
+        raise
+    finally:
+        theirs.close()
+    return _ServerLink(ours, process)
+
+
+def _serve_calls(conn: Connection, server: Any) -> None:
+    """Run the rank's calls on `server`, several at a time, until the rank's
+    end of the socket closes."""
+    send_lock = threading.Lock()
+
+    def run(call_id: int, method: str, args: tuple) -> None:
+        error, result = None, None
+        try:
+            result = getattr(server, method)(*args)
+        except BaseException as e:
+            logger.exception("Sharded NIXL: the trainer server failed in %s", method)
+            error = repr(e)
+        with send_lock, contextlib.suppress(OSError):
+            try:
+                conn.send((call_id, error, result))
+            except OSError:
+                raise
+            except Exception as e:
+                conn.send((call_id, f"its answer was not sent: {e!r}", None))
+
+    with ThreadPoolExecutor(_LINK_CALLS, thread_name_prefix="rank-call") as pool:
+        with contextlib.suppress(EOFError, OSError):
+            while True:
+                pool.submit(run, *conn.recv())
+        # the rank is gone: wake its calls that still wait on the workers
+        server.set_gather_error("the trainer rank closed its link")
+
+
+class _NIXLTrainerServer(_TrainerServer):
+    """One trainer rank's server on NIXL: a process of its own, with its own
+    NIXL agent, which its arena is registered with."""
+
+    backend_label = "Sharded NIXL"
+    backend_tag = "nixl"
+
+    def __init__(self, *, name: str, **settings: Any) -> None:
+        super().__init__(**settings)
+        self._name = name
+        self._agent: _NIXLAgent | None = None
+        self._pinned: Any = None
+
+    def warmup_nixl(self) -> bytes:
+        """Create the NIXL agent and register the arena with it, while the
+        rank's GPU is idle; return the blob a worker reaches this server by."""
+        device = torch.device("cuda", self._device_index)
+        self._arena = torch.empty(self._arena_bytes, dtype=torch.uint8, device=device)
+        self._agent = _NIXLAgent(self._name, self._on_message)
+        self._pinned = self._agent.pin(self._arena)  # before the blob names it
+        return self._agent.blob
+
+    def _on_message(
+        self, sender: str, kind: str, fields: list[int], body: bytes
+    ) -> None:
+        raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
+
+    def _track_free(self, flat: torch.Tensor, offset: int) -> None:
+        """Nothing to arrange: the worker's read carries the release, which
+        comes back as a message."""
+
+    def shutdown(self) -> None:
+        if self._agent is not None:
+            with contextlib.suppress(Exception):
+                self._agent.unpin(self._pinned)
+            self._agent.close()
+            self._agent = None
+        self._arena = None
+
+
+def _run_server(
+    server_cls: type[_NIXLTrainerServer] = _NIXLTrainerServer,
+) -> None:
+    """The trainer server's program. Its rank starts it as a child process
+    with the server's end of their socket as the argument; the rank's first
+    call makes the server, on the rank's GPU.
+
+    Args:
+        server_cls: the server's class; a test passes its own.
+
+    """
+    conn = Connection(int(sys.argv[1]))
+    try:
+        call_id, _, (device_index, settings) = conn.recv()
+    except (EOFError, OSError):
+        return
+    try:
+        if device_index is not None:
+            torch.cuda.set_device(device_index)
+        server = server_cls(**settings)
+    except BaseException as e:
+        conn.send((call_id, repr(e), None))
+        raise
+    conn.send((call_id, None, None))
+    try:
+        _serve_calls(conn, server)
+    finally:
+        server.shutdown()
+
+
+class ShardedNIXLTrainerWeightTransferEngine(
+    ShardedTrainerWeightTransferEngine[TrainerInitInfo]
+):
+    """Trainer-side engine for the sharded-NIXL backend, on every trainer rank."""
+
+    backend_label = "Sharded NIXL"
+    backend_tag = "nixl"
+
+    def _remote(self, method: str, *args: Any) -> Any:
+        return self._server.call(method, *args)
+
+    def _rpc(self, method: str, *args: Any) -> Any:
+        return self._remote(method, *args).result()
+
+    def _wait(self, handle: Any) -> Any:
+        return handle.result()
+
+    def _spawn_server(self) -> None:
+        ii = self._init_info
+        self._server_name = f"vllm_nixl_producer_{uuid.uuid4().hex[:12]}_rk{ii.rank}"
+        served = {
+            m.name: (dtype_name(m.dtype), tuple(m.shape))
+            for m in self._meta
+            if m.name in self._owned_names
+        }
+        units = {
+            m.name: u
+            for m, u in zip(self._meta, self._units)
+            if m.name in self._owned_names
+        }
+        # The child has the rank's environment, so the same device index is
+        # the same GPU there.
+        device_index = (
+            torch.accelerator.current_device_index()
+            if torch.cuda.is_available()
+            else None
+        )
+        settings = dict(
+            name=self._server_name,
+            served=served,
+            units=units,
+            arena_bytes=self._arena_bytes(),
+            bucket_bytes=ii.buffer_bytes,
+            stall_timeout_s=ii.stall_timeout_s,
+            workers_per_replica=ii.workers_per_replica,
+        )
+        self._server = _start_server()
+        try:
+            self._rpc("start", device_index, settings)
+            self._server_blob: bytes = self._rpc("warmup_nixl")
+        except BaseException:
+            self.shutdown()
+            raise
+
+    def shutdown(self) -> None:
+        if self._server is None:
+            return
+        with contextlib.suppress(Exception):
+            self._rpc("shutdown")
+        self._server.close()
+        self._server = None
+        self._inflight.clear()
