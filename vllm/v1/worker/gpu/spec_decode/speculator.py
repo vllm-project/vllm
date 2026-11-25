@@ -423,11 +423,6 @@ class DraftModelSpeculator(BaseSpeculator):
         self.vllm_config.parallel_config.cp_kv_cache_interleave_size = (
             block_tables.cp_interleave
         )
-        # A shared layer reads its owner's allocation and has no tensor of its own.
-        self.has_draft_kv_cache = any(
-            not self.draft_attn_layer_names.isdisjoint(tensor.layers)
-            for tensor in kv_cache_config.kv_cache_tensors
-        )
         # Use the sizes the KV cache was allocated with: draft layers can share a
         # group with target layers whose backends need smaller kernel blocks.
         self.attn_groups, self.attn_cg_support, _ = init_attn_backend(
