@@ -38,6 +38,8 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.distributed.weight_transfer.packed_tensor import dtype_name
 from vllm.distributed.weight_transfer.sharded_common import (
+    DEFAULT_BUFFER_BYTES,
+    DEFAULT_NUM_BUFFERS,
     PIECE_ALIGNMENT,
     FlatPiece,
     ShardedRouter,
@@ -48,6 +50,7 @@ from vllm.distributed.weight_transfer.sharded_common import (
     gather_units,
     meta_nbytes,
     piece_nbytes,
+    validate_int,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import round_up
@@ -62,6 +65,33 @@ DEFAULT_STALL_TIMEOUT_S = 300.0
 _STALL_POLL_S = 5.0
 # Storages at most this large share one export slot and CUDA-IPC handle.
 _EXPORT_RING_MAX_BYTES = 64 << 20
+
+
+@dataclass
+class ShardedTrainerInitInfo:
+    """What every trainer rank is set up with, whatever the transport; the
+    same on every rank. A transport's class adds `TrainerInitInfo` and its
+    own settings."""
+
+    num_consumers: int
+    """Inference workers across the whole fleet."""
+    workers_per_replica: int = 0
+    """Inference workers per deployment, for the M:N routing; 0 means one
+    deployment."""
+    buffer_bytes: int = DEFAULT_BUFFER_BYTES
+    """Most bytes one pull moves, and the size of a gather unit."""
+    num_buffers: int = DEFAULT_NUM_BUFFERS
+    """Pulls each worker keeps in flight."""
+    gather_lookahead: int = DEFAULT_GATHER_LOOKAHEAD
+    """Units the gather loop runs ahead of the consumers."""
+    stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
+    """Seconds without progress before a producer fails the sync; the first
+    sync's planning on the workers counts too."""
+
+    def __post_init__(self) -> None:
+        validate_int("buffer_bytes", self.buffer_bytes, minimum=1)
+        validate_int("num_buffers", self.num_buffers, minimum=1)
+        validate_int("num_consumers", self.num_consumers, minimum=1)
 
 
 def _reduce_storage(ust: torch.UntypedStorage, device: torch.device) -> tuple:

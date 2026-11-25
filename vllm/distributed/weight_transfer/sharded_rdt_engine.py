@@ -12,18 +12,14 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config.weight_transfer import WeightTransferConfig
-from vllm.distributed.weight_transfer.base import (
-    WeightTransferInitInfo,
-    WeightTransferUpdateInfo,
-)
 from vllm.distributed.weight_transfer.sharded_common import (
-    DEFAULT_BUFFER_BYTES,
-    DEFAULT_NUM_BUFFERS,
     WireBucket,
 )
 from vllm.distributed.weight_transfer.sharded_engine import (
     ConsumerAPI,
     ShardedWeightTransferEngine,
+    ShardedWeightTransferInitInfo,
+    ShardedWeightTransferUpdateInfo,
     _Bucket,
 )
 
@@ -76,7 +72,7 @@ def deregister_nixl_memory(tensor: torch.Tensor) -> None:
 
 
 @dataclass
-class ShardedRDTWeightTransferInitInfo(WeightTransferInitInfo):
+class ShardedRDTWeightTransferInitInfo(ShardedWeightTransferInitInfo):
     """Initialization info for the sharded RDT backend, built by the trainer
     (`ShardedRDTTrainerWeightTransferEngine`)."""
 
@@ -86,50 +82,10 @@ class ShardedRDTWeightTransferInitInfo(WeightTransferInitInfo):
     trainer_actor_namespace: str | None = None
     """Ray namespace the producer actors live in."""
 
-    names: list[str] = field(default_factory=list)
-    """Every checkpoint tensor name, in the trainer's gather order."""
-
-    dtype_names: list[str] = field(default_factory=list)
-    """Dtype name (e.g. 'bfloat16') for each entry of `names`."""
-
-    shapes: list[list[int]] = field(default_factory=list)
-    """Full shape for each entry of `names`."""
-
-    owner_sets: list[list[int]] = field(default_factory=list)
-    """The distinct sets of trainer ranks that hold a name. Empty means every
-    rank holds every name."""
-
-    name_owner_class: list[int] = field(default_factory=list)
-    """Per name, its index into `owner_sets`."""
-
-    num_consumers: int = 0
-    """Workers across the fleet; 0 infers it from the parallel config."""
-
-    buffer_bytes: int = DEFAULT_BUFFER_BYTES
-    """Most bytes one pull moves, and the size of a gather unit."""
-
-    num_buffers: int = DEFAULT_NUM_BUFFERS
-    """Pulls each worker keeps in flight."""
-
-    workers_per_replica: int = 0
-    """Workers per inference deployment, from the trainer; 0 means one."""
-
-    replica_rank: int = 0
-    """This inference deployment's index in a fleet of independent ones,
-    whose worker indices each restart at 0; set per deployment."""
-
-    num_replicas: int = 1
-    """Independent inference deployments in the fleet (uniform); must match
-    the trainer's `workers_per_replica`."""
-
 
 @dataclass
-class ShardedRDTWeightTransferUpdateInfo(WeightTransferUpdateInfo):
+class ShardedRDTWeightTransferUpdateInfo(ShardedWeightTransferUpdateInfo):
     """Update info for the sharded RDT backend."""
-
-    sync_idx: int = 0
-    """The trainer's count of this sync; producers serve a pull only in the
-    sync it names."""
 
 
 class RDTConsumerAPI(ConsumerAPI):

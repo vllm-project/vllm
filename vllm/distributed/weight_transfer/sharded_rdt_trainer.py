@@ -22,19 +22,13 @@ from vllm.distributed.weight_transfer.base import (
     TrainerInitInfo,
 )
 from vllm.distributed.weight_transfer.packed_tensor import dtype_name
-from vllm.distributed.weight_transfer.sharded_common import (
-    DEFAULT_BUFFER_BYTES,
-    DEFAULT_NUM_BUFFERS,
-    validate_int,
-)
 from vllm.distributed.weight_transfer.sharded_rdt_engine import (
     check_ray_rdt_version,
     deregister_nixl_memory,
     register_nixl_memory,
 )
 from vllm.distributed.weight_transfer.sharded_trainer import (
-    DEFAULT_GATHER_LOOKAHEAD,
-    DEFAULT_STALL_TIMEOUT_S,
+    ShardedTrainerInitInfo,
     ShardedTrainerWeightTransferEngine,
     _TrainerServer,
 )
@@ -44,28 +38,14 @@ logger = init_logger(__name__)
 
 
 @dataclass
-class ShardedRDTTrainerInitInfo(TrainerInitInfo):
+class ShardedRDTTrainerInitInfo(ShardedTrainerInitInfo, TrainerInitInfo):
     """Trainer init info for the sharded-RDT backend; the same on every rank
     except `rank` (rank 0 is the sender)."""
 
     backend: ClassVar[str] = "sharded_rdt"
 
-    num_consumers: int
-    """Inference workers across the whole fleet."""
-    workers_per_replica: int = 0
-    """Inference workers per deployment, for the M:N routing; 0 means one
-    deployment."""
     trainer_actor_namespace: str | None = None
     """Ray namespace of the producer actors; the workers resolve them there."""
-    buffer_bytes: int = DEFAULT_BUFFER_BYTES
-    """Most bytes one pull moves, and the size of a gather unit."""
-    num_buffers: int = DEFAULT_NUM_BUFFERS
-    """Pulls each worker keeps in flight."""
-    gather_lookahead: int = DEFAULT_GATHER_LOOKAHEAD
-    """Units the gather loop runs ahead of the consumers."""
-    stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
-    """Seconds without progress before a producer fails the sync; the first
-    sync's planning on the workers counts too."""
     num_rdt_buffers: int | None = None
     """Deprecated and ignored: use `num_buffers`."""
     buffer_presize_gb: float | None = None
@@ -84,9 +64,7 @@ class ShardedRDTTrainerInitInfo(TrainerInitInfo):
                 DeprecationWarning,
                 stacklevel=3,
             )
-        validate_int("buffer_bytes", self.buffer_bytes, minimum=1)
-        validate_int("num_buffers", self.num_buffers, minimum=1)
-        validate_int("num_consumers", self.num_consumers, minimum=1)
+        super().__post_init__()
 
 
 class _RDTProducerServer(_TrainerServer):
