@@ -282,6 +282,10 @@ class EngineCore:
 
         self.aborts_queue = queue.Queue[list[str]]()
 
+        # /health_generate busy-stall clock.
+        self._was_busy = False
+        self._last_progress_at = time.monotonic()
+
         self._idle_state_callbacks: list[Callable] = []
 
         # Mark the startup heap as static so that it's ignored by GC.
@@ -803,6 +807,10 @@ class EngineCore:
                 )
             if not self.is_mm_encoder_only:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
+            elif scheduler_output.total_num_scheduled_tokens > 0:
+                # Encoder-only steps never report model_executed; count the
+                # scheduled tokens as progress for /health_generate instead.
+                self._mark_progress()
             if model_executed:
                 self.num_executed_steps += 1
 
@@ -1240,6 +1248,9 @@ class EngineCore:
         return not self.is_sleeping() and not any(
             self.collective_rpc("has_incomplete_weight_update")
         )
+
+    def _mark_progress(self) -> None:
+        self._last_progress_at = time.monotonic()
 
     def execute_dummy_batch(self):
         self.model_executor.execute_dummy_batch()
@@ -1822,17 +1833,36 @@ class EngineCoreProc(EngineCore):
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
 
-    def check_health_generate(self) -> EngineHealthState:
+    def _update_progress_clock(self) -> bool:
+        """Return whether the engine is busy.
+
+        The stall clock restarts whenever the engine becomes busy, so time
+        spent idle or paused never counts as a stall.
+        """
+        busy = not self.is_sleeping() and self.has_work()
+        if busy and not self._was_busy:
+            self._mark_progress()
+        self._was_busy = busy
+        return busy
+
+    def check_health_generate(self) -> tuple[EngineHealthState, float]:
         """Health check served by the busy loop between steps.
 
         A busy engine adds no GPU work; an idle one runs the forward probe.
+
+        Returns:
+            The health state, and for a busy engine the seconds since it last
+            made progress (0 otherwise). The caller decides what counts as a
+            stall, so concurrent callers can share one probe.
+
         """
+        busy = self._update_progress_clock()
         if self.is_sleeping():
-            return EngineHealthState.SLEEPING
-        if self.has_work():
-            return EngineHealthState.BUSY
+            return EngineHealthState.SLEEPING, 0.0
+        if busy:
+            return EngineHealthState.BUSY, time.monotonic() - self._last_progress_at
         self._probe_forward()
-        return EngineHealthState.OK
+        return EngineHealthState.OK, 0.0
 
     def _probe_forward(self) -> None:
         self.model_executor.probe_forward()
@@ -1878,6 +1908,7 @@ class EngineCoreProc(EngineCore):
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
+        self._update_progress_clock()
         # Inputs deferred during the last step precede anything still queued.
         while self._deferred_inputs:
             self._handle_client_request(*self._deferred_inputs.popleft())
@@ -1922,8 +1953,12 @@ class EngineCoreProc(EngineCore):
         """Called only when there are unfinished local requests."""
         get_watch_dog().feed()
 
+        self._update_progress_clock()
         # Step the engine core.
         outputs, model_executed = self.step_fn()
+        # Steps that only run connector cleanup or KV pushes are not stalled.
+        if model_executed or not self.scheduler.has_unfinished_requests():
+            self._mark_progress()
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
@@ -2871,6 +2906,10 @@ class DPEngineCoreProc(EngineCoreProc):
                 # engine is sleeping.
                 elif not self.model_executor.is_sleeping:
                     self.execute_dummy_batch()
+                    # Don't charge an idle rank for the time its dummy batch
+                    # waits on peers; a rank holding requests must schedule.
+                    if not local_unfinished_reqs:
+                        self._mark_progress()
                     iteration_details = self._untimed_iteration_details(None)
                     if iteration_details is not None and not self.has_coordinator:
                         stats = self._make_iteration_details_stats(iteration_details)

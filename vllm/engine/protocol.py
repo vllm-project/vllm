@@ -291,7 +291,9 @@ class EngineClient(ABC):
         """Return shared external Elastic EP operation status, if enabled."""
         return None
 
-    async def check_health_generate(self, timeout_s: float) -> None:
+    async def check_health_generate(
+        self, timeout_s: float, stall_timeout_s: float = 0.0
+    ) -> None:
         """Raise if the engine is not ready to execute model work."""
         raise NotImplementedError
 

@@ -14,7 +14,8 @@ import pytest
 from tests.utils import multi_gpu_marks
 from vllm.platforms import current_platform
 
-from .utils import PROBE_TIMEOUT_S, ready_probe_server
+from .fault_injection import SCHEDULER_STALL
+from .utils import STALL_TIMEOUT_S, ready_probe_server
 
 # The fault injection launches CUDA kernels.
 pytestmark = [
@@ -36,21 +37,35 @@ DENSE_DP_ARGS = ["--data-parallel-size", "2"]
 
 
 @pytest.fixture(scope="module")
-def moe_server():
-    with ready_probe_server(MOE_MODEL, MOE_DP_ARGS) as srv:
+def moe_server(tmp_path_factory):
+    with ready_probe_server(
+        MOE_MODEL, MOE_DP_ARGS, tmp_path_factory.mktemp("faults")
+    ) as srv:
         yield srv
 
 
 def test_moe_no_false_positive(moe_server):
-    """Probes on an idle rank inside a wave, and probes racing with wave
-    starts, do not flap."""
+    """An idle rank inside a wave keeps counting as progressing, and probes
+    racing with wave starts do not flap."""
     with moe_server.busy(dp_ranks=(0,)) as statuses:
-        assert moe_server.stays_ready(PROBE_TIMEOUT_S + 3)
+        assert moe_server.stays_ready(STALL_TIMEOUT_S + 3)
     assert statuses and set(statuses) == {200}
     for i in range(10):
         moe_server.generate_in_background(8, dp_rank=i % 2)
         assert moe_server.status() == 200
         time.sleep(0.2 * (i % 3))
+
+
+def test_moe_scheduler_stall(moe_server):
+    """#45388 under DP: ranks hold requests but schedule nothing while the
+    wave keeps running dummy batches."""
+    with moe_server.fault(SCHEDULER_STALL):
+        moe_server.generate_in_background(8, dp_rank=0)
+        moe_server.generate_in_background(8, dp_rank=1)
+        body = moe_server.wait_until_unready()
+        assert body is not None and body["reason"] == "stalled"
+        assert moe_server.status("/health") == 200
+    assert moe_server.wait_until_ready()
 
 
 def test_moe_collective_mismatch_while_idle():
