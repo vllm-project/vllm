@@ -5,6 +5,7 @@ health state, and AsyncLLM aggregates the ranks into one answer."""
 
 import asyncio
 import contextlib
+import queue
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
@@ -13,9 +14,13 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.engine import EngineHealthState
+from vllm.v1.engine import EngineCoreRequestType, EngineHealthState
 from vllm.v1.engine.async_llm import AsyncLLM
-from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc
+from vllm.v1.engine.core import (
+    DPEngineCoreProc,
+    EngineCoreProc,
+    EngineShutdownState,
+)
 from vllm.v1.engine.exceptions import EngineSleepingError, EngineUnhealthyError
 
 OK = EngineHealthState.OK
@@ -95,6 +100,37 @@ def test_engine_stall_clock_restarts_when_engine_becomes_busy(
     scheduler: Any = core.scheduler
     scheduler.has_requests.return_value = True
     scheduler.pause_state = PauseState.UNPAUSED
+
+    assert core.check_health_generate() == (BUSY, 0.0)
+
+
+def test_engine_stall_clock_ignores_wait_after_deferred_pause(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A pause deferred during a step empties the engine; the time the loop
+    then waits for input is not a stall once a new request arrives."""
+    clock = FakeClock(monkeypatch)
+    core = make_core(has_requests=True)
+    core._update_progress_clock()
+    scheduler: Any = core.scheduler
+
+    def handle(request_type, request):
+        if request == "pause":
+            scheduler.has_requests.return_value = False
+        else:
+            clock.now += 600
+            scheduler.has_requests.return_value = True
+
+    core._handle_client_request = handle  # type: ignore[method-assign]
+    core._deferred_inputs = deque([(EngineCoreRequestType.UTILITY, "pause")])
+    core.input_queue = queue.Queue()
+    core.input_queue.put((EngineCoreRequestType.ADD, "add"))
+    core.aborts_queue = queue.Queue()
+    core.process_input_queue_block = True
+    core.shutdown_state = EngineShutdownState.RUNNING
+    core._idle_state_callbacks = []
+
+    core._process_input_queue()
 
     assert core.check_health_generate() == (BUSY, 0.0)
 

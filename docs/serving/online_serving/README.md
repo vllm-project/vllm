@@ -115,7 +115,7 @@ A busy engine rank that is making progress is reported ready without extra GPU w
 
 The `timeout_s` query parameter sets how long to wait for each engine rank before reporting `probe_timeout` (default 20 s), e.g. `/health_generate?timeout_s=10`.
 
-The `stall_timeout_s` query parameter sets how long a busy engine rank may go without progress before it is reported as `stalled` (default 60 s, `0` disables the check). Progress means a step that runs the model, or one that leaves no unfinished requests (e.g. only KV-connector cleanup is left).
+The `stall_timeout_s` query parameter sets how long a busy engine rank may go without progress before it is reported as `stalled` (default 60 s, `0` disables the check). Progress means a step that runs the model, or one that leaves no unfinished requests (e.g. only KV-connector cleanup is left). Requests that wait on something outside the engine for longer than `stall_timeout_s`, such as remote KV in a disaggregated prefill/decode setup or a long structured-output grammar compile, also count as a stall; raise or disable the timeout for such deployments.
 
 Use `/health_generate` for readiness checks and keep `/health` for liveness checks, so that a sleeping or temporarily slow server is taken out of rotation instead of restarted. `/health_generate` is not authenticated with `--api-key`, like `/health`.
 

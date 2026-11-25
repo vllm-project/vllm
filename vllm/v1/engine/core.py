@@ -1908,13 +1908,14 @@ class EngineCoreProc(EngineCore):
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
-        self._update_progress_clock()
         # Inputs deferred during the last step precede anything still queued.
         while self._deferred_inputs:
             self._handle_client_request(*self._deferred_inputs.popleft())
 
         waited = False
         while not self.has_work() and self.is_running():
+            # Waiting for input is idle time, not a stall.
+            self._update_progress_clock()
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
             if self.input_queue.empty():

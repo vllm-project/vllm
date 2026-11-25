@@ -149,7 +149,7 @@ class ReadyProbeServer:
 
     @contextmanager
     def fault(self, name: str):
-        """Hold a scheduler fault flag; needs `scheduler_faults=True`."""
+        """Hold a scheduler fault flag; the server needs a `fault_dir`."""
         assert self.fault_dir is not None
         flag = self.fault_dir / name
         flag.touch()
