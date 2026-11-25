@@ -24,6 +24,7 @@ from pydantic import (
 
 from vllm import PoolingParams
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.entrypoints.serve.utils.request_validation import FailFastRequestMixin
 from vllm.outputs import PoolingRequestOutput
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.utils import random_uuid
@@ -238,7 +239,7 @@ CohereEmbeddingType = Literal[
 CohereTruncate = Literal["NONE", "START", "END"]
 
 
-class CohereEmbedContent(BaseModel):
+class CohereEmbedContent(FailFastRequestMixin, BaseModel):
     type: Literal["text", "image_url"]
     text: str | None = None
     image_url: dict[str, str] | None = None
@@ -255,11 +256,11 @@ class CohereEmbedContent(BaseModel):
         return self
 
 
-class CohereEmbedInput(BaseModel):
+class CohereEmbedInput(FailFastRequestMixin, BaseModel):
     content: list[CohereEmbedContent]
 
 
-class CohereEmbedRequest(MultimodalRequestMixin):
+class CohereEmbedRequest(FailFastRequestMixin, MultimodalRequestMixin):
     model: str | None = None
     user: str | None = None
     request_id: str = Field(
