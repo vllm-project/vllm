@@ -4,6 +4,7 @@
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -19,6 +20,22 @@ from vllm.platforms import current_platform
 _SM100_TRITON_MAX_M = 32
 
 
+def _triton_max_tokens(capability: int) -> int:
+    """Largest batch, in tokens, that runs on Triton rather than CUTLASS."""
+    if envs.VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS is not None:
+        return envs.VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS
+    # The SM12x MoE GEMMs stay bandwidth-bound well past decode sizes, where
+    # Triton is faster. The crossover is around 1.5k tokens on RTX 5090 and
+    # around 8k on DGX Spark (SM121), which has much less memory bandwidth.
+    if capability == 121:
+        return 8192
+    if capability // 10 == 12:
+        return 1024
+    if capability >= 100:
+        return _SM100_TRITON_MAX_M
+    return 0
+
+
 class TritonOrCutlassExperts(FallbackExperts):
     """Cutlass with fallback to Triton for low latency shapes on SM100/SM120."""
 
@@ -27,15 +44,10 @@ class TritonOrCutlassExperts(FallbackExperts):
         moe_config: FusedMoEConfig,
         quant_config: FusedMoEQuantConfig,
     ):
-        # Batches of up to this many tokens run on Triton. On SM120 the MoE
-        # GEMMs are bandwidth-bound well past decode sizes and Triton is
-        # faster there; CUTLASS wins from ~1.5k tokens.
-        if current_platform.is_device_capability_family(120):
-            self.triton_max_tokens = 1024
-        elif current_platform.has_device_capability(100):
-            self.triton_max_tokens = _SM100_TRITON_MAX_M
-        else:
-            self.triton_max_tokens = 0
+        capability = current_platform.get_device_capability()
+        self.triton_max_tokens = _triton_max_tokens(
+            capability.to_int() if capability is not None else 0
+        )
         super().__init__(
             experts=CutlassExpertsFp8(moe_config, quant_config),
             fallback_experts=TritonExperts(moe_config, quant_config),
