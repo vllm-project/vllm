@@ -38,10 +38,12 @@ def test_normalize_trace_replay_params():
     params = SamplingParams(
         max_tokens=16,
         min_tokens=10,
+        stop=["stop"],
         stop_token_ids=[20],
         trace_decode_token_ids=[10, 20, 30],
     )
     params.update_from_generation_config({}, eos_token_id=20)
+    assert params.output_text_buffer_length > 0
 
     _normalize(params, prompt_len=3, max_model_len=128)
 
@@ -49,12 +51,18 @@ def test_normalize_trace_replay_params():
     assert params.min_tokens == 0
     assert params.ignore_eos is True
     assert params.eos_token_id is None
+    assert params.stop == []
+    # Output text must not be held back for a stop string that was cleared.
+    assert params.output_text_buffer_length == 0
     assert params.stop_token_ids == []
     assert params.all_stop_token_ids == set()
 
     request = _make_request(params)
     assert request.max_tokens == 3
-    request.append_output_token_ids([10, 20, 30])
+    request.append_output_token_ids([10, 20])
+    # The cleared user stop token id must not end the replay early.
+    assert not check_stop(request, max_model_len=128)
+    request.append_output_token_ids([30])
     assert check_stop(request, max_model_len=128)
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
 
