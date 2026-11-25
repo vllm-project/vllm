@@ -8,6 +8,12 @@ import torch
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm import (
+    shape_dynamic_skinny_fp8_block_gemm,
+)
+from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm_plans import (
+    get_skinny_fp8_block_gemm_plan,
+)
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -429,6 +435,10 @@ class FlashInferTrtllmFp8BlockScaledDynamicKernel(Fp8BlockScaledDynamicMMLinearK
     1.03-1.54x faster at decode sizes and slower for large M; see
     `_use_trtllm_fp8_block_gemm`. The branch is chosen per call inside a
     custom op, so each CUDA graph size gets the faster kernel.
+
+    For weight shapes with a measured skinny plan (SM103 only so far), the
+    token counts the plan lists run the CuTe DSL skinny GEMM instead. Its FP32
+    summation order differs from CUTLASS's (about 1 BF16 ulp).
     """
 
     base_type: ClassVar[type[FlashInferTrtllmFp8BlockScaledMMKernel]] = (
@@ -444,6 +454,12 @@ class FlashInferTrtllmFp8BlockScaledDynamicKernel(Fp8BlockScaledDynamicMMLinearK
         self.fallback: CutlassFp8BlockScaledMMKernel
         # Both branches take column-major group-128 activation scales.
         self.quant_fp8 = self.fallback.quant_fp8
+        skinny_plan = get_skinny_fp8_block_gemm_plan(*config.weight_shape)
+        if skinny_plan:
+            # Compiled before CUDA graph capture.
+            shape_dynamic_skinny_fp8_block_gemm.request_warmup_configs(
+                torch.bfloat16, list(skinny_plan.values())
+            )
 
     def input_quant_key(self) -> QuantKey | None:
         """Same rule as `CutlassFp8BlockScaledMMKernel.input_quant_key`: both
@@ -484,12 +500,20 @@ def _trtllm_cutlass_fp8_block_gemm_impl(
     A: torch.Tensor, B: torch.Tensor, As: torch.Tensor, Bs: torch.Tensor
 ) -> torch.Tensor:
     m, k = A.shape
+    n = B.shape[0]
+    scales_ok = m > 0 and (m == 1 or As.stride(0) == 1) and Bs.is_contiguous()
+    skinny_plan = get_skinny_fp8_block_gemm_plan(n, k)
+    skinny_config = None if skinny_plan is None else skinny_plan.get(m)
     if (
-        m > 0
-        and (m == 1 or As.stride(0) == 1)
-        and Bs.is_contiguous()
-        and _use_trtllm_fp8_block_gemm(m, B.shape[0], k)
+        skinny_config is not None
+        and scales_ok
+        and A.is_contiguous()
+        and B.is_contiguous()
     ):
+        return shape_dynamic_skinny_fp8_block_gemm(
+            A, As, B, Bs, skinny_config, torch.bfloat16
+        )
+    if scales_ok and _use_trtllm_fp8_block_gemm(m, n, k):
         return flashinfer_gemm_fp8_nt_groupwise(
             A, B, As, Bs.T, out_dtype=torch.bfloat16, backend="trtllm"
         )
