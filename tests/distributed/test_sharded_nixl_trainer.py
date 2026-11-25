@@ -218,3 +218,41 @@ def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
         api.close()
         engine.shutdown()
     assert link._process.returncode == 0
+
+
+@pytest.mark.skipif(
+    not (nixl_utils.is_nixl_available() and torch.cuda.is_available()),
+    reason="needs NIXL and a GPU",
+)
+def test_a_failed_sync_on_one_rank_stops_the_other_ranks_server():
+    """The real thing: two ranks, each with its server process, hand their
+    servers each other's blobs; one rank reports a failed sync, and the
+    other rank's waiting call stops with the reason, over NIXL."""
+    pairs = [("model.layers.0.w", torch.ones(1 << 12, device="cuda"))]
+    engines = []
+    try:
+        for rank in range(2):
+            engine = ShardedNIXLTrainerWeightTransferEngine(
+                client=_NoClient(),
+                source=_Source(pairs),
+                is_sender=rank == 0,
+                init_info=ShardedNIXLTrainerInitInfo(
+                    rank=rank, num_consumers=1, buffer_bytes=1 << 14
+                ),
+            )
+            engine._plan(2, rank)
+            engine._spawn_server()
+            engines.append(engine)
+        names = [engine._server_name for engine in engines]
+        for engine in engines:
+            engine._server_names = names
+            engine._meet_servers(names)
+            engine._sync_idx = 0
+            engine._rpc("begin_sync", [0], 0)
+        waiting = engines[1]._remote("wait_freed")
+        engines[0]._fail_producers("update_weights failed: boom")
+        with pytest.raises(RuntimeError, match="failed in wait_freed.*boom"):
+            waiting.result(WAIT_S)
+    finally:
+        for engine in engines:
+            engine.shutdown()

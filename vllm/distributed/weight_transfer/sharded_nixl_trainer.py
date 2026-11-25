@@ -211,6 +211,7 @@ class _NIXLTrainerServer(_TrainerServer):
         self._agent: _NIXLAgent | None = None
         self._pinned: Any = None
         self._peers: dict[int, str] = {}  # registered workers, by consumer id
+        self._others: list[str] = []  # the other ranks' trainer servers
         # A pull waits for its unit and for arena room, so each runs on a
         # thread of its own, off the reader thread.
         self._pulls = ThreadPoolExecutor(pull_threads, thread_name_prefix="pull")
@@ -236,10 +237,30 @@ class _NIXLTrainerServer(_TrainerServer):
             self._pulls.submit(self._serve_pull, sender, *fields)
         elif kind == "release":
             self.release(fields[0])
+        elif kind == "abort":
+            self.set_gather_error(body.decode(), fields[0])
         elif kind == "register":
             self._take_registration(fields[0], json.loads(body))
         else:
             raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
+
+    def meet_servers(self, blobs: list[str]) -> None:
+        """Load the other ranks' trainer servers, to tell them of a failed
+        sync."""
+        assert self._agent is not None
+        self._others = [self._agent.add_peer(text_to_blob(text)) for text in blobs]
+
+    def fail_sync(self, message: str, sync_idx: int) -> None:
+        """Fail sync `sync_idx` here, and tell every other trainer server."""
+        self.set_gather_error(message, sync_idx)
+        for peer in self._others:
+            try:
+                assert self._agent is not None
+                self._agent.send(peer, "abort", sync_idx, body=message.encode())
+            except Exception:
+                logger.exception(
+                    "Sharded NIXL: %s was not told that sync %d failed", peer, sync_idx
+                )
 
     def _take_registration(self, consumer_id: int, request: dict) -> None:
         """Load the worker from the blob its registration carries, record its
@@ -373,6 +394,7 @@ class ShardedNIXLTrainerWeightTransferEngine(
                 buffer_bytes=ii.buffer_bytes,
                 num_buffers=ii.num_buffers,
                 retransmit=bool(ii.retransmit),
+                stall_timeout_s=ii.stall_timeout_s,
             )
         )
 
@@ -421,11 +443,21 @@ class ShardedNIXLTrainerWeightTransferEngine(
         # no route: every deployment pulls from the trainer, as the default
         return {k: v for k, v in asdict(info).items() if v is not None}
 
+    def _all_gather_server_names(self, world: int, rank: int) -> list[str]:
+        names = super()._all_gather_server_names(world, rank)
+        self._meet_servers(names)
+        return names
+
+    def _meet_servers(self, names: list[str]) -> None:
+        """Hand this rank's server the other ranks' servers, by their blobs,
+        so that it can tell them of a failed sync."""
+        self._rpc("meet_servers", [n for r, n in enumerate(names) if r != self.rank])
+
     def _fail_producers(self, message: str) -> None:
-        """Fail this sync on this rank's server. Telling the other ranks'
-        servers is not written yet."""
+        """Fail this sync on every producer: this rank's server is told, and
+        it tells the others."""
         with contextlib.suppress(Exception):
-            self._rpc("set_gather_error", message, self._sync_idx)
+            self._rpc("fail_sync", message, self._sync_idx)
 
     def shutdown(self) -> None:
         if self._server is None:

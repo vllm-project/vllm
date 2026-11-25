@@ -94,6 +94,10 @@ class ShardedWeightTransferInitInfo(WeightTransferInitInfo):
     """Independent inference deployments in the fleet (uniform); must match
     the trainer's `workers_per_replica`."""
 
+    stall_timeout_s: float = 300.0
+    """Seconds without a word from a source before a worker that waits on
+    it fails the sync; the trainer's own value."""
+
 
 @dataclass
 class ShardedWeightTransferUpdateInfo(WeightTransferUpdateInfo):

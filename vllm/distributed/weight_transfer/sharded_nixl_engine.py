@@ -46,9 +46,6 @@ NIXL_MIN_VERSION = "1.5.0"
 _POLL_SYNC_S = 200e-6
 _POLL_IDLE_S = 10e-3
 
-# Seconds a worker waits for a trainer server to answer its registration.
-_ANSWER_TIMEOUT_S = 300.0
-
 
 def blob_to_text(blob: bytes) -> str:
     """A NIXL blob as text, for a payload that must survive JSON."""
@@ -259,10 +256,11 @@ class ShardedNIXLWeightTransferUpdateInfo(ShardedWeightTransferUpdateInfo):
 class _Pull:
     """One pull in flight: whom it asks, and what came back."""
 
-    __slots__ = ("peer", "seq", "sync_idx", "place", "error")
+    __slots__ = ("peer", "seq", "sync_idx", "issued", "place", "error")
 
     def __init__(self, peer: str, seq: int, sync_idx: int) -> None:
         self.peer, self.seq, self.sync_idx = peer, seq, sync_idx
+        self.issued = time.monotonic()
         # where the bucket is at its source: address, length, device, offset
         self.place: list[int] | None = None
         self.error: str | None = None
@@ -283,10 +281,15 @@ class NIXLConsumerAPI(ConsumerAPI):
         # them in and wakes `wait`
         self._pulls: dict[tuple[str, int, int], _Pull] = {}
         self._landed = threading.Condition()
+        # seconds a source may stay silent while this worker waits on it,
+        # and when each source was last heard
+        self._stall_s = 300.0
+        self._heard: dict[str, float] = {}
 
     def _on_message(
         self, sender: str, kind: str, fields: list[int], body: bytes
     ) -> None:
+        self._heard[sender] = time.monotonic()
         if kind in ("registered", "refused"):
             self._answers.put((sender, kind, body))
         elif kind in ("ready", "failed"):
@@ -313,6 +316,7 @@ class NIXLConsumerAPI(ConsumerAPI):
             self._agent.add_peer(text_to_blob(text)) for text in init_info.trainer_blobs
         ]
         self._consumer_id = consumer_id
+        self._stall_s = float(init_info.stall_timeout_s)
         return len(self._producers)
 
     def close(self) -> None:
@@ -345,7 +349,7 @@ class NIXLConsumerAPI(ConsumerAPI):
             body = json.dumps({"buckets": buckets, "blob": blob, "serves": False})
             agent.send(peer, "register", self._consumer_id, body=body.encode())
         waiting = set(self._producers)
-        deadline = time.monotonic() + _ANSWER_TIMEOUT_S
+        deadline = time.monotonic() + self._stall_s
         while waiting:
             agent.check()
             try:
@@ -392,7 +396,16 @@ class NIXLConsumerAPI(ConsumerAPI):
                 if ready:
                     return ready
                 agent.check()
-                self._landed.wait(1.0)
+                now = time.monotonic()
+                for pull in handles:
+                    quiet = now - max(pull.issued, self._heard.get(pull.peer, 0.0))
+                    if quiet >= self._stall_s:
+                        raise RuntimeError(
+                            f"Sharded NIXL stall: the pull of bucket {pull.seq} "
+                            f"in sync {pull.sync_idx} is out and its source was "
+                            f"silent for {quiet:.0f}s; it most likely died"
+                        )
+                self._landed.wait(min(1.0, self._stall_s))
 
     def get(self, handles: list[Any], targets: list[torch.Tensor]) -> None:
         agent = self._agent
