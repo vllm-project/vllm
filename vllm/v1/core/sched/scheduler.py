@@ -210,7 +210,9 @@ class Scheduler(SchedulerInterface):
             # receives KV can reallocate and fill those blocks via a load that
             # isn't ordered against that write, so defer freeing them.
             multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
-            if multiple_inflight_batches and kv_transfer_config.receives_kv:
+            if multiple_inflight_batches and (
+                kv_transfer_config.is_kv_consumer or self.connector.has_unordered_loads
+            ):
                 self.defer_block_free = True
             # HiSparse keeps reading a released page until the pool reuses it,
             # so a load into a reused page must also wait for in-flight steps.
