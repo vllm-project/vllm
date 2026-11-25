@@ -287,7 +287,6 @@ class VllmSSDForward(nn.Module):
         B: torch.Tensor,
         C: torch.Tensor,
         dt: torch.Tensor,
-        recurrent_state: torch.Tensor | None,
         cache: object,
         **kwargs,
     ) -> torch.Tensor:
