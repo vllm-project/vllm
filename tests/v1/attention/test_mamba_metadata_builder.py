@@ -13,6 +13,9 @@ from tests.v1.attention.utils import (
     register_mamba_layers,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.linear_attention.conv1d.decode.flashinfer import (
+    FlashInferConv1dDecodeKernel,
+)
 from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
     TritonConv1dPrefillKernel,
     TritonConv1dPrefillMetadata,
@@ -145,3 +148,28 @@ def test_update_block_table_refreshes_conv1d_prefill_slots():
     assert torch.equal(meta.conv1d_prefill.state_indices, source_slots + 100)
     assert torch.equal(source.conv1d_prefill.state_indices, source_slots)
     assert meta.conv1d_prefill.nums_dict is source.conv1d_prefill.nums_dict
+
+
+def test_update_block_table_rebuilds_conv1d_decode_in_own_buffers():
+    """Under full CUDA graphs each KV cache group's graph reads its own decode
+    slot buffer: a group reusing another's metadata writes its slots into its
+    own buffer and leaves the other group's alone."""
+    config = _make_vllm_config(256, 4, block_size=BLOCK_SIZE)
+    src, dst = (
+        _builder(config, conv_decode_kernel=FlashInferConv1dDecodeKernel)
+        for _ in range(2)
+    )
+    common = _common([8, 9, 10], [1, 1, 1], [False, False, False])
+    source = src.build(0, common)
+    source_slots = source.conv1d_decode.state_indices.clone()
+    other_table = common.block_table_tensor + 100
+
+    meta = dst.update_block_table(source, other_table, common.slot_mapping)
+
+    slots = meta.conv1d_decode.state_indices
+    assert slots.data_ptr() == dst.conv_decode_buffers.data_ptr()
+    assert slots.tolist() == other_table[:, 0].tolist()
+    assert source.conv1d_decode.state_indices.data_ptr() == (
+        src.conv_decode_buffers.data_ptr()
+    )
+    assert torch.equal(source.conv1d_decode.state_indices, source_slots)

@@ -118,8 +118,12 @@ class ShortConv(MambaBase, PluggableLayer):
             assert layer_config is not None
             assert isinstance(layer_config.spec, MambaSpec)
             spec = layer_config.spec
-        self.conv_prefill_kernel = select_conv1d_prefill_kernel(vllm_config, spec)
-        self.conv_decode_kernel = select_conv1d_decode_kernel(vllm_config, spec)
+        self.conv_prefill_kernel = select_conv1d_prefill_kernel(
+            vllm_config, spec, width=self.L_cache, activation=None
+        )
+        self.conv_decode_kernel = select_conv1d_decode_kernel(
+            vllm_config, spec, width=self.L_cache, activation=None
+        )
 
     def forward(
         self,

@@ -543,6 +543,14 @@ def test_conv1d_update_compiles_once_for_graph_and_eager_state_indices():
     assert not compiled, f"Triton compiled for an eager batch: {compiled}"
 
 
+requires_flashinfer_conv1d = pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and current_platform.get_device_capability() in ((10, 0), (10, 3))
+    ),
+    reason="FlashInfer conv1d needs compute capability 10.0 or 10.3",
+)
+
 FI_DIM, FI_WIDTH, FI_SLOTS = 1280, 4, 64
 
 
@@ -582,6 +590,227 @@ def _prefill_inputs(lengths, slots, has_initial_states):
         ],
         torch.tensor(has_initial_states, device=DEVICE),
     )
+
+
+def _prefill_kernel(name):
+    if name == "triton":
+        from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (  # noqa: E501
+            TritonConv1dPrefillKernel,
+        )
+
+        return TritonConv1dPrefillKernel
+    from vllm.model_executor.layers.linear_attention.conv1d.prefill.flashinfer import (  # noqa: E501
+        FlashInferConv1dPrefillKernel,
+    )
+
+    return FlashInferConv1dPrefillKernel
+
+
+PREFILL_KERNELS = [
+    pytest.param(
+        "triton",
+        marks=pytest.mark.skipif(
+            current_platform.is_cpu(), reason="Triton conv1d prefill runs on GPUs"
+        ),
+    ),
+    pytest.param("flashinfer", marks=requires_flashinfer_conv1d),
+]
+
+
+def _decode_kernel(name):
+    if name == "triton":
+        from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (  # noqa: E501
+            TritonConv1dDecodeKernel,
+        )
+
+        return TritonConv1dDecodeKernel
+    from vllm.model_executor.layers.linear_attention.conv1d.decode.flashinfer import (  # noqa: E501
+        FlashInferConv1dDecodeKernel,
+    )
+
+    return FlashInferConv1dDecodeKernel
+
+
+DECODE_KERNELS = [
+    pytest.param(
+        "triton",
+        marks=pytest.mark.skipif(
+            current_platform.is_cpu(), reason="Triton conv1d decode runs on GPUs"
+        ),
+    ),
+    pytest.param("flashinfer", marks=requires_flashinfer_conv1d),
+]
+
+
+@pytest.mark.parametrize("kernel_name", PREFILL_KERNELS)
+def test_conv1d_prefill_leaves_input_intact(kernel_name):
+    """A prefill kernel returns a new tensor and leaves `x` as it was: Mamba2's
+    and ShortConv's prefix-cache checkpoints read the raw input after the
+    conv."""
+    kernel = _prefill_kernel(kernel_name)
+    set_random_seed(0)
+    lengths = [37, 5, 300]
+    weight, bias, state = _fi_layer(FI_WIDTH - 1, dim_first=False)
+    inputs = _prefill_inputs(lengths, [3, 9, 17], [False, True, True])
+    x = _fi_rows(sum(lengths)).T
+    x_before = x.clone()
+
+    out = kernel.forward(
+        x, state, weight, bias, "silu", kernel.prepare_metadata(*inputs)
+    )
+
+    assert torch.equal(x, x_before)
+    assert out.data_ptr() != x.data_ptr()
+
+
+@pytest.mark.parametrize("kernel_name", PREFILL_KERNELS)
+def test_conv1d_prefill_with_state_indices(kernel_name):
+    """Another KV cache group reuses a group's prefill metadata with its own
+    slots: only the slots change, so the batch-level chunk map isn't computed
+    again, and FlashInfer gets them contiguous."""
+    kernel = _prefill_kernel(kernel_name)
+    inputs = _prefill_inputs([37, 5, 300], [3, 9, 17], [False, True, True])
+    meta = kernel.prepare_metadata(*inputs)
+    new = torch.tensor([[13, 13], [19, 19], [27, 27]], dtype=torch.int32)
+    new = new.to(DEVICE)[:, 0]
+
+    out = kernel.with_state_indices(meta, new)
+
+    assert out.state_indices.tolist() == [13, 19, 27]
+    assert out.query_start_loc is meta.query_start_loc
+    assert out.has_initial_state is meta.has_initial_state
+    if kernel_name == "triton":
+        assert out.nums_dict is meta.nums_dict
+        assert out.batch_ptr is meta.batch_ptr
+        assert out.token_chunk_offset_ptr is meta.token_chunk_offset_ptr
+    else:
+        assert out.state_indices.is_contiguous()
+
+
+@pytest.mark.parametrize("kernel_name", DECODE_KERNELS)
+def test_conv1d_decode_with_state_indices(kernel_name):
+    """Another KV cache group reuses a group's decode metadata with its own
+    slots: they go into that group's buffer, which its full CUDA graph reads,
+    as `prepare_metadata` writes them, and the rows' token offsets and accepted
+    counts carry over."""
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    kernel = _decode_kernel(kernel_name)
+    spec = MambaSpec(
+        block_size=256,
+        shapes=((FI_WIDTH + 2, FI_DIM), (8, 64, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    src_buffers, dst_buffers = (
+        kernel.allocate_buffers(VllmConfig(), spec, 4, torch.device(DEVICE))
+        for _ in range(2)
+    )
+    query_start_loc = torch.arange(0, 13, 3, dtype=torch.int32, device=DEVICE)
+    accepted = torch.tensor([1, 3, 2, 1], dtype=torch.int32, device=DEVICE)
+    # Block-table columns, strided as with speculative blocks; the last row
+    # pads the batch for the graph.
+    slots = torch.tensor(
+        [[3, 4], [5, 6], [7, 8], [NULL_BLOCK_ID] * 2], dtype=torch.int32, device=DEVICE
+    )[:, 0]
+    meta = kernel.prepare_metadata(
+        src_buffers, slots, query_start_loc, accepted, padded=True
+    )
+    new = (slots + 10).masked_fill(slots == NULL_BLOCK_ID, NULL_BLOCK_ID)
+
+    out = kernel.with_state_indices(meta, dst_buffers, new, padded=True)
+
+    assert out.query_start_loc is meta.query_start_loc
+    assert out.num_accepted_tokens is meta.num_accepted_tokens
+    if kernel_name == "triton":
+        assert out.state_indices.tolist() == [13, 15, 17, NULL_BLOCK_ID]
+    else:
+        # FlashInfer skips rows whose slot is -1.
+        assert out.state_indices.data_ptr() == dst_buffers.data_ptr()
+        assert out.state_indices.tolist() == [13, 15, 17, -1]
+        assert meta.state_indices.tolist() == [3, 5, 7, -1]
+
+
+@pytest.mark.parametrize("kernel_name", PREFILL_KERNELS)
+def test_conv1d_prefill_leaves_zero_length_rows_alone(kernel_name):
+    """Padding rows of length zero, before, between and after the live ones,
+    don't touch their slots, and the live rows convolve as without them."""
+    kernel = _prefill_kernel(kernel_name)
+    set_random_seed(0)
+    weight, bias, state = _fi_layer(FI_WIDTH - 1, dim_first=False)
+    x = _fi_rows(12).T
+    padded_state, live_state = state.clone(), state.clone()
+
+    padded_out = kernel.forward(
+        x,
+        padded_state,
+        weight,
+        bias,
+        "silu",
+        kernel.prepare_metadata(
+            *_prefill_inputs(
+                [0, 5, 0, 7, 0], [3, 9, 17, 21, 30], [False, True, False, True, False]
+            )
+        ),
+    )
+    live_out = kernel.forward(
+        x,
+        live_state,
+        weight,
+        bias,
+        "silu",
+        kernel.prepare_metadata(*_prefill_inputs([5, 7], [9, 21], [True, True])),
+    )
+
+    for slot in (3, 17, 30):
+        assert torch.equal(padded_state[slot], state[slot]), f"slot {slot} written"
+    assert torch.equal(padded_out, live_out)
+    assert torch.equal(padded_state, live_state)
+
+
+@requires_flashinfer_conv1d
+@pytest.mark.parametrize("dim_first", [False, True])
+@pytest.mark.parametrize("num_spec", [0, 3])
+@pytest.mark.parametrize(
+    "lengths",
+    [[37], [1, 2, 3, 70, 5, 6, 7, 300], [9] * 40],
+    ids=["one", "eight", "forty"],
+)
+def test_flashinfer_conv1d_prefill_matches_triton(dim_first, num_spec, lengths):
+    """Fed vLLM's prefill metadata, FlashInfer's prefill writes the same conv
+    states as Triton's and outputs the same up to BF16 rounding, so either
+    prefill kernel can precede either decode kernel. Forty prefills need
+    FlashInfer's workspace."""
+    from vllm.model_executor.layers.linear_attention.conv1d.prefill.flashinfer import (  # noqa: E501
+        FlashInferConv1dPrefillKernel,
+    )
+    from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
+        TritonConv1dPrefillKernel,
+    )
+
+    set_random_seed(0)
+    weight, bias, state = _fi_layer(FI_WIDTH - 1 + num_spec, dim_first)
+    slots = torch.randperm(FI_SLOTS - 1)[: len(lengths)] + 1
+    has_initial_states = [i % 2 == 0 for i in range(len(lengths))]
+    inputs = _prefill_inputs(lengths, slots.tolist(), has_initial_states)
+    x = _fi_rows(sum(lengths))
+
+    outputs, states = [], []
+    for kernel in (TritonConv1dPrefillKernel, FlashInferConv1dPrefillKernel):
+        kernel_state = state.clone()
+        out = kernel.forward(
+            x.T,
+            kernel_state,
+            weight,
+            bias,
+            "silu",
+            kernel.prepare_metadata(*inputs),
+        )
+        outputs.append(out.T)
+        states.append(kernel_state)
+
+    torch.testing.assert_close(outputs[1], outputs[0], atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(states[1], states[0], atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Triton JIT on CUDA")
@@ -634,3 +863,192 @@ def test_triton_conv1d_prefill_warmup_covers_prefills(dim_first):
         torch.accelerator.synchronize()
 
     assert not compiled, f"Triton compiled after the warmup: {compiled}"
+
+
+@requires_flashinfer_conv1d
+@pytest.mark.parametrize("dim_first", [False, True])
+@pytest.mark.parametrize("num_spec", [0, 3])
+@pytest.mark.parametrize("padded", [False, True])
+def test_flashinfer_conv1d_decode_matches_triton(dim_first, num_spec, padded):
+    """Fed vLLM's decode metadata (a `(rows, 1 + num_spec)` state index
+    buffer, padded with the null block in a full CUDA graph), FlashInfer's
+    decode matches Triton's on the live rows and leaves the null block alone.
+    With speculative decoding, each row starts after its accepted tokens."""
+    from vllm.config import VllmConfig
+    from vllm.model_executor.layers.linear_attention.conv1d.decode.flashinfer import (  # noqa: E501
+        FlashInferConv1dDecodeKernel,
+    )
+    from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (
+        TritonConv1dDecodeKernel,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    set_random_seed(0)
+    state_len, query_len = FI_WIDTH - 1 + num_spec, 1 + num_spec
+    weight, bias, state = _fi_layer(state_len, dim_first)
+    num_decodes = 5
+    rows = 8 if padded else num_decodes
+    indices = torch.full((rows, query_len), NULL_BLOCK_ID, dtype=torch.int32)
+    indices[:num_decodes] = (
+        torch.randperm(FI_SLOTS - 1)[: num_decodes * query_len] + 1
+    ).view(num_decodes, query_len)
+    accepted = torch.ones(rows, dtype=torch.int32)
+    accepted[:num_decodes] = torch.randint(1, query_len + 1, (num_decodes,))
+    slots = indices.to(DEVICE)[:, 0]
+    query_start_loc = (
+        torch.arange(0, rows * query_len + 1, query_len, dtype=torch.int32).to(DEVICE)
+        if num_spec
+        else None
+    )
+    num_accepted = accepted.to(DEVICE) if num_spec else None
+    spec = MambaSpec(
+        block_size=256,
+        shapes=((state_len, FI_DIM), (8, 64, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    buffers = FlashInferConv1dDecodeKernel.allocate_buffers(
+        VllmConfig(), spec, rows, torch.device(DEVICE)
+    )
+    triton_metadata = TritonConv1dDecodeKernel.prepare_metadata(
+        None, slots, query_start_loc, num_accepted, padded
+    )
+    fi_metadata = FlashInferConv1dDecodeKernel.prepare_metadata(
+        buffers, slots, query_start_loc, num_accepted, padded
+    )
+    x = _fi_rows(rows * query_len)
+
+    triton_state, fi_state = state.clone(), state.clone()
+    # Triton writes its output over its input.
+    triton_out = TritonConv1dDecodeKernel.forward(
+        x.clone(),
+        triton_state,
+        weight,
+        bias,
+        "silu",
+        triton_metadata,
+        max_query_len=query_len,
+    )
+    fi_out = FlashInferConv1dDecodeKernel.forward(
+        x, fi_state, weight, bias, "silu", fi_metadata, max_query_len=query_len
+    )
+
+    live_rows = num_decodes * query_len
+    torch.testing.assert_close(
+        fi_out[:live_rows], triton_out[:live_rows], atol=2e-2, rtol=2e-2
+    )
+    live_slots = indices[:num_decodes, 0].long()
+    torch.testing.assert_close(
+        fi_state[live_slots], triton_state[live_slots], atol=0, rtol=0
+    )
+    assert torch.equal(fi_state[NULL_BLOCK_ID], state[NULL_BLOCK_ID])
+
+
+@requires_flashinfer_conv1d
+@pytest.mark.parametrize("dim_first", [False, True])
+def test_flashinfer_conv1d_plain_decode_on_wide_state_matches_triton(dim_first):
+    """With speculative decoding configured, Gated DeltaNet sends one-token
+    decodes without accepted counts (a step holding only a resumed prompt
+    tail) to the decode kernel on the wider speculative conv state: FlashInfer
+    updates that whole state as Triton does."""
+    from vllm.config import VllmConfig
+    from vllm.model_executor.layers.linear_attention.conv1d.decode.flashinfer import (  # noqa: E501
+        FlashInferConv1dDecodeKernel,
+    )
+    from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (
+        TritonConv1dDecodeKernel,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    set_random_seed(0)
+    num_spec, num_decodes = 3, 5
+    state_len = FI_WIDTH - 1 + num_spec
+    weight, bias, state = _fi_layer(state_len, dim_first)
+    slots = (torch.randperm(FI_SLOTS - 1)[:num_decodes] + 1).int().to(DEVICE)
+    spec = MambaSpec(
+        block_size=256,
+        shapes=((state_len, FI_DIM), (8, 64, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    buffers = FlashInferConv1dDecodeKernel.allocate_buffers(
+        VllmConfig(), spec, num_decodes, torch.device(DEVICE)
+    )
+    x = _fi_rows(num_decodes)
+
+    triton_state, fi_state = state.clone(), state.clone()
+    # Triton writes its output over its input.
+    triton_out = TritonConv1dDecodeKernel.forward(
+        x.clone(),
+        triton_state,
+        weight,
+        bias,
+        "silu",
+        TritonConv1dDecodeKernel.prepare_metadata(None, slots, None, None, False),
+        max_query_len=1,
+    )
+    fi_out = FlashInferConv1dDecodeKernel.forward(
+        x,
+        fi_state,
+        weight,
+        bias,
+        "silu",
+        FlashInferConv1dDecodeKernel.prepare_metadata(
+            buffers, slots, None, None, False
+        ),
+        max_query_len=1,
+    )
+
+    torch.testing.assert_close(fi_out, triton_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(fi_state, triton_state, atol=0, rtol=0)
+
+
+@requires_flashinfer_conv1d
+@create_new_process_for_each_test("spawn")
+def test_registered_flashinfer_conv1d_prefill_warmup_leaves_nothing_to_compile():
+    """FlashInfer compiles a conv prefill variant per batch shape class on
+    first use. After the registry's warmup, prefills of one, a few and more
+    than 32 sequences, short and long, with and without cached states, compile
+    nothing: vLLM's JIT monitor, in error mode, raises on any CuTe DSL compile.
+    FlashInfer's disk cache is off, so kernels compiled by earlier runs can't
+    pass for warmed ones, and a fresh process keeps other tests' compiles out
+    of FlashInfer's in-process cache."""
+    import os
+
+    from vllm.model_executor.layers.linear_attention.conv1d.prefill.flashinfer import (  # noqa: E501
+        FlashInferConv1dPrefillKernel,
+    )
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.utils import jit_monitor
+
+    os.environ["FLASHINFER_CUTE_DSL_DISABLE_CACHE"] = "1"
+    set_random_seed(0)
+    num_spec = 3
+    weight, bias, state = _fi_layer(FI_WIDTH - 1 + num_spec, dim_first=False)
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        FlashInferConv1dPrefillKernel.register_warmup(
+            conv_state=state,
+            x_row_stride=_fi_rows(1).stride(0),
+            weight_dtype=weight.dtype,
+            bias_dtype=bias.dtype,
+            width=FI_WIDTH,
+            activation="silu",
+            state_indices_strides=(2,),
+            max_num_seqs=64,
+            max_num_batched_tokens=8192,
+        )
+    registry.warmup()
+
+    jit_monitor.activate(mode="error")
+    for lengths in ([1], [700], [3, 1, 40], [2000], [5] * 40, [128] * 40):
+        slots = (torch.randperm(FI_SLOTS - 1)[: len(lengths)] + 1).tolist()
+        has_initial_states = [i % 2 == 1 for i in range(len(lengths))]
+        inputs = _prefill_inputs(lengths, slots, has_initial_states)
+        FlashInferConv1dPrefillKernel.forward(
+            _fi_rows(sum(lengths)).T,
+            state,
+            weight,
+            bias,
+            "silu",
+            FlashInferConv1dPrefillKernel.prepare_metadata(*inputs),
+        )
+    torch.accelerator.synchronize()
