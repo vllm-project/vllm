@@ -9,11 +9,11 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from multiprocessing.connection import Connection
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-import vllm.distributed.weight_transfer.sharded_nixl_trainer as trainer_mod
 from vllm.distributed import nixl_utils
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
 from vllm.distributed.weight_transfer.sharded_nixl_engine import (
@@ -23,7 +23,6 @@ from vllm.distributed.weight_transfer.sharded_nixl_engine import (
 from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
     ShardedNIXLTrainerInitInfo,
     ShardedNIXLTrainerWeightTransferEngine,
-    _NIXLTrainerServer,
     _serve_calls,
     _ServerLink,
     _start_server,
@@ -153,32 +152,16 @@ class _NoClient:
     """A rank that is not the sender calls no worker."""
 
 
-class _PackingServer(_NIXLTrainerServer):
-    """The server, plus a call that hands a packed bucket back as bytes: on
-    this transport a worker reads it over NIXL, which is not built yet."""
-
-    def packed(self, consumer_id, seq, sync_idx):
-        (flat,) = self.bucket(consumer_id, seq, sync_idx)
-        return flat.storage_offset(), flat.cpu().numpy().tobytes()
-
-
-_PACKING_PROGRAM = (
-    "from tests.distributed.test_sharded_nixl_trainer import _PackingServer; "
-    "from vllm.distributed.weight_transfer.sharded_nixl_trainer import "
-    "_run_server; _run_server(_PackingServer)"
-)
-
-
 @pytest.mark.skipif(
     not (nixl_utils.is_nixl_available() and torch.cuda.is_available()),
     reason="needs NIXL and a GPU",
 )
-def test_a_rank_hands_its_units_to_its_server_which_packs_them(monkeypatch):
-    """The real thing: the rank starts its server as a child process, a
-    worker's transport registers with it over NIXL, the shared gather loop
-    hands six units over CUDA IPC through the link, the server packs each
-    into its NIXL-registered arena, and both stop."""
-    monkeypatch.setattr(trainer_mod, "_SERVER_PROGRAM", _PACKING_PROGRAM)
+def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
+    """The real thing, with no stand-in and no Ray: the rank starts its
+    server as a child process; a worker's transport registers with it over
+    NIXL; the shared gather loop hands six units to the server over CUDA
+    IPC; the worker pulls each bucket over NIXL, two at a time, into its
+    pinned arena; each read frees the bucket at the server; both stop."""
     pairs = [
         (f"model.layers.{i}.w", torch.full((1 << 12,), i + 1.0, device="cuda"))
         for i in range(6)
@@ -203,19 +186,32 @@ def test_a_rank_hands_its_units_to_its_server_which_packs_them(monkeypatch):
         info = ShardedNIXLWeightTransferInitInfo(**payload)
         assert api.connect(info, 0) == 1
         buckets = [[(name, ((0, 1 << 12),))] for name, _ in pairs]
-        # twice, as after a new plan: each time on a newly pinned arena
-        for _ in range(2):
-            arena = torch.empty(1 << 15, dtype=torch.uint8, device="cuda")
+        arena = None
+        for _ in range(2):  # twice, as after a new plan: on a new arena
+            if arena is not None:
+                api.unpin(arena)
+            arena = torch.empty(2 << 14, dtype=torch.uint8, device="cuda")
             api.pin(arena)
             api.register([buckets], None)
-            api.unpin(arena)
+        slots = arena.split(1 << 14)
         with ThreadPoolExecutor(max_workers=1) as rank:
             sync = rank.submit(engine.send_weights)
-            for seq, (_, tensor) in enumerate(pairs):
-                offset, raw = engine._remote("packed", 0, seq, 0).result(WAIT_S)
-                got = torch.frombuffer(bytearray(raw), dtype=torch.float32)
-                assert torch.equal(got, tensor.cpu())
-                engine._rpc("release", offset)
+            for first in range(0, 6, 2):
+                pulls = [
+                    api.issue(
+                        SimpleNamespace(producer=0, seq=first + i), 0, slots[i], None
+                    )
+                    for i in range(2)
+                ]
+                waiting = list(pulls)
+                while waiting:
+                    ready = api.wait(waiting)
+                    api.get(ready, [slots[pulls.index(pull)] for pull in ready])
+                    waiting = [pull for pull in waiting if pull not in ready]
+                for i in range(2):
+                    got = slots[i].view(torch.float32)
+                    assert torch.equal(got, pairs[first + i][1])
+            # the sync ends only once every read's release reached the server
             sync.result(WAIT_S)
         assert not engine._inflight
     finally:

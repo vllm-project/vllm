@@ -272,6 +272,8 @@ def startup(standin, monkeypatch):
         units={"w": 0},
         arena_bytes=1 << 10,
         bucket_bytes=64,
+        stall_timeout_s=WAIT_S,
+        pull_threads=2,
     )
     blob = server._serve(torch.zeros(1 << 10, dtype=torch.uint8))
     api = NIXLConsumerAPI()
@@ -308,6 +310,37 @@ def test_a_refused_registration_raises_on_the_worker(startup):
     assert 0 not in server._buckets
     api.register([[[("w", ((0, 8),))]]], None)  # the server still answers
     assert 0 in server._buckets
+
+
+def test_a_pull_lands_in_its_slot_and_its_read_frees_the_block(startup):
+    server, api, info = startup
+    api.connect(info, 3)
+    arena = torch.zeros(64, dtype=torch.uint8)
+    api.pin(arena)
+    api.register([[[("w", ((0, 8),))]]], None)
+    weights = torch.arange(8, dtype=torch.float32)
+    server.begin_sync([3], 0)
+    target = arena[:32]
+    # issued before its unit is gathered: the source answers once it is
+    pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, target, None)
+    server._publish(0, {"w": weights})
+    assert api.wait([pull]) == [pull]
+    api.get([pull], [target])
+    assert torch.equal(target.view(torch.float32), weights)
+    # the sync ends only once the read's release freed the bucket's block
+    assert server.end_sync() == [0]
+    assert not server._holds
+
+
+def test_a_pull_its_source_refuses_fails_on_the_worker(startup):
+    server, api, info = startup
+    api.connect(info, 3)
+    arena = torch.zeros(64, dtype=torch.uint8)
+    api.pin(arena)
+    api.register([[[("w", ((0, 8),))]]], None)
+    pull = api.issue(SimpleNamespace(producer=0, seq=5), 0, arena[:32], None)
+    with pytest.raises(RuntimeError, match="bucket 5 in sync 0 failed.*never regist"):
+        api.wait([pull])
 
 
 def test_a_trainer_server_that_does_not_answer_fails_the_registration(

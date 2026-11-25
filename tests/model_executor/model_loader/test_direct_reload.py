@@ -747,6 +747,19 @@ def _config(**overrides) -> SimpleNamespace:
             },
             "sharded_rdt.*LoRA",
         ),
+        (
+            "layerwise",
+            {"weight_transfer_config": SimpleNamespace(backend="sharded_nixl")},
+            "sharded_nixl",
+        ),
+        (
+            "auto",
+            {
+                "weight_transfer_config": SimpleNamespace(backend="sharded_nixl"),
+                "lora_config": object(),
+            },
+            "sharded_nixl.*LoRA",
+        ),
     ],
     ids=[
         "defaults",
@@ -759,6 +772,8 @@ def _config(**overrides) -> SimpleNamespace:
         "sharded-rdt",
         "layerwise-sharded-rdt",
         "auto-lora-sharded-rdt",
+        "layerwise-sharded-nixl",
+        "auto-lora-sharded-nixl",
     ],
 )
 def test_verify_direct_reload_compat(monkeypatch, mode, overrides, match):

@@ -1339,12 +1339,13 @@ class VllmConfig:
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
         transfer = self.weight_transfer_config
-        needs_direct = transfer is not None and transfer.backend == "sharded_rdt"
+        backend = transfer.backend if transfer is not None else None
+        needs_direct = backend in ("sharded_rdt", "sharded_nixl")
         mode = envs.VLLM_RELOAD_MODE
         if needs_direct and mode == "layerwise":
             raise ValueError(
-                "The sharded_rdt weight-transfer backend requires direct reload "
-                "(VLLM_RELOAD_MODE=auto or direct)."
+                f"The {backend} weight-transfer backend requires direct "
+                "reload (VLLM_RELOAD_MODE=auto or direct)."
             )
         # imported only when needed: it loads the model loaders
         if mode != "direct" and not needs_direct:
@@ -1358,7 +1359,7 @@ class VllmConfig:
             reason = "LoRA"  # `auto` reloads LoRA models layerwise
         if reason and needs_direct:
             raise ValueError(
-                "The sharded_rdt weight-transfer backend requires direct "
+                f"The {backend} weight-transfer backend requires direct "
                 f"reload, which does not support {reason}."
             )
         if reason:

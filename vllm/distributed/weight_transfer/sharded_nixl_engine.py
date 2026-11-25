@@ -256,6 +256,18 @@ class ShardedNIXLWeightTransferUpdateInfo(ShardedWeightTransferUpdateInfo):
     """Update info for the sharded NIXL backend."""
 
 
+class _Pull:
+    """One pull in flight: whom it asks, and what came back."""
+
+    __slots__ = ("peer", "seq", "sync_idx", "place", "error")
+
+    def __init__(self, peer: str, seq: int, sync_idx: int) -> None:
+        self.peer, self.seq, self.sync_idx = peer, seq, sync_idx
+        # where the bucket is at its source: address, length, device, offset
+        self.place: list[int] | None = None
+        self.error: str | None = None
+
+
 class NIXLConsumerAPI(ConsumerAPI):
     """The NIXL transport of a worker: the worker's own NIXL agent, which
     its receive arena is registered with, and messages to the trainer
@@ -267,13 +279,29 @@ class NIXLConsumerAPI(ConsumerAPI):
         self._consumer_id = -1
         self._pinned: Any = None
         self._answers: queue.SimpleQueue = queue.SimpleQueue()
+        # pulls in flight by (source, bucket, sync); the reader thread fills
+        # them in and wakes `wait`
+        self._pulls: dict[tuple[str, int, int], _Pull] = {}
+        self._landed = threading.Condition()
 
     def _on_message(
         self, sender: str, kind: str, fields: list[int], body: bytes
     ) -> None:
-        if kind not in ("registered", "refused"):
+        if kind in ("registered", "refused"):
+            self._answers.put((sender, kind, body))
+        elif kind in ("ready", "failed"):
+            seq, sync_idx, *place = fields
+            with self._landed:
+                pull = self._pulls.get((sender, seq, sync_idx))
+                if pull is None:  # of a sync this worker left
+                    return
+                if kind == "ready":
+                    pull.place = place
+                else:
+                    pull.error = body.decode()
+                self._landed.notify_all()
+        else:
             raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
-        self._answers.put((sender, kind, body))
 
     def connect(self, init_info: Any, consumer_id: int) -> int:
         if not init_info.trainer_blobs:
@@ -336,13 +364,59 @@ class NIXLConsumerAPI(ConsumerAPI):
     def issue(
         self, bucket: _Bucket, sync_idx: int, target: torch.Tensor, source: int | None
     ) -> Any:
-        raise NotImplementedError("Sharded NIXL: no pull yet")
+        if source is not None:
+            raise NotImplementedError("Sharded NIXL: no inference re-transmit yet")
+        agent = self._agent
+        assert agent is not None
+        pull = _Pull(self._producers[bucket.producer], bucket.seq, sync_idx)
+        with self._landed:
+            for key in [k for k in self._pulls if k[2] != sync_idx]:
+                del self._pulls[key]  # left by a sync that failed
+            self._pulls[(pull.peer, pull.seq, sync_idx)] = pull
+        agent.set_in_sync(True)
+        agent.send(pull.peer, "issue", self._consumer_id, pull.seq, sync_idx)
+        return pull
 
     def wait(self, handles: list[Any]) -> list[Any]:
-        raise NotImplementedError("Sharded NIXL: no pull yet")
+        agent = self._agent
+        assert agent is not None
+        with self._landed:
+            while True:
+                failed = next((h for h in handles if h.error is not None), None)
+                if failed is not None:
+                    raise RuntimeError(
+                        f"Sharded NIXL: the pull of bucket {failed.seq} in sync "
+                        f"{failed.sync_idx} failed at its source: {failed.error}"
+                    )
+                ready = [h for h in handles if h.place is not None]
+                if ready:
+                    return ready
+                agent.check()
+                self._landed.wait(1.0)
 
     def get(self, handles: list[Any], targets: list[torch.Tensor]) -> None:
-        raise NotImplementedError("Sharded NIXL: no pull yet")
+        agent = self._agent
+        assert agent is not None
+        reads = []
+        for pull, target in zip(handles, targets, strict=True):
+            address, nbytes, device_index, offset = pull.place
+            if nbytes != target.numel():
+                raise RuntimeError(
+                    f"Sharded NIXL: bucket {pull.seq} is {nbytes} B at its source "
+                    f"and {target.numel()} B here"
+                )
+            # the source frees the bucket's block when this read is done
+            release = encode("release", offset, pull.sync_idx)
+            reads.append(agent.read(pull.peer, target, address, device_index, release))
+        while reads:
+            reads = [read for read in reads if not agent.read_done(read)]
+            if reads:
+                time.sleep(_POLL_SYNC_S)
+        with self._landed:
+            for pull in handles:
+                self._pulls.pop((pull.peer, pull.seq, pull.sync_idx), None)
+            if not self._pulls:
+                agent.set_in_sync(False)
 
 
 class ShardedNIXLWeightTransferEngine(

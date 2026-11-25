@@ -205,12 +205,15 @@ class _NIXLTrainerServer(_TrainerServer):
     backend_label = "Sharded NIXL"
     backend_tag = "nixl"
 
-    def __init__(self, *, name: str, **settings: Any) -> None:
+    def __init__(self, *, name: str, pull_threads: int, **settings: Any) -> None:
         super().__init__(**settings)
         self._name = name
         self._agent: _NIXLAgent | None = None
         self._pinned: Any = None
         self._peers: dict[int, str] = {}  # registered workers, by consumer id
+        # A pull waits for its unit and for arena room, so each runs on a
+        # thread of its own, off the reader thread.
+        self._pulls = ThreadPoolExecutor(pull_threads, thread_name_prefix="pull")
 
     def warmup_nixl(self) -> bytes:
         """Create the NIXL agent and register the arena with it, while the
@@ -229,9 +232,14 @@ class _NIXLTrainerServer(_TrainerServer):
     def _on_message(
         self, sender: str, kind: str, fields: list[int], body: bytes
     ) -> None:
-        if kind != "register":
+        if kind == "issue":
+            self._pulls.submit(self._serve_pull, sender, *fields)
+        elif kind == "release":
+            self.release(fields[0])
+        elif kind == "register":
+            self._take_registration(fields[0], json.loads(body))
+        else:
             raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
-        self._take_registration(fields[0], json.loads(body))
 
     def _take_registration(self, consumer_id: int, request: dict) -> None:
         """Load the worker from the blob its registration carries, record its
@@ -252,11 +260,46 @@ class _NIXLTrainerServer(_TrainerServer):
         answer = json.dumps(met).encode()
         self._agent.send(peer, "registered", consumer_id, body=answer)
 
+    def _serve_pull(self, peer: str, consumer_id: int, seq: int, sync_idx: int) -> None:
+        """Pack one bucket and tell its reader where it is, or why not."""
+        assert self._agent is not None and self._arena is not None
+        try:
+            try:
+                (flat,) = self.bucket(consumer_id, seq, sync_idx)
+            except Exception as e:
+                self._agent.send(peer, "failed", seq, sync_idx, body=repr(e).encode())
+                return
+            self._agent.send(
+                peer,
+                "ready",
+                seq,
+                sync_idx,
+                flat.data_ptr(),
+                flat.numel(),
+                flat.device.index or 0,
+                flat.data_ptr() - self._arena.data_ptr(),
+            )
+        except Exception:
+            logger.exception("Sharded NIXL: a pull's answer was not sent")
+
     def _track_free(self, flat: torch.Tensor, offset: int) -> None:
         """Nothing to arrange: the worker's read carries the release, which
         comes back as a message."""
 
+    def begin_sync(self, live_consumer_ids: list[int], sync_idx: int) -> None:
+        super().begin_sync(live_consumer_ids, sync_idx)
+        if self._agent is not None:
+            self._agent.set_in_sync(True)
+
+    def end_sync(self) -> list[int]:
+        try:
+            return super().end_sync()
+        finally:
+            if self._agent is not None:
+                self._agent.set_in_sync(False)
+
     def shutdown(self) -> None:
+        self._pulls.shutdown(wait=False, cancel_futures=True)
         if self._agent is not None:
             with contextlib.suppress(Exception):
                 self._agent.unpin(self._pinned)
@@ -265,17 +308,10 @@ class _NIXLTrainerServer(_TrainerServer):
         self._arena = None
 
 
-def _run_server(
-    server_cls: type[_NIXLTrainerServer] = _NIXLTrainerServer,
-) -> None:
+def _run_server() -> None:
     """The trainer server's program. Its rank starts it as a child process
     with the server's end of their socket as the argument; the rank's first
-    call makes the server, on the rank's GPU.
-
-    Args:
-        server_cls: the server's class; a test passes its own.
-
-    """
+    call makes the server, on the rank's GPU."""
     conn = Connection(int(sys.argv[1]))
     try:
         call_id, _, (device_index, settings) = conn.recv()
@@ -284,7 +320,7 @@ def _run_server(
     try:
         if device_index is not None:
             torch.cuda.set_device(device_index)
-        server = server_cls(**settings)
+        server = _NIXLTrainerServer(**settings)
     except BaseException as e:
         conn.send((call_id, repr(e), None))
         raise
@@ -362,6 +398,8 @@ class ShardedNIXLTrainerWeightTransferEngine(
         )
         settings = dict(
             name=name,
+            # every pull in flight may wait in the server for its unit
+            pull_threads=max(1, len(self._pullers()) * ii.num_buffers),
             served=served,
             units=units,
             arena_bytes=self._arena_bytes(),
