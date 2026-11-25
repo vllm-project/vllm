@@ -11,6 +11,7 @@ from tests.utils import multi_gpu_only, single_gpu_only
 from vllm import SamplingParams
 from vllm.config import CompilationConfig, VllmConfig, replace
 from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
 
 from ..utils import (
     compute_acceptance_len,
@@ -244,6 +245,10 @@ def test_draft_model_tensor_parallelism(vllm_runner):
     assert_draft_model_correctness(sd_case, vllm_runner)
 
 
+@pytest.mark.skipif(
+    current_platform.is_xpu(),
+    reason="The fastsafetensors GPU loader isn't supported on XPU.",
+)
 @multi_gpu_only(num_gpus=2)
 def test_draft_model_pipeline_parallelism(vllm_runner):
     """Ensure the draft model runs whole on the last stage when PP > 1.
