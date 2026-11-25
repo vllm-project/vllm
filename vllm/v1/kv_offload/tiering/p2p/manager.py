@@ -207,7 +207,6 @@ class _FetchingRequest:
     session: P2PSession | None = None
     # Retained across decoder preemptions.
     pd_fetch_submitted: bool = False
-    remote_load_enabled: bool = True
 
 
 @dataclass(slots=True)
@@ -411,8 +410,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._init_region(init_data)
 
         self._sessions: dict[str, P2PSession] = {}
-        # A peer's transfer ID addresses one mutable client-role state.
-        self._source_owners: dict[tuple[str, str], str] = {}
         # peer_id → (backoff, retry_at); see _schedule_reconnect_backoff.
         self._reconnect_backoff: dict[str, tuple[float, float]] = {}
         # peer_id → data-plane faults over this process's lifetime. Unlike
@@ -475,11 +472,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if not self._request_is_ready(req_context):
             return LookupResult.MISS
         request = self._fetching.get(req_context.req_id)
-        if (
-            request is None
-            or not request.remote_load_enabled
-            or req_context.req_id in self._failed_req_ids
-        ):
+        if request is None or req_context.req_id in self._failed_req_ids:
             return LookupResult.MISS
         source = request.source
 
@@ -538,23 +531,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 self._skipped_prefill_ids.add(dest.kv_request_id)
             return context
         if source is not None:
-            request = _FetchingRequest(source)
-            self._fetching[req_context.req_id] = request
-            if source.do_probe:
-                owner_key = (source.peer_id, source.kv_request_id)
-                owner = self._source_owners.setdefault(
-                    owner_key, req_context.req_id
-                )
-                if owner != req_context.req_id:
-                    request.remote_load_enabled = False
-                    logger.warning_once(
-                        "P2P %s: duplicate source transfer ID; using local prefill",
-                        self._local_id,
-                    )
-            if request.remote_load_enabled:
-                request.session = self._get_or_create_session(source.peer_id)
-                if request.session is None:
-                    self._failed_req_ids.add(req_context.req_id)
+            session = self._get_or_create_session(source.peer_id)
+            self._fetching[req_context.req_id] = _FetchingRequest(
+                source, session=session
+            )
+            if session is None:
+                self._failed_req_ids.add(req_context.req_id)
         dest = _parse_dest(req_context.kv_transfer_params)
         if dest is not None and dest.kv_request_id:
             return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
@@ -591,20 +573,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         request = self._fetching.pop(req_context.req_id, None)
         source = _parse_source(req_context.kv_transfer_params)
         dest = _parse_dest(req_context.kv_transfer_params)
-        owns_source = (
-            source is not None
-            and request is not None
-            and request.remote_load_enabled
-        )
-        if owns_source:
-            assert source is not None
-            if source.do_probe:
-                owner_key = (source.peer_id, source.kv_request_id)
-                owner = self._source_owners.get(owner_key)
-                owns_source = owner == req_context.req_id
-                if owner == req_context.req_id:
-                    self._source_owners.pop(owner_key)
-        source_id = source.kv_request_id if owns_source else None
+        source_id = source.kv_request_id if source is not None else None
         dest_id = dest.kv_request_id if dest is not None else None
         if source_id is not None:
             source_req_ids = self._kv_to_req_ids.get(source_id)
@@ -616,8 +585,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             return
 
         source_session = None
-        if owns_source:
-            assert source is not None
+        if source is not None:
             candidate = self._sessions.get(source.peer_id)
             if (
                 candidate is not None
@@ -740,8 +708,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         keys = list(job_metadata.keys)
         block_ids = job_metadata.chunk_ids
 
-        request = self._fetching.get(job_metadata.req_context.req_id)
-        source = request.source if request is not None else None
+        source = _parse_source(job_metadata.req_context.kv_transfer_params)
         logger.debug(
             "P2P %s: submit_load ENTRY job_id=%d blocks=%d kv_request_id=%s peer=%s",
             self._local_id,
@@ -750,9 +717,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             source.kv_request_id if source is not None else None,
             source.peer_id if source is not None else None,
         )
-        if request is None or not request.remote_load_enabled:
+        if source is None:
             logger.debug(
-                "P2P %s: submit_load job_id=%d FAILED unavailable consumer route",
+                "P2P %s: submit_load job_id=%d FAILED missing consumer params",
                 self._local_id,
                 job_id,
             )
@@ -1452,7 +1419,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             # to flush them and no TieringManager left to release.
             session.close()
         self._sessions.clear()
-        self._source_owners.clear()
         self._kv_to_session.clear()
         self._fetching.clear()
         self._load_job_to_req_id.clear()
