@@ -109,3 +109,14 @@ def test_padding_rows_change_nothing():
     twp = torch.cat([tw, tw[:64]])
     got = block(xp, tp_, twp)[: x.shape[0]]
     assert torch.equal(got, ref)
+
+
+@needs_gfx942
+def test_second_build_with_more_rows():
+    """A block built for more rows after one for fewer rows (as two shapes in
+    one process) must not reuse the first build's tile-sort LDS size."""
+    _block(4, 1024, 3, "uniform")[0]
+    block, (w13, w13_s, w2, w2_s, inter), x, topk, tw = _block(4, 3000, 3004, "skewed")
+    got = block(x, topk, tw).clone()
+    want = R.routed_fp64(x, w13, w13_s, w2, w2_s, topk, tw, inter)
+    assert _rel(got, want) < BLOCK_RTOL

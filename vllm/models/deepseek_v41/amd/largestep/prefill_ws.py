@@ -610,9 +610,12 @@ def build_tile_sort(max_rows: int):
     [2 E] (counts, cursors) must be zero at the call: the caller zeroes it."""
     maxt = max_tiles(max_rows)
     assert EXPERTS <= THREADS
-    # The tiles kernel's LDS holds maxt tiles, so maxt is in the kernel names:
-    # FlyDSL caches a compiled kernel by its name, and a second build with
-    # more tiles would otherwise reuse the first one's smaller LDS.
+    # The tiles kernel's LDS holds maxt tiles. FlyDSL keys its compile cache
+    # on the launcher's source and the scalar values the kernels capture, not
+    # on the kernel name or a captured struct. So k_tiles uses maxt as a
+    # scalar (the bound of its LDS writes): otherwise a second build for more
+    # rows reuses the first build's smaller LDS and drops tiles (measured:
+    # 3000 skewed rows after a 1024-row build, 33 bad tiles).
 
     def gptr(base, i):
         return fx.inttoptr(
@@ -670,8 +673,9 @@ def build_tile_sort(max_rows: int):
             if tid == 0:
                 bo.buffer_store(total, rsrc(count), 0)
         for gi in range(0, ng, 1):
-            fx.ptr_store(tid, te + first + gi)
-            fx.ptr_store(fx.min(n - gi * TM, fx.Int32(TM)), tc + first + gi)
+            if first + gi < maxt:
+                fx.ptr_store(tid, te + first + gi)
+                fx.ptr_store(fx.min(n - gi * TM, fx.Int32(TM)), tc + first + gi)
         gpu.barrier()
         for idx in range(fx.block_idx.x * THREADS + tid, total * TW, GRID * THREADS):
             t = idx // TW
