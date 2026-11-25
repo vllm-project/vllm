@@ -285,6 +285,63 @@ def test_sync_load_failure(
     assert scheduler.running == [request2]
 
 
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_sync_load_failure_restarts_running_request(async_scheduling: bool):
+    """A running request cannot be rewound in place after its synchronous load
+    failed: the worker keeps its own progress for it, and with async scheduling
+    its next step is already in flight. It must be handed to the worker again
+    from its valid prefix, without the in-flight token and without another load.
+    """
+    vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
+    vllm_config.scheduler_config.async_scheduling = async_scheduling
+    scheduler = create_scheduler(vllm_config)
+    block_size = scheduler.block_size
+    num_external_tokens = 3 * block_size
+    request = create_request(num_tokens=num_external_tokens + 1, max_tokens=3)
+    scheduler.add_request(request)
+
+    # The connector offers the same hit on every lookup.
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = lambda *_: (
+        num_external_tokens,
+        False,
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    load_step = scheduler.schedule()
+    (block_ids,) = load_step.scheduled_new_reqs[0].block_ids
+    in_flight_step = scheduler.schedule()
+    assert bool(in_flight_step.num_scheduled_tokens) == async_scheduling
+
+    scheduler.update_from_output(
+        load_step,
+        create_model_runner_output(
+            [request], invalid_block_ids={block_ids[1]}, token_id=7
+        ),
+    )
+    if async_scheduling:
+        scheduler.update_from_output(
+            in_flight_step, create_model_runner_output([request], token_id=8)
+        )
+    assert not request.output_token_ids
+
+    step = scheduler.schedule()
+    assert step.preempted_req_ids == {request.request_id}
+    (resumed,) = step.scheduled_new_reqs
+    assert resumed.num_computed_tokens == block_size
+    assert step.num_scheduled_tokens == {request.request_id: 2 * block_size + 1}
+
+    for _ in range(3):
+        assert not request.is_finished()
+        scheduler.update_from_output(
+            step, create_model_runner_output([request], token_id=9)
+        )
+        step = scheduler.schedule()
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert list(request.output_token_ids) == [9, 9, 9]
+
+
 @pytest.mark.parametrize(
     "num_prompt_blocks,"
     "num_external_computed_blocks,"
