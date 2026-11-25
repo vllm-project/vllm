@@ -71,6 +71,32 @@ QSA P/D with HiSparse requires a separate NIXL integration for mixed host/GPU
 cache registration and transfer-group mapping across P and D. It is not yet
 supported by this implementation.
 
+## Nemotron Shortcut models
+
+For Nemotron Shortcut models, `HiSparseConnector` offloads the main K/V cache of
+the SDSA layers. Compressed indexer keys and GDP recurrent state stay in their
+normal GPU cache groups.
+
+```bash
+vllm serve NEMOTRON_SHORTCUT_MODEL \
+  --tensor-parallel-size 4 \
+  --kv-cache-dtype fp8 \
+  --enable-prefix-caching \
+  --attention-config '{"hisparse_config":{"device_buffer_size":4096}}' \
+  --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":320}}'
+```
+
+- The KV cache dtype must be FP8 or BF16. NVFP4 KV cache is not supported with
+  HiSparse.
+- The K/V head is replicated across tensor-parallel ranks, so the host pool is
+  one shared allocation per replica in `/dev/shm`. Size `/dev/shm` for
+  `host_pool_gib` plus headroom.
+- Prefill over context that is only in the host pool stages it into GPU pages
+  first.
+- P/D disaggregation and native KV offloading (`--kv-offloading-size`) are not
+  supported with HiSparse for these models. Speculative decoding (MTP) has not
+  been tested.
+
 ## Ownership
 
 | Thing | Owner | What “owner” means |

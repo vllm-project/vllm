@@ -252,11 +252,14 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             )
         source_block_table = cache.source_block_table
         assert source_block_table is not None
+        # The source table holds manager blocks, and the hot cache is laid out in
+        # them too, so resolve in the hot cache's block size. That is the metadata
+        # block size unless the kernel splits manager blocks into smaller pages.
         return cache.swap_in(
             req_id_per_token,
             block_table=source_block_table,
             logical_topk_indices=logical_topk_indices,
-            block_size=attn_metadata.block_size,
+            block_size=cache.runtime.hot.block_size,
             return_valid_counts=return_valid_counts,
             num_valid_rows=attn_metadata.query_start_loc[-1:],
         )

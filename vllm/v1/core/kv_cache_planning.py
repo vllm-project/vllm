@@ -1592,16 +1592,22 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         """
         if not vllm_config.model_config.supports_kv_cache_grouping:
             return get_kv_cache_groups(vllm_config, layer_configs)
-        if vllm_config.attention_config.hisparse_config is not None:
-            raise ValueError(
-                "A model-declared get_kv_cache_groups cannot be combined "
-                "with HiSparse, which owns its own KV cache grouping. "
-                "Remove one of them."
-            )
         model_cls, _ = vllm_config.model_config.registry.resolve_model_cls(
             vllm_config.model_config.architectures,
             vllm_config.model_config,
         )
+        if vllm_config.attention_config.hisparse_config is not None:
+            if not getattr(model_cls, "kv_cache_grouping_defers_to_hisparse", False):
+                raise ValueError(
+                    "A model-declared get_kv_cache_groups cannot be combined "
+                    "with HiSparse, which owns its own KV cache grouping. "
+                    "Remove one of them."
+                )
+            # The model's grouping exists only for its non-HiSparse layout, so
+            # HiSparse groups the layers itself. This is a class attribute, not
+            # a `SupportsKVCacheGrouping` member, which would make the
+            # protocol check fail for models without it.
+            return get_kv_cache_groups(vllm_config, layer_configs)
         return model_cls.get_kv_cache_groups(vllm_config, layer_configs)
 
     def get_kv_cache_config_from_groups(

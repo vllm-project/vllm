@@ -427,3 +427,55 @@ def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
         num_prefill_checkpoint_blocks=1,
     )
     assert resume_at + num_new == junction // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
+
+
+def _first_stop(
+    block_size: int,
+    hash_block_size: int,
+    partial_hit: bool,
+    prompt_len: int,
+    scheduler_block_size: int | None = None,
+) -> int:
+    """End position of the first chunk when the whole prompt is offered at once."""
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=hash_block_size)
+    stub = SimpleNamespace(
+        block_size=scheduler_block_size or block_size,
+        cache_config=SimpleNamespace(block_size=block_size),
+        num_hash_lookahead_tokens=0,
+        max_num_scheduled_tokens=1 << 20,
+        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        mamba_partial_cache_hit=partial_hit,
+        mamba_shared_prefix_checkpoint=False,
+        hash_block_size=hash_block_size,
+        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_prefill_checkpoint_alignment=None,
+    )
+    return Scheduler._mamba_block_aligned_split(stub, request, prompt_len)
+
+
+@pytest.mark.parametrize("partial_hit", [False, True])
+@pytest.mark.parametrize(("block_size", "hash_block_size"), [(1600, 16), (640, 64)])
+def test_last_cache_position_is_block_aligned_when_hash_block_divides(
+    block_size: int, hash_block_size: int, partial_hit: bool
+) -> None:
+    prompt_len = 5 * block_size + 7
+    # The last cacheable position is the block-aligned one, as without the lcm.
+    assert (
+        _first_stop(block_size, hash_block_size, partial_hit, prompt_len)
+        == prompt_len // block_size * block_size
+    )
+
+
+def test_last_cache_position_aligns_to_hash_block_that_does_not_divide() -> None:
+    block_size, hash_block_size = 640, 448  # lcm is 4480
+    stop = _first_stop(block_size, hash_block_size, True, 10000)
+    assert stop == 8960
+    assert stop % block_size == 0 and stop % hash_block_size == 0
+
+
+def test_last_cache_position_aligns_to_a_larger_scheduler_block() -> None:
+    # Cache block 640, scheduler block 4480 (a group block spans 7 cache blocks):
+    # without partial hits the checkpoint block is the scheduler block.
+    stop = _first_stop(640, 64, False, 10000, scheduler_block_size=4480)
+    assert stop == 8960
+    assert stop % 640 == 0 and stop % 4480 == 0

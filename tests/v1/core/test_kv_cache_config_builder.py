@@ -125,6 +125,37 @@ class TestModelGroupingPriority:
         with pytest.raises(ValueError, match="HiSparse"):
             DefaultKVCacheConfigBuilder().get_kv_cache_groups(cfg, {})
 
+    def test_model_grouping_deferring_to_hisparse_uses_default_grouping(self):
+        class _Deferring(_GroupedModel):
+            kv_cache_grouping_defers_to_hisparse = True
+
+        cfg = _make_vllm_config(supports_grouping=True)
+        cfg.model_config.registry.resolve_model_cls.return_value = (_Deferring, "arch")
+        cfg.attention_config.hisparse_config = object()
+        layers = {
+            "a": full_layer(
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=128, dtype="float16"
+                )
+            )
+        }
+        sentinel = [new_kv_cache_group(["a"], layers["a"])]
+        with patch(
+            "vllm.v1.core.kv_cache_planning.get_kv_cache_groups",
+            return_value=sentinel,
+        ) as default_grouping:
+            groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(cfg, layers)
+        assert groups is sentinel
+        default_grouping.assert_called_once_with(cfg, layers)
+
+    def test_model_grouping_deferring_to_hisparse_still_owns_grouping_without_it(self):
+        class _Deferring(_GroupedModel):
+            kv_cache_grouping_defers_to_hisparse = True
+
+        cfg = _make_vllm_config(supports_grouping=True)
+        cfg.model_config.registry.resolve_model_cls.return_value = (_Deferring, "arch")
+        assert DefaultKVCacheConfigBuilder().get_kv_cache_groups(cfg, {}) == []
+
 
 class TestCoreChecksGrouping:
     """Core checks the grouping whether a model or a platform produced it."""
