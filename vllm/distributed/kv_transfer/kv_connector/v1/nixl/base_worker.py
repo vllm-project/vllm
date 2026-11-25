@@ -237,7 +237,6 @@ class NixlBaseConnectorWorker:
         """The layout of the blocks that transfer: the host buffer's, if any."""
         if self.use_host_buffer:
             return self.host_buffer_kv_cache_layout
-        # TODO this method should be kv_cache_layout
         return self.kv_cache_layout
 
     def _transfer_block(
