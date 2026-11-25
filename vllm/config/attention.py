@@ -200,6 +200,11 @@ class AttentionConfig:
     rows sequence-parallel (INT4 reduce-scatter, mHC on 1/8 of the rows, fp8
     all-gather). Ignored, with the reasons logged, where it cannot engage."""
 
+    dsv4_rowlocal_attention: bool = False
+    """With `dsv4_seq_parallel`: each rank runs all attention heads on its own
+    rows on sequence-parallel steps. Costs about 15 GiB of KV cache per GPU
+    (full wq_b, wo_a, wo_b copies)."""
+
     dsv4_sp_self_check: bool = False
     """Debug only: one-time bitwise self-checks of the `dsv4_seq_parallel` fp8
     handoff against the requantizing path. A check that fails on one rank
