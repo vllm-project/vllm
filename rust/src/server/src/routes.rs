@@ -10,6 +10,7 @@ pub(crate) mod decisions;
 mod generative_scoring;
 mod health;
 mod inference;
+mod kv_connector;
 mod kv_event_sources;
 mod load;
 mod lora;
@@ -161,7 +162,8 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // vLLM specific endpoints
         .route("/tokenize", post(tokenize::tokenize))
-        .route("/detokenize", post(tokenize::detokenize));
+        .route("/detokenize", post(tokenize::detokenize))
+        .route("/v1/kv_connector/rpc", post(kv_connector::kv_connector_rpc));
 
     // Without a read strategy Python answers 501 too, so these routes give
     // Python's messages instead of pointing at the Python frontend.
