@@ -79,7 +79,10 @@ from vllm.entrypoints.generate.base.protocol import (
 )
 from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
-from vllm.entrypoints.serve.utils.request_validation import FailFastRequestMixin
+from vllm.entrypoints.serve.utils.request_validation import (
+    FailFastRequestMixin,
+    check_sdk_validation_budget,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.renderers import (
@@ -180,6 +183,40 @@ def _default_input_image_details(value: Any) -> Any:
     return {**value, "content": new_content} if changed else value
 
 
+def _prepare_responses_input_item(item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+
+    item_type = item.get("type", "message")
+    item_model: type[
+        ResponseFunctionToolCall | ResponseReasoningItem | ResponseOutputMessage
+    ]
+    if item_type == "function_call":
+        item_model = ResponseFunctionToolCall
+    elif item_type == "reasoning":
+        item_model = ResponseReasoningItem
+    elif (
+        item_type == "message"
+        and item.get("role") == "assistant"
+        and isinstance(item.get("content"), list)
+    ):
+        item_model = ResponseOutputMessage
+    else:
+        return _default_input_image_details(item)
+
+    check_sdk_validation_budget(item)
+    normalized = ResponsesRequest._normalize_openresponses_input_item(item)
+    try:
+        return item_model(**normalized)
+    except ValidationError:
+        logger.debug(
+            "Failed to parse %s to %s, leaving for Pydantic validation",
+            item_type,
+            item_model.__name__,
+        )
+        return _default_input_image_details(normalized)
+
+
 # A named alias avoids hashing FailFast metadata in unions on Python 3.11.
 ResponseInputList = TypeAliasType(
     "ResponseInputList",
@@ -187,7 +224,7 @@ ResponseInputList = TypeAliasType(
         list[
             Annotated[
                 ResponseInputOutputItem,
-                BeforeValidator(_default_input_image_details),
+                BeforeValidator(_prepare_responses_input_item),
             ]
         ],
         FailFast(),
@@ -690,7 +727,13 @@ class ResponsesRequest(FailFastRequestMixin, OpenAIBaseModel):
     # we take in previous_input_messages (ie in harmony format)
     # this cannot be used in conjunction with previous_response_id
     # TODO: consider supporting non harmony messages as well
-    previous_input_messages: list[OpenAIHarmonyMessage | dict] | None = None
+    previous_input_messages: (
+        list[
+            OpenAIHarmonyMessage
+            | Annotated[dict, BeforeValidator(check_sdk_validation_budget)]
+        ]
+        | None
+    ) = None
     structured_outputs: StructuredOutputsParams | None = Field(
         default=None,
         description="Additional kwargs for structured outputs",
@@ -961,104 +1004,48 @@ class ResponsesRequest(FailFastRequestMixin, OpenAIBaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def input_item_parsing(cls, data):
-        """Parse input items that are missing required fields or that Pydantic
-        cannot disambiguate in a Union of TypedDict / BaseModel types.
-
-        Specifically handles:
-        - function_call -> ResponseFunctionToolCall
-        - reasoning     -> ResponseReasoningItem (auto-generates id)
-        - message(role=assistant) -> ResponseOutputMessage (auto-generates
-          id/status and annotations)
-
-        Invalid structures are left for Pydantic to reject.
-        """
+    def parse_tool_search_inputs(cls, data):
+        """Associate tool search outputs with their input calls."""
         if not isinstance(data, dict):
             return data
         input_data = data.get("input")
 
-        # Early return for None, strings, or bytes
         if input_data is None or isinstance(input_data, (str, bytes)):
             return data
 
-        # Convert iterators (like ValidatorIterator) to list
         if not isinstance(input_data, list):
             try:
                 input_data = list(input_data)
             except TypeError:
-                # Not iterable, leave as-is for Pydantic to handle
                 return data
+            data = {**data, "input": input_data}
 
-        processed_input = []
+        tool_search_items = [
+            (index, item)
+            for index, item in enumerate(input_data)
+            if isinstance(item, dict)
+            and item.get("type") in ("tool_search_call", "tool_search_output")
+        ]
+        if not tool_search_items:
+            return data
+
         # call_ids that tool_search_outputs give explicitly, and the other
         # tool_search_calls not answered yet, oldest first, for outputs that
         # have no call_id.
         answered_search_calls: set[str] = {
             item["call_id"]
-            for item in input_data
-            if isinstance(item, dict)
-            and item.get("type") == "tool_search_output"
+            for _, item in tool_search_items
+            if item["type"] == "tool_search_output"
             and isinstance(item.get("call_id"), str)
             and item["call_id"]
         }
         pending_search_calls: list[str] = []
-        for item in input_data:
-            normalized_item = cls._normalize_openresponses_input_item(item)
-
-            if not isinstance(normalized_item, dict):
-                processed_input.append(normalized_item)
-                continue
-
-            item_type = normalized_item.get("type")
-
-            if item_type in ("tool_search_call", "tool_search_output"):
-                processed_input.append(
-                    cls._parse_tool_search_item(
-                        normalized_item, answered_search_calls, pending_search_calls
-                    )
-                )
-
-            elif item_type == "function_call":
-                try:
-                    processed_input.append(ResponseFunctionToolCall(**normalized_item))
-                except ValidationError:
-                    logger.debug(
-                        "Failed to parse function_call to ResponseFunctionToolCall, "
-                        "leaving for Pydantic validation"
-                    )
-                    processed_input.append(normalized_item)
-
-            elif item_type == "reasoning":
-                try:
-                    processed_input.append(ResponseReasoningItem(**normalized_item))
-                except ValidationError:
-                    logger.debug(
-                        "Failed to parse reasoning to ResponseReasoningItem, "
-                        "leaving for Pydantic validation"
-                    )
-                    processed_input.append(normalized_item)
-
-            elif item_type == "message" and normalized_item.get("role") == "assistant":
-                if not isinstance(normalized_item.get("content"), list):
-                    # String content is a valid EasyInputMessageParam,
-                    # do not coerce it to ResponseOutputMessage
-                    processed_input.append(item)
-                    continue
-
-                try:
-                    processed_input.append(ResponseOutputMessage(**normalized_item))
-                except ValidationError:
-                    logger.debug(
-                        "Failed to parse assistant message to ResponseOutputMessage, "
-                        "leaving for Pydantic validation"
-                    )
-                    processed_input.append(item)
-
-            else:
-                processed_input.append(normalized_item)
-
-        data["input"] = processed_input
-        return data
+        processed_input = input_data.copy()
+        for index, item in tool_search_items:
+            processed_input[index] = cls._parse_tool_search_item(
+                item, answered_search_calls, pending_search_calls
+            )
+        return {**data, "input": processed_input}
 
     @staticmethod
     def _parse_tool_search_item(
@@ -1072,6 +1059,7 @@ class ResponsesRequest(FailFastRequestMixin, OpenAIBaseModel):
         earlier output answered, so the replayed tool calls and tool messages
         share ids.
         """
+        check_sdk_validation_budget(item)
         filled = {key: value for key, value in item.items() if value is not None}
         filled.setdefault("execution", "client")
         filled.setdefault("status", "completed")
