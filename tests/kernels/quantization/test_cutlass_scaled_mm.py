@@ -12,6 +12,7 @@ import torch
 
 from tests.kernels.utils import baseline_scaled_mm, opcheck, to_fp8, to_int8
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import _swap_ab_threshold
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
@@ -650,7 +651,14 @@ def test_cutlass_support_opcheck():
     opcheck(torch.ops._C.cutlass_scaled_mm_supports_fp8, (capability_int,))
 
 
+def test_cutlass_group_gemm_unsupported_on_sm110():
+    """cutlass_moe_mm() has no SM110 (Thor) dispatch, so selecting the CUTLASS
+    FP8 MoE there would fail at the first forward."""
+    assert not ops.cutlass_group_gemm_supported(110)
+
+
 @pytest.mark.parametrize("num_experts", [8, 64])
+@pytest.mark.parametrize("small_m", [False, True])
 @pytest.mark.parametrize("per_act_token", [True, False])
 @pytest.mark.parametrize("per_out_ch", [True, False])
 @pytest.mark.parametrize("use_bias", [False])
@@ -661,8 +669,14 @@ def test_cutlass_support_opcheck():
     reason="Grouped gemm is not supported on this GPU type.",
 )
 def test_cutlass_fp8_group_gemm(
-    num_experts: int, per_act_token: bool, per_out_ch: bool, use_bias: bool
+    num_experts: int,
+    small_m: bool,
+    per_act_token: bool,
+    per_out_ch: bool,
+    use_bias: bool,
 ):
+    """`small_m` keeps the total rows within the swap-AB threshold, with some
+    experts receiving no rows, so the swapped kernels run."""
     # Device and dtype setup
     device = "cuda"
     out_dtype = torch.half
@@ -685,8 +699,12 @@ def test_cutlass_fp8_group_gemm(
     # For variation, each group has dimensions
     n_g = alignment * random.randint(1, 64)
     k_g = alignment * random.randint(1, 64)
+    max_small_m = _swap_ab_threshold() // num_experts
     for g in range(num_experts):
-        m_g = alignment * random.randint(1, 64)
+        if small_m:
+            m_g = random.randint(int(g == 0), max_small_m)
+        else:
+            m_g = alignment * random.randint(1, 64)
 
         expert_offsets[g + 1] = expert_offsets[g] + m_g
         problem_sizes[g][0] = m_g
@@ -755,6 +773,10 @@ def test_cutlass_fp8_group_gemm(
     c_strides = torch.full(
         (num_experts,), out_tensors_stacked.stride(0), device="cuda", dtype=torch.int64
     )
+
+    # Callers pass (n, m, k) problem sizes when swap-AB applies.
+    if expert_offsets[num_experts].item() <= _swap_ab_threshold():
+        problem_sizes = problem_sizes[:, [1, 0, 2]].contiguous()
 
     ops.cutlass_moe_mm(
         out_tensors_stacked,

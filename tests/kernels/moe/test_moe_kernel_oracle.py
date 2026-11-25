@@ -38,6 +38,9 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
 from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
     Rdna3Int4Int8Experts,
 )
+from vllm.model_executor.layers.fused_moe.experts.triton_cutlass_moe import (
+    _triton_max_tokens,
+)
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonExperts,
     TritonWNA16Experts,
@@ -661,6 +664,27 @@ def test_fp8_priority_triton_before_cutlass_on_sm120(family, monkeypatch):
     ]
     for triton, cutlass in pairs:
         assert (backends.index(triton) < backends.index(cutlass)) == (family == 120)
+
+
+@pytest.mark.parametrize(
+    ("capability", "env", "expected"),
+    [
+        (90, None, 0),
+        (100, None, 32),
+        (120, None, 1024),
+        (121, None, 8192),
+        (121, "0", 0),
+        (120, "4096", 4096),
+    ],
+)
+def test_triton_or_cutlass_max_triton_tokens(capability, env, expected, monkeypatch):
+    """The Triton cutoff follows the device unless the env var overrides it."""
+    env_name = "VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS"
+    if env is None:
+        monkeypatch.delenv(env_name, raising=False)
+    else:
+        monkeypatch.setenv(env_name, env)
+    assert _triton_max_tokens(capability) == expected
 
 
 _FORMAT = mk.FusedMoEActivationFormat
