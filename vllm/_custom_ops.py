@@ -868,7 +868,12 @@ def cutlass_scaled_mm_azp(
 
 
 def cutlass_group_gemm_supported(cuda_device_capability: int) -> bool:
-    if cuda_device_capability < 90 or cuda_device_capability >= 130:
+    # cutlass_moe_mm() has no SM110 dispatch, see scaled_mm_entry.cu.
+    if (
+        cuda_device_capability < 90
+        or 110 <= cuda_device_capability < 120
+        or cuda_device_capability >= 130
+    ):
         return False
     try:
         return torch.ops._C.cutlass_group_gemm_supported(cuda_device_capability)

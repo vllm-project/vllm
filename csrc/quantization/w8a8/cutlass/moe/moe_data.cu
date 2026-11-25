@@ -15,7 +15,7 @@ constexpr uint64_t THREADS_PER_EXPERT = 512;
 // dispatch logic in run_cutlass_moe_mm_sm90() / run_cutlass_moe_mm_sm120()
 // and swap_ab in run_cutlass_moe_fp8().
 constexpr int SWAP_AB_THRESHOLD = 64;
-constexpr int SWAP_AB_THRESHOLD_SM120 = 16384;
+constexpr int SWAP_AB_THRESHOLD_SM120 = 128;
 
 static int swap_ab_threshold() {
   int32_t const sm = get_sm_version_num();
