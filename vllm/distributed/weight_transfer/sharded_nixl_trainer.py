@@ -9,6 +9,7 @@ rank calls it over a socket that only the two of them hold.
 
 import contextlib
 import itertools
+import json
 import os
 import socket
 import subprocess
@@ -16,15 +17,23 @@ import sys
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from multiprocessing.connection import Connection
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
 from vllm.distributed.weight_transfer.base import TrainerInitInfo
 from vllm.distributed.weight_transfer.packed_tensor import dtype_name
-from vllm.distributed.weight_transfer.sharded_nixl_engine import _NIXLAgent
+from vllm.distributed.weight_transfer.sharded_nixl_engine import (
+    ShardedNIXLWeightTransferInitInfo,
+    ShardedNIXLWeightTransferUpdateInfo,
+    _NIXLAgent,
+    blob_to_text,
+    text_to_blob,
+)
 from vllm.distributed.weight_transfer.sharded_trainer import (
+    ShardedTrainerInitInfo,
     ShardedTrainerWeightTransferEngine,
     _TrainerServer,
 )
@@ -41,6 +50,15 @@ _SERVER_PROGRAM = (
     "_run_server; _run_server()"
 )
 _GONE = "Sharded NIXL: the trainer server stopped"
+
+
+@dataclass
+class ShardedNIXLTrainerInitInfo(ShardedTrainerInitInfo, TrainerInitInfo):
+    """Trainer init info for the sharded-NIXL backend; the same on every rank
+    except `rank` (rank 0 is the sender)."""
+
+    backend: ClassVar[str] = "sharded_nixl"
+
 
 # On the link, a call is `(id, method, args)` and its answer is
 # `(id, error, result)`, where `error` is None or the server's words.
@@ -192,20 +210,47 @@ class _NIXLTrainerServer(_TrainerServer):
         self._name = name
         self._agent: _NIXLAgent | None = None
         self._pinned: Any = None
+        self._peers: dict[int, str] = {}  # registered workers, by consumer id
 
     def warmup_nixl(self) -> bytes:
         """Create the NIXL agent and register the arena with it, while the
         rank's GPU is idle; return the blob a worker reaches this server by."""
         device = torch.device("cuda", self._device_index)
-        self._arena = torch.empty(self._arena_bytes, dtype=torch.uint8, device=device)
+        return self._serve(
+            torch.empty(self._arena_bytes, dtype=torch.uint8, device=device)
+        )
+
+    def _serve(self, arena: torch.Tensor) -> bytes:
+        self._arena = arena
         self._agent = _NIXLAgent(self._name, self._on_message)
-        self._pinned = self._agent.pin(self._arena)  # before the blob names it
+        self._pinned = self._agent.pin(arena)  # before the blob names it
         return self._agent.blob
 
     def _on_message(
         self, sender: str, kind: str, fields: list[int], body: bytes
     ) -> None:
-        raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
+        if kind != "register":
+            raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
+        self._take_registration(fields[0], json.loads(body))
+
+    def _take_registration(self, consumer_id: int, request: dict) -> None:
+        """Load the worker from the blob its registration carries, record its
+        buckets, and answer it: whom it should meet, or why it is refused."""
+        assert self._agent is not None
+        peer = self._agent.add_peer(text_to_blob(request["blob"]))
+        buckets = [
+            [(name, tuple(map(tuple, box))) for name, box in bucket]
+            for bucket in request["buckets"]
+        ]
+        address = request["blob"] if request["serves"] else None
+        try:
+            met = self.register_consumer(consumer_id, buckets, address)
+        except ValueError as e:
+            self._agent.send(peer, "refused", consumer_id, body=str(e).encode())
+            return
+        self._peers[consumer_id] = peer
+        answer = json.dumps(met).encode()
+        self._agent.send(peer, "registered", consumer_id, body=answer)
 
     def _track_free(self, flat: torch.Tensor, offset: int) -> None:
         """Nothing to arrange: the worker's read carries the release, which
@@ -251,10 +296,11 @@ def _run_server(
 
 
 class ShardedNIXLTrainerWeightTransferEngine(
-    ShardedTrainerWeightTransferEngine[TrainerInitInfo]
+    ShardedTrainerWeightTransferEngine[ShardedNIXLTrainerInitInfo]
 ):
     """Trainer-side engine for the sharded-NIXL backend, on every trainer rank."""
 
+    init_info_cls = ShardedNIXLTrainerInitInfo
     backend_label = "Sharded NIXL"
     backend_tag = "nixl"
 
@@ -267,9 +313,36 @@ class ShardedNIXLTrainerWeightTransferEngine(
     def _wait(self, handle: Any) -> Any:
         return handle.result()
 
+    def get_worker_init_payload(self) -> dict:
+        """The worker-side init payload, from retained state; no collective,
+        so a restarted inference engine can rejoin between syncs.
+
+        Raises:
+            RuntimeError: before `trainer_init` gathered the servers' blobs.
+
+        """
+        if self._server_names is None:
+            raise RuntimeError("get_worker_init_payload needs trainer_init first.")
+        ii = self._init_info
+        return asdict(
+            ShardedNIXLWeightTransferInitInfo(
+                trainer_blobs=self._server_names,
+                names=[m.name for m in self._meta],
+                dtype_names=[dtype_name(m.dtype) for m in self._meta],
+                shapes=[list(m.shape) for m in self._meta],
+                owner_sets=self._owner_sets,
+                name_owner_class=self._name_owner_class,
+                num_consumers=ii.num_consumers,
+                workers_per_replica=ii.workers_per_replica,
+                buffer_bytes=ii.buffer_bytes,
+                num_buffers=ii.num_buffers,
+                retransmit=bool(ii.retransmit),
+            )
+        )
+
     def _spawn_server(self) -> None:
         ii = self._init_info
-        self._server_name = f"vllm_nixl_producer_{uuid.uuid4().hex[:12]}_rk{ii.rank}"
+        name = f"vllm_nixl_producer_{uuid.uuid4().hex[:12]}_rk{ii.rank}"
         served = {
             m.name: (dtype_name(m.dtype), tuple(m.shape))
             for m in self._meta
@@ -288,7 +361,7 @@ class ShardedNIXLTrainerWeightTransferEngine(
             else None
         )
         settings = dict(
-            name=self._server_name,
+            name=name,
             served=served,
             units=units,
             arena_bytes=self._arena_bytes(),
@@ -299,10 +372,16 @@ class ShardedNIXLTrainerWeightTransferEngine(
         self._server = _start_server()
         try:
             self._rpc("start", device_index, settings)
-            self._server_blob: bytes = self._rpc("warmup_nixl")
+            # what a worker reaches this server by: on NIXL, its blob as text
+            self._server_name = blob_to_text(self._rpc("warmup_nixl"))
         except BaseException:
             self.shutdown()
             raise
+
+    def _update_payload(self, route: list[int] | None) -> dict:
+        info = ShardedNIXLWeightTransferUpdateInfo(sync_idx=self._sync_idx, route=route)
+        # no route: every deployment pulls from the trainer, as the default
+        return {k: v for k, v in asdict(info).items() if v is not None}
 
     def shutdown(self) -> None:
         if self._server is None:

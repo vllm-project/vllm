@@ -9,14 +9,32 @@ This file also holds what both sides of the transport share: the one NIXL
 agent of a process, with the thread that reads its incoming messages.
 """
 
+import json
+import queue
 import threading
+import time
+import uuid
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
+import pybase64 as base64
 import torch
 
+from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed import nixl_utils
+from vllm.distributed.weight_transfer.sharded_common import WireBucket
+from vllm.distributed.weight_transfer.sharded_engine import (
+    ConsumerAPI,
+    ShardedWeightTransferEngine,
+    ShardedWeightTransferInitInfo,
+    ShardedWeightTransferUpdateInfo,
+    _Bucket,
+)
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
 
@@ -27,6 +45,19 @@ NIXL_MIN_VERSION = "1.5.0"
 # pull waits on it, and between syncs.
 _POLL_SYNC_S = 200e-6
 _POLL_IDLE_S = 10e-3
+
+# Seconds a worker waits for a trainer server to answer its registration.
+_ANSWER_TIMEOUT_S = 300.0
+
+
+def blob_to_text(blob: bytes) -> str:
+    """A NIXL blob as text, for a payload that must survive JSON."""
+    return base64.b64encode(blob).decode("ascii")
+
+
+def text_to_blob(text: str) -> bytes:
+    """The blob `blob_to_text` made text of."""
+    return base64.b64decode(text, validate=True)
 
 
 def encode(kind: str, *fields: int, body: bytes = b"") -> bytes:
@@ -84,6 +115,7 @@ class _NIXLAgent:
         )
         self._agent.create_backend("UCX", {})
         self._on_message = on_message
+        self._peers: set[str] = set()
         self._in_sync = False
         self._closed = False
         self._wake = threading.Event()
@@ -134,7 +166,9 @@ class _NIXLAgent:
         peer = self._agent.add_remote_agent(blob)
         if isinstance(peer, bytes):  # NIXL names a loaded agent in bytes
             peer = peer.decode()
-        self._agent.make_connection(peer)
+        if peer not in self._peers:  # a peer's newer blob needs no new connection
+            self._agent.make_connection(peer)
+            self._peers.add(peer)
         return peer
 
     def send(self, peer: str, kind: str, *fields: int, body: bytes = b"") -> None:
@@ -206,3 +240,131 @@ class _NIXLAgent:
         self._wake.set()
         if threading.current_thread() is not self._reader:
             self._reader.join(timeout=5)
+
+
+@dataclass
+class ShardedNIXLWeightTransferInitInfo(ShardedWeightTransferInitInfo):
+    """Initialization info for the sharded NIXL backend, built by the trainer
+    (`ShardedNIXLTrainerWeightTransferEngine`)."""
+
+    trainer_blobs: list[str] = field(default_factory=list)
+    """The trainer servers' NIXL blobs as text, ordered by trainer rank."""
+
+
+@dataclass
+class ShardedNIXLWeightTransferUpdateInfo(ShardedWeightTransferUpdateInfo):
+    """Update info for the sharded NIXL backend."""
+
+
+class NIXLConsumerAPI(ConsumerAPI):
+    """The NIXL transport of a worker: the worker's own NIXL agent, which
+    its receive arena is registered with, and messages to the trainer
+    servers."""
+
+    def __init__(self) -> None:
+        self._agent: _NIXLAgent | None = None
+        self._producers: list[str] = []
+        self._consumer_id = -1
+        self._pinned: Any = None
+        self._answers: queue.SimpleQueue = queue.SimpleQueue()
+
+    def _on_message(
+        self, sender: str, kind: str, fields: list[int], body: bytes
+    ) -> None:
+        if kind not in ("registered", "refused"):
+            raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
+        self._answers.put((sender, kind, body))
+
+    def connect(self, init_info: Any, consumer_id: int) -> int:
+        if not init_info.trainer_blobs:
+            raise RuntimeError("Sharded NIXL: the init info names no trainer server")
+        self.close()
+        name = f"vllm_nixl_worker_{uuid.uuid4().hex[:12]}_c{consumer_id}"
+        self._agent = _NIXLAgent(name, self._on_message)
+        self._producers = [
+            self._agent.add_peer(text_to_blob(text)) for text in init_info.trainer_blobs
+        ]
+        self._consumer_id = consumer_id
+        return len(self._producers)
+
+    def close(self) -> None:
+        if self._agent is not None:
+            self._agent.close()
+            self._agent = None
+        self._producers, self._pinned = [], None
+
+    def pin(self, arena: torch.Tensor) -> None:
+        assert self._agent is not None
+        self._pinned = self._agent.pin(arena)
+
+    def unpin(self, arena: torch.Tensor) -> None:
+        if self._agent is not None and self._pinned is not None:
+            self._agent.unpin(self._pinned)
+        self._pinned = None
+
+    def register(
+        self, per_producer: list[list[WireBucket]], wire: list[WireBucket] | None
+    ) -> None:
+        if wire is not None:
+            raise NotImplementedError("Sharded NIXL: no inference re-transmit yet")
+        agent = self._agent
+        assert agent is not None
+        while not self._answers.empty():  # left by a registration that failed
+            self._answers.get()
+        # made after `pin`, so it names the receive arena
+        blob = blob_to_text(agent.blob)
+        for peer, buckets in zip(self._producers, per_producer):
+            body = json.dumps({"buckets": buckets, "blob": blob, "serves": False})
+            agent.send(peer, "register", self._consumer_id, body=body.encode())
+        waiting = set(self._producers)
+        deadline = time.monotonic() + _ANSWER_TIMEOUT_S
+        while waiting:
+            agent.check()
+            try:
+                sender, kind, body = self._answers.get(timeout=0.1)
+            except queue.Empty:
+                if time.monotonic() < deadline:
+                    continue
+                raise RuntimeError(
+                    f"Sharded NIXL: {len(waiting)} trainer server(s) did not "
+                    "answer the registration"
+                ) from None
+            if kind == "refused":
+                raise ValueError(body.decode())
+            waiting.discard(sender)
+
+    def issue(
+        self, bucket: _Bucket, sync_idx: int, target: torch.Tensor, source: int | None
+    ) -> Any:
+        raise NotImplementedError("Sharded NIXL: no pull yet")
+
+    def wait(self, handles: list[Any]) -> list[Any]:
+        raise NotImplementedError("Sharded NIXL: no pull yet")
+
+    def get(self, handles: list[Any], targets: list[torch.Tensor]) -> None:
+        raise NotImplementedError("Sharded NIXL: no pull yet")
+
+
+class ShardedNIXLWeightTransferEngine(
+    ShardedWeightTransferEngine[
+        ShardedNIXLWeightTransferInitInfo,
+        ShardedNIXLWeightTransferUpdateInfo,
+    ]
+):
+    """Pull-based NIXL backend that moves only the boxes each worker's load
+    plan needs. Requires direct reload (`VLLM_RELOAD_MODE` auto or direct)
+    and `nixl`.
+    """
+
+    init_info_cls = ShardedNIXLWeightTransferInitInfo
+    update_info_cls = ShardedNIXLWeightTransferUpdateInfo
+    backend_label = "Sharded NIXL"
+
+    def __init__(
+        self,
+        config: WeightTransferConfig,
+        vllm_config: "VllmConfig",
+        device: torch.device,
+        model: torch.nn.Module,
+    ) -> None:
+        super().__init__(config, vllm_config, device, model, api=NIXLConsumerAPI())

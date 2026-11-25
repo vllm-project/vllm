@@ -3,13 +3,12 @@
 """The NIXL transport's trainer side: the link between a trainer rank and its
 server, and the server as a child process of the rank."""
 
+import json
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from functools import cached_property
 from multiprocessing.connection import Connection
-from typing import ClassVar
 
 import pytest
 import torch
@@ -17,8 +16,12 @@ import torch
 import vllm.distributed.weight_transfer.sharded_nixl_trainer as trainer_mod
 from vllm.distributed import nixl_utils
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
-from vllm.distributed.weight_transfer.base import TrainerInitInfo
+from vllm.distributed.weight_transfer.sharded_nixl_engine import (
+    NIXLConsumerAPI,
+    ShardedNIXLWeightTransferInitInfo,
+)
 from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
+    ShardedNIXLTrainerInitInfo,
     ShardedNIXLTrainerWeightTransferEngine,
     _NIXLTrainerServer,
     _serve_calls,
@@ -146,21 +149,6 @@ class _Source(WeightSource):
         yield from self._pairs
 
 
-@dataclass
-class _Settings(TrainerInitInfo):
-    """What the shared trainer reads; the transport's own class is not
-    written yet."""
-
-    backend: ClassVar[str] = "sharded_nixl"
-
-    num_consumers: int = 1
-    workers_per_replica: int = 0
-    buffer_bytes: int = 1 << 14
-    num_buffers: int = 2
-    gather_lookahead: int = 2
-    stall_timeout_s: float = 60.0
-
-
 class _NoClient:
     """A rank that is not the sender calls no worker."""
 
@@ -186,9 +174,10 @@ _PACKING_PROGRAM = (
     reason="needs NIXL and a GPU",
 )
 def test_a_rank_hands_its_units_to_its_server_which_packs_them(monkeypatch):
-    """The real thing: the rank starts its server as a child process, the
-    shared gather loop hands six units over CUDA IPC through the link, the
-    server packs each into its NIXL-registered arena, and both stop."""
+    """The real thing: the rank starts its server as a child process, a
+    worker's transport registers with it over NIXL, the shared gather loop
+    hands six units over CUDA IPC through the link, the server packs each
+    into its NIXL-registered arena, and both stop."""
     monkeypatch.setattr(trainer_mod, "_SERVER_PROGRAM", _PACKING_PROGRAM)
     pairs = [
         (f"model.layers.{i}.w", torch.full((1 << 12,), i + 1.0, device="cuda"))
@@ -198,16 +187,28 @@ def test_a_rank_hands_its_units_to_its_server_which_packs_them(monkeypatch):
         client=_NoClient(),
         source=_Source(pairs),
         is_sender=False,
-        init_info=_Settings(rank=0),
+        init_info=ShardedNIXLTrainerInitInfo(
+            rank=0, num_consumers=1, buffer_bytes=1 << 14, stall_timeout_s=60.0
+        ),
     )
     engine._plan(1, 0)
     assert len(engine._owned_units) == 6
     engine._spawn_server()
+    engine._server_names = engine._all_gather_server_names(1, 0)
     link = engine._server
+    api = NIXLConsumerAPI()
     try:
-        assert engine._server_blob
+        # as vLLM's init call carries it
+        payload = json.loads(json.dumps(engine.get_worker_init_payload()))
+        info = ShardedNIXLWeightTransferInitInfo(**payload)
+        assert api.connect(info, 0) == 1
         buckets = [[(name, ((0, 1 << 12),))] for name, _ in pairs]
-        assert engine._rpc("register_consumer", 0, buckets) == []
+        # twice, as after a new plan: each time on a newly pinned arena
+        for _ in range(2):
+            arena = torch.empty(1 << 15, dtype=torch.uint8, device="cuda")
+            api.pin(arena)
+            api.register([buckets], None)
+            api.unpin(arena)
         with ThreadPoolExecutor(max_workers=1) as rank:
             sync = rank.submit(engine.send_weights)
             for seq, (_, tensor) in enumerate(pairs):
@@ -218,5 +219,6 @@ def test_a_rank_hands_its_units_to_its_server_which_packs_them(monkeypatch):
             sync.result(WAIT_S)
         assert not engine._inflight
     finally:
+        api.close()
         engine.shutdown()
     assert link._process.returncode == 0

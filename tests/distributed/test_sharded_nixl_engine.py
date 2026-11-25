@@ -1,24 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The NIXL transport's own layer: the NIXL agent of a process, the thread
-that reads its incoming messages, and one read of a peer's memory."""
+that reads its incoming messages, and one read of a peer's memory; and a
+worker's startup on it."""
 
 import ctypes
+import gc
 import json
 import multiprocessing
 import queue
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed import nixl_utils
-from vllm.distributed.weight_transfer import sharded_nixl_engine
+from vllm.distributed.weight_transfer import (
+    WeightTransferEngineFactory,
+    WeightTransferTrainerFactory,
+    sharded_nixl_engine,
+)
 from vllm.distributed.weight_transfer.sharded_nixl_engine import (
+    NIXLConsumerAPI,
+    ShardedNIXLWeightTransferEngine,
+    ShardedNIXLWeightTransferInitInfo,
     _NIXLAgent,
+    blob_to_text,
     decode,
     encode,
+)
+from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
+    ShardedNIXLTrainerWeightTransferEngine,
+    _NIXLTrainerServer,
 )
 
 WAIT_S = 20.0
@@ -240,6 +256,88 @@ def test_close_stops_the_reader_thread(standin):
     assert a._reader.is_alive()
     a.close()
     assert not a._reader.is_alive()
+
+
+@pytest.fixture
+def startup(standin, monkeypatch):
+    """A trainer server with a CPU arena and a worker's transport, each with
+    its own stand-in agent; yields them with the worker's init info."""
+    monkeypatch.setattr(
+        torch.accelerator, "current_device_index", lambda *a, **kw: 0, raising=False
+    )
+    monkeypatch.setattr(gc, "freeze", lambda: None)
+    server = _NIXLTrainerServer(
+        name="trainer",
+        served={"w": ("float32", (8,))},
+        units={"w": 0},
+        arena_bytes=1 << 10,
+        bucket_bytes=64,
+    )
+    blob = server._serve(torch.zeros(1 << 10, dtype=torch.uint8))
+    api = NIXLConsumerAPI()
+    yield (
+        server,
+        api,
+        ShardedNIXLWeightTransferInitInfo(trainer_blobs=[blob_to_text(blob)]),
+    )
+    api.close()
+    server.shutdown()
+
+
+def test_a_worker_registers_its_buckets_and_its_pinned_arena(startup):
+    server, api, info = startup
+    assert api.connect(info, 3) == 1
+    arena = torch.zeros(64, dtype=torch.uint8)
+    api.pin(arena)
+    api.register([[[("w", ((0, 8),))]]], None)
+    (bucket,) = server._buckets[3]
+    assert bucket.pieces == (("w", (slice(0, 8),)),) and bucket.nbytes == 32
+    # the blob the registration carried names the worker's receive arena
+    worker = server._peers[3]
+    assert [arena.data_ptr(), 64] in _Wrapper.agents["trainer"].known[worker]
+    api.unpin(arena)
+    assert not _Wrapper.agents[worker].pinned
+
+
+def test_a_refused_registration_raises_on_the_worker(startup):
+    server, api, info = startup
+    api.connect(info, 0)
+    api.pin(torch.zeros(64, dtype=torch.uint8))
+    with pytest.raises(ValueError, match="'nope' is not served by this trainer"):
+        api.register([[[("nope", ((0, 8),))]]], None)
+    assert 0 not in server._buckets
+    api.register([[[("w", ((0, 8),))]]], None)  # the server still answers
+    assert 0 in server._buckets
+
+
+def test_a_trainer_server_that_does_not_answer_fails_the_registration(
+    standin, monkeypatch
+):
+    monkeypatch.setattr(sharded_nixl_engine, "_ANSWER_TIMEOUT_S", 0.3)
+    silent = standin("silent")
+    api = NIXLConsumerAPI()
+    try:
+        info = ShardedNIXLWeightTransferInitInfo(
+            trainer_blobs=[blob_to_text(silent.blob)]
+        )
+        api.connect(info, 0)
+        with pytest.raises(RuntimeError, match="1 trainer server.* did not answer"):
+            api.register([[]], None)
+    finally:
+        api.close()
+
+
+def test_the_factory_builds_both_sides_by_name():
+    engine = WeightTransferEngineFactory.create_engine(
+        WeightTransferConfig(backend="sharded_nixl"),
+        SimpleNamespace(parallel_config=SimpleNamespace(), model_config=None),
+        torch.device("cpu"),
+        torch.nn.Linear(1, 1),
+    )
+    assert type(engine) is ShardedNIXLWeightTransferEngine
+    assert isinstance(engine._api, NIXLConsumerAPI)
+    trainer_cls = WeightTransferTrainerFactory._registry["sharded_nixl"]()
+    assert trainer_cls is ShardedNIXLTrainerWeightTransferEngine
 
 
 def _peer_process(conn) -> None:
