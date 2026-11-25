@@ -808,13 +808,14 @@ class CPUOffloadingWorker(OffloadingWorker):
                 cpu_tensor = mmap_region.create_next_worker_view(cpu_page_size_bytes)
             else:
                 t0 = time.monotonic()
-                shape = (num_cpu_chunks, cpu_page_size_bytes)
-                if pin_memory:
-                    cpu_tensor = empty_pinned(shape, torch.int8).zero_()
-                else:
-                    cpu_tensor = torch.zeros(shape, dtype=torch.int8, device="cpu")
+                cpu_tensor = torch.zeros(
+                    (num_cpu_chunks, cpu_page_size_bytes),
+                    dtype=torch.int8,
+                    device="cpu",
+                    pin_memory=pin_memory,
+                )
                 logger.debug(
-                    "Pinned CPU tensor %d×%d (%.2f GB): %.3f s",
+                    "torch.zeros pinned tensor %d×%d (%.2f GB): %.3f s",
                     num_cpu_chunks,
                     cpu_page_size_bytes,
                     num_cpu_chunks * cpu_page_size_bytes / 1e9,
