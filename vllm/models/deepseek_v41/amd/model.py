@@ -188,6 +188,9 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         # (`largestep.moe`, built after the weights load). The gate needs the
         # mono decode layer's routed-expert copies, so MegaMoE never takes it.
         self.largestep = None
+        # With VLLM_DSV41_GFX942_PREFILL_WS=1, steps of 1024 rows and more
+        # (prefill chunks) run the wide-tile kernels (`largestep.prefill_ws`).
+        self.prefill_ws = None
 
     def forward(
         self,
@@ -198,6 +201,11 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         ls = self.largestep
         if ls is not None and ls.takes(hidden_states):
             return ls.forward(self, hidden_states, input_ids)
+        # The prefill workspace takes (moe_layer, x, input_ids); x_quant belongs to the
+        # base forward only, which grew that argument after this branch was cut.
+        pws = self.prefill_ws
+        if pws is not None and pws.takes(hidden_states):
+            return pws.forward(self, hidden_states, input_ids)
         return super().forward(hidden_states, input_ids, x_quant)
 
 
