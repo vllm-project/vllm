@@ -337,8 +337,9 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 for e in plan.entries.values()
                 for w in e.writes or ()
             )
-            self._send_buckets(buckets)
+            # pinned first: a registration may tell others where to read
             self._pin_arena(buckets)
+            self._send_buckets(buckets)
         except Exception as e:
             self._drop_plan()
             e.add_note(

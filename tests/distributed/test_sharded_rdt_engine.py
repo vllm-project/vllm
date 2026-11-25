@@ -346,14 +346,19 @@ def test_expert_tp_two_boxes_per_name(monkeypatch, tp_rank, buffer_bytes):
 def test_plan_failure_leaves_a_note_and_retries(monkeypatch):
     fleet = _toy_fleet(monkeypatch)
     register = fleet.loopback.register
+    pinned: list[int] = []
 
     def boom(_):
+        pinned.append(len(_PINNED))
         raise RuntimeError("producers unreachable")
 
     fleet.loopback.register = boom
     with pytest.raises(RuntimeError, match="unreachable") as info:
         fleet.engine.start_weight_update()
     assert "mid-reload" in "".join(info.value.__notes__)
+    # a registration may name the receive area: it is pinned before, and
+    # let go when the registration fails
+    assert pinned == [1] and not _PINNED
     fleet.loopback.register = register
     _check_equals_cold_start(fleet, _toy_model, _TOY_SHAPES)
 
