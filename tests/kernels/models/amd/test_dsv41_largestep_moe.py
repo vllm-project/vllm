@@ -315,6 +315,8 @@ def test_stage_combine_matches_fp64_reference(rows: int):
         pytest.param(1, id="M1"),
         pytest.param(16, id="M16-one-group-per-expert"),
         pytest.param(96, id="M96-several-groups"),
+        pytest.param(139, id="M139-c32-decode"),
+        pytest.param(171, id="M171-more-than-one-round"),
         pytest.param(256, id="M256-max"),
     ],
 )
@@ -336,6 +338,33 @@ def test_pick_sort_matches_reference_table(rows: int):
             for o in others
         ]
     )
+    topk = topk.to(torch.int32).contiguous()
+    want, ng = R.pick_groups(topk, E)
+    table = torch.full(
+        (E + rows * TOPK // 16 + 1, 4 + 16), -7, dtype=torch.int32, device=dev
+    )
+    count = torch.zeros(1, dtype=torch.int32, device=dev)
+    build_moe_sort()(topk.data_ptr(), rows * TOPK, table.data_ptr(), count.data_ptr())
+    torch.accelerator.synchronize()
+    assert int(count) == ng
+    assert torch.equal(table[:ng], want.to(torch.int32))
+
+
+@needs_gfx942
+@pytest.mark.parametrize(
+    "rows", [pytest.param(85, id="M85"), pytest.param(200, id="M200")]
+)  # fmt: skip
+def test_pick_sort_skewed_routing_matches_reference_table(rows: int):
+    """Skewed routing (a few experts take most picks, many experts none) puts
+    many picks of one expert in one wave, so the place step's per-wave ranks
+    and the cursor across rounds of 512 picks are both exercised."""
+    _flydsl()
+    from vllm.models.deepseek_v41.amd.largestep.moe_sort import build_moe_sort
+
+    dev = torch.device("cuda:0")
+    g = torch.Generator(device=dev).manual_seed(rows)
+    w = 1.0 / torch.arange(1, E + 1, device=dev, dtype=torch.float64) ** 1.2
+    topk = torch.multinomial(w.expand(rows, -1), TOPK, generator=g)
     topk = topk.to(torch.int32).contiguous()
     want, ng = R.pick_groups(topk, E)
     table = torch.full(
