@@ -50,7 +50,8 @@ async def health_generate(
     timeout_s: Annotated[float, Query(gt=0)] = 20.0,
     stall_timeout_s: Annotated[float, Query(ge=0)] = 60.0,
 ) -> Response:
-    """Generation readiness check: 503 when an engine rank cannot run the model.
+    """Generation readiness check: 503 when an engine rank cannot run the model
+    or is not making progress.
 
     `timeout_s` is how long to wait for each engine rank before reporting
     `probe_timeout`. A busy engine rank with no progress for `stall_timeout_s`
