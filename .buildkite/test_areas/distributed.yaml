@@ -31,9 +31,12 @@ steps:
       source_file_dependencies:
       - vllm/distributed
       - tests/distributed
+      - vllm/models/kimi_k3/amd/sequence_parallel.py
+      - tests/models/kimi_k3/test_amd_sp_collectives.py
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s distributed/test_comm_ops.py
+      - pytest -v -s models/kimi_k3/test_amd_sp_collectives.py -k replicated
       - pytest -v -s distributed/test_shm_broadcast.py
       - pytest -v -s distributed/test_shm_buffer.py
       - pytest -v -s distributed/test_shm_storage.py

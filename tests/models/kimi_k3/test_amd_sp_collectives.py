@@ -99,3 +99,61 @@ def test_sp_collectives(world: int) -> None:
     if torch.cuda.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
     mp.spawn(_worker, args=(world, 29511 + world), nprocs=world, join=True)
+
+
+@pytest.mark.parametrize("shards", [2, 8])
+@pytest.mark.parametrize("rows", [1, 48, 256, 2304])
+def test_replicated_gate_up_reuses_shards(shards: int, rows: int) -> None:
+    """Storage sharing must preserve both local TP rows and full SiTU output."""
+    from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.activation import SituAndMul
+    from vllm.models.kimi_k3.amd.sequence_parallel import (
+        _Bf16ReplicatedGateUp,
+        _share_tp_rows,
+    )
+
+    torch.manual_seed(42)
+    local_rows, hidden = 768, 7168
+    pieces = [
+        torch.nn.Parameter(
+            torch.randn(2 * local_rows, hidden, device="cuda", dtype=torch.bfloat16),
+            requires_grad=False,
+        )
+        for _ in range(shards)
+    ]
+    saved = [p.detach().clone() for p in pieces]
+    gathered = torch.cat([p.detach() for p in pieces], dim=0)
+    reference_weight = (
+        gathered.view(shards, 2, local_rows, hidden).transpose(0, 1).reshape(-1, hidden)
+    )
+    replicated = _Bf16ReplicatedGateUp(gathered, shards)
+    for rank, piece in enumerate(pieces):
+        _share_tp_rows(piece, gathered, rank)
+        assert piece.is_contiguous()
+        assert piece.untyped_storage().data_ptr() == gathered.data_ptr()
+        assert torch.equal(piece, saved[rank])
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    config = VllmConfig(
+        compilation_config=CompilationConfig(custom_ops=["+situ_and_mul"])
+    )
+    with set_current_vllm_config(config):
+        act = SituAndMul(beta=4.0, linear_beta=25.0)
+        expected = act(torch.nn.functional.linear(x, reference_weight))
+        actual = replicated.activate(x, act)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_replicated_up_reuses_rows() -> None:
+    """The fallback TP GEMM keeps its contiguous original weights as a view."""
+    from vllm.models.kimi_k3.amd.sequence_parallel import _share_tp_rows
+
+    full = torch.randn(7168, 3584, device="cuda", dtype=torch.bfloat16)
+    shard = torch.nn.Parameter(full[3 * 896 : 4 * 896].clone(), requires_grad=False)
+    x = torch.randn(48, 3584, device="cuda", dtype=torch.bfloat16)
+    expected = torch.nn.functional.linear(x, shard)
+    _share_tp_rows(shard, full, 3)
+    assert shard.is_contiguous()
+    assert shard.untyped_storage().data_ptr() == full.data_ptr()
+    torch.testing.assert_close(
+        torch.nn.functional.linear(x, shard), expected, rtol=0, atol=0
+    )
