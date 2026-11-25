@@ -82,7 +82,13 @@ def build_moe_sort(experts: int = EXPERTS):
         # so it is left out of every group.
         for i in range(tid, picks, THREADS):
             e = fx.Int32(bo.buffer_load(rsrc(topk_ids), i, vec_width=1, dtype=T.i32))
-            fx.ptr_store(e, ids + i)
+            # `i < MAX_PICKS` always holds (the caller checks the rows). It
+            # is here so that MAX_PICKS, which sets the LDS size, is a scalar
+            # of the kernel and so part of FlyDSL's compile cache key: the key
+            # does not see the LDS struct, and a 256-row build must never be
+            # reused for 384 rows (the same bug as the prefill tile sort).
+            if i < MAX_PICKS:
+                fx.ptr_store(e, ids + i)
             if (e >= 0) & (e < experts):
                 fx.llvm.atomic_add(cnt + e, fx.Int32(1), syncscope="workgroup")
         gpu.barrier()
