@@ -2437,7 +2437,7 @@ inline constexpr PrefillBatchConfig kGfx1201PrefillBatchConfigs[] = {
 // The tables, in Arch order.
 inline constexpr std::span<const PrefillBatchConfig> kPrefillBatchConfigs[] = {
     kGfx1151PrefillBatchConfigs, kGfx1150PrefillBatchConfigs,
-    kGfx1201PrefillBatchConfigs};
+    kGfx1201PrefillBatchConfigs, kGfx1151PrefillBatchConfigs};
 static_assert(std::size(kPrefillBatchConfigs) == kNumArches);
 
 }  // namespace rdna
