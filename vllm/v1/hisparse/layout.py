@@ -317,9 +317,9 @@ def _fill_hisparse_groups(
     # The indexer block must be a whole number of source blocks (a 640-token
     # source block over 64-token indexer pages: 10 pages), or the scheduler's
     # hit grid, the LCM of the group blocks, grows far past either block.
-    source_block = max(spec.block_size for spec in source_specs.values())
+    host_block = max(spec.block_size for spec in host_specs.values())
     indexer_block = next(iter(indexer_specs.values())).block_size
-    granule = max(source_block // indexer_block, 1)
+    granule = max(host_block // indexer_block, 1)
     page_stride = None
     if spread_indexer_pages:
         page_bytes = indexer_page_bytes // len(indexer_specs)
@@ -427,10 +427,12 @@ def create_hisparse_layout(
 ) -> HiSparseLayout:
     """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
     (host_group,) = [group for group in groups if group.host_resident]
+    # Hosts replicated across TP (MLA, or one KV head with max_tp_shards=1)
+    # hold identical host rows on every rank, so they can share one pool.
     gqa_host_specs = [
         spec
         for spec in host_group.kv_cache_specs.values()
-        if not isinstance(spec, MLAAttentionSpec)
+        if not isinstance(spec, MLAAttentionSpec) and spec.max_tp_shards != 1
     ]
     shared_host_pool = not gqa_host_specs and use_shared_hisparse_host_pool(vllm_config)
     host_block_stride = get_hisparse_host_block_stride(
