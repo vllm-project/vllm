@@ -31,7 +31,10 @@ WAVES = THREADS // 64
 # place step matches lanes by these bits.
 KEY_BITS = 9
 KEY_NONE = (1 << KEY_BITS) - 1
-MAX_ROWS = 256
+# 384 = 64 requests x 6 tokens (DSpark 5), the largest decode step at
+# concurrency 64. LDS: 384 x 6 pick ids (9 KB), counts, scan, firsts, cursors,
+# per-wave counts and group experts (about 44 KB in all).
+MAX_ROWS = 384
 MAX_PICKS = MAX_ROWS * TOPK
 _STREAM = fx.Stream(None)
 

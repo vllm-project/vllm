@@ -27,7 +27,7 @@ def build(layer):
         return None
     import vllm.envs as envs
 
-    # The block quantizes activations to MXFP8 for steps of 43 to 256 rows
+    # The block quantizes activations to MXFP8 for steps of 43 to 384 rows
     # only, so a request's numerics would depend on the batch it lands in.
     if envs.VLLM_BATCH_INVARIANT:
         return None
