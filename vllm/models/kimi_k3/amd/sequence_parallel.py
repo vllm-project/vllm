@@ -778,6 +778,28 @@ def eligible(
     return ok
 
 
+class _AuxHiddenStates:
+    """Keep auxiliary states sharded until attention workspaces are dead."""
+
+    def __init__(self, sp: _SPState, valid_rows: int, embedding: torch.Tensor | None):
+        self.sp = sp
+        self.valid_rows = valid_rows
+        self.embedding = embedding
+        self.shards: list[torch.Tensor] = []
+
+    def append(self, hidden: torch.Tensor, delta: torch.Tensor) -> None:
+        # The residual stream can be mutated by later layers. Keep the sum,
+        # rather than references to either input, in the original BF16 order.
+        self.shards.append(hidden + delta)
+
+    def gather(self) -> list[torch.Tensor]:
+        result = [] if self.embedding is None else [self.embedding]
+        for shard in self.shards:
+            result.append(self.sp.ag(shard)[: self.valid_rows])
+        self.shards.clear()
+        return result
+
+
 def forward(
     model: "KimiLinearModel",
     input_ids: torch.Tensor | None,
@@ -811,7 +833,9 @@ def forward(
     nblocks = cdiv(model.end_layer, model.config.attn_res_block_size)
     residual = h.new_empty(R, nblocks, H)
     prefix_delta = None
-    aux = [hidden] if model.start_layer in model.aux_hidden_state_layers else []
+    aux_hidden_states = _AuxHiddenStates(
+        sp, T, hidden if model.start_layer in model.aux_hidden_state_layers else None
+    )
     for layer_idx, layer in enumerate(
         model.layers[model.start_layer : model.end_layer], start=model.start_layer
     ):
@@ -819,7 +843,7 @@ def forward(
             sp, lin, layer, positions, h, residual, prefix_delta, T, rows
         )
         if (layer_idx + 1) in model.aux_hidden_state_layers:
-            aux.append(sp.ag(h + prefix_delta)[:T])
+            aux_hidden_states.append(h, prefix_delta)
     out = lin._apply_attn_res(
         h,
         residual,
@@ -831,6 +855,7 @@ def forward(
     if lin.akr_final.applied(model):  # compute_logits skips the final norm then
         out = model.norm(out, None)
     out = sp.ag(out)[:T]
+    aux = aux_hidden_states.gather()
     if aux:
         return out, aux
     return out

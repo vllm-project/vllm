@@ -36,7 +36,7 @@ steps:
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s distributed/test_comm_ops.py
-      - pytest -v -s models/kimi_k3/test_amd_sp_collectives.py -k replicated
+      - pytest -v -s models/kimi_k3/test_amd_sp_collectives.py -k 'replicated or aux_hidden_states'
       - pytest -v -s distributed/test_shm_broadcast.py
       - pytest -v -s distributed/test_shm_buffer.py
       - pytest -v -s distributed/test_shm_storage.py

@@ -157,3 +157,88 @@ def test_replicated_up_reuses_rows() -> None:
     torch.testing.assert_close(
         torch.nn.functional.linear(x, shard), expected, rtol=0, atol=0
     )
+
+
+def _aux_worker(rank: int, world: int, port: int) -> None:
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.models.kimi_k3.amd.sequence_parallel import (
+        _AuxHiddenStates,
+        _SPState,
+    )
+
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(world, rank, f"tcp://127.0.0.1:{port}", rank)
+        initialize_model_parallel(tensor_model_parallel_size=world)
+        sp = _SPState(18432)
+        for valid in (1000, 18424):
+            rows = (valid + 127) // 128 * 128
+            shape = (rows // world, 7168)
+            gen = torch.Generator(device=device).manual_seed(42 + rank)
+            initial = torch.randn(
+                shape, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            delta = torch.randn(
+                shape, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            # Warm both real symmetric buffers before measuring retained live.
+            for name in ("p", "x"):
+                warm = sp.ag(initial, name)
+                del warm
+            for include_embedding in (False, True):
+                embedding = sp.ag(initial)[:valid] if include_embedding else None
+                expected = [] if embedding is None else [embedding.cpu()]
+                hidden, change = initial.clone(), delta.clone()
+                for _ in range(5):
+                    # The exact eager schedule being replaced, with the same
+                    # BF16 addition, gather and truncation; keep references on CPU.
+                    expected.append(sp.ag(hidden + change)[:valid].cpu())
+                    hidden.add_(1)
+                    change.mul_(0.5)
+                expected_output = sp.ag(hidden).cpu()
+                del hidden, change
+                hidden, change = initial.clone(), delta.clone()
+                aux = _AuxHiddenStates(sp, valid, embedding)
+                before = torch.cuda.memory_allocated()
+                for _ in range(5):
+                    aux.append(hidden, change)
+                    hidden.add_(1)
+                    change.mul_(0.5)
+                retained = torch.cuda.memory_allocated() - before
+                assert retained == 5 * initial.numel() * initial.element_size()
+                # The final output gather now precedes the auxiliary gathers;
+                # this must not overwrite their own-row inputs or reorder rows.
+                output = sp.ag(hidden)
+                torch.testing.assert_close(
+                    output.cpu(), expected_output, rtol=0, atol=0
+                )
+                actual = aux.gather()
+                assert len(actual) == len(expected)
+                for got, want in zip(actual, expected):
+                    torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+                if embedding is not None:
+                    assert actual[0] is embedding
+                del got, want, actual, expected, output, aux, hidden, change, embedding
+                del expected_output
+            del initial, delta
+        assert _AuxHiddenStates(sp, 1000, None).gather() == []
+        torch.cuda.synchronize()
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("world", [2, 8])
+def test_aux_hidden_states_stay_sharded_until_gather(world: int) -> None:
+    """Five auxiliary states must retain only own rows and match eager outputs."""
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
+    mp.spawn(_aux_worker, args=(world, 29551 + world), nprocs=world, join=True)
