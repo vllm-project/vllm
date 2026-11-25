@@ -610,6 +610,9 @@ def build_tile_sort(max_rows: int):
     [2 E] (counts, cursors) must be zero at the call: the caller zeroes it."""
     maxt = max_tiles(max_rows)
     assert EXPERTS <= THREADS
+    # The tiles kernel's LDS holds maxt tiles, so maxt is in the kernel names:
+    # FlyDSL caches a compiled kernel by its name, and a second build with
+    # more tiles would otherwise reuse the first one's smaller LDS.
 
     def gptr(base, i):
         return fx.inttoptr(
@@ -618,7 +621,7 @@ def build_tile_sort(max_rows: int):
         )
 
     @flyc.kernel(
-        name=kernel_symbol("dsv41_ls_pws_count", e=EXPERTS),
+        name=kernel_symbol("dsv41_ls_pws_count", e=EXPERTS, t=maxt),
         known_block_size=[THREADS, 1, 1],
     )
     def k_count(ids: Int64, picks: Int32, ctr: Int64):
@@ -635,7 +638,7 @@ def build_tile_sort(max_rows: int):
         tc: fx.Array[fx.Int32, maxt, 16]
 
     @flyc.kernel(
-        name=kernel_symbol("dsv41_ls_pws_tiles", e=EXPERTS),
+        name=kernel_symbol("dsv41_ls_pws_tiles", e=EXPERTS, t=maxt),
         known_block_size=[THREADS, 1, 1],
     )
     def k_tiles(ctr: Int64, tbase: Int64, table: Int64, count: Int64):
@@ -680,7 +683,7 @@ def build_tile_sort(max_rows: int):
             bo.buffer_store(v, rsrc(table), idx)
 
     @flyc.kernel(
-        name=kernel_symbol("dsv41_ls_pws_scatter", e=EXPERTS),
+        name=kernel_symbol("dsv41_ls_pws_scatter", e=EXPERTS, t=maxt),
         known_block_size=[THREADS, 1, 1],
     )
     def k_scatter(ids: Int64, picks: Int32, ctr: Int64, tbase: Int64, table: Int64):
