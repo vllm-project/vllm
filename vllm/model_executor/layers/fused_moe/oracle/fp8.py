@@ -137,8 +137,7 @@ def _get_priority_backends(
         else:
             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)
 
-    # On SM12x, the vLLM CUTLASS grouped GEMM is within ~2% of tuned Triton
-    # and slower for some shapes (e.g. Mixtral), so prefer Triton. CUTLASS
+    # On SM12x, prefer Triton over the vLLM CUTLASS grouped GEMM. CUTLASS
     # stays available through --moe-backend cutlass.
     if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
         for cutlass_backend, triton_backend in (
