@@ -97,6 +97,18 @@ def _write_opencv_test_video(tmp_path: Path, side: int, num_frames: int) -> byte
     return Path(video_path).read_bytes()
 
 
+def test_torchcodec_video_requires_decoder_io_isolation(tmp_path, monkeypatch):
+    torchcodec = pytest.importorskip("torchcodec", minversion="0.17")
+    data = _write_opencv_test_video(tmp_path, side=32, num_frames=2)
+    loader = VIDEO_LOADER_REGISTRY.load("opencv")
+    frames, _ = loader.load_bytes(data, num_frames=1, backend="torchcodec")
+    assert frames.shape == (1, 32, 32, 3)
+
+    monkeypatch.setattr(torchcodec, "__version__", "0.16.0")
+    with pytest.raises(VLLMValidationError, match="requires torchcodec >= 0.17"):
+        loader.load_bytes(data, num_frames=1, backend="torchcodec")
+
+
 @pytest.mark.skip_global_cleanup
 def test_video_request_budget_rejects_before_decoding(
     tmp_path, monkeypatch: pytest.MonkeyPatch
