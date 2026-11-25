@@ -609,6 +609,13 @@ class MonoDecodeLayer:
             hook = gate.build(layer)
             if hook is not None:
                 layer.ffn.largestep = hook
+                # The prefill kernels need what the large-step block needs
+                # (gfx942, 304 CUs, bf16, TP 4 or 8, the model's shapes).
+                from vllm.models.deepseek_v41.amd.largestep import prefill_ws
+
+                pws = prefill_ws.build_hook(layer, hook.block.tp, device)
+                if pws is not None:
+                    layer.ffn.prefill_ws = pws
 
     def weights(self, layer: "DeepseekV4DecoderLayer"):
         if self._weights is not None:
