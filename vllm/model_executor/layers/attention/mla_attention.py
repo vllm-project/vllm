@@ -1507,7 +1507,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             self.kv_b_proj, "apply_mla_absorbed_kv_b_lora"
         ):
             return None
-        return self.impl.decode_query_padded_num_heads(attn_metadata)  # type: ignore[attr-defined]
+        return self.impl.decode_query_num_heads(attn_metadata)  # type: ignore[attr-defined]
 
     def _prepare_mqa_query_with_rope_kv_cache(
         self,
@@ -1880,7 +1880,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and cos_sin_cache.shape[-1] == self.qk_rope_head_dim
         ):
             return False
-        num_padded_heads = self.impl.decode_query_padded_num_heads(attn_metadata)  # type: ignore[attr-defined]
+        num_padded_heads = self.impl.decode_query_num_heads(attn_metadata)  # type: ignore[attr-defined]
         if num_padded_heads is None:
             return False
         deferred = forward_context.additional_kwargs.setdefault(

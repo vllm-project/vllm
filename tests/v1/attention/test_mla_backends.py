@@ -730,7 +730,7 @@ def _deferrable_mla_layer(num_padded_heads: int | None) -> MLAAttention:
     layer.is_aiter_fused_rope_kv_cache_decode_query_enabled = True
     layer.kv_b_proj = torch.nn.Module()
     layer.impl = SimpleNamespace(
-        decode_query_padded_num_heads=lambda attn_metadata: num_padded_heads
+        decode_query_num_heads=lambda attn_metadata: num_padded_heads
     )
     return layer
 
@@ -809,16 +809,17 @@ def test_defer_rope_kv_cache_update_hands_off_only_what_forward_impl_takes(
         (8, 32, None, 32),
         (32, 48, None, None),
         (8, 16, "dcp_segmented", None),
-        (8, 16, "gluon_decode", None),
+        (8, 16, "gluon_decode", 8),
     ],
 )
-def test_aiter_decode_query_padded_num_heads_matches_forward_mqa(
+def test_aiter_decode_query_num_heads_matches_forward_mqa(
     num_heads, padded_num_heads, variant, expected
 ):
     """The fused decode query is built with this head count, so it must be the
-    count AiterMLAImpl._forward_mqa pads to (decode.padded_num_heads, else the
-    next multiple of 16), or None when _forward_mqa reads the unpadded query or
-    tiles heads instead of repeating them."""
+    count AiterMLAImpl._forward_mqa reads: the one the asm decode pads to
+    (decode.padded_num_heads, else the next multiple of 16), the real one for
+    Gluon decode, or None when _forward_mqa takes the query as is or tiles
+    heads instead of repeating them."""
     rocm_aiter_mla = pytest.importorskip(
         "vllm.v1.attention.backends.mla.rocm_aiter_mla"
     )
@@ -833,9 +834,7 @@ def test_aiter_decode_query_padded_num_heads_matches_forward_mqa(
         padded_num_heads=padded_num_heads,
     )
 
-    assert impl.decode_query_padded_num_heads(SimpleNamespace(decode=decode)) == (
-        expected
-    )
+    assert impl.decode_query_num_heads(SimpleNamespace(decode=decode)) == expected
 
 
 # Validate parameter combinations during collection, before GPU fixtures run.
@@ -2205,12 +2204,9 @@ def run_attention_backend(
             and decode is not None
             and decode.use_gluon_decode
         ):
-            from vllm import envs
-
             # Gluon decode takes the split rebalance and, on an fp8 cache, the
             # fp8 query, so the comparison below checks both.
-            if not envs.VLLM_BATCH_INVARIANT:
-                assert decode.gluon_kv_split_info is not None
+            assert decode.gluon_kv_split_info is not None
             assert impl.supports_quant_query_input or not is_quantized_kv_cache(
                 kv_cache_dtype
             )
