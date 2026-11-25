@@ -189,7 +189,8 @@ def test_block_matches_fp64_reference(tp: int, rows: int, routing: str):
     [
         pytest.param(45, 3, id="M45-pad3-to-48"),
         pytest.param(50, 6, id="M50-pad6-to-56"),
-        pytest.param(250, 6, id="M250-pad6-to-max"),
+        pytest.param(250, 6, id="M250-pad6-to-256"),
+        pytest.param(378, 6, id="M378-pad6-to-max"),
     ],
 )
 def test_block_padding_rows_change_nothing(tp: int, rows: int, pad: int):
@@ -388,7 +389,8 @@ def test_pick_sort_skewed_routing_matches_reference_table(rows: int):
     [
         pytest.param(43, 5, id="M43-pad5"),
         pytest.param(78, 18, id="M78-pad18"),
-        pytest.param(250, 6, id="M250-pad6-to-max"),
+        pytest.param(250, 6, id="M250-pad6-to-256"),
+        pytest.param(378, 6, id="M378-pad6-to-max"),
     ],
 )
 def test_pick_sort_skips_padding_rows(rows: int, pad: int):
