@@ -84,3 +84,63 @@ def test_fp8_pack_and_handoff(m, edge):
     assert torch.equal(q2.contiguous().view(torch.uint8), q)
     big = d.float().view(m, -1, 128).abs().amax(-1) >= 1e-10
     assert torch.equal(s2[big].contiguous().view(torch.int32), s[big].view(torch.int32))
+
+
+@gpu
+@pytest.mark.parametrize("edge", [False, True])
+@pytest.mark.parametrize("m", [1, 1001, 2048])
+def test_moe_codes_match_aiter_mxfp8(m, edge):
+    """MXFP8 codes from the packed rows == AITER's per-1x32 quant of the
+    dequantized rows."""
+    from aiter import dtypes
+    from aiter.ops.quant import per_1x32_mx_quant_hip
+
+    seam = _seam()
+    x = _rows(m, m * 13 + edge, edge)
+    gat = seam.fp8_1x128_quant_pack(x)
+    st = torch.empty(H // 128, m, dtype=torch.float32, device="cuda")
+    y = torch.empty(m, H, dtype=torch.float8_e4m3fn, device="cuda")
+    e = torch.empty(m, H // 32, dtype=torch.uint8, device="cuda")
+    seam._fp8_1x128_codes_mx[(m, H // 128 // seam._GB)](
+        gat, st, y, e, m, H, gat.shape[1], seam._GB, num_warps=2
+    )
+    y2, e2 = per_1x32_mx_quant_hip(
+        seam.fp8_1x128_dequant(gat, H),
+        quant_dtype=dtypes.fp8,
+        scale_type=dtypes.fp8_e8m0,
+        shuffle=False,
+    )
+    assert torch.equal(e, e2.contiguous().view(torch.uint8)[:m, : H // 32])
+    assert torch.equal(y.view(torch.uint8), y2.contiguous().view(torch.uint8))
+
+
+def test_route_capture_hands_over_opus_rows():
+    """The capture takes OPUS per-slot rows of the step's row count via
+    scatter_intermediate and refuses anything else."""
+    seam = _seam()
+    rows = object()
+    handed: dict = {"route_out": rows, "topk": 6, "M": 4096, "model_dim": H}
+
+    def run(x, a1_scale, stage2_extra=None):
+        assert stage2_extra is not None
+        stage2_extra["scatter_intermediate"].update(handed)
+        return x
+
+    with seam.sp_route_capture(4096, enabled=True) as cap:
+        seam.sp_fused_moe_input_hook(torch.empty(0), run)
+    assert cap.route == (rows, 6)
+
+    with seam.sp_route_capture(4096, enabled=True) as cap:
+        pass  # stage 2 reduced as usual
+    assert cap.route is None
+
+    for bad in ({"route_out": rows, "topk": 6, "M": 2048}, {"out": rows}):
+        handed.clear()
+        handed.update(bad)
+        with (
+            pytest.raises(RuntimeError),
+            seam.sp_route_capture(4096, enabled=True),
+        ):
+            seam.sp_fused_moe_input_hook(torch.empty(0), run)
+    # The capture is disarmed after an error.
+    assert seam.sp_fused_moe_input_hook(torch.empty(0), lambda *a: None) is None

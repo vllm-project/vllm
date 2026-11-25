@@ -400,6 +400,75 @@ def _rocm_aiter_fused_moe_impl(
     shared_expert_id: int = -1,
     q_dtype_a: torch.dtype | None = None,
 ) -> torch.Tensor:
+    return rocm_aiter_fused_moe_with_stage2_extra(
+        None,
+        hidden_states,
+        w1,
+        w2,
+        topk_weight,
+        topk_ids,
+        expert_mask,
+        activation_method,
+        quant_method,
+        doweight_stage1,
+        w1_scale,
+        w2_scale,
+        a1_scale,
+        a2_scale,
+        num_local_tokens,
+        output_dtype,
+        hidden_pad,
+        intermediate_pad,
+        gate_mode,
+        bias1,
+        bias2,
+        moe_sorting_dispatch_policy,
+        swiglu_limit,
+        beta,
+        linear_beta,
+        shared_w1,
+        shared_w2,
+        shared_w1_scale,
+        shared_w2_scale,
+        shared_expert_id,
+        q_dtype_a,
+    )
+
+
+def rocm_aiter_fused_moe_with_stage2_extra(
+    # Stage 2 wrapper kwargs (e.g. scatter_intermediate); None: plain fused_moe.
+    stage2_extra_args: dict | None,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_mask: torch.Tensor | None = None,
+    activation_method: int = 0,
+    quant_method: int = 0,
+    doweight_stage1: bool = False,
+    w1_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    a1_scale: torch.Tensor | None = None,
+    a2_scale: torch.Tensor | None = None,
+    num_local_tokens: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+    hidden_pad: int = 0,
+    intermediate_pad: int = 0,
+    gate_mode: str = "",
+    bias1: torch.Tensor | None = None,
+    bias2: torch.Tensor | None = None,
+    moe_sorting_dispatch_policy: int = 0,
+    swiglu_limit: float = 0.0,
+    beta: float | None = None,
+    linear_beta: float | None = None,
+    shared_w1: torch.Tensor | None = None,
+    shared_w2: torch.Tensor | None = None,
+    shared_w1_scale: torch.Tensor | None = None,
+    shared_w2_scale: torch.Tensor | None = None,
+    shared_expert_id: int = -1,
+    q_dtype_a: torch.dtype | None = None,
+) -> torch.Tensor:
     has_shared_expert = _validate_rocm_aiter_fused_moe_shared_expert_args(
         shared_w1,
         shared_w2,
@@ -440,30 +509,83 @@ def _rocm_aiter_fused_moe_impl(
         # accept it.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
-    return fused_moe(
-        hidden_states,
-        w1,
-        w2,
-        topk_weight,
-        topk_ids,
-        expert_mask,
-        activation,
-        quant_type,
-        doweight_stage1,
-        w1_scale,
-        w2_scale,
-        a1_scale,
-        a2_scale,
+    if stage2_extra_args is None:
+        return fused_moe(
+            hidden_states,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            expert_mask,
+            activation,
+            quant_type,
+            doweight_stage1,
+            w1_scale,
+            w2_scale,
+            a1_scale,
+            a2_scale,
+            num_local_tokens=num_local_tokens,
+            dtype=output_dtype,
+            hidden_pad=hidden_pad,
+            intermediate_pad=intermediate_pad,
+            bias1=bias1,
+            bias2=bias2,
+            moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+            swiglu_limit=swiglu_limit,
+            **extra_kwargs,
+        )
+    if has_shared_expert:
+        raise ValueError("stage2_extra_args does not support fused shared experts")
+    return _aiter_fused_moe_body()(
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        topk_weight=topk_weight,
+        topk_ids=topk_ids,
+        expert_mask=expert_mask,
+        activation=activation.value,
+        quant_type=quant_type.value,
+        doweight_stage1=doweight_stage1,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        a1_scale=a1_scale,
+        a2_scale=a2_scale,
+        block_size_M=-1,
         num_local_tokens=num_local_tokens,
+        moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
         dtype=output_dtype,
         hidden_pad=hidden_pad,
         intermediate_pad=intermediate_pad,
         bias1=bias1,
         bias2=bias2,
-        moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
         swiglu_limit=swiglu_limit,
+        _stage2_extra_args=stage2_extra_args,
         **extra_kwargs,
     )
+
+
+def _aiter_fused_moe_body():
+    """AITER's `_fused_moe_impl`, which takes `_stage2_extra_args`; the fused_moe
+    custom op cannot carry a dict, so callers use it eagerly."""
+    from aiter import fused_moe as aiter_fused_moe
+
+    return aiter_fused_moe._fused_moe_impl
+
+
+def rocm_aiter_fused_moe_supports_stage2_extra() -> bool:
+    """Whether this AITER's fused MoE takes `_stage2_extra_args` and no moe-v2
+    provider would serve the call instead."""
+    import inspect
+
+    try:
+        from aiter.fused_moe import moev2_paths
+
+        if moev2_paths.any_active():
+            return False
+        params = inspect.signature(_aiter_fused_moe_body()).parameters
+    except (ImportError, AttributeError, ValueError, TypeError):
+        return False
+    return "_stage2_extra_args" in params
 
 
 def _rocm_aiter_fused_moe_fake(

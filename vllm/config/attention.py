@@ -205,10 +205,14 @@ class AttentionConfig:
     rows on sequence-parallel steps. Costs about 15 GiB of KV cache per GPU
     (full wq_b, wo_a, wo_b copies)."""
 
+    dsv4_sp_moe: bool = False
+    """With `dsv4_seq_parallel`: run the MoE of sequence-parallel steps on each
+    rank's own rows (router shard, fp8 codes, full shared expert at about
+    3.8 GiB per GPU, slot reduce folded into the reduce-scatter)."""
+
     dsv4_sp_self_check: bool = False
-    """Debug only: one-time bitwise self-checks of the `dsv4_seq_parallel` fp8
-    handoff against the requantizing path. A check that fails on one rank
-    raises there while the other ranks wait in the next collective."""
+    """Debug only: one-time bitwise checks of the `dsv4_seq_parallel` and
+    `dsv4_sp_moe` fast paths against the unfused path."""
 
     hisparse_config: HiSparseConfig | None = None
     """HiSparse host-resident KV configuration. Setting this enables experimental
