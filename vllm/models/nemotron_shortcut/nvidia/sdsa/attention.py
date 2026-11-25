@@ -238,6 +238,7 @@ class SdsaCoreAttention(Attention):
         spec = dataclasses.replace(
             config.spec,
             cache_role=SparseCacheRole.SPARSE,
+            max_tp_shards=1,
             topk_buffer_width=self.hisparse_top_k,
             is_index_group_leader=True,
         )

@@ -365,6 +365,47 @@ def test_hisparse_host_events_come_from_node_leader(monkeypatch):
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
+    ("max_tp_shards", "expect_shared"), [(1, True), (4, False), (None, False)]
+)
+def test_hisparse_layout_shares_host_pool_for_tp_replicated_sources(
+    monkeypatch, max_tp_shards, expect_shared
+):
+    """A non-MLA source shares the pool only when it is replicated across TP."""
+    import vllm.v1.hisparse.layout as hisparse_layout_module
+
+    monkeypatch.setattr(
+        hisparse_layout_module, "use_shared_hisparse_host_pool", lambda config: True
+    )
+    page = 4 * mmap.PAGESIZE
+    spec = SimpleNamespace(
+        max_tp_shards=max_tp_shards,
+        num_states=1,
+        state_content_size_bytes=page,
+    )
+    group = SimpleNamespace(
+        host_resident=True,
+        kv_cache_specs={"layer": spec},
+        page_size_bytes=page,
+        block_size=64,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=128, get_total_num_kv_heads=lambda: 1
+        )
+    )
+
+    layout = hisparse_layout_module.create_hisparse_layout(
+        config, [group], host_budget=100 * page
+    )
+
+    assert layout.shared_host_pool is expect_shared
+    assert layout.host_num_blocks == 100
+
+
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
     "tp_rank, local_world_size, leader_rank, populate_shard",
     [(1, 2, 0, (1, 2)), (5, 4, 4, (1, 4))],
 )

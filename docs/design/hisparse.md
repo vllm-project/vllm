@@ -35,6 +35,8 @@ private per-rank backing or one shared physical allocation. QSA stores full K/V
 heads in private per-rank pools, with each rank writing its own shard. Its
 logical capacity counts each unique K/V head once; heads replicated when TP
 exceeds the K/V head count still consume physical memory in each rank's pool.
+A source whose single K/V head is replicated across all ranks (Nemotron Shortcut)
+uses one shared allocation, like MLA, written by one rank.
 Padding also contributes to physical allocation, not logical capacity. Physical
 host memory consumption is therefore topology- and implementation-dependent. The
 realized capacity may be slightly smaller because the budget is rounded down

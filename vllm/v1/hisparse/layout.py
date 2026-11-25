@@ -427,10 +427,12 @@ def create_hisparse_layout(
 ) -> HiSparseLayout:
     """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
     (source_group,) = [group for group in groups if group.host_resident]
+    # Sources replicated across TP (MLA, or one KV head with max_tp_shards=1)
+    # hold identical host rows on every rank, so they can share one pool.
     gqa_source_specs = [
         spec
         for spec in source_group.kv_cache_specs.values()
-        if not isinstance(spec, MLAAttentionSpec)
+        if not isinstance(spec, MLAAttentionSpec) and spec.max_tp_shards != 1
     ]
     shared_host_pool = not gqa_source_specs and use_shared_hisparse_host_pool(
         vllm_config
