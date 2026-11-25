@@ -104,6 +104,12 @@ def packed_sdsa_block_size(
     num_sdsa, num_gdp = num_sdsa_and_gdp_layers(vllm_config)
     if not (num_sdsa and num_gdp):
         return None
+    if vllm_config.attention_config.hisparse_config is not None:
+        # HiSparse packs every layer's core page into one block row and keeps the
+        # indexer in a GPU group of its own, so the row holds only the cores. A
+        # state group holds as many GDP layers as there are SDSA layers.
+        states = cdiv(num_gdp, cdiv(num_gdp, num_sdsa)) * state_bytes
+        return alignment * cdiv(states, alignment * num_sdsa * core_bytes_per_token)
     model_config = vllm_config.model_config
     num_mtp = num_mtp_sdsa_layers(vllm_config)
     mtp_core = core_bytes_per_token

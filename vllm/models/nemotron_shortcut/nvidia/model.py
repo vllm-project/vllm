@@ -650,8 +650,6 @@ def check_supported(vllm_config: VllmConfig) -> None:
             "ReplaySSM is not supported: the GDP verify kernel writes one state "
             "slot per draft token"
         )
-    if vllm_config.attention_config.hisparse_config is not None:
-        reasons.append("HiSparse is not supported yet")
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         # `packed_sdsa_block_size` sizes the block for the whole model's row;
         # a stage's row holds only its own layers.

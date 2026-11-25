@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass, replace
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 import torch
@@ -64,6 +64,11 @@ from vllm.v1.attention.backends.mla.compressor_utils import (
     get_compressed_slot_mapping,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.hisparse.runtime import (
+    HiSparsePrefillStagingPlan,
+    build_hisparse_prefill_staging_plan,
+    hisparse_staging_block_capacity,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -73,6 +78,9 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 
 SDSA_CORE_HEAD_SIZE = 256
 # DCP's prefill gather (sdsa/dcp.py) holds pages of the BF16 core cache, the
@@ -223,6 +231,77 @@ class DcpRound:
     # The round's requests: their rows of each cache's block table, from
     # which the core packs its own pages (`DcpPrefillGather.local_rows`).
     requests: slice
+
+
+@dataclass
+class SdsaHiSparsePagesMetadata(SdsaPagesMetadata):
+    """The core's metadata under HiSparse: the batch fields its cache handle and
+    index group read. `block_table` is the host source's."""
+
+    num_reqs: int
+    num_decodes: int
+    num_decode_tokens: int
+    max_query_len: int
+    block_size: int
+    req_id_per_token: torch.Tensor
+    query_start_loc: torch.Tensor
+    # Prefill requests' pages, to stage from the host source when their context
+    # is not all resident.
+    prefill_staging: HiSparsePrefillStagingPlan | None = None
+
+
+class SdsaHiSparseMetadataBuilder(SdsaPagesMetadataBuilder):
+    def __init__(
+        self,
+        kv_cache_spec: KVCacheSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Decodes come first, as for the indexer, which reorders the batch.
+        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self.token_to_req_buffer = torch.empty(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            dtype=torch.int32,
+            device=device,
+        )
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> SdsaHiSparsePagesMetadata:
+        common = common_attn_metadata
+        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
+            common, decode_threshold=self.reorder_batch_threshold or 1
+        )
+        block_size = self.kv_cache_spec.block_size
+        staging = None
+        if num_prefills:
+            seq_lens_cpu = common.seq_lens_cpu_upper_bound
+            assert seq_lens_cpu is not None
+            staging = build_hisparse_prefill_staging_plan(
+                common.block_table_tensor[num_decodes:],
+                common.seq_lens[num_decodes:],
+                block_size,
+                hisparse_staging_block_capacity(seq_lens_cpu[num_decodes:], block_size),
+            )
+        return SdsaHiSparsePagesMetadata(
+            num_actual_tokens=common.num_actual_tokens,
+            block_table=common.block_table_tensor,
+            # The core writes through its cache handle, not a slot mapping.
+            slot_mapping=common.slot_mapping,
+            num_reqs=common.num_reqs,
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decode_tokens,
+            max_query_len=common.max_query_len,
+            block_size=self.kv_cache_spec.block_size,
+            req_id_per_token=common.token_to_req_indices(self.token_to_req_buffer),
+            query_start_loc=common.query_start_loc,
+            prefill_staging=staging,
+        )
 
 
 @dataclass
@@ -631,6 +710,37 @@ class SdsaAttentionBackend(AttentionBackend):
         return SDSA_KV_CACHE_LAYOUTS
 
 
+class SdsaHiSparseAttentionBackend(SdsaAttentionBackend):
+    """The core backend when HiSparse holds the layer's K/V.
+
+    HiSparse keeps K/V in its host source and in its own hot and resident
+    pages, which the core reads as token rows through the layer's cache handle;
+    the layer's standard KV cache is not used. So no KV cache layout is
+    required of the core, and HiSparse's connector picks the block-outermost
+    layout it needs. NVFP4 K/V are not supported: their pages keep K and V in
+    separate head slots, not in one row per token.
+    """
+
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
+        "auto",
+        "bfloat16",
+        "fp8",
+        "fp8_e4m3",
+    ]
+
+    @staticmethod
+    def get_builder_cls() -> type["SdsaHiSparseMetadataBuilder"]:
+        return SdsaHiSparseMetadataBuilder
+
+    @classmethod
+    def supports_hisparse(cls) -> bool:
+        return True
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...] | None:
+        return None
+
+
 # The core kernel runs one request per CTA row of its grid (grid z <= 65535).
 _CORE_MAX_ROWS = 65535
 # The kernel's smaller query tile (Q64). A token's heads may be split into
@@ -746,6 +856,21 @@ def _nvfp4_prefill_launches(
     return result, table[:, :5]
 
 
+def _flat_rows(cache: torch.Tensor) -> torch.Tensor:
+    """A HiSparse `(blocks, block_size, row)` cache as one flat `(rows, row)` view.
+    Its blocks may be whole rows apart; a row id is `block * rows_per_block + i`."""
+    num_blocks, block_size, width = cache.shape
+    assert cache.stride(1) == width and cache.stride(2) == 1
+    assert cache.stride(0) % width == 0
+    rows_per_block = cache.stride(0) // width
+    return torch.as_strided(
+        cache,
+        ((num_blocks - 1) * rows_per_block + block_size, width),
+        (width, 1),
+        cache.storage_offset(),
+    )
+
+
 class SdsaAttentionImpl(AttentionImpl):
     """MQA over each query's selected tokens. K and V are views of the cache's
     [K | V] rows as page-size-1 pages, so there is no paging and no plan.
@@ -796,6 +921,7 @@ class SdsaAttentionImpl(AttentionImpl):
         valid_counts_buffer: torch.Tensor,
         indexer_name: str,
         sdsa_config: SdsaConfig,
+        index_group: "HiSparseMLAIndexGroup | None" = None,
     ) -> None:
         if num_kv_heads != 1:
             raise ValueError("SDSA requires one KV head")
@@ -843,6 +969,9 @@ class SdsaAttentionImpl(AttentionImpl):
         self.topk_indices_buffer = topk_indices_buffer
         self.valid_counts_buffer = valid_counts_buffer
         self.indexer_name = indexer_name
+        # Under HiSparse the layer's K/V are in its index group's resident and
+        # hot caches and the host source, not in the layer's KV cache.
+        self.index_group = index_group
         self.counter_bytes: int | None = None  # needs the device, known in forward
         vllm_config = get_current_vllm_config()
         drafts = vllm_config.num_speculative_tokens
@@ -896,6 +1025,9 @@ class SdsaAttentionImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if self.index_group is not None:
+            self._update_resident_cache(layer, key, value, slot_mapping)
+            return
         # (B, 1, N, 2*D) -> ((B, N, 1, D), (B, N, 1, D)), as FlashAttention's;
         # NVFP4 (B, 1, N, 2*C) -> (B, 2, N, C): each page's K, then its V.
         if self.nvfp4_kv:
@@ -923,6 +1055,40 @@ class SdsaAttentionImpl(AttentionImpl):
             layer._k_scale,
             layer._v_scale,
         )
+
+    def _update_resident_cache(
+        self,
+        layer: torch.nn.Module,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Write this step's K/V rows to the resident cache, as the handle's
+        write target tells; the host mirror follows `finish_kv_update`."""
+        assert self.index_group is not None
+        group, cache = self.index_group, self.index_group.cache(0)
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            return  # a profiling run: nothing to write
+        group.prepare_for_batch(0, metadata[layer.layer_name])
+        resident, slots, num_rows = cache.write_target(
+            key.shape[0], slot_mapping.shape[0]
+        )
+        # (B, N, 2*D) rows -> ((B, N, 1, D), (B, N, 1, D)), as the plain cache's.
+        key_cache, value_cache = resident.unsqueeze(2).split(self.head_size, dim=-1)
+        ops.reshape_and_cache_flash(
+            key[:num_rows],
+            value[:num_rows],
+            key_cache,
+            value_cache,
+            slots,
+            self.kv_cache_dtype,
+            layer._k_scale,
+            layer._v_scale,
+        )
+        cache.finish_kv_update()
 
     def forward(
         self,
@@ -1028,8 +1194,24 @@ class SdsaAttentionImpl(AttentionImpl):
         # The decode rows' K/V pages: the same rows of the core's own table.
         decode_table = core_table[indexer.table_rows]
 
+        hisparse = self.index_group is not None
+        # Under HiSparse the core's rows are the resolver's, not the indexer's pages.
+        decode_table = None if hisparse else core_decode_table(attn_metadata, indexer)
+        if hisparse and prefill is not None:
+            # The indexer built the unions in the resident cache's rows (see
+            # SdsaAttention._hisparse_core_pages).
+            assert self.index_group is not None
         block_scales = None
-        if self.nvfp4_kv:
+        if hisparse:
+            # The hot cache's token rows [K | V]; the resolver's row ids index it.
+            assert self.index_group is not None
+            rows = _flat_rows(self.index_group.physical_kv_cache(0))
+            rows = rows.reshape(-1, 1, 1, 2 * self.head_size)
+            if self.fp8_kv:
+                rows = rows.view(torch.float8_e4m3fn)
+            kv_dtype = rows.dtype
+            key_cache, value_cache = rows.split(self.head_size, dim=-1)
+        elif self.nvfp4_kv:
             # (B, 1, N, 2*C) -> (B, 2, N, C): each page's K, then its V, each
             # its values, then their block scales.
             kv_cache = kv_cache.view(len(kv_cache), 2, PAGE, -1)
@@ -1185,6 +1367,20 @@ class SdsaAttentionImpl(AttentionImpl):
         ):
             split = 1
         tokens_per_launch = min(max_tokens, _CORE_MAX_ROWS) // split
+        if hisparse:
+            # One resolution for all the step's decode tokens: the resolver
+            # reads the requests from the first token on.
+            assert self.index_group is not None
+            physical, valid = self.index_group.convert_logical_to_physical_topk(
+                0,
+                self.topk_indices_buffer[:decode_tokens],
+                attn_metadata,
+                block_stride_rows=None,
+                return_valid_counts=True,
+            )
+        assert not (hisparse and self.nvfp4_kv), (
+            "HiSparse does not support NVFP4 KV cache yet"
+        )
         if self.nvfp4_kv and decode_tokens:
             from flashinfer.sdsa.token_sparse import (
                 compact_nvfp4_kv_cache,
@@ -1270,14 +1466,28 @@ class SdsaAttentionImpl(AttentionImpl):
         for start in range(0, decode_tokens_left, tokens_per_launch):
             stop = min(start + tokens_per_launch, decode_tokens_left)
             num_rows = (stop - start) * split
-            token_sparse_kv_indices(
-                self.topk_indices_buffer[start:stop],
-                indexer.token_requests[start:stop],
-                decode_table,
-                block_tables=block_tables,
-                seq_lens=counts,
-                requests_per_token=split,
-            )
+            if hisparse:
+                # K and V lists are the same rows; rows past a token's count
+                # are -1 and the kernel may still load them, so point them at
+                # the token's own first row: valid memory, never another
+                # request's (possibly uninitialized, NaN) hot rows.
+                rows = physical[start:stop]
+                rows = torch.where(rows < 0, rows[:, :1], rows).clamp_min(0)
+                block_tables[:num_rows].view(stop - start, split, 2, top_k).copy_(
+                    rows[:, None, None, :]
+                )
+                counts[:num_rows].view(stop - start, split).copy_(
+                    valid[start:stop, None]
+                )
+            else:
+                token_sparse_kv_indices(
+                    self.topk_indices_buffer[start:stop],
+                    indexer.token_requests[start:stop],
+                    decode_table,
+                    block_tables=block_tables,
+                    seq_lens=counts,
+                    requests_per_token=split,
+                )
             slots = block_tables[:num_rows]
             if self.decode_core == "fa4":
                 slots = slots[:, 0]
@@ -1369,6 +1579,22 @@ class SdsaAttentionImpl(AttentionImpl):
                 first = decode_tokens + round_.first_token
                 bf16_prefill(round_.plan, first, first)
         elif prefill is not None:
+            cache = self.index_group.cache(0) if hisparse else None
+            if cache is not None and not cache.all_context_pages_on_device:
+                # The unions locate the context in pages staged from the host
+                # source (SdsaAttention._hisparse_core_pages). Staged here, after
+                # this step's rows are written to the resident cache, which the
+                # staging reads for the pages it holds.
+                plan = attn_metadata.prefill_staging
+                host_rows = cache.runtime.host_cache.view(
+                    -1, attn_metadata.block_size, cache.runtime.row_width
+                )
+                staged = cache.stage_prefill_rows(
+                    host_rows, plan, attn_metadata.num_decodes
+                ).reshape(-1, 1, 1, 2 * self.head_size)
+                if self.fp8_kv:
+                    staged = staged.view(torch.float8_e4m3fn)
+                key_cache, value_cache = staged.split(self.head_size, dim=-1)
             bf16_prefill(prefill, decode_tokens, 0)
         return output[:num_tokens]
 
