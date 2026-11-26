@@ -26,6 +26,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SdsaAttentionBackend,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
+    SdsaPagesMetadata,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
 from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
@@ -448,6 +449,11 @@ class SdsaAttention(nn.Module):
                 gathered = sp_all_gather(own.view(torch.float32))[:num_decode_rows]
                 self.topk_indices[:num_decode_rows] = gathered.view(torch.int32)
         if prefill is not None:
+            core_table = None  # block-outer, the core's own pages
+            if metadata.block_outer:
+                core = attn_metadata[self.core.layer_name]
+                assert isinstance(core, SdsaPagesMetadata) and core.block_outer
+                core_table = core.block_table
             prefill.run(
                 packed_query[num_decode_rows:],
                 _rows(query_scales, slice(num_decode_rows, None)),
@@ -457,6 +463,7 @@ class SdsaAttention(nn.Module):
                 valid_counts=self.valid_counts,
                 mask=self.mask,
                 topk_workspace=topk_workspace,
+                core_table=core_table,
             )
 
     def _fused_decode(
