@@ -11,6 +11,7 @@ from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 
 pytestmark = pytest.mark.cpu_model
 
@@ -52,17 +53,34 @@ def _tuples(outputs: list[RequestOutput]) -> list[TokensTextLogprobs]:
     ]
 
 
+# float16 runs GDN through the Triton/FLA path instead of the C++ kernels.
+@pytest.fixture(
+    scope="module",
+    params=[
+        "bfloat16",
+        pytest.param(
+            "float16",
+            marks=pytest.mark.skipif(not HAS_TRITON, reason="requires triton-cpu"),
+        ),
+    ],
+)
+def dtype(request) -> str:
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def full_prefill_refs():
+def full_prefill_refs(dtype):
     """Reference (ids, text, logprobs) for PROMPTS and PREFIX_PROMPT, full prefill."""
-    llm = _make_llm(enable_chunked_prefill=False, enable_prefix_caching=False)
+    llm = _make_llm(
+        dtype=dtype, enable_chunked_prefill=False, enable_prefix_caching=False
+    )
     refs = _tuples(llm.generate(PROMPTS, SP))
     prefix_ref = _tuples(llm.generate([PREFIX_PROMPT], SP))[0]
     del llm
     return refs, prefix_ref
 
 
-def test_chunked_prefill_matches_full_prefill(full_prefill_refs):
+def test_chunked_prefill_matches_full_prefill(full_prefill_refs, dtype):
     """Batched multi-chunk prefill must stay close to per-prompt full prefill.
 
     Prompts are scheduled together so the scheduler interleaves prefill chunks
@@ -70,6 +88,7 @@ def test_chunked_prefill_matches_full_prefill(full_prefill_refs):
     """
     refs, _ = full_prefill_refs
     llm = _make_llm(
+        dtype=dtype,
         enable_chunked_prefill=True,
         max_num_batched_tokens=CHUNK_TOKENS,
         enable_prefix_caching=False,
@@ -85,14 +104,14 @@ def test_chunked_prefill_matches_full_prefill(full_prefill_refs):
     )
 
 
-def test_prefix_cache_hit_matches_cold_cache(full_prefill_refs):
+def test_prefix_cache_hit_matches_cold_cache(full_prefill_refs, dtype):
     """A prefix-cache hit must stay close to the cold-cache (reference) output.
 
     The warm run continues prefill from the restored GDN state; the
     num_cached_tokens check guards against a vacuous (no-hit) pass.
     """
     _, ref = full_prefill_refs
-    llm = _make_llm(enable_prefix_caching=True)
+    llm = _make_llm(dtype=dtype, enable_prefix_caching=True)
     llm.generate([PREFIX_PROMPT], SP)  # prime the cache
     warm_out = llm.generate([PREFIX_PROMPT], SP)[0]
     warm = _tuples([warm_out])[0]
