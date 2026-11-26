@@ -621,8 +621,17 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     DEFINES ENABLE_SCALED_MM_SM120=1
   )
 
+  optional_cuda_sources(scaled_mm_c3x_sm110
+    ARCHS 12.8: 10.1a 13.0: 11.0a
+    SRCS
+      "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm110.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm110_fp8.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm110_fp8.cu"
+    DEFINES ENABLE_SCALED_MM_SM110=1
+  )
+
   optional_cuda_sources(scaled_mm_c3x_sm100
-    ARCHS ${SM100_ARCHS}
+    ARCHS 12.8: 10.0a 10.3a 13.0: 10.0f 13.4: 10.7f
     SRCS
       "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm100.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm100_fp8.cu"
