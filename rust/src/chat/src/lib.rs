@@ -477,7 +477,7 @@ impl ChatRequestProcessor {
         Ok(ChatEventStream::new(request.request_id, sampling, events))
     }
 
-    /// Effective reasoning parser name for this model, if parsing is enabled.
+    /// Effective reasoning parser name, if parsing is enabled.
     pub fn reasoning_parser_name(&self) -> Option<&str> {
         self.backend.reasoning_parser_name()
     }
