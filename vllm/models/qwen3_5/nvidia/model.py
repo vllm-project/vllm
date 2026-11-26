@@ -122,6 +122,12 @@ from vllm.model_executor.models.utils import (
     sequence_parallel_chunk,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.cuda.ag_gemm import ag_gemm
+from vllm.models.common.ops.cuda.gemm_rs import gemm_rs
+from vllm.models.common.ops.cuda.sequence_parallel import (
+    init_fused_sp_min_tokens,
+    use_fused_sp,
+)
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -131,15 +137,12 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.flashinfer import has_flashinfer
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
-from .ops.ag_gemm import ag_gemm
 from .ops.fused_norm_quant import (
     FP8_DTYPE,
     NORM_QUANT,
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
-from .ops.gemm_rs import gemm_rs
-from .sequence_parallel import init_fused_sp_min_tokens, use_fused_sp
 
 
 def _norm_quant_spec(
