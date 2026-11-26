@@ -689,6 +689,7 @@ class MixedQmulBatch:
     seq_lens: torch.Tensor
     query_start_loc: torch.Tensor
     max_query_len: int
+    max_seq_len: int
 
 
 @dataclass
@@ -1423,6 +1424,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     common_attn_metadata.seq_lens[:num_reqs],
                     common_attn_metadata.query_start_loc[: num_reqs + 1],
                     common_attn_metadata.max_query_len,
+                    common_attn_metadata.max_seq_len,
                 ),
             )
         route_decode = causal or self.use_dedicated_xqa
@@ -2307,6 +2309,7 @@ class FlashInferImpl(AttentionImpl):
                         batch.query_start_loc,
                         output,
                         max_q_len=batch.max_query_len,
+                        max_kv_len=batch.max_seq_len,
                         num_decodes=attn_metadata.num_decodes,
                         num_decode_tokens=attn_metadata.num_decode_tokens,
                         qk_scale=self.bmm1_scale,

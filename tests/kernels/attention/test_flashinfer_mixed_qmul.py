@@ -183,3 +183,55 @@ def test_staged_mixed_batch_graph():
         ]
         want = vals.repeat_interleave(c.long())[:, None, None].expand_as(out)
         torch.testing.assert_close(out.float(), want, rtol=0.01, atol=0.003)
+
+
+def test_wide_staged_prefill_uses_only_safe_host_bound():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import maybe_staged_prefill
+
+    dev, fp8 = "cuda", torch.float8_e4m3fn
+    q = torch.zeros(4, 8, 128, device=dev, dtype=fp8)
+    k = torch.zeros(2, 1, 64, 128, device=dev, dtype=fp8)
+    v = torch.full((2, 1, 64, 64), 0x22, device=dev, dtype=torch.uint8)
+    v[1].fill_(0x44)
+    sf = torch.ones(2, 1, 64, 8, device=dev, dtype=fp8)
+    table = (
+        torch.arange(2, device=dev, dtype=torch.int32)[:, None]
+        .expand(-1, 4116)
+        .contiguous()
+    )
+    lens = torch.tensor([256000, 256511], device=dev, dtype=torch.int32)
+    ptr = torch.tensor([0, 2, 4], device=dev, dtype=torch.int32)
+    out = torch.full(q.shape, torch.nan, device=dev, dtype=torch.bfloat16)
+    ws = torch.empty(256 << 20, device=dev, dtype=torch.uint8)
+
+    def run(bound):
+        return maybe_staged_prefill(
+            q,
+            k,
+            v,
+            sf,
+            table,
+            lens,
+            ptr,
+            out,
+            max_q_len=2,
+            num_decodes=0,
+            num_decode_tokens=0,
+            max_kv_len=bound,
+            qk_scale=0.1,
+            v_scale=1.0,
+            get_workspace=lambda: ws,
+        )
+
+    assert not run(None) and not run(262144)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out.fill_(torch.nan)
+        assert not run(256511)
+    graph.replay()
+    assert out.isnan().all()
+    assert run(256511)
+    want = torch.tensor([1, 1, 2, 2], device=dev)[:, None, None].expand_as(out)
+    torch.testing.assert_close(out.float(), want.float(), rtol=0.015, atol=0.003)

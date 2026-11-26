@@ -6,9 +6,11 @@ from collections.abc import Callable
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 
 _MAX_STAGING_BYTES = 64 << 20
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -73,6 +75,7 @@ def maybe_staged_prefill(
     qk_scale: float,
     v_scale: float,
     get_workspace: Callable[[], torch.Tensor],
+    max_kv_len: int | None = None,
 ) -> bool:
     """Return False without writing output for unsupported layouts or large batches."""
     nd, nt = num_decodes, num_decode_tokens
@@ -86,9 +89,26 @@ def maybe_staged_prefill(
         or k.stride(2) != d
         or v.stride(2) != d // 2
         or sf.stride(2) != d // 16
-        or (1 + b * w) * h * p * d + 8 * b * w > _MAX_STAGING_BYTES
     ):
         return False
+    page_bytes = h * p * d
+    budget_width = (_MAX_STAGING_BYTES - page_bytes) // (b * (page_bytes + 8))
+    if w > budget_width:
+        # Use the scheduler's host-side upper bound only for uncaptured calls.
+        # A captured plan may replay with longer sequences than its capture input.
+        if (
+            not max_kv_len
+            or max_kv_len > budget_width * p
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        w = min(budget_width, triton.next_power_of_2(triton.cdiv(max_kv_len, p)))
+        logger.info_once(
+            "Staging bounded mixed prefill: rows=%d padded=%d used=%d",
+            b,
+            table.shape[1],
+            w,
+        )
     from flashinfer.attention.mixed_kv import paged_fp8_k_nvfp4_v_fmha
     from flashinfer.prefill import trtllm_batch_context_with_kv_cache
 
@@ -108,7 +128,7 @@ def maybe_staged_prefill(
         )
     # Rebase inside the captured call. No host read of lengths or device offsets.
     qptr = ptr[nd:] - nt if nd else ptr
-    tab, lens = table[nd:], lens[nd:]
+    tab, lens = table[nd:, :w], lens[nd:]
     kvptr = torch.empty(b + 1, device=q.device, dtype=torch.int32)
     kvptr[:1].zero_()
     torch.cumsum(lens, dim=0, dtype=torch.int32, out=kvptr[1:])
