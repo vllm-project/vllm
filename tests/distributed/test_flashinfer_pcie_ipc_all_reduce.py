@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from tests.utils import multi_gpu_test
 from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
 )
-from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.distributed.parallel_state import GroupCoordinator, get_tp_group
+from vllm.platforms import current_platform
+from vllm.v1.worker.gpu_worker import Worker
 
 
 def _uninitialized_comm() -> pcie_ipc.FlashInferPcieIpcAllReduce:
@@ -30,8 +34,10 @@ def _uninitialized_comm() -> pcie_ipc.FlashInferPcieIpcAllReduce:
     return comm
 
 
-def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
+@pytest.fixture
+def pcie_setup(monkeypatch, tmp_path):
     workspace = Mock()
+    workspace.supports.return_value = True
     factory = Mock(return_value=workspace)
     monkeypatch.setattr(
         pcie_ipc,
@@ -41,21 +47,28 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
     monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
 
     comm = _uninitialized_comm()
-    cache = tmp_path / "tp4.json"
-    comm.setup(
+    setup = partial(
+        comm.setup,
         hidden_dim=4096,
         dtype=torch.bfloat16,
         capture_sizes=[32, 8, 16, 32],
-        tune_cache=cache,
+        tune_cache=tmp_path / "tp4.json",
     )
+    return comm, setup, factory
+
+
+def test_setup_uses_exact_graph_capacity(pcie_setup, tmp_path):
+    comm, setup, factory = pcie_setup
+    setup()
 
     factory.assert_called_once_with(
         group=comm.group,
         max_numel=32 * 4096,
         dtype=torch.bfloat16,
         tune_batches=(8, 16, 32),
-        tune_cache=str(cache),
+        tune_cache=str(tmp_path / "tp4.json"),
     )
+    workspace = factory.return_value
     workspace.tune.assert_called_once_with(
         [4096], dtype=torch.bfloat16, tune_group=comm.tune_group
     )
@@ -74,12 +87,11 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
         ((16, 4096), torch.bfloat16, False, False),
     ],
 )
-def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expected):
-    comm = _uninitialized_comm()
-    comm.hidden_dim = 4096
-    comm.dtype = torch.bfloat16
-    comm.workspace = Mock()
-    comm.workspace.supports.return_value = True
+def test_should_use_only_prepared_hidden_shape(
+    shape, dtype, contiguous, expected, pcie_setup
+):
+    comm, setup, _ = pcie_setup
+    setup()
     inp = SimpleNamespace(
         is_cuda=True,
         is_contiguous=lambda: contiguous,
@@ -91,9 +103,11 @@ def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expecte
     assert comm.should_use(inp) is expected
 
 
-def test_capture_rebinds_workspace_even_on_error(monkeypatch):
-    comm = _uninitialized_comm()
-    comm.workspace = Mock()
+def test_capture_rebinds_workspace_even_on_error(monkeypatch, pcie_setup):
+    comm, setup, factory = pcie_setup
+    setup()
+    workspace = factory.return_value
+    workspace.rebind_stream.reset_mock()
     synchronize = Mock()
     monkeypatch.setattr(torch.accelerator, "synchronize", synchronize)
 
@@ -101,7 +115,7 @@ def test_capture_rebinds_workspace_even_on_error(monkeypatch):
         raise RuntimeError("capture failed")
 
     assert synchronize.call_count == 2
-    assert comm.workspace.rebind_stream.call_count == 2
+    assert workspace.rebind_stream.call_count == 2
 
 
 def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(monkeypatch):
@@ -144,3 +158,89 @@ def test_group_destroy_releases_communicator_before_process_groups(monkeypatch):
     coordinator.destroy()
 
     assert events == ["communicator", "process_group", "process_group"]
+
+
+class _PcieIpcProfilingWorker(Worker):
+    def _pcie_input(self) -> torch.Tensor:
+        return torch.empty(
+            (16, self.model_config.get_hidden_size()),
+            dtype=self.model_config.dtype,
+            device=self.device,
+        )
+
+    def determine_available_memory(self) -> int:
+        communicator = get_tp_group().device_communicator
+        assert isinstance(communicator, cuda_communicator.CudaCommunicator)
+        comm = communicator.fi_pcie_ipc_ar_comm
+        # Read the constructor state before profiling sets up the workspace.
+        initial_dispatch = getattr(comm, "_dispatch_enabled", None)
+        available = super().determine_available_memory()
+        assert comm is not None and comm.initialized, (
+            "PCIe IPC workspace must exist before KV cache sizing"
+        )
+        assert initial_dispatch is False, "IPC dispatch must start disabled"
+        assert not comm.should_use(self._pcie_input()), (
+            "IPC dispatch enabled before kernel warmup"
+        )
+        self.profiled_pcie_workspace = comm.workspace
+        from flashinfer.comm.pcie_ipc_ar import get_pcie_ipc_comm_module
+
+        workspace = comm.workspace
+        assert workspace is not None
+        slab_bytes = get_pcie_ipc_comm_module().workspace_size(
+            comm.world_size,
+            workspace.max_numel,
+            workspace.elem_size,
+            workspace.max_blocks,
+        )
+        assert self.total_consumed >= (
+            int(self.model_runner.model_memory_usage) + slab_bytes
+        ), "The IPC slab must be included in the profiled non-KV memory"
+        return available
+
+    def pcie_workspace_was_reused(self) -> bool:
+        communicator = get_tp_group().device_communicator
+        assert isinstance(communicator, cuda_communicator.CudaCommunicator)
+        comm = communicator.fi_pcie_ipc_ar_comm
+        assert comm is not None
+        assert comm.should_use(self._pcie_input()), (
+            "IPC dispatch must be enabled after kernel warmup"
+        )
+        return comm.workspace is self.profiled_pcie_workspace
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="FlashInfer PCIe IPC requires CUDA"
+)
+@pytest.mark.parametrize("extensible", [False, True])
+@multi_gpu_test(num_gpus=2)
+def test_workspace_is_profiled_before_kv_cache_sizing(
+    monkeypatch, vllm_runner, extensible
+):
+    """KV sizing includes the IPC slab and capture reuses that same workspace."""
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "1")
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        dtype="bfloat16",
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        worker_cls=f"{__name__}._PcieIpcProfilingWorker",
+        max_model_len=128,
+        max_num_seqs=4,
+        max_num_batched_tokens=128,
+        gpu_memory_utilization=0.3,
+        enable_extensible_kv_cache=extensible,
+        compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32, 64, 128]},
+    ) as runner:
+        assert runner.llm.collective_rpc("pcie_workspace_was_reused") == [True, True]
+        outputs = runner.llm.generate(
+            ["The capital of France is"],
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True),
+        )
+        assert len(outputs) == 1
+        assert outputs[0].finished
+        assert len(outputs[0].outputs[0].token_ids) == 4
