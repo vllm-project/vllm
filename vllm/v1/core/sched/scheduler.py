@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from math import lcm
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -171,6 +171,20 @@ class RecoveryPlan:
         return self.repair_span[1] - self.repair_span[0]
 
 
+class _ParkedClaim(NamedTuple):
+    """An external KV claim the scheduler stopped waiting for while a
+    transport worker may still be writing it (Scheduler._parked_async_claims).
+
+    The blocks are detached from their request (``pop_blocks_for_free``) and
+    stay out of the block pool until the attempt's own terminal record
+    releases them. They count as used memory meanwhile.
+    """
+
+    blocks: list[KVCacheBlock]
+    # The transfer generation of the attempt that owns the blocks.
+    generation: int | None
+
+
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
     # Inert defaults for partially-constructed instances: unit
@@ -187,6 +201,9 @@ class Scheduler(SchedulerInterface):
     # scan); bare instances never write it -- every mutation is
     # gated on _evidence_state_initialized.
     recovery_plans: dict[str, RecoveryPlan] = {}
+    # Read on the ordinary update path; written only under the evidence
+    # state (bare instances never park a claim).
+    _parked_async_claims: dict[str, _ParkedClaim] = {}
 
     def __init__(
         self,
@@ -337,6 +354,11 @@ class Scheduler(SchedulerInterface):
         # Update steps each deferred async report has remained
         # deferred (liveness bound; reset on each fresh deferral).
         self._req_async_report_deferrals: dict[str, int] = {}
+        # request_id -> the blocks of an async external claim whose attempt the
+        # scheduler stopped waiting for while a transport worker may still be
+        # writing them (see _ParkedClaim). Detached from the request, which
+        # moves on; released by the attempt's own terminal record.
+        self._parked_async_claims: dict[str, _ParkedClaim] = {}
         # Requests whose external transfer evidence failed closed at
         # least once: the connector is not re-consulted
         # for them -- the retry is a local recompute, never an unbounded
@@ -3111,10 +3133,13 @@ class Scheduler(SchedulerInterface):
                     mark_external_untrusted=True,
                 )
                 self._req_transfer_attestations.pop(req_id, None)
-                self._release_failed_async_claim(request)
-                # The attempt can never deliver finished_recving (that is
-                # the shape the bound exists for), so the request cannot
-                # leave WAITING_FOR_REMOTE_KS through the promotion path:
+                # The bound is a deadline, not a release: a slow rank may
+                # still be inside its GET, so the claim is parked (kept out
+                # of the block pool) and its late terminal record releases
+                # it (_settle_parked_async_claim).
+                self._park_async_claim(request)
+                # The request itself cannot leave WAITING_FOR_REMOTE_KVS
+                # through the promotion path:
                 # transition it here exactly as the promotion would, or
                 # the local recompute could never own it -- and clear the
                 # fetch-stage accounting so the inflight-KV-load slot is
@@ -4644,6 +4669,72 @@ class Scheduler(SchedulerInterface):
             self._req_transfer_attestations.pop(req_id, None)
             self._req_pending_async_reports.pop(req_id, None)
 
+    def _park_async_claim(self, request: Request) -> list[KVCacheBlock]:
+        """Detach the external claim of an async load from its request without
+        returning the claim's blocks to the pool: a transport worker may still
+        be writing them. The claim is recorded in _parked_async_claims until
+        the attempt's own terminal record releases it
+        (_settle_parked_async_claim); its blocks count as used memory.
+        Everything else in the request's table -- a local prefix hit, never
+        written by the transport -- is released here. Returns the parked
+        blocks."""
+        req_id = request.request_id
+        blocks = self.kv_cache_manager.pop_blocks_for_free(request)
+        if req_id in self._parked_async_claims:
+            # Already parked: this table is not the claim the transport may
+            # still write (the request was admitted again since).
+            self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+            return self._parked_async_claims[req_id].blocks
+        start = end = None
+        claim = self._req_transfer_claim.get(req_id)
+        extent = self._req_transfer_claim_extent.get(req_id)
+        if claim and extent and len(self.kv_cache_config.kv_cache_groups) == 1:
+            # [start, end) are the claim's blocks: the local hit is a whole
+            # number of blocks and the external tokens follow it.
+            start, end = (
+                (extent - claim) // self.block_size,
+                -(-extent // self.block_size),
+            )
+            if not 0 <= start <= end <= len(blocks):
+                start = end = None
+        if start is None:
+            # No usable identity: retain the whole table. Over-retention
+            # bounded by this one request, never under-retention.
+            start, end = 0, len(blocks)
+        parked = blocks[start:end]
+        released = blocks[:start] + blocks[end:]
+        if released:
+            self.kv_cache_manager.block_pool.free_blocks(reversed(released))
+        if parked:
+            self._parked_async_claims[req_id] = _ParkedClaim(
+                parked, self._req_transfer_generation.get(req_id)
+            )
+            logger.warning(
+                "Parked %d block(s) of req=%s: a transport worker may still be "
+                "writing this claim; they stay out of the block pool until the "
+                "attempt's terminal record arrives",
+                len(parked),
+                req_id,
+            )
+        return parked
+
+    def _settle_parked_async_claim(self, req_id: str) -> bool:
+        """Release the claim parked for `req_id` on its attempt's terminal
+        record. Returns False when no claim of that request is parked, so a
+        duplicate record settles nothing."""
+        parked = self._parked_async_claims.pop(req_id, None)
+        if parked is None:
+            return False
+        # Free in reverse order so that the tail blocks are evicted first.
+        self.kv_cache_manager.block_pool.free_blocks(reversed(parked.blocks))
+        logger.info(
+            "Released %d parked block(s) of req=%s: its transport reached a "
+            "terminal record",
+            len(parked.blocks),
+            req_id,
+        )
+        return True
+
     def _release_failed_async_claim(self, request: Request) -> None:
         """Release an async request whose external claim was failed closed:
         nothing of the claim is trusted, nothing was published, and the
@@ -4794,15 +4885,33 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
+            if self._settle_parked_async_claim(req_id):
+                # The terminal record of an attempt the scheduler stopped
+                # waiting for: it releases the parked claim and nothing else,
+                # whatever became of the request since.
+                continue
+            if req_id not in self.requests:
+                # A record for a request the scheduler no longer knows holds
+                # nothing to settle (its blocks left with it).
+                logger.warning(
+                    "Ignoring finished_recving for unknown request %s", req_id
+                )
+                continue
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
-            else:
-                assert RequestStatus.is_finished(req.status)
+            elif RequestStatus.is_finished(req.status):
                 self._aborted_kv_loads.discard(req_id)
                 self._free_blocks(self.requests[req_id])
+            else:
+                # The request left WAITING_FOR_REMOTE_KVS on an earlier
+                # record: a duplicate settles nothing.
+                logger.warning(
+                    "Ignoring duplicate finished_recving for request %s in status %s",
+                    req_id,
+                    req.status,
+                )
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
             assert req_id in self.requests
