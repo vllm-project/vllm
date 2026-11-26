@@ -352,7 +352,8 @@ class SdsaAttention(nn.Module):
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.indexer_cache.prefix]
         assert isinstance(metadata, SdsaIndexerMetadata)
-        # The indexer cache and the core share one block table and slot mapping.
+        # The indexer cache and the core share one KV cache group. Block-outer,
+        # each has its own pages, so its own block table and kernel-page slots.
         block_table = metadata.block_table
         num_decodes, rows_per_decode = metadata.num_decodes, metadata.decode_rows
         num_decode_rows, prefill = num_decodes * rows_per_decode, metadata.prefill
@@ -362,10 +363,13 @@ class SdsaAttention(nn.Module):
         key_cache, key_scales = indexer_pages(
             self.indexer_cache.kv_cache, self.sdsa_config.indexer_dtype
         )
-        slot_mapping = get_forward_context().slot_mapping
-        assert isinstance(slot_mapping, dict)
         num_keys = metadata.num_actual_tokens
-        slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
+        if metadata.block_outer:
+            slots = metadata.slot_mapping[:num_keys]
+        else:
+            slot_mapping = get_forward_context().slot_mapping
+            assert isinstance(slot_mapping, dict)
+            slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
         query_slots = metadata.query_slots  # the query tokens' rows
         query = query[: len(query_slots)]
         num_query_rows = num_decode_rows
