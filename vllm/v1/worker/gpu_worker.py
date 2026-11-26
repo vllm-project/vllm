@@ -130,7 +130,11 @@ from vllm.v1.worker.extensible_kv_cache import (
     pad_kv_cache_segments,
     registers_kv_cache_memory,
 )
-from vllm.v1.worker.gpu_fault import GpuFault, classify_gpu_fault
+from vllm.v1.worker.gpu_fault import (
+    GpuFault,
+    classify_gpu_fault,
+    get_fault_classifier,
+)
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
     make_iteration_timer,
@@ -548,6 +552,7 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            get_fault_classifier().prepare(self.local_rank)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -1710,6 +1715,8 @@ class Worker(WorkerBase):
         return
 
     def classify_fault(self, exc: BaseException) -> GpuFault | None:
+        if self.worker_sentinel is not None:
+            return self.worker_sentinel.classify_fault(exc)
         return classify_gpu_fault(exc, self.local_rank)
 
     def save_sharded_state(
