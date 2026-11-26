@@ -371,6 +371,8 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             # Monolithic experts route inside apply(), so like the unquantized
             # CPU path they need the router config that only the layer carries.
             self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        if layer.expert_tiers is not None:
+            layer.expert_tiers.finalize(layer, self.moe_kernel)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (

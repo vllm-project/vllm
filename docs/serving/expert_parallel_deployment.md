@@ -326,8 +326,9 @@ after each rearrangement the most-loaded experts of each rank sit in its device
 slots (`tier_hysteresis`), and with `state_path` the placement survives
 restarts. It works on a single GPU too, where the tiers are EPLB's only work.
 
-Supported on XPU with int4 GPTQ/AutoRound experts; other platforms and methods
-keep their experts in device memory and log why.
+Supported on XPU with int4 GPTQ/AutoRound and compressed-tensors pack-quantized
+int4 (symmetric, group) experts; other platforms and methods keep their experts
+in device memory and log why.
 
 ```bash
 vllm serve <int4 GPTQ MoE model> \

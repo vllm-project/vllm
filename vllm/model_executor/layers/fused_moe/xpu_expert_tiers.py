@@ -20,6 +20,7 @@ outputs. Every expert stays routable; results equal the all-resident layer up
 to the order of that sum.
 """
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import regex as re
@@ -38,15 +39,44 @@ logger = init_logger(__name__)
 # The budget is split over every decoder layer, so a model with dense decoder
 # layers spends less than --cpu-offload-gb.
 _LAYER_RE = re.compile(r"(?:^|\.)(?:model|language_model)\.layers\.(\d+)\.")
-_EXPERT_PARAMS = (
-    "w13_qweight",
-    "w13_scales",
-    "w13_qzeros",
-    "w13_bias",
-    "w2_qweight",
-    "w2_scales",
-    "w2_qzeros",
-    "w2_bias",
+
+
+@dataclass(frozen=True)
+class ExpertFormat:
+    """How a quantization method holds int4 group-quantized routed experts
+    between loading and the tiers' repack. After the method's post-load step
+    both formats are the same bytes (`[E, out, in/2]` uint4 pairs with zero
+    point 8, low nibble first; `[E, out, groups]` scales); only the loaded
+    names and axis order differ."""
+
+    name: str
+    weights: tuple[str, str]  # w13, w2: int32, 8 nibbles per word along `in`
+    scales: tuple[str, str]  # w13, w2: one scale per group of `in`
+    # Loaded as `[E, in/8, out]` / `[E, groups, out]` (GPTQ), else as
+    # `[E, out, in/8]` / `[E, out, groups]` (compressed-tensors).
+    k_first: bool
+    # Per-expert tensors the loader writes and the repack drops.
+    extra: tuple[str, ...] = ()
+
+
+GPTQ_INT4 = ExpertFormat(
+    "gptq",
+    ("w13_qweight", "w2_qweight"),
+    ("w13_scales", "w2_scales"),
+    k_first=True,
+    extra=("w13_qzeros", "w2_qzeros", "w13_bias", "w2_bias"),
+)
+CT_PACKED_INT4 = ExpertFormat(
+    "compressed-tensors pack-quantized",
+    ("w13_weight_packed", "w2_weight_packed"),
+    ("w13_weight_scale", "w2_weight_scale"),
+    k_first=False,
+    extra=("w13_weight_shape", "w2_weight_shape", "w13_bias", "w2_bias"),
+)
+_FORMATS = (GPTQ_INT4, CT_PACKED_INT4)
+# Every per-expert parameter that gets a slow-slot twin, in either format.
+_EXPERT_PARAMS = tuple(
+    dict.fromkeys(n for f in _FORMATS for n in (*f.weights, *f.scales, *f.extra))
 )
 # The kernel tensors EPLB moves, in the order of the fast and the slow impl.
 _TIER_FIELDS = (
@@ -57,22 +87,30 @@ _TIER_FIELDS = (
 )
 
 
+def _int4_geometry(quant_method: Any) -> tuple[int, int]:
+    """(group size, values per int32) of a method's int4 experts: GPTQ keeps
+    them on its quant config, compressed-tensors on the method itself."""
+    if hasattr(quant_method, "weight_quant"):
+        return int(quant_method.group_size), int(quant_method.packed_factor)
+    quant_config = quant_method.quant_config
+    return int(quant_config.group_size), int(quant_config.pack_factor)
+
+
 def expert_bytes(
     quant_method: Any,
     hidden_size: int,
     intermediate_size_per_partition: int,
     params_dtype: torch.dtype,
 ) -> int:
-    """One routed expert's packed weights and scales, as
-    `AutoGPTQMoEMethod.create_weights` lays them out (int32-packed qweight,
+    """One routed expert's packed weights and scales, as the GPTQ or the
+    compressed-tensors WNA16 method lays them out (int32-packed weights,
     `params_dtype` scales per group)."""
-    quant_config = quant_method.quant_config
     w13_out = quant_method.moe.w13_num_shards * intermediate_size_per_partition
-    pack = quant_config.pack_factor
+    group_size, pack = _int4_geometry(quant_method)
     groups13 = groups2 = 1
-    if quant_config.group_size != -1:
-        groups13 = hidden_size // quant_config.group_size
-        groups2 = intermediate_size_per_partition // quant_config.group_size
+    if group_size != -1:
+        groups13 = hidden_size // group_size
+        groups2 = intermediate_size_per_partition // group_size
     qweight = (
         hidden_size // pack * w13_out
         + intermediate_size_per_partition // pack * hidden_size
@@ -135,8 +173,11 @@ class _PinnedArena:
 _ARENA = _PinnedArena()
 
 
-def _repack_int4_pinned(qweight: torch.Tensor, device: torch.device) -> torch.Tensor:
-    """GPTQ int32 `[E, in/8, out]` (CPU) -> signed-int4 bytes `[E, out, in/2]`.
+def _repack_int4_pinned(
+    qweight: torch.Tensor, device: torch.device, k_first: bool = True
+) -> torch.Tensor:
+    """int32 `[E, in/8, out]` (GPTQ, `k_first`) or `[E, out, in/8]`
+    (compressed-tensors) on the CPU -> signed-int4 bytes `[E, out, in/2]`.
 
     The layout transform of the method's post-load step plus `implement_zp`,
     run on `device` a few experts at a time into pinned host memory, so device
@@ -144,12 +185,17 @@ def _repack_int4_pinned(qweight: torch.Tensor, device: torch.device) -> torch.Te
     """
     from vllm_xpu_kernels.fused_moe_interface import implement_zp
 
-    e, k8, n = qweight.shape
+    if k_first:
+        e, k8, n = qweight.shape
+    else:
+        e, n, k8 = qweight.shape
     out = _ARENA.empty((e, n, k8 * 4), torch.uint8)
     step = 16
     for i in range(0, e, step):
         chunk = qweight[i : i + step].to(device)
-        packed = chunk.transpose(1, 2).contiguous().view(torch.uint8)
+        if k_first:
+            chunk = chunk.transpose(1, 2)
+        packed = chunk.contiguous().view(torch.uint8)
         out[i : i + chunk.shape[0]].copy_(implement_zp(packed))
     return out
 
@@ -194,9 +240,11 @@ class ExpertTiers(ExpertSlotTiers):
         num_global: int,
         num_local: int,
         num_fast: int,
+        expert_format: ExpertFormat = GPTQ_INT4,
     ):
         assert 0 < num_fast < num_local
         self.layer_name = layer_name
+        self.expert_format = expert_format
         self.local_of = local_of  # physical expert id -> local slot, -1 elsewhere
         self.num_global = num_global
         self.num_local = num_local
@@ -270,13 +318,18 @@ class ExpertTiers(ExpertSlotTiers):
             raise NotImplementedError("--cpu-offload-per-expert does not support LoRA")
         twins, self.twins, self._param_names = self.twins, {}, {}
         device: torch.device = getattr(layer, "w13_weight").device  # noqa: B009
-        for key in ("w13", "w2"):
+        fmt = self.expert_format
+        for key, weight_name, scales_name in zip(
+            ("w13", "w2"), fmt.weights, fmt.scales
+        ):
             self.slow[key] = _repack_int4_pinned(
-                twins.pop(f"{key}_qweight").data, device
+                twins.pop(weight_name).data, device, fmt.k_first
             )
-            scales = twins.pop(f"{key}_scales").data.transpose(1, 2).contiguous()
+            scales = twins.pop(scales_name).data
+            if fmt.k_first:
+                scales = scales.transpose(1, 2)
             self.slow[f"{key}_scales"] = _pin(
-                scales.to(getattr(layer, f"{key}_scales").dtype)
+                scales.contiguous().to(getattr(layer, scales_name).dtype)
             )
         del twins  # qzeros: symmetric int4 has none on XPU
         for key, tensor in self.slow.items():
@@ -377,6 +430,49 @@ def remap_unrouted(
     return torch.where(topk_ids < 0, topk_ids.new_full((), sentinel), topk_ids)
 
 
+def tier_expert_format(quant_method: Any) -> tuple[ExpertFormat | None, str]:
+    """(the format, "") when the tiers can hold this method's experts, else
+    (None, why not): symmetric GPTQ/AutoRound int4 without act-order, or
+    compressed-tensors pack-quantized int4 on the XPU backend (symmetric,
+    group strategy, no expert bias, no w13 interleave)."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import WNA16MoEBackend
+    from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQMoEMethod
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16 import (  # noqa: E501
+        CompressedTensorsWNA16MoEMethod,
+    )
+
+    if isinstance(quant_method, AutoGPTQMoEMethod):
+        config = quant_method.quant_config
+        if config.weight_bits != 4:
+            return None, f"{config.weight_bits}-bit weights"
+        # The repack keeps no zero points and the slow tier has no g_idx.
+        if not config.is_sym:
+            return None, "asymmetric weights (zero points)"
+        if config.desc_act:
+            return None, "act-order (desc_act)"
+        return GPTQ_INT4, ""
+    if not isinstance(quant_method, CompressedTensorsWNA16MoEMethod):
+        return None, ""
+    why = None
+    if quant_method.num_bits != 4:
+        why = f"{quant_method.num_bits}-bit weights"
+    elif not quant_method.symmetric:
+        why = "asymmetric weights (zero points)"
+    elif quant_method.strategy != "group" or int(quant_method.group_size) <= 0:
+        why = f"strategy {quant_method.strategy}, not group"
+    elif quant_method.wna16_backend != WNA16MoEBackend.XPU:
+        why = f"backend {quant_method.wna16_backend}, not XPU"
+    elif getattr(quant_method.moe, "has_bias", False):
+        why = "experts with a bias"
+    elif quant_method.moe.activation == MoEActivation.SWIGLUOAI:
+        # The post-load step interleaves w13's rows; the slow twins are not.
+        why = "an interleaved w13 (swigluoai)"
+    if why is not None:
+        return None, why
+    return CT_PACKED_INT4, ""
+
+
 def maybe_tier(
     layer_name: str,
     moe_config: Any,
@@ -386,25 +482,13 @@ def maybe_tier(
     config: "OffloadConfig",
 ) -> ExpertTiers | None:
     """XPU tiers for this layer, or None where they don't apply."""
-    from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQMoEMethod
-
-    why = None
-    if not isinstance(quant_method, AutoGPTQMoEMethod):
-        why = ""
-    elif quant_method.quant_config.weight_bits != 4:
-        why = f"{quant_method.quant_config.weight_bits}-bit weights"
-    elif not quant_method.quant_config.is_sym:
-        # The repack keeps no zero points.
-        why = "asymmetric weights (zero points)"
-    elif quant_method.quant_config.desc_act:
-        # The slow tier has no g_idx.
-        why = "act-order (desc_act)"
-    if why is not None:
+    expert_format, refusal = tier_expert_format(quant_method)
+    if expert_format is None:
         logger.warning_once(
-            "--cpu-offload-per-expert supports symmetric int4 GPTQ experts "
-            "without act-order only; %s experts stay in VRAM%s",
+            "--cpu-offload-per-expert supports int4 GPTQ and compressed-tensors "
+            "pack-quantized int4 experts only; %s experts stay in VRAM%s",
             type(quant_method).__name__,
-            f" ({why})" if why else "",
+            f" ({refusal})" if refusal else "",
         )
         return None
     if _LAYER_RE.search(layer_name) is None:
@@ -442,5 +526,10 @@ def maybe_tier(
         num_layers,
     )
     return ExpertTiers(
-        layer_name, local_of, num_global, num_local, num_local - num_slow
+        layer_name,
+        local_of,
+        num_global,
+        num_local,
+        num_local - num_slow,
+        expert_format,
     )

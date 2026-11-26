@@ -464,3 +464,71 @@ def test_split_layer_matches_the_resident_layer():
     assert err < 1e-2, err
     tiered = tiers.eplb_weights()
     assert tiered[0].parts[1].data_ptr() == host["w13"].data_ptr()
+
+
+def _ct(bits=4, symmetric=True, strategy="group", backend=None, activation=None):
+    """A compressed-tensors WNA16 MoE method with only the fields the gate and
+    the budget read."""
+    from fractions import Fraction
+
+    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+        WNA16MoEBackend,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16 import (  # noqa: E501
+        CompressedTensorsWNA16MoEMethod,
+    )
+
+    method = object.__new__(CompressedTensorsWNA16MoEMethod)
+    method.weight_quant = SimpleNamespace()
+    method.num_bits, method.symmetric, method.strategy = bits, symmetric, strategy
+    method.group_size, method.packed_factor = GROUP, Fraction(32, bits)
+    method.wna16_backend = backend or WNA16MoEBackend.XPU
+    method.moe = SimpleNamespace(
+        w13_num_shards=2,
+        has_bias=False,
+        activation=activation or MoEActivation.SILU,
+    )
+    return method
+
+
+def test_compressed_tensors_int4_enters_the_tiers_where_its_layout_allows():
+    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+        WNA16MoEBackend,
+    )
+
+    assert xt.tier_expert_format(_GPTQ()) == (xt.GPTQ_INT4, "")
+    assert xt.tier_expert_format(_ct()) == (xt.CT_PACKED_INT4, "")
+    refused = [
+        _ct(bits=8),
+        _ct(symmetric=False),
+        _ct(strategy="channel"),
+        _ct(backend=WNA16MoEBackend.TRITON),
+        _ct(activation=MoEActivation.SWIGLUOAI),
+    ]
+    for method in refused:
+        fmt, why = xt.tier_expert_format(method)
+        assert fmt is None and why
+    assert xt.tier_expert_format(OtherMoEMethod()) == (None, "")
+
+
+def test_compressed_tensors_budget_is_the_gptq_budget():
+    """The same int4 group geometry costs the same bytes N-first or K-first."""
+    assert xt.expert_bytes(_ct(), **_params()) == xt.expert_bytes(_GPTQ(), **_params())
+
+
+def test_compressed_tensors_slow_slots_load_into_twins(xpu):
+    tiers = _tier(xpu, _config())
+    tiers.expert_format = xt.CT_PACKED_INT4
+    layer = torch.nn.Module()
+    for name in ("w13_weight_packed", "w13_weight_scale", "w13_weight_shape"):
+        layer.register_parameter(
+            name, torch.nn.Parameter(torch.zeros(tiers.num_fast, 4, 2), False)
+        )
+    tiers.attach(layer)
+    assert set(tiers.twins) == {
+        "w13_weight_packed",
+        "w13_weight_scale",
+        "w13_weight_shape",
+    }
+    param, row = tiers.route(layer.w13_weight_packed, 4)
+    assert param is tiers.twins["w13_weight_packed"] and row == 1
