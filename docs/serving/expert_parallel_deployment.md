@@ -316,6 +316,26 @@ For DeepSeekV3, this is approximately `2.4 GB` for one redundant expert per EP r
 
 The `symm_mem` communicator requires all EP ranks in one NVLink domain (MNNVL across nodes). It allocates its one-layer receive buffer in symmetric memory instead of regular memory, and senders write into it directly, so it uses no more memory than the other backends.
 
+### Expert slot tiers (per-expert CPU offload)
+
+With `--cpu-offload-per-expert`, `--cpu-offload-gb` is spent on routed expert
+slots instead of whole parameters in module order: every MoE decoder layer
+keeps the same number of its local slots in pinned host memory, read by the
+kernels through UVA, and the rest in device memory. EPLB places the experts:
+after each rearrangement the most-loaded experts of each rank sit in its device
+slots (`tier_hysteresis`), and with `state_path` the placement survives
+restarts. It works on a single GPU too, where the tiers are EPLB's only work.
+
+Supported on XPU with int4 GPTQ/AutoRound experts; other platforms and methods
+keep their experts in device memory and log why.
+
+```bash
+vllm serve <int4 GPTQ MoE model> \
+  --enable-expert-parallel --enable-eplb \
+  --cpu-offload-gb 18 --cpu-offload-per-expert \
+  --eplb-config '{"state_path": "eplb-loads.json"}'
+```
+
 ### Example Command
 
 Single node deployment with EPLB enabled:
