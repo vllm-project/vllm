@@ -130,8 +130,9 @@ class FSOffloadingManager(OffloadingManager):
             self._fs_lookup.mark_present(keys)
 
     @override
-    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         self._fs_lookup.flush()
+        return False
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
