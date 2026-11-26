@@ -105,7 +105,7 @@ class BaseOffloader(ABC):
 
     def invalidate_staged(self) -> None:  # noqa: B027
         """Weights returned by `maybe_stage` were changed in place: copies
-        made ahead of time must be made again."""
+        made ahead of time (prefetch) must be made again."""
         pass
 
     def sync_prev_onload(self) -> None:  # noqa: B027
@@ -205,6 +205,7 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
             cpu_offload_max_bytes=int(max_gb * 1024**3),
             cpu_offload_params=uva.cpu_offload_params,
             stage_min_tokens=uva.cpu_offload_stage_min_tokens,
+            stage_prefetch=uva.cpu_offload_stage_prefetch,
         )
     else:
         return NoopOffloader()
