@@ -24,7 +24,7 @@ import importlib
 import inspect
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from typing import Any
 
 import vllm.envs as envs
@@ -37,7 +37,7 @@ _compile_state = threading.local()
 
 
 @contextlib.contextmanager
-def _bypass_compile_cache() -> Iterator[None]:
+def _bypass_compile_cache() -> Generator[None]:
     previous = getattr(_compile_state, "bypass", False)
     _compile_state.bypass = True
     try:

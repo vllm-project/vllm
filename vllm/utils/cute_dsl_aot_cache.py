@@ -20,7 +20,8 @@ binary depend on:
   CuTe DSL, FlashInfer, QuACK and TVM FFI distribution versions;
 - every `CUTE_*`, `CUTLASS_*`, `FLASHINFER_*`, `MEGA_*`, `NVIDIA_TF32*`,
   `FA_*`, `FLASH_ATTENTION_*` and `QUACK_*` variable except the cache and
-  dump locations in `_LOCATION_ENVS`;
+  dump locations in `_LOCATION_ENVS`, plus the named vLLM variables that
+  select kernels while tracing;
 - the compile options, the callable (function, closure, defaults and, for
   methods and kernel objects, the instance state; every function, class and
   enum by its full module name, and for code outside the hashed packages, the
@@ -131,6 +132,12 @@ _KEY_ENV_PREFIXES = (
     "FA_",
     "FLASH_ATTENTION_",
     "QUACK_",
+)
+_KEY_VLLM_ENVS = frozenset(
+    {
+        "VLLM_BATCH_INVARIANT",
+        "VLLM_KIMI_K3_LOW_LATENCY_DECODE",
+    }
 )
 # Where CuTe DSL, FA4 and QuACK keep their file caches and dumps (declared not
 # to affect compilation) and where CuTe DSL finds its runtime libraries (hashed
@@ -342,7 +349,8 @@ def _env_identity(environ: Mapping[str, str]) -> str:
     env = sorted(
         (k, v)
         for k, v in environ.items()
-        if k.startswith(_KEY_ENV_PREFIXES) and k not in _LOCATION_ENVS
+        if (k.startswith(_KEY_ENV_PREFIXES) or k in _KEY_VLLM_ENVS)
+        and k not in _LOCATION_ENVS
     )
     return hashlib.sha256(repr(env).encode()).hexdigest()
 
@@ -974,7 +982,8 @@ class _LoadedKernel:
     ) -> None:
         self._name = name
         self._fn = fn
-        self._module = module
+        # Keep the loaded library alive while its function can be called.
+        self._module = module  # unref: ignore[unused-attribute]
         self._compile_fn = compile_fn
         self._compiled: Any = None
         self._lock = threading.Lock()
@@ -1101,6 +1110,12 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
 
         start = time.perf_counter()
         try:
+            # Both KDA compilers check the concrete TVM-FFI type on return.
+            if getattr(func, "__module__", None) in (
+                "flashinfer.kda_kernels.sm120_prefill.decomp",
+                "flashinfer.kda_kernels.sm120_prefill.fused",
+            ):
+                raise _Uncacheable("SM120 KDA requires the concrete TVM-FFI callable")
             key = _cache_key(self, func, args, kwargs)
         except Exception as e:
             reason = str(e) if isinstance(e, _Uncacheable) else repr(e)
