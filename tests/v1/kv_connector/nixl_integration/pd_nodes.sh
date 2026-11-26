@@ -26,9 +26,8 @@ nixl_extra_config() {
   if [[ -z "$NIXL_BACKENDS" ]]; then
     return 0
   fi
-  local backends
-  backends=$(sed 's/[^,][^,]*/"&"/g' <<< "$NIXL_BACKENDS")
-  printf ',"kv_connector_extra_config":{"backends":[%s]}' "$backends"
+  printf ',"kv_connector_extra_config":{"backends":["%s"]}' \
+    "${NIXL_BACKENDS//,/\",\"}"
 }
 
 # Prints the address of a node, as zmq binds an IP and not a host name.
