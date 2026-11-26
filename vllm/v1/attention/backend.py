@@ -70,6 +70,12 @@ class AttentionBackend(ABC):
     # Can forward() run with key/value omitted after a fused op wrote the cache?
     supports_kv_cache_update_bypass: bool = False
 
+    writes_kernel_block_slots: ClassVar[bool] = False
+    """Whether the layers write even a token (uncompressed) KV cache at slots
+    of the kernel blocks their metadata's block table addresses, rather than
+    at the slot mapping's manager-block slots. A packed group can then split
+    their cache into kernel blocks."""
+
     @staticmethod
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,

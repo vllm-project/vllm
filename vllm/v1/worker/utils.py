@@ -403,10 +403,15 @@ class AttentionGroup:
             // (spec.num_states * row_bytes)
         )
         # Token and pooled caches are written through manager-block slot
-        # mappings unless self-addressed, so only those and compressed caches
-        # (written from their block table) can be mapped.
+        # mappings unless self-addressed or their backend writes kernel-block
+        # slots, so only those and compressed caches (written from their block
+        # table) can be mapped.
         if (
-            (spec.tokens_per_state <= 1 and spec.uses_slot_mapping)
+            (
+                spec.tokens_per_state <= 1
+                and spec.uses_slot_mapping
+                and not self.backend.writes_kernel_block_slots
+            )
             or kv_cache.shape[1] != 1
             or kv_cache.stride(0) % page_stride
         ):
