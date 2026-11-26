@@ -979,7 +979,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 dtype=k_c_normed.dtype,
             )
             self.impl.reserve_workspace()
-            if self.use_shardq:
+            if self.use_shardq and not getattr(self.indexer, "shardq_peer_bytes", None):
                 scheduler_config = get_current_vllm_config().scheduler_config
                 fp8_query = (
                     is_quantized_kv_cache(self.kv_cache_dtype)
@@ -998,8 +998,23 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         get_tp_group().world_size * self.num_heads
                     ),
                 )
-                if self.impl.dcp_world_size > 1:
-                    self._reserve_dcp_shardq_workspace(k_c_normed.device)
+            if self.use_shardq and self.impl.dcp_world_size > 1:
+                # The ROCm IPC heap includes Q and output, so only account for
+                # those bytes here; other backends reserve exchanges above.
+                self._reserve_dcp_shardq_workspace(k_c_normed.device)
+                if getattr(self.impl, "shardq_fp8_q", False):
+                    # The IPC heap holds received Q. Quantization also needs
+                    # a transient send tensor while the original BF16 Q is
+                    # live; count it in profile rather than giving it to KV.
+                    _shardq_fp8_send = torch.empty(
+                        (
+                            q.shape[0],
+                            self.num_heads,
+                            self.kv_lora_rank + self.qk_rope_head_dim,
+                        ),
+                        dtype=torch.float8_e4m3fn,
+                        device=q.device,
+                    )
 
             # The zero fill is required when used with DP + EP
             # to ensure all ranks within a DP group compute the
@@ -1249,7 +1264,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     )
                 nd = attn_metadata.num_decode_tokens
                 prefill_out = self.impl.sparse_dcp_prefill_kvgather(  # type: ignore[attr-defined]
-                    mqa_q[nd:num_mqa_tokens], kv_cache, attn_metadata, nd
+                    mqa_q[nd:num_mqa_tokens], kv_cache, attn_metadata, nd, layer=self
                 )
                 self._v_up_proj(prefill_out, out=output[nd:num_mqa_tokens])
                 kvgather_rows = num_mqa_tokens - nd

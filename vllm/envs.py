@@ -141,6 +141,10 @@ if TYPE_CHECKING:
     VLLM_DCP_A2A_USE_PYNCCL: bool = False
     VLLM_ROCM_DCP_A2A_CHUNK_ROWS: int = 0
     VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES: int = 0
+    VLLM_ROCM_DCP_FORCE_KVGATHER: bool = False
+    VLLM_ROCM_DCP_SHARDQ: bool = False
+    VLLM_ROCM_MLA_FP8_KV: bool = False
+    VLLM_ROCM_DCP_SHARDQ_FP8_Q: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_DCP_AITER_ALLGATHER: bool = False
@@ -1356,6 +1360,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the gathered buffer stays near this many bytes (0 = all requests at once).
     "VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES": lambda: int(
         os.getenv("VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES", "0")
+    ),
+    # Diagnostic override for sparse-MLA DCP prefill. Keep the 4-GiB safety
+    # bound, but select KV gather even when its byte-cost heuristic loses to
+    # query gather + output/LSE combine. This isolates the latter's peak
+    # memory and is not a production performance default.
+    "VLLM_ROCM_DCP_FORCE_KVGATHER": lambda: bool(
+        int(os.getenv("VLLM_ROCM_DCP_FORCE_KVGATHER", "0"))
+    ),
+    "VLLM_ROCM_DCP_SHARDQ": lambda: bool(int(os.getenv("VLLM_ROCM_DCP_SHARDQ", "0"))),
+    # Standard per-tensor E4M3 Q/KV, independently selectable from ShardQ.
+    "VLLM_ROCM_MLA_FP8_KV": lambda: bool(int(os.getenv("VLLM_ROCM_MLA_FP8_KV", "0"))),
+    # Static per-tensor E4M3 Q for the 576B ShardQ MLA path, including decode.
+    # Must be enabled with ShardQ; OFF retains its existing precision.
+    "VLLM_ROCM_DCP_SHARDQ_FP8_Q": lambda: bool(
+        int(os.getenv("VLLM_ROCM_DCP_SHARDQ_FP8_Q", "1"))
     ),
     # Use AITER's CustomAllreduce as the custom-allreduce backend inside vLLM's
     # CudaCommunicator on ROCm. Also enables AITER AG/RS for DP communication.
