@@ -316,8 +316,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         config = get_current_vllm_config_or_none()
         return config is not None and bool(config.parallel_config.mori_ep_v2)
 
-    def _log_all_reduce_backend_selection(self) -> None:
-        """Log the all-reduce backends that are active for this group.
+    def active_all_reduce_backends(self) -> list[str]:
+        """Return the all-reduce backends that are active for this group.
 
         The dispatch chain in `all_reduce` tries backends in this order and
         falls through to the next one if the current backend rejects the
@@ -326,16 +326,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         chosen at dispatch time for this group; the actual per-call choice
         depends on the input tensor.
         """
-        all_potential_ar_backends = [
-            "FLASHINFER_PCIE_IPC",
-            "FLASHINFER",
-            "NCCL_SYMM_MEM",
-            "QUICK_REDUCE",
-            "AITER_CUSTOM",
-            "CUSTOM",
-            "SYMM_MEM",
-            "PYNCCL",
-        ]
         enabled_ar_backends: list[str] = []
         if (
             self.fi_pcie_ipc_ar_comm is not None
@@ -383,6 +373,20 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
 
+        return enabled_ar_backends
+
+    def _log_all_reduce_backend_selection(self) -> None:
+        enabled_ar_backends = self.active_all_reduce_backends()
+        all_potential_ar_backends = [
+            "FLASHINFER_PCIE_IPC",
+            "FLASHINFER",
+            "NCCL_SYMM_MEM",
+            "QUICK_REDUCE",
+            "AITER_CUSTOM",
+            "CUSTOM",
+            "SYMM_MEM",
+            "PYNCCL",
+        ]
         logger.info_once(
             "Using %s all-reduce backends (in dispatch order) for group "
             "'%s' out of potential backends: %s.",
