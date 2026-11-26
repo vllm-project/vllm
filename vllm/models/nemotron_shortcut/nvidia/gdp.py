@@ -578,8 +578,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         # The GDP op splits the graph and `gate` crosses it into the next piece; a
         # copy gives it the stride that piece was compiled for, since inductor may
-        # pad the projection's rows when their width is not a multiple of 8.
-        gate = gate.clone()
+        # pad the projection's rows when their width is not a multiple of 8. A
+        # replay layer's rows always are (772 values per head, an even number of
+        # heads), so its norm reads the gate from the projection itself.
+        if not self.use_gdp_replayssm:
+            gate = gate.clone()
         if self.use_gdp_replayssm:
             # The replay op reads the decay logits from the projection itself.
             if self.g_clamp_value is not None:
