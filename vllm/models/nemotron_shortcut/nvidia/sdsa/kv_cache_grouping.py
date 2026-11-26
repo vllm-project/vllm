@@ -32,6 +32,13 @@ class SdsaKVCacheGrouping(SupportsKVCacheGrouping):
     ) -> list[KVCacheGroup]:
         from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        if layout.is_block_outermost:
+            # A block-outer row packs a group's pages side by side, so the
+            # indexers group with their cores by default and size the row with
+            # them.
+            return get_kv_cache_groups(vllm_config, layer_configs)
+
         others = {
             name: config
             for name, config in layer_configs.items()
