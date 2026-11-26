@@ -9,6 +9,7 @@ comparison silently passes), the pre-write ownership fence, abort
 containment, and the live-getenv sync-profile gate.
 """
 
+from contextlib import contextmanager
 from dataclasses import replace as dataclasses_replace
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +25,16 @@ from tests.v1.core.test_scheduler_repair_budget import (
     make_scheduler,
 )
 from tests.v1.kv_connector.unit.utils import create_request, create_vllm_config
+from vllm.compilation.decorators import support_torch_compile
+from vllm.compilation.wrapper import remove_bytecode_hooks
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    CUDAGraphMode,
+    DeviceConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -659,29 +670,34 @@ def test_repair_capability_verdict_is_structured_and_stable():
     assert no_cache["reason_code"] == "no_self_attn_cache_path"
 
 
+class _SharedAttn(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attn = SimpleNamespace(
+            kv_sharing_target_layer_name="model.layers.0.self_attn.attn"
+        )
+
+
+class _SharedKVLayer(_CanaryLayerWithCachePath):
+    def __init__(self):
+        super().__init__()
+        self.self_attn = _SharedAttn()
+
+
+class _SharedKVInner(_PlainInner):
+    """A replay-faithful shape whose layers share one physical KV cache."""
+
+    def __init__(self):
+        super().__init__()
+        self.layers = torch.nn.ModuleList([_SharedKVLayer()])
+
+
 def test_repair_capability_refuses_kv_sharing_layers():
     """A replay-faithful shape whose layers share one physical KV cache
     (Gemma4 YOCO cross-decoder, eagle sharing) is canary-compatible but
     outside the executor's one-cache-per-layer write-set geometry: the
     capability verdict must refuse it before any KV write."""
     from vllm.v1.worker.gpu.repair_executor import repair_capability
-
-    class _SharedAttn(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.attn = SimpleNamespace(
-                kv_sharing_target_layer_name="model.layers.0.self_attn.attn"
-            )
-
-    class _SharedKVLayer(_CanaryLayerWithCachePath):
-        def __init__(self):
-            super().__init__()
-            self.self_attn = _SharedAttn()
-
-    class _SharedKVInner(_PlainInner):
-        def __init__(self):
-            super().__init__()
-            self.layers = torch.nn.ModuleList([_SharedKVLayer()])
 
     verdict = repair_capability(SimpleNamespace(model=_SharedKVInner()))
     assert verdict["compatible"] is False
@@ -700,17 +716,137 @@ def test_repair_capability_accepts_inert_none_mistral_shape():
     assert verdict["reason_code"] == "ok"
 
 
+class _BrokenInner(_PlainInner):
+    """A forward that cannot be driven to layer 0 (signature drift, required
+    extras)."""
+
+    def forward(self, input_ids, positions, intermediate_tensors=None):
+        raise ValueError("boom before layer 0")
+
+
 def test_replay_canary_refuses_unprobeable_forward():
     """A model whose forward cannot be driven to layer 0 (signature
     drift, required extras) is unverifiable: refuse rather than assume."""
     from vllm.v1.worker.gpu.repair_executor import verify_replay_compatibility
 
-    class _BrokenInner(_PlainInner):
-        def forward(self, input_ids, positions, intermediate_tensors=None):
-            raise ValueError("boom before layer 0")
-
     with pytest.raises(RuntimeError, match="cannot verify"):
         verify_replay_compatibility(SimpleNamespace(model=_BrokenInner()))
+
+
+# ---- Replay canary vs the compilation wrapper (support_torch_compile) ----
+
+
+class _CanaryModel(torch.nn.Module):
+    """The layout the model runner hands to the executor: the causal-LM
+    wrapper owning the backbone as model."""
+
+    def __init__(self, inner):
+        super().__init__()
+        self.model = inner
+
+
+@contextmanager
+def _compiled_model(
+    inner_cls,
+    *args,
+    mode=CompilationMode.VLLM_COMPILE,
+    cudagraph_mode=CUDAGraphMode.NONE,
+):
+    """A canary inner model built the way the model runner builds one under
+    a compiling config: decorated with support_torch_compile (on a fresh
+    subclass, since the decorator rewrites the class) and constructed inside
+    the config context the wrapper reads its mode from."""
+    compiled_cls = type("CompiledInner", (inner_cls,), {})
+    support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": -1})(
+        compiled_cls
+    )
+    config = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        compilation_config=CompilationConfig(
+            mode=mode, backend="eager", cudagraph_mode=cudagraph_mode
+        ),
+    )
+    with set_current_vllm_config(config):
+        model = _CanaryModel(compiled_cls(*args))
+    # These tests are about the compiling wrapper: fail, do not pass
+    # vacuously, if a config default turned compilation off.
+    assert model.model.do_not_compile is False
+    try:
+        yield model
+    finally:
+        # The wrapper registers a global Dynamo bytecode hook per instance.
+        remove_bytecode_hooks(model)
+
+
+@pytest.mark.parametrize("cudagraph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_replay_canary_accepts_compiled_model(cudagraph_mode):
+    """Regression: with support_torch_compile the inner model's __call__ is
+    the compilation wrapper's, whose first call traces the forward with
+    Dynamo. Dynamo wraps the probe's abort as Unsupported, so the verdict
+    was 'probe_failed' ('cannot verify this model's forward') for every
+    compiled model whatever the graph mode -- although the repair replays
+    the native layers eagerly and only needs the shape of the Python
+    forward. The compiled model must be accepted like the eager one."""
+    from vllm.v1.worker.gpu.repair_executor import repair_capability
+
+    with _compiled_model(
+        _PlainInnerWithCachePath, cudagraph_mode=cudagraph_mode
+    ) as model:
+        verdict = repair_capability(model)
+
+    assert verdict["compatible"] is True
+    assert verdict["reason_code"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "inner_cls, reason_code",
+    [
+        (_PlainInner, "no_self_attn_cache_path"),
+        (_ScalingStyleInner, "post_embed_transform"),
+        (_ValuedKwargInner, "layer_signature"),
+        (_NonNoneDefaultKwargInner, "layer_signature"),
+        (_BrokenInner, "probe_failed"),
+        (_SharedKVInner, "kv_sharing_unsupported"),
+    ],
+)
+def test_replay_canary_keeps_refusing_unsupported_models_when_compiled(
+    inner_cls, reason_code
+):
+    """Accepting the compiled wrapper must not relax any refusal: every
+    family the verdict rejects for an eager model is rejected with the same
+    reason code when the forward is compiled."""
+    from vllm.v1.worker.gpu.repair_executor import repair_capability
+
+    with _compiled_model(inner_cls) as model:
+        verdict = repair_capability(model)
+
+    assert verdict["compatible"] is False
+    assert verdict["reason_code"] == reason_code
+
+
+def test_replay_canary_leaves_the_compiled_first_call_to_the_model():
+    """The probe must not spend the compilation wrapper's first call: the
+    model is still uncompiled after the verdict, and its first real call is
+    the one that compiles (DYNAMO_TRACE_ONCE with the stock eager torch
+    backend is the mode whose first call can compile on CPU)."""
+    from vllm.v1.worker.gpu.repair_executor import repair_capability
+
+    with _compiled_model(
+        _PlainInnerWithCachePath, mode=CompilationMode.DYNAMO_TRACE_ONCE
+    ) as model:
+        assert repair_capability(model)["compatible"] is True
+        assert model.model.compiled is False
+
+        ids = torch.zeros(4, dtype=torch.long)
+        positions = torch.arange(4)
+        with torch.no_grad():
+            expected = model.model.forward(input_ids=ids, positions=positions)
+            output = model.model(
+                input_ids=ids, positions=positions, intermediate_tensors=None
+            )
+
+        assert model.model.compiled is True
+        assert torch.equal(output, expected)
 
 
 # ---- The shared decoder-stack resolver (model-zoo container names) ----
