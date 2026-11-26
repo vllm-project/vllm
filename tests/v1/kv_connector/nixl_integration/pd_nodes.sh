@@ -69,6 +69,11 @@ pd_server_cmd() {
     return
   fi
   ip=$(pd_host "$role")
+  # The role's node is this one: start it here, still on the node's address.
+  if hostname -I | tr ' ' '\n' | grep -qxF "$ip"; then
+    echo "VLLM_NIXL_SIDE_CHANNEL_HOST=$ip $cmd --host $ip"
+    return
+  fi
   local remote="cd $(printf %q "$PWD")"
   if [[ -n "$PD_REMOTE_SETUP" ]]; then
     remote+=" && $PD_REMOTE_SETUP"
@@ -94,6 +99,10 @@ pd_start_server() {
 pd_stop_remote_servers() {
   local node
   for node in $(printf '%s\n' "$PREFILL_NODE" "$DECODE_NODE" | sort -u); do
+    # The scripts' own cleanup stops the servers on this node.
+    if hostname -I | tr ' ' '\n' | grep -qxF "$(_pd_node_ip "$node")"; then
+      continue
+    fi
     # The [v] keeps pkill from matching this command's own shell.
     ssh -n -o BatchMode=yes "$node" '
       pkill -TERM -f "[v]llm serve"
