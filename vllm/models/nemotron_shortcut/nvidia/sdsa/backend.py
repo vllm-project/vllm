@@ -60,6 +60,13 @@ logger = init_logger(__name__)
 
 SDSA_CORE_HEAD_SIZE = 256
 
+# Block-outer first: a block row then packs every layer's pages with the GDP
+# states, so no layer's page is padded to a GDP state. The SDSA kernels address
+# 64-key pages through block tables with any page stride, so a block's pages
+# need not sit next to each other, and the layers write at kernel-page slots
+# (`writes_kernel_block_slots`), so vLLM can split a packed block into them.
+SDSA_KV_CACHE_LAYOUTS = (KVCacheLayout.BLHNC, KVCacheLayout.LBHNC)
+
 
 @triton.jit
 def _kernel_page_slots_kernel(
@@ -197,6 +204,10 @@ class SdsaIndexerBackend(AttentionBackend):
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         return False
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return SDSA_KV_CACHE_LAYOUTS
 
 
 @dataclass
@@ -498,10 +509,24 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # The core reads each layer's pages as one pool of token rows, so the
-        # layer stays outermost and its pages dense. NVFP4 separates the K and
-        # V head slots and swizzles its block scales per head (HND).
+        return SDSA_KV_CACHE_LAYOUTS
+
+
+class SdsaLayerCompactAttentionBackend(SdsaAttentionBackend):
+    """The core where block-outer does not apply (block_outer_kv_supported):
+    the layout is resolved by the backends' declarations, which cannot read
+    the config, so the layer picks this class to keep the layer-compact one."""
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.LBHNC,)
+
+
+def sdsa_attention_backend(vllm_config: VllmConfig) -> type[SdsaAttentionBackend]:
+    """The core's backend: declaring block-outer only where it applies."""
+    if block_outer_kv_supported(vllm_config):
+        return SdsaAttentionBackend
+    return SdsaLayerCompactAttentionBackend
 
 
 # The core kernel runs one request per CTA row of its grid (grid z <= 65535).

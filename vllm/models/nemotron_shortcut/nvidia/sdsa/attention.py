@@ -23,10 +23,10 @@ from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SDSA_CORE_HEAD_SIZE,
-    SdsaAttentionBackend,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
     SdsaPagesMetadata,
+    sdsa_attention_backend,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
 from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
@@ -244,7 +244,7 @@ class SdsaAttention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}{SDSA_CORE_SUFFIX}",
-            attn_backend=SdsaAttentionBackend,
+            attn_backend=sdsa_attention_backend(vllm_config),
             topk_indices_buffer=self.topk_indices,
             valid_counts_buffer=self.valid_counts,
             indexer_name=indexer_cache_name,

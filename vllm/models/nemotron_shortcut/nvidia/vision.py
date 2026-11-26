@@ -1173,3 +1173,6 @@ class NemotronShortcutForConditionalGeneration(
         NemotronShortcutForCausalLM.get_mamba_state_shape_from_config
     )
     get_mamba_state_copy_func = NemotronShortcutForCausalLM.get_mamba_state_copy_func
+    get_packed_hybrid_block_size = (
+        NemotronShortcutForCausalLM.get_packed_hybrid_block_size
+    )

@@ -44,6 +44,7 @@ class SdsaKVCacheGrouping(SupportsKVCacheGrouping):
             for name, config in layer_configs.items()
             if not name.endswith(SDSA_INDEXER_CACHE_SUFFIX)
         }
+        _check_layer_compact_pages(others)
         groups = get_kv_cache_groups(vllm_config, others)
         for group in groups:
             indexers = [
@@ -62,3 +63,15 @@ class SdsaKVCacheGrouping(SupportsKVCacheGrouping):
                 ), f"{name} cannot share its core's block table"
                 group.kv_cache_specs[name] = config.spec
         return groups
+
+
+def _check_layer_compact_pages(layer_configs: dict[str, KVCacheLayerConfig]) -> None:
+    """A layer-compact layout overlays each GDP state on one core page, so the
+    platform must have sized every overlaid page alike
+    (`block_outer_kv_supported` predicted this layout)."""
+    pages = {config.spec.page_size_bytes for config in layer_configs.values()}
+    if len(pages) > 1:
+        raise ValueError(
+            "The KV cache layout is layer-compact, but the block was sized for "
+            f"block-outer rows (SDSA core and GDP pages {sorted(pages)} B differ)."
+        )
