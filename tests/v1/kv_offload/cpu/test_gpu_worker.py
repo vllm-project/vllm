@@ -217,6 +217,8 @@ def _bare_handler(gpu_to_cpu: bool = True):
     handler._transfer_events = {}
     handler.max_descriptors_per_submit = 0
     handler._pending = gpu_worker.deque()
+    handler.max_inflight_descriptors = 0
+    handler._inflight = gpu_worker.deque()
     handler._stream_pool = []
     handler._event_pool = []
     handler._buffer_pool = []
@@ -707,6 +709,7 @@ def test_load_submitted_over_several_steps(
     once."""
     num_tensors, num_blocks, page_size = 4, 16, 512
     monkeypatch.setenv("VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS", "5")
+    monkeypatch.setenv("VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS", "0")
     worker, kv_caches = _load_worker(DEVICES[0], num_tensors, num_blocks, page_size)
     cpu_tensors = list(worker._load_handler.cpu_tensors)
     gpu_tensors = [t.tensor for t in kv_caches.tensors]
@@ -749,6 +752,7 @@ def test_shutdown_drains_partly_submitted_load(
     landed, so the caller may release the memory the load reads and writes."""
     num_tensors, num_blocks, page_size = 4, 16, 512
     monkeypatch.setenv("VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS", "5")
+    monkeypatch.setenv("VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS", "0")
     worker, kv_caches = _load_worker(DEVICES[0], num_tensors, num_blocks, page_size)
     cpu_tensors = list(worker._load_handler.cpu_tensors)
     gpu_tensors = [t.tensor for t in kv_caches.tensors]
@@ -771,6 +775,99 @@ def test_shutdown_drains_partly_submitted_load(
     worker.shutdown()
 
     assert all(landed())
+
+
+class _FakeEvent:
+    """Event whose completion the test controls."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        self.done = False
+
+    def record(self, stream=None) -> None:
+        pass
+
+    def query(self) -> bool:
+        return self.done
+
+    def synchronize(self) -> None:
+        self.done = True
+
+    def elapsed_time(self, other) -> float:
+        return 1.0
+
+
+def test_inflight_cap_tops_up_as_slices_finish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With an in-flight cap, a load is submitted in per-call slices until the
+    cap is reached, and each later step (get_finished) submits only as many
+    descriptors as have finished, so the copy queue neither overflows nor runs
+    dry."""
+    handler = _submittable_handler(monkeypatch, gpu_to_cpu=False)
+    handler._estimate_max_copy_ops = lambda group_sizes: 10
+    handler._fill_group_ops = lambda g_idx, **kwargs: (10, 1280)
+    handler._buffer_pool = [tuple(torch.zeros(10, dtype=torch.int64) for _ in range(3))]
+    handler.max_descriptors_per_submit = 2
+    handler.max_inflight_descriptors = 4
+    monkeypatch.setattr(gpu_worker.torch, "Event", _FakeEvent)
+
+    def submitted() -> list[int]:
+        return [len(c.args[0]) for c in handler._swap_blocks_batch.call_args_list]
+
+    def inflight() -> int:
+        return sum(n for event, n in handler._inflight if not event.done)
+
+    assert _submit(handler, 1) is True
+    assert submitted() == [2, 2]
+    assert inflight() == 4
+
+    handler.get_finished()  # nothing finished yet: no room
+    assert submitted() == [2, 2]
+
+    handler._inflight[0][0].done = True
+    handler.get_finished()  # one slice finished: one more slice
+    assert submitted() == [2, 2, 2]
+    assert inflight() == 4
+
+    for event, _ in handler._inflight:
+        event.done = True
+    handler.get_finished()  # the rest fits under the cap
+    assert submitted() == [2, 2, 2, 2, 2]
+    assert not handler._pending
+    assert [t.job_id for t in handler._transfers] == [1]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@pytest.mark.parametrize("page_size,cap", [(32768, 10), (512, 0)])
+@torch.inference_mode()
+def test_load_with_inflight_cap(
+    default_vllm_config, monkeypatch: pytest.MonkeyPatch, page_size: int, cap: int
+) -> None:
+    """A load larger than the in-flight cap lands completely once later steps
+    top it up, and is reported once. Small pages take the Triton path, which
+    keeps the per-step cap only."""
+    num_tensors, num_blocks = 4, 16
+    monkeypatch.setenv("VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS", "4")
+    monkeypatch.setenv("VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS", "10")
+    worker, kv_caches = _load_worker(DEVICES[0], num_tensors, num_blocks, page_size)
+    handler = worker._load_handler
+    assert handler.max_inflight_descriptors == cap
+    for tensor in handler.cpu_tensors:
+        tensor.random_()
+    cpu_blocks, gpu_blocks = list(range(0, 9)), list(range(4, 13))
+
+    assert _submit_load(worker, kv_caches, 1, cpu_blocks, gpu_blocks)
+    # 36 descriptors, at most 10 in flight
+    assert sum(n for _, n in handler._inflight) <= 10
+    assert handler._pending
+
+    results = _poll_finished(worker, num_jobs=1)
+    assert [(r.job_id, r.success) for r in results] == [(1, True)]
+    gpu_tensors = [t.tensor for t in kv_caches.tensors]
+    for cpu, gpu in zip(handler.cpu_tensors, gpu_tensors):
+        for cpu_block, gpu_block in zip(cpu_blocks, gpu_blocks):
+            assert torch.equal(gpu[gpu_block].cpu(), cpu[cpu_block])
+    worker.shutdown()
 
 
 @pytest.mark.parametrize("gpu_to_cpu", [True, False])

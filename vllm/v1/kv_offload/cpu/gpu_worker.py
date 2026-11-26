@@ -330,6 +330,14 @@ def _new_descriptor_buffers(
     )
 
 
+def _event_done(event: torch.Event) -> bool:
+    try:
+        return event.query()
+    except RuntimeError:
+        # A failed copy is reported through the job's own end event.
+        return True
+
+
 class SingleDirectionOffloadingHandler:
     """Handles transfers for a single direction, either CPU->GPU or GPU->CPU.
     Transfers are guaranteed to be executed in order of their submission.
@@ -353,6 +361,7 @@ class SingleDirectionOffloadingHandler:
         canonical_layout: bool = False,
         host_memory_is_pinned: bool = True,
         max_descriptors_per_submit: int = 0,
+        max_inflight_descriptors: int = 0,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -368,6 +377,10 @@ class SingleDirectionOffloadingHandler:
                 kernels may dereference them directly.
             max_descriptors_per_submit: cap on the copy descriptors submitted
                 per call; 0 submits every job in a single call.
+            max_inflight_descriptors: cap on the descriptors submitted but not
+                finished yet; each step tops them up to this number. 0 caps the
+                descriptors per step instead, and so does the Triton path, which
+                has no copy queue to overflow.
 
         """
         assert len(cpu_tensors) > 0
@@ -409,6 +422,11 @@ class SingleDirectionOffloadingHandler:
         # jobs with descriptors left to submit, in submission order
         self.max_descriptors_per_submit = max_descriptors_per_submit
         self._pending: deque[_PendingTransfer] = deque()
+        if self._swap_blocks_batch is not ops.swap_blocks_batch:
+            max_inflight_descriptors = 0
+        self.max_inflight_descriptors = max(max_inflight_descriptors, 0)
+        # (event recorded after a submitted slice, its descriptor count)
+        self._inflight: deque[tuple[torch.Event, int]] = deque()
         # list of CUDA streams available for re-use
         self._stream_pool: list[torch.cuda.Stream] = []
         # list of CUDA events available for re-use
@@ -666,16 +684,33 @@ class SingleDirectionOffloadingHandler:
                 batch_sizes=batch_sizes,
             )
         )
-        self._submit_pending(self.max_descriptors_per_submit)
+        self._submit_step()
 
         # success
         return True
 
-    def _submit_pending(self, budget: int) -> None:
+    def _submit_step(self) -> None:
+        """Submit what this step may of the pending jobs.
+
+        With an in-flight cap, top the descriptors submitted but not finished
+        back up to the cap, so the copy queue never overflows (which would block
+        the caller) and never runs dry between steps.
+        """
+        if self.max_inflight_descriptors <= 0:
+            self._submit_pending(self.max_descriptors_per_submit)
+            return
+        while self._inflight and _event_done(self._inflight[0][0]):
+            self._inflight.popleft()
+        room = self.max_inflight_descriptors - sum(n for _, n in self._inflight)
+        if room > 0:
+            self._submit_pending(room, per_call=self.max_descriptors_per_submit)
+
+    def _submit_pending(self, budget: int, per_call: int = 0) -> None:
         """Submit pending jobs in order, at most `budget` descriptors in total.
 
         Args:
             budget: descriptor cap for this call; 0 submits everything pending.
+            per_call: descriptor cap per driver call within the budget (0: none).
 
         """
         unbounded = budget <= 0
@@ -688,7 +723,8 @@ class SingleDirectionOffloadingHandler:
                 job.stream.wait_event(last_event)
 
             begin = job.next_op
-            end = job.num_ops if unbounded else min(job.num_ops, begin + budget)
+            chunk = min(budget, per_call) if per_call > 0 else budget
+            end = job.num_ops if unbounded else min(job.num_ops, begin + chunk)
             budget -= end - begin
             start_event = (
                 self._event_pool.pop()
@@ -718,6 +754,10 @@ class SingleDirectionOffloadingHandler:
                             job.batch_sizes[begin:end],
                             is_src_access_order_any=is_src_access_order_any,
                         )
+                        if self.max_inflight_descriptors > 0:
+                            done = torch.Event()
+                            done.record(job.stream)
+                            self._inflight.append((done, end - begin))
                     end_event.record(job.stream)
             except RuntimeError:
                 _clear_pending_device_error()
@@ -733,6 +773,8 @@ class SingleDirectionOffloadingHandler:
                 # the rest of the job is submitted by a later call
                 job.next_op = end
                 job.prior_events.append((start_event, end_event))
+                if budget > 0:
+                    continue
                 return
 
             self._pending.popleft()
@@ -754,7 +796,7 @@ class SingleDirectionOffloadingHandler:
 
     def get_finished(self) -> list[TransferResult]:
         if self._pending:
-            self._submit_pending(self.max_descriptors_per_submit)
+            self._submit_step()
         results: list[TransferResult] = []
         while self._transfers:
             transfer = self._transfers[0]
@@ -964,10 +1006,12 @@ class CPUOffloadingWorker(OffloadingWorker):
         )
         self._store_handler = make_handler(gpu_to_cpu=True)
         # Async loads may finish over several steps, so cap the descriptors
-        # each step submits instead of blocking the worker on one large batch.
+        # each call submits instead of blocking the worker on one large batch,
+        # and keep the descriptors in flight below the copy queue depth.
         self._load_handler = make_handler(
             gpu_to_cpu=False,
             max_descriptors_per_submit=envs.VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS,
+            max_inflight_descriptors=envs.VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS,
         )
         # Own stream, so expedited loads do not queue behind regular loads.
         self._expedited_load_handler = make_handler(gpu_to_cpu=False)
