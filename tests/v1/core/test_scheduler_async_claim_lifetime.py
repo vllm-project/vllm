@@ -507,3 +507,359 @@ def test_no_new_async_load_starts_while_a_claim_is_parked(caplog):
     assert r3.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert r3.request_id in scheduler._req_transfer_generation
     assert not scheduler._async_loads_held
+
+
+def non_terminal(request: Request, generation: int, rank: int, failed: int):
+    """A rank's statement that its receive failed while it cannot say that
+    no read of the attempt is still in flight."""
+    loaded = PROMPT // BS - failed
+    return KVLoadAttestation(
+        request_id=request.request_id,
+        expected_objects=PROMPT // BS,
+        loaded_objects=loaded,
+        failed_objects=failed,
+        certification="sha256",
+        certified_objects=loaded,
+        certification_failures=0,
+        terminal=False,
+        transfer_generation=generation,
+        source_rank=rank,
+    )
+
+
+def healthy(request: Request, generation: int, rank: int):
+    return attestation_for(request, generation, rank, failed=0)
+
+
+def parked_blocks(scheduler: Scheduler) -> set[int]:
+    return {
+        block.block_id
+        for claim in scheduler._parked_async_claims.values()
+        for block in claim.blocks
+    }
+
+
+@pytest.mark.parametrize("order", ["same_step", "uncertain_first", "uncertain_last"])
+@pytest.mark.parametrize("policy", ["fail", "recompute", "repair"])
+def test_non_terminal_receive_quarantines_the_claim_permanently(policy, order, caplog):
+    """Rank A's GET failed with its transport writer's state unknown: it
+    attests non-terminal and reports no record. Rank B's GET succeeded.
+    Whatever the order, the claim is parked for the engine's life, released
+    by no later record, and the request gets its policy's disposition on a
+    fresh start."""
+    scheduler = make_scheduler(kv_load_failure_policy=policy)
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    free0 = free_blocks(scheduler)
+    admit_loads(scheduler, [r1])
+    (claim,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    uncertain = rank_output(
+        invalid_block_ids={claim[FAILED_BLOCK]},
+        load_attestations=[non_terminal(r1, generation, 0, failed=1)],
+    )
+    peer = rank_output(
+        finished_recving={r1.request_id},
+        load_attestations=[healthy(r1, generation, 1)],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="vllm.v1.core.sched.scheduler"):
+        if order == "same_step":
+            scheduler.update_from_output(
+                scheduler.schedule(), aggregated(uncertain, peer)
+            )
+        elif order == "uncertain_first":
+            scheduler.update_from_output(
+                scheduler.schedule(), aggregated(uncertain, rank_output())
+            )
+            step_output(scheduler, aggregated(rank_output(), peer).kv_connector_output)
+        else:
+            step_output(scheduler, aggregated(rank_output(), peer).kv_connector_output)
+            # One rank's record is not the terminal record.
+            assert r1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            assert free_blocks(scheduler) == free0 - PROMPT // BS
+            scheduler.update_from_output(
+                scheduler.schedule(), aggregated(uncertain, rank_output())
+            )
+
+    assert len(scheduler._parked_async_claims) == 1, "the claim was not quarantined"
+    (parked,) = scheduler._parked_async_claims.values()
+    assert parked.permanent
+    assert {block.block_id for block in parked.blocks} == set(claim)
+    live = len(table(scheduler, r1)) if r1.request_id in scheduler.requests else 0
+    assert free_blocks(scheduler) == free0 - PROMPT // BS - live
+    assert "divergent" not in caplog.text
+    assert "unknown transport writer state" in caplog.text
+    assert not scheduler.recovery_plans
+    pool = scheduler.kv_cache_manager.block_pool
+    assert all(pool.blocks[block_id].block_hash is None for block_id in claim)
+
+    if policy == "fail":
+        assert r1.status == RequestStatus.FINISHED_ERROR
+        assert r1.request_id not in scheduler.requests
+    else:
+        step_output(scheduler)
+        assert r1.status == RequestStatus.RUNNING
+        assert table(scheduler, r1).isdisjoint(claim)
+        assert r1.request_id in scheduler._untrusted_external_reqs
+
+    # A later record of the request -- rank A's GET returning is exactly
+    # what nobody can promise -- releases nothing.
+    held = len(table(scheduler, r1)) if r1.request_id in scheduler.requests else 0
+    free = free_blocks(scheduler)
+    step_output(scheduler, KVConnectorOutput(finished_recving={r1.request_id}))
+    assert parked_blocks(scheduler) == set(claim)
+    grown = (
+        len(table(scheduler, r1)) - held if r1.request_id in scheduler.requests else 0
+    )
+    assert free_blocks(scheduler) == free - grown
+
+
+def test_a_running_request_keeps_its_blocks_and_progress_across_a_quarantine():
+    """The request that owns other blocks is untouched by the quarantine of
+    a neighbour: same blocks, same hashes, one token per step."""
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r0 = create_request(request_id=0, num_tokens=PROMPT, max_tokens=64)
+    hit_connector(scheduler, [])
+    scheduler.add_request(r0)
+    step_output(scheduler)  # r0's prefill
+    before = table(scheduler, r0)
+    pool = scheduler.kv_cache_manager.block_pool
+    hashes = {block_id: pool.blocks[block_id].block_hash for block_id in before}
+
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    hit_connector(scheduler, [(r1, PROMPT)])
+    scheduler.add_request(r1)
+    step_output(scheduler)  # r1 admitted as a load
+    assert r1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    (claim,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    generation = scheduler._req_transfer_generation[r1.request_id]
+
+    expected = r0.num_computed_tokens
+    for step_no in range(6):
+        kv = rank_output()
+        if step_no == 0:
+            kv = rank_output(
+                invalid_block_ids={claim[FAILED_BLOCK]},
+                load_attestations=[non_terminal(r1, generation, 0, failed=1)],
+            )
+        step_output(scheduler, aggregated(kv, rank_output()).kv_connector_output)
+        expected += 1
+        assert r0.status == RequestStatus.RUNNING
+        assert r0.num_computed_tokens == expected
+        assert not (table(scheduler, r0) & set(claim))
+    assert before <= table(scheduler, r0)
+    assert all(
+        pool.blocks[block_id].block_hash == hash_ for block_id, hash_ in hashes.items()
+    )
+
+
+def test_duplicate_or_stale_non_terminal_statements_are_idempotent():
+    scheduler = make_scheduler(kv_load_failure_policy="fail")
+    r3 = create_request(request_id=3, num_tokens=PROMPT)
+    hit_connector(scheduler, [])
+    scheduler.add_request(r3)
+    step_output(scheduler)  # r3's prefill, no store hit
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    hit_connector(scheduler, [(r1, PROMPT)])
+    scheduler.add_request(r1)
+    step_output(scheduler)  # r1 admitted as a load
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    statement = non_terminal(r1, generation, 0, failed=1)
+    step_output(
+        scheduler,
+        aggregated(
+            rank_output(load_attestations=[statement]), rank_output()
+        ).kv_connector_output,
+    )
+    assert len(scheduler._parked_async_claims) == 1, "the claim was not quarantined"
+    (parked,) = scheduler._parked_async_claims.values()
+    free = free_blocks(scheduler)
+
+    def say(*attestations):
+        step_output(
+            scheduler,
+            aggregated(
+                rank_output(load_attestations=list(attestations)), rank_output()
+            ).kv_connector_output,
+        )
+
+    say(statement)  # the same statement again
+    say(statement)
+    say(non_terminal(r1, generation - 1, 0, failed=1))  # a stale generation
+    say(non_terminal(r3, generation, 0, failed=1))  # a request without such an attempt
+
+    assert len(scheduler._parked_async_claims) == 1
+    assert scheduler._parked_async_claims[r1.request_id] is parked
+    assert free_blocks(scheduler) == free
+    assert r3.status == RequestStatus.RUNNING
+    assert r3.request_id not in scheduler._parked_async_claims
+
+
+def test_no_allocation_ever_receives_a_quarantined_block():
+    """Drain the whole block pool through the allocator three times after a
+    quarantine: every other block is handed out, never a quarantined one."""
+    scheduler = make_scheduler(kv_load_failure_policy="fail")
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    admit_loads(scheduler, [r1])
+    (claim,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    step_output(
+        scheduler,
+        aggregated(
+            rank_output(load_attestations=[non_terminal(r1, generation, 0, failed=1)]),
+            rank_output(),
+        ).kv_connector_output,
+    )
+    assert r1.request_id not in scheduler.requests
+
+    seen = set()
+    pool = scheduler.kv_cache_manager.block_pool
+    for round_no in range(3):
+        holders = []
+        for i in range(64):
+            request = create_request(
+                request_id=1000 * round_no + 100 + i, num_tokens=PROMPT, max_tokens=1
+            )
+            blocks = scheduler.kv_cache_manager.allocate_slots(
+                request, request.num_tokens
+            )
+            if blocks is None:
+                break  # the pool is exhausted
+            holders.append(request)
+            (ids,) = blocks.get_block_ids()
+            seen |= set(ids)
+        # The pool was drained (the watermark may hold back the last blocks).
+        assert len(holders) >= 40
+        for request in holders:
+            scheduler.kv_cache_manager.free(request)
+    assert seen.isdisjoint(claim)
+    assert len(seen) >= 0.85 * (pool.num_gpu_blocks - PROMPT // BS)
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute", "repair"])
+def test_aborted_load_with_an_unknown_writer_is_quarantined_and_forgotten(policy):
+    scheduler = make_scheduler(kv_load_failure_policy=policy)
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    free0 = free_blocks(scheduler)
+    admit_loads(scheduler, [r1])
+    (claim,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    scheduler.finish_requests(r1.request_id, RequestStatus.FINISHED_ABORTED)
+    assert r1.request_id in scheduler._aborted_kv_loads
+
+    step_output(
+        scheduler,
+        aggregated(
+            rank_output(load_attestations=[non_terminal(r1, generation, 0, failed=1)]),
+            rank_output(),
+        ).kv_connector_output,
+    )
+
+    # The request was waiting for a record that will never come: it is
+    # forgotten and its claim stays quarantined.
+    assert r1.request_id not in scheduler.requests
+    assert not scheduler._aborted_kv_loads
+    assert parked_blocks(scheduler) == set(claim)
+    assert all(claim_.permanent for claim_ in scheduler._parked_async_claims.values())
+    assert free_blocks(scheduler) == free0 - PROMPT // BS
+    step_output(scheduler, KVConnectorOutput(finished_recving={r1.request_id}))
+    assert free_blocks(scheduler) == free0 - PROMPT // BS
+    assert parked_blocks(scheduler) == set(claim)
+
+
+def test_quarantine_retains_only_the_external_blocks():
+    """A local prefix hit is never written by the transport: it goes back to
+    the prefix cache at once and stays matchable; only the external blocks
+    are quarantined."""
+    scheduler = make_scheduler(kv_load_failure_policy="recompute")
+    free0 = free_blocks(scheduler)
+    r0 = create_request(
+        request_id=0, num_tokens=1536, common_prefix_len=1536, max_tokens=1
+    )
+    hit_connector(scheduler, [])
+    scheduler.add_request(r0)
+    step_output(scheduler)  # r0's prefill; it finishes and leaves its blocks cached
+    assert free_blocks(scheduler) == free0
+
+    r1 = create_request(request_id=1, num_tokens=3088, common_prefix_len=1536)
+    hit_connector(scheduler, [(r1, 1536)])
+    scheduler.add_request(r1)
+    step_output(scheduler)  # 1536 local + 1536 external tokens
+    assert r1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    (blocks,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    assert len(blocks) == 192
+    generation = scheduler._req_transfer_generation[r1.request_id]
+
+    step_output(
+        scheduler,
+        aggregated(
+            rank_output(load_attestations=[non_terminal(r1, generation, 0, failed=1)]),
+            rank_output(),
+        ).kv_connector_output,
+    )
+
+    assert parked_blocks(scheduler) == set(blocks[96:])
+    assert free_blocks(scheduler) == free0 - 96
+    hit_connector(scheduler, [])
+    r2 = create_request(
+        request_id=2, num_tokens=1536, common_prefix_len=1536, max_tokens=8
+    )
+    scheduler.add_request(r2)
+    step_output(scheduler)
+    assert set(blocks[:95]) <= table(scheduler, r2)
+    assert table(scheduler, r2).isdisjoint(blocks[96:])
+
+
+def test_new_async_loads_stay_held_after_a_quarantine():
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    admit_loads(scheduler, [r1])
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    step_output(
+        scheduler,
+        aggregated(
+            rank_output(load_attestations=[non_terminal(r1, generation, 0, failed=1)]),
+            rank_output(),
+        ).kv_connector_output,
+    )
+    step_output(scheduler)  # r1's local recompute
+
+    r2 = create_request(request_id=2, num_tokens=PROMPT)
+    hit_connector(scheduler, [(r2, PROMPT)])
+    scheduler.add_request(r2)
+    step_output(scheduler)  # r1 decodes
+    step_output(scheduler)  # r2 admitted, locally
+
+    assert r2.status == RequestStatus.RUNNING
+    assert r2.request_id not in scheduler._req_transfer_generation
+    step_output(scheduler, KVConnectorOutput(finished_recving={r1.request_id}))
+    r3 = create_request(request_id=3, num_tokens=PROMPT)
+    hit_connector(scheduler, [(r3, PROMPT)])
+    scheduler.add_request(r3)
+    step_output(scheduler)
+    assert r3.status == RequestStatus.RUNNING
+    assert r3.request_id not in scheduler._req_transfer_generation
+    assert scheduler._async_loads_held
+
+
+def test_a_bound_parked_claim_becomes_permanent_on_a_non_terminal_statement():
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    admit_loads(scheduler, [r1])
+    early_reports(scheduler, r1)
+    pass_the_bound(scheduler, r1)
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    assert not scheduler._parked_async_claims[r1.request_id].permanent
+    step_output(scheduler)  # r1's local recompute
+
+    step_output(
+        scheduler,
+        aggregated(
+            rank_output(load_attestations=[non_terminal(r1, generation, 0, failed=1)]),
+            rank_output(),
+        ).kv_connector_output,
+    )
+
+    assert scheduler._parked_async_claims[r1.request_id].permanent
+    assert r1.status == RequestStatus.RUNNING
+    assert r1.num_computed_tokens == PROMPT + 1
