@@ -84,6 +84,7 @@ from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.engine import EngineCoreRequest
@@ -326,6 +327,52 @@ def test_basic_interface():
     assert tuple(req_meta.local_block_ids) == scheduler.kv_cache_manager.get_block_ids(
         request_id
     )
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "null"])
+def test_pull_without_block_ids_does_not_wait_for_transfer(missing: bool):
+    config = create_vllm_config()
+    connector = NixlConnectorScheduler(
+        config, "decode-engine", make_kv_cache_config(config.cache_config.block_size)
+    )
+    request = create_request(do_remote_prefill=True)
+    params = request.kv_transfer_params
+    assert params is not None
+    if missing:
+        del params["remote_block_ids"]
+    else:
+        params["remote_block_ids"] = None
+
+    connector.on_new_request(request)
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert params["do_remote_prefill"] is False
+    connector.request_finished(request, ())
+    metadata = connector.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(metadata, NixlConnectorMetadata)
+    assert not metadata.reqs_to_recv
+    assert not metadata.heartbeat_by_engine
+
+
+@pytest.mark.parametrize("block_ids", [[], [[]], ([], [])])
+def test_remote_prefill_without_blocks_falls_back_to_local_prefill(block_ids):
+    scheduler = create_scheduler(create_vllm_config())
+    request = create_request(do_remote_prefill=True)
+    params = request.kv_transfer_params
+    assert params is not None
+    params["remote_block_ids"] = block_ids
+
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {
+        request.request_id: request.num_prompt_tokens
+    }
+    assert request.status == RequestStatus.RUNNING
+    assert params["do_remote_prefill"] is False
+    metadata = output.kv_connector_metadata
+    assert isinstance(metadata, NixlConnectorMetadata)
+    assert not metadata.reqs_to_recv
+    assert not metadata.heartbeat_by_engine
 
 
 def test_prompt_less_than_block_size():
