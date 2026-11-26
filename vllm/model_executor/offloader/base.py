@@ -103,6 +103,11 @@ class BaseOffloader(ABC):
         """
         return weight
 
+    def invalidate_staged(self) -> None:  # noqa: B027
+        """Weights returned by `maybe_stage` were changed in place: copies
+        made ahead of time must be made again."""
+        pass
+
     def sync_prev_onload(self) -> None:  # noqa: B027
         """Sync previous onload operations. Override in subclasses."""
         pass
