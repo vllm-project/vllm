@@ -957,6 +957,19 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _delays_repair_txn_publication(self, request_id: str) -> bool:
+        """A repair transaction's admission must not publish its blocks
+        before the verdict: nothing whose validity depends on an
+        unresolved transaction may be matchable. The admission-time
+        publication is content-blind, so both admission arms (the running
+        queue and the waiting queue a promoted async load is admitted
+        from) delay it the same way.
+        """
+        if not self.repair_kv_load_failures:
+            return False
+        plan = self.recovery_plans.get(request_id)
+        return plan is not None and plan.state in ("DETECTED", "ADMITTED")
+
     def _recovery_plan_budget(
         self,
         request: Request,
@@ -1318,14 +1331,8 @@ class Scheduler(SchedulerInterface):
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
-                # A repair transaction's admission must not publish its
-                # blocks before the verdict: nothing whose validity depends
-                # on an unresolved transaction may be matchable.
-                repair_plan = self.recovery_plans.get(request.request_id)
-                delay_repair_txn = (
-                    self.repair_kv_load_failures
-                    and repair_plan is not None
-                    and repair_plan.state in ("DETECTED", "ADMITTED")
+                delay_repair_txn = self._delays_repair_txn_publication(
+                    request.request_id
                 )
                 while True:
                     new_blocks = self.kv_cache_manager.allocate_slots(
@@ -1992,6 +1999,9 @@ class Scheduler(SchedulerInterface):
                     and num_external_computed_tokens > 0
                     and not load_kv_async
                 )
+                # The repair transaction's publication waits for the verdict
+                # here exactly as in the running queue.
+                delay_repair_txn = self._delays_repair_txn_publication(request_id)
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
@@ -1999,7 +2009,9 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async or delay_sync_claim_pub,
+                    delay_cache_blocks=(
+                        load_kv_async or delay_sync_claim_pub or delay_repair_txn
+                    ),
                     skip_zeroing_group_ids=(
                         self.connector.get_loaded_kv_cache_group_ids(request)
                         if load_kv_async and self.connector is not None
@@ -2019,6 +2031,8 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
                     break
+                if delay_repair_txn:
+                    self._delayed_repair_txn_pubs.add(request_id)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
