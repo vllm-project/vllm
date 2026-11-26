@@ -28,15 +28,16 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.config.utils import getattr_iter
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import (
@@ -66,6 +67,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
+    sp_all_gather,
+    sp_shard,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
@@ -74,6 +80,7 @@ from vllm.v1.attention.backend import AttentionLayer, AttentionMetadata
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
+from .gemma4_cuda_sp import Gemma4SPForward, get_sp_fusion
 from .interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
@@ -333,7 +340,12 @@ class Gemma4MLP(nn.Module):
         )
         self.act_fn = get_act_and_mul_fn(hidden_activation)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, *, sp: Gemma4SPForward | None = None
+    ) -> torch.Tensor:
+        if sp is not None:
+            gate_up = sp.ag_gemm(self.gate_up_proj, x)
+            return sp.gemm_rs(self.down_proj, self.act_fn(gate_up))
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -648,9 +660,12 @@ class Gemma4Attention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        *,
+        sp: Gemma4SPForward | None = None,
         **kwargs,
     ) -> torch.Tensor:
         if self.is_kv_shared_layer or self.fast_prefill_reader_layer_name is not None:
+            assert sp is None
             if self.is_kv_shared_layer:
                 q, _ = self.q_proj(hidden_states)
             else:
@@ -665,7 +680,10 @@ class Gemma4Attention(nn.Module):
         else:
             # For k_eq_v, K weights are loaded into both K and V slots of
             # qkv_proj, so V == K automatically.
-            qkv, _ = self.qkv_proj(hidden_states)
+            if sp is None:
+                qkv, _ = self.qkv_proj(hidden_states)
+            else:
+                qkv = sp.ag_gemm(self.qkv_proj, hidden_states)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
             q = q.unflatten(-1, (self.num_heads, self.head_dim))
@@ -682,8 +700,9 @@ class Gemma4Attention(nn.Module):
             v = v.flatten(-2, -1)
             attn_output = self.attn(q, k, v)
 
+        if sp is not None:
+            return sp.gemm_rs(self.o_proj, attn_output)
         output, _ = self.o_proj(attn_output)
-
         return output
 
 
@@ -844,6 +863,8 @@ class Gemma4DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         per_layer_input: torch.Tensor | None = None,
+        *,
+        sp: Gemma4SPForward | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Gemma4 residual pattern:
@@ -856,6 +877,7 @@ class Gemma4DecoderLayer(nn.Module):
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
+            sp=sp,
             **kwargs,
         )
 
@@ -865,7 +887,7 @@ class Gemma4DecoderLayer(nn.Module):
         hidden_states, residual = self.pre_feedforward_layernorm(
             hidden_states, residual
         )
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp(hidden_states, sp=sp)
 
         if self.enable_moe_block:
             assert self.post_feedforward_layernorm_1 is not None
@@ -1341,6 +1363,38 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             )
 
         self.fast_prefill_enabled = cache_config.kv_sharing_fast_prefill
+        parallel_config = vllm_config.parallel_config
+        compilation_config = vllm_config.compilation_config
+        # Leave the graph capture range on the original TP path.
+        max_graph_tokens = (
+            compilation_config.max_cudagraph_capture_size or 0
+            if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            else 0
+        )
+        self.residual_sp_min_tokens = max(
+            envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1
+        )
+        self.use_residual_sequence_parallel = (
+            current_platform.is_cuda()
+            and envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+            and parallel_config.tensor_parallel_size > 1
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+            and not parallel_config.use_ubatching
+            and compilation_config.mode == CompilationMode.NONE
+            and vllm_config.lora_config is None
+            and not envs.VLLM_BATCH_INVARIANT
+            and quant_config is None
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and getattr(config, "num_experts", None) is None
+            and not self.hidden_size_per_layer_input
+            and first_kv_shared_layer_idx == config.num_hidden_layers
+            and not self.fast_prefill_enabled
+        )
+        self.sp_fusion = (
+            get_sp_fusion() if self.use_residual_sequence_parallel else (False, False)
+        )
 
         if self.fast_prefill_enabled:
             # Allocate static buffers for CUDAGraph
@@ -1558,6 +1612,20 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             hidden_states = intermediate_tensors["hidden_states"]
             if "per_layer_inputs" in intermediate_tensors.tensors:
                 per_layer_inputs = intermediate_tensors["per_layer_inputs"]
+        num_tokens = hidden_states.shape[0]
+        sp_active = is_sequence_parallel_active(
+            self.use_residual_sequence_parallel, num_tokens, self.residual_sp_min_tokens
+        )
+        if sp_active and is_forward_context_available():
+            sp_active = (
+                get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            )
+        if sp_active and torch.cuda.is_current_stream_capturing():
+            sp_active = False
+        sp = None
+        if sp_active:
+            sp = Gemma4SPForward(num_tokens, *self.sp_fusion)
+            hidden_states = sp_shard(hidden_states)
         residual = None
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         for layer_idx, layer in enumerate(
@@ -1576,6 +1644,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 hidden_states,
                 residual,
                 per_layer_input=layer_per_input,
+                sp=sp,
                 **kwargs,
             )
             self._maybe_add_hidden_state(
@@ -1596,6 +1665,11 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         else:
             hidden_states, _ = self.norm(hidden_states, residual)
 
+        if sp_active:
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+            aux_hidden_states = [
+                sp_all_gather(state)[:num_tokens] for state in aux_hidden_states
+            ]
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states
