@@ -17,6 +17,10 @@ storage (an exact cell-diff against a pre-write snapshot):
      leading dimension as blocks.
   5. Partial write followed by an exception: cleanup covers the
      throwing layer and preserves neighboring slots and blocks.
+  6. The binding the Core runner itself supplies (GPUModelRunner): taken
+     from the group's KV cache spec, it validates against the views Core
+     binds under both resolved layouts; kernel-block splitting, a view of
+     another layout, and a missing KV cache config stay fail-closed.
 """
 
 from types import SimpleNamespace
@@ -30,15 +34,25 @@ from tests.v1.worker.test_repair_commit_checks import (
 )
 from vllm.forward_context import set_forward_context
 from vllm.v1.core.sched.output import CachedRequestData, RepairWork, SchedulerOutput
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+)
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.repair_executor import (
     RepairViewBinding,
     _repair_cache_views,
     _repair_geometry_from_binding,
     _rezero_repair_span,
+    _verify_repair_layer_geometry,
     core_logical_repair_binding,
     execute_repair_only,
     per_kv_repair_binding,
 )
+from vllm.v1.worker.utils import allocate_kv_cache
 
 BS = 128
 N_HEADS = 4
@@ -187,9 +201,7 @@ class TestCase1bHardwareStackSlicedBinding:
         # so each bound 4D plane's block stride is exactly twice one
         # block's span -- the measured hardware strides
         # ([36694, 2, 128, 64] with [32768, 8192, 64, 1]).
-        physical = _sentinel(
-            torch.Size((N_BLOCKS, 2, N_HEADS, BS, HEAD_DIM)), 1.0
-        )
+        physical = _sentinel(torch.Size((N_BLOCKS, 2, N_HEADS, BS, HEAD_DIM)), 1.0)
         k, v = physical[:, 0], physical[:, 1]
         span = N_HEADS * BS * HEAD_DIM
         assert k.stride(0) == 2 * span  # not contiguous
@@ -212,7 +224,7 @@ class TestCase1bHardwareStackSlicedBinding:
         # The cleared rows land in the SHARED backing storage (the K and
         # V planes of block 2 are the only cleared cells there).
         physical_expected = torch.zeros_like(physical, dtype=torch.bool)
-        physical_expected[2, :, :, SPAN[0]:SPAN[1], :] = True
+        physical_expected[2, :, :, SPAN[0] : SPAN[1], :] = True
         assert torch.equal(physical == 0, physical_expected)
 
 
@@ -431,3 +443,118 @@ class TestCase5PartialWriteExceptionCleanup:
         for idx in (2, 3):
             for view, snap in zip(layers[idx].self_attn.attn.kv_cache, before[idx]):
                 assert torch.equal(view, snap)
+
+
+class TestCase6CoreRunnerBinding:
+    """The binding the Core runner itself supplies for a repair-only step.
+
+    Cases 1-5 build their bindings by hand. `GPUModelRunner._repair_view_binding`
+    -- called by the Core runner on every repair step; the Ascend runner
+    overrides it -- was never exercised. The manager block size is a field of
+    the group's KV cache spec and `KVCacheGroupSpec` carries only the layer
+    names and that spec, so on the Core runner every repair step failed with
+    an AttributeError before the executor could validate anything.
+
+    The runner is the real class carrying the two attributes the method reads
+    (`kv_cache_config`, set by `initialize_kv_cache`; `cache_config`, with the
+    resolved layout). The views are the ones Core binds for that config
+    (`allocate_kv_cache`). Supported path: the binding describes them under
+    both resolved layouts. Failure paths, all fail-closed in the executor: a
+    kernel block size that splits the manager blocks, a view bound under
+    another layout than the declared one, and no KV cache config (no binding,
+    a named refusal, never a guess).
+    """
+
+    @staticmethod
+    def _runner(layout_name: str) -> GPUModelRunner:
+        spec = FullAttentionSpec(
+            block_size=BS, num_kv_heads=N_HEADS, head_size=HEAD_DIM, dtype=torch.float32
+        )
+        group = KVCacheGroupSpec(
+            layer_names=["model.layers.0", "model.layers.1"], kv_cache_spec=spec
+        )
+        page = spec.page_size_bytes
+        kv_cache_config = KVCacheConfig(
+            num_blocks=N_BLOCKS,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=len(group.layer_names) * N_BLOCKS * page,
+                    layers=list(group.layer_names),
+                    layer_stride=N_BLOCKS * page,
+                    block_stride=page,
+                )
+            ],
+            kv_cache_groups=[group],
+        )
+        runner = object.__new__(GPUModelRunner)
+        runner.kv_cache_config = kv_cache_config
+        # A decoy request block size: the binding must follow the spec.
+        runner.cache_config = SimpleNamespace(kv_cache_layout=layout_name, block_size=1)
+        return runner
+
+    @staticmethod
+    def _views(
+        kv_cache_config: KVCacheConfig, layout: KVCacheLayout, kernel_block_size: int
+    ) -> dict[str, torch.Tensor]:
+        return allocate_kv_cache(
+            kv_cache_config, torch.device("cpu"), layout, [kernel_block_size]
+        )
+
+    @staticmethod
+    def _layer(view: torch.Tensor) -> SimpleNamespace:
+        attn = SimpleNamespace(kv_cache=view, layer_name="model.layers.0")
+        return SimpleNamespace(self_attn=SimpleNamespace(attn=attn))
+
+    @pytest.mark.parametrize("layout_name", ["LBNHC", "LBHNC"])
+    def test_binding_comes_from_the_group_spec(self, layout_name):
+        runner = self._runner(layout_name)
+        binding = runner._repair_view_binding()
+        # Kind, block size, token axis, blocks axis and the declared layout.
+        assert binding == core_logical_repair_binding(BS, layout_name)
+
+    @pytest.mark.parametrize("layout_name", ["LBNHC", "LBHNC"])
+    def test_binding_validates_against_the_views_core_binds(self, layout_name):
+        runner = self._runner(layout_name)
+        binding = runner._repair_view_binding()
+        views = self._views(runner.kv_cache_config, KVCacheLayout[layout_name], BS)
+        geometry = _repair_geometry_from_binding(binding, [views["model.layers.0"]])
+        assert (geometry.block_size, geometry.token_axis) == (BS, 2)
+        assert geometry.is_core_shared
+        for view in views.values():
+            _verify_repair_layer_geometry(self._layer(view), geometry, binding)
+
+        # Same shape, other physical layout: the declared layout decides.
+        other = "LBHNC" if layout_name == "LBNHC" else "LBNHC"
+        foreign = self._views(runner.kv_cache_config, KVCacheLayout[other], BS)
+        assert foreign["model.layers.0"].shape == views["model.layers.0"].shape
+        with pytest.raises(ValueError, match="not consistent with the core logical"):
+            _repair_geometry_from_binding(binding, [foreign["model.layers.0"]])
+
+    def test_kernel_block_split_is_refused(self):
+        # A kernel block size that splits each manager block in two gives
+        # views whose token axis carries the kernel size: they contradict
+        # the spec's block size, so nothing is derived from them.
+        runner = self._runner("LBNHC")
+        binding = runner._repair_view_binding()
+        split = self._views(runner.kv_cache_config, KVCacheLayout.LBNHC, BS // 2)
+        assert split["model.layers.0"].shape[2] == BS // 2
+        with pytest.raises(ValueError, match="does not carry the binding's block size"):
+            _repair_geometry_from_binding(binding, [split["model.layers.0"]])
+
+    @pytest.mark.parametrize("without", ["kv_cache_config", "groups"])
+    def test_no_kv_cache_config_supplies_no_binding(self, without):
+        # No binding is a named refusal in the executor, never a guess.
+        runner = self._runner("LBNHC")
+        if without == "kv_cache_config":
+            runner.kv_cache_config = None
+        else:
+            runner.kv_cache_config = KVCacheConfig(
+                num_blocks=N_BLOCKS, kv_cache_tensors=[], kv_cache_groups=[]
+            )
+        binding = runner._repair_view_binding()
+        assert binding is None
+        views = self._views(
+            self._runner("LBNHC").kv_cache_config, KVCacheLayout.LBNHC, BS
+        )
+        with pytest.raises(ValueError, match="no repair view binding"):
+            _repair_geometry_from_binding(binding, [views["model.layers.0"]])
