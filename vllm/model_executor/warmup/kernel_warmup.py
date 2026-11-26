@@ -312,6 +312,27 @@ def rocm_aiter_gemm_warmup(
     )
 
 
+def maybe_setup_flashinfer_pcie_ipc(worker: "Worker", *, enable_dispatch: bool) -> None:
+    from vllm.distributed.parallel_state import (
+        get_tp_group,
+        model_parallel_is_initialized,
+    )
+
+    if (
+        envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
+        and model_parallel_is_initialized()
+        and get_tp_group().world_size > 1
+    ):
+        # Importing flashinfer.comm initializes CUDA.
+        from vllm.distributed.device_communicators import (
+            flashinfer_pcie_ipc_all_reduce as pcie_ipc,
+        )
+
+        pcie_ipc.warmup_flashinfer_pcie_ipc_allreduce(
+            worker, enable_dispatch=enable_dispatch
+        )
+
+
 def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     from vllm.model_executor.warmup.step5_dsa_warmup import step5_dsa_warmup
 
@@ -429,19 +450,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         minimax_m3_msa_warmup(worker)
 
-    # Allocate the exact decode-sized workspace, autotune cache misses, and
-    # resolve every CUDA Graph bucket before capture begins.
-    # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
-    # which initializes CUDA at import time and must not run at module scope.
-    if (
-        envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
-        and worker.vllm_config.parallel_config.tensor_parallel_size > 1
-    ):
-        from vllm.distributed.device_communicators import (
-            flashinfer_pcie_ipc_all_reduce,
-        )
-
-        flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc_allreduce(worker)
+    # Sparse MLA autotuning can run on rank 0 alone. Enable IPC only after it.
+    maybe_setup_flashinfer_pcie_ipc(worker, enable_dispatch=True)
 
     # FlashInfer autotune for Hopper (SM 9.0) and Blackwell (SM 10.0) GPUs
     if not worker.vllm_config.kernel_config.enable_flashinfer_autotune:
