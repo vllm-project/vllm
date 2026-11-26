@@ -294,6 +294,7 @@ class Scheduler(SchedulerInterface):
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
         self.grammar_compile_error_reqs: dict[str, RequestError] = {}
+        self.request_errors: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
 
@@ -303,6 +304,26 @@ class Scheduler(SchedulerInterface):
         mm_budget = (
             MultiModalBudget(vllm_config, mm_registry) if supports_mm_inputs else None
         )
+        self.mm_budget = mm_budget
+
+        if (
+            self.scheduler_config.disable_chunked_mm_input
+            and not self.is_encoder_decoder
+            and mm_budget is not None
+            and bool(mm_budget.mm_max_placeholder_spans)
+        ):
+            max_placeholder_span = max(mm_budget.mm_max_placeholder_spans.values())
+            max_req_budget = self.max_request_token_budget
+            if max_placeholder_span > max_req_budget:
+                limit_name = self.max_request_token_budget_limit_name
+                logger.warning(
+                    "Chunked MM input disabled and maximum profiled placeholder span "
+                    "(%d) exceeds %s (%d). Requests with large multimodal inputs "
+                    "will be rejected at runtime.",
+                    max_placeholder_span,
+                    limit_name,
+                    max_req_budget,
+                )
 
         # NOTE: Text-only encoder-decoder models are implemented as
         # multi-modal models for convenience
@@ -850,7 +871,12 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = long_prefill_token_threshold
+                num_new_tokens = self._apply_long_prefill_threshold(
+                    request,
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    long_prefill_token_threshold,
+                )
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1421,7 +1447,24 @@ class Scheduler(SchedulerInterface):
                             pad_spec_decode = True
 
                     if 0 < long_prefill_token_threshold < num_new_tokens:
-                        num_new_tokens = long_prefill_token_threshold
+                        num_new_tokens = self._apply_long_prefill_threshold(
+                            request,
+                            num_computed_tokens,
+                            num_new_tokens,
+                            long_prefill_token_threshold,
+                        )
+
+                    # If whole-item scheduling is active, check whether any
+                    # multimodal item's placeholder span exceeds the permanent
+                    # per-request token ceiling before the unchunked-prefill
+                    # early exit. Otherwise, requests exceeding the permanent
+                    # limit would break early and remain queued indefinitely
+                    # without ever reaching _try_schedule_encoder_inputs().
+                    if self._check_oversized_mm_placeholder_span(
+                        request, num_computed_tokens
+                    ):
+                        skip_request(request_queue)
+                        continue
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked
@@ -1430,8 +1473,32 @@ class Scheduler(SchedulerInterface):
                         and num_new_tokens > request_token_budget
                         and not self.is_mm_encoder_only
                     ):
-                        # If chunked_prefill is disabled,
-                        # we can stop the scheduling here.
+                        max_request_budget = self.max_request_token_budget
+                        if num_new_tokens > max_request_budget:
+                            limit_name = self.max_request_token_budget_limit_name
+                            logger.error(
+                                "Request %s requires %d tokens for unchunked "
+                                "prefill, which exceeds %s (%d). Failing the "
+                                "request.",
+                                request.request_id,
+                                num_new_tokens,
+                                limit_name,
+                                max_request_budget,
+                            )
+                            self.encoder_cache_mismatch_reqs.add(request.request_id)
+                            self.request_errors[request.request_id] = RequestError(
+                                code="validation_error",
+                                message=(
+                                    f"Prompt length ({num_new_tokens} tokens) "
+                                    f"exceeds {limit_name} ({max_request_budget}) "
+                                    "with enable_chunked_prefill=False."
+                                ),
+                            )
+                            skip_request(request_queue)
+                            continue
+
+                        # If chunked_prefill is disabled and the current step is
+                        # short on budget, we stop the scheduling here.
                         break
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
@@ -2231,6 +2298,177 @@ class Scheduler(SchedulerInterface):
             )
         return (*inputs, evictions)
 
+    def _find_mm_cluster_end(
+        self,
+        request: Request,
+        start_idx: int,
+        shift_computed_tokens: int,
+    ) -> tuple[int, int]:
+        """Find the end position and the index of the first item after a cluster
+        of multimodal items chained together by speculative prefill lookahead.
+
+        When lookahead extends past an item's span end, the next item falls
+        within the encoder scheduling window and cannot be sliced under
+        disable_chunked_mm_input.
+        """
+        mm_features = request.mm_features
+        assert mm_features is not None
+        curr_end = (
+            mm_features[start_idx].mm_position.offset
+            + mm_features[start_idx].mm_position.length
+        )
+        next_idx = start_idx + 1
+        if shift_computed_tokens > 0:
+            while next_idx < len(mm_features):
+                next_feat = mm_features[next_idx]
+                next_start = next_feat.mm_position.offset
+                if next_start < curr_end + shift_computed_tokens:
+                    curr_end = max(
+                        curr_end,
+                        next_start + next_feat.mm_position.length,
+                    )
+                    next_idx += 1
+                else:
+                    break
+        return curr_end, next_idx
+
+    def _apply_long_prefill_threshold(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        long_prefill_token_threshold: int,
+    ) -> int:
+        """Apply long_prefill_token_threshold, allowing an indivisible unchunked
+        multimodal placeholder span (or lookahead-chained cluster of spans)
+        that fits the permanent per-request budget to override the fairness cap
+        while respecting batch capacity."""
+        if (
+            self.scheduler_config.disable_chunked_mm_input
+            and not self.is_encoder_decoder
+            and request.has_encoder_inputs
+            and request.mm_features
+        ):
+            max_request_budget = self.max_request_token_budget
+            i = 0
+            num_features = len(request.mm_features)
+            while i < num_features:
+                mm_feature = request.mm_features[i]
+                start_pos = mm_feature.mm_position.offset
+                num_encoder_tokens = mm_feature.mm_position.length
+                span_end = start_pos + num_encoder_tokens
+                if span_end <= num_computed_tokens:
+                    i += 1
+                    continue
+
+                prefix_boundary = max(
+                    num_computed_tokens,
+                    start_pos - self.num_prefill_lookahead,
+                )
+                cluster_end, next_i = self._find_mm_cluster_end(
+                    request, i, self.num_prefill_lookahead
+                )
+                remaining_cluster_tokens = cluster_end - prefix_boundary
+                if remaining_cluster_tokens > max_request_budget:
+                    # Impossible requests will be rejected by validation
+                    i = next_i
+                    continue
+
+                # If the long-prefill cap (extended by speculative prefill
+                # lookahead, matching _try_schedule_encoder_inputs) would cross
+                # or fall within this indivisible span, allow the span (or
+                # lookahead-chained cluster) to override the cap up to the
+                # full cluster requirement.
+                if (
+                    num_computed_tokens
+                    + long_prefill_token_threshold
+                    + self.num_prefill_lookahead
+                    > start_pos
+                ):
+                    needed_tokens = cluster_end - num_computed_tokens
+                    # If ending at cluster_end would leave fewer than
+                    # num_prefill_lookahead tokens before prompt end,
+                    # _reserve_prefill_lookahead() would shave off tokens
+                    # and split the span. If the remaining prompt fits in
+                    # max_request_budget, extend needed_tokens to finish the
+                    # prompt so lookahead reservation does not reduce the step.
+                    remaining_after_cluster = request.num_tokens - cluster_end
+                    if (
+                        0 < remaining_after_cluster < self.num_prefill_lookahead
+                        and request.num_tokens - prefix_boundary <= max_request_budget
+                    ):
+                        needed_tokens = request.num_tokens - num_computed_tokens
+                    return min(
+                        num_new_tokens,
+                        max(long_prefill_token_threshold, needed_tokens),
+                    )
+
+                # This span starts after the capped window; cap normally for
+                # pre-span tokens.
+                break
+
+        return long_prefill_token_threshold
+
+    def _check_oversized_mm_placeholder_span(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        shift_computed_tokens: int | None = None,
+    ) -> bool:
+        """Check whether any unchunked multimodal item's placeholder span
+        (or lookahead-chained cluster of spans) exceeds the permanent
+        per-request budget, failing the request if so."""
+        if (
+            not self.scheduler_config.disable_chunked_mm_input
+            or self.is_encoder_decoder
+            or not request.has_encoder_inputs
+            or not request.mm_features
+        ):
+            return False
+
+        if shift_computed_tokens is None:
+            shift_computed_tokens = self.num_prefill_lookahead
+
+        max_request_budget = self.max_request_token_budget
+        i = 0
+        num_features = len(request.mm_features)
+        while i < num_features:
+            mm_feature = request.mm_features[i]
+            start_pos = mm_feature.mm_position.offset
+            prefix_boundary = max(
+                num_computed_tokens, start_pos - shift_computed_tokens
+            )
+            cluster_end, next_i = self._find_mm_cluster_end(
+                request, i, shift_computed_tokens
+            )
+            remaining_item_tokens = cluster_end - prefix_boundary
+            if remaining_item_tokens > max_request_budget:
+                limit_name = self.max_request_token_budget_limit_name
+                logger.error(
+                    "Request %s input %d requires %d tokens for its multimodal "
+                    "placeholder span cluster, which exceeds %s (%d) "
+                    "with disable_chunked_mm_input=True. Failing the request.",
+                    request.request_id,
+                    i,
+                    remaining_item_tokens,
+                    limit_name,
+                    max_request_budget,
+                )
+                self.encoder_cache_mismatch_reqs.add(request.request_id)
+                self.request_errors[request.request_id] = RequestError(
+                    code="validation_error",
+                    message=(
+                        f"Multimodal placeholder span "
+                        f"({remaining_item_tokens} tokens) "
+                        f"exceeds {limit_name} "
+                        f"({max_request_budget}) "
+                        "with disable_chunked_mm_input=True."
+                    ),
+                )
+                return True
+            i = next_i
+        return False
+
     def _try_schedule_encoder_inputs(
         self,
         request: Request,
@@ -2274,6 +2512,14 @@ class Scheduler(SchedulerInterface):
         # trackers for accounting at the encoder input level.
         mm_hashes_to_schedule: dict[str, int] = {}
         num_embeds_to_schedule = 0
+
+        # Resolve lookahead reservation before evaluating encoder inputs so that
+        # whole-item boundaries and lookahead reservation agree.
+        num_new_tokens = self._reserve_prefill_lookahead(
+            request, num_computed_tokens, num_new_tokens
+        )
+        if num_new_tokens == 0:
+            return [], 0, encoder_compute_budget, [], []
 
         encoder_window_end = (
             num_computed_tokens + num_new_tokens + shift_computed_tokens
@@ -2332,6 +2578,11 @@ class Scheduler(SchedulerInterface):
                 and (num_computed_tokens + num_new_tokens)
                 < (start_pos + num_encoder_tokens)
             ):
+                if self._check_oversized_mm_placeholder_span(
+                    request, num_computed_tokens, shift_computed_tokens
+                ):
+                    return [], 0, encoder_compute_budget, [], []
+
                 if num_computed_tokens < start_pos:
                     # Account for EAGLE shift when rolling back to avoid
                     # encoder cache miss. This ensures the scheduled range
@@ -2344,6 +2595,39 @@ class Scheduler(SchedulerInterface):
                     # can end inside it), so there is nothing to roll back to.
                     # Schedule nothing until the rest of the item fits.
                     num_new_tokens = 0
+
+                # Ensure rollback does not land inside an earlier unchunked
+                # multimodal item. If speculative lookahead brought this item
+                # into the window, rolling back to before this item may slice
+                # a preceding nearby item. Cascade the rollback across any
+                # affected items so the step boundary never falls inside an item.
+                curr_boundary = num_computed_tokens + num_new_tokens
+                for prev_idx in range(i - 1, lo - 1, -1):
+                    prev_feat = mm_features[prev_idx]
+                    prev_start = prev_feat.mm_position.offset
+                    prev_end = prev_start + prev_feat.mm_position.length
+                    if curr_boundary < prev_end:
+                        if num_computed_tokens < prev_start:
+                            num_new_tokens = max(
+                                0,
+                                prev_start
+                                - (num_computed_tokens + shift_computed_tokens),
+                            )
+                            num_new_tokens = self._reserve_prefill_lookahead(
+                                request, num_computed_tokens, num_new_tokens
+                            )
+                        else:
+                            num_new_tokens = 0
+                        curr_boundary = num_computed_tokens + num_new_tokens
+                        if prev_idx in encoder_inputs_to_schedule:
+                            encoder_inputs_to_schedule.remove(prev_idx)
+                            encoder_compute_budget += (
+                                prev_feat.mm_position.get_num_embeds()
+                            )
+                        if prev_idx in duplicate_encoder_inputs:
+                            duplicate_encoder_inputs.remove(prev_idx)
+                        if prev_idx in external_load_encoder_input:
+                            external_load_encoder_input.remove(prev_idx)
                 break
 
             if not self.is_encoder_decoder:
@@ -2447,6 +2731,38 @@ class Scheduler(SchedulerInterface):
             encoder_compute_budget -= num_encoder_embeds
             mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
             encoder_inputs_to_schedule.append(i)
+
+        # Resolve lookahead reservation before committing encoder inputs to
+        # ensure lookahead reservation never slices an unchunked multimodal span.
+        if (
+            self.scheduler_config.disable_chunked_mm_input
+            and not self.is_encoder_decoder
+            and encoder_inputs_to_schedule
+        ):
+            reserved_tokens = self._reserve_prefill_lookahead(
+                request, num_computed_tokens, num_new_tokens
+            )
+            if reserved_tokens < num_new_tokens:
+                curr_boundary = num_computed_tokens + reserved_tokens
+                for idx in reversed(list(encoder_inputs_to_schedule)):
+                    feat = mm_features[idx]
+                    feat_end = feat.mm_position.offset + feat.mm_position.length
+                    if curr_boundary < feat_end:
+                        encoder_inputs_to_schedule.remove(idx)
+                        encoder_compute_budget += feat.mm_position.get_num_embeds()
+                        if num_computed_tokens < feat.mm_position.offset:
+                            reserved_tokens = max(
+                                0,
+                                feat.mm_position.offset
+                                - (num_computed_tokens + shift_computed_tokens),
+                            )
+                            reserved_tokens = self._reserve_prefill_lookahead(
+                                request, num_computed_tokens, reserved_tokens
+                            )
+                        else:
+                            reserved_tokens = 0
+                        curr_boundary = num_computed_tokens + reserved_tokens
+                num_new_tokens = reserved_tokens
 
         return (
             encoder_inputs_to_schedule,
@@ -2836,6 +3152,8 @@ class Scheduler(SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        request_errors.update(self.request_errors)
+        self.request_errors.clear()
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -3482,6 +3800,30 @@ class Scheduler(SchedulerInterface):
         self._free_request_blocks(request)
         del self.requests[request.request_id]
         self._kv_transfer_req_ids.discard(request.request_id)
+
+    @property
+    def max_request_token_budget(self) -> int:
+        spec = self.vllm_config.speculative_config
+        draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        return min(
+            self.max_num_scheduled_tokens,
+            self.scheduler_config.max_num_batched_tokens - draft_slots,
+        )
+
+    @property
+    def max_request_token_budget_limit_name(self) -> str:
+        spec = self.vllm_config.speculative_config
+        draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        batch_limit = self.scheduler_config.max_num_batched_tokens - draft_slots
+        if batch_limit < self.max_num_scheduled_tokens:
+            if draft_slots > 0:
+                return "max_num_batched_tokens minus draft slots"
+            return "max_num_batched_tokens"
+        return (
+            "max_num_scheduled_tokens"
+            if self.scheduler_config.max_num_scheduled_tokens is not None
+            else "max_num_batched_tokens"
+        )
 
     @property
     def pause_state(self) -> PauseState:

@@ -2095,6 +2095,584 @@ def test_no_mm_input_chunking_after_prefix_cache_hit_inside_item():
     assert step() == {"primer": 1, "text": 1, "hit": 78}
 
 
+def test_no_mm_input_chunking_placeholder_span_exceeds_budget():
+    """A request whose multimodal placeholder span exceeds max_num_batched_tokens
+    with disable_chunked_mm_input=True must be finished with an error rather
+    than hanging indefinitely in an infinite 0-token scheduling loop."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    mm_positions = [[PlaceholderRange(offset=0, length=1100)]]
+    requests = create_requests(
+        num_requests=1, num_tokens=1200, mm_positions=mm_positions
+    )
+    scheduler.add_request(requests[0])
+
+    output = scheduler.schedule()
+    assert len(output.scheduled_new_reqs) == 0
+    assert output.scheduled_cached_reqs.num_reqs == 0
+
+    model_runner_output = ModelRunnerOutput(
+        req_ids=[],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    engine_outputs = scheduler.update_from_output(output, model_runner_output)
+    assert requests[0].status == RequestStatus.FINISHED_ERROR
+    assert requests[0].request_id not in scheduler.waiting
+    assert requests[0].request_id not in scheduler.requests
+    err = engine_outputs[0].outputs[0].error
+    assert err is not None
+    assert err.code == "validation_error"
+    assert "exceeds max_num_batched_tokens" in err.message
+
+    output2 = scheduler.schedule()
+    assert requests[0].request_id in output2.finished_req_ids
+
+
+def test_no_mm_input_chunking_placeholder_span_exceeds_budget_with_text_prefix():
+    """A request with pre-prompt text followed by a multimodal item whose span
+    exceeds max_num_batched_tokens must also be rejected with error rather than
+    scheduling pre-prompt text and then deadlocking."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    mm_positions = [[PlaceholderRange(offset=200, length=1100)]]
+    requests = create_requests(
+        num_requests=1, num_tokens=1400, mm_positions=mm_positions
+    )
+    scheduler.add_request(requests[0])
+
+    output = scheduler.schedule()
+    assert len(output.scheduled_new_reqs) == 0
+
+    model_runner_output = ModelRunnerOutput(
+        req_ids=[],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    engine_outputs = scheduler.update_from_output(output, model_runner_output)
+    assert requests[0].status == RequestStatus.FINISHED_ERROR
+    assert requests[0].request_id not in scheduler.waiting
+    assert requests[0].request_id not in scheduler.requests
+    err = engine_outputs[0].outputs[0].error
+    assert err is not None
+    assert err.code == "validation_error"
+    assert "exceeds max_num_batched_tokens" in err.message
+
+    output2 = scheduler.schedule()
+    assert requests[0].request_id in output2.finished_req_ids
+
+
+def test_no_mm_input_chunking_rejection_in_try_schedule_encoder_inputs():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    mm_positions = [[PlaceholderRange(offset=0, length=1200)]]
+    request = create_requests(
+        num_requests=1, num_tokens=1300, mm_positions=mm_positions
+    )[0]
+    result = scheduler._try_schedule_encoder_inputs(
+        request,
+        num_computed_tokens=0,
+        num_new_tokens=1024,
+        encoder_compute_budget=100_000,
+    )
+    assert result[1] == 0
+    assert request.request_id in scheduler.encoder_cache_mismatch_reqs
+    assert request.request_id in scheduler.request_errors
+    assert scheduler.request_errors[request.request_id].code == "validation_error"
+
+
+def test_no_mm_input_chunking_placeholder_span_exceeds_max_num_scheduled_tokens():
+    """When max_num_scheduled_tokens is explicitly set lower than
+    max_num_batched_tokens, the error message should specifically report
+    max_num_scheduled_tokens."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    scheduler.scheduler_config.max_num_scheduled_tokens = 1024
+    scheduler.max_num_scheduled_tokens = 1024
+
+    mm_positions = [[PlaceholderRange(offset=0, length=1100)]]
+    requests = create_requests(
+        num_requests=1, num_tokens=1200, mm_positions=mm_positions
+    )
+    scheduler.add_request(requests[0])
+
+    output = scheduler.schedule()
+    assert len(output.scheduled_new_reqs) == 0
+
+    model_runner_output = ModelRunnerOutput(
+        req_ids=[],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    engine_outputs = scheduler.update_from_output(output, model_runner_output)
+    assert requests[0].status == RequestStatus.FINISHED_ERROR
+    err = engine_outputs[0].outputs[0].error
+    assert err is not None
+    assert err.code == "validation_error"
+    assert "exceeds max_num_scheduled_tokens (1024)" in err.message
+
+
+def test_no_mm_input_chunking_placeholder_span_exceeds_max_num_batched_tokens_binding():
+    """When max_num_batched_tokens is the binding ceiling (lower than
+    max_num_scheduled_tokens), an item larger than max_num_batched_tokens
+    must be rejected even though it fits within max_num_scheduled_tokens."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1000,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    scheduler.scheduler_config.max_num_scheduled_tokens = 2048
+    scheduler.max_num_scheduled_tokens = 2048
+
+    # Placeholder length 1100 < max_num_scheduled_tokens (2048),
+    # but > max_num_batched_tokens (1000).
+    mm_positions = [[PlaceholderRange(offset=0, length=1100)]]
+    requests = create_requests(
+        num_requests=1, num_tokens=1200, mm_positions=mm_positions
+    )
+    scheduler.add_request(requests[0])
+
+    output = scheduler.schedule()
+    assert len(output.scheduled_new_reqs) == 0
+
+    model_runner_output = ModelRunnerOutput(
+        req_ids=[],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    engine_outputs = scheduler.update_from_output(output, model_runner_output)
+    assert requests[0].status == RequestStatus.FINISHED_ERROR
+    err = engine_outputs[0].outputs[0].error
+    assert err is not None
+    assert err.code == "validation_error"
+    assert "exceeds max_num_batched_tokens (1000)" in err.message
+
+
+def test_no_mm_input_chunking_placeholder_span_exceeds_draft_slots_budget():
+    """When speculative decoding reserves draft slots, the effective per-request
+    batch budget is reduced by draft_slots and must reject spans exceeding it."""
+    from unittest.mock import MagicMock
+
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1100,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    scheduler.scheduler_config.max_num_scheduled_tokens = 2048
+    scheduler.max_num_scheduled_tokens = 2048
+
+    # Mock speculative config reserving 5 draft slots -> limit becomes 1095
+    mock_spec = MagicMock()
+    mock_spec.max_num_new_slots_for_drafting = 5
+    scheduler.vllm_config.speculative_config = mock_spec
+
+    mm_positions = [[PlaceholderRange(offset=0, length=1100)]]
+    requests = create_requests(
+        num_requests=1, num_tokens=1200, mm_positions=mm_positions
+    )
+    scheduler.add_request(requests[0])
+
+    output = scheduler.schedule()
+    assert len(output.scheduled_new_reqs) == 0
+
+    model_runner_output = ModelRunnerOutput(
+        req_ids=[],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    engine_outputs = scheduler.update_from_output(output, model_runner_output)
+    assert requests[0].status == RequestStatus.FINISHED_ERROR
+    err = engine_outputs[0].outputs[0].error
+    assert err is not None
+    assert err.code == "validation_error"
+    assert "exceeds max_num_batched_tokens minus draft slots (1095)" in err.message
+
+
+def test_scheduler_startup_warns_on_oversized_placeholder_spans(caplog_vllm):
+    """Scheduler startup logs a warning when profiled placeholder spans exceed
+    the maximum per-request token budget."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    base_scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    # LLaVA image placeholder span is 576 tokens. Configure
+    # max_num_scheduled_tokens = 500 so the span exceeds the per-request budget
+    # while batch tokens (1024) allows startup.
+    vllm_config = base_scheduler.vllm_config
+    vllm_config.scheduler_config.max_num_scheduled_tokens = 500
+
+    with caplog_vllm.at_level("WARNING"):
+        Scheduler(
+            vllm_config=vllm_config,
+            kv_cache_config=base_scheduler.kv_cache_config,
+            structured_output_manager=base_scheduler.structured_output_manager,
+            block_size=base_scheduler.cache_config.block_size,
+        )
+
+    assert (
+        "maximum profiled placeholder span (576) exceeds max_num_scheduled_tokens (500)"
+        in caplog_vllm.text
+    )
+
+
+def test_scheduler_startup_empty_placeholder_spans_skips_warning():
+    """When mm_max_placeholder_spans is an empty dictionary, Scheduler startup
+    must skip the advisory warning cleanly without raising ValueError from max()."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    base_scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    # Configure disabled-modality settings so MultiModalBudget authentically
+    # computes an empty mm_max_placeholder_spans dictionary on Scheduler startup:
+    # enable multimodal embeddings globally, but disable both image inputs and
+    # image embeddings for its sole modality.
+    vllm_config = base_scheduler.vllm_config
+    mm_config = vllm_config.model_config.multimodal_config
+    assert mm_config is not None
+    mm_config.enable_mm_embeds = True
+    mm_config.limit_per_prompt = {"image": {"count": 0, "allow_embeds": False}}
+
+    # Must initialize successfully without raising ValueError from max()
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=base_scheduler.kv_cache_config,
+        structured_output_manager=base_scheduler.structured_output_manager,
+        block_size=base_scheduler.cache_config.block_size,
+    )
+    assert scheduler is not None
+    assert scheduler.mm_budget is not None
+    assert scheduler.mm_budget.mm_max_placeholder_spans == {}
+
+
+def test_no_mm_input_chunking_unchunked_prefill_rejects_impossible_request():
+    """When chunked prefill is disabled, a request whose prompt exceeds the
+    binding per-request ceiling must be rejected at the unchunked-prefill branch
+    and evicted from waiting, even if every multimodal span fits individually."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+        enable_chunked_prefill=False,
+    )
+    scheduler.scheduler_config.max_num_scheduled_tokens = 1000
+    scheduler.max_num_scheduled_tokens = 1000
+
+    # Every multimodal span fits individually (576 <= 1000), but total prompt
+    # length (1200) exceeds max_request_token_budget (1000).
+    mm_positions = [[PlaceholderRange(offset=0, length=576)]]
+    requests = create_requests(
+        num_requests=1, num_tokens=1200, mm_positions=mm_positions
+    )
+    scheduler.add_request(requests[0])
+    assert requests[0] in scheduler.waiting
+
+    output = scheduler.schedule()
+    assert len(output.scheduled_new_reqs) == 0
+
+    model_runner_output = ModelRunnerOutput(
+        req_ids=[],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    engine_outputs = scheduler.update_from_output(output, model_runner_output)
+    assert requests[0].status == RequestStatus.FINISHED_ERROR
+    assert requests[0] not in scheduler.waiting
+    err = engine_outputs[0].outputs[0].error
+    assert err is not None
+    assert err.code == "validation_error"
+    assert (
+        "Prompt length (1200 tokens) exceeds max_num_scheduled_tokens (1000)"
+        in err.message
+    )
+
+
+def test_no_mm_input_chunking_unchunked_prefill_batch_full_retries_valid_request():
+    """When chunked prefill is disabled and the current step batch capacity is
+    consumed by a competing request, a valid multimodal request whose placeholder
+    span fits the permanent budget must remain queued in waiting and retry
+    when capacity frees up."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+        enable_chunked_prefill=False,
+    )
+
+    # 1. Competing text request consuming 1600 tokens in the first step
+    competing_req = create_requests(
+        num_requests=1, num_tokens=1600, req_ids=["competing_req"]
+    )[0]
+    scheduler.add_request(competing_req)
+
+    # 2. Valid multimodal request with placeholder length 576 tokens, prompt
+    # length 600 tokens. Fits permanent budget (600 <= 2048), but the remaining
+    # step budget (2048 - 1600 = 448) is insufficient for this step.
+    mm_positions = [[PlaceholderRange(offset=0, length=576)]]
+    valid_req = create_requests(
+        num_requests=1,
+        num_tokens=600,
+        mm_positions=mm_positions,
+        req_ids=["valid_req"],
+    )[0]
+    scheduler.add_request(valid_req)
+
+    # Step 1: Schedule. Competing request is scheduled; valid_req breaks due to
+    # temporary budget shortage.
+    output1 = scheduler.schedule()
+    assert len(output1.scheduled_new_reqs) == 1
+    assert output1.scheduled_new_reqs[0].req_id == "competing_req"
+    assert valid_req.status == RequestStatus.WAITING
+    assert valid_req in scheduler.waiting
+
+    # Process step 1 output and finish competing request so capacity frees up
+    model_runner_output1 = ModelRunnerOutput(
+        req_ids=["competing_req"],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    scheduler.update_from_output(output1, model_runner_output1)
+    scheduler.finish_requests(["competing_req"], RequestStatus.FINISHED_STOPPED)
+
+    # Step 2: Batch capacity is free again; valid request retries and schedules
+    output2 = scheduler.schedule()
+    assert len(output2.scheduled_new_reqs) == 1
+    assert output2.scheduled_new_reqs[0].req_id == "valid_req"
+    assert valid_req.status == RequestStatus.RUNNING
+    assert output2.scheduled_encoder_inputs == {"valid_req": [0]}
+
+
+def test_no_mm_input_chunking_indivisible_span_overrides_long_prefill_threshold():
+    """When multiple requests are active, long_prefill_token_threshold is active.
+    An indivisible multimodal placeholder span that fits the permanent budget
+    must override the fairness cap while respecting batch capacity, including
+    when only the speculative prefill lookahead window crosses the placeholder
+    start."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+        enable_chunked_prefill=True,
+    )
+    # Configure long_prefill_token_threshold and prefill lookahead
+    scheduler.scheduler_config.long_prefill_token_threshold = 256
+    scheduler.num_prefill_lookahead = 8
+
+    # Request 0: concurrent text request (makes num_eligible_reqs > 1)
+    text_req = create_requests(num_requests=1, num_tokens=500, req_ids=["text_0"])[0]
+    scheduler.add_request(text_req)
+
+    # Request 1: multimodal request where the placeholder span starts at offset=260.
+    # The nominal cap (256) does NOT cross start_pos (0 + 256 <= 260), but the
+    # lookahead-extended window DOES (0 + 256 + 8 = 264 > 260).
+    # Total prompt: 260 text prefix + 576 image tokens + 50 text suffix = 886 tokens.
+    mm_positions = [[PlaceholderRange(offset=260, length=576)]]
+    mm_req = create_requests(
+        num_requests=1,
+        num_tokens=886,
+        mm_positions=mm_positions,
+        req_ids=["mm_0"],
+    )[0]
+    scheduler.add_request(mm_req)
+
+    assert len(scheduler.waiting) == 2
+
+    # Step 1: Schedule
+    # Text request is capped by long_prefill_token_threshold (256 tokens).
+    # Multimodal request overrides the cap across the lookahead window boundary
+    # to schedule 836 tokens (260 text prefix + 576 indivisible image tokens),
+    # while capping subsequent text.
+    output = scheduler.schedule()
+    scheduled_req_ids = {r.req_id for r in output.scheduled_new_reqs}
+    assert text_req.request_id in scheduled_req_ids
+    assert mm_req.request_id in scheduled_req_ids
+
+    assert output.num_scheduled_tokens[text_req.request_id] == 256
+    assert output.num_scheduled_tokens[mm_req.request_id] == 836
+    assert output.scheduled_encoder_inputs == {mm_req.request_id: [0]}
+    assert mm_req.status == RequestStatus.RUNNING
+
+
+def test_no_mm_input_chunking_nearby_spans_lookahead_contention():
+    """Under concurrency with speculative prefill lookahead, multiple nearby
+    multimodal placeholder spans can form a chained cluster where scheduling
+    the first item brings the second item into the encoder window.
+
+    Verify that:
+    1. When batch capacity is temporarily constrained by competing requests,
+       rollback for the second item cascades before the first item without
+       slicing it or leaving orphaned scheduled encoder inputs, returning
+       zero tokens cleanly for that step.
+    2. Once batch capacity opens up, the fairness cap override and rollback
+       agree on the full cluster boundary (covering both items), scheduling
+       both items together without stalling.
+    """
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1500,
+        disable_chunked_mm_input=True,
+        max_model_len=4096,
+    )
+    scheduler.scheduler_config.long_prefill_token_threshold = 256
+    scheduler.num_prefill_lookahead = 8
+
+    # 3 competing text requests: text_0 (256), text_1 (256), text_2 (300).
+    # In step 1: all 3 consume 256 tokens each (total 768 tokens).
+    # Leaving 1500 - 768 = 732 tokens of available capacity.
+    text_reqs = [
+        create_requests(num_requests=1, num_tokens=256, req_ids=["text_0"])[0],
+        create_requests(num_requests=1, num_tokens=256, req_ids=["text_1"])[0],
+        create_requests(num_requests=1, num_tokens=300, req_ids=["text_2"])[0],
+    ]
+    for req in text_reqs:
+        scheduler.add_request(req)
+
+    # Multimodal request with two nearby image spans:
+    # Item 0: offset=0, length=576 (ends at 576)
+    # Item 1: offset=580, length=576 (ends at 1156)
+    # Lookahead (8) bridges them because 580 < 576 + 8 = 584.
+    # Total prompt: 1200 tokens.
+    mm_positions = [
+        [
+            PlaceholderRange(offset=0, length=576),
+            PlaceholderRange(offset=580, length=576),
+        ]
+    ]
+    mm_req = create_requests(
+        num_requests=1,
+        num_tokens=1200,
+        mm_positions=mm_positions,
+        req_ids=["mm_0"],
+    )[0]
+    scheduler.add_request(mm_req)
+
+    # Step 1: Schedule under contention.
+    # Available budget (732) is enough to cover Item 0 (576), but lookahead (8)
+    # brings Item 1 (580) into the window. Because Item 1 ends at 1156 (> 732),
+    # rollback for Item 1 (580 - 8 = 572) falls inside Item 0 (576).
+    # Rollback must cascade cleanly before Item 0 to 0 tokens, leaving no partial
+    # tokens or orphaned encoder inputs scheduled.
+    output1 = scheduler.schedule()
+    scheduled_ids1 = {r.req_id for r in output1.scheduled_new_reqs}
+    assert scheduled_ids1 == {"text_0", "text_1", "text_2"}
+    assert "mm_0" not in output1.num_scheduled_tokens
+    assert mm_req.status == RequestStatus.WAITING
+    assert mm_req in scheduler.waiting
+
+    # Finish text_0 and text_1, but keep text_2 active so concurrency remains > 1
+    # and long_prefill_token_threshold (256) stays active in step 2.
+    model_runner_output1 = ModelRunnerOutput(
+        req_ids=["text_0", "text_1", "text_2"],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    scheduler.update_from_output(output1, model_runner_output1)
+    scheduler.finish_requests(["text_0", "text_1"], RequestStatus.FINISHED_STOPPED)
+
+    # Step 2: Capacity is freed (1500 tokens). text_2 is running and needs 44 tokens,
+    # leaving 1456 tokens. With text_2 active, num_eligible_reqs == 2, so the
+    # fairness cap (256) applies. The fairness cap override and rollback agree on
+    # the full cluster boundary (1156 tokens), scheduling both items together.
+    output2 = scheduler.schedule()
+    scheduled_ids2 = {r.req_id for r in output2.scheduled_new_reqs}
+    assert mm_req.request_id in scheduled_ids2
+    assert output2.num_scheduled_tokens["text_2"] == 44
+    assert output2.num_scheduled_tokens["mm_0"] == 1156
+    assert output2.scheduled_encoder_inputs == {"mm_0": [0, 1]}
+    assert mm_req.status == RequestStatus.RUNNING
+
+
+def test_no_mm_input_chunking_lookahead_reservation_does_not_slice_span():
+    """When an unchunked multimodal span ends close to the prompt end
+    (within num_prefill_lookahead tokens), lookahead reservation must not
+    slice the span.
+
+    Verify that:
+    1. If the remaining prompt tokens fit within the permanent per-request budget,
+       _apply_long_prefill_threshold() extends the step to finish the prompt so
+       lookahead reservation does not reduce tokens below the span.
+    2. The scheduler and encoder inputs commit only on whole-item boundaries.
+    """
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    scheduler.scheduler_config.long_prefill_token_threshold = 256
+    scheduler.num_prefill_lookahead = 8
+
+    # Competing request to keep num_eligible_reqs > 1 so fairness cap is active
+    text_req = create_requests(num_requests=1, num_tokens=256, req_ids=["text_0"])[0]
+    scheduler.add_request(text_req)
+
+    # Multimodal span ends at 576, prompt ends at 580 (4 tokens remaining < 8)
+    mm_positions = [[PlaceholderRange(offset=0, length=576)]]
+    mm_req = create_requests(
+        num_requests=1,
+        num_tokens=580,
+        mm_positions=mm_positions,
+        req_ids=["mm_0"],
+    )[0]
+    scheduler.add_request(mm_req)
+
+    # Step 1: Schedule under contention
+    # Both text_req and mm_req are scheduled.
+    # text_req gets capped at 256.
+    # mm_req overrides 256: because prompt ends at 580 (within lookahead 8 of
+    # span end 576), it extends to 580 tokens to finish the prompt, so
+    # _reserve_prefill_lookahead() does not shave off 4 tokens and slice the span.
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["text_0"] == 256
+    assert output.num_scheduled_tokens["mm_0"] == 580
+    assert output.scheduled_encoder_inputs == {"mm_0": [0]}
+    assert mm_req.status == RequestStatus.RUNNING
+
+
 @pytest.mark.parametrize("enable_prefix_caching", [True, False])
 def test_schedule_concurrent_partial_requests(enable_prefix_caching: bool):
     """Test scheduling behavior with concurrent partial requests.
