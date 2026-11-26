@@ -487,15 +487,21 @@ blocked in a CPU collective with a dead rank reports the fault when this
 timeout expires. Set it explicitly, as it defaults to PyTorch's Gloo timeout
 (1,800 s).
 
-**`nixl_ep` all2all kernels** (`nixl_ep_timeout_ms`): An engine waiting on a
+**`nixl_ep` all2all kernels** (`--all2all-timeout-ms`): An engine waiting on a
 dead rank in the all2all kernel reports the fault—and completes `retry` or
 `scale_down` recovery—only after this timeout expires, since recovery must
 wait for the GPU first. Defaults to 30,000 ms; configure it alongside other
 fault tolerance settings:
 
 ```text
---fault-tolerance-config '{"nixl_ep_timeout_ms": 5000}'
+--all2all-timeout-ms 5000
 ```
+
+The flag also sets the GPU timeout of `deepep_v2` and
+`flashinfer_nvlink_one_sided`, which crash the process when it expires instead
+of masking the rank. Other backends, including `deepep_low_latency`, reject it.
+A value that is too short treats a peer that is only slow, for example one
+compiling kernels on its first step, as failed.
 
 ### Coordinating recovery
 
