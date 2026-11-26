@@ -1,0 +1,283 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The tree selective state update against the stock chain kernel.
+
+The reference for a node is FlashInfer's `selective_state_update` run as a
+chain on the rows of its root path. Both evaluate one fp32 recurrence with
+their own `exp` and `log`: within bf16 rounding, with at most 2e-3 of an output
+row and 1e-3 of a stored state in other bits (4.9e-4 and 1.3e-4 on these inputs).
+"""
+
+import pytest
+import torch
+
+from tests.models.nemotron_h.utils import (
+    CHAIN,
+    DEVICE,
+    FOUR_CARRIES,
+    HAS_TREE_KERNELS,
+    INTERLEAVED_CHAINS,
+    LATE_CHILD,
+    SKIP_REASON,
+    STAR,
+    assert_within_bf16_rounding,
+    random_tree,
+    root_path,
+    stage,
+)
+
+if not HAS_TREE_KERNELS:
+    pytest.skip(SKIP_REASON, allow_module_level=True)
+
+from vllm.config.mamba import MambaBackendEnum, MambaConfig  # noqa: E402
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (  # noqa: E402
+    FlashInferSSUBackend,
+)
+from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import (  # noqa: E402
+    _TREE_SSU_KERNEL,
+    TreeSelectiveStateUpdateKernel,
+)
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (  # noqa: E402
+    N_NODES,
+    TreeState,
+)
+
+DTYPE = torch.bfloat16
+# The Mamba2 layer of Nemotron-H, so that FlashInfer's module is the served one.
+NUM_HEADS, HEAD_DIM, STATE_SIZE, NUM_GROUPS = 128, 64, 128, 8
+OUTPUT_MAX_DIFFERING = 2e-3
+STATE_MAX_DIFFERING = 1e-3
+# The state slots of a request, in an order that is not the order of the rows.
+SLOTS = [5, 2, 7, 1, 8, 3, 6, 4]
+
+# `selective_state_update` as the decode branch of `MambaMixer2` reaches it
+# with `--mamba-backend flashinfer`.
+stock_selective_state_update = FlashInferSSUBackend(
+    MambaConfig(backend=MambaBackendEnum.FLASHINFER)
+)
+
+
+def _int32(values: list) -> torch.Tensor:
+    return torch.tensor(values, dtype=torch.int32, device=DEVICE)
+
+
+class TreeStep:
+    """The operands of one tree step, at fixed addresses."""
+
+    def __init__(self, num_reqs: int = 1, num_blocks: int | None = None) -> None:
+        rows = num_reqs * N_NODES
+
+        def empty(*shape: int, dtype: torch.dtype = DTYPE) -> torch.Tensor:
+            return torch.empty(*shape, dtype=dtype, device=DEVICE)
+
+        # The pool: the null block 0, then the state slots.
+        self.state = torch.zeros(
+            num_blocks or 1 + rows,
+            NUM_HEADS,
+            HEAD_DIM,
+            STATE_SIZE,
+            dtype=DTYPE,
+            device=DEVICE,
+        )
+        self.x = empty(rows, NUM_HEADS, HEAD_DIM)
+        self.dt = empty(rows, NUM_HEADS)
+        self.A = empty(NUM_HEADS, dtype=torch.float32)
+        self.B = empty(rows, NUM_GROUPS, STATE_SIZE)
+        self.C = empty(rows, NUM_GROUPS, STATE_SIZE)
+        self.D = empty(NUM_HEADS)
+        self.dt_bias = empty(NUM_HEADS)
+        self.state_indices = empty(num_reqs, N_NODES, dtype=torch.int32)
+        self.num_accepted_tokens = empty(num_reqs, dtype=torch.int32)
+        self.cu_seqlens = torch.arange(
+            0, rows + 1, N_NODES, dtype=torch.int32, device=DEVICE
+        )
+        self.out = empty(rows, NUM_HEADS, HEAD_DIM)
+        # The plan of the step: the tables of the staged trees.
+        self.tree = TreeState(num_reqs, DEVICE)
+        # Per request: the state the step starts from, None on the null block.
+        self.start: list[torch.Tensor | None] = []
+
+    def load(
+        self,
+        trees: list[tuple[int, ...]],
+        num_accepted: list[int],
+        slots: list[list[int]],
+        seed: int,
+    ) -> None:
+        """Write a step in place: random operands and start states, and per
+        request the plan of its tree, its state slots and the number of tokens
+        it accepted in the step before."""
+        generator = torch.Generator(DEVICE).manual_seed(seed)
+
+        def randn_(tensor: torch.Tensor) -> None:
+            tensor.copy_(torch.randn(tensor.shape, device=DEVICE, generator=generator))
+
+        for tensor in (self.x, self.dt, self.B, self.C, self.D, self.dt_bias):
+            randn_(tensor)
+        self.A.copy_(-torch.rand(NUM_HEADS, device=DEVICE, generator=generator) - 0.5)
+        for request_slots in slots:
+            for slot in set(request_slots):
+                randn_(self.state[slot])
+
+        stage(self.tree, trees)
+        self.state_indices.copy_(_int32(slots))
+        self.num_accepted_tokens.copy_(_int32(num_accepted))
+        # As the kernels: the slot of the last accepted row, the first slot if
+        # there is none.
+        start_slots = [s[max(n - 1, 0)] for s, n in zip(slots, num_accepted)]
+        self.start = [
+            None if slot == NULL_BLOCK_ID else self.state[slot].clone()
+            for slot in start_slots
+        ]
+
+    def run(self) -> None:
+        _TREE_SSU_KERNEL(
+            state=self.state,
+            x=self.x,
+            dt=self.dt,
+            A=self.A,
+            B=self.B,
+            C=self.C,
+            D=self.D,
+            dt_bias=self.dt_bias,
+            state_indices=self.state_indices,
+            num_accepted_tokens=self.num_accepted_tokens,
+            cu_seqlens=self.cu_seqlens,
+            out=self.out,
+            carry_load=self.tree.carry_load,
+            carry_save=self.tree.carry_save,
+            state_col=self.tree.state_col,
+        )
+
+
+def _chain(
+    step: TreeStep, start: torch.Tensor | None, rows: list[int]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The stock chain kernel on these rows of the step, from the state `start`.
+
+    Returns the output rows and the states it stored for them. A chain that
+    starts on the null block (`start` is None) stores none.
+    """
+    num_rows = len(rows)
+    state = torch.zeros(
+        1 + N_NODES, NUM_HEADS, HEAD_DIM, STATE_SIZE, dtype=DTYPE, device=DEVICE
+    )
+    blocks = [NULL_BLOCK_ID] * N_NODES
+    if start is not None:
+        blocks = list(range(1, N_NODES + 1))
+        state[blocks[0]] = start
+    state_indices = _int32([blocks])
+    out = torch.empty(num_rows, NUM_HEADS, HEAD_DIM, dtype=DTYPE, device=DEVICE)
+    # The operands as the decode branch of `MambaMixer2` expands them.
+    stock_selective_state_update(
+        state,
+        step.x[rows],
+        step.dt[rows][:, :, None].expand(-1, -1, HEAD_DIM),
+        step.A[:, None, None].expand(-1, HEAD_DIM, STATE_SIZE),
+        step.B[rows],
+        step.C[rows],
+        step.D[:, None].expand(-1, HEAD_DIM),
+        step.dt_bias[:, None].expand(-1, HEAD_DIM),
+        dt_softplus=True,
+        state_batch_indices=state_indices,
+        dst_state_batch_indices=state_indices,
+        out=out,
+        num_accepted_tokens=_int32([1]),
+        cu_seqlens=_int32([0, num_rows]),
+    )
+    return out, state[1 : 1 + num_rows]
+
+
+def _assert_matches_chain(step: TreeStep, trees: list[tuple[int, ...]]) -> None:
+    """Every node has the output row and the stored state of the stock chain
+    on its root path."""
+    state_indices = step.state_indices.tolist()
+    state_col = step.tree.state_col.tolist()
+    for request, parent in enumerate(trees):
+        first_row = request * N_NODES
+        for node in range(N_NODES):
+            rows = [first_row + n for n in root_path(parent, node)]
+            chain_out, chain_states = _chain(step, step.start[request], rows)
+            assert_within_bf16_rounding(
+                step.out[first_row + node], chain_out[-1], OUTPUT_MAX_DIFFERING
+            )
+            if step.start[request] is not None:
+                slot = state_indices[request][state_col[request][node]]
+                assert_within_bf16_rounding(
+                    step.state[slot], chain_states[-1], STATE_MAX_DIFFERING
+                )
+
+
+@pytest.mark.parametrize(
+    ("parent", "num_accepted"),
+    [
+        pytest.param(CHAIN, 3, id="chain"),
+        pytest.param(STAR, 3, id="star"),
+        pytest.param(LATE_CHILD, 3, id="late_child"),
+        pytest.param(FOUR_CARRIES, 3, id="four_carries"),
+        pytest.param(INTERLEAVED_CHAINS, 3, id="interleaved_chains"),
+        # Seeded random trees, each with another start slot, from the first to
+        # the last: 0 accepted tokens read the first slot, as 1 does.
+        *(
+            pytest.param(random_tree(seed), seed, id=f"random_{seed}")
+            for seed in range(N_NODES + 1)
+        ),
+    ],
+)
+def test_tree_matches_chain_on_every_root_path(
+    parent: tuple[int, ...], num_accepted: int
+):
+    """The recurrence, the carry plan, the slot of a node and the start slot."""
+    step = TreeStep()
+    # Other operands for every start slot.
+    step.load([parent], [num_accepted], [SLOTS], seed=num_accepted)
+    step.run()
+    _assert_matches_chain(step, [parent])
+
+
+def test_state_slots_beyond_32_bit_offsets():
+    """A pool larger than 2^31 elements: the offset of a slot needs 64 bits."""
+    first_slot = 2**31 // (NUM_HEADS * HEAD_DIM * STATE_SIZE)
+    step = TreeStep(num_blocks=first_slot + N_NODES)
+    slots = [first_slot + slot - 1 for slot in SLOTS]
+    step.load([INTERLEAVED_CHAINS], [3], [slots], seed=0)
+    step.run()
+    _assert_matches_chain(step, [INTERLEAVED_CHAINS])
+
+
+def test_null_start_slot_starts_from_zeros_and_stores_no_state():
+    """A request that reads the null block is not written back, as in the
+    stock kernel; its output rows are those of a zero start state."""
+    step = TreeStep()
+    step.load([LATE_CHILD], [1], [[NULL_BLOCK_ID] + SLOTS[1:]], seed=0)
+    state_before = step.state.clone()
+    step.run()
+    assert step.start == [None]
+    _assert_matches_chain(step, [LATE_CHILD])
+    assert torch.equal(step.state, state_before)
+
+
+def test_cuda_graph_replay_reads_the_plan_and_operands_of_the_step():
+    """The decode step is replayed from a CUDA graph captured on a chain: the
+    tree, the operands and the slots of a later step reach the kernel through
+    the tensors it was captured with."""
+    step = TreeStep()
+    step.load([CHAIN], [1], [SLOTS], seed=0)
+    step.run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step.run()
+
+    step.load([FOUR_CARRIES], [4], [SLOTS[::-1]], seed=1)
+    graph.replay()
+    _assert_matches_chain(step, [FOUR_CARRIES])
+
+
+def test_unsupported_layer_is_refused_at_warmup():
+    """The layer sizes of another model are refused at start-up, not served."""
+    layer = dict(
+        num_heads=NUM_HEADS, head_dim=24, state_size=STATE_SIZE, num_groups=NUM_GROUPS
+    )
+    with pytest.raises(ValueError, match="head_dim % 16 == 0"):
+        TreeSelectiveStateUpdateKernel().warmup(**layer)

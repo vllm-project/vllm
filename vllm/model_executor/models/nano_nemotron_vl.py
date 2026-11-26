@@ -1831,3 +1831,7 @@ class NemotronH_Nano_VL_V2(
     @classmethod
     def get_mamba_state_copy_func(cls):
         return NemotronHForCausalLM.get_mamba_state_copy_func()
+
+    @staticmethod
+    def get_model_state_cls():
+        return NemotronHForCausalLM.get_model_state_cls()

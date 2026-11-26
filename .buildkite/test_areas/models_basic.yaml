@@ -452,6 +452,31 @@ steps:
         - pytest -v -s tests/models/step5
         - pytest -v -s tests/models/test_initialization.py -k Step5ForConditionalGeneration
 
+- label: ":nvidia: (B200) Nemotron-H TreeFlash"
+  key: nemotron-h-treeflash-unit-tests-b200
+  timeout_in_minutes: 30
+  device: b200-k8s
+  source_file_dependencies:
+  - vllm/models/nemotron_h/
+  - vllm/v1/worker/gpu/spec_decode/treeflash/
+  - vllm/model_executor/layers/mamba/
+  - vllm/model_executor/warmup/
+  - vllm/v1/attention/backends/flashinfer.py
+  - vllm/v1/attention/backends/mamba2_attn.py
+  - vllm/v1/worker/mamba_utils.py
+  - vllm/cute_utils/
+  - tests/models/nemotron_h/
+  - tests/v1/spec_decode/test_treeflash.py
+  - tests/v1/spec_decode/test_treeflash_head.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    # The tree kernels are built for compute capability 10.x: the tests that
+    # need them skip elsewhere, also the two of v1/spec_decode named here.
+    - >-
+      pytest -v -s tests/models/nemotron_h
+      tests/v1/spec_decode/test_treeflash_head.py::test_draft_with_the_head_network
+      tests/v1/spec_decode/test_treeflash.py::test_tree_layers_are_built_only_with_tree_head
+
 - label: ":nvidia: (H200) GLM5Next"
   key: glm5next-unit-tests
   automatic_shard: true

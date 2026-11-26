@@ -990,6 +990,9 @@ class FlashInferTrtllmAPIDecode:
     dcp_query_start_loc: torch.Tensor | None = None
     """Decode query boundaries for masking empty DCP shards during reduction."""
 
+    lse: torch.Tensor | None = None
+    """Buffer that trtllm-gen decode fills with its base-2 log-sum-exp."""
+
 
 @dataclass
 class FlashInferMetadata:
@@ -3324,7 +3327,7 @@ class FlashInferImpl(AttentionImpl):
                 else:
                     q_len_per_req = num_decode_tokens // attn_metadata.num_decodes
 
-                lse = None
+                lse = attn_metadata.decode.lse
                 if use_dcp:
                     out = torch.empty(
                         decode_query.shape,

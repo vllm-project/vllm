@@ -703,6 +703,14 @@ class SpeculativeConfig:
     vocabulary. Takes precedence over `xpress_topc` in the draft
     checkpoint's config, which is used when this is unset."""
 
+    tree_head: str | None = None
+    """Path to a TreeFlash tree-head checkpoint. When set, the LiLiCorr drafter
+    proposes an 8-node draft tree (the pending token plus 7 draft tokens)
+    instead of a chain, the target verifies the tree in one forward pass and
+    drafts are accepted by sample-and-match. Only supported for a Nemotron-H
+    target on a GPU with compute capability 10.x, method="dflash" with a
+    LiLiCorr draft model and a single running request."""
+
     speculator_options: dict[str, Any] | None = None
     """Options for a custom speculator, interpreted by its `SpeculatorConfig`,
     which must list `"speculator_options"` in its `supported_options`."""
@@ -2060,7 +2068,36 @@ class SpeculativeConfig:
             )
 
         self.verify_equal_vocab_size_if_draft_model()
+        self._verify_tree_head()
         return self
+
+    def _verify_tree_head(self) -> None:
+        if self.tree_head is None:
+            return
+        requirements = {
+            "method='dflash' with a LiLiCorr draft model": (
+                self.method == "dflash"
+                and "LiLiCorrDraftModel" in self.draft_model_config.architectures
+            ),
+            # The tree fills the 8 verify rows of every step: the pending token
+            # plus 7 draft tokens.
+            "num_speculative_tokens=7": self.num_speculative_tokens == 7,
+            "enable_adaptive_verification=False": not self.enable_adaptive_verification,
+            "no num_speculative_tokens_per_batch_size": (
+                not self.uses_dynamic_speculative_decoding()
+            ),
+            # The tree nodes are one-hot drafts, and sample-and-match takes the
+            # place of the rejection sampler's acceptance test.
+            "draft_sample_method='greedy'": self.draft_sample_method == "greedy",
+            "rejection_sample_method='standard'": (
+                self.rejection_sample_method == "standard"
+            ),
+            f"an existing checkpoint file, got {self.tree_head!r}": (
+                os.path.isfile(self.tree_head)
+            ),
+        }
+        if unmet := [name for name, met in requirements.items() if not met]:
+            raise ValueError(f"tree_head requires {'; '.join(unmet)}")
 
     def verify_equal_vocab_size_if_draft_model(self):
         if (

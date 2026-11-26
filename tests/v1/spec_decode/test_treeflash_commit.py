@@ -1,0 +1,386 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""TreeFlash commit: the accepted path of a tree step, moved in the stock caches.
+
+The commit moves bytes: the caches hold random bit patterns, no kernel of the
+target runs, and after a commit every cache is compared with its expected
+content as a whole, bit for bit.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+import vllm.v1.worker.gpu.spec_decode.treeflash.commit as treeflash_commit
+from tests.models.nemotron_h.utils import (
+    random_tree,
+    requires_cuda,
+    root_path,
+    staged_tree,
+)
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.worker.gpu.spec_decode.treeflash.commit import (
+    KeyValueCommit,
+    MambaCommit,
+)
+from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (
+    CONV_HISTORY,
+    N_NODES,
+    TreeState,
+)
+
+pytestmark = requires_cuda
+
+DEVICE = "cuda"
+# Two requests per step, so that every launch also shows that a request is
+# moved in its own slots only. The cache sizes below are Nemotron-H's.
+NUM_REQS = 2
+
+# Mamba2, in bfloat16: states of 2 MiB and conv lines of two history columns
+# and one column per verify row.
+NUM_HEADS, HEAD_DIM, STATE_SIZE = 128, 64, 128
+CONV_DIM = 10240
+FIRST_ROW_COLUMN = CONV_HISTORY - 1
+CONV_COLUMNS = FIRST_ROW_COLUMN + N_NODES
+# The null block, 8 state slots per request and a block that no request holds.
+NUM_MAMBA_BLOCKS = 1 + NUM_REQS * N_NODES + 1
+
+# Key/value, as FlashInfer sees it: pages of 64 tokens, 2 heads, the fp8 key
+# and value of a token in one row of 256 bytes. A block of the cache manager
+# holds 281 pages.
+NUM_KV_HEADS, PAGE_TOKENS, ROW_BYTES = 2, 64, 256
+PAGES_PER_BLOCK = 281
+BLOCK_TOKENS = PAGES_PER_BLOCK * PAGE_TOKENS
+NUM_KV_BLOCKS = 6
+# Committed context of the two requests: the 8 rows of the first request lie
+# across two of its blocks, those of the second across two pages of a block.
+CONTEXT_LENS = (BLOCK_TOKENS - 3, PAGE_TOKENS - 5)
+
+
+def cache_config(*groups: list[str]) -> SimpleNamespace:
+    """A cache configuration with these layer names per cache group."""
+    return SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=names) for names in groups]
+    )
+
+
+# Layers 0 and 2 share a cache group; layer 1 is in a second group, which
+# holds the requests in other blocks.
+MAMBA_LAYERS = ["mamba.0", "mamba.1", "mamba.2"]
+MAMBA_CONFIG = cache_config(MAMBA_LAYERS[::2], MAMBA_LAYERS[1::2])
+ATTENTION_LAYERS = ["attention.0", "attention.1", "attention.2"]
+ATTENTION_CONFIG = cache_config(ATTENTION_LAYERS[::2], ATTENTION_LAYERS[1::2])
+
+# Draft trees as the parent of every node; node 0 is the root. On the path
+# 0-2-3-4-5-6-7 of this one the state of depth k is in slot k + 1: every
+# slot from 2 to 6 is the source of one depth and the destination of the
+# next, and so is every conv column and key/value row.
+SHIFTED_CHAIN = [-1, 0, 0, 2, 3, 4, 5, 6]
+SHIFTED_PATH = [0, 2, 3, 4, 5, 6, 7]
+TREES = [
+    # Nothing to move: every node is where a chain row of its depth is. The
+    # only tree with a path of all 7 drafts.
+    pytest.param([-1, 0, 1, 2, 3, 4, 5, 6], id="chain"),
+    # Seven paths of one draft, six of them off the spine.
+    pytest.param([-1, 0, 0, 0, 0, 0, 0, 0], id="star"),
+    pytest.param(SHIFTED_CHAIN, id="shifted_chain"),
+    # Accepted nodes on and off the spine, and paths that skip nodes.
+    pytest.param([-1, 0, 0, 2, 2, 4, 5, 0], id="late_child"),
+    pytest.param([-1, 0, 0, 1, 2, 3, 4, 5], id="interleaved_chains"),
+    *(pytest.param(random_tree(seed), id=f"random_{seed}") for seed in range(2)),
+]
+
+
+def accept(tree: TreeState, paths: list[list[int]]) -> None:
+    """What the acceptor writes when request `b` accepts `paths[b]`."""
+    for req, path in enumerate(paths):
+        tree.path[req, : len(path)] = torch.tensor(path, dtype=torch.int32)
+        tree.count[req] = len(path) - 1
+
+
+def snapshot(caches) -> list:
+    return [tuple(cache.clone() for cache in layer_caches) for layer_caches in caches]
+
+
+def restore(caches, saved) -> None:
+    for layer_caches, layer_saved in zip(caches, saved):
+        for cache, saved_cache in zip(layer_caches, layer_saved):
+            cache.copy_(saved_cache)
+
+
+def bound_mamba_commit(tree: TreeState, caches) -> MambaCommit:
+    """The commit of `caches`, bound as in a server: memory profiling
+    allocates and binds a first set of caches, which the commit must drop."""
+    commit = MambaCommit(tree)
+    for kv_caches in (snapshot(caches), caches):
+        commit.bind_kv_caches(MAMBA_CONFIG, MAMBA_LAYERS, kv_caches)
+    return commit
+
+
+def bound_key_value_commit(tree: TreeState, caches) -> KeyValueCommit:
+    """As `bound_mamba_commit`, for the key/value caches."""
+    commit = KeyValueCommit(tree)
+    for kv_caches in (snapshot(caches), caches):
+        commit.bind_kv_caches(
+            ATTENTION_CONFIG, ATTENTION_LAYERS, [cache for (cache,) in kv_caches]
+        )
+    return commit
+
+
+def mamba_step(dim_first: bool = False):
+    """The Mamba2 caches of the layers and the metadata of a step of the two
+    requests: per layer the conv state and the SSM state, and per cache group
+    the state slots of the requests."""
+    conv_shape = (CONV_DIM, CONV_COLUMNS) if dim_first else (CONV_COLUMNS, CONV_DIM)
+    ssm_shape = (NUM_HEADS, HEAD_DIM, STATE_SIZE)
+    torch.manual_seed(0)
+    caches = [
+        tuple(
+            torch.randint(
+                -(2**15),
+                2**15,
+                (NUM_MAMBA_BLOCKS, *shape),
+                dtype=torch.int16,
+                device=DEVICE,
+            ).view(torch.bfloat16)
+            for shape in (conv_shape, ssm_shape)
+        )
+        for _ in MAMBA_LAYERS
+    ]
+    slots = torch.arange(
+        1, 1 + NUM_REQS * N_NODES, dtype=torch.int32, device=DEVICE
+    ).view(NUM_REQS, N_NODES)
+    # The slots of the second group in a buffer with more columns, as a
+    # metadata builder may keep them: its rows are not 8 elements apart.
+    wide_slots = torch.zeros_like(slots).repeat(1, 2)
+    wide_slots[:, :N_NODES] = slots.flip(0, 1)
+    group_slots = [slots, wide_slots[:, :N_NODES]]
+    attn_metadata = {
+        name: SimpleNamespace(state_indices_tensor_d=group_slots[i % 2])
+        for i, name in enumerate(MAMBA_LAYERS)
+    }
+    return caches, attn_metadata
+
+
+def conv_columns(conv_state: torch.Tensor, line: int, dim_first: bool) -> torch.Tensor:
+    """The conv line of a request as `[columns, dim]`, in either layout."""
+    return conv_state[line].t() if dim_first else conv_state[line]
+
+
+def expected_mamba_caches(
+    after_step, attn_metadata, state_col, paths, dim_first: bool = False
+):
+    """The caches after the commit of `paths`, from the definition: per layer
+    and request the state of `path[k]`, which the step left in the slot of
+    column `state_col[path[k]]`, in the slot of column `k`, and its raw conv
+    row, which the step left in column `2 + path[k]`, in column `2 + k`.
+    Nothing is read from the null block or written to it."""
+    expected = snapshot(after_step)
+    for name, step_caches, caches in zip(MAMBA_LAYERS, after_step, expected):
+        slots = attn_metadata[name].state_indices_tensor_d.tolist()
+        for req, path in enumerate(paths):
+            step_line = conv_columns(step_caches[0], slots[req][0], dim_first)
+            line = conv_columns(caches[0], slots[req][0], dim_first)
+            for k, node in enumerate(path):
+                if slots[req][0] != NULL_BLOCK_ID:
+                    line[FIRST_ROW_COLUMN + k] = step_line[FIRST_ROW_COLUMN + node]
+                src, dst = slots[req][state_col[req][node]], slots[req][k]
+                if NULL_BLOCK_ID not in (src, dst):
+                    caches[1][dst] = step_caches[1][src]
+    return expected
+
+
+def key_value_step():
+    """The key/value caches of the layers after the write of a step of the
+    two requests, and the metadata of the step: per cache group the cache
+    slots of the 8 rows of each request, which continue its context."""
+    torch.manual_seed(0)
+    caches = [
+        (
+            torch.randint(
+                0,
+                256,
+                (NUM_KV_BLOCKS * PAGES_PER_BLOCK, NUM_KV_HEADS, PAGE_TOKENS, ROW_BYTES),
+                dtype=torch.uint8,
+                device=DEVICE,
+            ),
+        )
+        for _ in ATTENTION_LAYERS
+    ]
+    # Per cache group, the blocks of each request.
+    group_blocks = [[[1, 4], [2]], [[5, 2], [3]]]
+    group_slots = []
+    for blocks in group_blocks:
+        slots = []
+        for request_blocks, context_len in zip(blocks, CONTEXT_LENS):
+            for position in range(context_len, context_len + N_NODES):
+                block = request_blocks[position // BLOCK_TOKENS]
+                slots.append(block * BLOCK_TOKENS + position % BLOCK_TOKENS)
+        group_slots.append(torch.tensor(slots, device=DEVICE))
+    attn_metadata = {
+        name: SimpleNamespace(slot_mapping=group_slots[i % 2])
+        for i, name in enumerate(ATTENTION_LAYERS)
+    }
+    return caches, attn_metadata
+
+
+def expected_key_value_caches(after_step, attn_metadata, paths):
+    """The caches after the commit of `paths`, from the definition: per layer
+    and request the rows of `path[k]`, which the step wrote at the slot of
+    row `path[k]`, at the slot of row `k`. A negative slot is padding."""
+    expected = snapshot(after_step)
+    for name, (step_cache,), (cache,) in zip(ATTENTION_LAYERS, after_step, expected):
+        slots = attn_metadata[name].slot_mapping.view(NUM_REQS, N_NODES).tolist()
+        for req, path in enumerate(paths):
+            for k, node in enumerate(path):
+                src, dst = slots[req][node], slots[req][k]
+                if src >= 0 and dst >= 0:
+                    cache[dst // PAGE_TOKENS, :, dst % PAGE_TOKENS] = step_cache[
+                        src // PAGE_TOKENS, :, src % PAGE_TOKENS
+                    ]
+    return expected
+
+
+def assert_committed(caches, expected) -> None:
+    for layer_caches, layer_expected in zip(caches, expected):
+        for cache, want in zip(layer_caches, layer_expected):
+            assert torch.equal(cache.view(torch.uint8), want.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    ("parent", "dim_first"),
+    [
+        *(pytest.param(*tree.values, False, id=f"{tree.id}-SD") for tree in TREES),
+        # The layout only changes the strides that the commit reads: one tree.
+        pytest.param(SHIFTED_CHAIN, True, id="shifted_chain-DS"),
+    ],
+)
+def test_mamba_commit_moves_every_root_path(monkeypatch, parent, dim_first):
+    """The acceptance can stop at any node, at the root when no draft is
+    accepted: the commit of every root path leaves the states and the conv
+    columns of the path where a chain step leaves them, and nothing else
+    changes. Both layouts of the conv state are served through its strides."""
+    monkeypatch.setattr(treeflash_commit, "is_conv_state_dim_first", lambda: dim_first)
+    tree = staged_tree([parent] * NUM_REQS)
+    caches, attn_metadata = mamba_step(dim_first)
+    mamba_commit = bound_mamba_commit(tree, caches)
+    after_step = snapshot(caches)
+    state_col = tree.state_col.tolist()
+
+    for node in range(N_NODES):
+        paths = [root_path(parent, node), root_path(parent, N_NODES - 1 - node)]
+        accept(tree, paths)
+        restore(caches, after_step)
+
+        mamba_commit.commit(attn_metadata)
+
+        assert_committed(
+            caches,
+            expected_mamba_caches(
+                after_step, attn_metadata, state_col, paths, dim_first
+            ),
+        )
+
+
+@pytest.mark.parametrize("parent", TREES)
+def test_key_value_commit_moves_every_root_path(parent):
+    """The commit of every root path leaves the keys and values of the path
+    at `P .. P + count`, and nothing else changes: not the context before
+    `P`, not the rejected rows behind `P + count`."""
+    tree = staged_tree([parent] * NUM_REQS)
+    caches, attn_metadata = key_value_step()
+    key_value_commit = bound_key_value_commit(tree, caches)
+    after_step = snapshot(caches)
+
+    for node in range(N_NODES):
+        paths = [root_path(parent, node), root_path(parent, N_NODES - 1 - node)]
+        accept(tree, paths)
+        restore(caches, after_step)
+
+        key_value_commit.commit(attn_metadata)
+
+        assert_committed(
+            caches, expected_key_value_caches(after_step, attn_metadata, paths)
+        )
+
+
+def test_commit_moves_nothing_for_a_padded_request():
+    """The null block is neither read nor written. Request 0 is padding (a
+    dummy batch, a padded graph): the null block in every state slot, -1 in
+    every cache slot and a stale path with moves, so its conv line, the null
+    block's, must stay. Request 1 has the null block in state slot 3 only,
+    on the shifted path the source of depth 2 and the destination of depth
+    3: neither state is moved, the other depths are. With -1 in every cache
+    slot a row would move onto itself, so the guard of the key/value commit
+    is not shown here."""
+    tree = staged_tree([SHIFTED_CHAIN] * NUM_REQS)
+    paths = [SHIFTED_PATH, SHIFTED_PATH]
+    accept(tree, paths)
+    mamba_caches, mamba_metadata = mamba_step()
+    for metadata in mamba_metadata.values():
+        metadata.state_indices_tensor_d[0] = NULL_BLOCK_ID
+        metadata.state_indices_tensor_d[1, 3] = NULL_BLOCK_ID
+    kv_caches, kv_metadata = key_value_step()
+    for metadata in kv_metadata.values():
+        metadata.slot_mapping[:N_NODES] = -1
+    mamba_commit = bound_mamba_commit(tree, mamba_caches)
+    key_value_commit = bound_key_value_commit(tree, kv_caches)
+    mamba_step_caches, kv_step_caches = snapshot(mamba_caches), snapshot(kv_caches)
+
+    mamba_commit.commit(mamba_metadata)
+    key_value_commit.commit(kv_metadata)
+
+    state_col = tree.state_col.tolist()
+    assert_committed(
+        mamba_caches,
+        expected_mamba_caches(mamba_step_caches, mamba_metadata, state_col, paths),
+    )
+    assert_committed(
+        kv_caches, expected_key_value_caches(kv_step_caches, kv_metadata, paths)
+    )
+
+
+def test_mamba_commit_reads_the_state_slots_of_each_step():
+    """The state slots of a step are in buffers of the metadata builders,
+    which the commit finds again at every step: a second step whose slots
+    are in other buffers and other blocks is committed in those."""
+    tree = staged_tree([SHIFTED_CHAIN] * NUM_REQS)
+    # Only the first request has anything to move.
+    paths = [SHIFTED_PATH, [0]]
+    accept(tree, paths)
+    caches, attn_metadata = mamba_step()
+    mamba_commit = bound_mamba_commit(tree, caches)
+    mamba_commit.commit(attn_metadata)
+    # The two requests trade their blocks.
+    next_metadata = {
+        name: SimpleNamespace(
+            state_indices_tensor_d=metadata.state_indices_tensor_d.flip(0)
+        )
+        for name, metadata in attn_metadata.items()
+    }
+    step_caches = snapshot(caches)
+
+    mamba_commit.commit(next_metadata)
+
+    state_col = tree.state_col.tolist()
+    assert_committed(
+        caches, expected_mamba_caches(step_caches, next_metadata, state_col, paths)
+    )
+
+
+def test_bind_refuses_caches_that_one_launch_cannot_address():
+    """A commit kernel takes the strides of one cache for all layers."""
+    tree = TreeState(1, torch.device("cpu"))
+    names = ["layer.0", "layer.1"]
+    config = cache_config(names)
+    conv_state = torch.zeros(2, CONV_COLUMNS, 16, dtype=torch.bfloat16)
+    ssm_states = [torch.zeros(2, 4, 4, size, dtype=torch.bfloat16) for size in (8, 16)]
+    kv_caches = [torch.zeros(2, heads, 4, 8, dtype=torch.uint8) for heads in (2, 4)]
+
+    with pytest.raises(ValueError, match="one cache layout"):
+        MambaCommit(tree).bind_kv_caches(
+            config, names, [(conv_state, ssm_state) for ssm_state in ssm_states]
+        )
+    with pytest.raises(ValueError, match="one layout"):
+        KeyValueCommit(tree).bind_kv_caches(config, names, kv_caches)
