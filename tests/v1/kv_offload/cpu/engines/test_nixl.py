@@ -1,0 +1,719 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Fake-agent tests for the NIXL copy engine.
+
+The engine takes an injected NIXL agent, so these tests exercise prepped
+descriptor lists, region routing, request splitting, the compute fence and the
+failure contract without a NIC.
+"""
+
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from vllm.v1.kv_offload.cpu.engines.base import CopyBatch
+from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
+from vllm.v1.kv_offload.cpu.engines.nixl import (
+    NixlAgent,
+    NixlCopyEngine,
+    NixlEngineConfig,
+    NixlRegion,
+)
+
+PEER_A_BASE = 0x1000_0000
+PEER_B_BASE = 0x2000_0000
+
+
+class FakeAgent:
+    """NIXL agent stand-in that copies bytes between registered buffers."""
+
+    def __init__(self) -> None:
+        self.prepped: list[dict] = []
+        self.xfers: list[dict] = []
+        self.released: list[dict] = []
+        self.mem_types: list[str] = []
+        self.polls_until_done = 1
+        self.fail_check = False
+        self.fail_setup = False
+        self.raise_check = False
+        self.transfer_state = "PROC"
+        self.block: threading.Event | None = None
+        self.buffers: list[tuple[int, np.ndarray]] = []
+
+    def register(self, array: np.ndarray) -> None:
+        self.buffers.append((array.ctypes.data, array))
+
+    def _slice(self, address: int, size: int) -> np.ndarray | None:
+        for base, array in self.buffers:
+            if base <= address and address + size <= base + array.nbytes:
+                offset = address - base
+                return array[offset : offset + size]
+        return None
+
+    def get_xfer_descs(self, descs, mem_type):
+        self.mem_types.append(mem_type)
+        return list(descs)
+
+    def prep_xfer_dlist(self, agent_name, xfer):
+        handle = {"agent": agent_name, "descs": list(xfer)}
+        self.prepped.append(handle)
+        return handle
+
+    def make_prepped_xfer(
+        self, op, local_handle, local_ids, remote_handle, remote_ids, notif_msg=None
+    ):
+        if self.fail_setup:
+            raise RuntimeError("setup boom")
+        handle = {
+            "op": op,
+            "agent": remote_handle["agent"],
+            "local_ids": list(local_ids),
+            "remote_ids": list(remote_ids),
+            "local": [local_handle["descs"][i] for i in local_ids],
+            "remote": [remote_handle["descs"][i] for i in remote_ids],
+            "polls": self.polls_until_done,
+            "notif": notif_msg,
+        }
+        self.xfers.append(handle)
+        return handle
+
+    def transfer(self, handle):
+        for (local_addr, local_size, _), (remote_addr, remote_size, _) in zip(
+            handle["local"], handle["remote"]
+        ):
+            local = self._slice(local_addr, local_size)
+            remote = self._slice(remote_addr, remote_size)
+            if local is None or remote is None:
+                continue
+            if handle["op"] == "WRITE":
+                remote[:] = local
+            else:
+                local[:] = remote
+        return self.transfer_state
+
+    def check_xfer_state(self, handle):
+        if self.raise_check:
+            raise RuntimeError("state boom")
+        if self.fail_check:
+            return "ERR"
+        if self.block is not None and not self.block.is_set():
+            return "PROC"
+        if handle["polls"] > 0:
+            handle["polls"] -= 1
+            return "PROC"
+        return "DONE"
+
+    def release_xfer_handle(self, handle):
+        self.released.append(handle)
+
+
+class FakeFence:
+    def __init__(self, ready: bool = True) -> None:
+        self._released = threading.Event()
+        if ready:
+            self._released.set()
+
+    def ready(self) -> bool:
+        return self._released.is_set()
+
+    def release(self) -> None:
+        self._released.set()
+
+
+def _local(array: np.ndarray, count: int = 1) -> NixlRegion:
+    size = array.nbytes // count
+    return NixlRegion(
+        base=array.ctypes.data,
+        stride=size,
+        entry_size=size,
+        count=count,
+        mem_type="VRAM",
+    )
+
+
+def _remote(array: np.ndarray, peer: str, base: int, count: int = 1) -> NixlRegion:
+    size = array.nbytes // count
+    return NixlRegion(
+        base=base,
+        stride=size,
+        entry_size=size,
+        count=count,
+        mem_type="DRAM",
+        peer=peer,
+        remote_base=array.ctypes.data,
+    )
+
+
+def _engine(
+    agent: FakeAgent,
+    regions: list[NixlRegion],
+    *,
+    device_to_cpu: bool,
+    fence: FakeFence | None = None,
+    timeout_s: float = 1.0,
+    max_request_bytes: int = 1 << 20,
+    max_descriptors: int = 8192,
+) -> NixlCopyEngine:
+    return NixlCopyEngine(
+        NixlEngineConfig(
+            agent=NixlAgent(agent=agent, lock=threading.Lock()),
+            regions=tuple(regions),
+            record_compute_fence=lambda: fence or FakeFence(),
+            timeout_s=timeout_s,
+            max_request_bytes=max_request_bytes,
+            max_descriptors=max_descriptors,
+        ),
+        device_to_cpu=device_to_cpu,
+    )
+
+
+def _batch(src: list[int] | int, dst: list[int] | int, sizes: list[int] | int):
+    if isinstance(src, int):
+        src, dst, sizes = [src], [dst], [sizes]
+    return CopyBatch(
+        src_ptrs=np.array(src, dtype=np.uint64),
+        dst_ptrs=np.array(dst, dtype=np.uint64),
+        sizes=np.array(sizes, dtype=np.int64),
+    )
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition did not become true")
+        time.sleep(0.001)
+
+
+def test_write_moves_device_to_host() -> None:
+    agent = FakeAgent()
+    device = np.arange(64, dtype=np.uint8)
+    host = np.zeros(64, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 64), 1)
+    stream.synchronize()
+
+    np.testing.assert_array_equal(host, device)
+    assert agent.xfers[0]["op"] == "WRITE"
+    assert agent.xfers[0]["agent"] == "peer"
+    assert [p["agent"] for p in agent.prepped] == ["NIXL_INIT_AGENT", "peer"]
+    assert agent.mem_types == ["VRAM", "DRAM"]
+    assert agent.released == agent.xfers
+    assert stream.done()
+    assert stream.elapsed_seconds() >= 0
+
+
+def test_read_moves_host_to_device() -> None:
+    agent = FakeAgent()
+    device = np.zeros(64, dtype=np.uint8)
+    host = np.arange(64, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=False,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(PEER_A_BASE, device.ctypes.data, 64), 1)
+    stream.synchronize()
+
+    np.testing.assert_array_equal(device, host)
+    assert agent.xfers[0]["op"] == "READ"
+
+
+def test_submit_does_not_wait_for_the_compute_fence() -> None:
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    fence = FakeFence(ready=False)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+        fence=fence,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    submitted = threading.Event()
+
+    def submit() -> None:
+        stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+        submitted.set()
+
+    thread = threading.Thread(target=submit)
+    thread.start()
+    assert submitted.wait(1.0)
+    thread.join()
+
+    assert not stream.done()
+    assert agent.xfers == []
+    fence.release()
+    stream.synchronize()
+    assert agent.xfers
+
+
+def test_stream_is_reusable() -> None:
+    agent = FakeAgent()
+    device = np.arange(16, dtype=np.uint8)
+    first = np.zeros(8, dtype=np.uint8)
+    second = np.zeros(8, dtype=np.uint8)
+    for array in (device, first, second):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(first, "a", PEER_A_BASE),
+            _remote(second, "b", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    stream.synchronize()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
+    stream.synchronize()
+
+    np.testing.assert_array_equal(first, device[:8])
+    np.testing.assert_array_equal(second, device[8:])
+
+
+def test_abort_finalizes_a_stream_whose_submit_raised() -> None:
+    agent = FakeAgent()
+    agent.raise_check = True
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    with pytest.raises(TimeoutError, match="state is unknown"):
+        stream.synchronize()
+
+    later = engine.new_stream()
+    later.wait_for_compute()
+    with pytest.raises(TimeoutError):
+        later.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    later.abort()
+    with pytest.raises(RuntimeError, match="aborted"):
+        later.done()
+
+
+def test_compute_fence_timeout_is_fatal() -> None:
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+        fence=FakeFence(ready=False),
+        timeout_s=0.01,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    with pytest.raises(TimeoutError, match="compute fence"):
+        stream.synchronize()
+
+
+def test_done_while_posting_is_incomplete() -> None:
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original = agent.make_prepped_xfer
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        release.wait()
+        return original(*args, **kwargs)
+
+    agent.make_prepped_xfer = blocked
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+
+    assert entered.wait(1.0)
+    assert not stream.done()
+    release.set()
+    stream.synchronize()
+
+
+def test_batch_splits_by_remote_region() -> None:
+    agent = FakeAgent()
+    device = np.zeros(16, dtype=np.uint8)
+    host_a = np.zeros(8, dtype=np.uint8)
+    host_b = np.zeros(8, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(host_a, "a", PEER_A_BASE),
+            _remote(host_b, "b", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data, device.ctypes.data + 8],
+            [PEER_A_BASE, PEER_B_BASE],
+            [8, 8],
+        ),
+        2,
+    )
+    stream.synchronize()
+
+    assert [x["agent"] for x in agent.xfers] == ["a", "b"]
+    assert [x["local_ids"] for x in agent.xfers] == [[0], [1]]
+    assert [x["remote_ids"] for x in agent.xfers] == [[0], [0]]
+
+
+def test_batch_splits_by_descriptor_bound() -> None:
+    agent = FakeAgent()
+    device = np.zeros(40, dtype=np.uint8)
+    host = np.zeros(40, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device, count=5), _remote(host, "peer", PEER_A_BASE, count=5)],
+        device_to_cpu=True,
+        max_descriptors=2,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(5)],
+            [PEER_A_BASE + i * 8 for i in range(5)],
+            [8] * 5,
+        ),
+        5,
+    )
+    stream.synchronize()
+
+    assert [len(x["local_ids"]) for x in agent.xfers] == [2, 2, 1]
+
+
+def test_batch_splits_by_byte_bound() -> None:
+    agent = FakeAgent()
+    device = np.zeros(24, dtype=np.uint8)
+    host = np.zeros(24, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device, count=3), _remote(host, "peer", PEER_A_BASE, count=3)],
+        device_to_cpu=True,
+        max_request_bytes=16,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(3)],
+            [PEER_A_BASE + i * 8 for i in range(3)],
+            [8] * 3,
+        ),
+        3,
+    )
+    stream.synchronize()
+
+    assert [len(x["local_ids"]) for x in agent.xfers] == [2, 1]
+
+
+def test_jobs_run_one_at_a_time_in_submission_order() -> None:
+    agent = FakeAgent()
+    agent.block = threading.Event()
+    device = np.arange(16, dtype=np.uint8)
+    first = np.zeros(8, dtype=np.uint8)
+    second = np.zeros(8, dtype=np.uint8)
+    for array in (device, first, second):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(first, "a", PEER_A_BASE),
+            _remote(second, "b", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+    )
+    first_stream = engine.new_stream()
+    first_stream.wait_for_compute()
+    first_stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    second_stream = engine.new_stream()
+    second_stream.wait_for_compute()
+    second_stream.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
+
+    # The second job is not posted while the first one is in flight.
+    _wait_until(lambda: len(agent.xfers) == 1)
+    assert [x["agent"] for x in agent.xfers] == ["a"]
+
+    agent.block.set()
+    first_stream.synchronize()
+    _wait_until(lambda: len(agent.xfers) == 2)
+    assert [x["agent"] for x in agent.xfers] == ["a", "b"]
+    second_stream.synchronize()
+    np.testing.assert_array_equal(first, device[:8])
+    np.testing.assert_array_equal(second, device[8:])
+
+
+def test_error_state_is_a_failed_job() -> None:
+    agent = FakeAgent()
+    agent.fail_check = True
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+
+    with pytest.raises(RuntimeError, match="NIXL transfer failed"):
+        stream.synchronize()
+    assert len(agent.released) == 1
+
+
+def test_setup_error_is_a_failed_job_and_the_engine_continues() -> None:
+    agent = FakeAgent()
+    agent.fail_setup = True
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+
+    failed = engine.new_stream()
+    failed.wait_for_compute()
+    failed.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    with pytest.raises(RuntimeError, match="NIXL transfer setup failed"):
+        failed.synchronize()
+
+    agent.fail_setup = False
+    healthy = engine.new_stream()
+    healthy.wait_for_compute()
+    healthy.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    healthy.synchronize()
+    np.testing.assert_array_equal(host, device)
+
+
+def test_state_error_is_fatal_and_stops_the_engine() -> None:
+    agent = FakeAgent()
+    agent.raise_check = True
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    with pytest.raises(TimeoutError, match="state is unknown"):
+        stream.synchronize()
+
+    later = engine.new_stream()
+    later.wait_for_compute()
+    with pytest.raises(TimeoutError):
+        later.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+
+
+def test_stuck_transfer_is_fatal_and_not_released() -> None:
+    agent = FakeAgent()
+    agent.polls_until_done = 1 << 30
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+        timeout_s=0.01,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    with pytest.raises(TimeoutError, match="did not finish in time"):
+        stream.synchronize()
+    assert agent.released == []
+
+
+def test_address_outside_every_region_is_fatal() -> None:
+    agent = FakeAgent()
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(host), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    with pytest.raises(ValueError, match="outside every NIXL region"):
+        stream.submit(_batch(0, PEER_B_BASE, 8), 1)
+
+
+def test_invalid_regions_are_rejected() -> None:
+    agent = FakeAgent()
+    host = np.zeros(8, dtype=np.uint8)
+    overlapping = [
+        NixlRegion(
+            base=host.ctypes.data, stride=8, entry_size=8, count=2, mem_type="VRAM"
+        ),
+        NixlRegion(
+            base=host.ctypes.data + 8,
+            stride=8,
+            entry_size=8,
+            count=1,
+            mem_type="VRAM",
+        ),
+        _remote(host, "peer", PEER_A_BASE),
+    ]
+    with pytest.raises(ValueError, match="overlap"):
+        _engine(agent, overlapping, device_to_cpu=True)
+    missing_remote_base = NixlRegion(
+        base=PEER_A_BASE, stride=8, entry_size=8, count=1, mem_type="DRAM", peer="p"
+    )
+    with pytest.raises(ValueError, match="remote_base"):
+        _engine(agent, [_local(host), missing_remote_base], device_to_cpu=True)
+
+
+def test_large_batch_uses_the_vector_path() -> None:
+    agent = FakeAgent()
+    count = 65
+    device = np.arange(count * 8, dtype=np.uint8)
+    host = np.zeros(count * 8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=count),
+            _remote(host, "peer", PEER_A_BASE, count=count),
+        ],
+        device_to_cpu=True,
+        max_descriptors=32,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(count)],
+            [PEER_A_BASE + i * 8 for i in range(count)],
+            [8] * count,
+        ),
+        count,
+    )
+    stream.synchronize()
+
+    np.testing.assert_array_equal(host, device)
+    assert [len(x["local_ids"]) for x in agent.xfers] == [32, 32, 1]
+
+
+def test_large_batch_maps_two_remote_regions() -> None:
+    agent = FakeAgent()
+    count = 65
+    device = np.arange(count * 8, dtype=np.uint8)
+    host_a = np.zeros(33 * 8, dtype=np.uint8)
+    host_b = np.zeros(32 * 8, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=count),
+            _remote(host_a, "a", PEER_A_BASE, count=33),
+            _remote(host_b, "b", PEER_B_BASE, count=32),
+        ],
+        device_to_cpu=True,
+        max_descriptors=32,
+    )
+    remote_addresses = [
+        (PEER_A_BASE if i % 2 == 0 else PEER_B_BASE) + (i // 2) * 8
+        for i in range(count)
+    ]
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(count)],
+            remote_addresses,
+            [8] * count,
+        ),
+        count,
+    )
+    stream.synchronize()
+
+    assert [x["agent"] for x in agent.xfers] == ["a", "a", "b"]
+    assert [len(x["local_ids"]) for x in agent.xfers] == [32, 1, 32]
+
+
+def test_zero_ops_completes_immediately() -> None:
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(0, PEER_A_BASE, 0), 0)
+    assert stream.done()
+    assert stream.elapsed_seconds() == 0.0
+
+
+def test_factory_registers_nixl() -> None:
+    assert CopyEngineFactory.get_engine("nixl") is NixlCopyEngine
