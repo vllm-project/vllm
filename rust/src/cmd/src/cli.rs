@@ -1591,9 +1591,6 @@ impl FrontendArgs {
 #[educe(Debug)]
 #[command(override_usage = "vllm-rs serve <MODEL> [OPTIONS] [-- <PYTHON_ARGS>...]")]
 pub struct ServeArgs {
-    /// Send token generation to a vllm.Inference gRPC endpoint.
-    #[arg(long, conflicts_with = "headless")]
-    pub remote_generation_url: Option<String>,
     /// Only launch the managed Python headless engine and do not start the Rust
     /// frontend.
     #[arg(long)]
@@ -1611,6 +1608,9 @@ pub struct ServeArgs {
     /// the server drives engine-core. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
+    /// Send token generation to a vllm.Inference gRPC endpoint.
+    #[arg(long, conflicts_with = "headless")]
+    pub remote_generation_url: Option<String>,
 
     /// Flag to print debug information about CLI argument parsing and exit.
     #[educe(Debug(ignore))]
@@ -1661,7 +1661,7 @@ impl ServeArgs {
         Ok(())
     }
 
-    pub(super) fn to_server_config(&self) -> ServerConfig {
+    pub(super) fn to_server_config(&self) -> anyhow::Result<ServerConfig> {
         let listener_mode = match &self.uds {
             Some(path) => HttpListenerMode::BindUnix { path: path.clone() },
             None => HttpListenerMode::BindTcp {
@@ -1680,22 +1680,25 @@ impl ServeArgs {
             port,
         });
 
-        self.runtime.server_config(listener_mode, grpc_listener_mode)
-    }
-
-    pub(super) fn remote_max_model_len(&self) -> anyhow::Result<Option<NonZeroU32>> {
-        self.managed_engine
-            .max_model_len
-            .as_deref()
-            .map(|value| {
+        let mut server = self.runtime.server_config(listener_mode, grpc_listener_mode);
+        let max_model_len = if let (Some(_), Some(value)) = (
+            &self.remote_generation_url,
+            self.managed_engine.max_model_len.as_deref(),
+        ) {
+            Some(
                 parse_human_readable_int(value)
                     .and_then(|n| u32::try_from(n).ok())
                     .and_then(NonZeroU32::new)
                     .ok_or_else(|| {
                         anyhow::anyhow!("remote --max-model-len must be a positive token count")
-                    })
-            })
-            .transpose()
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        server.max_model_len = max_model_len;
+        Ok(server)
     }
 
     pub(super) fn to_engine_core_config(
