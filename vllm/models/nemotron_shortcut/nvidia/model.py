@@ -56,6 +56,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from .block_outer import SDSA_LAYER_TYPES
 from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
@@ -682,7 +683,7 @@ class NemotronShortcutTextModel(nn.Module):
                 vllm_config.quant_config,
                 vllm_config.parallel_config,
             )
-            if layer_type in ("full_attention", "shortcut_moe_attn"):
+            if layer_type in SDSA_LAYER_TYPES:
                 return ALL_LAYER_TYPES[layer_type](
                     *args, prefix=prefix, sdsa_buffers=self.sdsa_buffers
                 )
