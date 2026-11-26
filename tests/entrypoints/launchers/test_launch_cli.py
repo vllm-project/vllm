@@ -3,11 +3,13 @@
 """Unit tests for the `vllm launch` CLI subcommand."""
 
 import argparse
+import asyncio
 import hashlib
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,6 +44,13 @@ from vllm.snapshot.controller import (
     _child_engine_argv,
     create_snapshot,
     restore_snapshot,
+)
+from vllm.snapshot.device_map import (
+    SnapshotDeviceMapError,
+    apply_device_map_environment,
+    build_auto_device_map,
+    is_auto_device_map,
+    parse_device_map,
 )
 from vllm.snapshot.manifest import (
     SnapshotAttachment,
@@ -216,6 +225,7 @@ def test_snapshot_environment_contract(
 
     tools = LocalSnapshotTools()
     monkeypatch.setattr(tools, "current_identity", lambda _uuid: _runtime_identity())
+    monkeypatch.setattr(tools, "visible_gpu_uuids", lambda: ("GPU-abc",))
     manifest = tools.make_manifest(
         argparse.Namespace(
             hf_token=secret,
@@ -310,6 +320,7 @@ def test_snapshot_manifest_redacts_accepted_secret_options(case):
     engine_argv, expected = case
     tools = create_autospec(LocalSnapshotTools, instance=True)
     tools.current_identity.return_value = _runtime_identity()
+    tools.visible_gpu_uuids.return_value = ("GPU-abc",)
     tools._artifact_bytes.return_value = 0
     manifest = LocalSnapshotTools.make_manifest(
         tools,
@@ -584,6 +595,20 @@ def test_snapshot_create_rejects_invalid_config(
         snapshot_cli.validate_create_args(args)
 
 
+_SOURCE_GPU = "GPU-1111aaaa-1111-1111-1111-11111111aaaa"
+_TARGET_GPU = "GPU-2222bbbb-2222-2222-2222-22222222bbbb"
+_OTHER_GPU = "GPU-3333aaaa-3333-3333-3333-33333333ffff"
+_REMOTE_GPU_A = "GPU-4444bbbb-4444-4444-4444-44444444eeee"
+_REMOTE_GPU_B = "GPU-5555cccc-5555-5555-5555-55555555dddd"
+_REMOTE_GPU_C = "GPU-6666dddd-6666-6666-6666-66666666cccc"
+_SINGLE_MAP = f"{_SOURCE_GPU}={_TARGET_GPU}"
+_SWAP_MAP = f"{_SOURCE_GPU}={_TARGET_GPU},{_TARGET_GPU}={_SOURCE_GPU}"
+_FULL_MAP = f"{_SWAP_MAP},{_OTHER_GPU}={_OTHER_GPU}"
+_REORDERED_FULL_MAP = (
+    f"{_OTHER_GPU}={_OTHER_GPU},{_TARGET_GPU}={_SOURCE_GPU},{_SOURCE_GPU}={_TARGET_GPU}"
+)
+
+
 def _oracle(
     token_ids: tuple[int, ...] = (12095,),
     text: str = " Paris",
@@ -645,8 +670,11 @@ def _fake_snapshot_tools() -> Any:
     tools.launch_child.return_value = 100
     tools.wait_ready.return_value = _oracle()
     tools.inventory.return_value = ProcessInventory(100, (100, 101), (101,), "GPU-abc")
+    tools.visible_gpu_uuids.return_value = ("GPU-abc",)
 
-    tools.current_identity.side_effect = lambda _gpu_uuid: _runtime_identity()
+    tools.current_identity.side_effect = lambda _gpu_uuid, **_kwargs: (
+        _runtime_identity()
+    )
     tools.restore.return_value = 100
     tools.request_oracle.return_value = _oracle()
     return tools
@@ -787,6 +815,549 @@ def test_snapshot_release_marker_ignores_unknown_keys(tmp_path: Path):
     assert listener == snapshot_server.ListenerConfig(host=None, port=8000)
 
 
+def test_snapshot_release_marker_carries_the_device_map(tmp_path: Path):
+    marker = tmp_path / "release.json"
+    marker.write_text(
+        json.dumps(
+            {
+                "release": True,
+                "port": 8000,
+                "device_map": _SINGLE_MAP,
+            }
+        )
+    )
+
+    listener = snapshot_server.read_release_marker(marker)
+
+    assert listener.device_map == _SINGLE_MAP
+
+
+def test_snapshot_release_writes_the_device_map(tmp_path: Path):
+    tools = LocalSnapshotTools()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(mode=0o700)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+    tools.release(
+        work_dir,
+        "127.0.0.1",
+        port,
+        device_map=parse_device_map(_SINGLE_MAP),
+    )
+
+    marker = json.loads((work_dir / "release.json").read_text())
+    assert marker["device_map"] == _SINGLE_MAP
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        (_SOURCE_GPU, "OLD_UUID=NEW_UUID"),
+        ("0=1", "source is not a GPU UUID"),
+        (f"{_SOURCE_GPU}={_SOURCE_GPU}", "two different GPUs"),
+        (f"{_SOURCE_GPU}={_TARGET_GPU},", "OLD_UUID=NEW_UUID"),
+        (
+            f"{_SOURCE_GPU}={_TARGET_GPU},{_SOURCE_GPU}={_OTHER_GPU}",
+            "each GPU once",
+        ),
+        (
+            f"{_SOURCE_GPU}={_OTHER_GPU},{_TARGET_GPU}={_OTHER_GPU}",
+            "each GPU once",
+        ),
+        (
+            f"MIG-11111111-1111-1111-1111-111111111111={_TARGET_GPU}",
+            "source is not a GPU UUID",
+        ),
+    ],
+)
+def test_snapshot_device_map_rejects_invalid_specs(spec: str, message: str):
+    with pytest.raises(SnapshotDeviceMapError, match=message):
+        parse_device_map(spec)
+
+
+@pytest.mark.parametrize(
+    ("spec", "option"),
+    [
+        (_FULL_MAP, _FULL_MAP),
+        (_REORDERED_FULL_MAP, _REORDERED_FULL_MAP),
+        (
+            f"{_SOURCE_GPU.upper()}={_TARGET_GPU.upper()}",
+            _SINGLE_MAP,
+        ),
+        (
+            f"{_SOURCE_GPU.lower()}={_TARGET_GPU.lower()}",
+            _SINGLE_MAP,
+        ),
+    ],
+)
+def test_snapshot_device_map_parses_and_normalizes(spec: str, option: str):
+    device_map = parse_device_map(spec)
+
+    assert device_map.option == option
+    assert device_map.source_uuid in {_SOURCE_GPU, _TARGET_GPU}
+    assert device_map.target_uuid in {_SOURCE_GPU, _TARGET_GPU}
+    assert device_map.source_uuid != device_map.target_uuid
+
+
+def test_snapshot_device_map_rejects_criu_without_plugin_options(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tools = LocalSnapshotTools()
+    monkeypatch.setattr(
+        tools,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, "", ""),
+    )
+
+    with pytest.raises(SnapshotRestoreError, match="CRIU 4.3"):
+        tools.require_device_map_support()
+
+
+def test_snapshot_visible_gpu_uuids_sorts_by_pci_bus_id(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tools = LocalSnapshotTools()
+    stdout = (
+        f"00000000:AF:00.0, {_SOURCE_GPU.upper()}\n"
+        f"00000000:18:00.0, {_OTHER_GPU}\n"
+        f"00000000:9b:00.0, {_TARGET_GPU.lower()}\n"
+    )
+    monkeypatch.setattr(
+        tools,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, stdout, ""),
+    )
+
+    assert tools.visible_gpu_uuids() == (_OTHER_GPU, _TARGET_GPU, _SOURCE_GPU)
+
+    monkeypatch.setattr(
+        tools,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(
+            command, 0, "malformed-line\n", ""
+        ),
+    )
+    with pytest.raises(RuntimeError, match="unexpected nvidia-smi GPU inventory"):
+        tools.visible_gpu_uuids()
+
+
+def test_snapshot_manifest_round_trips_and_validates_gpu_inventory(tmp_path: Path):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    inventory = (_OTHER_GPU, _TARGET_GPU, _SOURCE_GPU)
+    write_manifest_atomic(
+        artifact,
+        _manifest(gpu_uuid=_SOURCE_GPU, gpu_inventory=inventory),
+    )
+
+    assert read_manifest(artifact).gpu_inventory == inventory
+
+    # A manifest written before gpu_inventory existed still loads.
+    legacy = _manifest(gpu_uuid=_SOURCE_GPU).model_dump(mode="json")
+    del legacy["gpu_inventory"]
+    (artifact / "manifest.json").write_text(json.dumps(legacy))
+    assert read_manifest(artifact).gpu_inventory == ()
+
+    for bad_inventory in (
+        (_SOURCE_GPU, _SOURCE_GPU),
+        (_OTHER_GPU, _TARGET_GPU),
+        (_SOURCE_GPU, " "),
+    ):
+        payload = _manifest(gpu_uuid=_SOURCE_GPU).model_dump(mode="json")
+        payload["gpu_inventory"] = list(bad_inventory)
+        (artifact / "manifest.json").write_text(json.dumps(payload))
+        with pytest.raises(SnapshotCompatibilityError, match="invalid snapshot"):
+            read_manifest(artifact)
+
+
+def test_snapshot_auto_device_map_single_gpu_and_short_circuit():
+    assert is_auto_device_map("auto")
+    assert is_auto_device_map(" AUTO ")
+    assert not is_auto_device_map(None)
+    assert not is_auto_device_map(_SINGLE_MAP)
+
+    mapped = build_auto_device_map(_SOURCE_GPU, (_SOURCE_GPU,), (_TARGET_GPU,))
+    assert mapped is not None
+    assert mapped.option == _SINGLE_MAP
+    assert mapped.source_uuid == _SOURCE_GPU
+    assert mapped.target_uuid == _TARGET_GPU
+
+    # A legacy manifest without gpu_inventory still auto-maps in a 1-GPU view.
+    legacy_mapped = build_auto_device_map(_SOURCE_GPU, (), (_TARGET_GPU,))
+    assert legacy_mapped == mapped
+
+    # Same GPU with unchanged visible set short-circuits to no remapping.
+    assert build_auto_device_map(_SOURCE_GPU, (_SOURCE_GPU,), (_SOURCE_GPU,)) is None
+    assert (
+        build_auto_device_map(
+            _SOURCE_GPU,
+            (_SOURCE_GPU,),
+            (_SOURCE_GPU,),
+            cuda_visible_devices=_SOURCE_GPU.upper(),
+        )
+        is None
+    )
+
+
+def test_snapshot_auto_device_map_multi_gpu_same_host_and_cross_host():
+    local = (_OTHER_GPU, _TARGET_GPU, _SOURCE_GPU)
+    remote = (_REMOTE_GPU_A, _REMOTE_GPU_B, _REMOTE_GPU_C)
+
+    # Same-host swap preserves unrelated GPUs as self-maps.
+    swapped = build_auto_device_map(
+        _SOURCE_GPU,
+        local,
+        local,
+        cuda_visible_devices=_TARGET_GPU.upper(),
+    )
+    assert swapped is not None
+    assert swapped.source_uuid == _SOURCE_GPU
+    assert swapped.target_uuid == _TARGET_GPU
+    assert swapped.option == (
+        f"{_OTHER_GPU}={_OTHER_GPU},"
+        f"{_TARGET_GPU}={_SOURCE_GPU},"
+        f"{_SOURCE_GPU}={_TARGET_GPU}"
+    )
+
+    # Same-host restore onto the captured GPU short-circuits.
+    assert (
+        build_auto_device_map(
+            _SOURCE_GPU,
+            local,
+            local,
+            cuda_visible_devices=_SOURCE_GPU,
+        )
+        is None
+    )
+
+    # Partial visible-set change keeps the captured GPU self-mapped and remaps
+    # the changed sibling so CRIU receives a complete bijection.
+    partial = build_auto_device_map(
+        _SOURCE_GPU,
+        (_SOURCE_GPU, _OTHER_GPU),
+        (_SOURCE_GPU, _TARGET_GPU),
+        cuda_visible_devices=_SOURCE_GPU,
+    )
+    assert partial is not None
+    assert partial.source_uuid == _SOURCE_GPU
+    assert partial.target_uuid == _SOURCE_GPU
+    assert partial.option == f"{_SOURCE_GPU}={_SOURCE_GPU},{_OTHER_GPU}={_TARGET_GPU}"
+
+    # Cross-host with an explicit single target UUID in CUDA_VISIBLE_DEVICES.
+    cross_targeted = build_auto_device_map(
+        _SOURCE_GPU,
+        local,
+        remote,
+        cuda_visible_devices=_REMOTE_GPU_A,
+    )
+    assert cross_targeted is not None
+    assert cross_targeted.source_uuid == _SOURCE_GPU
+    assert cross_targeted.target_uuid == _REMOTE_GPU_A
+    assert cross_targeted.option == (
+        f"{_OTHER_GPU}={_REMOTE_GPU_B},"
+        f"{_TARGET_GPU}={_REMOTE_GPU_C},"
+        f"{_SOURCE_GPU}={_REMOTE_GPU_A}"
+    )
+
+    # Cross-host without a UUID hint pairs by PCI bus slot.
+    cross_positional = build_auto_device_map(
+        _SOURCE_GPU,
+        local,
+        remote,
+        cuda_visible_devices="2",
+    )
+    assert cross_positional is not None
+    assert cross_positional.source_uuid == _SOURCE_GPU
+    assert cross_positional.target_uuid == _REMOTE_GPU_C
+    assert cross_positional.option == (
+        f"{_OTHER_GPU}={_REMOTE_GPU_A},"
+        f"{_TARGET_GPU}={_REMOTE_GPU_B},"
+        f"{_SOURCE_GPU}={_REMOTE_GPU_C}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("captured", "sources", "targets", "cuda_visible_devices", "message"),
+    [
+        (_SOURCE_GPU, (_SOURCE_GPU,), (), None, "any visible GPU"),
+        (
+            _SOURCE_GPU,
+            (_OTHER_GPU, _SOURCE_GPU),
+            (_TARGET_GPU,),
+            None,
+            "same number of visible GPUs",
+        ),
+        (
+            _SOURCE_GPU,
+            (),
+            (_OTHER_GPU, _TARGET_GPU),
+            None,
+            "manifest with gpu_inventory",
+        ),
+        (
+            _SOURCE_GPU,
+            (_OTHER_GPU, _TARGET_GPU),
+            (_REMOTE_GPU_A, _REMOTE_GPU_B),
+            None,
+            "not in the manifest",
+        ),
+        (
+            _SOURCE_GPU,
+            (_OTHER_GPU, _SOURCE_GPU),
+            (_OTHER_GPU, _TARGET_GPU),
+            _REMOTE_GPU_A,
+            "not among the visible GPUs",
+        ),
+        (
+            _SOURCE_GPU,
+            (_OTHER_GPU, _SOURCE_GPU),
+            (_OTHER_GPU, _TARGET_GPU),
+            f"{_OTHER_GPU},{_TARGET_GPU}",
+            "single GPU UUID",
+        ),
+        (
+            _SOURCE_GPU,
+            (_SOURCE_GPU,),
+            (_TARGET_GPU,),
+            "MIG-11111111-1111-1111-1111-111111111111",
+            "invalid GPU UUID",
+        ),
+        (
+            _SOURCE_GPU,
+            (_SOURCE_GPU,),
+            (_TARGET_GPU,),
+            "GPU-not-a-uuid",
+            "invalid GPU UUID",
+        ),
+        (
+            _SOURCE_GPU,
+            (_SOURCE_GPU, _OTHER_GPU),
+            (_TARGET_GPU, _TARGET_GPU),
+            None,
+            "duplicate target GPU UUID",
+        ),
+    ],
+)
+def test_snapshot_auto_device_map_rejects_invalid_inputs(
+    captured: str,
+    sources: tuple[str, ...],
+    targets: tuple[str, ...],
+    cuda_visible_devices: str | None,
+    message: str,
+):
+    with pytest.raises(SnapshotDeviceMapError, match=message):
+        build_auto_device_map(
+            captured,
+            sources,
+            targets,
+            cuda_visible_devices=cuda_visible_devices,
+        )
+
+
+@pytest.mark.parametrize(
+    ("environment", "device_map_spec", "expected", "rewritten"),
+    [
+        (
+            {
+                "CUDA_VISIBLE_DEVICES": _SOURCE_GPU,
+                "NVIDIA_VISIBLE_DEVICES": "all",
+            },
+            _SINGLE_MAP,
+            {
+                "CUDA_VISIBLE_DEVICES": _TARGET_GPU,
+                "NVIDIA_VISIBLE_DEVICES": "all",
+            },
+            1,
+        ),
+        (
+            {"CUDA_VISIBLE_DEVICES": _SOURCE_GPU.upper()},
+            _SINGLE_MAP,
+            {"CUDA_VISIBLE_DEVICES": _TARGET_GPU},
+            1,
+        ),
+        (
+            {"CUDA_VISIBLE_DEVICES": f"{_SOURCE_GPU},{_TARGET_GPU}"},
+            _SWAP_MAP,
+            {"CUDA_VISIBLE_DEVICES": f"{_TARGET_GPU},{_SOURCE_GPU}"},
+            1,
+        ),
+        (
+            {"CUDA_VISIBLE_DEVICES": f"{_SOURCE_GPU}, {_TARGET_GPU}"},
+            _SWAP_MAP,
+            {"CUDA_VISIBLE_DEVICES": f"{_TARGET_GPU}, {_SOURCE_GPU}"},
+            1,
+        ),
+        (
+            {"CUDA_VISIBLE_DEVICES": "0"},
+            _SINGLE_MAP,
+            {"CUDA_VISIBLE_DEVICES": "0"},
+            0,
+        ),
+    ],
+)
+def test_snapshot_device_map_rewrites_the_device_environment(
+    environment: dict[str, str],
+    device_map_spec: str,
+    expected: dict[str, str],
+    rewritten: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    assert apply_device_map_environment(parse_device_map(device_map_spec)) == rewritten
+    for name, value in expected.items():
+        assert os.environ[name] == value
+
+
+def test_snapshot_device_map_refreshes_cached_vllm_envs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import vllm.envs as envs
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", _SOURCE_GPU)
+    was_cached = envs._is_envs_cache_enabled()
+    envs.disable_envs_cache()
+    envs.enable_envs_cache()
+    try:
+        assert envs.CUDA_VISIBLE_DEVICES == _SOURCE_GPU
+        assert apply_device_map_environment(parse_device_map(_SINGLE_MAP)) == 1
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == _TARGET_GPU
+        assert envs.CUDA_VISIBLE_DEVICES == _TARGET_GPU
+    finally:
+        envs.disable_envs_cache()
+        if was_cached:
+            envs.enable_envs_cache()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_child_applies_device_map_before_reloading_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from vllm.entrypoints.launchers import launcher as server_launcher
+    from vllm.entrypoints.launchers.api_server import entry as api_server
+
+    events: list[tuple[object, ...]] = []
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", _SOURCE_GPU)
+
+    class FakeEngine:
+        async def collective_rpc(self, method: str, args: tuple = ()) -> None:
+            events.append(("rpc", method, args, os.environ["CUDA_VISIBLE_DEVICES"]))
+
+    @asynccontextmanager
+    async def engine_context():
+        yield FakeEngine()
+
+    async def fake_canary(_engine: object) -> Oracle:
+        return _oracle()
+
+    async def fake_release(_engine: object) -> None:
+        events.append(("release_state",))
+
+    async def fake_restore(_engine: object) -> None:
+        events.append(("restore_state", os.environ["CUDA_VISIBLE_DEVICES"]))
+
+    async def fake_wait_release(*_args: object, **_kwargs: object):
+        return snapshot_server.ListenerConfig(
+            host="127.0.0.1", port=9000, device_map=_SINGLE_MAP
+        )
+
+    class FakeSocket:
+        def close(self) -> None:
+            events.append(("close",))
+
+    async def fake_build_and_serve(*_args: object, **_kwargs: object):
+        events.append(("serve",))
+
+        async def _done() -> None:
+            return None
+
+        return asyncio.create_task(_done())
+
+    monkeypatch.setattr(
+        api_server, "build_async_engine_client", lambda _args: engine_context()
+    )
+    monkeypatch.setattr(api_server, "build_and_serve", fake_build_and_serve)
+    monkeypatch.setattr(
+        server_launcher,
+        "setup_server",
+        lambda *_args, **_kwargs: ("127.0.0.1:9000", FakeSocket()),
+    )
+    monkeypatch.setattr(snapshot_server, "run_engine_canary", fake_canary)
+    monkeypatch.setattr(snapshot_server, "_release_reloadable_state", fake_release)
+    monkeypatch.setattr(snapshot_server, "_restore_reloadable_state", fake_restore)
+    monkeypatch.setattr(snapshot_server, "detach_snapshot_streams", lambda: None)
+    monkeypatch.setattr(snapshot_server, "write_ready_atomic", lambda *_args: None)
+    monkeypatch.setattr(snapshot_server, "wait_for_release_marker", fake_wait_release)
+
+    control = snapshot_server.ControlArgs(
+        ready_file=tmp_path / "ready.json",
+        release_file=tmp_path / "release.json",
+        release_timeout_s=1,
+    )
+    await snapshot_server.run_vllm_snapshot_child(control, argparse.Namespace())
+
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == _TARGET_GPU
+    rpc_index = events.index(
+        ("rpc", "apply_snapshot_device_map", (_SINGLE_MAP,), _TARGET_GPU)
+    )
+    assert events[rpc_index + 1] == ("restore_state", _TARGET_GPU)
+
+
+@pytest.mark.parametrize(
+    ("value", "device_map_spec", "captured"),
+    [
+        (_TARGET_GPU, _SINGLE_MAP, _SOURCE_GPU),
+        (_TARGET_GPU.upper(), _SINGLE_MAP, _SOURCE_GPU),
+        (_SOURCE_GPU.upper(), None, _SOURCE_GPU),
+        (
+            f"{_TARGET_GPU.upper()},{_OTHER_GPU.upper()}",
+            _SINGLE_MAP,
+            f"{_SOURCE_GPU},{_OTHER_GPU}",
+        ),
+        (f"{_TARGET_GPU},{_SOURCE_GPU}", _SWAP_MAP, f"{_SOURCE_GPU},{_TARGET_GPU}"),
+    ],
+)
+def test_snapshot_environment_identity_follows_the_device_map(
+    value: str,
+    device_map_spec: str | None,
+    captured: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", value)
+    tools = LocalSnapshotTools()
+    monkeypatch.setattr(tools, "_plugin_identity", lambda: ())
+
+    device_map = parse_device_map(device_map_spec) if device_map_spec else None
+    identity = dict(tools._environment_identity(device_map))
+
+    expected = hashlib.sha256(b"CUDA_VISIBLE_DEVICES\0" + captured.encode()).hexdigest()
+    assert identity["CUDA_VISIBLE_DEVICES"] == expected
+
+
+def test_snapshot_environment_identity_rejects_unupdated_source_in_single_map(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", _SOURCE_GPU)
+    tools = LocalSnapshotTools()
+    monkeypatch.setattr(tools, "_plugin_identity", lambda: ())
+
+    captured = _runtime_identity(
+        gpu_uuid=_SOURCE_GPU, environment=tools._environment_identity()
+    )
+    device_map = parse_device_map(_SINGLE_MAP)
+    restored = _runtime_identity(
+        gpu_uuid=_TARGET_GPU, environment=tools._environment_identity(device_map)
+    )
+
+    with pytest.raises(SnapshotCompatibilityError, match="environment"):
+        validate_identity(captured, restored, device_map=device_map)
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -799,6 +1370,8 @@ def test_snapshot_release_marker_ignores_unknown_keys(tmp_path: Path):
         {"release": True, "port": True},
         {"release": True, "port": "8000"},
         {"release": True, "port": 8000, "host": 5},
+        {"release": True, "port": 8000, "device_map": 123},
+        {"release": True, "port": 8000, "device_map": "not-a-device-map"},
     ],
 )
 def test_snapshot_release_marker_rejects_an_invalid_payload(
@@ -1020,6 +1593,141 @@ def test_snapshot_restore_rejects_identity_mismatch(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    ("device_map_spec", "message"),
+    [
+        (f"{_OTHER_GPU}={_TARGET_GPU}", "captured on"),
+        (
+            f"{_SOURCE_GPU}={_SOURCE_GPU},{_TARGET_GPU}={_OTHER_GPU}",
+            "two different GPUs",
+        ),
+    ],
+)
+def test_snapshot_restore_rejects_a_device_map_for_another_snapshot(
+    tmp_path: Path, device_map_spec: str, message: str
+):
+    args = _restore_fixture(tmp_path, gpu_uuid=_SOURCE_GPU)
+    args.device_map = device_map_spec
+
+    tools = _fake_snapshot_tools()
+    with pytest.raises(SnapshotRestoreError, match=message):
+        restore_snapshot(args, tools=tools)
+    tools.restore.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "device_map_spec",
+    [_SINGLE_MAP, _FULL_MAP, _REORDERED_FULL_MAP],
+)
+def test_snapshot_restore_maps_the_captured_gpu_onto_the_target(
+    tmp_path: Path, device_map_spec: str
+):
+    args = _restore_fixture(tmp_path, gpu_uuid=_SOURCE_GPU)
+    args.device_map = device_map_spec
+    tools = _fake_snapshot_tools()
+    tools.current_identity.side_effect = lambda gpu_uuid, **_kwargs: _runtime_identity(
+        gpu_uuid=gpu_uuid
+    )
+
+    restore_snapshot(args, tools=tools)
+
+    tools.require_device_map_support.assert_called_once()
+    assert tools.current_identity.call_args.args == (_TARGET_GPU,)
+    identity_map = tools.current_identity.call_args.kwargs["device_map"]
+    assert identity_map.option == device_map_spec
+    assert tools.restore.call_args.kwargs["device_map"].option == device_map_spec
+    assert tools.release.call_args.kwargs["device_map"].option == device_map_spec
+
+
+@pytest.mark.parametrize(
+    ("identity_overrides", "expected_field"),
+    [
+        ({"driver_version": "different"}, "driver_version"),
+        ({"gpu_uuid": _OTHER_GPU}, "gpu_uuid"),
+    ],
+)
+def test_snapshot_restore_still_checks_fields_outside_the_device_map(
+    tmp_path: Path, identity_overrides: dict[str, str], expected_field: str
+):
+    args = _restore_fixture(tmp_path, gpu_uuid=_SOURCE_GPU)
+    args.device_map = _SINGLE_MAP
+    tools = _fake_snapshot_tools()
+    tools.current_identity.side_effect = lambda gpu_uuid, **_kwargs: _runtime_identity(
+        **{"gpu_uuid": gpu_uuid, **identity_overrides}
+    )
+
+    with pytest.raises(SnapshotCompatibilityError, match=expected_field):
+        restore_snapshot(args, tools=tools)
+    tools.restore.assert_not_called()
+
+
+def test_snapshot_restore_auto_device_map_resolves_full_bijection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    local = (_OTHER_GPU, _TARGET_GPU, _SOURCE_GPU)
+    args = _restore_fixture(tmp_path, gpu_uuid=_SOURCE_GPU, gpu_inventory=local)
+    args.device_map = "auto"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", _TARGET_GPU)
+    tools = _fake_snapshot_tools()
+    tools.visible_gpu_uuids.return_value = local
+    tools.current_identity.side_effect = lambda gpu_uuid, **_kwargs: _runtime_identity(
+        gpu_uuid=gpu_uuid
+    )
+
+    restore_snapshot(args, tools=tools)
+
+    expected_option = (
+        f"{_OTHER_GPU}={_OTHER_GPU},"
+        f"{_TARGET_GPU}={_SOURCE_GPU},"
+        f"{_SOURCE_GPU}={_TARGET_GPU}"
+    )
+    tools.visible_gpu_uuids.assert_called_once()
+    tools.require_device_map_support.assert_called_once()
+    assert tools.current_identity.call_args.args == (_TARGET_GPU,)
+    assert tools.current_identity.call_args.kwargs["device_map"].option == (
+        expected_option
+    )
+    assert tools.restore.call_args.kwargs["device_map"].option == expected_option
+    assert tools.release.call_args.kwargs["device_map"].option == expected_option
+
+
+def test_snapshot_restore_auto_device_map_short_circuits_on_same_gpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    local = (_OTHER_GPU, _TARGET_GPU, _SOURCE_GPU)
+    args = _restore_fixture(tmp_path, gpu_uuid=_SOURCE_GPU, gpu_inventory=local)
+    args.device_map = "auto"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", _SOURCE_GPU)
+    tools = _fake_snapshot_tools()
+    tools.visible_gpu_uuids.return_value = local
+    tools.current_identity.side_effect = lambda gpu_uuid, **_kwargs: _runtime_identity(
+        gpu_uuid=gpu_uuid
+    )
+
+    restore_snapshot(args, tools=tools)
+
+    tools.visible_gpu_uuids.assert_called_once()
+    tools.require_device_map_support.assert_not_called()
+    tools.current_identity.assert_called_once_with(_SOURCE_GPU)
+    assert tools.restore.call_args.kwargs["device_map"] is None
+    assert tools.release.call_args.kwargs["device_map"] is None
+
+
+def test_snapshot_restore_auto_device_map_wraps_error_before_criu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    local = (_OTHER_GPU, _TARGET_GPU, _SOURCE_GPU)
+    args = _restore_fixture(tmp_path, gpu_uuid=_SOURCE_GPU, gpu_inventory=local)
+    args.device_map = "auto"
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    tools = _fake_snapshot_tools()
+    tools.visible_gpu_uuids.return_value = (_TARGET_GPU,)
+
+    with pytest.raises(SnapshotRestoreError, match="same number of visible GPUs"):
+        restore_snapshot(args, tools=tools)
+    tools.restore.assert_not_called()
+
+
+@pytest.mark.parametrize(
     ("manifest_portable", "requested_portable"),
     [
         (True, None),
@@ -1051,6 +1759,13 @@ def test_snapshot_restore_accepts_matching_portable(tmp_path: Path):
     tools.restore.assert_called_once()
 
 
+@pytest.mark.parametrize("device_map", [_SINGLE_MAP, "auto"])
+def test_snapshot_restore_parses_the_device_map(device_map: str):
+    args = parse_snapshot("restore", "/tmp/snapshot", "--device-map", device_map)
+
+    assert args.device_map == device_map
+
+
 def test_snapshot_manifest_records_whether_the_work_dir_is_cleaned_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1059,6 +1774,7 @@ def test_snapshot_manifest_records_whether_the_work_dir_is_cleaned_up(
     external = tmp_path / "work"
     tools = LocalSnapshotTools()
     monkeypatch.setattr(tools, "current_identity", lambda _uuid: _runtime_identity())
+    monkeypatch.setattr(tools, "visible_gpu_uuids", lambda: ("GPU-abc",))
     base = argparse.Namespace(
         model_tag="Qwen/Qwen3-0.6B",
         revision=_MODEL_REVISION,
@@ -1104,7 +1820,9 @@ def test_snapshot_restore_releases_through_the_manifest_work_dir(tmp_path: Path)
 
     # The barrier marker belongs to the restoring machine's copy of the work
     # directory, never to the shared artifact.
-    tools.release.assert_called_once_with(Path("/tmp/snap-work"), "127.0.0.1", 9000)
+    tools.release.assert_called_once_with(
+        Path("/tmp/snap-work"), "127.0.0.1", 9000, device_map=None
+    )
 
 
 def test_snapshot_create_work_dir_requires_portable():
@@ -1360,6 +2078,43 @@ def test_snapshot_restore_populates_a_fresh_work_dir(
     assert "restored.pid" in [path.name for path in work_dir.iterdir()]
     assert (work_dir / "child.log").stat().st_size == 5
     assert [path.name for path in artifact.iterdir()] == ["child.log.snapshot-size"]
+
+
+def test_snapshot_restore_passes_the_device_map_to_criu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _mark_snapshot_pids_free(monkeypatch)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(mode=0o700)
+    (work_dir / "child.log").write_bytes(b"x" * 5)
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    (artifact / "child.log.snapshot-size").write_text("5\n")
+    manifest = _manifest(portable=True, work_dir=str(work_dir), gpu_uuid=_SOURCE_GPU)
+    tools = LocalSnapshotTools()
+    criu_arguments: list[list[str]] = []
+
+    def fake_criu(
+        _action: str, _artifact: Path, arguments: list[str], _work_dir: Path
+    ) -> None:
+        criu_arguments.append(list(arguments))
+        pidfile = Path(arguments[arguments.index("--pidfile") + 1])
+        pidfile.write_text("100\n")
+
+    def fake_run(command: list[str], **_kwargs: object):
+        return subprocess.CompletedProcess(command, 0, "100\n", "")
+
+    monkeypatch.setattr(tools, "_criu", fake_criu)
+    monkeypatch.setattr(tools, "_run", fake_run)
+    monkeypatch.setattr(tools, "_pin_restored_tree", lambda *_args: None)
+
+    device_map = parse_device_map(_FULL_MAP)
+    assert tools.restore(artifact, manifest, device_map=device_map) == 100
+
+    arguments = criu_arguments[0]
+    assert arguments[arguments.index("--plugin-option") + 1] == (
+        f"cuda_plugin.device-map={_FULL_MAP}"
+    )
 
 
 def test_snapshot_restore_refuses_a_work_dir_it_does_not_own(
@@ -1818,6 +2573,7 @@ def test_snapshot_inventory_records_open_generated_cache_files(
     monkeypatch.setattr(tools, "_cuda_process_rows", lambda: ("101, GPU-abc",))
     monkeypatch.setattr(tools, "_tcp_records", lambda: ())
     monkeypatch.setattr(tools, "current_identity", lambda _uuid: _runtime_identity())
+    monkeypatch.setattr(tools, "visible_gpu_uuids", lambda: ("GPU-abc",))
     inventory = tools.inventory(100, artifact, artifact)
 
     manifest = tools.make_manifest(

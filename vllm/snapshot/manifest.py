@@ -20,6 +20,12 @@ from pydantic import (
     model_validator,
 )
 
+from vllm.snapshot.device_map import (
+    DeviceMap,
+    SnapshotDeviceMapError,
+    parse_device_map,
+)
+
 
 class SnapshotCompatibilityError(RuntimeError):
     """The snapshot identity does not match the requested runtime."""
@@ -94,6 +100,7 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
     model_revision: str
     tokenizer_revision: str
     engine_argv: tuple[str, ...]
+    gpu_inventory: tuple[str, ...] = ()
     process_tree: Annotated[tuple[_PositivePid, ...], Field(min_length=1)]
     cuda_holders: Annotated[tuple[_PositivePid, ...], Field(min_length=1)]
     external_cache_files: tuple[tuple[str, str], ...] = ()
@@ -136,6 +143,16 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
             raise ValueError("work_dir must be an absolute path")
         return self
 
+    @model_validator(mode="after")
+    def _validate_gpu_inventory(self) -> Self:
+        if any(not gpu.strip() for gpu in self.gpu_inventory):
+            raise ValueError("gpu_inventory contains an empty GPU UUID")
+        if len(set(self.gpu_inventory)) != len(self.gpu_inventory):
+            raise ValueError("gpu_inventory contains duplicate GPU UUIDs")
+        if self.gpu_inventory and self.gpu_uuid not in self.gpu_inventory:
+            raise ValueError("gpu_inventory must include gpu_uuid")
+        return self
+
 
 class ReleaseMarker(BaseModel):
     """Release marker the controller writes; unknown keys are ignored."""
@@ -143,6 +160,7 @@ class ReleaseMarker(BaseModel):
     release: Literal[True]
     host: StrictStr | None = None
     port: Annotated[StrictInt, Field(ge=1, le=65535)]
+    device_map: StrictStr | None = None
 
     @field_validator("release", mode="before")
     @classmethod
@@ -151,6 +169,16 @@ class ReleaseMarker(BaseModel):
         if value is not True:
             raise ValueError("release must be JSON true")
         return value
+
+    @field_validator("device_map")
+    @classmethod
+    def _validate_device_map(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return parse_device_map(value).option
+        except SnapshotDeviceMapError as error:
+            raise ValueError(str(error)) from error
 
 
 class ReadyMarker(BaseModel):
@@ -162,18 +190,31 @@ class ReadyMarker(BaseModel):
 
 
 def validate_identity(
-    expected: SnapshotRuntimeIdentity, actual: SnapshotRuntimeIdentity
+    expected: SnapshotRuntimeIdentity,
+    actual: SnapshotRuntimeIdentity,
+    *,
+    device_map: DeviceMap | None = None,
 ) -> None:
-    """Require an exact match for every field that can affect compatibility."""
-    # ``expected`` may be a manifest, so compare the identity fields only.
+    """Require an exact match for every field that can affect compatibility.
+
+    With a device map, `expected.gpu_uuid` must match the mapped source GPU
+    and `actual.gpu_uuid` must match the mapped target GPU; every other field
+    still requires an exact match.
+    """
+    # `expected` may be a manifest, so compare the identity fields only.
     fields = set(SnapshotRuntimeIdentity.model_fields)
     expected_values = expected.model_dump(include=fields)
     actual_values = actual.model_dump(include=fields)
-    differing = [
-        name
-        for name in SnapshotRuntimeIdentity.model_fields
-        if expected_values[name] != actual_values[name]
-    ]
+    differing: list[str] = []
+    for name in SnapshotRuntimeIdentity.model_fields:
+        if name == "gpu_uuid" and device_map is not None:
+            if (
+                expected_values[name] != device_map.source_uuid
+                or actual_values[name] != device_map.target_uuid
+            ):
+                differing.append(name)
+        elif expected_values[name] != actual_values[name]:
+            differing.append(name)
     if differing:
         raise SnapshotCompatibilityError(f"snapshot mismatch: {', '.join(differing)}")
 

@@ -8,7 +8,9 @@ the engine, binds the HTTP server, and reproduces the recorded token and sampled
 token log probability before returning.
 
 This path is intended for repeatedly activating the same model and engine
-configuration on the same machine. It is not a portable model artifact.
+configuration on the same machine. It is not a portable model artifact. A
+restore can land on another GPU of the same model with `--device-map auto` or
+`--device-map OLD_UUID=NEW_UUID`.
 
 A snapshot is in-place by default: the artifact stays where it was created, the
 host keeps the generated caches the engine depends on, and restore refuses to
@@ -44,6 +46,7 @@ Snapshots currently require:
   [Security guide](../usage/security.md).
 - [CRIU](https://github.com/checkpoint-restore/criu), its CUDA plugin, a
   `cuda-checkpoint`-compatible helper, and `nvidia-smi` on `PATH`.
+  `--device-map` requires CRIU 4.3 or newer with the matching CUDA plugin.
 - Root or passwordless `sudo` for CRIU.
 - `io_uring` disabled before launch because CRIU cannot dump it. Use
   `kernel.io_uring_disabled=1` for an unprivileged process. A process running
@@ -156,18 +159,102 @@ model files and KV cache before binding HTTP, then reproduces the canary or
 tears down the restored tree. The inspect command prints that identity and
 canary without executing the saved process.
 
+## Restoring onto another GPU
+
+`--device-map auto` or `--device-map OLD_UUID=NEW_UUID` restores onto another
+GPU of the same model. `vllm snapshot inspect` prints the captured `gpu_uuid`
+and `gpu_inventory`; `nvidia-smi -L` lists the UUIDs on the restore host:
+
+```bash
+vllm snapshot restore /snapshots/qwen3-0.6b \
+  --device-map auto \
+  --host 0.0.0.0 --port 8000
+```
+
+Snapshot creation records the visible GPUs in PCI bus order in `gpu_inventory`.
+With `--device-map auto`, restore queries the GPUs visible on the restore host
+in PCI bus order and builds a full bijection covering all of them:
+
+- In a single-GPU container, `auto` maps the captured GPU onto the container's
+  single visible GPU (even for older manifests that omit `gpu_inventory`).
+- On a multi-GPU host, if `CUDA_VISIBLE_DEVICES` names a single GPU UUID,
+  `auto` maps the captured GPU onto that target and pairs the remaining GPUs
+  (keeping unchanged UUIDs mapped to themselves and pairing any remaining ones
+  in PCI bus order). Otherwise it pairs captured and local GPUs by PCI bus slot.
+- If `auto` resolves to the captured GPU with the same visible GPU set, restore
+  proceeds without remapping and does not require CRIU 4.3.
+- `auto` fails before CRIU runs if the visible GPU count differs from capture,
+  if `CUDA_VISIBLE_DEVICES` names multiple UUIDs or an unknown UUID, or if a
+  multi-GPU restore uses an older manifest without `gpu_inventory`.
+
+To specify the mapping explicitly, pass `OLD_UUID=NEW_UUID` pairs directly:
+
+```bash
+vllm snapshot restore /snapshots/qwen3-0.6b \
+  --device-map GPU-<captured>=GPU-<target> \
+  --host 0.0.0.0 --port 8000
+```
+
+An explicit map must cover the UUID recorded in the manifest, and its target
+must be a different GPU of the same model with the same driver. CRIU 4.3 or
+newer passes the mapping to the CUDA plugin as `cuda_plugin.device-map`, and
+the plugin rewrites the captured CUDA state during restore. The restored server
+and its workers then apply the same map to the GPU UUIDs in
+`CUDA_VISIBLE_DEVICES` and `NVIDIA_VISIBLE_DEVICES` (and refresh the process
+`vllm.envs` cache), so a process started after restore sees the target GPU under
+the name it expects.
+
+Snapshot identity checks `CUDA_VISIBLE_DEVICES`: set it on the restore host the
+way it was set for create, with the target UUID in place of the captured one;
+if it was unset for create, leave it unset. `NVIDIA_VISIBLE_DEVICES` is not
+part of the environment identity check, though setting it to the target GPU is
+still recommended in containers and its UUID entries are rewritten after
+restore as well. Only GPU UUID entries are rewritten. An index entry such as
+`0`, or an unset `CUDA_VISIBLE_DEVICES`, is left alone: in a container that
+exposes one GPU it still selects that GPU, but on a host with several GPUs a
+child process the restored tree starts later can still create a new CUDA
+context on physical GPU 0 or the captured index. On a multi-GPU host, use UUID
+entries when later processes may create a new CUDA context.
+
+One pair maps the captured GPU to the target, and additional pairs cover the
+other GPUs visible to the CUDA checkpoint helper (in any order). A one-pair map
+is complete only when the CUDA checkpoint helper sees one GPU, as in a
+container started with one device. On a host or container where the helper sees
+several GPUs, pass `--device-map auto` or the full mapping, for example:
+
+```bash
+vllm snapshot restore /snapshots/qwen3-0.6b \
+  --device-map \
+  "GPU-<captured>=GPU-<target>,GPU-<target>=GPU-<captured>,GPU-<other>=GPU-<other>" \
+  --host 0.0.0.0 --port 8000
+```
+
+The map must cover every GPU visible to the CUDA checkpoint helper; a partial
+map fails with `invalid argument`. `CUDA_VISIBLE_DEVICES` only filters the CUDA
+API, not `nvidia-smi`/NVML, so a container entrypoint that passes one GPU is the
+simplest one-pair layout.
+
+The rest of the identity still has to match: host identity (`/etc/machine-id`),
+kernel, driver, installed vLLM and PyTorch versions, model revision, engine
+arguments, CRIU binaries, and the other selected environment variables.
+`--portable` makes the artifact carry its file paths and generated caches, but
+it does not relax those fields: another host also has to present the same
+machine-id, kernel, and driver.
+
 ## Restore behavior
 
 Restore fails before CRIU runs if the saved identity does not match the current
-host. It does not silently fall back to ordinary startup. Before CRIU runs, the
-paths the artifact carries are reproduced from it: a missing file is written
-back, a file that exists with the captured content is left alone, and a file
-whose content differs fails the restore instead of being overwritten. Anything
-that step wrote is removed again when the restore later fails. After CRIU
-restores the process tree, vLLM releases the saved engine to bind the requested
-HTTP address and checks the first generated token and sampled-token log
-probability against the snapshot canary. The command returns only after that
-check passes. The restored API server continues to run as a detached process.
+host. With `--device-map`, the captured GPU UUID is the only identity field the
+mapping replaces. Restore does not silently fall back to ordinary startup.
+Before CRIU runs, the paths the artifact carries are reproduced from it: a
+missing file is written back, a file that exists with the captured content is
+left alone, and a file whose content differs fails the restore instead of being
+overwritten. Anything that step wrote is removed again when the restore later
+fails. After CRIU restores the process tree, vLLM releases the saved engine to
+bind the requested HTTP address and checks the first generated token and
+sampled-token log probability against the snapshot canary. The command returns
+only after that check passes. The restored API server continues to run as a
+detached process.
 
 The pre-release port probe is best-effort only. It neither reserves the port
 nor authenticates the listener that appears afterward.
@@ -189,11 +276,12 @@ snapshot or external CRIU operation may use a shared `/dev/shm` mount at a time.
 - Artifacts are not guaranteed to survive a power loss. The manifest is
   fsynced, but publication does not explicitly flush all captured payload files
   and directories. Recreate the artifact after an unclean host shutdown.
-- Restore currently requires the same host, GPU, driver, kernel, Python,
-  PyTorch, installed vLLM version, model revision, engine arguments,
-  selected effective environment variables, and CRIU plugin binaries. An unset
-  `NCCL_IB_DISABLE` therefore matches the snapshot donor default of `1`, while
-  an explicit different value does not.
+- Restore currently requires the same host identity, driver, kernel, Python,
+  PyTorch, installed vLLM version, model revision, engine arguments, selected
+  effective environment variables, and CRIU plugin binaries. The GPU must be
+  the same model; `--device-map` selects a different unit automatically or by
+  UUID. An unset `NCCL_IB_DISABLE` therefore matches the snapshot donor default
+  of `1`, while an explicit different value does not.
 - Only dense float16 TP1 has been validated. Other model formats depend on their
   existing sleep level 2 reload support; distributed and RDMA snapshots are not
   supported. The snapshot-only NCCL default does not change ordinary serve or
