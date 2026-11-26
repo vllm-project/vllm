@@ -23,6 +23,18 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _pull_remote_params_ready(params: dict[str, Any]) -> bool:
+    return bool(params.get("remote_block_ids")) and all(
+        params.get(key) is not None
+        for key in (
+            "remote_engine_id",
+            "remote_request_id",
+            "remote_host",
+            "remote_port",
+        )
+    )
+
+
 class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     """Pull-specific scheduler logic (READ-based KV transfer)."""
 
@@ -33,6 +45,15 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+
+    def on_new_request(self, request: "Request") -> None:
+        params = request.kv_transfer_params
+        if not isinstance(params, dict):
+            return
+        if params.get("do_remote_prefill") and not _pull_remote_params_ready(params):
+            logger.warning("Ignoring incomplete NIXL Pull remote prefill parameters.")
+            params["do_remote_prefill"] = False
+        super().on_new_request(request)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -59,27 +80,20 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
-        if params is not None and params.get("do_remote_prefill"):
-            # Remote prefill: get all prompt blocks from remote.
+        if not isinstance(params, dict):
+            return 0, False
+
+        if params.get("do_remote_prefill"):
+            if not _pull_remote_params_ready(params):
+                params["do_remote_prefill"] = False
+                self._stop_heartbeat(request.request_id)
+                return 0, False
             actual = self._get_remote_prefill_token_count(request)
             count = actual - num_computed_tokens
             if count > 0:
                 return count, True
 
-        if (
-            params is not None
-            and params.get("do_remote_decode")
-            and params.get("remote_block_ids")
-            and all(
-                p in params
-                for p in (
-                    "remote_engine_id",
-                    "remote_request_id",
-                    "remote_host",
-                    "remote_port",
-                )
-            )
-        ):
+        if params.get("do_remote_decode") and _pull_remote_params_ready(params):
             # Decode node has kv blocks for part of prefill request, so, provide them
             # as an external token count to scheduler.
             # The tokens will be loaded if not already present
@@ -118,7 +132,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
-        if not params:
+        if not isinstance(params, dict) or not params:
             return
 
         if params.get("do_remote_decode") or (
@@ -134,52 +148,30 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             and self.is_bidirectional_kv_xfer_enabled
             and not params.get("_remote_blocks_processed")
         ):
-            if params.get("remote_block_ids"):
-                if all(
-                    p in params
-                    for p in (
-                        "remote_engine_id",
-                        "remote_request_id",
-                        "remote_host",
-                        "remote_port",
-                    )
-                ):
-                    # If remote_blocks and num_external_tokens = 0, we have
-                    # a full prefix cache hit on the local node. We need to call
-                    # send_notif in _read_blocks to free the memory on the remote node.
+            if _pull_remote_params_ready(params):
+                # A full local cache hit still needs an empty receive so the
+                # worker can notify the producer to release its blocks.
+                unhashed_local_block_ids: BlockIds = (
+                    blocks.get_unhashed_block_ids_all_groups()
+                    if num_external_tokens > 0
+                    else ()
+                )
+                local_block_ids = self.get_exchange_clipped_blocks(
+                    unhashed_local_block_ids
+                )
+                # Each group's local cache hit fixes where its DCP slice starts.
+                local_num_computed_blocks = blocks.get_num_hashed_blocks_per_group()
 
-                    unhashed_local_block_ids: BlockIds = (
-                        blocks.get_unhashed_block_ids_all_groups()
-                        if num_external_tokens > 0
-                        else ()
-                    )
-                    local_block_ids = self.get_exchange_clipped_blocks(
-                        unhashed_local_block_ids
-                    )
-                    # Blocks covered by the local prefix cache, per KV cache group.
-                    # Each count fixes where that group's DCP slice starts, which the
-                    # worker needs to line up with the remote's slice.
-                    local_num_computed_blocks = blocks.get_num_hashed_blocks_per_group()
-
-                    # Get unhashed blocks to pull from remote. Mind that a full prefix
-                    # cache hit is indicated with an empty list.
-                    self._reqs_need_recv[request.request_id] = (
-                        request,
-                        local_block_ids,
-                        local_num_computed_blocks,
-                        # Parked in WAITING_FOR_REMOTE_KVS only when there is
-                        # something to pull; a full local hit stays RUNNING.
-                        num_external_tokens > 0,
-                    )
-
-                else:
-                    logger.warning(
-                        "Got invalid KVTransferParams: %s. This "
-                        "request will not utilize KVTransfer",
-                        params,
-                    )
-            else:
-                assert num_external_tokens == 0
+                self._reqs_need_recv[request.request_id] = (
+                    request,
+                    local_block_ids,
+                    local_num_computed_blocks,
+                    # Parked in WAITING_FOR_REMOTE_KVS only when there is
+                    # something to pull; a full local hit stays RUNNING.
+                    num_external_tokens > 0,
+                )
+            elif num_external_tokens > 0 or params.get("remote_block_ids"):
+                logger.warning("Ignoring incomplete NIXL Pull remote parameters.")
             # Only trigger 1 KV transfer per request.
             params["do_remote_prefill"] = False
             params["_remote_blocks_processed"] = True
@@ -202,7 +194,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             request.status,
             params,
         )
-        if not params:
+        if not isinstance(params, dict) or not params:
             return False, None
 
         is_p_node = bool(params.get("do_remote_decode"))
@@ -221,7 +213,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # To avoid stranding the prefill blocks in the prefill instance,
             # we must add empty block_ids to _reqs_need_recv so that our
             # worker side will notify and free blocks in the prefill instance.
-            self._reqs_need_recv[request.request_id] = (request, [], (), False)
+            if _pull_remote_params_ready(params):
+                self._reqs_need_recv[request.request_id] = (request, [], (), False)
             params["do_remote_prefill"] = False
             return False, None
 
