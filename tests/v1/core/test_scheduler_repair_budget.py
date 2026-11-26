@@ -1325,6 +1325,61 @@ def test_repair_txn_admitted_from_waiting_queue_publishes_only_on_commit():
     assert publications == [RESTORED]
 
 
+def test_repair_of_the_first_block_is_admitted_without_a_second_load():
+    """The failed object is the request's first block: the rollback boundary
+    is 0 and the plan owner is promoted with num_computed_tokens == 0. It
+    keeps the blocks of its failed load and must be admitted as its repair,
+    not sent through the waiting queue's fresh-admission branch (a second
+    external load of the same claim, whose promotion would publish the failed
+    block before the verdict)."""
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    admit_async_external_hit(scheduler, r1, 3072)
+    plan = _failed_async_load(
+        scheduler, r1, failed_block_idx=0, token_span=(0, BS), rollback_boundary=0
+    )
+    assert plan.repair_span == (0, BS)
+    # The identity of the failed transfer attempt, assigned at its admission.
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    block_pool = scheduler.kv_cache_manager.block_pool
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+
+    out2 = scheduler.schedule()
+    assert out2.repair_works is not None
+    assert scheduler._req_transfer_generation[r1.request_id] == generation
+    assert r1.request_id in scheduler._delayed_repair_txn_pubs
+    for bid in block_ids:
+        assert block_pool.blocks[bid].block_hash is None
+
+    drive_repair_result(
+        scheduler,
+        r1,
+        out2,
+        structural_check=True,
+        plan=plan,
+        span=plan.repair_span,
+    )
+    assert r1.num_computed_tokens == RESTORED
+    for bid in block_ids[: RESTORED // BS]:
+        assert block_pool.blocks[bid].block_hash is not None
+
+    # The request continues with its local tail, then its tokens.
+    out3 = scheduler.schedule()
+    assert out3.num_scheduled_tokens == {r1.request_id: 3328 - RESTORED}
+    scheduler.update_from_output(
+        out3, create_model_runner_output(reqs=[r1], use_eos=False)
+    )
+    assert r1.num_computed_tokens == 3328
+    out4 = scheduler.schedule()
+    assert out4.num_scheduled_tokens == {r1.request_id: 1}
+    scheduler.update_from_output(
+        out4, create_model_runner_output(reqs=[r1], use_eos=False)
+    )
+    assert len(r1.output_token_ids) == 2
+    assert r1.num_computed_tokens == 3329
+
+
 def test_pending_plan_suppresses_step_outputs():
     """While a recovery plan is pending, an arriving step output for the
     damaged request is suppressed: under async scheduling a schedule-ahead
