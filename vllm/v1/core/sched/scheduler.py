@@ -73,6 +73,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
     KVCacheConfig,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
@@ -209,6 +210,63 @@ class Scheduler(SchedulerInterface):
     # state (bare instances never park a claim).
     _parked_async_claims: dict[str, _ParkedClaim] = {}
     _async_loads_held = False
+
+    # Mixed full-forward repair, opt-in and off by default. When a harness
+    # turns it on (a Scheduler subclass), a full-depth recovery plan is
+    # admitted inside the ordinary budget loops of a step that also
+    # serves healthy requests, and the model runner executes it through
+    # the ONE ordinary full-depth forward of that batch. Every other plan
+    # keeps the exclusive repair-only step exactly as published (see
+    # _repair_rides_mixed_step).
+    REPAIR_MIXED_FORWARD = True
+
+    def _repair_rides_mixed_step(self, plan: RecoveryPlan) -> bool:
+        """Whether a DETECTED plan may share its admission step with
+        ordinary work (the mixed full-forward repair).
+
+        Only what the mixed path was built for qualifies: the switch on
+        under the repair policy, a full-depth plan (the mixed step runs
+        the ordinary full-depth forward, so a layer-limited plan keeps
+        the exclusive repair-only step) over an intermediate span of a
+        text-only request that is RUNNING, on the single full-attention
+        KV cache group. Anything else -- hybrid and other attention
+        layouts, encoder inputs -- is refused here and takes the
+        published exclusive step unchanged.
+
+        Asynchronous scheduling is no refusal: the step's kind is one
+        predicate for the engine and the model runner
+        (vllm.v1.core.sched.output.repair_only_step), so a mixed step is
+        sampled and carries its verdicts like any ordinary step, and the
+        repair policy itself is admitted under async scheduling only by
+        a class that sets REPAIR_ASYNC_SCHEDULING_PERMISSION (the
+        production guard of __init__ stays closed).
+
+        The owner must be RUNNING: the waiting-queue admission publishes
+        the request's blocks before the repair runs, which the exclusive
+        step's freeze makes harmless but a mixed step would not (a
+        same-prefix request of the same pass could match them).
+        """
+        if not (self.REPAIR_MIXED_FORWARD and self.repair_kv_load_failures):
+            return False
+        request = self.requests.get(plan.request_id)
+        if request is None or request.status != RequestStatus.RUNNING:
+            return False
+        if request.has_encoder_inputs:
+            return False
+        if (
+            self.num_prefill_lookahead
+            or plan.layer_end
+            != self.vllm_config.model_config.hf_config.num_hidden_layers
+            # The repaired rows must be an intermediate chunk: a final
+            # chunk would sample a token for a request whose output the
+            # step must not produce.
+            or plan.region_span[1] >= request.num_tokens
+        ):
+            return False
+        groups = self.kv_cache_config.kv_cache_groups
+        return len(groups) == 1 and isinstance(
+            groups[0].kv_cache_spec, FullAttentionSpec
+        )
 
     def __init__(
         self,
