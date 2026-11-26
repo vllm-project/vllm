@@ -935,16 +935,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         layer's actual views against the binding (shape and strides)
         before the first write and refuses on any disagreement (a
         missing binding refuses the repair).
+
+        The block size is the manager block size of the KV cache group: a KV
+        cache group (`KVCacheGroup`) carries the layer specs and the group
+        block size. The repair policy is single-group (the scheduler refuses
+        a multi-group model at init), so the first group's block size is the
+        manager block size of the views. The layout is the resolved one the
+        views were created with.
         """
-        spec_block_size = (
-            self.kv_cache_config.kv_cache_groups[0].block_size
-            if self.kv_cache_config is not None and self.kv_cache_config.kv_cache_groups
-            else None
-        )
-        if spec_block_size is None:
+        if self.kv_cache_config is None or not self.kv_cache_config.kv_cache_groups:
             return None
+        group = self.kv_cache_config.kv_cache_groups[0]
         return core_logical_repair_binding(
-            spec_block_size, self.cache_config.kv_cache_layout
+            group.block_size, self.cache_config.kv_cache_layout
         )
 
     def _init_kv_zero_meta(self) -> None:
