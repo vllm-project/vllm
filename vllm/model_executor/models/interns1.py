@@ -865,7 +865,10 @@ class InternS1ForConditionalGeneration(
     # -- SupportsEncoderCudaGraph protocol methods --
 
     def get_encoder_cudagraph_config(self):
-        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
 
         return EncoderCudaGraphConfig(
             modalities=["image", "video"],
@@ -874,6 +877,13 @@ class InternS1ForConditionalGeneration(
             # the only graph-recorded buffer is pixel_values itself.
             buffer_keys=["pixel_values"],
             out_hidden_size=self.config.text_config.hidden_size,
+            # Every tile (and every video frame) becomes num_image_token
+            # tokens, so budgets in whole tiles fit batches without padding.
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self.num_image_token
+                )
+            },
         )
 
     def get_input_modality(
