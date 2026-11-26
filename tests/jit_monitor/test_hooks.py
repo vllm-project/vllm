@@ -136,6 +136,9 @@ def _patch_jit_modules(fake_knobs, *, cute_compile=_fake_cute_compile):
             sys.modules,
             {
                 "triton": fake_triton,
+                "triton.runtime": SimpleNamespace(
+                    jit=SimpleNamespace(serialize_specialization_data=repr)
+                ),
                 **_fake_cute_import_modules(cute_compile),
                 **_fake_flydsl_import_modules(),
                 **_fake_tilelang_import_modules(),

@@ -1101,6 +1101,12 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
 
         start = time.perf_counter()
         try:
+            # Both KDA compilers check the concrete TVM-FFI type on return.
+            if getattr(func, "__module__", None) in (
+                "flashinfer.kda_kernels.sm120_prefill.decomp",
+                "flashinfer.kda_kernels.sm120_prefill.fused",
+            ):
+                raise _Uncacheable("SM120 KDA requires the concrete TVM-FFI callable")
             key = _cache_key(self, func, args, kwargs)
         except Exception as e:
             reason = str(e) if isinstance(e, _Uncacheable) else repr(e)

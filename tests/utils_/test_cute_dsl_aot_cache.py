@@ -16,6 +16,7 @@ from contextlib import suppress
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pybase64
 import pytest
 import torch
 
@@ -95,6 +96,31 @@ def test_code_identity_follows_file_contents(tmp_path, path, content):
     before = _code_digest(package)
     (package / path).write_bytes(content)
     assert _code_digest(package) != before
+
+
+def test_code_identity_detects_same_size_edit_with_stale_wheel_record(
+    monkeypatch, tmp_path
+):
+    package = tmp_path / "aot_test_compiler"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    binary = package / "compiler.so"
+    binary.write_bytes(b"old")
+    digest = pybase64.urlsafe_b64encode(hashlib.sha256(b"old").digest()).rstrip(b"=")
+    metadata = tmp_path / "aot_test_compiler-1.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: aot-test-compiler\nVersion: 1\n")
+    (metadata / "RECORD").write_text(
+        f"{package.name}/{binary.name},sha256={digest.decode()},3\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(aot, "_SOURCE_PACKAGES", ())
+    monkeypatch.setattr(aot, "_BINARY_PACKAGES", (package.name,))
+    monkeypatch.setattr(aot, "_KEY_DISTRIBUTIONS", ("aot-test-compiler",))
+    monkeypatch.setattr(aot, "_runtime_libraries", lambda: [])
+    before = aot._code_identity()
+    binary.write_bytes(b"new")
+    assert aot._code_identity() != before
 
 
 def test_env_identity_ignores_only_cache_locations():
@@ -185,6 +211,14 @@ def _env_reads(tree: ast.Module) -> set[str]:
 
 
 _HOST_ENV_READS = {
+    # Only sizes the host-selected scratch buffers in _candidate_buffers.
+    "models/deepseek_v41/nvidia/ops/candidate_indexer.py": {
+        "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"
+    },
+    # build_merge captures the flag; IndexerLocalTopk carries it in owner state.
+    "models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/topk_exchange.py": {
+        "VLLM_KIMI_K3_DSA_LL64"
+    },
     # Read per forward and passed to the kernel as a runtime argument.
     "models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py": {
         "VLLM_MOE_SKIP_PADDING"
@@ -787,6 +821,19 @@ def aot_runtime(dsl_stubs, monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_CUTE_DSL_AOT_CACHE", "1")
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
     return CompileCallable, Compiled
+
+
+@pytest.mark.parametrize("variant", ["fused", "decomp"])
+def test_sm120_kda_keeps_the_concrete_compiler_result(aot_runtime, variant):
+    CompileCallable, Compiled = aot_runtime
+
+    def entry():
+        return Compiled()
+
+    entry.__module__ = f"flashinfer.kda_kernels.sm120_prefill.{variant}"
+    assert aot.maybe_enable_cute_dsl_aot_cache()
+    for _ in range(2):
+        assert type(CompileCallable()._compile(entry)) is Compiled
 
 
 @pytest.mark.parametrize("mutation", ["inplace", "replaced", "deleted"])

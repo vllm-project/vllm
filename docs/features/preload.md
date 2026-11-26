@@ -713,7 +713,9 @@ Anything the AOT cache cannot handle compiles as usual: compiles it cannot key
 exactly (for example a `torch.Tensor` argument or code it cannot fingerprint),
 compiles that ask for no caching, dumps, device functions or link libraries
 (`CUTE_DSL_NO_CACHE`, `CUTE_DSL_KEEP*` and the matching compile options),
-processes without a CUDA device and results that cannot be exported. A
+processes without a CUDA device and results that cannot be exported. FlashInfer's
+SM120 KDA prefill kernels use their own cache because their callers require
+the compiler's concrete TVM-FFI type. A
 missing, damaged, older-format or unloadable entry is a miss and is replaced
 by the recompiled kernel. A read-only cache directory still serves hits; one
 that cannot be created disables the cache. A kernel loaded from the cache is
@@ -736,6 +738,8 @@ every kernel.
     Cache entries are executable code and pickled metadata. Only processes
     trusted to run code in the deployment may write
     `<VLLM_CACHE_ROOT>/cute_dsl_aot` or `CUTE_DSL_CACHE_DIR`. The AOT cache
+    trusts the directory owner. Protect the parent directory too, so only trusted
+    users can create or replace the cache directory. The loader
     ignores entries that are world-writable or owned by a user other than the
     current one, root or the directory's owner, so it is not meant to be shared
     between users. Checksums detect damaged entries, not deliberate tampering.

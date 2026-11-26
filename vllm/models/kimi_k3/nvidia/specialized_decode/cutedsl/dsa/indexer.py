@@ -64,7 +64,7 @@ from ..common.primitives import (
     store_shared_words,
 )
 from .index import FP4_ENTRY, fp4_query_views, is_fp4_cache
-from .topk_exchange import ll_push
+from .topk_exchange import LL64, ll_push
 
 PAGE = 64  # keys per indexer cache block
 DIM = 128
@@ -1980,6 +1980,7 @@ class IndexerLocalTopk:
         # exchange (W > 0): also push each row's B' words into every rank's
         # TopkExchange slot (topk_exchange.py) for ExchangeMerge.
         self.exchange = exchange
+        self.ll64 = bool(exchange) and LL64
         self.clusters = clusters
         # Every share of a split row holds more than n vectors (its own bound).
         self.split_from = max(LOCAL_SPLIT_FROM, clusters * (n + clusters))
@@ -2036,7 +2037,7 @@ class IndexerLocalTopk:
                     w1 = plane[j + 1 - self.n]
             slot = (part * Int64(self.exchange) + Int64(xrank)) * Int64(xrows)
             dst = peers[p] + ((slot + Int64(row)) * Int64(pairs) + Int64(c)) * 16
-            ll_push(dst, w0, w1, tag)
+            ll_push(dst, w0, w1, tag, self.ll64)
 
     @cute.jit
     def word(self, out, row, plane, slot, index, key, remote):
