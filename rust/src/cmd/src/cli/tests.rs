@@ -314,7 +314,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         ),
                         generation_config: Auto,
                         override_generation_config: {},
-                        engine_ready_timeout_secs: 600,
+                        engine_ready_timeout_secs: 1800,
                         tool_call_parser: Auto,
                         reasoning_parser: Auto,
                         tool_strict_level: None,
@@ -2565,7 +2565,7 @@ fn frontend_args_accept_json() {
                         ),
                         generation_config: Auto,
                         override_generation_config: {},
-                        engine_ready_timeout_secs: 600,
+                        engine_ready_timeout_secs: 1800,
                         tool_call_parser: None,
                         reasoning_parser: None,
                         tool_strict_level: None,
@@ -2694,7 +2694,7 @@ fn frontend_args_json_applies_defaults() {
     };
     assert_eq!(args.runtime.model.id, "Qwen/Qwen3-0.6B");
     assert_eq!(args.runtime.generation_config, GenerationConfigMode::Auto);
-    assert_eq!(args.runtime.engine_ready_timeout_secs, 600);
+    assert_eq!(args.runtime.engine_ready_timeout_secs, 1800);
     assert_eq!(args.runtime.tool_call_parser, ParserSelection::None);
     assert_eq!(args.runtime.reasoning_parser, ParserSelection::None);
     assert_eq!(args.runtime.renderer, RendererSelection::Auto);
@@ -4152,7 +4152,7 @@ fn serve_args_accept_handshake_aliases() {
                         ),
                         generation_config: Auto,
                         override_generation_config: {},
-                        engine_ready_timeout_secs: 600,
+                        engine_ready_timeout_secs: 1800,
                         tool_call_parser: Auto,
                         reasoning_parser: Auto,
                         tool_strict_level: None,
@@ -4556,7 +4556,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     engine_start_index: 0,
                     engine_count: 4,
                     data_parallel_size: 4,
-                    ready_timeout: 600s,
+                    ready_timeout: 1800s,
                     local_input_address: Some(
                         "<ipc input>",
                     ),
@@ -4718,7 +4718,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     engine_start_index: 0,
                     engine_count: 4,
                     data_parallel_size: 4,
-                    ready_timeout: 600s,
+                    ready_timeout: 1800s,
                     local_input_address: None,
                     local_output_address: None,
                 },
@@ -4983,7 +4983,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     engine_start_index: 3,
                     engine_count: 1,
                     data_parallel_size: 4,
-                    ready_timeout: 600s,
+                    ready_timeout: 1800s,
                 },
                 coordinator_mode: External {
                     address: "tcp://127.0.0.1:7000",
