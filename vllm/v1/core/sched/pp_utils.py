@@ -62,8 +62,7 @@ class PPMicrobatchCap:
         for request in itertools.chain(*waiting_queues):
             if prefill >= budget * self.pp_size:
                 break  # cap already at the full budget
-            hit = self._num_cached_tokens(request)
-            prefill += max(0, request.num_tokens - hit)
+            prefill += self._num_prefill_tokens(request)
         # num_prefill_lookahead: the MTP lookahead reservation must leave a token.
         cap = max(
             self.min_tokens,
@@ -71,6 +70,12 @@ class PPMicrobatchCap:
             cdiv(prefill, self.pp_size),
         )
         return min(budget, cap + decode)
+
+    def _num_prefill_tokens(self, request: Request) -> int:
+        """Estimated tokens left to prefill for a waiting request: those neither
+        prefix-cached nor already computed (e.g. loaded by a KV connector)."""
+        done = max(self._num_cached_tokens(request), request.num_computed_tokens)
+        return max(0, request.num_tokens - done)
 
     def _num_cached_tokens(self, request: Request) -> int:
         """`get_num_cached_tokens`, redone only when num_tokens changes
