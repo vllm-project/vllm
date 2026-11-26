@@ -466,3 +466,44 @@ def test_late_evidence_of_a_failed_closed_attempt_is_absorbed(caplog):
     assert r1.status == RequestStatus.RUNNING
     assert r1.num_computed_tokens == PROMPT + 1
     assert not scheduler.recovery_plans
+
+
+def test_no_new_async_load_starts_while_a_claim_is_parked(caplog):
+    """Until the transport's terminal record releases a parked claim, a
+    request with a store hit is computed locally instead of being handed a
+    new claim: retained memory stops growing at the first parked claim, and
+    healthy requests keep running."""
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    free0 = free_blocks(scheduler)
+    admit_loads(scheduler, [r1])
+    early_reports(scheduler, r1)
+    pass_the_bound(scheduler, r1)
+
+    # A new store hit while r1's claim is parked.
+    r2 = create_request(request_id=2, num_tokens=PROMPT)
+    hit_connector(scheduler, [(r2, PROMPT)])
+    scheduler.add_request(r2)
+    with caplog.at_level(logging.ERROR, logger="vllm.v1.core.sched.scheduler"):
+        for _ in range(6):
+            step_output(scheduler)
+
+    assert r2.status == RequestStatus.RUNNING
+    assert r2.request_id not in scheduler._req_transfer_generation
+    assert r2.num_computed_tokens > PROMPT
+    assert r1.status == RequestStatus.RUNNING
+    assert "Holding new async KV loads" in caplog.text
+    held = len(table(scheduler, r1)) + len(table(scheduler, r2))
+    assert free_blocks(scheduler) == free0 - PROMPT // BS - held
+
+    # The record releases the claim: a new hit is loaded again.
+    late_record(scheduler, r1)
+    assert not scheduler._parked_async_claims
+    r3 = create_request(request_id=3, num_tokens=PROMPT)
+    hit_connector(scheduler, [(r3, PROMPT)])
+    scheduler.add_request(r3)
+    step_output(scheduler)
+
+    assert r3.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert r3.request_id in scheduler._req_transfer_generation
+    assert not scheduler._async_loads_held
