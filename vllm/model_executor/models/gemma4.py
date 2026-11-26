@@ -28,8 +28,9 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.config.utils import getattr_iter
 from vllm.distributed import (
     get_pp_group,
@@ -65,6 +66,15 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+)
+from vllm.models.common.ops.nvidia.sequence_parallel_linear import (
+    can_use_cuda_sp_fusion,
+    cuda_sp_linear_forward,
+)
+from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
+    sp_all_gather,
+    sp_shard,
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -1341,6 +1351,41 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             )
 
         self.fast_prefill_enabled = cache_config.kv_sharing_fast_prefill
+        parallel_config = vllm_config.parallel_config
+        self.residual_sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
+        self.residual_sp_num_tokens: int | None = None
+        self.use_residual_sequence_parallel = (
+            current_platform.is_cuda()
+            and self.residual_sp_min_tokens > 0
+            and parallel_config.tensor_parallel_size > 1
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+            and not parallel_config.use_ubatching
+            and vllm_config.compilation_config.mode == CompilationMode.NONE
+            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+            and vllm_config.lora_config is None
+            and not envs.VLLM_BATCH_INVARIANT
+            and quant_config is None
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and getattr(config, "num_experts", None) is None
+            and not self.hidden_size_per_layer_input
+            and first_kv_shared_layer_idx == config.num_hidden_layers
+            and not self.fast_prefill_enabled
+        )
+        if self.use_residual_sequence_parallel:
+            use_fusion = can_use_cuda_sp_fusion()
+            sp_num_tokens = lambda: self.residual_sp_num_tokens  # noqa: E731
+            for layer in islice(self.layers, self.start_layer, self.end_layer):
+                for linear in (
+                    layer.self_attn.qkv_proj,
+                    layer.self_attn.o_proj,
+                    layer.mlp.gate_up_proj,
+                    layer.mlp.down_proj,
+                ):
+                    linear.forward = cuda_sp_linear_forward(  # type: ignore[method-assign,assignment]
+                        linear, sp_num_tokens, use_fusion=use_fusion
+                    )
 
         if self.fast_prefill_enabled:
             # Allocate static buffers for CUDAGraph
@@ -1558,6 +1603,13 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             hidden_states = intermediate_tensors["hidden_states"]
             if "per_layer_inputs" in intermediate_tensors.tensors:
                 per_layer_inputs = intermediate_tensors["per_layer_inputs"]
+        num_tokens = hidden_states.shape[0]
+        sp_active = is_sequence_parallel_active(
+            self.use_residual_sequence_parallel, num_tokens, self.residual_sp_min_tokens
+        )
+        self.residual_sp_num_tokens = num_tokens if sp_active else None
+        if sp_active:
+            hidden_states = sp_shard(hidden_states)
         residual = None
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         for layer_idx, layer in enumerate(
@@ -1596,6 +1648,11 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         else:
             hidden_states, _ = self.norm(hidden_states, residual)
 
+        if sp_active:
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+            aux_hidden_states = [
+                sp_all_gather(state)[:num_tokens] for state in aux_hidden_states
+            ]
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states
