@@ -5197,6 +5197,25 @@ class Scheduler(SchedulerInterface):
             attest_by_request,
             violations,
         ) = self._partition_transfer_evidence(reports, attestations)
+
+        # A request whose external source already failed closed never
+        # consults the connector again: its retry is a local recompute, and
+        # no later report or attestation of the failed attempt can authorize
+        # a recovery or change that decision. The attempt's generation dies
+        # only with the request, so such evidence is still current-generation
+        # evidence; judged, it would only refuse the request a second time,
+        # over the blocks of that recompute. Absorb it before any gate reads
+        # it. Evidence of the step in which a request fails closed keeps its
+        # handling below (evidence_failed).
+        settled = self._untrusted_external_reqs
+        for req_id in settled & (set(reports_by_request) | set(attest_by_request)):
+            logger.info(
+                "KV repair evidence absorbed: req=%s already failed closed", req_id
+            )
+            reports_by_request.pop(req_id, None)
+            attest_by_request.pop(req_id, None)
+        violations = [v for v in violations if v[0] not in settled]
+
         skip_req_ids: set[str] = set()
         for req_id, reason, request_reports in violations:
             request = self.requests.get(req_id)
