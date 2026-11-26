@@ -26,6 +26,7 @@ per-block channel: a request whose load failed on one rank keeps its blocks
 until the slow rank's record.
 """
 
+import logging
 from unittest.mock import Mock
 
 import pytest
@@ -417,3 +418,51 @@ def step_output(scheduler: Scheduler, connector_output=None) -> object:
         output.kv_connector_output = connector_output
     scheduler.update_from_output(step, output)
     return output
+
+
+def test_late_evidence_of_a_failed_closed_attempt_is_absorbed(caplog):
+    """Rank 1's GET returns long after the bound failed the attempt closed.
+    Its report and attestation carry the attempt's generation, but the
+    attempt's outcome is already decided: judging them again refused the
+    request a second time, over the blocks of its local recompute."""
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(request_id=1, num_tokens=PROMPT)
+    admit_loads(scheduler, [r1])
+    (claim,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    early_reports(scheduler, r1)
+    pass_the_bound(scheduler, r1)
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    late = rank_output(
+        finished_recving={r1.request_id},
+        load_failure_reports=[failure_report(r1, claim[FAILED_BLOCK], generation)],
+        load_attestations=[attestation_for(r1, generation, 1, failed=1)],
+    )
+    refusals = caplog.text.count("KV repair refused")  # the bound's own
+
+    def deliver():
+        output = create_model_runner_output([r1], use_eos=False)
+        output.kv_connector_output = aggregated(
+            rank_output(finished_recving={r1.request_id}), late
+        ).kv_connector_output
+        scheduler.update_from_output(scheduler.schedule(), output)
+
+    # The local recompute's first step; the slow rank's record and
+    # evidence ride the same step's output.
+    with caplog.at_level(logging.INFO, logger="vllm.v1.core.sched.scheduler"):
+        deliver()
+
+    assert caplog.text.count("KV repair refused") == refusals
+    assert "already failed closed" in caplog.text
+    assert r1.status == RequestStatus.RUNNING
+    assert r1.num_computed_tokens == PROMPT
+    assert not scheduler.recovery_plans
+    assert table(scheduler, r1).isdisjoint(claim)
+    assert not scheduler._parked_async_claims
+
+    # Re-delivered in a later step: still nothing to judge.
+    deliver()
+
+    assert caplog.text.count("KV repair refused") == refusals
+    assert r1.status == RequestStatus.RUNNING
+    assert r1.num_computed_tokens == PROMPT + 1
+    assert not scheduler.recovery_plans
