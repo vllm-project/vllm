@@ -1651,8 +1651,9 @@ class TieringOffloadingManager(OffloadingManager):
     def has_pending_work(self) -> bool:
         """Report whether outstanding work needs an engine step to finish.
 
-        Work a live tier-poll thread finishes on its own is excluded, so an
-        engine that only serves peers can go idle.
+        Work a live tier-poll thread finishes on its own, other than
+        promotions, is excluded, so an engine that only serves peers can go
+        idle.
         """
         if self._polled_tiers:
             # Without a live thread, or with another tier a peer lookup can
@@ -1660,7 +1661,10 @@ class TieringOffloadingManager(OffloadingManager):
             thread = self._tier_poll_thread
             if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
                 return True
-            return any(state.pending_cascade_keys for state in self._req_state.values())
+            # Promotions emit stored events; see StepResult.pending.
+            return any(
+                state.pending_cascade_keys for state in self._req_state.values()
+            ) or any(job.transfer_job.is_promotion for job in self._jobs.values())
         return (
             bool(self._jobs)
             or bool(self._deferred_releases)
