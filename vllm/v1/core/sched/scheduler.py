@@ -206,6 +206,7 @@ class Scheduler(SchedulerInterface):
     # Read on the ordinary update path; written only under the evidence
     # state (bare instances never park a claim).
     _parked_async_claims: dict[str, _ParkedClaim] = {}
+    _async_loads_held = False
 
     def __init__(
         self,
@@ -366,6 +367,9 @@ class Scheduler(SchedulerInterface):
         # writing them (see _ParkedClaim). Detached from the request, which
         # moves on; released by the attempt's own terminal record.
         self._parked_async_claims: dict[str, _ParkedClaim] = {}
+        # True while new async external loads are held because a claim is
+        # parked (announced once per hold).
+        self._async_loads_held = False
         # Requests whose external transfer evidence failed closed at
         # least once: the connector is not re-consulted
         # for them -- the retry is a local recompute, never an unbounded
@@ -1810,6 +1814,27 @@ class Scheduler(SchedulerInterface):
                             self.ec_connector.set_waiting_kv_lookup_blocked(
                                 request, ext_tokens is None
                             )
+                        if load_kv_async and self._parked_async_claims:
+                            # A parked claim (_parked_async_claims) is still owned
+                            # by a transport that has not delivered its terminal
+                            # record. Until one does, no new async load is handed
+                            # blocks: retained memory then stops growing at the
+                            # first parked claim, and requests that would have
+                            # loaded are computed locally.
+                            if not self._async_loads_held:
+                                self._async_loads_held = True
+                                logger.error(
+                                    "Holding new async KV loads: %d claim(s) with %d "
+                                    "block(s) are still owned by a transport that "
+                                    "has not delivered a terminal record; requests "
+                                    "are computed locally until they are released",
+                                    len(self._parked_async_claims),
+                                    sum(
+                                        len(claim.blocks)
+                                        for claim in self._parked_async_claims.values()
+                                    ),
+                                )
+                            ext_tokens, load_kv_async = 0, False
                         if ext_tokens is None:
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
@@ -5127,6 +5152,9 @@ class Scheduler(SchedulerInterface):
             len(parked.blocks),
             req_id,
         )
+        if not self._parked_async_claims and self._async_loads_held:
+            self._async_loads_held = False
+            logger.info("Resuming async KV loads: no parked claim remains")
         return True
 
     def _release_failed_async_claim(self, request: Request) -> None:
