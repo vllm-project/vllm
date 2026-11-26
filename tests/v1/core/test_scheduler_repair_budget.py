@@ -15,7 +15,7 @@ still debits the step's input budget beside n_eff (the draft_slots
 precedent).
 """
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -1237,6 +1237,92 @@ def test_repair_txn_aborted_never_publishes():
     # the un-failed prefix was never hashed).
     for bid in block_ids:
         assert block_pool.blocks[bid].block_hash is None
+
+
+def _failed_async_load(scheduler, r1, **report_fields):
+    """r1's async external load ends with the terminal evidence of one failed
+    object: the structured report beside the rank's reconciled attestation.
+    The plan is detected; r1 still waits for the remote KV."""
+    out_load = scheduler.schedule()
+    assert r1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    generation = scheduler._req_transfer_generation[r1.request_id]
+    output = create_model_runner_output(reqs=[], use_eos=False)
+    output.kv_connector_output = KVConnectorOutput(
+        finished_recving={r1.request_id},
+        load_failure_reports=[_structured_report(scheduler, r1, **report_fields)],
+        load_attestations=[
+            _terminal_attestation(
+                r1.request_id,
+                loaded=191,
+                failed=1,
+                certified=191,
+                generation=generation,
+            )
+        ],
+    )
+    scheduler.update_from_output(out_load, output)
+    plan = scheduler.recovery_plans[r1.request_id]
+    assert plan is not None
+    return plan
+
+
+def test_repair_txn_admitted_from_waiting_queue_publishes_only_on_commit():
+    """The other admission arm of the transaction. After an async external
+    load fails, the request is promoted out of WAITING_FOR_REMOTE_KVS and its
+    repair-only step is admitted from the WAITING queue in the same
+    schedule() pass. The span must stay unmatchable until the verdict there
+    too, and the committed extent must be published exactly once."""
+    scheduler = make_scheduler(kv_load_failure_policy="repair")
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    admit_async_external_hit(scheduler, r1, 3072)
+    plan = _failed_async_load(scheduler, r1)
+    block_pool = scheduler.kv_cache_manager.block_pool
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+
+    out2 = scheduler.schedule()
+    assert out2.repair_works is not None
+    # Before the verdict: the promotion published the verified prefix
+    # [0, rollback); the span and everything above it stay unmatchable.
+    for bid in block_ids[:96]:
+        assert block_pool.blocks[bid].block_hash is not None
+    for bid in block_ids[96:]:
+        assert block_pool.blocks[bid].block_hash is None
+    assert r1.request_id in scheduler._delayed_repair_txn_pubs
+
+    manager = scheduler.kv_cache_manager
+    with patch.object(manager, "cache_blocks", wraps=manager.cache_blocks) as publish:
+        drive_repair_result(
+            scheduler,
+            r1,
+            out2,
+            structural_check=True,
+            plan=plan,
+            span=plan.repair_span,
+        )
+        assert scheduler._delayed_repair_txn_pubs == set()
+        assert r1.num_computed_tokens == RESTORED
+        for bid in block_ids[: RESTORED // BS]:
+            assert block_pool.blocks[bid].block_hash is not None
+        for bid in block_ids[RESTORED // BS :]:
+            assert block_pool.blocks[bid].block_hash is None
+
+        # A re-delivery of the verdict with a later step's output is stale.
+        out3 = scheduler.schedule()  # the request's local tail
+        drive_repair_result(
+            scheduler,
+            r1,
+            out3,
+            structural_check=True,
+            plan=plan,
+            span=plan.repair_span,
+        )
+        assert r1.num_computed_tokens == 3328
+
+    publications = [
+        call.args[1] for call in publish.call_args_list if call.args[0] is r1
+    ]
+    assert publications == [RESTORED]
 
 
 def test_pending_plan_suppresses_step_outputs():
