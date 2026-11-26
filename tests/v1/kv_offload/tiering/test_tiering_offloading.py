@@ -360,7 +360,9 @@ class TestTieringOffloadingManager:
 
     def _simulate_on_schedule_end(self, new_req_ids: list[str] | None = None):
         """Simulate end of scheduler step: lifecycle flush + drain events."""
-        ctx = ScheduleEndContext(new_req_ids=new_req_ids or [], preempted_req_ids=())
+        ctx = ScheduleEndContext(
+            new_req_ids=new_req_ids or [], preempted_req_ids=(), live_plan_req_ids=()
+        )
         self.manager.on_schedule_end(ctx)
         list(self.manager.take_events())
 
@@ -1280,6 +1282,174 @@ class TestTieringOffloadingManager:
         assert list(job_metadata.keys) == [shared_chunk]
         assert job_metadata.req_context is ctx_a
 
+    def test_commit_accepts_residents_while_promotions_held(self, manager_setup):
+        resident, secondary = to_keys([45, 46])
+        self._start_request()
+        assert self.primary_tier.prepare_write([resident], _CTX) is not None
+        self.primary_tier.complete_write([resident], _CTX, success=True)
+        self.secondary_tier1.chunks[secondary] = True
+        self.manager._promotions_held = True
+
+        sources = self.manager.commit_hits([resident], _CTX)
+
+        assert sources == {resident: CacheHitSource.HOST}
+        assert resident in self.manager._req_state[_CTX.req_id].commit_pins
+        assert self.manager.commit_hits([secondary], _CTX) is None
+
+    def test_recommit_repins_readable_keys(self, manager_setup):
+        chunk = to_keys([47])[0]
+        self._start_request()
+        self.manager.prepare_store([chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.complete_store(
+            [chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        self._simulate_on_schedule_end()
+        assert self.manager.commit_hits([chunk], _CTX) is not None
+
+        state = self.manager._req_state[_CTX.req_id]
+        chunk_state = self.primary_tier._policy.get(chunk)
+        assert chunk_state is not None
+        assert state.commit_pins == {chunk}
+        assert chunk_state.ref_cnt == 1
+
+        # Not scheduled this step: the end-of-step hook releases the pins.
+        self.manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+            )
+        )
+        assert state.commit_pins == set()
+        assert chunk in state.plan_sources
+        assert chunk_state.ref_cnt == 0
+
+        # A repeat commit re-pins the readable key.
+        sources = self.manager.commit_hits([chunk], _CTX)
+        assert sources == {chunk: CacheHitSource.HOST}
+        assert state.commit_pins == {chunk}
+        assert chunk_state.ref_cnt == 1
+
+    def test_on_schedule_end_keeps_pins_for_live_plans(self, manager_setup):
+        chunk = to_keys([49])[0]
+        self._start_request()
+        self.manager.prepare_store([chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.complete_store(
+            [chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        self._simulate_on_schedule_end()
+        assert self.manager.commit_hits([chunk], _CTX) is not None
+        state = self.manager._req_state[_CTX.req_id]
+
+        self.manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(),
+                preempted_req_ids=(),
+                live_plan_req_ids={_CTX.req_id},
+            )
+        )
+        assert state.commit_pins == {chunk}
+
+        self.manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+            )
+        )
+        assert state.commit_pins == set()
+
+    def test_finished_request_releases_its_commit_pins(self, manager_setup):
+        """A plan that never reaches prepare_load (an aborted request, say)
+        gives its commit pins back when the request finishes."""
+        chunk = to_keys([50])[0]
+        self._start_request()
+        self.manager.prepare_store([chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.complete_store(
+            [chunk], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        self._simulate_on_schedule_end()
+        assert self.manager.commit_hits([chunk], _CTX) is not None
+        chunk_state = self.primary_tier._policy.get(chunk)
+        assert chunk_state is not None
+        assert chunk_state.ref_cnt == 1
+
+        self.manager.on_request_finished(_CTX)
+
+        assert chunk_state.ref_cnt == 0
+
+    def _store_ready(self, keys: list[OffloadKey], ctx: ReqContext = _CTX) -> None:
+        trigger = StoreTrigger.ON_COMPUTE
+        self.manager.prepare_store(keys, ctx, trigger=trigger)
+        self.manager.complete_store(keys, ctx, trigger=trigger, success=True)
+
+    def test_load_releases_every_commit_pin(self, manager_setup):
+        """Commit, prepare_load and complete_load leave no reference behind:
+        the load's own pin replaces the commit pin and is dropped at the end."""
+        chunk = to_keys([60])[0]
+        self._start_request()
+        self._store_ready([chunk])
+        chunk_state = self.primary_tier._policy.get(chunk)
+        assert chunk_state is not None
+        # Copies to the secondary tiers may still hold references of their own.
+        base = chunk_state.ref_cnt
+
+        assert self.manager.commit_hits([chunk], _CTX) is not None
+        assert chunk_state.ref_cnt == base + 1
+        self.manager.prepare_load([chunk], _CTX)
+        assert chunk_state.ref_cnt == base + 1
+        self.manager.complete_load([chunk], _CTX)
+
+        assert chunk_state.ref_cnt == base
+        assert not self.manager._req_state[_CTX.req_id].commit_pins
+
+    def test_committed_chunk_survives_eviction_before_load(self, manager_setup):
+        """Another request's stores fill the primary between the commit and
+        prepare_load; they evict around the committed chunk, so the load still
+        finds it."""
+        chunk = to_keys([70])[0]
+        self._start_request()
+        self._store_ready([chunk])
+        assert self.manager.commit_hits([chunk], _CTX) is not None
+
+        other = ReqContext(req_id="other")
+        self._start_request(other)
+        for key in to_keys(range(71, 76)):
+            self._store_ready([key], other)
+
+        assert self.primary_tier._policy.get(chunk) is not None
+        self.manager.prepare_load([chunk], _CTX)
+        self.manager.complete_load([chunk], _CTX)
+
+    def test_unscheduled_plan_keeps_pins_while_promoting(self, manager_setup):
+        """A plan waiting on its own promotion keeps its resident pins, so the
+        promotion's neighbours are not evicted and re-promoted every step."""
+        resident, secondary = to_keys([42, 43])
+        self._start_request()
+        assert self.primary_tier.prepare_write([resident], _CTX) is not None
+        self.primary_tier.complete_write([resident], _CTX, success=True)
+        self.secondary_tier1.chunks[secondary] = True
+        # The walk promotes the secondary copy; the commit reserves both.
+        assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.commit_hits([resident, secondary], _CTX) is not None
+        state = self.manager._req_state[_CTX.req_id]
+        assert state.commit_pins == {resident}
+
+        self.manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+            )
+        )
+        assert state.commit_pins == {resident}
+
+        # Once the promotion lands and nothing is queued or in flight, the
+        # pins go as usual.
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup(secondary, _CTX) is LookupResult.HIT
+        self.manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+            )
+        )
+        assert state.commit_pins == set()
+
     def test_complete_store_forwards_req_context_to_submit_store(
         self, manager_setup, monkeypatch
     ):
@@ -1952,7 +2122,11 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
         assert self.manager.commit_hits([chunk], _CTX) is not None
-        self._simulate_on_schedule_end()
+        self.manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+            )
+        )
 
         # Evict the key by filling the primary tier.
         for key in to_keys(range(60, 65)):
@@ -2425,7 +2599,9 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch):
     )
     k1, k2, k3, k4 = to_keys([1, 2, 3, 4])
     trigger = StoreTrigger.ON_COMPUTE
-    step = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
 
     def env(msg: str, kind: str, lid: str, ttl_s: float | None = None):
         payload: dict[str, object] = {"lease_id": lid}
@@ -2474,7 +2650,9 @@ def test_tiering_promotion_restores_lease(monkeypatch):
 
     monkeypatch.setattr(retention_module.time, "monotonic", lambda: 100.0)
     trigger = StoreTrigger.ON_COMPUTE
-    step = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
 
     def make_pair(num_chunks: int):
         primary = CPUPrimaryTierOffloadingManager(

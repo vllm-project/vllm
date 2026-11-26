@@ -796,14 +796,18 @@ def test_pd_partial_promotion_does_not_refetch_tail():
 
     expected = [LookupResult.HIT_PENDING, LookupResult.HIT_PENDING, LookupResult.MISS]
     assert prefix_lookup() == expected
-    tiering.on_schedule_end(ScheduleEndContext(new_req_ids=(), preempted_req_ids=()))
+    tiering.on_schedule_end(
+        ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
+    )
     assert sent_fetch_rounds() == [0]
 
     # Free space before the deferred rescan: the tail must still MISS.
     primary.complete_write([filler], other, success=False)
     assert primary._get_num_free_chunks() == 1
     assert prefix_lookup() == expected
-    tiering.on_schedule_end(ScheduleEndContext(new_req_ids=(), preempted_req_ids=()))
+    tiering.on_schedule_end(
+        ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
+    )
     assert sent_fetch_rounds() == [0]
 
 
@@ -1776,7 +1780,11 @@ class TestBidirectionalManager:
             list(mgr_b.get_finished_jobs())
         assert mgr_a._sessions["B:2"].ready
         assert mgr_a.lookup(b"key", ctx) == LookupResult.RETRY
-        mgr_a.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=[]))
+        mgr_a.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
 
         # Stop the server's progress without closing its live connection.
         lookup_clock.now = _LOOKUP_TIMEOUT_S - 1
@@ -1804,7 +1812,11 @@ class TestBidirectionalManager:
         assert not mgr_a._sessions["B:2"].ready
 
         assert mgr_a.lookup(b"key", ctx) == LookupResult.MISS
-        mgr_a.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=[]))
+        mgr_a.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
         sent = mgr_a._control._inbound_outbound["B:2"]._outbox  # type: ignore[attr-defined]  # _LoopbackControl
         assert [m[TYPE_KEY] for m in sent] == [ConnectMsg.TYPE]
 
@@ -1948,7 +1960,9 @@ class TestBidirectionalManager:
             old_peer_session = mgr_b._sessions[peer_a]
             assert mgr_a.lookup(b"key", ctx) == LookupResult.RETRY
             mgr_a.on_schedule_end(
-                ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+                ScheduleEndContext(
+                    new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+                )
             )
 
             lookup_clock.now = _LOOKUP_TIMEOUT_S
@@ -2502,7 +2516,9 @@ class TestOnScheduleEnd:
         before_jobs = list(mgr._finished_jobs)
         assert (
             mgr.on_schedule_end(
-                ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
+                ScheduleEndContext(
+                    new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+                )
             )
             is None
         )
@@ -3384,7 +3400,9 @@ def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch):
         secondary_tiers=[example, server],
         tier_poll_interval_s=0,
     )
-    step_end = ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+    step_end = ScheduleEndContext(
+        new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+    )
 
     def peer_lookup(kv_request_id: str) -> LookupResult:
         ctx = ReqContext(
@@ -3456,7 +3474,9 @@ def _peer_hit(
     step_producer: bool,
 ) -> ReqContext:
     """Drive a consumer lookup until the producer pins key as a HIT."""
-    step_end = ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+    step_end = ScheduleEndContext(
+        new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+    )
     host, port = "B", 2
     ctx = ReqContext(
         req_id="req-peer",
@@ -3494,7 +3514,7 @@ def test_peer_lookup_counts_as_demand_only_after_fetch(fetch):
         else:
             # The peer releases its lookup pin with an empty fetch.
             consumer.on_request_finished(ctx)
-        tiering.on_schedule_end(ScheduleEndContext([], ()))
+        tiering.on_schedule_end(ScheduleEndContext([], (), ()))
         assert list(consumer.get_finished_jobs()) == (
             [JobResult(7, True)] if fetch else []
         )
@@ -3525,7 +3545,7 @@ def test_pd_store_counts_only_fetched_keys_as_demand():
     consumer, tiering = _producer_with_cpu_hit(fetched, tier_poll_interval_s=0)
     (producer,) = tiering.secondary_tiers
     primary = tiering.primary_tier
-    step_end = ScheduleEndContext([], ())
+    step_end = ScheduleEndContext([], (), ())
     try:
         seed_ctx = ReqContext(req_id="seed")
         trigger = StoreTrigger.ON_COMPUTE
@@ -3730,7 +3750,7 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers):
         tiering.complete_store(
             store.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
         )
-        tiering.on_schedule_end(ScheduleEndContext([], ()))
+        tiering.on_schedule_end(ScheduleEndContext([], (), ()))
         tiering.reset_cache()
         tiering.on_reset_flushed()
         assert all(tiering.lookup(key, ctx) is LookupResult.MISS for key in keys)
@@ -3808,7 +3828,7 @@ def test_reset_symmetric_lookup_rounds(drain_peers, fetch_before_reset):
     key = OffloadKey(b"symmetric")
     local_ctx = ReqContext(req_id="local")
     ctx = _req_context(_remote_kv_source_kv_params("B", 2, "symmetric"))
-    step = ScheduleEndContext([], ())
+    step = ScheduleEndContext([], (), ())
 
     def store():
         output = tiering.prepare_store(
