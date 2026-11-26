@@ -1598,8 +1598,13 @@ class Scheduler(SchedulerInterface):
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
 
-                # Get already-cached tokens.
-                if request.num_computed_tokens == 0:
+                # Get already-cached tokens. The owner of a pending repair plan
+                # keeps the blocks of its failed load and is admitted as its
+                # repair: no lookup, and no second external load of the claim.
+                if (
+                    request.num_computed_tokens == 0
+                    and request_id not in self.recovery_plans
+                ):
                     if request.resumable and self.num_hash_lookahead_tokens:
                         # Resident KV can retain a discarded streaming token's
                         # hash. Recomputing KV must use the current token sequence.
