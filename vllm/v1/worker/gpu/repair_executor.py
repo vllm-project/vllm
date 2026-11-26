@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -277,6 +278,11 @@ def verify_replay_compatibility(model: Any) -> None:
     tokens (models that transform embeddings after the embed call --
     e.g. muP input scaling -- would silently diverge too).
 
+    A module decorated with `support_torch_compile` is driven through
+    its `forward` function rather than `__call__`: the compilation
+    wrapper's first call traces the forward with Dynamo, which wraps the
+    abort as `Unsupported` and would refuse every compiled model.
+
     The probe sees only the layer-call shape and the layer-0 input:
     state the model forward sets on itself and layers read internally
     (per-forward model state) is invisible to it and remains outside the
@@ -321,7 +327,12 @@ def verify_replay_compatibility(model: Any) -> None:
     handle = layers[0].register_forward_pre_hook(_probe, with_kwargs=True)
     try:
         with torch.no_grad():
-            inner(input_ids=ids, positions=positions, intermediate_tensors=None)
+            forward = (
+                inner.forward
+                if isinstance(inner, TorchCompileWithNoGuardsWrapper)
+                else inner
+            )
+            forward(input_ids=ids, positions=positions, intermediate_tensors=None)
     except _ReplayProbeAbort:
         pass
     except Exception as exc:
