@@ -228,8 +228,8 @@ class EPLBConfig:
     - "pynccl": Use PyNccl send/recv
     - "symm_mem": Push expert rows over CUDA symmetric memory; needs all EP
       ranks in one NVLink domain (MNNVL across nodes)
-    - None: Auto-select backend ("torch_xccl" on XPU, prefers "nixl" 
-      on CUDA, falls back to "torch_gloo")
+    - None: Auto-select backend ("torch_xccl" on XPU, "torch_gloo" there
+      with `use_async`; prefers "nixl" on CUDA, falls back to "torch_gloo")
     """
 
     enable_migration_batching: bool = False

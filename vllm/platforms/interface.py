@@ -1370,8 +1370,11 @@ class Platform:
             from vllm.distributed.nixl_utils import is_nixl_available
 
             if cls._enum == PlatformEnum.XPU:
-                # On XPU, use the device-native XCCL P2P backend.
-                eplb_config.communicator = "torch_xccl"
+                # Async EPLB moves weights on a second stream, where XCCL device
+                # P2P can deadlock against the forward's collectives, as NCCL's.
+                eplb_config.communicator = (
+                    "torch_gloo" if eplb_config.use_async else "torch_xccl"
+                )
             elif is_nixl_available():
                 eplb_config.communicator = "nixl"
             elif parallel_config.enable_elastic_ep:
@@ -1385,12 +1388,13 @@ class Platform:
         if eplb_config.use_async and eplb_config.communicator in (
             "torch_nccl",
             "pynccl",
+            "torch_xccl",
         ):
             raise ValueError(
                 f"{eplb_config.communicator} communicator is incompatible with "
-                "async EPLB due to NCCL multi-stream conflicts. Use "
-                "'torch_gloo' or 'nixl' instead, or leave communicator "
-                "unset for automatic selection."
+                "async EPLB due to multi-stream conflicts between device "
+                "communicators. Use 'torch_gloo' or 'nixl' instead, or leave "
+                "communicator unset for automatic selection."
             )
 
     @classmethod

@@ -269,7 +269,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB for reduced latency overhead | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
-| `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"torch_xccl"` (XPU), `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto). Async EPLB refuses the device P2P backends (`"torch_nccl"`, `"pynccl"`, `"torch_xccl"`); on XPU, auto selects `"torch_gloo"` with `use_async` and `"torch_xccl"` without | `null` |
 | `tier_hysteresis` | With expert slots in tiers (for example `--cpu-offload-per-expert`), a rearrangement moves an expert from a slow slot into a rank's least-loaded fast slot only while it carries more than this times that expert's load | `1.1` |
 | `state_path` | JSON file of the expert loads per MoE layer. At start the experts are placed by the loads found in it (one blocking rearrangement before the memory profile); each rearrangement writes the loads of the window it used. A missing or unreadable file starts from the identity placement | `null` |
 
