@@ -75,11 +75,8 @@ from vllm.v1.core.kv_cache_utils import (
     update_kv_cache_capacity,
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    get_kv_cache_kind,
-)
+from vllm.v1.core.sched.output import SchedulerOutput, repair_only_step
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
     CheckpointState,
@@ -806,7 +803,16 @@ class EngineCore:
             if model_executed:
                 self.num_executed_steps += 1
 
-            if self.is_pooling_model or not model_executed:
+            # A repair-only step returns its verdicts from execute_model and
+            # must not go through sample_tokens, which would answer None and
+            # make this step discard them. A MIXED repair step (repair work
+            # beside ordinary requests) is an ordinary sampled step whose
+            # verdicts ride the sampled output: it must be sampled.
+            if (
+                self.is_pooling_model
+                or not model_executed
+                or repair_only_step(scheduler_output)
+            ):
                 # No sampling required (no requests scheduled).
                 future = cast(Future[ModelRunnerOutput], exec_future)
             else:

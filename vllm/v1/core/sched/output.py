@@ -405,6 +405,21 @@ class SchedulerOutput:
             other.num_scheduled_tokens
         )
 
+def repair_only_step(scheduler_output: SchedulerOutput) -> bool:
+    """Whether repair work is the step's whole product.
+
+    True when the step carries repair work and it names every scheduled
+    request: the repair-only (exclusive) step, whose verdicts the model
+    runner returns from ``execute_model`` without sampling anything. False
+    for a step without repair work and for a mixed repair step (repair work
+    beside ordinary requests), which is an ordinary sampled step whose output
+    carries the verdicts beside the healthy rows' tokens. The engine and the
+    model runner must agree on a step's kind, so both read it here.
+    """
+    works = scheduler_output.repair_works
+    return bool(works) and len(works) == len(scheduler_output.num_scheduled_tokens)
+
+
 
 @dataclass(slots=True)
 class GrammarOutput:

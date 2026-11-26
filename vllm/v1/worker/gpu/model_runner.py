@@ -83,8 +83,18 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
-from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.core.sched.output import (
+    GrammarOutput,
+    SchedulerOutput,
+    repair_only_step,
+)
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    MambaSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_block_table_width,
+)
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -1986,6 +1996,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras = get_num_active_loras_for_dispatch(
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
+
+        # Repair work alone in the step is the exclusive repair-only step.
+        # Repair work beside ordinary requests is a mixed repair step: the
+        # work rides the ONE ordinary full-depth forward of the batch, so
+        # the step dispatches like any other. The engine reads the same
+        # predicate to decide whether the step is sampled.
+        repair_only = repair_only_step(scheduler_output)
 
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
