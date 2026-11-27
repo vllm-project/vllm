@@ -72,7 +72,7 @@ def _dequant_mxfp8(values, exponents, ROWS: tl.constexpr, BK: tl.constexpr):
     return (values.to(tl.float32) * tl.reshape(scales, (ROWS, BK))).to(tl.bfloat16)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_ctas"])
 def _a16_gemm_kernel(
     Act,
     RowIndex,
@@ -81,7 +81,7 @@ def _a16_gemm_kernel(
     WeightScale,
     Out,
     Tiles,
-    MAX_CTAS: tl.constexpr,
+    max_ctas,
     N: tl.constexpr,
     K: tl.constexpr,
     TILE: tl.constexpr,
@@ -92,10 +92,10 @@ def _a16_gemm_kernel(
     NVFP4: tl.constexpr,
 ):
     tile = tl.program_id(0)
-    if tile >= tl.load(Tiles + 2 * MAX_CTAS):
+    if tile >= tl.load(Tiles + 2 * max_ctas):
         return
     expert = tl.load(Tiles + tile).to(tl.int64)
-    row_end = tl.load(Tiles + MAX_CTAS + tile)
+    row_end = tl.load(Tiles + max_ctas + tile)
     rows = tile * TILE + tl.program_id(1) * BM + tl.arange(0, BM)
     valid = rows < tl.minimum(row_end, (tile + 1) * TILE)
     src = rows.to(tl.int64)
@@ -138,7 +138,7 @@ def _a16_gemm_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_ctas"])
 def _a16_gemv_kernel(
     Act,
     RowIndex,
@@ -147,7 +147,7 @@ def _a16_gemv_kernel(
     WeightScale,
     Out,
     Tiles,
-    MAX_CTAS: tl.constexpr,
+    max_ctas,
     N: tl.constexpr,
     K: tl.constexpr,
     TILE: tl.constexpr,
@@ -163,10 +163,10 @@ def _a16_gemv_kernel(
     # multiplies the even/odd K activation, and block scales are gathered
     # per byte (or value).
     tile = tl.program_id(0)
-    if tile >= tl.load(Tiles + 2 * MAX_CTAS):
+    if tile >= tl.load(Tiles + 2 * max_ctas):
         return
     expert = tl.load(Tiles + tile).to(tl.int64)
-    row_end = tl.minimum(tl.load(Tiles + MAX_CTAS + tile), (tile + 1) * TILE)
+    row_end = tl.minimum(tl.load(Tiles + max_ctas + tile), (tile + 1) * TILE)
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
     col_mask = cols < N
     w_rows = expert * N + cols.to(tl.int64)
@@ -266,7 +266,7 @@ def bmm_a16(
     cfg.update(config or {})
     assert k % cfg["BK"] == 0
     common = dict(
-        MAX_CTAS=plan.max_ctas,
+        max_ctas=plan.max_ctas,
         N=n,
         K=k,
         TILE=tile,
@@ -287,7 +287,7 @@ def bmm_a16(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_ctas"])
 def _nvfp4_gemm_kernel(
     Act,
     ActScale,
@@ -297,7 +297,7 @@ def _nvfp4_gemm_kernel(
     WeightScale,
     Out,
     Tiles,
-    MAX_CTAS: tl.constexpr,
+    max_ctas,
     N: tl.constexpr,
     K: tl.constexpr,
     TILE: tl.constexpr,
@@ -307,10 +307,10 @@ def _nvfp4_gemm_kernel(
     GATHER: tl.constexpr,
 ):
     tile = tl.program_id(0)
-    if tile >= tl.load(Tiles + 2 * MAX_CTAS):
+    if tile >= tl.load(Tiles + 2 * max_ctas):
         return
     expert = tl.load(Tiles + tile).to(tl.int64)
-    row_end = tl.load(Tiles + MAX_CTAS + tile)
+    row_end = tl.load(Tiles + max_ctas + tile)
     rows = tile * TILE + tl.program_id(1) * BM + tl.arange(0, BM)
     valid = rows < tl.minimum(row_end, (tile + 1) * TILE)
     src = rows.to(tl.int64)
@@ -387,7 +387,7 @@ def bmm(
         weight_scale,
         out,
         tiles,
-        MAX_CTAS=plan.max_ctas,
+        max_ctas=plan.max_ctas,
         N=n,
         K=k,
         TILE=tile,

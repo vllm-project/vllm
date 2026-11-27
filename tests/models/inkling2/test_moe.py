@@ -48,13 +48,16 @@ moe_module: ModuleType
 _activation: ModuleType
 route_module: ModuleType
 bmm_module: ModuleType
+nvfp4_bmm: ModuleType | None
 if _is_rocm:
     import vllm.models.inkling2.amd.moe as moe_module
     import vllm.models.inkling2.amd.ops.activation as _activation
     import vllm.models.inkling2.amd.ops.moe as route_module
+    import vllm.models.inkling2.amd.ops.nvfp4_bmm as nvfp4_bmm
     import vllm.models.inkling2.amd.ops.triton_bmm as bmm_module
     from vllm.models.inkling2.amd.ops.linear import linear_k_groups
     from vllm.models.inkling2.amd.ops.mxfp8 import mxfp8_quantize
+    from vllm.models.inkling2.amd.ops.nvfp4 import nvfp4_quantize
 else:
     import vllm.models.inkling2.nvidia.moe as moe_module
     import vllm.models.inkling2.nvidia.ops.activation as _activation
@@ -62,12 +65,13 @@ else:
     import vllm.models.inkling2.nvidia.ops.trtllm_bmm as bmm_module
     from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
     from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize
+    from vllm.models.inkling2.nvidia.ops.nvfp4 import nvfp4_quantize
+
+    nvfp4_bmm = None
 _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
 swiglu_quantize = _activation.swiglu_quantize
 route = route_module.route
-# ROCm's NVFP4 expert GEMM (row-major activation scales, rows gathered).
-nvfp4_bmm = import_module(f"{_PACKAGE}.ops.nvfp4_bmm") if _is_rocm else None
 
 # ROCm runs the experts in the checkpoint's layout (rows not shuffled, weight
 # scales not swizzled), on token tiles of 16 rows or more.
@@ -83,7 +87,8 @@ if _is_rocm:
     COUNTS += [[257, 0, 129, 1], [1, 0, 4, 2], [1, 0, 1, 1]]
 _IS_ROCM = tl.constexpr(_is_rocm)
 requires_shuffled_rows = pytest.mark.skipif(
-    _is_rocm, reason="The shuffled NVFP4 rows are CUDA-only"
+    not current_platform.is_cuda(),
+    reason="The shuffled NVFP4 rows are CUDA-only",
 )
 
 E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
@@ -844,6 +849,40 @@ def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int, a16: b
         torch.testing.assert_close(run(tile), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not _is_rocm, reason="ROCm expert kernels")
+@pytest.mark.parametrize("a16", A16)
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool):
+    """Batches of new sizes within one token tile run the kernels compiled
+    for the first: no per-batch value is a constexpr (each new size would
+    compile kernels, seconds per prefill)."""
+    moe = _build_moe(fmt, _random_moe_weights(fmt), a16)
+    assert nvfp4_bmm is not None
+    kernels = [
+        route_module._fused_route_kernel,
+        route_module._route_tokens_kernel,
+        bmm_module._mxfp8_bmm_kernel,
+        _activation._situ_quantize_kernel,
+        nvfp4_bmm._a16_gemm_kernel,
+        nvfp4_bmm._a16_gemv_kernel,
+        nvfp4_bmm._nvfp4_gemm_kernel,
+    ]
+
+    def compiled() -> int:
+        return sum(len(cache[0]) for k in kernels for cache in k.device_caches.values())
+
+    # Within each tile (and the decode GEMV's power-of-two rows): the fused
+    # (<= 4 and 5..16 tokens) and separate routing paths.
+    for sizes in ([3, 4], [7, 16], [70, 97, 113], [200, 233, 301], [900, 1500, 2047]):
+        moe(torch.randn(sizes[0], 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        before = compiled()
+        for tokens in sizes[1:]:
+            moe(torch.randn(tokens, 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        assert compiled() == before, f"recompiled for token counts {sizes[1:]}"
+
+
 def _nan_filled(empty):
     def wrapper(*args, **kwargs):
         out = empty(*args, **kwargs)
@@ -924,39 +963,10 @@ def test_padding_tokens_route_to_no_expert(
     torch.testing.assert_close(out[:tokens], expected, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not _is_rocm, reason="ROCm routing and expert kernels")
-def test_new_token_counts_reuse_compiled_kernels(dist_init):
-    """Batches of new sizes within one token tile run the routing and expert
-    kernels compiled for the first: no per-batch value is a constexpr or a
-    specialized argument (each new size would compile kernels, up to a
-    second per prefill)."""
-    moe = _build_moe("mxfp8", _random_moe_weights("mxfp8"))
-    kernels = [
-        route_module._fused_route_kernel,
-        route_module._route_tokens_kernel,
-        bmm_module._mxfp8_bmm_kernel,
-        _activation._situ_quantize_kernel,
-    ]
-
-    def compiled() -> int:
-        return sum(len(cache[0]) for k in kernels for cache in k.device_caches.values())
-
-    # Within each tile: the fused (up to 16 tokens) and the separate routing.
-    for sizes in ([3, 7, 16], [70, 97, 113], [200, 233, 301], [900, 1500, 2047]):
-        moe(torch.randn(sizes[0], 512, device="cuda").bfloat16())
-        torch.accelerator.synchronize()
-        before = compiled()
-        for tokens in sizes[1:]:
-            moe(torch.randn(tokens, 512, device="cuda").bfloat16())
-        torch.accelerator.synchronize()
-        assert compiled() == before, f"recompiled for token counts {sizes[1:]}"
-
-
-
 @pytest.mark.parametrize("hidden", [512, 2304, 4608])
 def test_combine_supports_mini_hidden_width(hidden):
     """Sum routed rows in slot order, including absent experts and a 256 tail."""
-    combine = import_module(f"{_PACKAGE}.ops.moe").combine
+    combine = route_module.combine
 
     torch.manual_seed(42)
     down = torch.randn(16, hidden, device="cuda").bfloat16()
