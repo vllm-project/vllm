@@ -64,7 +64,7 @@ def build_moe_sort(experts: int = EXPERTS):
     def kernel(topk_ids: Int64, picks: Int32, table: Int64, count: Int64):
         lds = fx.SharedAllocator().allocate(_Lds).peek()
         ids, cnt, scan = lds.ids.ptr, lds.cnt.ptr, lds.scan.ptr
-        firstg, cursor, wcnt, gexp = (
+        gfirst, cursor, wcnt, gexp = (
             lds.first.ptr,
             lds.cursor.ptr,
             lds.wcnt.ptr,
@@ -111,7 +111,7 @@ def build_moe_sort(experts: int = EXPERTS):
         incl = fx.ptr_load(scan + src * THREADS + tid)
         total = fx.ptr_load(scan + src * THREADS + THREADS - 1)
         first = incl - ng
-        fx.ptr_store(first, firstg + tid)
+        fx.ptr_store(first, gfirst + tid)
         if tid == THREADS - 1:
             bo.buffer_store(incl, rsrc(count), 0)
         for gi in range(0, ng, 1):
@@ -125,7 +125,7 @@ def build_moe_sort(experts: int = EXPERTS):
             w = idx % GROUP_WORDS
             ge = fx.ptr_load(gexp + g)
             filled = fx.min(
-                fx.ptr_load(cnt + ge) - (g - fx.ptr_load(firstg + ge)) * GROUP,
+                fx.ptr_load(cnt + ge) - (g - fx.ptr_load(gfirst + ge)) * GROUP,
                 fx.Int32(GROUP),
             )
             if w == 0:
@@ -162,7 +162,7 @@ def build_moe_sort(experts: int = EXPERTS):
                     rank = rank + (wave > z).select(
                         fx.ptr_load(wcnt + z * THREADS + pe), fx.Int32(0)
                     )
-                at = (fx.ptr_load(firstg + pe) + rank // GROUP) * GROUP_WORDS + 4
+                at = (fx.ptr_load(gfirst + pe) + rank // GROUP) * GROUP_WORDS + 4
                 bo.buffer_store(pi, rsrc(table), at + rank % GROUP)
             gpu.barrier()
             if tid < experts:
