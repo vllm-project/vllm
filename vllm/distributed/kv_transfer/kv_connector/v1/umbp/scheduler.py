@@ -1818,6 +1818,16 @@ class UMBPStoreConnectorScheduler:
                 use_eagle=self.use_eagle,
             )
         )
+        shared_boundary = getattr(request, "shared_prefix_boundary", 0)
+        if shared_boundary:
+            # Match core cache_blocks: a sibling can resume at the observed
+            # junction, not only at this request's final replay boundary.
+            reachable_boundaries = (*reachable_boundaries, shared_boundary)
+            if group_id in self._eagle_store_groups:
+                reachable_boundaries = (
+                    *reachable_boundaries,
+                    shared_boundary - self.group_block_sizes[group_id],
+                )
         spec = _unwrap_group_spec(group)
         # Match the coordinator's restore granularity. A fine-grained hit can
         # end inside a scheduler block and still needs the preceding SWA pages.
