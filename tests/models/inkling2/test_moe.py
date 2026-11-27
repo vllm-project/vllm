@@ -11,15 +11,19 @@ import torch
 from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
+_cuda_sm12x = (
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+)
+
 _is_rocm = current_platform.is_rocm()
 if not (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
-    or current_platform.is_device_capability_family(120)
+    or _cuda_sm12x
     or (_is_rocm and is_supported_rocm_arch())
 ):
     pytest.skip(
-        "Inkling2 MoE requires Hopper, Blackwell, gfx942 or gfx950",
+        "Inkling2 MoE requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
         allow_module_level=True,
     )
 
@@ -274,11 +278,7 @@ def test_shuffle_rows_matches_flashinfer():
 
 
 requires_packed_experts = pytest.mark.skipif(
-    not (
-        _is_rocm
-        or use_sm100_kernels()
-        or current_platform.is_device_capability_family(120)
-    ),
+    not (_is_rocm or use_sm100_kernels() or _cuda_sm12x),
     reason="Packed activation expert GEMMs (SM100, SM12x or ROCm)",
 )
 
@@ -658,7 +658,7 @@ def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int):
 
 @pytest.mark.parametrize(
     "tokens",
-    [1, 8, 33, 1024] if current_platform.is_device_capability_family(120) else [],
+    [1, 8, 33, 1024] if _cuda_sm12x else [],
 )
 def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
     """Repacked W4A4 experts release checkpoint storage and preserve graph output."""

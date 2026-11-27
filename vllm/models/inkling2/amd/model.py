@@ -328,8 +328,8 @@ class Inkling2ForConditionalGeneration(
         assert vllm_config.parallel_config.pipeline_parallel_size == 1
         if not is_supported_rocm_arch():
             raise ValueError(
-                "Inkling2 on ROCm requires gfx942 (CDNA3, MI300 series) or "
-                "gfx950 (CDNA4, MI350 series)"
+                "Inkling2 on ROCm requires gfx942 (CDNA3, MI300 series), "
+                "gfx950 (CDNA4, MI350 series) or RDNA4 (gfx1200, gfx1201)"
             )
         if config.text_config.loop_config is not None:
             raise ValueError(

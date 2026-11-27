@@ -5,6 +5,8 @@ expert GEMMs (`triton_bmm`) with the activations quantized to MXFP8 into it,
 and the top-k combine.
 """
 
+import math
+
 import torch
 
 from vllm.triton_utils import tl, tldevice, triton
@@ -762,8 +764,10 @@ def combine(
     """Sum each token's rows of `down` (rows -1 count 0)."""
     tokens = src2dst.numel() // topk
     hidden = down.shape[1]
-    block = 512
-    assert hidden % block == 0
+    # The largest power of two up to 512 that divides the hidden size (256 for
+    # Inkling 2 Mini's 2304).
+    block = math.gcd(hidden, 512)
+    assert block >= 64
     out = torch.empty((tokens, hidden), dtype=out_dtype, device=down.device)
     _combine_kernel[(tokens, hidden // block)](
         down, src2dst, out, hidden, topk, block, num_warps=2

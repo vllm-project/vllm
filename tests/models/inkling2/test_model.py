@@ -21,15 +21,19 @@ from vllm.models.inkling2.configs import (
 )
 from vllm.platforms import current_platform
 
+_cuda_sm12x = (
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+)
+
 _is_rocm = current_platform.is_rocm()
 _HOPPER_OR_BLACKWELL = (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
-    or current_platform.is_device_capability_family(120)
+    or _cuda_sm12x
 )
 requires_hopper_or_blackwell = pytest.mark.skipif(
     not (_HOPPER_OR_BLACKWELL or (_is_rocm and is_supported_rocm_arch())),
-    reason="Inkling2 requires Hopper, Blackwell, gfx942 or gfx950",
+    reason="Inkling2 requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
 )
 
 NUM_LAYERS = 2
@@ -319,7 +323,7 @@ def test_portable_fp16_kv_config(tmp_path, looped):
         max_model_len=2048,
     )
     cache = CacheConfig(cache_dtype="float16")
-    if current_platform.is_device_capability_family(120):
+    if _cuda_sm12x:
         config = VllmConfig(model_config=model, cache_config=cache)
         assert config.model_config.dtype == torch.bfloat16
         assert config.cache_config.cache_dtype == "float16"
@@ -345,7 +349,7 @@ def test_portable_fp16_kv_config(tmp_path, looped):
             (None, "fp8_e4m3", "humming"),
             ("greedy", "fp8_e4m3", "humming"),
         ]
-        if current_platform.is_device_capability_family(120)
+        if _cuda_sm12x
         else []
     ),
 )
