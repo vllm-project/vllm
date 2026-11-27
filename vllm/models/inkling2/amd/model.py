@@ -52,7 +52,7 @@ from ..processing import (
 from ..quant_config import Inkling2QuantConfig
 from . import is_supported_rocm_arch
 from .attention import Inkling2Attention
-from .moe import Inkling2MoE
+from .moe import Inkling2MoE, QuantFormat
 from .ops.attention import compute_log_scaling_tau
 from .ops.attn_res import attn_res
 from .ops.norm import rms_norm
@@ -163,13 +163,12 @@ class Inkling2DecoderLayer(nn.Module):
             config.hidden_size, eps, num_inputs=self.num_attn_inputs
         )
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, eps)
-        if quant_config is None or not quant_config.is_mxfp8_layer(layer_id):
-            raise ValueError(
-                f"Inkling2 on ROCm runs MXFP8 experts only (layer {layer_id} "
-                "is not MXFP8); use an all-MXFP8 checkpoint such as "
-                "Inkling-2-Small-MXFP8"
-            )
-        self.mlp = Inkling2MoE(config)
+        expert_format: QuantFormat = (
+            "mxfp8"
+            if quant_config is not None and quant_config.is_mxfp8_layer(layer_id)
+            else "nvfp4"
+        )
+        self.mlp = Inkling2MoE(config, expert_format)
         self.attn_sconv, self.mlp_sconv = (
             Inkling2ShortConv(
                 config.hidden_size, config.sconv_kernel_size, self.conv_state, stream
