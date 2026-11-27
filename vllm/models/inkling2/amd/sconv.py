@@ -13,6 +13,7 @@ from typing import cast
 import torch
 from torch import nn
 
+from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -23,6 +24,8 @@ from vllm.models.inkling.amd.sconv_swa_attn import (
     InklingConvState,
     InklingSconvMetadata,
 )
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from .ops.linear import linear_k_groups
 from .ops.sconv import short_conv
@@ -39,6 +42,31 @@ class Inkling2ConvState(InklingConvState):
         # The v1 state divides the hidden width over the KV heads of all ranks.
         tp_size = get_tensor_model_parallel_world_size()
         super().__init__(hidden_size=hidden_size * tp_size, **kwargs)
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        """Back only each chunk's tail, as DFlash context KV.
+
+        The convolutions read the cache only for the `W - 1` positions before
+        a step's first token (later taps come from the step's inputs), so the
+        state of a long prefill chunk's earlier tokens is never read: those
+        tokens write into the null block. As a plain sliding window, every
+        in-flight token held a block of this wide state (~3,000 blocks, a
+        quarter of the pool on 2x R9700); the tail is a few blocks.
+
+        The tail also keeps one block-size alignment unit of positions, so a
+        prefix hit at the last aligned position below the end of an earlier
+        request's prefill (a chat follow-up) still finds its conv state. Hits
+        inside an earlier prompt fall back to the nearest chunk tail.
+        """
+        spec = super().get_kv_cache_config(vllm_config).spec
+        return DFlashSlidingWindowManager.layer_config(
+            spec,
+            sliding_window=self.sliding_window,
+            extra_retained_tokens=vllm_config.cache_config.block_size,
+            num_speculative_tokens=vllm_config.num_speculative_tokens,
+            max_in_flight_steps=vllm_config.max_concurrent_batches,
+            num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+        )
 
 
 def conv_metadata(owner: InklingConvState) -> InklingSconvMetadata | None:
