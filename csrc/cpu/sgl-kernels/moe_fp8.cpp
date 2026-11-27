@@ -7,7 +7,7 @@
 #include "gemm.h"
 #include "moe.h"
 
-template <typename scalar_t, typename packed_t, typename param_t, bool is_mxfp4>
+template <typename scalar_t, typename packed_t, typename param_t, bool is_mx>
 void fused_experts_fp_kernel_impl(
     scalar_t* __restrict__ output,
     scalar_t* __restrict__ ic0,
@@ -51,7 +51,7 @@ void fused_experts_fp_kernel_impl(
   int64_t scale_size_K = div_up(K, block_size_K);
   int64_t blocks_n_per_group = block_size_N / BLOCK_N;
   std::function<int64_t(int64_t)> scale_offset_per_block;
-  if constexpr (is_mxfp4) {
+  if constexpr (is_mx) {
     scale_offset_per_block = [&](int64_t a) { return a * BLOCK_N; };
   } else {
     scale_offset_per_block = [&](int64_t a) { return a / blocks_n_per_group; };
@@ -241,8 +241,8 @@ void fused_experts_fp_kernel_impl(
   });
 }
 
-#define INSTANTIATE_MOE_FP_TEMPLATE(TYPE1, TYPE2, TYPE3, IS_MXFP4)           \
-  template void fused_experts_fp_kernel_impl<TYPE1, TYPE2, TYPE3, IS_MXFP4>( \
+#define INSTANTIATE_MOE_FP_TEMPLATE(TYPE1, TYPE2, TYPE3, IS_MX)              \
+  template void fused_experts_fp_kernel_impl<TYPE1, TYPE2, TYPE3, IS_MX>(    \
       TYPE1* __restrict__ output,                                            \
       TYPE1* __restrict__ ic0,                                               \
       TYPE1* __restrict__ ic1,                                               \
@@ -278,6 +278,8 @@ INSTANTIATE_MOE_FP_TEMPLATE(at::BFloat16, at::Float8_e4m3fn, float, false);
 INSTANTIATE_MOE_FP_TEMPLATE(at::Half, at::Float8_e4m3fn, float, false);
 INSTANTIATE_MOE_FP_TEMPLATE(at::BFloat16, uint8_t, uint8_t, true);
 INSTANTIATE_MOE_FP_TEMPLATE(at::Half, uint8_t, uint8_t, true);
+INSTANTIATE_MOE_FP_TEMPLATE(at::BFloat16, at::Float8_e4m3fn, uint8_t, true);
+INSTANTIATE_MOE_FP_TEMPLATE(at::Half, at::Float8_e4m3fn, uint8_t, true);
 
 template <typename scalar_t>
 void shared_expert_fp8_kernel_impl(

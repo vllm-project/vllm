@@ -223,6 +223,105 @@ inline void unpack_B(
 #endif
 }
 
+#if defined(CPU_CAPABILITY_AVX512)
+// mxfp8 block scales: the 32 E8M0 scales of one group of 32 along K, one per column of a block.
+
+// exponent-add form `(e8m0 - 127) << 7`, in vnni2 lane order:
+//   {s0, s0, s1, s1, ..., s15, s15}, {s16, s16, ..., s31, s31}
+// returns false if a scale of the group is outside of the range where the exponent add is exact,
+// the group then takes the general path.
+inline __attribute__((always_inline)) bool
+load_mxfp8_exponents(const uint8_t* __restrict__ scale, __m512i& vs0, __m512i& vs1) {
+  const __m256i s8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale));
+  const __mmask32 out_of_range =
+      _mm256_cmplt_epu8_mask(s8, _mm256_set1_epi8(10)) | _mm256_cmpgt_epu8_mask(s8, _mm256_set1_epi8((char)246));
+  if (__builtin_expect(out_of_range != 0, 0)) {
+    return false;
+  }
+  // exponent bias 127
+  const __m512i off = _mm512_set1_epi16(0x7F);
+  const __m512i s16 = _mm512_slli_epi16(_mm512_sub_epi16(_mm512_cvtepu8_epi16(s8), off), 0x7);
+  std::tie(vs0, vs1) = transpose_2x32_16bit(s16, s16);
+  return true;
+}
+
+// general form: fp32 2^(e8m0 - 127) per fp32 lane, NaN for e8m0 = 255
+inline void load_mxfp8_scales(
+    const uint8_t* __restrict__ scale, __m512& s_lo0, __m512& s_hi0, __m512& s_lo1, __m512& s_hi1) {
+  auto to_fp32 = [](__m128i s8) {
+    // 2^(e8m0 - 127) has the biased fp32 exponent e8m0, e8m0 = 0 is the denormal 2^-127
+    const __m512i x = _mm512_cvtepu8_epi32(s8);
+    __m512i bits = _mm512_slli_epi32(x, 23);
+    bits = _mm512_mask_mov_epi32(bits, _mm512_cmpeq_epi32_mask(x, _mm512_setzero_si512()), _mm512_set1_epi32(0x00400000));
+    bits = _mm512_mask_mov_epi32(bits, _mm512_cmpeq_epi32_mask(x, _mm512_set1_epi32(0xFF)), _mm512_set1_epi32(0x7FC00000));
+    return _mm512_castsi512_ps(bits);
+  };
+  const __m512 f0 = to_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(scale)));
+  const __m512 f1 = to_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(scale + 16)));
+  const __m512i dup_lo = _mm512_set_epi32(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0);
+  const __m512i dup_hi = _mm512_set_epi32(15, 15, 14, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9, 8, 8);
+  s_lo0 = _mm512_permutexvar_ps(dup_lo, f0);
+  s_hi0 = _mm512_permutexvar_ps(dup_hi, f0);
+  s_lo1 = _mm512_permutexvar_ps(dup_lo, f1);
+  s_hi1 = _mm512_permutexvar_ps(dup_hi, f1);
+}
+#endif
+
+// mxfp8
+inline void unpack_B(
+    at::BFloat16* __restrict__ Btmp,
+    const at::Float8_e4m3fn* __restrict__ packed_B,
+    int64_t N,
+    int64_t K,
+    int64_t ldb,
+    int64_t ldb_tmp,
+    const uint8_t* __restrict__ scale) {
+#if defined(CPU_CAPABILITY_AVX512)
+  // [K/2, N, 2]
+  const int64_t ldb2 = ldb;  // ldb * 2 >> 1;
+  const uint16_t* b_ptr = reinterpret_cast<const uint16_t*>(packed_B);
+
+  constexpr int BLOCK_N = block_size_n();
+  static_assert(BLOCK_N == 32);
+
+  // prefetch distance
+  constexpr int PREFETCH_SIZE_K = 32;
+
+  // group size 32 for mxfp8: 16 rows of K pairs
+  for (int64_t g = 0; g < (K >> 5); ++g) {
+    __m512i vscale0, vscale1;
+    if (load_mxfp8_exponents(scale + g * BLOCK_N, vscale0, vscale1)) {
+#pragma GCC unroll 4
+      for (int64_t k = g * 16; k < g * 16 + 16; ++k) {
+        __m512i b8 = _mm512_loadu_si512(b_ptr + k * ldb2);
+        if constexpr (PREFETCH_SIZE_K > 0) {
+          if (k + PREFETCH_SIZE_K < (K >> 1)) {
+            _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2, _MM_HINT_T0);
+          }
+        }
+        auto [vb0, vb1] = cvt_mxfp8_e4m3_bf16_intrinsic_expadd(b8, vscale0, vscale1);
+
+        _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 0, (__m512i)vb0);
+        _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 32, (__m512i)vb1);
+      }
+      continue;
+    }
+
+    __m512 s_lo0, s_hi0, s_lo1, s_hi1;
+    load_mxfp8_scales(scale + g * BLOCK_N, s_lo0, s_hi0, s_lo1, s_hi1);
+    for (int64_t k = g * 16; k < g * 16 + 16; ++k) {
+      __m512i b8 = _mm512_loadu_si512(b_ptr + k * ldb2);
+      auto [vb0, vb1] = cvt_mxfp8_e4m3_bf16_intrinsic(b8, s_lo0, s_hi0, s_lo1, s_hi1);
+
+      _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 0, (__m512i)vb0);
+      _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 32, (__m512i)vb1);
+    }
+  }
+#else
+  TORCH_CHECK(false, "unpack_B: scalar path not implemented!");
+#endif
+}
+
 template <typename scalar_t, typename packed_t, typename param_t, bool has_bias, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nn {
   static inline void apply(
@@ -527,6 +626,112 @@ struct tinygemm_kernel_nn<at::BFloat16, uint8_t, uint8_t, has_bias, BLOCK_M, BLO
     Unroll<ROWS * COLS>{}(storec);
   }
 };
+
+template <bool has_bias, int BLOCK_M, int BLOCK_N>
+struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, uint8_t, has_bias, BLOCK_M, BLOCK_N> {
+  static inline void apply(
+      const at::BFloat16* __restrict__ A,
+      const at::Float8_e4m3fn* __restrict__ B,
+      at::BFloat16* __restrict__ C,
+      const float* __restrict__ bias,
+      const uint8_t* __restrict__ scale,
+      int K,
+      int lda,
+      int ldb,
+      int ldc,
+      int64_t block_size_K) {
+    // mxfp8 supports only group size of 32
+    // expect weight packed in vnni2 format Nx2(64)
+    assert(block_size_K == 32);
+    assert(BLOCK_N == 32);
+
+    constexpr int ROWS = BLOCK_M;
+    constexpr int COLS = BLOCK_N / 16;
+
+    // prefetch distance
+    constexpr int PREFETCH_SIZE_K = 32;
+
+    __m512bh va;
+    __m512bh vb[COLS];
+    __m512 vc[ROWS * COLS];
+
+    auto loadc = [&](auto i) {
+      constexpr int col = i % COLS;
+      if constexpr (has_bias) {
+        vc[i] = _mm512_loadu_ps(bias + col * 16);
+      } else {
+        vc[i] = _mm512_setzero_ps();
+      }
+    };
+    Unroll<ROWS * COLS>{}(loadc);
+
+    const int64_t lda2 = lda >> 1;
+    const int64_t ldb2 = ldb;  // ldb * 2 >> 1;
+    const float* a_ptr = reinterpret_cast<const float*>(A);
+    const uint16_t* b_ptr = reinterpret_cast<const uint16_t*>(B);
+
+    auto compute = [&](auto i, int64_t k) {
+      constexpr int row = i / COLS;
+      constexpr int col = i % COLS;
+
+      if constexpr (col == 0) {
+        va = (__m512bh)(_mm512_set1_ps(a_ptr[row * lda2 + k]));
+      }
+      vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
+    };
+
+    // update scales every 16x2 K
+    for (int64_t g = 0; g < (K >> 5); ++g) {
+      if constexpr (PREFETCH_SIZE_K > 0) {
+        // one group is one cache line of each row of A
+        if (g * 16 + PREFETCH_SIZE_K < (K >> 1)) {
+          for (int row = 0; row < ROWS; ++row) {
+            _mm_prefetch(a_ptr + row * lda2 + g * 16 + PREFETCH_SIZE_K, _MM_HINT_T0);
+          }
+        }
+      }
+      // holds Nx2(64) scales, interleaved as 2 belongs to K dimension
+      // e.g. vs0: { s0,  s0,  s1,  s1, ..., s15, s15}
+      //      vs1: {s16, s16, s17, s17, ..., s31, s31}
+      __m512i vscale0, vscale1;
+      if (load_mxfp8_exponents(scale + g * 32, vscale0, vscale1)) {
+#pragma GCC unroll 4
+        for (int64_t k = g * 16; k < g * 16 + 16; ++k) {
+          // load 32 * 2 (64) fp8 at a time
+          __m512i b8 = _mm512_loadu_si512(b_ptr + k * ldb2);
+          if constexpr (PREFETCH_SIZE_K > 0) {
+            if (k + PREFETCH_SIZE_K < (K >> 1)) {
+              _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2, _MM_HINT_T0);
+            }
+          }
+          std::tie(vb[0], vb[1]) = cvt_mxfp8_e4m3_bf16_intrinsic_expadd(b8, vscale0, vscale1);
+          Unroll<ROWS * COLS>{}(compute, k);
+        }
+        continue;
+      }
+
+      __m512 s_lo0, s_hi0, s_lo1, s_hi1;
+      load_mxfp8_scales(scale + g * 32, s_lo0, s_hi0, s_lo1, s_hi1);
+      for (int64_t k = g * 16; k < g * 16 + 16; ++k) {
+        __m512i b8 = _mm512_loadu_si512(b_ptr + k * ldb2);
+        std::tie(vb[0], vb[1]) = cvt_mxfp8_e4m3_bf16_intrinsic(b8, s_lo0, s_hi0, s_lo1, s_hi1);
+        Unroll<ROWS * COLS>{}(compute, k);
+      }
+    }
+
+    auto storec = [&](auto i) {
+      constexpr int row = i / COLS;
+      constexpr int col = i % COLS;
+      // for COLS = 2,4 use 512bit store
+      if constexpr (col % 2 == 0) {
+        _mm512_storeu_si512(
+            reinterpret_cast<__m512i*>((C + row * ldc + col * 16)),
+            (__m512i)(_mm512_cvtne2ps_pbh(vc[row * COLS + col + 1], vc[row * COLS + col])));
+      }
+    };
+    Unroll<ROWS * COLS>{}(storec);
+  }
+};
 #endif
 
 #define LAUNCH_TINYGEMM_KERNEL_NN(MB_SIZE, NB_SIZE)                                   \
@@ -676,6 +881,45 @@ struct brgemm<at::BFloat16, uint8_t, uint8_t, has_bias> {
       for (int k = 0; k < K; k += 32) {
         unpack_B(Btmp + k * ldb_tmp, B + k * (ldb >> 1), N, 32, ldb, ldb_tmp, scale + (k >> 5) * BLOCK_N);
       }
+    }
+
+    at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
+
+    // copy from Ctmp to C
+    for (int m = 0; m < M; ++m) {
+      if constexpr (has_bias) {
+        copy_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N);
+      } else {
+        copy_stub(C + m * ldc, Ctmp + m * BLOCK_N, N);
+      }
+    }
+  }
+};
+
+template <bool has_bias>
+struct brgemm<at::BFloat16, at::Float8_e4m3fn, uint8_t, has_bias> {
+  static inline void apply(
+      const at::BFloat16* __restrict__ A,
+      const at::Float8_e4m3fn* __restrict__ B,
+      at::BFloat16* __restrict__ C,
+      at::BFloat16* __restrict__ Btmp,
+      float* __restrict__ Ctmp,
+      const float* __restrict__ bias,
+      const uint8_t* __restrict__ scale,
+      int M,
+      int N,
+      int K,
+      int lda,
+      int ldb,
+      int ldc,
+      bool do_unpack = true) {
+    constexpr int BLOCK_N = block_size_n();
+
+    // [K, BLOCK_N] -> [K / 2, BLOCK_N * 2]
+    const int ldb_tmp = BLOCK_N;
+
+    if (do_unpack) {
+      unpack_B(Btmp, B, N, K, ldb, ldb_tmp, scale);
     }
 
     at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
@@ -850,6 +1094,7 @@ void tinygemm_kernel2(
 //        scalar_t     packed_t     param_t
 //   FP8    BF16         FP8         FP32
 //  MXFP4   BF16          U8           U8
+//  MXFP8   BF16         FP8           U8
 //
 template <typename scalar_t, typename packed_t, typename param_t, typename func_t>
 void fp_scaled_mm_kernel_impl(
@@ -996,6 +1241,34 @@ void tinygemm_kernel(
       A, B, C, Btmp, Ctmp, scale, nullptr, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
 }
 
+// mxfp8
+template <typename scalar_t>
+void tinygemm_kernel(
+    const scalar_t* __restrict__ A,
+    const at::Float8_e4m3fn* __restrict__ B,
+    scalar_t* __restrict__ C,
+    scalar_t* __restrict__ Btmp,
+    float* __restrict__ Ctmp,
+    const float* __restrict__ Bbias,
+    const uint8_t* __restrict__ scale,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t lda,
+    int64_t ldb,
+    int64_t ldc,
+    bool brg,
+    int64_t block_size_K,
+    bool do_unpack) {
+  if (Bbias != nullptr) {
+    tinygemm_kernel<scalar_t, at::Float8_e4m3fn, uint8_t, true>(
+        A, B, C, Btmp, Ctmp, scale, Bbias, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
+    return;
+  }
+  tinygemm_kernel<scalar_t, at::Float8_e4m3fn, uint8_t, false>(
+      A, B, C, Btmp, Ctmp, scale, nullptr, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
+}
+
 // tinygemm interface
 template <typename scalar_t>
 void tinygemm_kernel(
@@ -1072,6 +1345,8 @@ INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, at::Float8_e4m3fn, float);
 INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Float8_e4m3fn, float);
 INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, uint8_t, uint8_t);
 INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, uint8_t, uint8_t);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, at::Float8_e4m3fn, uint8_t);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Float8_e4m3fn, uint8_t);
 
 #define INSTANTIATE_TINYGEMM_TEMPLATE2(TYPE)   \
   template void tinygemm_kernel<TYPE>(         \

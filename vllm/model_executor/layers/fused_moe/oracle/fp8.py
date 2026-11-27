@@ -259,9 +259,10 @@ def backend_to_kernel_cls(
     elif backend == Fp8MoeBackend.CPU:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
             CPUExpertsFp8,
+            CPUExpertsMxfp8,
         )
 
-        return [CPUExpertsFp8]
+        return [CPUExpertsFp8, CPUExpertsMxfp8]
 
     elif backend == Fp8MoeBackend.CPU_W8A8:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (

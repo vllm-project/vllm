@@ -982,6 +982,741 @@ def test_mxfp4_cpu_fused_moe_bias_swiglu(M, N, K, E, topk, seed):
 
 
 # ===========================================================================
+# MXFP8 W8A16 MoE
+# ===========================================================================
+
+
+class MXFP8QuantizeUtil:
+    """MXFP8 quantization utility: E4M3 elements, one E8M0 scale per 32."""
+
+    block_size = 32
+
+    @classmethod
+    def quantize(cls, input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize a float tensor [..., K] to (E4M3 [..., K], E8M0 [..., K/32])."""
+        original_shape = input.shape
+        x = input.float().reshape(-1, cls.block_size)
+        amax = x.abs().amax(dim=-1, keepdim=True)
+        descale = torch.clamp(amax / FP8_SCALE, min=2.0**-127, max=2.0**127)
+        e8m0_scale = torch.ceil(torch.log2(descale))
+        x_q = (x / torch.exp2(e8m0_scale)).clamp(min=-FP8_SCALE, max=FP8_SCALE)
+        x_q = x_q.to(torch.float8_e4m3fn).reshape(original_shape)
+        e8m0_scale = (e8m0_scale + 127).to(torch.uint8)
+        return x_q, e8m0_scale.reshape(*original_shape[:-1], -1)
+
+    @classmethod
+    def dequantize(
+        cls, quantized_data: torch.Tensor, dtype: torch.dtype, scale: torch.Tensor
+    ) -> torch.Tensor:
+        """Dequantize (E4M3, E8M0) back to `dtype`: `fp8 * 2^(e8m0 - 127)`."""
+        original_shape = quantized_data.shape
+        x_float = quantized_data.float().reshape(-1, cls.block_size)
+        scale_factor = torch.exp2(scale.float() - 127).reshape(-1, 1)
+        return (x_float * scale_factor).reshape(original_shape).to(dtype)
+
+
+def _make_mxfp8_moe_weights(
+    E: int, N: int, K: int, dtype: torch.dtype
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Random MXFP8 MoE weights: quantized, scales and dequantized reference."""
+    w1q, w1s = MXFP8QuantizeUtil.quantize(torch.randn(E, 2 * N, K) / 10)
+    w1dq = MXFP8QuantizeUtil.dequantize(w1q, dtype, w1s)
+    w2q, w2s = MXFP8QuantizeUtil.quantize(torch.randn(E, K, N) / 10)
+    w2dq = MXFP8QuantizeUtil.dequantize(w2q, dtype, w2s)
+    return w1q, w1s, w1dq, w2q, w2s, w2dq
+
+
+def _mxfp8_fused_experts(
+    a: torch.Tensor,
+    w1q: torch.Tensor,
+    w1s: torch.Tensor,
+    w2q: torch.Tensor,
+    w2s: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    out: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    """Prepack MXFP8 weights and scales and run `fused_experts_cpu`."""
+    pw1, pw1s = _prepack_mxfp4_experts(w1q, w1s)
+    pw2, pw2s = _prepack_mxfp4_experts(w2q, w2s)
+    if out is None:
+        out = torch.empty_like(a)
+    ops.fused_experts_cpu(
+        out,
+        a,
+        pw1,
+        pw2,
+        topk_weight,
+        topk_ids,
+        ops.CPUQuantMethod.MXFP8,
+        pw1s,  # w1_scale
+        pw2s,  # w2_scale
+        None,  # w1_zero
+        None,  # w2_zero
+        None,  # block_size
+        **kwargs,
+    )
+    return out
+
+
+MXFP8_NUM_TOKENS = [1, 2, 32, 121]
+MXFP8_MOE_CONFIGS = [
+    (128, 128, 4, 2),
+    (256, 256, 8, 4),
+    (352, 256, 8, 4),
+    (512, 320, 8, 4),
+    (256, 512, 128, 8),
+]
+
+
+@pytest.mark.parametrize("M", MXFP8_NUM_TOKENS)
+@pytest.mark.parametrize("N,K,E,topk", MXFP8_MOE_CONFIGS)
+@pytest.mark.parametrize("seed", [0])
+def test_mxfp8_cpu_fused_moe(M, N, K, E, topk, seed):
+    """Test fused_experts_cpu MXFP8 against dequantized torch reference."""
+    set_random_seed(seed)
+    dtype = torch.bfloat16
+
+    a = torch.randn(M, K, dtype=dtype) / 10
+    w1q, w1s, w1dq, w2q, w2s, w2dq = _make_mxfp8_moe_weights(E, N, K, dtype)
+
+    score = torch.randn(M, E, dtype=dtype)
+    score = torch.softmax(score, dim=-1, dtype=torch.float32)
+    topk_weight, topk_ids = torch.topk(score, topk)
+    topk_ids = topk_ids.to(torch.int32)
+
+    ref_out = ref_mxfp4_fused_moe(a, w1dq, w2dq, topk_weight, topk_ids, topk)
+
+    out = _mxfp8_fused_experts(a.clone(), w1q, w1s, w2q, w2s, topk_weight, topk_ids)
+    torch.testing.assert_close(ref_out.bfloat16(), out, atol=1e-2, rtol=1e-2)
+
+    # Writing into the input tensor itself (aliased in-place) produces an
+    # identical result
+    a_inplace = a.clone()
+    _mxfp8_fused_experts(
+        a_inplace, w1q, w1s, w2q, w2s, topk_weight, topk_ids, out=a_inplace
+    )
+    torch.testing.assert_close(a_inplace, out, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("M", [1, 32])
+@pytest.mark.parametrize("N,K,E,topk", [(128, 128, 4, 2), (256, 256, 8, 4)])
+def test_mxfp8_cpu_fused_moe_gelu_tanh(M, N, K, E, topk):
+    """Test fused_experts_cpu MXFP8 with GELU-tanh activation."""
+    set_random_seed(0)
+    dtype = torch.bfloat16
+
+    a = torch.randn(M, K, dtype=dtype) / 10
+    w1q, w1s, w1dq, w2q, w2s, w2dq = _make_mxfp8_moe_weights(E, N, K, dtype)
+
+    score = torch.softmax(torch.randn(M, E, dtype=dtype), dim=-1, dtype=torch.float32)
+    topk_weight, topk_ids = torch.topk(score, topk)
+    topk_ids = topk_ids.to(torch.int32)
+
+    ref_out = ref_mxfp4_fused_moe(
+        a, w1dq, w2dq, topk_weight, topk_ids, topk, act_fn=_gelu_tanh_and_mul
+    )
+    out = _mxfp8_fused_experts(
+        a,
+        w1q,
+        w1s,
+        w2q,
+        w2s,
+        topk_weight,
+        topk_ids,
+        act_method=ops.CPUActMethod.GELU_TANH_AND_MUL,
+    )
+
+    torch.testing.assert_close(ref_out.bfloat16(), out, atol=1e-2, rtol=1e-2)
+
+    # The two activations differ by less than the tolerance at this input
+    # scale: the output also has to be nearer to the GELU-tanh reference than
+    # to the SiLU one.
+    ref_silu = ref_mxfp4_fused_moe(a, w1dq, w2dq, topk_weight, topk_ids, topk)
+    err_gelu = (out.float() - ref_out.float()).abs().max()
+    err_silu = (out.float() - ref_silu.float()).abs().max()
+    assert err_gelu < err_silu
+
+
+def test_mxfp8_cpu_fused_moe_small_expert_blocks():
+    """Test MXFP8 BRGEMM at exact and multi-block expert boundaries."""
+    set_random_seed(0)
+    dtype = torch.bfloat16
+    block_sizes = (4, 5, 33)
+    N, K, E = 128, 128, len(block_sizes)
+    M = sum(block_sizes)
+
+    a = torch.randn(M, K, dtype=dtype) / 10
+    w1q, w1s, w1dq, w2q, w2s, w2dq = _make_mxfp8_moe_weights(E, N, K, dtype)
+    topk_weight, topk_ids = _deterministic_expert_routes(block_sizes)
+
+    ref_out = ref_mxfp4_fused_moe(a, w1dq, w2dq, topk_weight, topk_ids, 1)
+    out = _mxfp8_fused_experts(a, w1q, w1s, w2q, w2s, topk_weight, topk_ids)
+
+    torch.testing.assert_close(ref_out.bfloat16(), out, atol=1e-2, rtol=1e-2)
+
+
+def _one_hot_decode_routes(
+    K: int, rows_per_expert: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """K one-hot tokens (token m selects input feature m), top-1 routed so each
+    expert gets `rows_per_expert` of them."""
+    a = torch.eye(K, dtype=torch.bfloat16)
+    topk_ids = (torch.arange(K, dtype=torch.int32) // rows_per_expert).view(K, 1)
+    topk_weight = torch.ones((K, 1), dtype=torch.float32)
+    return a, topk_weight, topk_ids
+
+
+@pytest.mark.parametrize("rows_per_expert", [1, 2, 3, 4, 32])
+@pytest.mark.parametrize("e8m0_range", ["normal", "wide"])
+def test_mxfp8_cpu_decode_exact(rows_per_expert, e8m0_range):
+    """The MXFP8 weight decode is bit-exact for every finite E4M3 code.
+
+    The layer is set up so that its output is the decoded up-projection weight
+    times 32, with no rounding anywhere else:
+      - token m is one-hot at feature m, so GEMM 1 returns column m of w1;
+      - every gate weight is 32.0, where sigmoid is exactly 1 in fp32 and
+        silu(gate) * up = 32 * up;
+      - w2 is the identity.
+    The reference is `fp8 * 2^(e8m0 - 127)` rounded to bf16. Random weights
+    under a tolerance cannot pin this: E4M3 subnormals, whose bf16 exponent
+    differs from the E4M3 one, are 14 of 256 codes. 1..4 rows per expert take
+    the AVX512-BF16 kernels, 32 takes AMX. (The sign of a zero weight is not
+    observable through a GEMM; zeros are compared by value.)
+
+    The kernel adds the E8M0 exponent to the bf16 exponent of the weight where
+    that is exact for every E4M3 value, E8M0 in [10, 246], and multiplies in
+    fp32 otherwise. "normal" stays inside that range, "wide" mixes scales from
+    both sides of it into the 32-row blocks, with weights picked so that the
+    result is still a normal bf16.
+    """
+    N = K = 64
+    E = math.ceil(K / rows_per_expert)
+    dtype = torch.bfloat16
+    set_random_seed(0)
+
+    a, topk_weight, topk_ids = _one_hot_decode_routes(K, rows_per_expert)
+
+    # up half: every E4M3 byte except the two NaN codes (0x7F, 0xFF), laid out
+    # so that the columns a token reads (column m of its expert) hold them all
+    e, n, k = torch.meshgrid(
+        torch.arange(E), torch.arange(N), torch.arange(K), indexing="ij"
+    )
+    up = ((n * 67 + k * 5 + e * 3) % 256).to(torch.uint8)
+    up[(up & 0x7F) == 0x7F] -= 1
+    # 32 * weight has to stay a normal bf16: E8M0 in [10, 240]
+    up_s = torch.randint(10, 241, (E, N, K // 32), dtype=torch.uint8)
+    if e8m0_range == "wide":
+        pick = torch.rand(E, N, K // 32)
+        low, high = pick < 0.1, pick > 0.9
+        up_s[low] = torch.randint(8, 10, (int(low.sum()),), dtype=torch.uint8)
+        up_s[high] = torch.randint(247, 251, (int(high.sum()),), dtype=torch.uint8)
+        # keep |weight| >= 2^-3 under the small scales and < 2^-2 under the
+        # large ones: replace the E4M3 exponent field of the nonzero weights,
+        # keep sign and mantissa
+        low, high = (m.repeat_interleave(32, dim=-1) for m in (low, high))
+        nonzero = (up & 0x7F) != 0
+        exponent = (up >> 3) & 0xF
+        exponent = torch.where(low & nonzero, exponent.clamp(min=4), exponent)
+        exponent = torch.where(high & nonzero, 1 + exponent % 4, exponent)
+        up = (up & 0x87) | (exponent << 3)
+    gate = torch.full((E, N, K), 32.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    w1q = torch.cat([gate, up], dim=1).view(torch.float8_e4m3fn)
+    w1s = torch.cat([torch.full_like(up_s, 127), up_s], dim=1)
+
+    w2q = torch.eye(K, N).to(torch.float8_e4m3fn).expand(E, K, N).contiguous()
+    w2s = torch.full((E, K, N // 32), 127, dtype=torch.uint8)
+
+    up_dq = MXFP8QuantizeUtil.dequantize(up.view(torch.float8_e4m3fn), dtype, up_s)
+    # out[m, n] = 32 * up[expert(m), n, m]
+    m = torch.arange(K)
+    ref_out = (up_dq[topk_ids.view(-1).long(), :, m].float() * 32).to(dtype)
+    assert torch.isfinite(ref_out.float()).all()
+
+    out = _mxfp8_fused_experts(a, w1q, w1s, w2q, w2s, topk_weight, topk_ids)
+
+    assert torch.equal(out, ref_out), (
+        f"{(out != ref_out).sum().item()} of {out.numel()} decoded weights differ"
+    )
+
+
+# Both E4M3 zero codes; 0 and 254 are the ends of the E8M0 range (255 is NaN).
+MXFP8_ZERO_BYTES = [0x00, 0x80]
+MXFP8_E8M0_VALUES = [0, 1, 127, 200, 254]
+
+
+@pytest.mark.parametrize("zero_byte", MXFP8_ZERO_BYTES)
+@pytest.mark.parametrize("e8m0", MXFP8_E8M0_VALUES)
+@pytest.mark.parametrize("M", [4, 32])
+def test_mxfp8_cpu_zero_codes_stay_zero(zero_byte, e8m0, M):
+    """A zero E4M3 code stays zero for every finite E8M0 exponent.
+
+    Same invariant as `test_mxfp4_cpu_zero_codes_stay_zero`: inside its exact
+    range the block scale is an integer add on the bf16 exponent field, and a
+    zero has no exponent to shift; outside of it the kernel multiplies in fp32.
+    Every w1 weight is a zero here, so the output is exactly zero or the unpack
+    is wrong. M = 4 takes the AVX512-BF16 kernel, M = 32 AMX.
+    """
+    N, K, E = 64, 64, 2
+    dtype = torch.bfloat16
+    set_random_seed(0)
+
+    a = torch.randn(M, K, dtype=dtype)
+    w1q = torch.full((E, 2 * N, K), zero_byte, dtype=torch.uint8)
+    w1q = w1q.view(torch.float8_e4m3fn)
+    w1s = torch.full((E, 2 * N, K // 32), e8m0, dtype=torch.uint8)
+    w2q, w2s = MXFP8QuantizeUtil.quantize(torch.randn(E, K, N) / 10)
+
+    topk_weight = torch.ones((M, 1), dtype=torch.float32)
+    topk_ids = torch.zeros((M, 1), dtype=torch.int32)
+
+    out = _mxfp8_fused_experts(a, w1q, w1s, w2q, w2s, topk_weight, topk_ids)
+
+    # silu(0) * 0 = 0, so the whole layer collapses to exactly zero.
+    assert torch.equal(out, torch.zeros_like(out)), (
+        f"zero code 0x{zero_byte:02x} with e8m0={e8m0} produced "
+        f"max |out| = {out.abs().max().item()}"
+    )
+
+
+def test_mxfp8_cpu_fused_moe_rejects_fp16():
+    """MXFP8 is implemented for bf16 activations only."""
+    N, K, E, M = 64, 64, 2, 4
+    set_random_seed(0)
+
+    a = torch.randn(M, K, dtype=torch.float16)
+    w1q, w1s, _, w2q, w2s, _ = _make_mxfp8_moe_weights(E, N, K, torch.bfloat16)
+    topk_weight = torch.ones((M, 1), dtype=torch.float32)
+    topk_ids = torch.zeros((M, 1), dtype=torch.int32)
+
+    with pytest.raises(RuntimeError, match="bfloat16"):
+        _mxfp8_fused_experts(a, w1q, w1s, w2q, w2s, topk_weight, topk_ids)
+
+
+@pytest.mark.parametrize("M", [1, 32])
+@pytest.mark.parametrize("N,K,E,topk", [(128, 128, 4, 2), (64, 64, 4, 2)])
+def test_mxfp8_cpu_fused_moe_bias_swiglu(M, N, K, E, topk):
+    """Test fused_experts_cpu MXFP8 with bias and SwigLU activation."""
+    set_random_seed(0)
+    dtype = torch.bfloat16
+    alpha = 1.702
+    limit = 7.0
+
+    a = torch.randn(M, K, dtype=dtype) / 10
+    w1q, w1s, w1dq, w2q, w2s, w2dq = _make_mxfp8_moe_weights(E, N, K, dtype)
+    w1_b = torch.randn(E, 2 * N, dtype=torch.float32) / 10
+    w2_b = torch.randn(E, K, dtype=torch.float32) / 10
+
+    score = torch.softmax(torch.randn(M, E, dtype=dtype), dim=-1, dtype=torch.float32)
+    topk_weight, topk_ids = torch.topk(score, topk)
+    topk_ids = topk_ids.to(torch.int32)
+
+    ref_out = ref_mxfp4_fused_moe_gptoss(
+        a, w1dq, w2dq, w1_b, w2_b, topk_weight, topk_ids, alpha, limit
+    )
+    out = _mxfp8_fused_experts(
+        a,
+        w1q,
+        w1s,
+        w2q,
+        w2s,
+        topk_weight,
+        topk_ids,
+        w1_bias=w1_b,
+        w2_bias=w2_b,
+        alpha=alpha,
+        limit=limit,
+        act_method=ops.CPUActMethod.SWIGLU,
+    )
+
+    torch.testing.assert_close(ref_out.bfloat16(), out, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cpu._is_amx_tile_supported(),
+    reason="CPUExpertsMxfp8 requires AMX tile support",
+)
+def test_mxfp8_cpu_experts_module_and_loader_format():
+    """Exercise CPUExpertsMxfp8, oracle selection, gates, and loader conversion."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.cpu_moe import CPUExpertsMxfp8
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEActivationFormat,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+        Fp8MoeBackend,
+        convert_to_fp8_moe_kernel_format,
+        make_fp8_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
+        select_mxfp8_moe_backend,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
+
+    def _make_cfg(in_dtype: torch.dtype, use_ep: bool = False) -> FusedMoEConfig:
+        p = FusedMoEParallelConfig(
+            tp_size=1,
+            tp_rank=0,
+            dp_size=1,
+            dp_rank=0,
+            ep_size=2 if use_ep else 1,
+            ep_rank=0,
+            pcp_size=1,
+            pcp_rank=0,
+            sp_size=1,
+            use_ep=use_ep,
+            all2all_backend="naive",
+            enable_eplb=False,
+        )
+        return FusedMoEConfig(
+            num_experts=4,
+            experts_per_token=2,
+            hidden_dim=128,
+            intermediate_size=64,
+            num_local_experts=2 if use_ep else 4,
+            num_logical_experts=4,
+            activation=MoEActivation.SILU,
+            device=torch.device("cpu"),
+            routing_method=RoutingMethodType.Renormalize,
+            moe_parallel_config=p,
+            in_dtype=in_dtype,
+        )
+
+    # Oracle & config gates
+    cfg_bf16 = _make_cfg(torch.bfloat16, use_ep=False)
+    ok, reason = CPUExpertsMxfp8.is_supported_config(
+        CPUExpertsMxfp8,
+        cfg_bf16,
+        kMxfp8Static,
+        None,
+        FusedMoEActivationFormat.Standard,
+    )
+    assert ok, reason
+
+    ok_fp16, reason_fp16 = CPUExpertsMxfp8.is_supported_config(
+        CPUExpertsMxfp8,
+        _make_cfg(torch.float16, use_ep=False),
+        kMxfp8Static,
+        None,
+        FusedMoEActivationFormat.Standard,
+    )
+    assert not ok_fp16 and reason_fp16 and "bfloat16" in reason_fp16
+
+    ok_ep, _ = CPUExpertsMxfp8.is_supported_config(
+        CPUExpertsMxfp8,
+        _make_cfg(torch.bfloat16, use_ep=True),
+        kMxfp8Static,
+        None,
+        FusedMoEActivationFormat.Standard,
+    )
+    assert not ok_ep
+
+    backend, experts_cls = select_mxfp8_moe_backend(cfg_bf16)
+    assert backend == Fp8MoeBackend.CPU
+    assert experts_cls is CPUExpertsMxfp8
+
+    # Loader conversion (convert_to_fp8_moe_kernel_format + [1, 32] quant config) + apply
+    set_random_seed(7)
+    M, N, K, E, topk = 6, 64, 128, 4, 2
+    a = torch.randn(M, K, dtype=torch.bfloat16) / 10
+    w1q, w1s, w1dq, w2q, w2s, w2dq = _make_mxfp8_moe_weights(E, N, K, torch.bfloat16)
+    score = torch.softmax(torch.randn(M, E), dim=-1)
+    topk_weight, topk_ids = torch.topk(score, topk)
+    topk_ids = topk_ids.to(torch.int32)
+
+    pw1, pw2, pw1s, pw2s = convert_to_fp8_moe_kernel_format(
+        experts_cls=experts_cls,
+        layer=None,  # type: ignore[arg-type]
+        w13=w1q,
+        w2=w2q,
+        w13_scale=w1s,
+        w2_scale=w2s,
+        w13_input_scale=None,
+        w2_input_scale=None,
+    )
+    qcfg = make_fp8_moe_quant_config(
+        fp8_backend=backend,
+        w1_scale=pw1s,
+        w2_scale=pw2s,
+        a1_scale=None,
+        a2_scale=None,
+        block_shape=[1, 32],
+    )
+    experts = experts_cls(cfg_bf16, qcfg)
+    out = torch.empty(M, K, dtype=torch.bfloat16)
+    experts.apply(
+        output=out,
+        hidden_states=a,
+        w1=pw1,
+        w2=pw2,
+        topk_weights=topk_weight,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=E,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=torch.empty(0),
+        workspace2=torch.empty(0),
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    ref = ref_mxfp4_fused_moe(a, w1dq, w2dq, topk_weight, topk_ids, topk)
+    torch.testing.assert_close(ref.bfloat16(), out, atol=1e-2, rtol=1e-2)
+
+    with pytest.raises(NotImplementedError, match="expert_map"):
+        experts.apply(
+            output=out,
+            hidden_states=a,
+            w1=pw1,
+            w2=pw2,
+            topk_weights=topk_weight,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=E,
+            expert_map=torch.arange(E, dtype=torch.int32),
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0),
+            workspace2=torch.empty(0),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+
+    with pytest.raises(NotImplementedError, match="apply_router_weight_on_input"):
+        experts.apply(
+            output=out,
+            hidden_states=a,
+            w1=pw1,
+            w2=pw2,
+            topk_weights=topk_weight,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=E,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0),
+            workspace2=torch.empty(0),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=True,
+        )
+
+    # BF16 biases (as created by online quantization) + SWIGLUOAI default alpha/limit
+    w1_b_bf16 = torch.randn(E, 2 * N, dtype=torch.bfloat16) / 10
+    w2_b_bf16 = torch.randn(E, K, dtype=torch.bfloat16) / 10
+    qcfg_swiglu = make_fp8_moe_quant_config(
+        fp8_backend=backend,
+        w1_scale=pw1s,
+        w2_scale=pw2s,
+        w1_bias=w1_b_bf16,
+        w2_bias=w2_b_bf16,
+        a1_scale=None,
+        a2_scale=None,
+        block_shape=[1, 32],
+    )
+    experts_swiglu = experts_cls(cfg_bf16, qcfg_swiglu)
+    out_swiglu = torch.empty(M, K, dtype=torch.bfloat16)
+    experts_swiglu.apply(
+        output=out_swiglu,
+        hidden_states=a,
+        w1=pw1,
+        w2=pw2,
+        topk_weights=topk_weight,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SWIGLUOAI,
+        global_num_experts=E,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=torch.empty(0),
+        workspace2=torch.empty(0),
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    ref_swiglu = ref_mxfp4_fused_moe_gptoss(
+        a,
+        w1dq,
+        w2dq,
+        w1_b_bf16.float(),
+        w2_b_bf16.float(),
+        topk_weight,
+        topk_ids,
+        1.702,
+        7.0,
+    )
+    torch.testing.assert_close(ref_swiglu.bfloat16(), out_swiglu, atol=1e-2, rtol=1e-2)
+
+    # Clamped SILU is rejected rather than silently ignoring gemm1_clamp_limit.
+    qcfg_clamped = make_fp8_moe_quant_config(
+        fp8_backend=backend,
+        w1_scale=pw1s,
+        w2_scale=pw2s,
+        a1_scale=None,
+        a2_scale=None,
+        block_shape=[1, 32],
+        swiglu_limit=5.0,
+    )
+    experts_clamped = experts_cls(cfg_bf16, qcfg_clamped)
+    with pytest.raises(NotImplementedError, match="clamped SILU"):
+        experts_clamped.apply(
+            output=out,
+            hidden_states=a,
+            w1=pw1,
+            w2=pw2,
+            topk_weights=topk_weight,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=E,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0),
+            workspace2=torch.empty(0),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+
+
+@pytest.mark.parametrize("M", [1, 32])
+@pytest.mark.parametrize("nan_byte", [0x7F, 0xFF])
+def test_mxfp8_cpu_e4m3_nan_propagates(M, nan_byte):
+    """E4M3 NaN weights (0x7F / 0xFF) propagate as NaN on the fast expadd path."""
+    N, K, E = 64, 64, 1
+    a = torch.ones((M, K), dtype=torch.bfloat16)
+    w1_u8 = torch.full((E, 2 * N, K), nan_byte, dtype=torch.uint8)
+    w1q = w1_u8.view(torch.float8_e4m3fn)
+    w1s = torch.full((E, 2 * N, K // 32), 127, dtype=torch.uint8)
+    w2q = torch.ones((E, K, N), dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    w2s = torch.full((E, K, N // 32), 127, dtype=torch.uint8)
+    topk_weight = torch.ones((M, 1), dtype=torch.float32)
+    topk_ids = torch.zeros((M, 1), dtype=torch.int32)
+
+    out = _mxfp8_fused_experts(a, w1q, w1s, w2q, w2s, topk_weight, topk_ids)
+    assert torch.isnan(out).all()
+
+
+def test_mxfp8_cpu_edge_guards():
+    """Verify MXFP8 C++ guards for non-contiguous scales and unpaired biases."""
+    N, K, E, M = 64, 64, 2, 4
+    set_random_seed(1)
+    a = torch.randn(M, K, dtype=torch.bfloat16)
+    w1q, w1s, _, w2q, w2s, _ = _make_mxfp8_moe_weights(E, N, K, torch.bfloat16)
+    topk_weight = torch.ones((M, 1), dtype=torch.float32)
+    topk_ids = torch.zeros((M, 1), dtype=torch.int32)
+
+    pw1 = torch.ops._C.convert_weight_packed(w1q)
+    pw2 = torch.ops._C.convert_weight_packed(w2q)
+    pw1s = torch.ops._C.convert_scale_packed(w1s)
+    pw2s = torch.ops._C.convert_scale_packed(w2s)
+    out = torch.empty(M, K, dtype=torch.bfloat16)
+
+    # Non-contiguous scales must fail cleanly.
+    bad_s1 = pw1s.transpose(1, 2).transpose(1, 2)
+    if bad_s1.is_contiguous():
+        bad_s1 = torch.stack([pw1s, pw1s], dim=-1)[..., 0]
+    assert not bad_s1.is_contiguous()
+    with pytest.raises(RuntimeError, match="contiguous"):
+        ops.fused_experts_cpu(
+            out,
+            a,
+            pw1,
+            pw2,
+            topk_weight,
+            topk_ids,
+            ops.CPUQuantMethod.MXFP8,
+            bad_s1,
+            pw2s,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+        )
+
+    # Unpaired bias must fail cleanly.
+    with pytest.raises(RuntimeError, match="paired"):
+        ops.fused_experts_cpu(
+            out,
+            a,
+            pw1,
+            pw2,
+            topk_weight,
+            topk_ids,
+            ops.CPUQuantMethod.MXFP8,
+            pw1s,
+            pw2s,
+            None,
+            None,
+            None,
+            torch.zeros(E, 2 * N, dtype=torch.float32),
+            None,
+            None,
+            None,
+            True,
+        )
+
+    # Wrong bias dtype or shape must fail cleanly.
+    with pytest.raises(RuntimeError, match="float32"):
+        ops.fused_experts_cpu(
+            out,
+            a,
+            pw1,
+            pw2,
+            topk_weight,
+            topk_ids,
+            ops.CPUQuantMethod.MXFP8,
+            pw1s,
+            pw2s,
+            None,
+            None,
+            None,
+            torch.zeros(E, 2 * N, dtype=torch.bfloat16),
+            torch.zeros(E, K, dtype=torch.bfloat16),
+            None,
+            None,
+            True,
+        )
+
+    with pytest.raises(RuntimeError, match="w1_bias shape"):
+        ops.fused_experts_cpu(
+            out,
+            a,
+            pw1,
+            pw2,
+            topk_weight,
+            topk_ids,
+            ops.CPUQuantMethod.MXFP8,
+            pw1s,
+            pw2s,
+            None,
+            None,
+            None,
+            torch.zeros(E, N, dtype=torch.float32),
+            torch.zeros(E, K, dtype=torch.float32),
+            None,
+            None,
+            True,
+        )
+
+
+# ===========================================================================
 # INT4 W4A16 MoE
 # ===========================================================================
 
