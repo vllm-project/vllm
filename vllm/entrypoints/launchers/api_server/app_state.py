@@ -71,6 +71,7 @@ async def init_app_state(
     state.keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(
         getattr(args, "keep_alive_on_engine_death", False)
     )
+    state.log_stats_interval = args.log_stats_interval
     state.vllm_config = vllm_config
     state.args = args
     resolved_chat_template = load_chat_template(args.chat_template)
