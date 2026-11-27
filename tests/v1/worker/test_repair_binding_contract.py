@@ -28,16 +28,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.utils import create_vllm_config
+from tests.v1.kv_connector.unit.utils import create_vllm_config, make_kv_cache_group
 from tests.v1.worker.test_repair_commit_checks import (
     _cpu_meta,
 )
 from vllm.forward_context import set_forward_context
 from vllm.v1.core.sched.output import CachedRequestData, RepairWork, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheTensor,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -450,10 +449,12 @@ class TestCase6CoreRunnerBinding:
 
     Cases 1-5 build their bindings by hand. `GPUModelRunner._repair_view_binding`
     -- called by the Core runner on every repair step; the Ascend runner
-    overrides it -- was never exercised. The manager block size is a field of
-    the group's KV cache spec and `KVCacheGroupSpec` carries only the layer
-    names and that spec, so on the Core runner every repair step failed with
-    an AttributeError before the executor could validate anything.
+    overrides it -- was never exercised. The block size is the manager block
+    size of the KV cache group, so the binding reads it from the group itself
+    (`KVCacheGroup`: the layer specs dict plus the group block size, upstream
+    main's representation). Before the V5 rebase the code read a group-spec
+    object that no longer exists, which would have failed every repair step
+    with an AttributeError before the executor could validate anything.
 
     The runner is the real class carrying the two attributes the method reads
     (`kv_cache_config`, set by `initialize_kv_cache`; `cache_config`, with the
@@ -467,12 +468,10 @@ class TestCase6CoreRunnerBinding:
 
     @staticmethod
     def _runner(layout_name: str) -> GPUModelRunner:
-        spec = FullAttentionSpec(
+        spec = AttentionSpec(
             block_size=BS, num_kv_heads=N_HEADS, head_size=HEAD_DIM, dtype=torch.float32
         )
-        group = KVCacheGroupSpec(
-            layer_names=["model.layers.0", "model.layers.1"], kv_cache_spec=spec
-        )
+        group = make_kv_cache_group(["model.layers.0", "model.layers.1"], spec)
         page = spec.page_size_bytes
         kv_cache_config = KVCacheConfig(
             num_blocks=N_BLOCKS,
