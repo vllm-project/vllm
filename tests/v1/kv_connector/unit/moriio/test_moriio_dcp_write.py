@@ -548,6 +548,8 @@ def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:
     worker._ready_requests = queue.Queue()
     worker._invalid_block_ids = set()
     worker._failed_sync_recving = set()
+    worker._unzeroed_read_block_ids = set()
+    worker._failed_read_block_ids_to_zero = set()
     worker.tp_group = SimpleNamespace(cpu_group=None)
     worker.shutdown = lambda: None  # type: ignore[method-assign]
     return worker
