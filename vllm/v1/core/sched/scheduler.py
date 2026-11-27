@@ -166,10 +166,94 @@ class RecoveryPlan:
     admitted_step: int | None = None
     state: str = "DETECTED"
     num_deferrals: int = 0
+    # Multi-region (Holemiss P2): ALL the failed regions of the request,
+    # ordered and disjoint [start, end) token spans; regions[0] is today's
+    # repair_span (it starts at the rollback boundary). A single-region
+    # plan carries exactly its repair_span. Each region is one repair
+    # operation: admitted, executed, verified and committed alone, in
+    # position order.
+    regions: tuple[tuple[int, int], ...] = ()
+    # The region currently being recovered (the plan's explicit progress).
+    region_index: int = 0
+    # The evidence identity of EVERY distinct report the plan was built
+    # from, in position order (the first is report_evidence). A report of
+    # the plan's own generation whose key is not among them diverges from
+    # the plan; a late re-delivery of any of them is an absorbed duplicate
+    # once the plan reached a terminal disposition.
+    evidence_keys: tuple[tuple, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.regions:
+            self.repair_span = (self.regions[0][0], self.regions[0][1])
+        else:
+            self.repair_span = (self.repair_span[0], self.repair_span[1])
+            self.regions = (self.repair_span,)
+        if not self.evidence_keys and self.report_evidence is not None:
+            self.evidence_keys = (self.report_evidence,)
+
+    @property
+    def region_span(self) -> tuple[int, int]:
+        """The region the plan is currently recovering: the span its
+        admission schedules, its work executes and its write set covers.
+        A single-region plan has exactly one; a multi-region plan exposes
+        the region in progress here."""
+        return self.regions[self.region_index]
+
+    @property
+    def is_last_region(self) -> bool:
+        """Whether the current region is the plan's last one: its commit
+        closes the plan."""
+        return self.region_index == len(self.regions) - 1
+
+    @property
+    def trusted_ranges(self) -> tuple[tuple[int, int], ...]:
+        """The extents of the request's external claim that no region
+        covers and the plan therefore REUSES instead of recomputing: the
+        connector-certified loaded content between and around the
+        regions -- the prefix below the first region, the gaps between
+        two regions and, once the last commit restores the extent, the
+        suffix above the last one (absent while healthy_above_span is
+        False: that extent is recomputed through the ordinary path)."""
+        end = self.restored_extent if self.healthy_above_span else self.regions[-1][1]
+        ranges: list[tuple[int, int]] = []
+        start = 0
+        for region_start, region_end in self.regions:
+            if start < region_start:
+                ranges.append((start, region_start))
+            start = max(start, region_end)
+        if start < end:
+            ranges.append((start, end))
+        return tuple(ranges)
 
     @property
     def n_eff(self) -> int:
-        return self.repair_span[1] - self.repair_span[0]
+        return self.region_span[1] - self.region_span[0]
+
+    def post_commit_extent(self, healthy_above_span: bool) -> int:
+        """Where the request resumes after the current region's commit.
+        For every region but the last: the start of the next region
+        when the content above the committed region is certified (the
+        loaded, certified KV between the two holes is reused, NOT
+        recomputed), else the region's end (the uncertified gap and
+        everything above it are recomputed through the ordinary path).
+        For the last region: the pre-failure extent when the above-span
+        ranges were certified byte-exact, else the region's end."""
+        if healthy_above_span and not self.is_last_region:
+            return self.regions[self.region_index + 1][0]
+        return self.restored_extent if healthy_above_span else self.region_span[1]
+
+    def echoes_identity(self, result: RepairResultReport) -> bool:
+        """Whether a verdict echoes this plan's execution identity:
+        (request_id, plan_id, region_index, epoch) together with the
+        region's span (the plan is bound to one transfer generation).
+        Anything else is a stale or duplicate report."""
+        return (
+            result.request_id == self.request_id
+            and result.plan_id == self.plan_id
+            and result.region_index == self.region_index
+            and result.epoch == self.admitted_step
+            and result.span == self.region_span
+        )
 
 
 class _ParkedClaim(NamedTuple):
@@ -229,6 +313,11 @@ class Scheduler(SchedulerInterface):
     # keeps the exclusive repair-only step exactly as published (see
     # _repair_rides_mixed_step).
     REPAIR_MIXED_FORWARD = True
+    # Multi-region recovery, opt-in and off by default (Holemiss P2): the
+    # distinct failed blocks of one attempt become the ordered, disjoint
+    # recovery regions of ONE plan when a harness turns this on; the
+    # production class keeps the published single-region contract.
+    REPAIR_MULTI_REGION = False
 
     def _repair_rides_mixed_step(self, plan: RecoveryPlan) -> bool:
         """Whether a DETECTED plan may share its admission step with
@@ -1329,7 +1418,7 @@ class Scheduler(SchedulerInterface):
             "request",
             plan.request_id,
             plan.plan_id,
-            plan.repair_span,
+            plan.region_span,
             plan.est_equivalent_tokens,
             plan.num_deferrals,
             reason,
@@ -6423,12 +6512,33 @@ class Scheduler(SchedulerInterface):
                 key = self._report_evidence_key(report)
                 if all(self._report_evidence_key(u) != key for u in unique):
                     unique.append(report)
-            if len(unique) > 1:
+            # Position order: the earliest distinct report anchors the
+            # plan (its rollback boundary, its attempt-level fields).
+            unique.sort(key=lambda r: (r.token_span[0], r.token_span[1]))
+            # The recovery regions of the plan and the evidence key of
+            # every report they were built from. One distinct report is
+            # the published single-region shape: its rollback boundary
+            # through its span end.
+            regions: tuple[tuple[int, int], ...]
+            evidence_keys: tuple[tuple, ...]
+            if len(unique) == 1:
+                report = unique[0]
+                regions = ((report.rollback_boundary, report.token_span[1]),)
+                evidence_keys = (self._report_evidence_key(report),)
+            elif not self.REPAIR_MULTI_REGION:
                 self._reject_uninterpretable_reports(
                     request, unique, "divergent", skip_req_ids
                 )
                 continue
-            report = unique[0]
+            else:
+                geometry = self._multi_region_geometry(unique)
+                if isinstance(geometry, str):
+                    self._reject_uninterpretable_reports(
+                        request, unique, geometry, skip_req_ids
+                    )
+                    continue
+                regions, evidence_keys = geometry
+                report = unique[0]
             request = self.requests[report.request_id]
             # The consumed-evidence absorption: this exact (attempt,
             # evidence) pair already reached a terminal disposition
@@ -6491,10 +6601,10 @@ class Scheduler(SchedulerInterface):
                     trusted_rollback=0,
                 )
                 continue
-            rollback, corrupt_end = (
-                report.rollback_boundary,
-                report.token_span[1],
-            )
+            # The request rewinds to the FIRST region's start (the
+            # earliest report's rollback boundary); every later region
+            # is reached through the commit of the one before it.
+            rollback, corrupt_end = regions[0]
             # the rollback prefix is
             # external content too. Its publication -- at the async
             # promotion and at the repair commit -- is authorized by the
@@ -6579,7 +6689,19 @@ class Scheduler(SchedulerInterface):
                         mark_external_untrusted=True,
                     )
                     continue
-            write_set = self._repair_write_set_block_ids(request, rollback, corrupt_end)
+            # The write set of EVERY region (one span on the published
+            # single-region shape): the fence below must cover each
+            # region's blocks, wherever in the request they lie.
+            write_set = [
+                block_id
+                for region_start, region_end in regions
+                for block_id in self._repair_write_set_block_ids(
+                    request, region_start, region_end
+                )
+            ]
+            # The failed blocks of every region, in position order (the
+            # abort path's eviction anchors).
+            failed_block_ids = [r.failed_block_ids[0] for r in unique]
             violating_block = self._write_set_shared_block(write_set)
             if violating_block is not None:
                 # Write-set fence: the repair execution writes the span's
@@ -6589,7 +6711,11 @@ class Scheduler(SchedulerInterface):
                 # plan, the ordinary recompute floor owns the request, and
                 # the write set and everything downstream are evicted so
                 # no future request matches it.
-                self._reject_shared_block_repair(request, report, write_set)
+                self._reject_shared_block_repair(
+                    request,
+                    replace(report, failed_block_ids=failed_block_ids),
+                    write_set,
+                )
                 skip_req_ids.add(report.request_id)
                 continue
             request.num_computed_tokens = rollback
@@ -6616,17 +6742,21 @@ class Scheduler(SchedulerInterface):
             self._next_repair_plan_id += 1
             plan = RecoveryPlan(
                 request_id=report.request_id,
-                repair_span=(rollback, corrupt_end),
+                repair_span=regions[0],
+                # The charge of the FIRST region; a multi-region plan
+                # re-derives it from the current region at each commit.
                 est_equivalent_tokens=self._repair_estimate(
                     corrupt_end - rollback, layer_end
                 ),
                 layer_end=layer_end,
                 restored_extent=report.restored_extent,
                 healthy_above_span=healthy_above_span,
-                failed_block_ids=list(report.failed_block_ids),
+                failed_block_ids=failed_block_ids,
                 plan_id=self._next_repair_plan_id,
-                report_evidence=self._report_evidence_key(report),
+                report_evidence=evidence_keys[0],
                 transfer_generation=report.transfer_generation,
+                regions=regions,
+                evidence_keys=evidence_keys,
             )
             self.recovery_plans[report.request_id] = plan
             skip_req_ids.add(report.request_id)
@@ -6639,7 +6769,7 @@ class Scheduler(SchedulerInterface):
             logger.info(
                 "Repair plan admitted: req=%s plan_id=%d span=[%d,%d) "
                 "layer_end=%d E=%d restored_extent=%d "
-                "healthy_above_span=%s",
+                "healthy_above_span=%s regions=%s",
                 report.request_id,
                 plan.plan_id,
                 rollback,
@@ -6648,8 +6778,96 @@ class Scheduler(SchedulerInterface):
                 plan.est_equivalent_tokens,
                 report.restored_extent,
                 healthy_above_span,
+                plan.regions,
             )
         return skip_req_ids
+
+    def _multi_region_geometry(
+        self, reports: list[KVLoadFailureReport]
+    ) -> tuple[tuple[tuple[int, int], ...], tuple[tuple, ...]] | str:
+        """Normalize a request's DISTINCT failure reports into the
+        ordered, disjoint recovery regions of ONE plan (the opt-in
+        multi-region recovery, REPAIR_MULTI_REGION).
+
+        Every report passed the published battery (exactly one failed
+        block, a block-aligned span equal to that block, inside the
+        attempt's transfer extent) and the duplicates are folded; they
+        are position-ordered. The physical recovery granule is the
+        connector's failed store object -- one block -- and the
+        normalization is the scheduler's: adjacent granules (two failed
+        neighbouring blocks) merge into ONE region at the initialized
+        block size, never into two repair operations, and separated
+        granules stay separate regions. Regions never overlap (one
+        block, one report).
+
+        Region 0 starts at the earliest report's rollback boundary: the
+        connector's statement that every block below the first failure
+        loaded, or the full-recompute floor (0) when one did not. Every
+        LATER report must certify its own prefix -- rollback boundary
+        equal to its span start, i.e. every block before it loaded or is
+        itself a reported region -- because the plan reuses the KV
+        between two regions as verified context of the later region's
+        forward; a rollback below the span start names a hole between
+        the regions that no report covers, and the whole delivery fails
+        closed to the ordinary recompute path (never a plan over an
+        unverified gap).
+
+        Returns (regions, evidence_keys) in position order, or a
+        human-readable rejection reason. The caller owns the failure
+        mode (the request-scoped fail-closed fallback, as for divergent
+        evidence).
+        """
+        first = reports[0]
+        for report in reports[1:]:
+            if (
+                report.restored_extent,
+                report.healthy_above_span,
+                tuple(report.observed_failed_layers),
+            ) != (
+                first.restored_extent,
+                first.healthy_above_span,
+                tuple(first.observed_failed_layers),
+            ):
+                return (
+                    "divergent: the failed blocks "
+                    + str([r.failed_block_ids[0] for r in reports])
+                    + " of one attempt disagree on its restoration target, "
+                    "certification or failed layers"
+                )
+        regions: list[tuple[int, int]] = []
+        evidence_keys: list[tuple] = []
+        blocks: set[int] = set()
+        for report in reports:
+            start, end = report.token_span
+            block = report.failed_block_ids[0]
+            if block in blocks or (regions and start < regions[-1][1]):
+                return (
+                    "divergent: the failed block "
+                    + str(block)
+                    + " is reported twice with different metadata, or "
+                    "two reports overlap"
+                )
+            if report is not first and report.rollback_boundary != start:
+                return (
+                    "unrepresentable multi-region geometry: the report of "
+                    "span "
+                    + str(report.token_span)
+                    + " rolls back to "
+                    + str(report.rollback_boundary)
+                    + ", below its own start -- the connector did not "
+                    "certify every block before it as loaded or reported, "
+                    "so the content between the regions is unverified"
+                )
+            # Adjacent granules merge into the region in progress; a
+            # separated one opens the next region.
+            if regions and start == regions[-1][1]:
+                regions[-1] = (regions[-1][0], end)
+            else:
+                regions.append((start, end))
+            blocks.add(block)
+            evidence_keys.append(self._report_evidence_key(report))
+        regions[0] = (first.rollback_boundary, regions[0][1])
+        return tuple(regions), tuple(evidence_keys)
 
     def _mark_num_computed_tokens_rewound(self, request: Request) -> None:
         """Flag a request whose num_computed_tokens just moved other than
