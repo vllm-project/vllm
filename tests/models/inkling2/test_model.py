@@ -341,6 +341,7 @@ def test_portable_fp16_kv_config(tmp_path, looped):
             VllmConfig(model_config=model, cache_config=cache)
 
 
+@pytest.mark.parametrize("num_spec", [7, 3])
 @pytest.mark.parametrize("looped", [False, True])
 @pytest.mark.parametrize(
     "draft_sample_method,kv_cache_dtype,moe_backend",
@@ -364,12 +365,15 @@ def test_portable_fp16_kv_config(tmp_path, looped):
 )
 @requires_hopper_or_blackwell
 def test_tiny_model_generates(
-    tmp_path, draft_sample_method, kv_cache_dtype, moe_backend, looped
+    tmp_path, draft_sample_method, kv_cache_dtype, moe_backend, looped, num_spec
 ):
     """One local and one full layer load (dummy weights) and decode with the
     paged KV and conv-state caches and CUDA graphs, optionally speculating
-    with the DSpark draft (target feature capture, draft KV and graphs).
-    Probabilistic drafting caches the draft's bf16 logits for rejection."""
+    with the DSpark draft (target feature capture, draft KV and graphs), with
+    the checkpoint's full block or fewer draft tokens. Probabilistic drafting
+    caches the draft's bf16 logits for rejection."""
+    if num_spec != 7 and (draft_sample_method is None or not _is_rocm):
+        pytest.skip("fewer draft tokens are a ROCm option of the draft")
     model = _write_model(tmp_path, TINY_LOOP_CONFIG if looped else TINY_CONFIG)
     llm = LLM(
         speculative_config=(
@@ -377,7 +381,7 @@ def test_tiny_model_generates(
             if draft_sample_method is None
             else {
                 "method": "dspark",
-                "num_speculative_tokens": 7,
+                "num_speculative_tokens": num_spec,
                 "draft_sample_method": draft_sample_method,
             }
         ),
