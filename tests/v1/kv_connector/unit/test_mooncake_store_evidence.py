@@ -47,7 +47,7 @@ from tests.v1.core.test_scheduler_transfer_evidence import (
 from tests.v1.kv_connector.unit.test_mooncake_store_scheduler import (
     _make_bare_scheduler,
 )
-from tests.v1.kv_connector.unit.utils import create_request
+from tests.v1.kv_connector.unit.utils import create_request, make_kv_cache_group
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -72,7 +72,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -130,14 +130,14 @@ def make_thread(store, evidence_buffer=None, layers=LAYERS, tp_rank=0):
     )
     token_database.set_kv_caches_base_addr([0x1000])
     token_database.set_block_len([256])
-    spec = FullAttentionSpec(block_size=BLOCK, num_kv_heads=8, head_size=64, dtype=None)
+    spec = AttentionSpec(block_size=BLOCK, num_kv_heads=8, head_size=64, dtype=None)
     coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [KVCacheGroupSpec(["layer0"], spec)],
+        [make_kv_cache_group(["layer0"], spec)],
         scheduler_block_size=BLOCK,
         hash_block_size=BLOCK,
     )
     thread = mooncake_store_worker.KVCacheStoreRecvingThread(
-        store=store,
+        store_service=mooncake_store_worker.MooncakeStoreService(store),
         coord=coord,
         token_databases=[token_database],
         block_size=BLOCK,
@@ -574,14 +574,16 @@ def test_duplicate_failures_same_block_count_once():
 
     db, _ = _make_tp_shared_db()  # two shard-objects per block
     buf = EvidenceBuffer()
-    spec = FullAttentionSpec(block_size=BLOCK, num_kv_heads=8, head_size=64, dtype=None)
+    spec = AttentionSpec(block_size=BLOCK, num_kv_heads=8, head_size=64, dtype=None)
     coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [KVCacheGroupSpec(["layer0"], spec)],
+        [make_kv_cache_group(["layer0"], spec)],
         scheduler_block_size=BLOCK,
         hash_block_size=BLOCK,
     )
     thread = mooncake_store_worker.KVCacheStoreRecvingThread(
-        store=FakeStore([RC_OBJECT_NOT_FOUND, RC_TRANSFER_FAIL, 0, 0]),
+        store_service=mooncake_store_worker.MooncakeStoreService(
+            FakeStore([RC_OBJECT_NOT_FOUND, RC_TRANSFER_FAIL, 0, 0])
+        ),
         coord=coord,
         token_databases=[db],
         block_size=BLOCK,
@@ -920,10 +922,15 @@ def _make_multibatch_thread(store, evidence_buffer):
     return thread, _
 
 
-def test_flat_mode_drains_remaining_batches_after_failure():
-    """The break->continue drain fix under the FLAT policy path: after a
-    failing sub-batch every remaining batch is still issued, and the
-    flat channel reports exactly the failed block."""
+def test_flat_mode_stops_at_first_failing_sub_batch():
+    """V5 rebase resolution: upstream main's sub-batch semantics are
+    preserved -- a split disk-offload load STOPS at its first failed
+    sub-batch instead of draining the survivors. The flat channel reports
+    the failed block together with every not-yet-attempted one (upstream's
+    remaining_blocks contract), so the ordinary recompute fallback owns
+    the request. An implementation that drained the survivors (the
+    pre-rebase PR4 behaviour) would issue every batch and report only the
+    failed block."""
     rcs = [0] * N_BLOCKS
     rcs[5] = RC_OBJECT_NOT_FOUND
     store = FakeStore(rcs)
@@ -931,10 +938,7 @@ def test_flat_mode_drains_remaining_batches_after_failure():
     meta = make_req_meta()
     thread.request_queue.put(meta)
     thread._handle_request(meta)
-    assert len(store.calls) == N_BLOCKS, "every sub-batch must be issued"
-    # Upstream (#67939) additionally reports the unfetched remaining
-    # blocks alongside the failed one; the drain itself is what this
-    # test pins: every batch was issued despite the earlier failure.
+    assert len(store.calls) == 6, "the loop must stop at the failed sub-batch"
     assert thread.get_and_clear_block_ids_with_load_errors() == {
         1005,
         1006,
@@ -942,10 +946,16 @@ def test_flat_mode_drains_remaining_batches_after_failure():
     }
 
 
-def test_evidence_mode_repairs_after_mid_request_failure():
-    """The same multi-batch shape with evidence on: blocks after the
-    failed one still load (a repairable single-region geometry), the
-    accounting holds, and no phantom logical entries appear."""
+def test_evidence_mode_stopped_loop_cannot_attest_unloaded_blocks():
+    """V5 rebase resolution regression: under upstream's fail-fast
+    sub-batch control flow the production-evidence bookkeeping must stay
+    truthful. Blocks the stopped loop never reached are counted failed by
+    the terminal sweep, never attested as loaded; the resulting
+    multi-block failure is not representable as one repair region, so no
+    failure report is emitted (fail closed) and ordinary recompute owns
+    the request. Draining the survivors instead (the pre-rebase PR4
+    behaviour) would produce a single repairable region here, so this
+    test fails if the semantic resolution is lost."""
     rcs = [0] * N_BLOCKS
     rcs[5] = RC_OBJECT_NOT_FOUND
     store = FakeStore(rcs)
@@ -954,19 +964,17 @@ def test_evidence_mode_repairs_after_mid_request_failure():
     meta = make_req_meta()
     thread.request_queue.put(meta)
     thread._handle_request(meta)
-    assert len(store.calls) == N_BLOCKS
+    assert len(store.calls) == 6, "the loop must stop at the failed sub-batch"
     ev = buf.drain_terminal()[0]
-    assert ev.loaded_blocks == set(range(N_BLOCKS)) - {5}
-    assert ev.failed_blocks == {5}
-    assert (ev.loaded_blocks | ev.failed_blocks) <= ev.expected_blocks
-    report = ev.to_failure_report()
-    assert report is not None
-    assert report.failed_block_ids == [1005]
-    assert report.rollback_boundary == 5 * BLOCK
+    assert ev.loaded_blocks == set(range(5))
+    assert ev.failed_blocks == {5, 6, 7}
+    assert ev.loaded_blocks | ev.failed_blocks == ev.expected_blocks
+    assert ev.to_failure_report() is None
     att = ev.to_attestation()
-    assert att.loaded_objects == (N_BLOCKS - 1) * LAYERS
-    assert att.failed_objects == LAYERS
-    assert att.well_formed() and att.certifies_content()
+    assert att.terminal
+    assert att.loaded_objects == 5 * LAYERS
+    assert att.failed_objects == 3 * LAYERS
+    assert att.well_formed()
     assert thread.get_and_clear_block_ids_with_load_errors() == set()
 
 
