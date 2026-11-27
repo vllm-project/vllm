@@ -1535,7 +1535,9 @@ fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
         .end()
         .map_err(|e| format!("invalid JSON arguments: {}", e.as_report()))?;
     args.validate_mm_processor_cache()?;
-    args.unsupported.check()?;
+    if let Ok(object) = serde_json::from_str(value) {
+        UnsupportedArgs::warn_noops(&object);
+    }
     if args.mm_processor_cache_type.is_some() {
         return Err(
             "`mm_processor_cache_type` is only supported by managed `vllm-rs serve` mode; \
