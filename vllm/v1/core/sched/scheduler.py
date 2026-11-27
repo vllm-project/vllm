@@ -2791,6 +2791,7 @@ class Scheduler(SchedulerInterface):
                     layer_end=plan.layer_end,
                     restored_extent=plan.restored_extent,
                     plan_id=plan.plan_id,
+                    region_index=plan.region_index,
                     epoch=plan.admitted_step if plan.admitted_step is not None else -1,
                     # The ownership authorization: the
                     # scheduler-authoritative physical blocks covering the
@@ -3642,6 +3643,7 @@ class Scheduler(SchedulerInterface):
                     executed_layers=0,
                     span=work.repair_span,
                     aborted=True,
+                    region_index=work.region_index,
                 )
                 repair_dispositions[req_id] = self._consume_repair_result(missing)
         if kv_connector_output and kv_connector_output.failed_recving:
@@ -3692,6 +3694,12 @@ class Scheduler(SchedulerInterface):
             # and verified at this point. Every other disposition stays
             # unpublished: the abort path evicts the span, and the
             # fallback recompute republishes through the ordinary path.
+            # A record whose plan is still open after a commit -- the
+            # intermediate commit of a multi-region plan, regions remaining --
+            # is kept as well: the publication waits for the plan's last
+            # verdict, so nothing of the open transaction (the certified gap
+            # between two regions included) is matchable while a later region
+            # or a late re-attestation can still change the verified extent.
             for req_id in list(self._delayed_repair_txn_pubs):
                 # A record is kept while its plan is still ADMITTED: with async
                 # scheduling the output of an earlier step can be processed
@@ -7273,13 +7281,6 @@ class Scheduler(SchedulerInterface):
             return "stale"
         plan.state = "REPAIRING"
         request = self.requests.get(result.request_id)
-        self.recovery_plans.pop(result.request_id, None)
-        # The attempt's evidence reached its terminal disposition: a
-        # late re-delivery of the same (generation, evidence) is a
-        # duplicate of an outcome already known -- absorbed, never
-        # re-authorized. A genuine repeated failure is a NEW scheduled
-        # attempt with a NEW generation and is unaffected.
-        self._remember_consumed_evidence(plan)
         # Re-examine the folded attestations at the verdict. The
         # admission-time healthy_above_span is one point-in-time
         # certification, and the validation pass skips plan-holders (to
@@ -7301,9 +7302,32 @@ class Scheduler(SchedulerInterface):
                         "end %d",
                         result.request_id,
                         plan.plan_id,
-                        plan.repair_span[1],
+                        plan.region_span[1],
                     )
                     break
+        if (
+            request is not None
+            and result.structural_check
+            and not result.aborted
+            and result.executed_layers == plan.layer_end
+            and not plan.is_last_region
+            and healthy_above_span
+        ):
+            # The commit of a region that is not the plan's last: the
+            # region is verified, the request advances to the NEXT
+            # region's start (the loaded, certified KV between the two
+            # holes is reused, never recomputed) and the plan stays
+            # open for that region -- the attempt's evidence and the
+            # publication of the transaction wait for the last verdict.
+            self._commit_repair_region(plan, request, result)
+            return "committed"
+        self.recovery_plans.pop(result.request_id, None)
+        # The attempt's evidence reached its terminal disposition: a
+        # late re-delivery of the same (generation, evidence) is a
+        # duplicate of an outcome already known -- absorbed, never
+        # re-authorized. A genuine repeated failure is a NEW scheduled
+        # attempt with a NEW generation and is unaffected.
+        self._remember_consumed_evidence(plan)
         # The attempt's accumulated positive evidence dies with the
         # plan's disposition (nothing may read it as a live attempt's
         # verification anymore).
@@ -7354,6 +7378,39 @@ class Scheduler(SchedulerInterface):
             return "committed"
         self._abort_repair_plan(plan, request, result)
         return "aborted"
+
+    def _commit_repair_region(
+        self, plan: RecoveryPlan, request: Request, result: RepairResultReport
+    ) -> None:
+        """The commit of a region that is not the plan's last one (a
+        multi-region plan): the region's verdict is in, so the request
+        advances to the NEXT region's start -- the loaded, certified KV
+        between the two holes was loaded by the attempt and is reused
+        as the verified context of the next region's forward, never
+        recomputed -- and the plan stays open: back to DETECTED over
+        the next region, with that region's equivalent-token charge and
+        a fresh admission-deferral budget (each region is one repair
+        operation with its own liveness bound). The attempt's positive
+        evidence and the publication of the transaction are kept for
+        the plan's terminal disposition (the last region's verdict, or
+        the fallback), so nothing of the open transaction is
+        matchable before every region is verified."""
+        restored = plan.post_commit_extent(True)
+        request.num_computed_tokens = restored
+        self._mark_num_computed_tokens_rewound(request)
+        plan.region_index += 1
+        plan.state = "DETECTED"
+        plan.admitted_step = None
+        logger.info(
+            "Repair region committed: req=%s plan_id=%d regions=%s "
+            "restored=%d -> region %d of %d is next",
+            result.request_id,
+            plan.plan_id,
+            plan.regions,
+            restored,
+            plan.region_index + 1,
+            len(plan.regions),
+        )
 
     def _abort_repair_plan(
         self, plan: RecoveryPlan, request: Request, result: RepairResultReport
