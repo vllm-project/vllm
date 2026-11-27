@@ -6353,9 +6353,12 @@ class Scheduler(SchedulerInterface):
             for gen, key in self._consumed_report_evidence.get(plan.request_id, [])
             if gen == plan.transfer_generation
         ]
-        entry = (plan.transfer_generation, plan.report_evidence)
-        if entry not in consumed:
-            consumed.append(entry)
+        # Every report the plan was built from (one on the single-region
+        # shape) is an outcome whose late re-delivery is absorbed.
+        for key in plan.evidence_keys or (plan.report_evidence,):
+            entry = (plan.transfer_generation, key)
+            if entry not in consumed:
+                consumed.append(entry)
         self._consumed_report_evidence[plan.request_id] = consumed
 
     def _transfer_evidence_complete(
@@ -6486,10 +6489,20 @@ class Scheduler(SchedulerInterface):
                     # Fall through: req_reports (the newer evidence) is
                     # admitted fresh below.
                 else:
+                    # A report of the plan's own attempt is a duplicate
+                    # when it is one of the reports the plan was built
+                    # from (absorbed); anything else diverges from the
+                    # plan -- including a failed block it never knew,
+                    # which never extends an open plan (the fail-closed
+                    # fallback owns the request instead). The plan's own
+                    # verified frontier joins the trusted rollbacks.
+                    known = plan.evidence_keys or (
+                        (plan.report_evidence,) if plan.report_evidence else ()
+                    )
                     divergent = [
                         r
                         for r in same_attempt
-                        if self._report_evidence_key(r) != plan.report_evidence
+                        if self._report_evidence_key(r) not in known
                     ]
                     if divergent:
                         self._reject_uninterpretable_reports(
