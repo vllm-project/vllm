@@ -1888,25 +1888,51 @@ def _bind_mamba_checkpoints(sched) -> None:
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "image,expected_cut",
+    "images,reprefillable,expected_cut",
     [
-        # The 16-token checkpoint cut (48) is inside the image: back to 44.
-        ((44, 6), 44),
+        # The 16-token checkpoint cut (48) is inside the image, but the
+        # minimum cut (49) is past it: keep the minimum cut.
+        ([(44, 5)], 0, 49),
+        # Both the checkpoint and the minimum cut are inside the image: back
+        # to its start.
+        ([(44, 6)], 0, 44),
+        # MTP backoff 4: the checkpoint (32) is in one image and the minimum
+        # cut (46) in a later one: cut before the later image only.
+        ([(30, 5), (44, 4)], 4, 44),
         # The image ends at the checkpoint: the cut stays at 48.
-        ((40, 8), 48),
+        ([(40, 8)], 0, 48),
     ],
-    ids=["checkpoint_in_img", "img_ends_at_checkpoint"],
+    ids=[
+        "only_checkpoint_in_img",
+        "both_in_img",
+        "checkpoint_and_min_cut_in_different_imgs",
+        "img_ends_at_checkpoint",
+    ],
 )
-def test_mamba_checkpoint_cut_aligns_to_mm_item(image, expected_cut):
-    """The Mamba checkpoint cut also moves back to the start of an item it
-    lands in, on both P and D."""
+def test_mamba_checkpoint_cut_aligns_to_mm_item(images, reprefillable, expected_cut):
+    """A checkpoint cut that lands in an item falls back to the minimum
+    backoff, which moves back to the start of an item it lands in, on both P
+    and D."""
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched.vllm_config.num_reprefillable_tokens = reprefillable
     _bind_mamba_checkpoints(sched)
 
-    d_req = _with_image(create_request(num_tokens=50, do_remote_prefill=True), *image)
+    def with_images(req):
+        req.mm_features = [
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier=f"image-{offset}",
+                mm_position=PlaceholderRange(offset=offset, length=length),
+            )
+            for offset, length in images
+        ]
+        return req
+
+    d_req = with_images(create_request(num_tokens=50, do_remote_prefill=True))
     assert sched.get_num_new_matched_tokens(d_req, 0) == (expected_cut, True)
 
-    p_req = _with_image(create_request(num_tokens=50, do_remote_decode=True), *image)
+    p_req = with_images(create_request(num_tokens=50, do_remote_decode=True))
     sched.on_new_request(p_req)
     assert p_req.num_prompt_tokens == expected_cut
 

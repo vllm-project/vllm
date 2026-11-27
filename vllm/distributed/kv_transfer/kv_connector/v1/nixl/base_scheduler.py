@@ -427,9 +427,11 @@ class NixlBaseConnectorScheduler:
         The cut never lands inside a multimodal item. That would leave P with
         an item that ends past its truncated prompt, which M-RoPE position
         building and models that can't split an item
-        (`disable_chunked_mm_input`) don't handle. It moves back to the item's
-        start instead, so D recomputes the whole item. P and D both derive the
-        cut from the request's placeholder ranges, so they agree on it."""
+        (`disable_chunked_mm_input`) don't handle. If the checkpoint lands in
+        an item, P falls back to the minimum backoff; a cut that still lands
+        in an item moves back to the item's start, and D recomputes the whole
+        item. P and D both derive the cut from the request's placeholder
+        ranges, so they agree on it."""
         num_prompt_tokens = request.num_prompt_tokens
         backoff = self._prefill_backoff()
         if backoff and num_prompt_tokens <= backoff:
@@ -439,9 +441,16 @@ class NixlBaseConnectorScheduler:
         checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
             num_prompt_tokens - backoff + 1
         )
-        cut = checkpoint if checkpoint > 0 else num_prompt_tokens - backoff
+        min_cut = num_prompt_tokens - backoff
+        cut = checkpoint if checkpoint > 0 else min_cut
+        aligned = get_mm_aligned_prompt_cut(request, cut)
+        if aligned != cut:
+            # The checkpoint lands in an item, so it is lost either way. Cut
+            # as late as the minimum backoff allows: D then skips that item
+            # altogether, or at least the items before the last one.
+            aligned = get_mm_aligned_prompt_cut(request, min_cut)
         # 0 when an item covers the whole kept prefix: D then loads nothing.
-        return num_prompt_tokens - get_mm_aligned_prompt_cut(request, cut)
+        return num_prompt_tokens - aligned
 
     def _get_remote_prefill_token_count(self, request: "Request") -> int:
         """D-side only. The number of prompt tokens to load from the prefiller:
