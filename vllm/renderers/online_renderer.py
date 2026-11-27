@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -817,15 +817,19 @@ class OnlineRenderer:
         )
         chat_params = resolve(
             request.build_chat_params(),
-            template_kwargs={
-                "tools": tool_dicts,
-                "tokenize": (
-                    renderer.is_mistral_tokenizer
-                    or self.model_config.enable_prompt_embeds
-                ),
-            },
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
+        server_kwargs = dict(
+            chat_params.chat_template_kwargs,
+            tokenize=(
+                renderer.is_mistral_tokenizer or self.model_config.enable_prompt_embeds
+            ),
+        )
+        if tool_dicts is None:
+            server_kwargs.pop("tools", None)
+        else:
+            server_kwargs["tools"] = tool_dicts
+        chat_params = replace(chat_params, chat_template_kwargs=server_kwargs)
 
         reuse_ids = _reused_prompt_token_ids(request, renderer, messages)
         if reuse_ids:
