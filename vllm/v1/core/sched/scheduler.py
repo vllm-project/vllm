@@ -183,6 +183,10 @@ class _ParkedClaim(NamedTuple):
     blocks: list[KVCacheBlock]
     # The transfer generation of the attempt that owns the blocks.
     generation: int | None
+    # True when no terminal record can arrive: the connector reported the
+    # receive failed with its transport writer's state unknown. Nothing
+    # releases the claim; new async external loads stay held until restart.
+    permanent: bool = False
 
 
 class Scheduler(SchedulerInterface):
@@ -1684,16 +1688,22 @@ class Scheduler(SchedulerInterface):
                             # loaded are computed locally.
                             if not self._async_loads_held:
                                 self._async_loads_held = True
+                                quarantined = any(
+                                    claim.permanent
+                                    for claim in self._parked_async_claims.values()
+                                )
                                 logger.error(
                                     "Holding new async KV loads: %d claim(s) with %d "
                                     "block(s) are still owned by a transport that "
                                     "has not delivered a terminal record; requests "
-                                    "are computed locally until they are released",
+                                    "are computed locally until %s. The engine keeps "
+                                    "serving without the external KV cache meanwhile",
                                     len(self._parked_async_claims),
                                     sum(
                                         len(claim.blocks)
                                         for claim in self._parked_async_claims.values()
                                     ),
+                                    "restart" if quarantined else "they are released",
                                 )
                             ext_tokens, load_kv_async = 0, False
 
@@ -3090,6 +3100,19 @@ class Scheduler(SchedulerInterface):
         step_reports = (
             kv_connector_output.load_failure_reports if kv_connector_output else None
         )
+        attestations = (
+            kv_connector_output.load_attestations if kv_connector_output else None
+        )
+        quarantine_errors: set[str] = set()
+        if attestations and any(not a.terminal for a in attestations):
+            # A non-terminal attestation is a liveness statement of the
+            # transport, not recovery evidence: the rank's receive failed and
+            # it cannot say that no read is still in flight. Every policy
+            # consumes it here, before any evidence gate or flat channel.
+            quarantine_errors = self._quarantine_non_terminal_loads(
+                [a for a in attestations if not a.terminal]
+            )
+            attestations = [a for a in attestations if a.terminal] or None
         # The set of async requests whose transfer attempt is provably
         # TERMINAL this step -- their finished_recving arrived now or in an
         # earlier update. Only then may missing attestations be judged as a
@@ -3184,7 +3207,7 @@ class Scheduler(SchedulerInterface):
             failed_kv_load_req_ids.update(
                 self._handle_repair_evidence(
                     step_reports,
-                    kv_connector_output.load_attestations,
+                    attestations,
                     terminal_async_req_ids,
                 )
             )
@@ -3578,6 +3601,7 @@ class Scheduler(SchedulerInterface):
         self.grammar_compile_error_reqs = {}
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
+        error_req_ids.update(quarantine_errors)
         self.encoder_cache_mismatch_reqs.clear()
         if (
             failed_kv_load_req_ids
@@ -4695,12 +4719,16 @@ class Scheduler(SchedulerInterface):
             self._req_transfer_attestations.pop(req_id, None)
             self._req_pending_async_reports.pop(req_id, None)
 
-    def _park_async_claim(self, request: Request) -> list[KVCacheBlock]:
+    def _park_async_claim(
+        self, request: Request, permanent: bool = False
+    ) -> list[KVCacheBlock]:
         """Detach the external claim of an async load from its request without
         returning the claim's blocks to the pool: a transport worker may still
-        be writing them. The claim is recorded in _parked_async_claims until
+        be writing them. The claim is recorded in _parked_async_claims -- until
         the attempt's own terminal record releases it
-        (_settle_parked_async_claim); its blocks count as used memory.
+        (_settle_parked_async_claim), or for the rest of the engine's life
+        when `permanent` (the connector reported the receive failed with its
+        transport writer's state unknown). Its blocks count as used memory.
         Everything else in the request's table -- a local prefix hit, never
         written by the transport -- is released here. Returns the parked
         blocks."""
@@ -4733,24 +4761,43 @@ class Scheduler(SchedulerInterface):
             self.kv_cache_manager.block_pool.free_blocks(reversed(released))
         if parked:
             self._parked_async_claims[req_id] = _ParkedClaim(
-                parked, self._req_transfer_generation.get(req_id)
+                parked, self._req_transfer_generation.get(req_id), permanent
             )
-            logger.warning(
-                "Parked %d block(s) of req=%s: a transport worker may still be "
-                "writing this claim; they stay out of the block pool until the "
-                "attempt's terminal record arrives",
-                len(parked),
-                req_id,
-            )
+            if permanent:
+                logger.error(
+                    "Quarantined %d block(s) of req=%s: the receive failed with an "
+                    "unknown transport writer state; they stay out of the block "
+                    "pool for the rest of the engine's life",
+                    len(parked),
+                    req_id,
+                )
+            else:
+                logger.warning(
+                    "Parked %d block(s) of req=%s: a transport worker may still be "
+                    "writing this claim; they stay out of the block pool until the "
+                    "attempt's terminal record arrives",
+                    len(parked),
+                    req_id,
+                )
         return parked
 
     def _settle_parked_async_claim(self, req_id: str) -> bool:
-        """Release the claim parked for `req_id` on its attempt's terminal
-        record. Returns False when no claim of that request is parked, so a
-        duplicate record settles nothing."""
-        parked = self._parked_async_claims.pop(req_id, None)
+        """Settle the claim parked for `req_id` on a terminal record of its
+        request: release it unless it is permanent (the receive failed with
+        an unknown transport writer state -- nothing a later record says can
+        make those blocks safe). Returns False when no claim of that request
+        is parked, so a duplicate record settles nothing."""
+        parked = self._parked_async_claims.get(req_id)
         if parked is None:
             return False
+        if parked.permanent:
+            logger.warning(
+                "Ignoring finished_recving for req=%s: its claim is quarantined "
+                "(the receive failed with an unknown transport writer state)",
+                req_id,
+            )
+            return True
+        del self._parked_async_claims[req_id]
         # Free in reverse order so that the tail blocks are evicted first.
         self.kv_cache_manager.block_pool.free_blocks(reversed(parked.blocks))
         logger.info(
@@ -4763,6 +4810,90 @@ class Scheduler(SchedulerInterface):
             self._async_loads_held = False
             logger.info("Resuming async KV loads: no parked claim remains")
         return True
+
+    def _quarantine_non_terminal_loads(
+        self, attestations: list[KVLoadAttestation]
+    ) -> set[str]:
+        """A rank attested that its receive of a request failed while it
+        cannot say that no read of the attempt is still in flight
+        (``terminal=False``). No finished_recving will follow for that request
+        and its claim's blocks may still be written: park the claim for the
+        rest of the engine's life and give the request its policy's failure
+        disposition on a fresh start. Returns the requests to finish with an
+        error."""
+        errored: set[str] = set()
+        if not self._evidence_state_initialized:
+            return errored
+        by_request: dict[str, KVLoadAttestation] = {}
+        for attestation in attestations:
+            by_request.setdefault(attestation.request_id, attestation)
+        for req_id in sorted(by_request):
+            generation = by_request[req_id].transfer_generation
+            current = self._req_transfer_generation.get(req_id)
+            if generation is not None and current is not None and generation != current:
+                # A statement of an attempt the request has left behind.
+                logger.warning(
+                    "Ignoring a non-terminal receive attestation of attempt %s "
+                    "for req=%s (latest attempt is %s)",
+                    generation,
+                    req_id,
+                    current,
+                )
+                continue
+            parked = self._parked_async_claims.get(req_id)
+            request = self.requests.get(req_id)
+            if parked is not None:
+                # Already off the allocator (the liveness bound got here
+                # first): the record it was waiting for will never come.
+                if not parked.permanent:
+                    self._parked_async_claims[req_id] = parked._replace(permanent=True)
+                    logger.error(
+                        "Quarantining the parked claim of req=%s (%d block(s)) for "
+                        "the rest of the engine's life: its receive failed with an "
+                        "unknown transport writer state",
+                        req_id,
+                        len(parked.blocks),
+                    )
+                continue
+            if request is None:
+                continue
+            in_flight = request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            aborted_in_flight = req_id in self._aborted_kv_loads
+            if not in_flight and not aborted_in_flight:
+                # No receive of the request is in flight: nothing to hold.
+                logger.warning(
+                    "Ignoring a non-terminal receive attestation for req=%s: no "
+                    "load of the request is in flight",
+                    req_id,
+                )
+                continue
+            self._park_async_claim(request, permanent=True)
+            self._req_transfer_attestations.pop(req_id, None)
+            self._req_pending_async_reports.pop(req_id, None)
+            self._req_async_report_deferrals.pop(req_id, None)
+            # Never consult the connector again for this request.
+            self._untrusted_external_reqs.add(req_id)
+            if aborted_in_flight:
+                # Its blocks were kept for a record that will never come.
+                self._aborted_kv_loads.discard(req_id)
+                del self.requests[req_id]
+                continue
+            # Exactly the bound's own transition, so the policy's disposition
+            # applies: fail errors the request, recompute and repair restart
+            # it locally on fresh blocks.
+            request.num_computed_tokens = 0
+            request.status = (
+                RequestStatus.PREEMPTED
+                if request.num_preemptions
+                else RequestStatus.WAITING
+            )
+            self.finished_recving_kv_req_ids.discard(req_id)
+            self.failed_recving_kv_req_ids.discard(req_id)
+            self._set_kv_fetch_stage(request, None)
+            self._reserve_parked(request)
+            if not (self.recompute_kv_load_failures or self.repair_kv_load_failures):
+                errored.add(req_id)
+        return errored
 
     def _release_failed_async_claim(self, request: Request) -> None:
         """Release an async request whose external claim was failed closed:
