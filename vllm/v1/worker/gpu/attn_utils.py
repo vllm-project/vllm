@@ -13,6 +13,7 @@ import vllm.envs as envs
 from vllm.config import (
     VllmConfig,
     get_layers_from_vllm_config,
+    set_current_vllm_config,
 )
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import Attention
@@ -140,18 +141,21 @@ def get_kv_cache_layer_configs(
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
-    for layer_name, attn_module in attn_layers.items():
-        if attn_module.kv_sharing_target_layer_name:
-            # This layer will use KV cache of the sharing target layer.
-            continue
-        # Skip modules that don't need KV cache (eg encoder-only attention)
-        if layer_config := attn_module.get_kv_cache_config(vllm_config):
-            layer_config = customize_layer_config(
-                attn_module.get_attn_backend(), layer_config, layer_name
-            )
-            if attn_module.is_draft_layer:
-                layer_config = replace(layer_config, is_draft=True)
-            layer_configs[layer_name] = layer_config
+    # Worker RPCs run outside the engine's config context, but backends that
+    # size their spec from the config (e.g. the UQ dense draft page) read it.
+    with set_current_vllm_config(vllm_config):
+        for layer_name, attn_module in attn_layers.items():
+            if attn_module.kv_sharing_target_layer_name:
+                # This layer will use KV cache of the sharing target layer.
+                continue
+            # Skip modules that don't need KV cache (eg encoder-only attention)
+            if layer_config := attn_module.get_kv_cache_config(vllm_config):
+                layer_config = customize_layer_config(
+                    attn_module.get_attn_backend(), layer_config, layer_name
+                )
+                if attn_module.is_draft_layer:
+                    layer_config = replace(layer_config, is_draft=True)
+                layer_configs[layer_name] = layer_config
     if vllm_config.attention_config.hisparse_config is not None:
         layer_configs = resolve_hisparse_specs(vllm_config, layer_configs, attn_layers)
     return layer_configs

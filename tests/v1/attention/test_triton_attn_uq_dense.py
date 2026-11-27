@@ -72,3 +72,32 @@ def test_customize_spec_falls_back_to_cap(config):
 def test_small_blocks_unchanged():
     spec = TritonAttentionUQDenseBackend.customize_spec(_spec(64, torch.bfloat16))
     assert spec.block_size == 64
+
+
+def test_worker_layer_configs_see_current_config():
+    """The worker builds layer configs outside the engine's config context;
+    the dense draft block must still come from the UQ target page."""
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+    from vllm.v1.worker.gpu import attn_utils
+
+    class _Layer:
+        kv_sharing_target_layer_name = None
+        is_draft_layer = True
+
+        def get_kv_cache_config(self, vllm_config):
+            return KVCacheLayerConfig(
+                manager_config=None, spec=_spec(_MANAGER_BLOCK, torch.bfloat16)
+            )
+
+        def get_attn_backend(self):
+            return TritonAttentionUQDenseBackend
+
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(mamba_page_size_padded=_UQ_PAGE),
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+    with patch.object(
+        attn_utils, "get_layers_from_vllm_config", return_value={"draft.0": _Layer()}
+    ):
+        configs = attn_utils.get_kv_cache_layer_configs(config)
+    assert configs["draft.0"].spec.block_size == 784
