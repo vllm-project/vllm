@@ -71,8 +71,11 @@ def _quantize_part(
     BLOCK: tl.constexpr,
     TILE: tl.constexpr,
     NVFP4: tl.constexpr,
+    BF16: tl.constexpr,
 ):
-    if NVFP4:
+    if BF16:
+        tl.store(Values + row * N + start + tl.arange(0, BLOCK), y.to(tl.bfloat16))
+    elif NVFP4:
         # NVFP4 block scales are row-major (`nvfp4_bmm.bmm`).
         packed, scales = _quantize_block(
             y, encoder_scale, decoder_scale, outer_scale, BLOCK
@@ -117,6 +120,7 @@ def _situ_quantize_kernel(
     TAIL: tl.constexpr,
     TILE: tl.constexpr,
     NVFP4: tl.constexpr,
+    BF16: tl.constexpr,
 ):
     # Each program quantizes columns [start, start + HEAD + TAIL) of its rows
     # (NVFP4: whole rows, for the row amax).
@@ -159,6 +163,7 @@ def _situ_quantize_kernel(
             HEAD,
             TILE,
             NVFP4,
+            BF16,
         )
         if TAIL > 0:
             _quantize_part(
@@ -174,6 +179,7 @@ def _situ_quantize_kernel(
                 TAIL,
                 TILE,
                 NVFP4,
+                BF16,
             )
         r += tl.num_programs(0)
         row, gamma, w_amax = _row_inputs(
@@ -190,9 +196,11 @@ def swiglu_quantize(
     tile: int,
     weight_amax: torch.Tensor | None = None,
     weight_denominator: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Quantized (NVFP4 with `weight_amax`, else MXFP8) bf16
-    `softcap(gate) * sigmoid(gate) * softcap(up) * gamma`, computed in fp32.
+    bf16: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Quantized (NVFP4 with `weight_amax`, else MXFP8; with `bf16`, not
+    quantized) bf16 `softcap(gate) * sigmoid(gate) * softcap(up) * gamma`,
+    computed in fp32.
 
     `x` is [M, 2N] with interleaved (gate, up) columns in the expert layout
     of `tile`-row GEMM tiles. `rows` holds the routed rows (the others are
@@ -202,7 +210,7 @@ def swiglu_quantize(
     """
     num_rows, n = x.shape[0], x.shape[1] // 2
     routed, num_routed, cta_expert = rows
-    nvfp4 = weight_amax is not None
+    nvfp4 = weight_amax is not None and not bf16
     max_rows = routed.numel()
     if not nvfp4 and max_rows <= 512:
         # Few rows: a program per 256 (or 128) columns.
@@ -213,7 +221,10 @@ def swiglu_quantize(
         head = 1 << (n.bit_length() - 1)
         tail = n - head
         assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
-    if nvfp4:
+    if bf16:
+        values = torch.empty((num_rows, n), dtype=torch.bfloat16, device=x.device)
+        scales = row_scales = None
+    elif nvfp4:
         values = torch.empty((num_rows, n // 2), dtype=torch.uint8, device=x.device)
         scales = torch.empty(
             (num_rows, n // 16), dtype=torch.float8_e4m3fn, device=x.device
@@ -241,6 +252,7 @@ def swiglu_quantize(
         TAIL=tail,
         TILE=tile,
         NVFP4=nvfp4,
+        BF16=bf16,
         num_warps=2,
         enable_fp_fusion=False,
     )

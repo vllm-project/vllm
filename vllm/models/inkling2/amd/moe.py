@@ -8,6 +8,7 @@ rank returns the full all-reduced bf16 output. Checkpoint names under
 layout.
 """
 
+import os
 from typing import Literal
 
 import torch
@@ -29,6 +30,13 @@ from .ops.moe import NUM_COUNTERS, combine, route
 from .ops.nvfp4 import nvfp4_quantize
 
 QuantFormat = Literal["nvfp4", "mxfp8"]
+
+# The experts run on bf16 activations (W4A16 / W8A16) by default: on GPUs
+# without NVFP4/MXFP8 MMA that is as fast, and closer to the bf16 reference
+# than quantizing the activations as the checkpoint's hf_quant_config.json
+# declares (what NVIDIA Blackwell runs), which VLLM_INKLING2_ROCM_ACT_QUANT=1
+# selects.
+_A16 = os.environ.get("VLLM_INKLING2_ROCM_ACT_QUANT", "0") != "1"
 
 
 class Inkling2Gate(nn.Module):
@@ -57,6 +65,7 @@ class Inkling2Experts(nn.Module):
     def __init__(self, config, quant_format: QuantFormat = "mxfp8") -> None:
         super().__init__()
         self.nvfp4 = quant_format == "nvfp4"
+        self.a16 = _A16
         self.ep_rank = get_tensor_model_parallel_rank()
         self.ep_size = get_tensor_model_parallel_world_size()
         assert config.n_routed_experts % self.ep_size == 0
@@ -112,6 +121,13 @@ class Inkling2Experts(nn.Module):
     def plan(self, tokens: int) -> triton_bmm.ExpertPlan:
         return triton_bmm.expert_plan(tokens, self.topk, self.num_experts)
 
+    def process_weights_after_loading(self) -> None:
+        if self.nvfp4 and self.a16:
+            # Each expert's outer weight scale, for the bf16-activation GEMMs.
+            for name in ("w13", "w2"):
+                amax, denominator = self.scales(name)
+                setattr(self, f"{name}_expert_scale", amax.data / denominator.data)
+
     def scales(self, name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """Outer scale amax and denominator of a projection's NVFP4 weights."""
         return (
@@ -120,6 +136,17 @@ class Inkling2Experts(nn.Module):
         )
 
     def _gemm(self, quantized, name: str, tiles, plan) -> torch.Tensor:
+        if self.a16:
+            act, row_index = quantized
+            return nvfp4_bmm.bmm_a16(
+                act,
+                getattr(self, f"{name}_weight"),
+                getattr(self, f"{name}_weight_scale"),
+                getattr(self, f"{name}_expert_scale", None),
+                tiles,
+                plan,
+                row_index,
+            )
         if self.nvfp4:
             act, act_scale, row_scale, row_index = quantized
             return nvfp4_bmm.bmm(
@@ -151,7 +178,12 @@ class Inkling2Experts(nn.Module):
         projection."""
         src2dst, gammas, rows, tiles = routing
         m = plan.max_ctas
-        if self.nvfp4:
+        if self.a16:
+            row_index, _ = nvfp4_bmm.layout_rows(
+                src2dst, None, tiles, None, None, self.topk, plan
+            )
+            quantized = (x, row_index)
+        elif self.nvfp4:
             values, block_scales, amax = nvfp4_quantize(x)
             row_index, row_scale = nvfp4_bmm.layout_rows(
                 src2dst, amax, tiles, *self.scales("w13"), self.topk, plan
@@ -166,9 +198,12 @@ class Inkling2Experts(nn.Module):
             (rows, tiles[2 * m + 2 :], tiles[:m]),
             plan.tile,
             *(self.scales("w2") if self.nvfp4 else ()),
+            bf16=self.a16,
         )
         del gate_up
-        if self.nvfp4:
+        if self.a16:
+            activated = (activated[0], None)
+        elif self.nvfp4:
             values, block_scales, row_scale = activated
             activated = (values, block_scales, row_scale, None)
         else:
@@ -207,6 +242,6 @@ class Inkling2MoE(nn.Module):
             experts.expert_bounds,
             plan,
             is_padding,
-            quantize=not experts.nvfp4,
+            quantize=not (experts.nvfp4 or experts.a16),
         )
         return experts(x, routing, quantized, plan)

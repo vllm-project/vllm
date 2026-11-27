@@ -72,6 +72,8 @@ nvfp4_bmm = import_module(f"{_PACKAGE}.ops.nvfp4_bmm") if _is_rocm else None
 # ROCm runs the experts in the checkpoint's layout (rows not shuffled, weight
 # scales not swizzled), on token tiles of 16 rows or more.
 FORMATS = ["nvfp4", "mxfp8"]
+# ROCm's activation modes: quantized as declared, and bf16 (the default).
+A16 = [False, True] if _is_rocm else [False]
 MIN_TILE = 16 if _is_rocm else 8
 TILES = [tile for tile in (8, 16, 32, 64, 128, 256) if tile >= MIN_TILE]
 # Rows per expert; on ROCm also experts spanning several token tiles.
@@ -282,19 +284,25 @@ requires_packed_experts = pytest.mark.skipif(
 
 
 @requires_packed_experts
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tile", TILES)
 @pytest.mark.parametrize("n,k", [(256, 1024), (2304, 1152), (1152, 2304)])
 @pytest.mark.parametrize("counts", COUNTS)
 def test_bmm_matches_dequantized_matmul(
-    fmt: str, tile: int, n: int, k: int, counts: list[int]
+    fmt: str, tile: int, n: int, k: int, counts: list[int], a16: bool
 ):
     """Expert GEMM over tile-padded expert segments equals an fp64 matmul of
-    the dequantized operands, scaled per row (NVFP4) and rounded to bf16."""
+    the dequantized operands, scaled per row (NVFP4) and rounded to bf16.
+    With `a16` (ROCm), of bf16 activations and the dequantized weights
+    scaled per expert (NVFP4)."""
     torch.manual_seed(0)
     nvfp4 = fmt == "nvfp4"
     random_q = random_nvfp4 if nvfp4 else random_mxfp8
     weight, weight_scale = random_q(len(counts), n, k)
+    if a16:
+        _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4)
+        return
     if _is_rocm:
         plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
     else:
@@ -351,6 +359,44 @@ def test_bmm_matches_dequantized_matmul(
     ref = torch.einsum("rk,rnk->rn", a, w)
     if row_scale is not None:
         ref = ref * row_scale[index, None].double()
+    ref = ref.bfloat16().float()
+    torch.testing.assert_close(
+        out[index].float(), ref, atol=1e-3 * ref.abs().max().item(), rtol=1e-2
+    )
+
+
+def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
+    assert nvfp4_bmm is not None
+    plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
+    act = torch.randn(plan.rows, k, device="cuda").bfloat16()
+    expert_scale = torch.rand(len(counts), device="cuda") + 0.5 if nvfp4 else None
+    experts, limits, rows, start = [], [], [], 0
+    for expert, count in enumerate(counts):
+        for t in range(-(-count // tile)):
+            experts.append(expert)
+            limits.append(min(start + (t + 1) * tile, start + count))
+        rows += [(start + i, expert) for i in range(count)]
+        start += -(-count // tile) * tile
+    num_tiles = len(experts)
+    pad = [0] * (plan.max_ctas - num_tiles)
+    tiles = torch.tensor(
+        experts + pad + limits + pad + [num_tiles, start],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    # Layout rows read reversed activation rows, as a gather.
+    row_index = torch.arange(plan.rows, device="cuda").flip(0).int()
+    out = nvfp4_bmm.bmm_a16(
+        act, weight, weight_scale, expert_scale, tiles, plan, row_index
+    )
+    dequant = dequant_nvfp4 if nvfp4 else dequant_mxfp8
+    index = torch.tensor([r for r, _ in rows], device="cuda")
+    expert = torch.tensor([e for _, e in rows], device="cuda")
+    a = act.double()[row_index.long()[index]]
+    w = dequant(weight, weight_scale).double()[expert]
+    ref = torch.einsum("rk,rnk->rn", a, w)
+    if expert_scale is not None:
+        ref = ref * expert_scale[expert, None].double()
     ref = ref.bfloat16().float()
     torch.testing.assert_close(
         out[index].float(), ref, atol=1e-3 * ref.abs().max().item(), rtol=1e-2
@@ -598,7 +644,7 @@ def _moe_reference(
     )
     exp = moe.experts
     nvfp4 = exp.nvfp4
-    quantize = _is_rocm or exp.sm100 or exp.sm120
+    quantize = not exp.a16 if _is_rocm else exp.sm100 or exp.sm120
 
     def linear(a, name, e):
         prefix = f"experts.{name}_weight"
@@ -665,24 +711,30 @@ def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
     return weights
 
 
-def _build_moe(fmt: str, weights: dict[str, torch.Tensor]) -> "Inkling2MoE":
+def _build_moe(
+    fmt: str, weights: dict[str, torch.Tensor], a16: bool = False
+) -> "Inkling2MoE":
+    """The MoE layer; on ROCm with bf16 activations (`a16`, the default
+    there) or the quantized activations of the checkpoint."""
     with torch.device("cuda"):
         moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+    if _is_rocm:
+        moe.experts.a16 = a16
     for name, param in moe.named_parameters():
         param.weight_loader(param, weights[name])
     # ROCm runs the experts in the checkpoint's layout.
-    if not _is_rocm:
-        moe.experts.process_weights_after_loading()
+    moe.experts.process_weights_after_loading()
     return moe
 
 
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens", [5, 33])
-def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int):
+def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int, a16: bool):
     """Full layer (TP=1) vs. a per-token loop over dequantized experts, with
     fused (few tokens) and separate routing."""
     weights = _random_moe_weights(fmt)
-    moe = _build_moe(fmt, weights)
+    moe = _build_moe(fmt, weights, a16)
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
     out = moe(x)
     ref = _moe_reference(moe, weights, x, MOE_CONFIG)
@@ -760,15 +812,16 @@ def test_gemm_operands_span_128kib(dist_init, monkeypatch, fmt: str):
         assert backed >= bmm_module.MIN_OPERAND_BYTES, (tensor.shape, backed)
 
 
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens", [5, 64])
-def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int):
+def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int, a16: bool):
     """Every token tile (R8c4 and R128c4 scales, one or several tiles per
     expert; on ROCm, 256 rows as two 128-row sub-tiles) gives bitwise the
     same output."""
     weights = _random_moe_weights(fmt)
     weights["gate.bias"][:6] += 1.0
-    moe = _build_moe(fmt, weights)
+    moe = _build_moe(fmt, weights, a16)
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
 
     def run(tile: int) -> torch.Tensor:
@@ -789,16 +842,17 @@ def _nan_filled(empty):
     return wrapper
 
 
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens", [64, 4097])
 def test_moe_expert_parallel_matches_single_rank(
-    dist_init, monkeypatch, fmt: str, tokens: int
+    dist_init, monkeypatch, fmt: str, tokens: int, a16: bool
 ):
     """EP=4, emulated on one GPU, sums to the EP=1 output. Buffers start as
     NaN, so reading rows of experts a rank does not own would show up."""
     weights = _random_moe_weights(fmt)
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
-    expected = _build_moe(fmt, weights)(x)
+    expected = _build_moe(fmt, weights, a16)(x)
 
     ranks = []
     for rank in range(4):
@@ -808,7 +862,7 @@ def test_moe_expert_parallel_matches_single_rank(
         monkeypatch.setattr(
             moe_module, "get_tensor_model_parallel_world_size", lambda: 4
         )
-        ranks.append(_build_moe(fmt, weights))
+        ranks.append(_build_moe(fmt, weights, a16))
     partials: list[torch.Tensor] = []
 
     def all_reduce(partial: torch.Tensor) -> torch.Tensor:
@@ -831,15 +885,16 @@ def test_moe_expert_parallel_matches_single_rank(
     torch.testing.assert_close(actual, expected, atol=4 * 2**-9 * scale, rtol=1e-2)
 
 
+@pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens, padded", [(5, 8), (33, 48), (200, 256), (2100, 2304)])
 def test_padding_tokens_route_to_no_expert(
-    dist_init, monkeypatch, fmt: str, tokens: int, padded: int
+    dist_init, monkeypatch, fmt: str, tokens: int, padded: int, a16: bool
 ):
     """CUDA graph padding rows (`is_padding` of the forward context) take no
     expert rows and come out zero, even when they hold NaNs; the real rows
     match the unpadded batch bitwise. Covers the fused and scatter routing."""
-    moe = _build_moe(fmt, _random_moe_weights(fmt))
+    moe = _build_moe(fmt, _random_moe_weights(fmt), a16)
     x = torch.randn(padded, 512, device="cuda").bfloat16()
     x[tokens:] = float("nan")
     expected = moe(x[:tokens])
