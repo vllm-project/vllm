@@ -6510,7 +6510,7 @@ class Scheduler(SchedulerInterface):
                             divergent,
                             "divergent against the pending plan",
                             skip_req_ids,
-                            trusted_rollback=plan.repair_span[0],
+                            trusted_rollback=plan.abort_extent,
                         )
                     continue
             rejection = next(
@@ -7434,11 +7434,33 @@ class Scheduler(SchedulerInterface):
         invalidation happens here -- the failed span is evicted (so no
         future request matches untrustworthy content), the request
         truncates to the rollback boundary, and the ordinary recompute
-        fallback owns it. The plan is already purged."""
+        fallback owns it. The plan is already purged.
+
+        On a multi-region plan the abort of a LATER region falls back
+        to the verified frontier of that region: the regions committed
+        before it and the certified content below stay valid, the
+        eviction starts at the aborted region's own failed block, and
+        the request resumes at the region's start with the ordinary
+        recompute of everything above it. The abort of the first region
+        is today's single-region path."""
         if plan.failed_block_ids:
             (req_block_ids,) = self.kv_cache_manager.get_block_ids(request.request_id)
+            # The eviction anchor: the aborted region's first failed
+            # block (the plan's first one on the single-region shape).
+            anchor = plan.failed_block_ids[0]
+            if not plan.is_last_region or plan.region_index:
+                region_blocks = self._repair_write_set_block_ids(
+                    request, *plan.region_span
+                )
+                in_region = [
+                    block_id
+                    for block_id in region_blocks
+                    if block_id in plan.failed_block_ids
+                ]
+                if in_region:
+                    anchor = in_region[0]
             try:
-                failed_idx = req_block_ids.index(plan.failed_block_ids[0])
+                failed_idx = req_block_ids.index(anchor)
                 blocks_to_evict = set(req_block_ids[failed_idx:])
             except ValueError:
                 blocks_to_evict = set(plan.failed_block_ids)
@@ -7452,7 +7474,7 @@ class Scheduler(SchedulerInterface):
             "executed_layers=%d evicted=%d -> recompute fallback",
             result.request_id,
             plan.plan_id,
-            plan.repair_span,
+            plan.region_span,
             result.executed_layers,
             len(blocks_to_evict),
         )
