@@ -266,18 +266,15 @@ def test_reports_on_multi_group_layouts_fail_closed_without_crash():
     closed -- never an unpack crash on the scheduler path."""
     import torch
 
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheConfig,
-        KVCacheGroupSpec,
-    )
+    from tests.v1.kv_connector.unit.utils import make_kv_cache_group
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
     vllm_config = create_vllm_config(
         kv_load_failure_policy="recompute",
         max_num_batched_tokens=4096,
     )
     vllm_config.scheduler_config.async_scheduling = False
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
     scheduler = create_scheduler(
@@ -286,8 +283,8 @@ def test_reports_on_multi_group_layouts_fail_closed_without_crash():
             num_blocks=10000,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(["layer_a"], spec),
-                KVCacheGroupSpec(["layer_b"], spec),
+                make_kv_cache_group(["layer_a"], spec),
+                make_kv_cache_group(["layer_b"], spec),
             ],
         ),
     )

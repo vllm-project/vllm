@@ -79,6 +79,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         load_failure_reports: list[KVLoadFailureReport] | None = None,
         kv_connector_worker_meta: KVConnectorWorkerMetadata | None = None,
         kv_cache_events: KVConnectorKVEvents | None = None,
+        mrope_position_deltas: dict[str, int] | None = None,
     ):
         self.kv_connector_output = KVConnectorOutput(
             finished_sending=finished_sending,
@@ -87,6 +88,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
             failed_recving=failed_recving or set(),
             expected_finished_count=expected_finished_count,
             load_failure_reports=load_failure_reports,
+            mrope_position_deltas=mrope_position_deltas,
             kv_connector_worker_meta=kv_connector_worker_meta,
             kv_cache_events=kv_cache_events,
         )
