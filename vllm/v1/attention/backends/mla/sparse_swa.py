@@ -7,6 +7,7 @@ import torch
 from transformers import DeepseekV4Config
 
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.warmup.jit_warmup import (
     WarmupIntRange,
@@ -508,20 +509,33 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             self._layer_types.add(_layer_type_for(int(ratio)))
 
         max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        max_num_reqs = self.vllm_config.scheduler_config.max_num_seqs
+        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            # Both local chunks of a PCP prefill can be short enough for decode.
+            max_num_reqs *= 2
+        max_decode_tokens = max_num_reqs * self.decode_threshold
+        compilation_config = self.vllm_config.compilation_config
+        if compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
+            # A mixed FULL graph can pad an all-decode batch by token count.
+            max_decode_tokens = max(
+                max_decode_tokens,
+                compilation_config.max_prefill_cudagraph_capture_tokens or 0,
+            )
+        self.max_decode_tokens = min(max_decode_tokens, max_tokens)
         self.token_to_req_indices = torch.zeros(
             max_tokens,
             dtype=torch.int32,
             device=self.device,
         )
         self.decode_swa_indices = torch.zeros(
-            max_tokens,
+            self.max_decode_tokens,
             1,
             self.window_size,
             dtype=torch.int32,
             device=self.device,
         )
         self.decode_swa_lens = torch.zeros(
-            max_tokens,
+            self.max_decode_tokens,
             dtype=torch.int32,
             device=self.device,
         )
@@ -648,7 +662,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 )
                 if self.decode_swa_indices_noncausal is None:
                     self.decode_swa_indices_noncausal = torch.zeros(
-                        self._max_tokens,
+                        self.max_decode_tokens,
                         1,
                         self.noncausal_index_width,
                         dtype=torch.int32,
