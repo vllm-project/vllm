@@ -7414,6 +7414,8 @@ class Scheduler(SchedulerInterface):
         plan.region_index += 1
         plan.state = "DETECTED"
         plan.admitted_step = None
+        plan.num_deferrals = 0
+        plan.est_equivalent_tokens = self._repair_estimate(plan.n_eff, plan.layer_end)
         logger.info(
             "Repair region committed: req=%s plan_id=%d regions=%s "
             "restored=%d -> region %d of %d is next",
