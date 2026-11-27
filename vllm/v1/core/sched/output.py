@@ -273,6 +273,10 @@ class RepairWork:
     # structures cannot authorize a foreign KV write. Single KV cache
     # group only (the derivation asserts it).
     expected_write_block_ids: tuple[int, ...] = ()
+    # The region of the request's recovery plan this work executes (one
+    # work describes exactly one region). Echoed on the verdict beside
+    # plan_id and epoch; 0 on the published single-region shape.
+    region_index: int = 0
 
 
 @dataclass

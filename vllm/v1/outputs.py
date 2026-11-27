@@ -415,6 +415,13 @@ class RepairResultReport:
     # survives to the scheduler side so an abort's root cause is visible
     # even when worker logs are lost.
     error_detail: str | None = None
+    # The region of the plan this verdict reports (echoed from the
+    # executed RepairWork). With (request_id, plan_id, epoch) it is the
+    # verdict identity the scheduler matches against its plan: a plan
+    # recovers its regions one at a time, and the verdict of another
+    # region of the same plan is stale. 0 for the published single-region
+    # shape (and for a worker that does not set it).
+    region_index: int = 0
 
 
 @dataclass(slots=True)

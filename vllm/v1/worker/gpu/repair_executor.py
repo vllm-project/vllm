@@ -1040,6 +1040,7 @@ def execute_repair_only(
                     aborted=True,
                     commit_check=None,
                     error_detail=step_error,
+                    region_index=step_work.region_index,
                 )
             )
         if _REPAIR_SYNC_PROFILE is not None:
@@ -1408,6 +1409,7 @@ def execute_repair_only(
             aborted=aborted,
             commit_check=commit_check,
             error_detail=error_detail,
+            region_index=work.region_index,
         )
         logger.info(
             "Repair executed req=%s plan_id=%d epoch=%d span=[%d,%d) "
