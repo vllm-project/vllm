@@ -296,6 +296,7 @@ _RUST_FRONTEND_ENV_ARGS = {
     "max_completion_prompts": "VLLM_MAX_COMPLETION_PROMPTS",
     "enable_cohere_api": "VLLM_ENABLE_COHERE_API",
     "enable_responses_api_store": "VLLM_ENABLE_RESPONSES_API_STORE",
+    "use_modelscope": "VLLM_USE_MODELSCOPE",
 }
 
 
