@@ -25,7 +25,11 @@ from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer, renderer_from_config
 from vllm.renderers.inputs.preprocess import parse_model_prompt
-from vllm.sampling_params import BeamSearchParams, SamplingParams
+from vllm.sampling_params import (
+    STOP_STRINGS_REQUIRE_TOKENIZER_ERROR,
+    BeamSearchParams,
+    SamplingParams,
+)
 from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
@@ -457,8 +461,7 @@ class InputProcessor:
                 and self.tokenizer is None
             ):
                 raise VLLMValidationError(
-                    "stop strings require a tokenizer. Use stop_token_ids "
-                    "when running without a tokenizer.",
+                    STOP_STRINGS_REQUIRE_TOKENIZER_ERROR,
                     parameter="stop",
                 )
             self._validate_model_inputs(encoder_input, decoder_input)

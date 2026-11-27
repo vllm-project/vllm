@@ -46,7 +46,11 @@ from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.outputs import RequestOutput
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.sampling_params import BeamSearchParams, SamplingParams
+from vllm.sampling_params import (
+    STOP_STRINGS_REQUIRE_TOKENIZER_ERROR,
+    BeamSearchParams,
+    SamplingParams,
+)
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import merge_async_iterators
 from vllm.utils.collection_utils import as_list
@@ -191,8 +195,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
         if request.stop and self.renderer.tokenizer is None:
             # Reject before a streaming response can send its HTTP status.
             return self.create_error_response(
-                "stop strings require a tokenizer. Use stop_token_ids "
-                "when running without a tokenizer.",
+                STOP_STRINGS_REQUIRE_TOKENIZER_ERROR,
                 param="stop",
             )
 
