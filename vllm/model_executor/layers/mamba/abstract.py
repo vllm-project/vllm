@@ -14,7 +14,12 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheLayerConfig,
+    KVCacheLayout,
+    KVCacheSpec,
+    MambaSpec,
+)
 
 
 class MambaBase(AttentionLayerBase):
@@ -34,7 +39,13 @@ class MambaBase(AttentionLayerBase):
     _replayssm_ring_start: torch.Tensor
     _replayssm_prev_num_accepted: torch.Tensor
 
-    def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+    def bind_kv_cache(
+        self,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
+        *,
+        spec: KVCacheSpec | None = None,
+        layout: KVCacheLayout | None = None,
+    ) -> None:
         """Bind runtime state views or unpack a raw `[B, 1, 1, C]` int8 page.
 
         Each block's `C` bytes hold the layer's states (e.g. conv, ssm)
@@ -43,14 +54,28 @@ class MambaBase(AttentionLayerBase):
         if isinstance(kv_cache, tuple):
             self.kv_cache = kv_cache
             return
+        if spec is not None and layout is not None:
+            views = self.get_attn_backend().get_runtime_views(kv_cache, spec, layout)
+            if views is not None:
+                self.kv_cache = views
+                return
         pages = kv_cache.squeeze(dim=(1, 2))
         states: list[torch.Tensor] = []
         offset = 0
-        for shape, dtype in zip(self.get_state_shape(), self.get_state_dtype()):
+        if isinstance(spec, MambaSpec):
+            shapes, dtypes, alignment = spec.shapes, spec.dtypes, spec.state_alignment
+        else:
+            shapes = tuple(self.get_state_shape())
+            dtypes, alignment = self.get_state_dtype(), self.state_alignment
+        for shape, dtype in zip(shapes, dtypes, strict=True):
             nbytes = prod(shape) * get_dtype_size(dtype)
             state = pages[:, offset : offset + nbytes].view(dtype)
-            states.append(state.view(-1, *shape))
-            offset += round_up(nbytes, self.state_alignment)
+            # Preserve the physical block stride even for a single allocated block.
+            inner = tuple(prod(shape[i + 1 :]) for i in range(len(shape)))
+            states.append(
+                state.as_strided((pages.shape[0], *shape), (state.stride(0), *inner))
+            )
+            offset += round_up(nbytes, alignment)
         self.kv_cache = tuple(states)
 
     @abstractmethod
