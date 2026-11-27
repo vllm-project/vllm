@@ -119,3 +119,30 @@ def test_salvaged_output_evidence_stamped_rank_none():
     aggregated = aggregator.aggregate([live, DummyModelRunnerOutput()])
     reports = aggregated.kv_connector_output.load_failure_reports
     assert [r.source_rank for r in reports] == [None, 0]
+
+
+def test_aggregator_preserves_upstream_mrope_position_deltas():
+    """V5 rebase resolution: upstream's connector-output M-RoPE metadata
+    survives PR1's rebuilt aggregate.
+
+    A decode instance that receives an offloaded prompt without its
+    multimodal inputs cannot derive how far the prompt's M-RoPE positions
+    trail its token indices; the prefill instance reports the delta per
+    request through KVConnectorOutput.mrope_position_deltas and the
+    scheduler forwards it in kv_transfer_params. Upstream accumulates the
+    field inside the per-rank loop that PR1 restructures into
+    absorb_kv_output, so a text merge of the rebuilt aggregator silently
+    drops the carry-through. This test pins the semantic resolution: the
+    field is merged (every rank reports the same delta), forwarded on the
+    rebuilt output, and keeps the output non-empty.
+    """
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    outputs = [
+        DummyModelRunnerOutput(mrope_position_deltas={"req-a": 5}),
+        DummyModelRunnerOutput(mrope_position_deltas={"req-a": 5}),
+    ]
+    aggregated = aggregator.aggregate(outputs)
+
+    kv_out = aggregated.kv_connector_output
+    assert kv_out.mrope_position_deltas == {"req-a": 5}
+    assert not kv_out.is_empty()
