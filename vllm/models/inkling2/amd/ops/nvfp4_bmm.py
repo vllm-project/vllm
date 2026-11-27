@@ -43,6 +43,15 @@ def _e2m1_to_fp16(code):
 
 
 @triton.jit
+def _e2m1_to_fp32_scaled(code):
+    """fp32 values times 2^-14 of e2m1 codes (the low 4 bits of uint16
+    `code`): the magnitude bits placed as fp16 exponent and mantissa bits
+    read 2^-14 times the value, subnormal 0.5 included, all exactly."""
+    bits = ((code & 7) << 9) | ((code & 8) << 12)
+    return bits.to(tl.float16, bitcast=True).to(tl.float32)
+
+
+@triton.jit
 def _dequant(packed, scales, ROWS: tl.constexpr, BK: tl.constexpr):
     """fp16 `(ROWS, BK)` values of packed e2m1 pairs `(ROWS, BK // 2)` (the
     low nibble first) with e4m3 scales `(ROWS, BK // 16)`."""
@@ -129,6 +138,93 @@ def _a16_gemm_kernel(
     )
 
 
+@triton.jit
+def _a16_gemv_kernel(
+    Act,
+    RowIndex,
+    ExpertScale,
+    Weight,
+    WeightScale,
+    Out,
+    Tiles,
+    MAX_CTAS: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    TILE: tl.constexpr,
+    ROWS: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GATHER: tl.constexpr,
+    NVFP4: tl.constexpr,
+):
+    # For tiles of at most ROWS routed rows (decode), unrolled over the rows
+    # with 2D math. Every product of a decoded weight and a bf16 activation
+    # is exact in fp32. Nothing is reshaped: a packed byte's low/high nibble
+    # multiplies the even/odd K activation, and block scales are gathered
+    # per byte (or value).
+    tile = tl.program_id(0)
+    if tile >= tl.load(Tiles + 2 * MAX_CTAS):
+        return
+    expert = tl.load(Tiles + tile).to(tl.int64)
+    row_end = tl.minimum(tl.load(Tiles + MAX_CTAS + tile), (tile + 1) * TILE)
+    cols = tl.program_id(1) * BN + tl.arange(0, BN)
+    col_mask = cols < N
+    w_rows = expert * N + cols.to(tl.int64)
+    lane = tl.arange(0, ROWS)
+    acc = tl.zeros((ROWS, BN), tl.float32)
+    for k in range(K // BK):
+        if NVFP4:
+            packed = k * (BK // 2) + tl.arange(0, BK // 2)
+            w = tl.load(
+                Weight + w_rows[:, None] * (K // 2) + packed[None, :],
+                col_mask[:, None],
+            ).to(tl.uint16)
+            scale = tl.load(
+                WeightScale + w_rows[:, None] * (K // 16) + (packed // 8)[None, :],
+                col_mask[:, None],
+            ).to(tl.float32)
+            lo = _e2m1_to_fp32_scaled(w & 0xF) * scale
+            hi = _e2m1_to_fp32_scaled(w >> 4) * scale
+        else:
+            kk = k * BK + tl.arange(0, BK)
+            w = tl.load(Weight + w_rows[:, None] * K + kk[None, :], col_mask[:, None])
+            exponent = tl.load(
+                WeightScale + w_rows[:, None] * (K // 32) + (kk // 32)[None, :],
+                col_mask[:, None],
+            ).to(tl.uint32)
+            scale = tl.where(exponent == 0, 0x00400000, exponent << 23)
+            w = w.to(tl.float32) * scale.to(tl.float32, bitcast=True)
+        for r in tl.static_range(ROWS):
+            row = tile * TILE + r
+            valid = row < row_end
+            src = row.to(tl.int64)
+            if GATHER:
+                src = tl.load(RowIndex + row, valid, other=0).to(tl.int64)
+            if NVFP4:
+                act = Act + src * K + 2 * packed
+                a_lo = tl.load(act, valid, other=0.0).to(tl.float32)
+                a_hi = tl.load(act + 1, valid, other=0.0).to(tl.float32)
+                partial = tl.sum(lo * a_lo[None, :] + hi * a_hi[None, :], axis=1)
+            else:
+                a = tl.load(Act + src * K + kk, valid, other=0.0).to(tl.float32)
+                partial = tl.sum(w * a[None, :], axis=1)
+            acc += tl.where(lane[:, None] == r, partial[None, :], 0.0)
+    if NVFP4:
+        # The decoded values' 2^-14 is exact to undo with the expert scale.
+        acc *= tl.load(ExpertScale + expert) * 16384.0
+    rows = tile * TILE + lane
+    tl.store(
+        Out + rows[:, None].to(tl.int64) * N + cols[None, :],
+        acc.to(tl.bfloat16),
+        (rows < row_end)[:, None] & col_mask[None, :],
+    )
+
+
+# Most rows per expert (the batch's tokens) for the GEMV path: up to here it
+# beats the MMA kernel on RDNA4 (decode at low concurrency).
+GEMV_MAX_ROWS = 4
+
+
 def bmm_a16(
     act: torch.Tensor,
     weight: torch.Tensor,
@@ -137,11 +233,14 @@ def bmm_a16(
     tiles: torch.Tensor,
     plan: ExpertPlan,
     row_index: torch.Tensor | None = None,
+    max_rows: int | None = None,
+    config: dict | None = None,
 ) -> torch.Tensor:
     """bf16 `[plan.rows, N]` expert GEMM of bf16 rows `act` `[*, K]` (row
     `row_index[r]` for layout row `r`, or row `r`) by each tile's expert,
     with NVFP4 (uint8 `weight`, scaled by `expert_scale` per expert) or
-    MXFP8 weights."""
+    MXFP8 weights. `max_rows` bounds the rows of any one expert (a batch's
+    tokens); up to `GEMV_MAX_ROWS` of them take a GEMV path."""
     nvfp4 = weight.dtype == torch.uint8
     num_experts, n = weight.shape[:2]
     k = weight.shape[2] * (2 if nvfp4 else 1)
@@ -150,31 +249,41 @@ def bmm_a16(
     assert not nvfp4 or expert_scale is not None
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     tile = plan.tile
-    block_m = min(max(tile, 16), 64)
-    block_n = 64
-    block_k = 128
-    assert k % block_k == 0
-    grid = (plan.max_ctas, triton.cdiv(tile, block_m), triton.cdiv(n, block_n))
-    _a16_gemm_kernel[grid](
-        act,
-        row_index,
-        expert_scale,
-        weight,
-        weight_scale,
-        out,
-        tiles,
+    gemv = max_rows is not None and max_rows <= min(GEMV_MAX_ROWS, tile)
+    if gemv:
+        rows = triton.next_power_of_2(max_rows)
+        block_k = 256 if k % 256 == 0 else 128
+        if nvfp4:
+            cfg = dict(
+                BN=8 if rows == 1 else 16, BK=block_k, num_warps=3 - min(rows, 2)
+            )
+        else:
+            cfg = dict(BN=4 if rows <= 2 else 16, BK=block_k if rows == 1 else 128)
+            cfg["num_warps"] = 2 if rows == 1 else 1
+        cfg["num_stages"] = 1
+    else:
+        cfg = dict(BM=min(max(tile, 16), 64), BN=64, BK=128, num_warps=4, num_stages=2)
+    cfg.update(config or {})
+    assert k % cfg["BK"] == 0
+    common = dict(
         MAX_CTAS=plan.max_ctas,
         N=n,
         K=k,
         TILE=tile,
-        BM=block_m,
-        BN=block_n,
-        BK=block_k,
+        BN=cfg["BN"],
+        BK=cfg["BK"],
         GATHER=row_index is not None,
         NVFP4=nvfp4,
-        num_warps=4,
-        num_stages=2,
+        num_warps=cfg["num_warps"],
+        num_stages=cfg["num_stages"],
     )
+    args = (act, row_index, expert_scale, weight, weight_scale, out, tiles)
+    if gemv:
+        grid = (plan.max_ctas, triton.cdiv(n, cfg["BN"]))
+        _a16_gemv_kernel[grid](*args, ROWS=rows, **common)
+    else:
+        grid = (plan.max_ctas, triton.cdiv(tile, cfg["BM"]), triton.cdiv(n, cfg["BN"]))
+        _a16_gemm_kernel[grid](*args, BM=cfg["BM"], **common)
     return out
 
 

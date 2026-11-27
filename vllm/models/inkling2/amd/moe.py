@@ -135,9 +135,10 @@ class Inkling2Experts(nn.Module):
             getattr(self, f"{name}_weight_outer_scale_denominator"),
         )
 
-    def _gemm(self, quantized, name: str, tiles, plan) -> torch.Tensor:
+    def _gemm(self, quantized, name: str, tiles, plan, tokens: int) -> torch.Tensor:
         if self.a16:
             act, row_index = quantized
+            # A token's experts are distinct: no expert has more rows.
             return nvfp4_bmm.bmm_a16(
                 act,
                 getattr(self, f"{name}_weight"),
@@ -146,6 +147,7 @@ class Inkling2Experts(nn.Module):
                 tiles,
                 plan,
                 row_index,
+                max_rows=tokens,
             )
         if self.nvfp4:
             act, act_scale, row_scale, row_index = quantized
@@ -189,7 +191,7 @@ class Inkling2Experts(nn.Module):
                 src2dst, amax, tiles, *self.scales("w13"), self.topk, plan
             )
             quantized = (values, block_scales, row_scale, row_index)
-        gate_up = self._gemm(quantized, "w13", tiles, plan)
+        gate_up = self._gemm(quantized, "w13", tiles, plan, x.shape[0])
         activated = swiglu_quantize(
             gate_up,
             gammas,
@@ -208,7 +210,7 @@ class Inkling2Experts(nn.Module):
             activated = (values, block_scales, row_scale, None)
         else:
             activated = activated[:2]
-        down = self._gemm(activated, "w2", tiles, plan)
+        down = self._gemm(activated, "w2", tiles, plan, x.shape[0])
         # Each rank's fp32 combine is rounded once to bf16 before the all-reduce.
         out = combine(down, src2dst, self.topk, x.dtype)
         return out if self.ep_size == 1 else tensor_model_parallel_all_reduce(out)

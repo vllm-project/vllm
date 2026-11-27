@@ -77,7 +77,10 @@ A16 = [False, True] if _is_rocm else [False]
 MIN_TILE = 16 if _is_rocm else 8
 TILES = [tile for tile in (8, 16, 32, 64, 128, 256) if tile >= MIN_TILE]
 # Rows per expert; on ROCm also experts spanning several token tiles.
-COUNTS = [[3, 0, 17, 1], [257, 0, 129, 1]] if _is_rocm else [[3, 0, 17, 1]]
+COUNTS = [[3, 0, 17, 1]]
+if _is_rocm:
+    # Larger tiles, and few rows per expert (the bf16 activations' GEMV).
+    COUNTS += [[257, 0, 129, 1], [1, 0, 4, 2], [1, 0, 1, 1]]
 _IS_ROCM = tl.constexpr(_is_rocm)
 requires_shuffled_rows = pytest.mark.skipif(
     _is_rocm, reason="The shuffled NVFP4 rows are CUDA-only"
@@ -387,7 +390,14 @@ def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
     # Layout rows read reversed activation rows, as a gather.
     row_index = torch.arange(plan.rows, device="cuda").flip(0).int()
     out = nvfp4_bmm.bmm_a16(
-        act, weight, weight_scale, expert_scale, tiles, plan, row_index
+        act,
+        weight,
+        weight_scale,
+        expert_scale,
+        tiles,
+        plan,
+        row_index,
+        max_rows=max(counts),
     )
     dequant = dequant_nvfp4 if nvfp4 else dequant_mxfp8
     index = torch.tensor([r for r, _ in rows], device="cuda")
@@ -729,7 +739,7 @@ def _build_moe(
 
 @pytest.mark.parametrize("a16", A16)
 @pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize("tokens", [5, 33])
+@pytest.mark.parametrize("tokens", [3, 5, 33])
 def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int, a16: bool):
     """Full layer (TP=1) vs. a per-token loop over dequantized experts, with
     fused (few tokens) and separate routing."""
