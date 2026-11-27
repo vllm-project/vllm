@@ -1960,6 +1960,69 @@ def test_mamba_checkpoint_cut_d_follows_prefiller(remote_num_tokens, expected):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
+    "local_lmo,remote_accepts_mm,has_mamba,reprefillable,refused",
+    [
+        # Text-only decoder, multimodal prefiller, decoder recomputes a tail.
+        (True, True, True, 0, True),
+        (True, True, False, 2, True),
+        # Same deployment, but nothing is recomputed: allowed.
+        (True, True, False, 0, False),
+        # Both sides text-only, or both multimodal: allowed.
+        (True, False, True, 0, False),
+        (False, True, True, 0, False),
+        # Multimodal side handshaking with a text-only peer.
+        (False, False, True, 0, True),
+    ],
+)
+def test_handshake_refuses_text_only_peer_with_mm_tail(
+    local_lmo, remote_accepts_mm, has_mamba, reprefillable, refused
+):
+    worker = object.__new__(NixlConnectorWorker)
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            multimodal_config=SimpleNamespace(language_model_only=local_lmo)
+        ),
+        num_reprefillable_tokens=reprefillable,
+        ec_transfer_config=None,
+    )
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(prefix_replay_tokens=0)]
+    )
+    worker._has_mamba = has_mamba
+    meta = MagicMock(spec=NixlAgentMetadata)
+    meta.accepts_mm_inputs = remote_accepts_mm
+    meta.engine_id = "remote"
+    if refused:
+        with pytest.raises(RuntimeError, match="language-model-only"):
+            worker._validate_remote_mm_inputs(meta)
+    else:
+        worker._validate_remote_mm_inputs(meta)
+
+
+@pytest.mark.cpu_test
+def test_handshake_accepts_text_only_ec_consumer():
+    """A --language-model-only instance that gets embeddings from an EC
+    connector can compute multimodal tokens, so it is not refused."""
+    worker = object.__new__(NixlConnectorWorker)
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            multimodal_config=SimpleNamespace(language_model_only=True)
+        ),
+        num_reprefillable_tokens=0,
+        ec_transfer_config=SimpleNamespace(is_ec_consumer=True),
+    )
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(prefix_replay_tokens=0)]
+    )
+    worker._has_mamba = True
+    meta = MagicMock(spec=NixlAgentMetadata)
+    meta.accepts_mm_inputs = True
+    meta.engine_id = "remote"
+    worker._validate_remote_mm_inputs(meta)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
     "swa_enabled,mamba_enabled,expected_has_mamba,expected_is_hma",
     [
         (True, True, True, True),
