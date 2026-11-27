@@ -598,8 +598,15 @@ class SoloSpecSpeculator(DraftModelSpeculator):
                 inputs_embeds=self.inputs_embeds[:num_tokens_padded],
             )
         num_sample = num_reqs * self.num_speculative_steps
+        self._draft_from_rows(hidden_states[self.sample_indices[:num_sample]], num_reqs)
+
+    def _draft_from_rows(self, hidden_rows: torch.Tensor, num_reqs: int) -> None:
+        """Draft the block's tokens from the hidden states of its draft rows,
+        `[num_reqs * num_speculative_steps, hidden_size]`, request by request.
+        A draft head replaces the sampler here."""
+        num_sample = num_reqs * self.num_speculative_steps
         draft_tokens = self.sample_draft(
-            hidden_states[self.sample_indices[:num_sample]],
+            hidden_rows,
             # A draw is keyed by the position before the sampled token.
             self.sample_pos[:num_sample] - 1,
             self.sample_idx_mapping[:num_sample],

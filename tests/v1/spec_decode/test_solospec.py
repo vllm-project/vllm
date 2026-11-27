@@ -40,6 +40,7 @@ from vllm.v1.worker.gpu.spec_decode.solospec.carry import (
     blend_carry,
     carry_source_rows,
     carry_top_k,
+    tree_carry_rows,
 )
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     SETTINGS_FILE,
@@ -171,6 +172,45 @@ def test_carry_seeds_block_rows_from_the_verifier_predictions():
     expected = carried[0] * embedding.weight[1] + carried[1] * embedding.weight[2]
     torch.testing.assert_close(block[0, 1], expected)
     assert not block[0, 0].any() and not block[0, 2].any()
+
+
+@pytest.mark.parametrize("num_accepted", [0, 1, 2, 3])
+def test_tree_carry_on_a_chain_reads_the_rows_past_the_last_accepted_one(
+    num_accepted,
+):
+    """A chain is a tree where node i is the parent of node i + 1: the tree
+    carry reads the same rows as the chain carry."""
+    num_steps = 3
+    query_start_loc = torch.tensor([0, 4, 8])
+    chain = torch.arange(-1, num_steps).expand(2, -1)
+    rows, valid = tree_carry_rows(
+        query_start_loc, chain, torch.tensor([num_accepted, 0]), num_steps, 8
+    )
+    num_rejected = torch.tensor([num_steps - num_accepted, num_steps])
+    expected_rows, expected_valid = carry_source_rows(
+        query_start_loc, num_rejected, num_steps, 8
+    )
+    assert torch.equal(valid, expected_valid)
+    assert torch.equal(rows[valid], expected_rows[valid])
+
+
+def test_tree_carry_follows_the_lowest_child_below_the_stop_node():
+    """Node 0 has children 1 and 2, node 1 has children 3 and 4. From the
+    root the carry reads 1, 3, 6 and stops at a leaf. From node 2 it reads
+    5, 7. From the leaf 4 nothing carries over, nor from a node past the
+    tree."""
+    parent = torch.tensor([-1, 0, 0, 1, 1, 2, 3, 5]).expand(4, -1)
+    rows, valid = tree_carry_rows(
+        torch.tensor([0, 8, 16, 24, 32]), parent, torch.tensor([0, 2, 4, 9]), 4, 32
+    )
+    assert valid.tolist() == [
+        [True, True, True, False],
+        [True, True, False, False],
+        [False, False, False, False],
+        [False, False, False, False],
+    ]
+    assert rows[valid].tolist() == [1, 3, 6, 8 + 5, 8 + 7]
+    assert rows.max() < 32
 
 
 def _carry_reference(logits, mask_token_id, top_k):

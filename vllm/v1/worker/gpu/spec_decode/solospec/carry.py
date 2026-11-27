@@ -49,6 +49,49 @@ def carry_source_rows(
     return rows.clamp_(min=0, max=max(num_rows - 1, 0)), valid
 
 
+def tree_carry_rows(
+    # [num_reqs + 1]
+    query_start_loc: torch.Tensor,
+    # [num_reqs, num_nodes]: the parent of each verified node. Node 0 is the
+    # pending token, with parent -1, and 0 <= parent[i] < i.
+    parent: torch.Tensor,
+    # [num_reqs]: the node where acceptance stopped
+    stop: torch.Tensor,
+    num_steps: int,
+    num_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The verified rows that predict each draft position of the next block,
+    after a tree verification.
+
+    The nodes past the stop node can be on other branches, so draft row `r`
+    (1-based) reads node `r` of the first-child chain below the stop node: each
+    step goes to the child with the lowest index, which the tree drafter
+    ranked first. The chain ends at a leaf. On a chain tree, these are the rows
+    of `carry_source_rows`.
+
+    Returns:
+        `[num_reqs, num_steps]` row indices into the target's hidden states,
+        clamped to `num_rows`, and whether each one exists.
+
+    """
+    num_nodes = parent.shape[1]
+    nodes = torch.arange(num_nodes, device=parent.device)
+    # is_child[i, x, j]: node j is a child of node x.
+    is_child = parent.long()[:, None, :] == nodes[None, :, None]
+    lowest = torch.where(is_child, nodes, num_nodes).amin(dim=-1)
+    first_child = torch.where(lowest < num_nodes, lowest, -1)
+    node = stop.long()
+    chain = []
+    for _ in range(num_steps):
+        # Clamped, so that no stop node can read past the tree.
+        child = first_child.gather(1, node.clamp(0, num_nodes - 1)[:, None])[:, 0]
+        node = torch.where(node >= 0, child, node)
+        chain.append(node)
+    chain_nodes = torch.stack(chain, dim=1)
+    rows = query_start_loc[:-1, None].to(torch.int64) + chain_nodes.clamp(min=0)
+    return rows.clamp_(max=max(num_rows - 1, 0)), chain_nodes >= 0
+
+
 @triton.jit
 def _slice_top_k_kernel(
     logits_ptr,
