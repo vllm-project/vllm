@@ -5,6 +5,7 @@
 import pytest
 
 from tests.quantization.utils import quant_config_args, quant_spec
+from vllm.config import ModelConfig
 from vllm.config.quantization import (
     _ONLINE_SHORTHANDS,
     _WEIGHT_QUANT_KEY_NAMES,
@@ -13,11 +14,15 @@ from vllm.config.quantization import (
     QuantSpec,
     resolve_quantization_config,
 )
+from vllm.config.utils import hash_config
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
     _find_matching_targets,
+)
+from vllm.model_executor.layers.quantization.online.nvfp4 import (
+    Nvfp4WeightOnlyOnlineLinearMethod,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
@@ -31,6 +36,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
     kMxfp8Static,
+    kNvfp4DynamicTensor,
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
@@ -67,6 +73,11 @@ def test_quant_spec_equality_ignores_explicit_field_metadata():
 
 def test_quant_spec_string_representation_uses_quantization_name():
     assert str(quant_spec(weight="mxfp4")) == "mxfp4"
+    phase = {"prefill": "nvfp4_per_tensor_dynamic", "max_decode_tokens": 1024}
+    assert str(quant_spec(phase=phase)) == (
+        '{"weight":null,"phase":{"prefill":"nvfp4_per_tensor_dynamic",'
+        '"max_decode_tokens":1024}}'
+    )
 
 
 def test_quant_spec_resolves_groupwise_int4_weight():
@@ -222,6 +233,8 @@ def test_quant_key_names_round_trip():
     # Every advertised name should round-trip through QuantSpec activation
     # parsing without error and produce the same QuantKey it maps to.
     for name, expected in QUANT_KEY_NAMES.items():
+        if expected == kNvfp4DynamicTensor:
+            continue  # Only linear.phase.prefill accepts it.
         assert quant_spec(activation=name).activation == expected, name
         # Ambiguous names (e.g. "mxfp8") resolve to the static key for weights.
         expected_weight = _WEIGHT_QUANT_KEY_NAMES.get(name, expected)
@@ -376,3 +389,78 @@ def test_hadamard_size_composes_with_quantization_config(
     )
     assert resolved is not None
     assert resolved[3].hadamard_size == expected_hadamard
+
+
+# ---- QuantSpec.phase -----------------------------------------------------
+
+_PHASE = {"prefill": "nvfp4_per_tensor_dynamic", "max_decode_tokens": 1024}
+
+
+@pytest.mark.parametrize(
+    "phase,match",
+    [
+        ({**_PHASE, "prefill": "nvfp4_per_token"}, "phase.prefill must be nvfp4_per"),
+        ({"max_decode_tokens": 64}, "phase.prefill must be nvfp4_per"),
+        ({"prefill": "nvfp4_per_tensor_dynamic"}, "max_decode_tokens is required"),
+        ({**_PHASE, "max_decode_tokens": 0}, "greater than or equal to 1"),
+    ],
+)
+def test_phase_rejects_unserved_specs(phase, match):
+    with pytest.raises(ValueError, match=match):
+        quant_spec(phase=phase)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"linear": {"activation": "nvfp4_per_tensor_dynamic"}},
+        {"moe": {"activation": "nvfp4_per_tensor_dynamic"}},
+        {"linear": "nvfp4_per_tensor_dynamic"},
+    ],
+)
+def test_nvfp4_per_tensor_dynamic_is_phase_only(args):
+    with pytest.raises(ValueError, match="only supported as .*linear.phase.prefill"):
+        quant_config_args(**args)
+
+
+@pytest.mark.parametrize("activation", [None, "mxfp8"])
+def test_phase_is_exclusive_with_activation(activation):
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        quant_spec(activation=activation, phase=_PHASE)
+
+
+def test_phase_is_linear_only():
+    with pytest.raises(ValueError, match="moe.phase is not supported"):
+        quant_config_args(moe={"phase": _PHASE})
+    target = {"weight": "mxfp8", "phase": _PHASE}
+    with pytest.raises(ValueError, match="cannot be combined with targets"):
+        quant_config_args(targets={"re:.*proj": target})
+
+
+@pytest.mark.parametrize("quantization", ["nvfp4_weight_only", "fp8_per_tensor"])
+def test_online_quantization_accepts_phase_only_for_nvfp4_weight_only(quantization):
+    """Only online NVFP4 W4A16 linears select their kernel with the phase."""
+    args = resolve_quantization_config(quantization, {"linear": {"phase": _PHASE}})
+    config = OnlineQuantizationConfig(args)
+    prefix = "model.layers.0.self_attn.o_proj"
+    if quantization == "nvfp4_weight_only":
+        resolved = config.resolve_quant_method_cls(LinearBase, prefix)
+        assert resolved is not None
+        assert resolved[-1] is Nvfp4WeightOnlyOnlineLinearMethod
+        return
+    with pytest.raises(NotImplementedError, match="only nvfp4_weight_only supports"):
+        config.resolve_quant_method_cls(LinearBase, prefix)
+
+
+def test_phase_enters_model_config_hash():
+    """The cutoff is baked into compiled graphs, so the compile cache key
+    must change with the phase."""
+
+    def config_hash(linear):
+        args = None if linear is None else quant_config_args(linear=linear)
+        return hash_config(ModelConfig("facebook/opt-125m", quantization_config=args))
+
+    base = config_hash({"phase": _PHASE})
+    assert base == config_hash({"phase": dict(_PHASE)})
+    assert base != config_hash(None)
+    assert base != config_hash({"phase": {**_PHASE, "max_decode_tokens": 2048}})
