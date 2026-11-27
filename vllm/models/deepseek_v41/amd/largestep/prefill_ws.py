@@ -200,7 +200,9 @@ def _kloop(ld, put, rounds, wbuf, abuf, wr, wc, lane, g, live):
     sb = ld(fx.Int32(1))
     rocdl.sched_barrier(0)
     trips = (rounds - 2) // 2
-    for i2, st in range(fx.Int32(0), fx.Int32(trips), fx.Int32(1), init=accs + sa + sb):
+    # FlyDSL traces range(..., init=...) into a loop-carried device loop, which mypy
+    # checks as the Python builtin.
+    for i2, st in range(fx.Int32(0), fx.Int32(trips), fx.Int32(1), init=accs + sa + sb):  # type: ignore[call-overload]  # noqa: E501
         acc = [fx.Vector(st[i]) for i in range_constexpr(NACC)]
         a_ = [st[NACC + i] for i in range_constexpr(NLD)]
         b_ = [st[NACC + NLD + i] for i in range_constexpr(NLD)]
@@ -542,7 +544,8 @@ def build_quant_rows(k: int, k_out: int):
         tid = fx.thread_idx.x
         r = fx.block_idx.x
         amax = fx.Float32(0.0)
-        for c, st in range(fx.Int32(tid), fx.Int32(chunks), fx.Int32(nt), init=[amax]):
+        # A loop-carried FlyDSL loop, see the main loop above.
+        for c, st in range(fx.Int32(tid), fx.Int32(chunks), fx.Int32(nt), init=[amax]):  # type: ignore[call-overload]  # noqa: E501
             v = fx.Vector(
                 bo.buffer_load(
                     rsrc(src), (r * k + c * 8) // 2, vec_width=4, dtype=T.i32
@@ -680,10 +683,13 @@ def build_tile_sort(max_rows: int):
         for idx in range(fx.block_idx.x * THREADS + tid, total * TW, GRID * THREADS):
             t = idx // TW
             w = idx % TW
-            v = (w == 0).select(
-                fx.ptr_load(te + t), (w == 2).select(fx.ptr_load(tc + t), fx.Int32(-1))
+            # w is a traced Int32, so the compares are device values with select(),
+            # not Python bools as mypy reads them.
+            v = (w == 0).select(  # type: ignore[attr-defined]
+                fx.ptr_load(te + t),
+                (w == 2).select(fx.ptr_load(tc + t), fx.Int32(-1)),  # type: ignore[attr-defined]
             )
-            v = ((w == 1) | (w == 3)).select(fx.Int32(0), v)
+            v = ((w == 1) | (w == 3)).select(fx.Int32(0), v)  # type: ignore[attr-defined]
             bo.buffer_store(v, rsrc(table), idx)
 
     @flyc.kernel(
