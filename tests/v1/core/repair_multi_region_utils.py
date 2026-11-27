@@ -196,9 +196,7 @@ def deliver_reports(
     scenarios whose evidence is judged against an open plan."""
     output = create_model_runner_output(reqs=list(reqs), use_eos=False)
     output.sampled_token_ids = sampled_tokens(list(reqs))
-    output.kv_connector_output = KVConnectorOutput(
-        load_failure_reports=list(reports)
-    )
+    output.kv_connector_output = KVConnectorOutput(load_failure_reports=list(reports))
     return scheduler.update_from_output(out, output)
 
 
@@ -234,7 +232,12 @@ def damaged_scenario(
 
 
 def region_verdict(
-    x, out, *, structural_check: bool = True, region_index: int | None = None, **overrides
+    x,
+    out,
+    *,
+    structural_check: bool = True,
+    region_index: int | None = None,
+    **overrides,
 ) -> RepairResultReport:
     """The worker verdict of X's work of the step: a clean full-depth
     execution (or a refused one), echoing the work's identity -- plan,

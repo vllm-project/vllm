@@ -40,15 +40,11 @@ def test_each_region_pays_its_own_charge_and_has_its_own_liveness_budget():
     out = scheduler.schedule()
     assert out.repair_works[x.request_id].repair_span == (64 * BS, 65 * BS)
     plan.num_deferrals = 2
-    deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
-    )
+    deliver_step_output(scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)])
 
     assert plan.region_index == 1
     assert plan.n_eff == 2 * BS
-    assert plan.est_equivalent_tokens == scheduler._repair_estimate(
-        2 * BS, N_LAYERS
-    )
+    assert plan.est_equivalent_tokens == scheduler._repair_estimate(2 * BS, N_LAYERS)
     assert plan.num_deferrals == 0
 
 
@@ -59,18 +55,14 @@ def test_a_region_that_does_not_fit_the_step_budget_defers_whole():
     progressing; the plan stays over the same region and only its
     deferral counter moves."""
     scheduler = make_multi_scheduler(max_num_batched_tokens=33)
-    a, b, c, x = damaged_scenario(
-        scheduler, blocks=ASYMMETRIC, with_prefill=False
-    )
+    a, b, c, x = damaged_scenario(scheduler, blocks=ASYMMETRIC, with_prefill=False)
     assert c is None
 
     # Region 0 (one block) fits the step and is admitted.
     out = scheduler.schedule()
     assert out.num_scheduled_tokens[x.request_id] == BS
     plan = scheduler.recovery_plans[x.request_id]
-    deliver_step_output(
-        scheduler, out, [a, b, x], verdicts=[region_verdict(x, out)]
-    )
+    deliver_step_output(scheduler, out, [a, b, x], verdicts=[region_verdict(x, out)])
     assert plan.region_index == 1 and plan.state == "DETECTED"
     assert x.num_computed_tokens == 160 * BS
 

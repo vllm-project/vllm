@@ -25,7 +25,7 @@ from tests.v1.core.repair_multi_region_utils import (
     region_verdict,
     scheduled_window,
 )
-from tests.v1.core.test_scheduler_repair_mixed import EXTENT, deliver_step_output
+from tests.v1.core.test_scheduler_repair_mixed import deliver_step_output
 from vllm.v1.request import RequestStatus
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
@@ -39,9 +39,7 @@ def test_abort_of_a_later_region_keeps_the_verified_frontier(caplog):
     scheduler = make_multi_scheduler()
     a, b, c, x = damaged_scenario(scheduler)
     out = scheduler.schedule()
-    deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
-    )
+    deliver_step_output(scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)])
     assert x.num_computed_tokens == 160 * BS
 
     out = scheduler.schedule()
@@ -76,9 +74,7 @@ def test_divergent_evidence_against_an_open_plan_fails_closed_to_the_region_star
     scheduler = make_multi_scheduler()
     a, b, c, x = damaged_scenario(scheduler)
     out = scheduler.schedule()
-    deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
-    )
+    deliver_step_output(scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)])
     assert x.num_computed_tokens == 160 * BS
 
     out = scheduler.schedule()
@@ -104,9 +100,7 @@ def test_cancellation_of_an_open_plan_publishes_nothing():
     scheduler = make_multi_scheduler()
     a, b, c, x = damaged_scenario(scheduler)
     out = scheduler.schedule()
-    deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
-    )
+    deliver_step_output(scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)])
     out = scheduler.schedule()
     work = out.repair_works[x.request_id]
     assert work.region_index == 1

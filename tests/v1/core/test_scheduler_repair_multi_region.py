@@ -25,7 +25,6 @@ from tests.v1.core.repair_multi_region_utils import (
     CLAIM_BLOCKS,
     HOLES,
     N_LAYERS,
-    MultiRegionScheduler,
     block_faults,
     blocks_of,
     damaged_scenario,

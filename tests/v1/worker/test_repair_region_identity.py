@@ -115,9 +115,7 @@ def test_mixed_verdict_echoes_the_work_region_index():
             work.epoch,
             work.repair_span,
             work.layer_end,
-            repair_executor._auth_fingerprint(
-                tuple(work.expected_write_block_ids)
-            ),
+            repair_executor._auth_fingerprint(tuple(work.expected_write_block_ids)),
             error_detail="hole repair: a mixed step carries exactly one repair work",
         ),
         collective=False,

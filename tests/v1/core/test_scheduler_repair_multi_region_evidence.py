@@ -64,13 +64,9 @@ def test_late_redelivery_of_a_region_report_after_the_plan_closed_is_absorbed():
     a, b, c, x = damaged_scenario(scheduler)
 
     out = scheduler.schedule()
-    deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
-    )
+    deliver_step_output(scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)])
     out = scheduler.schedule()
-    deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
-    )
+    deliver_step_output(scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)])
     assert scheduler.recovery_plans == {}
     assert x.num_computed_tokens == EXTENT
     # Both reports of the attempt are recorded as consumed.
@@ -94,9 +90,7 @@ def test_preemption_voids_the_plan_and_remembers_all_the_evidence():
     scheduler = make_multi_scheduler()
     a, b, c, x = damaged_scenario(scheduler)
     out = scheduler.schedule()
-    deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
-    )
+    deliver_step_output(scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)])
     assert x.num_computed_tokens == 160 * BS
     # Region 1 is admitted, its verdict is still pending.
     out = scheduler.schedule()
