@@ -12,7 +12,9 @@ or kernel implementation, add it to this __init__.py to maintain
 import stability.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
 import torch
@@ -277,6 +279,26 @@ from vllm.platforms import PlatformEnum, current_platform
 logger = init_logger(__name__)
 
 
+_IGNORE_GLOBAL_LINEAR_BACKEND: ContextVar[bool] = ContextVar(
+    "_IGNORE_GLOBAL_LINEAR_BACKEND", default=False
+)
+
+
+@contextmanager
+def ignore_global_linear_backend() -> Iterator[None]:
+    """Select kernels as if --linear-backend were "auto".
+
+    For layers vLLM derives at runtime rather than loads from the checkpoint
+    (e.g. a drafter's quantized lm_head copy). Per-quantization overrides in
+    `linear_backend_per_quant` still apply.
+    """
+    token = _IGNORE_GLOBAL_LINEAR_BACKEND.set(True)
+    try:
+        yield
+    finally:
+        _IGNORE_GLOBAL_LINEAR_BACKEND.reset(token)
+
+
 def _get_linear_backend(*, quantization: str) -> str:
     """Get the linear_backend setting from the current vllm config."""
     from vllm.config import get_current_vllm_config_or_none
@@ -289,6 +311,8 @@ def _get_linear_backend(*, quantization: str) -> str:
             "Applied linear backend override for %r: %r", quantization, override
         )
         return override
+    if _IGNORE_GLOBAL_LINEAR_BACKEND.get():
+        return "auto"
     return config.kernel_config.linear_backend
 
 
@@ -1492,6 +1516,7 @@ __all__ = [
     "init_int8_linear_kernel",
     "init_nvfp4_linear_kernel",
     "choose_mp_linear_kernel",
+    "ignore_global_linear_backend",
     "register_linear_kernel",
     "init_wfp8_a16_linear_kernel",
     "FP8ScaledMMLinearKernel",
