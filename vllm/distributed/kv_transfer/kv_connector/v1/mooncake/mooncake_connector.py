@@ -2448,12 +2448,21 @@ class MooncakeConnectorWorker:
         consumer: _TransferLayout,
         pairs: list[tuple[TransferRegion, TransferRegion]],
     ) -> None:
-        if not self.use_mla or any(
-            layout.pp_size != 1 or any(s != 1 for s in layout.splits)
-            for layout in (producer, consumer)
+        if (
+            not self.use_mla
+            or consumer.pp_size != 1
+            or any(
+                any(s != 1 for s in layout.splits) for layout in (producer, consumer)
+            )
         ):
-            raise ValueError("Region-mapped imports require PP1 and unsplit MLA pages")
-        if len(pairs) != len(consumer.layers):
+            raise ValueError(
+                "Region-mapped imports require decoder PP1 and unsplit MLA pages"
+            )
+        # Each producer PP stage must cover all of its own layers; partial
+        # cross-PP pairing must not silently drop a missing destination layer.
+        if len(pairs) != len(producer.layers):
+            raise ValueError("Producer has no matching destination layer")
+        if producer.pp_size == 1 and len(pairs) != len(consumer.layers):
             raise ValueError("Region-mapped imports require matching layer sets")
         for source, destination in pairs:
             if source.page_size != destination.page_size:

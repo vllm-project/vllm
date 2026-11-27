@@ -8,6 +8,7 @@ send trimming, and group counts when planning transfers.
 
 import asyncio
 import ctypes
+from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 import msgspec
@@ -40,6 +41,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     KVCacheTensor,
     KVCacheViews,
+    MLAAttentionSpec,
 )
 
 from .offloading_connector.utils import make_kv_cache_group
@@ -725,3 +727,141 @@ def test_hisparse_import_rejects_incompatible_layout(hisparse_producer):
         "Region-mapped source and destination payloads differ "
         f"for layer {regions[1].layer_name}: source={page}, destination={page + 1}"
     )
+
+
+@pytest.mark.cpu_test
+def test_hisparse_producer_pp_import_and_validation():
+    """Producer PP stages copy their own layers to a PP1 HiSparse decoder."""
+    spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.uint8
+    )
+    page = spec.page_size_bytes
+    stages = [0, 1]
+    stage_names = [
+        (f"model.layers.{s}.mla_attn", f"model.layers.{s}.indexer") for s in stages
+    ]
+    d_cfg = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(stages) * 8 * page,
+                layers=[n[0] for n in stage_names],
+                layer_stride=8 * page,
+                block_stride=page,
+                host_resident=True,
+            ),
+            KVCacheTensor(
+                size=len(stages) * 8 * page,
+                layers=[n[1] for n in stage_names],
+                layer_stride=8 * page,
+                block_stride=page,
+            ),
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group([n[0] for n in stage_names], spec),
+            make_kv_cache_group([n[1] for n in stage_names], spec),
+        ],
+    )
+    d_cfg.kv_cache_groups[0].host_resident = True
+    d_cfg.hisparse_host_num_blocks = 8
+
+    host_pool = hisparse_runtime.HiSparseHostPool(create_vllm_config(), d_cfg)
+    with (
+        patch.object(
+            hisparse_runtime,
+            "get_hisparse_backend",
+            return_value=CUDAHiSparseBackend(),
+        ),
+        patch.object(hisparse_runtime, "pin_tensor"),
+    ):
+        d_kv_caches = allocate_hisparse_kv_caches(
+            d_cfg,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            [g.block_size for g in d_cfg.kv_cache_groups],
+            host_pool,
+        )
+    d_cfg.hisparse_shared_host_pool = True
+    hosts = [_layer_pages(d_kv_caches, stage_names[s][0], 8) for s in stages]
+    gpus = [_layer_pages(d_kv_caches, stage_names[s][1], 8) for s in stages]
+    for buf in hosts + gpus:
+        buf.fill_(0xCC)
+
+    p_vllm = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        hf_overrides={"model_type": "deepseek_v2", "kv_lora_rank": 16},
+    )
+    p_vllm.parallel_config = ParallelConfig(pipeline_parallel_size=2)
+
+    d_vllm = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        block_size=maybe_update_block_size(16),
+        hf_overrides={"model_type": "deepseek_v2", "kv_lora_rank": 16},
+    )
+    d_vllm.parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+    )
+
+    pull = _make_pull_meta("d", [[6, 5], [7, 2, 6]])
+    send = SendBlockMeta("p", pull.transfer_id, [[4, 3, 2, 1]], asyncio.Event())
+    with mooncake_register_worker(d_cfg, vllm_config=d_vllm, tp_size=2, tp_rank=0) as (
+        decoder,
+        _,
+    ):
+        decoder.register_kv_caches(d_kv_caches)
+        meta = decoder._build_pull_metadata({"d": pull}, include_layout=True)
+        assert len(meta.regions) == len(stages) * 2
+
+        for s in stages:
+            p_cfg, p_kv_caches = _allocate_kv_caches(
+                [make_kv_cache_group(list(stage_names[s]), spec)],
+                8,
+                layout=KVCacheLayout.LBNHC,
+            )
+            _layer_pages(p_kv_caches, stage_names[s][0], 8).fill_(10 + s)
+            _layer_pages(p_kv_caches, stage_names[s][1], 8).fill_(20 + s)
+            with mooncake_register_worker(
+                p_cfg, kv_role="kv_producer", vllm_config=p_vllm
+            ) as (producer, _):
+                producer.register_kv_caches(p_kv_caches)
+                plan = producer._prepare_push_plan(meta)
+                assert plan.remapped and len(plan.by_group) == 2
+                srcs, dsts, lens, errs, msg = producer._plan_writes(
+                    [("d", send)], meta, plan
+                )
+                assert errs == [] and msg is None
+                for src, dst, length in zip(srcs, dsts, lens):
+                    ctypes.memmove(int(dst), int(src), int(length))
+                assert torch.all(hosts[s][[6, 5]] == 10 + s)
+                assert torch.all(gpus[s][[7, 2, 6]] == 20 + s)
+                if s == 0:
+                    pp_err = (
+                        "Region-mapped imports require decoder PP1 "
+                        "and unsplit MLA pages"
+                    )
+                    meta.remote_pp_size = 2
+                    with pytest.raises(ValueError, match=pp_err):
+                        producer._prepare_push_plan(meta)
+                    meta.remote_pp_size = 1
+                    missing = _xfer_meta(
+                        [r for r in meta.regions if r.layer_name != stage_names[0][0]],
+                        {"d": ("x", [[5], [6]])},
+                    )
+                    with pytest.raises(
+                        ValueError, match="Producer has no matching destination layer"
+                    ):
+                        producer._prepare_push_plan(missing)
+                    # Pull path: decoder is local (PP1), producer is remote (PP2).
+                    p_meta = _xfer_meta(
+                        producer.registered_regions, {"d": ("x", [[4, 3, 2, 1]])}
+                    )
+                    p_meta.remote_pp_size = 2
+                    pull_plan = decoder._prepare_pull_plan(p_meta)
+                    assert pull_plan.remapped and len(pull_plan.by_group) == 2
+                    decoder._layout = replace(decoder._layout, pp_size=2)
+                    p_meta.remote_pp_size = 1
+                    with pytest.raises(ValueError, match=pp_err):
+                        decoder._prepare_pull_plan(p_meta)
+                    decoder._layout = replace(decoder._layout, pp_size=1)
