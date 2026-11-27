@@ -28,6 +28,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -72,6 +73,23 @@ def get_transferred_mrope_position_delta(
         )
         return None
     return delta
+
+
+def get_mm_aligned_prompt_cut(request: "Request", cut: int) -> int:
+    """Move a P/D prompt cut that lands inside a multimodal item back to the
+    item's start, so the item is computed by one side only.
+
+    The prefiller computes the prompt up to `cut` and the decoder recomputes
+    the rest. A cut inside an item would leave the prefiller with an item that
+    ends past its truncated prompt, which models that build positions from the
+    whole item (M-RoPE) or that can't split an item (`disable_chunked_mm_input`)
+    don't handle."""
+    for feature in request.mm_features:
+        pos = feature.mm_position
+        if pos.offset < cut < pos.offset + pos.length:
+            # Items don't overlap, so the new cut is not inside another one.
+            return pos.offset
+    return cut
 
 
 def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | None:

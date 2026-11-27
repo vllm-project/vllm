@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
     NixlConnectorWorker,
 )
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
@@ -1811,6 +1812,70 @@ def test_mamba_n1_p_side_truncation():
     assert len(logprobs_req.prompt_token_ids) == 10
 
 
+def _with_image(req, offset: int, length: int):
+    req.mm_features = [
+        MultiModalFeatureSpec(
+            data=None,
+            modality="image",
+            identifier=f"image-{offset}",
+            mm_position=PlaceholderRange(offset=offset, length=length),
+        )
+    ]
+    return req
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "image,reprefillable,expected_cut",
+    [
+        # Mamba backs off 1 token; the prompt ends inside the image.
+        ((15, 5), 0, 15),
+        # Multi-module MTP backs off 4; the cut lands inside the image.
+        ((10, 8), 4, 10),
+        # The cut is past the image: unchanged.
+        ((5, 5), 0, 19),
+        # The cut is right after the image: unchanged, P keeps it.
+        ((5, 11), 4, 16),
+        # The image covers everything P would keep: P computes the whole
+        # prompt and D recomputes it, loading nothing.
+        ((0, 20), 0, 0),
+    ],
+    ids=["img_last", "mtp_cut_in_img", "img_before_cut", "img_ends_at_cut", "all"],
+)
+def test_prefill_backoff_aligns_to_mm_item(image, reprefillable, expected_cut):
+    """P and D move a cut that lands inside a multimodal item to the item's
+    start, and P drops the items it no longer computes."""
+    num_tokens = 20
+    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched.vllm_config.num_reprefillable_tokens = reprefillable
+
+    d_req = _with_image(
+        create_request(num_tokens=num_tokens, do_remote_prefill=True), *image
+    )
+    count, _ = sched.get_num_new_matched_tokens(d_req, num_computed_tokens=0)
+    assert count == expected_cut
+    # D keeps its count when P reports what it computed, including the
+    # untruncated prompt P prefills when an item covers everything it keeps.
+    d_req.kv_transfer_params["remote_num_tokens"] = expected_cut or num_tokens
+    count, _ = sched.get_num_new_matched_tokens(d_req, num_computed_tokens=0)
+    assert count == expected_cut
+
+    p_req = _with_image(
+        create_request(num_tokens=num_tokens, do_remote_decode=True), *image
+    )
+    sched.on_new_request(p_req)
+    if expected_cut == 0:
+        assert p_req.num_prompt_tokens == num_tokens
+        assert len(p_req.mm_features) == 1
+        return
+    assert p_req.num_prompt_tokens == expected_cut
+    assert len(p_req.prompt_token_ids) == expected_cut
+    # P keeps an item only if it computes all of it.
+    for f in p_req.mm_features:
+        assert f.mm_position.offset + f.mm_position.length <= expected_cut
+    assert len(p_req.mm_features) == int(image[0] + image[1] <= expected_cut)
+
+
 def _bind_mamba_checkpoints(sched) -> None:
     """Stand in for a bound KVCacheManager with a 16-token Mamba prefix
     caching group."""
@@ -1819,6 +1884,31 @@ def _bind_mamba_checkpoints(sched) -> None:
             num_tokens, 0, alignment_tokens=16
         )
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "image,expected_cut",
+    [
+        # The 16-token checkpoint cut (48) is inside the image: back to 44.
+        ((44, 6), 44),
+        # The image ends at the checkpoint: the cut stays at 48.
+        ((40, 8), 48),
+    ],
+    ids=["checkpoint_in_img", "img_ends_at_checkpoint"],
+)
+def test_mamba_checkpoint_cut_aligns_to_mm_item(image, expected_cut):
+    """The Mamba checkpoint cut also moves back to the start of an item it
+    lands in, on both P and D."""
+    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    _bind_mamba_checkpoints(sched)
+
+    d_req = _with_image(create_request(num_tokens=50, do_remote_prefill=True), *image)
+    assert sched.get_num_new_matched_tokens(d_req, 0) == (expected_cut, True)
+
+    p_req = _with_image(create_request(num_tokens=50, do_remote_decode=True), *image)
+    sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == expected_cut
 
 
 @pytest.mark.cpu_test
