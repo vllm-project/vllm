@@ -42,6 +42,7 @@ logger = init_logger(__name__)
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
+    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
     from vllm.distributed.parallel_state import GroupCoordinator
 
 
@@ -955,13 +956,7 @@ def _dcp_a2a_unpack_combine(
     return out
 
 
-def _dcp_a2a_exchange(
-    send_buffer: torch.Tensor,
-    recv_buffer: torch.Tensor,
-    cp_group: GroupCoordinator,
-) -> None:
-    """All-to-all of packed [N, rows, H/N, D+pack] buffers over the DCP group."""
-    world_size = cp_group.world_size
+def _dcp_a2a_pynccl_comm(cp_group: GroupCoordinator) -> PyNcclCommunicator | None:
     pynccl_comm = getattr(
         getattr(cp_group, "device_communicator", None), "pynccl_comm", None
     )
@@ -970,6 +965,19 @@ def _dcp_a2a_exchange(
         and pynccl_comm is not None
         and not pynccl_comm.disabled
     ):
+        return pynccl_comm
+    return None
+
+
+def _dcp_a2a_exchange(
+    send_buffer: torch.Tensor,
+    recv_buffer: torch.Tensor,
+    cp_group: GroupCoordinator,
+) -> None:
+    """All-to-all of packed [N, rows, H/N, D+pack] buffers over the DCP group."""
+    world_size = cp_group.world_size
+    pynccl_comm = _dcp_a2a_pynccl_comm(cp_group)
+    if pynccl_comm is not None:
         sends = send_buffer.view(world_size, -1)
         recvs = recv_buffer.view(world_size, -1)
         pynccl_comm.group_start()
@@ -1016,12 +1024,14 @@ def _dcp_a2a_lse_reduce_chunked(
         device=cp_attn_out.device,
         dtype=cp_attn_out.dtype,
     )
+    needs_contiguous_tail = _dcp_a2a_pynccl_comm(cp_group) is None
     for r0 in range(0, B, chunk):
         rows = min(chunk, B - r0)
         send = send_buffer[:, :rows]
         recv = recv_buffer[:, :rows]
-        if rows < chunk:
-            # The a2a needs each rank's block contiguous.
+        if rows < chunk and needs_contiguous_tail:
+            # The flat collective needs a contiguous buffer. PyNccl exchanges
+            # contiguous per-peer views and can retain the larger leading stride.
             send = send.contiguous()
             recv = torch.empty_like(send)
         _dcp_a2a_pack_send(
@@ -1044,7 +1054,7 @@ def _dcp_a2a_lse_reduce_chunked(
             return_lse,
             is_lse_base_on_e,
             out=out[r0 : r0 + rows],
-            out_lse=out_lse[r0 : r0 + rows] if return_lse else None,
+            out_lse=out_lse[r0 : r0 + rows] if out_lse is not None else None,
         )
     if return_lse:
         return out, out_lse

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FP4 prefill: gather compact index keys once, then score global causal rows."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import torch
 
@@ -234,7 +234,31 @@ def prefill_workspace_bytes(max_keys, max_reqs, world, interleave):
     return 1024**3 + 68 * ((world + 1) * local + pages) + extra
 
 
-def stage_keys(cache, chunk, world, interleave, all_cu=None):
+def prefill_shared_workspace_bytes(max_keys):
+    # get_simultaneous aligns the three views to 256 bytes.
+    return 1024**3 + 68 * triton.cdiv(max_keys, 64) * 64 + 512
+
+
+def _shared_prefill_scratch(chunk_plans, dtype):
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    max_pages = max(triton.cdiv(chunk.total_seq_lens, 64) for chunk, _ in chunk_plans)
+    max_logits = max(
+        (
+            (query.end - query.start) * triton.cdiv(chunk.total_seq_lens, 64) * 64
+            for chunk, plan in chunk_plans
+            for query in plan.queries
+        ),
+        default=0,
+    )
+    return current_workspace_manager().get_simultaneous(
+        ((max_pages, 1, 4, 64, 16), dtype),
+        ((max_pages, 1, 4, 64), dtype),
+        ((max_logits,), torch.float32),
+    )
+
+
+def stage_keys(cache, chunk, world, interleave, all_cu=None, buffers=None):
     """Preserve quantized bytes and swizzled scale rows, including merged strides."""
     device = cache.device
     cu = chunk.cu_seq_lens
@@ -258,8 +282,11 @@ def stage_keys(cache, chunk, world, interleave, all_cu=None):
     )
     gathered = get_dcp_group().all_gather(packed, dim=0) if world > 1 else packed
     pages = triton.cdiv(chunk.total_seq_lens, 64)
-    payload = torch.zeros((pages, 1, 4, 64, 16), device=device, dtype=torch.uint8)
-    scales = torch.zeros((pages, 1, 4, 64), device=device, dtype=torch.uint8)
+    if buffers is None:
+        payload = torch.zeros((pages, 1, 4, 64, 16), device=device, dtype=torch.uint8)
+        scales = torch.zeros((pages, 1, 4, 64), device=device, dtype=torch.uint8)
+    else:
+        payload, scales = (buffer[:pages].zero_() for buffer in buffers)
     _stage_keys[(triton.cdiv(chunk.total_seq_lens, 32),)](
         gathered,
         chunk.token_to_seq,
@@ -288,6 +315,8 @@ def prefill_indexer(
     staged_keys=None,
     pending=None,
     plan=None,
+    output_slice=None,
+    logits_buffer=None,
 ):
     assert weights.dtype == torch.bfloat16
     if plan is None:
@@ -300,9 +329,15 @@ def prefill_indexer(
     )
     width = payload.shape[0] * 64
     count = chunk.token_end - chunk.token_start
-    local_out = torch.full(
-        (plan.per_rank, out.shape[1]), -1, dtype=out.dtype, device=out.device
-    )
+    if output_slice is None:
+        local_out = torch.full(
+            (plan.per_rank, out.shape[1]), -1, dtype=out.dtype, device=out.device
+        )
+    else:
+        assert world == 1 and pending is None
+        assert output_slice.shape == (plan.per_rank, out.shape[1])
+        local_out = output_slice
+        local_out.fill_(-1)
     use_score = plan.page_table is None
     use_topk = plan.use_topk
     if use_score or use_topk:
@@ -322,7 +357,12 @@ def prefill_indexer(
         start, end = query.start, query.end
         starts, ends = query.row_starts, query.row_ends
         qp, qs = quantize_queries(q[start:end])
-        logits = torch.empty((end - start, width), device=q.device, dtype=torch.float32)
+        if logits_buffer is None:
+            logits = torch.empty(
+                (end - start, width), device=q.device, dtype=torch.float32
+            )
+        else:
+            logits = logits_buffer[: (end - start) * width].view(end - start, width)
         score_args = (qp, qs, weights[start:end], payload, scales, starts, ends, logits)
         if use_score and not akr_config.call_unsupported(
             "indexer", mxfp4_prefill_score_unsupported_reason(*score_args, weight_scale)
@@ -376,6 +416,8 @@ def prefill_indexer(
         )
         # The public Kimi indexer output uses sequence-relative global IDs.
         selected.copy_(torch.where(selected >= 0, selected - starts[:, None], -1))
+    if output_slice is not None:
+        return
     if pending is not None:
         pending.append((chunk.token_start, chunk.token_end, local_out))
         return
@@ -383,9 +425,158 @@ def prefill_indexer(
     out[chunk.token_start : chunk.token_end].copy_(selected[:count])
 
 
-def prefill_chunks(q, weights, cache, out, metadata, world, interleave, weight_scale):
+@triton.jit(do_not_specialize=["total"])
+def _stage_gathered_keys(
+    cache,
+    table,
+    req_ids,
+    cu,
+    payload,
+    scales,
+    total,
+    cache_stride: tl.constexpr,
+    table_stride: tl.constexpr,
+    block: tl.constexpr,
+):
+    # Gather pages directly into the scorer's two dense arrays. Masked rows
+    # zero the final page's padding without a separate initialization pass.
+    row = tl.program_id(0) * block + tl.arange(0, block)
+    valid = row < total
+    req = tl.load(req_ids + row, valid, 0)
+    pos = row - tl.load(cu + req)
+    page = tl.load(table + req * table_stride + pos // 64, valid, 0).to(tl.int64)
+    src = page * cache_stride
+    dst = (row // 64).to(tl.int64)
+    col = tl.arange(0, 64)
+    lane = col // 16 * 1024 + col % 16
+    x = tl.load(
+        cache + (src + pos % 64 * 16)[:, None] + lane[None, :], valid[:, None], 0
+    )
+    tl.store(payload + (dst * 4096 + row % 64 * 16)[:, None] + lane[None, :], x)
+    group = tl.arange(0, 4) * 64
+    scale = tl.load(
+        cache + (src + 4096 + pos % 16 * 4 + pos % 64 // 16)[:, None] + group[None, :],
+        valid[:, None],
+        0,
+    )
+    tl.store(
+        scales + (dst * 256 + row % 16 * 4 + row % 64 // 16)[:, None] + group[None, :],
+        scale,
+    )
+
+
+def stage_gathered_keys(cache, chunk, buffers=None):
+    pages = triton.cdiv(chunk.total_seq_lens, 64)
+    if buffers is None:
+        payload = cache.new_empty((pages, 1, 4, 64, 16))
+        scales = cache.new_empty((pages, 1, 4, 64))
+    else:
+        payload, scales = (buffer[:pages] for buffer in buffers)
+    _stage_gathered_keys[(pages * 2,)](
+        cache,
+        chunk.block_table,
+        chunk.token_to_seq,
+        chunk.cu_seq_lens,
+        payload,
+        scales,
+        chunk.total_seq_lens,
+        cache.stride(0),
+        chunk.block_table.stride(0),
+        32,
+    )
+    return payload, scales
+
+
+def prepare_shardq_metadata(shardq, out_width):
+    """Build immutable local scorer geometry once for a step, across layers."""
+    rows = shardq.indexer_rows
+    plans = []
+    for chunk in shardq.gathered_context.indexer_chunks:
+        if getattr(shardq.gathered_context, "indexer_rows_compact", False):
+            plans.append((chunk, chunk, _prepare_chunk(chunk, 1, 0, 1, out_width)))
+            continue
+        lo, hi = map(
+            int,
+            shardq.indexer_rows_cpu.searchsorted([chunk.token_start, chunk.token_end]),
+        )
+        if lo == hi:
+            plans.append((chunk, None, None))
+            continue
+        selected = rows[lo:hi] - chunk.token_start
+        local_chunk = replace(
+            chunk,
+            token_start=lo,
+            token_end=hi,
+            cu_seqlen_ks=chunk.cu_seqlen_ks.index_select(0, selected),
+            cu_seqlen_ke=chunk.cu_seqlen_ke.index_select(0, selected),
+        )
+        plans.append(
+            (chunk, local_chunk, _prepare_chunk(local_chunk, 1, 0, 1, out_width))
+        )
+    return plans
+
+
+def prefill_shardq(q, weights, cache, out, shardq, weight_scale):
+    """Score local queries; retain geometry, never layer-specific keys/logits."""
+    rows = shardq.indexer_rows
+    if q.shape[0] != rows.shape[0]:
+        q = q.index_select(0, rows)
+        weights = weights.index_select(0, rows)
+    plans = getattr(shardq, "rocm_indexer_plans", None)
+    if plans is None:
+        plans = prepare_shardq_metadata(shardq, out.shape[1])
+        shardq.rocm_indexer_plans = plans
+    if not plans:
+        return
+    active = [(chunk, plan) for chunk, _, plan in plans if plan is not None]
+    if not active:
+        return
+    # Match the B300 indexer's shared scratch lifetime. Keys and logits must
+    # be requested together: a second workspace request could alias live keys.
+    payload, scales, logits_buffer = _shared_prefill_scratch(active, cache.dtype)
+    staged = None
+    for chunk, local_chunk, plan in plans:
+        if not chunk.skip_kv_gather:
+            staged = None
+        if local_chunk is None:
+            continue
+        if staged is None:
+            staged = stage_gathered_keys(cache, chunk, (payload, scales))
+        prefill_indexer(
+            q,
+            weights,
+            cache,
+            out,
+            local_chunk,
+            1,
+            1,
+            weight_scale,
+            staged_keys=staged,
+            plan=plan,
+            output_slice=out[local_chunk.token_start : local_chunk.token_end],
+            logits_buffer=logits_buffer,
+        )
+
+
+def prefill_chunks(
+    q,
+    weights,
+    cache,
+    out,
+    metadata,
+    world,
+    interleave,
+    weight_scale,
+    shared_workspace=False,
+):
     """Reuse each request set's keys and exchange all query chunks together."""
     gathered_keys = None
+    buffers = logits_buffer = None
+    if shared_workspace and metadata.chunks:
+        payload, scales, logits_buffer = _shared_prefill_scratch(
+            list(zip(metadata.chunks, metadata.plans, strict=True)), cache.dtype
+        )
+        buffers = (payload, scales)
     pending: list[tuple[int, int, torch.Tensor]] = []
     for chunk, plan in zip(metadata.chunks, metadata.plans, strict=True):
         cache_key = (chunk.block_table.data_ptr(), chunk.num_reqs, chunk.total_seq_lens)
@@ -394,7 +585,7 @@ def prefill_chunks(q, weights, cache, out, metadata, world, interleave, weight_s
             gathered_keys = None
             gathered_keys = (
                 cache_key,
-                stage_keys(cache, chunk, world, interleave, plan.all_cu),
+                stage_keys(cache, chunk, world, interleave, plan.all_cu, buffers),
             )
         prefill_indexer(
             q,
@@ -408,6 +599,7 @@ def prefill_chunks(q, weights, cache, out, metadata, world, interleave, weight_s
             staged_keys=gathered_keys[1],
             pending=pending,
             plan=plan,
+            logits_buffer=logits_buffer,
         )
     if not pending:
         return

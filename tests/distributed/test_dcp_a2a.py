@@ -9,6 +9,7 @@ Tests cover:
 """
 
 import math
+import os
 
 import multiprocess as mp
 import pytest
@@ -598,6 +599,110 @@ def test_distributed_packed_a2a_with_workspace_matches_reference():
             "LSE_BASE_E": "1",
             "USE_WORKSPACE": "1",
         },
+    )
+
+
+def _chunked_packed_a2a_worker(env: dict[str, str]) -> None:
+    update_environment_variables(env)
+    envs.disable_envs_cache()
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        get_dcp_group,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.v1.attention.ops.dcp import dcp_a2a_lse_reduce
+
+    rank, world = int(env["RANK"]), int(env["WORLD_SIZE"])
+    torch.cuda.set_device(rank)
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=world, decode_context_parallel_size=world
+        )
+    )
+    with set_current_vllm_config(config):
+        init_distributed_environment(
+            world, rank, env["DISTRIBUTED_INIT_METHOD"], local_rank=rank
+        )
+        initialize_model_parallel(world, decode_context_model_parallel_size=world)
+        try:
+            group = get_dcp_group()
+            if env["VLLM_DCP_A2A_USE_PYNCCL"] == "1":
+                assert group.device_communicator.pynccl_comm is not None
+                assert not group.device_communicator.pynccl_comm.disabled
+            rows, heads, dim, chunk = 1023, 2, 512, 512
+            # Forty-eight ragged requests and two padded rows. Each request
+            # has one empty CP shard, exercising the tail's global row offset.
+            counts = [22] * 13 + [21] * 35
+            starts = torch.tensor(
+                [0, *torch.tensor(counts).cumsum(0).tolist()],
+                device="cuda",
+                dtype=torch.int32,
+            )
+            lengths = torch.tensor(
+                [0 if (i + rank) % world == 0 else 4096 for i in range(48)],
+                device="cuda",
+                dtype=torch.int32,
+            )
+            for dtype in (torch.bfloat16, torch.float16, torch.float32):
+                torch.manual_seed(1234 + rank)
+                partial = torch.randn(
+                    rows, world * heads, dim, device="cuda", dtype=dtype
+                )
+                lse = torch.randn(rows, world * heads, device="cuda")
+                for base_e in (True, False):
+                    for return_lse in (True, False):
+                        kwargs = dict(
+                            return_lse=return_lse,
+                            is_lse_base_on_e=base_e,
+                            seq_lens=lengths,
+                            query_start_loc=starts,
+                        )
+                        os.environ["VLLM_ROCM_DCP_A2A_CHUNK_ROWS"] = "0"
+                        assert envs.VLLM_ROCM_DCP_A2A_CHUNK_ROWS == 0
+                        expected = dcp_a2a_lse_reduce(partial, lse, group, **kwargs)
+                        os.environ["VLLM_ROCM_DCP_A2A_CHUNK_ROWS"] = str(chunk)
+                        assert chunk == envs.VLLM_ROCM_DCP_A2A_CHUNK_ROWS
+                        torch.cuda.synchronize()
+                        baseline = torch.cuda.memory_allocated()
+                        torch.cuda.reset_peak_memory_stats()
+                        actual = dcp_a2a_lse_reduce(partial, lse, group, **kwargs)
+                        torch.cuda.synchronize()
+                        extra = torch.cuda.max_memory_allocated() - baseline
+                        if env["VLLM_DCP_A2A_USE_PYNCCL"] == "1":
+                            buffers = (
+                                2
+                                * world
+                                * chunk
+                                * heads
+                                * (dim + 2)
+                                * partial.element_size()
+                            )
+                            outputs = rows * heads * (dim * partial.element_size() + 4)
+                            assert extra <= buffers + outputs + 128 * 1024, (
+                                "Ragged PyNccl exchange duplicated tail buffers",
+                                extra,
+                                buffers + outputs,
+                            )
+                        actual_parts = actual if return_lse else (actual,)
+                        expected_parts = expected if return_lse else (expected,)
+                        for a, e in zip(actual_parts, expected_parts):
+                            torch.testing.assert_close(a, e, rtol=0, atol=0)
+                        del actual, expected, actual_parts, expected_parts, a, e
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Need at least 2 GPUs.")
+@pytest.mark.parametrize("use_pynccl", ["1", "0"])
+def test_chunked_a2a_reuses_peer_views_and_matches_one_shot(use_pynccl: str):
+    _distributed_run(
+        _chunked_packed_a2a_worker,
+        world_size=2,
+        extra_env={"VLLM_DCP_A2A_USE_PYNCCL": use_pynccl},
     )
 
 

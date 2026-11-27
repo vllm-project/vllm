@@ -610,7 +610,20 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
 
         cache_config = vllm_config.cache_config
         backend = vllm_config.attention_config.backend
-        if backend == AttentionBackendEnum.FLASHINFER_MLA_SPARSE or (
+        from vllm import envs
+
+        if current_platform.is_rocm() and (
+            envs.VLLM_ROCM_MLA_FP8_KV or envs.VLLM_ROCM_DCP_SHARDQ
+        ):
+            if vllm_config.parallel_config.decode_context_parallel_size != 8:
+                raise ValueError("ROCm ShardQ requires DCP8")
+            if not envs.VLLM_ROCM_DCP_SHARDQ_FP8_Q:
+                raise ValueError("576B ShardQ requires FP8 Q")
+            if cache_config.cache_dtype not in ("auto", "fp8", "fp8_e4m3"):
+                raise ValueError("ROCm ShardQ requires per-tensor E4M3 KV")
+            cache_config.cache_dtype = "fp8_e4m3"
+            logger.info("ROCm ShardQ: per-tensor FP8 Q/KV, 576-byte MLA rows")
+        elif backend == AttentionBackendEnum.FLASHINFER_MLA_SPARSE or (
             backend is None
             and current_platform.is_cuda()
             and current_platform.is_device_capability_family(100)

@@ -20,7 +20,7 @@ from torch import nn
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -67,7 +67,12 @@ from .ops.fp4_indexer import (
     store_keys,
     store_keys_and_reset,
 )
-from .ops.fp4_indexer_prefill import prefill_chunks, prefill_workspace_bytes
+from .ops.fp4_indexer_prefill import (
+    prefill_chunks,
+    prefill_shardq,
+    prefill_shared_workspace_bytes,
+    prefill_workspace_bytes,
+)
 
 logger = init_logger(__name__)
 
@@ -351,8 +356,10 @@ def _fp4_indexer(
     q_payload: torch.Tensor | None = None,
     q_scales: torch.Tensor | None = None,
     q_weights: torch.Tensor | None = None,
+    shardq_layer_name: str = "",
 ) -> None:
     metadata = get_forward_context().attn_metadata
+    shared_prefill_workspace = bool(shardq_layer_name) or envs.VLLM_ROCM_MLA_FP8_KV
     if not isinstance(metadata, dict):
         from vllm.config import get_current_vllm_config
         from vllm.v1.attention.backends.mla.indexer import (
@@ -360,16 +367,31 @@ def _fp4_indexer(
         )
 
         config = get_current_vllm_config()
-        _workspace = torch.empty(
-            prefill_workspace_bytes(
-                get_max_prefill_buffer_size(config),
-                config.scheduler_config.max_num_seqs,
-                dcp_world_size,
-                interleave,
-            ),
-            device=q.device,
-            dtype=torch.uint8,
+        max_keys = get_max_prefill_buffer_size(config)
+        workspace_bytes = prefill_workspace_bytes(
+            max_keys,
+            config.scheduler_config.max_num_seqs,
+            dcp_world_size,
+            interleave,
         )
+        if shared_prefill_workspace:
+            from vllm.v1.worker.workspace import current_workspace_manager
+
+            # Both FP8-KV indexer paths reuse scratch for keys and logits. Reserve
+            # its envelope during profiling, before autoKV/graph locking.
+            shared_bytes = prefill_shared_workspace_bytes(max_keys)
+            current_workspace_manager().get_simultaneous(((shared_bytes,), torch.uint8))
+            # The DCP path still stages packed/all-gather
+            # keys coexist with the shared scratch and must remain profiled.
+            _workspace = torch.empty(
+                max(0, workspace_bytes - shared_bytes),
+                device=q.device,
+                dtype=torch.uint8,
+            )
+        else:
+            _workspace = torch.empty(
+                workspace_bytes, device=q.device, dtype=torch.uint8
+            )
         return
     m = metadata[prefix]
     assert isinstance(m, DeepseekV32IndexerMetadata)
@@ -404,16 +426,27 @@ def _fp4_indexer(
         out[: q.shape[0]].fill_(-1)
     if m.num_prefills:
         assert m.prefill is not None
-        prefill_chunks(
-            q,
-            weights,
-            cache,
-            out,
-            m.prefill,
-            dcp_world_size,
-            interleave,
-            weight_scale,
-        )
+        mla_metadata = metadata.get(shardq_layer_name)
+        shardq = getattr(mla_metadata, "shardq", None)
+        if shardq is not None and shardq.gathered_context is not None:
+            assert m.num_decode_tokens == shardq.num_decode_tokens
+            mla_layer = get_forward_context().no_compile_layers[shardq_layer_name]
+            index_view = shardq.gathered_context.gather(
+                mla_layer.kv_cache, mla_metadata.block_table, cache, m.block_table
+            )
+            prefill_shardq(q, weights, index_view, out, shardq, weight_scale)
+        else:
+            prefill_chunks(
+                q,
+                weights,
+                cache,
+                out,
+                m.prefill,
+                dcp_world_size,
+                interleave,
+                weight_scale,
+                shared_workspace=shared_prefill_workspace,
+            )
     if m.num_decodes:
         decode = m.decode
         block_table = m.block_table
@@ -533,6 +566,7 @@ def _fp4_indexer_fake(
     q_payload: torch.Tensor | None = None,
     q_scales: torch.Tensor | None = None,
     q_weights: torch.Tensor | None = None,
+    shardq_layer_name: str = "",
 ) -> None:
     return
 
@@ -592,6 +626,8 @@ class KimiK3DSAIndexer(nn.Module):
         self.index_num_heads = index_num_heads
         self.indexer_weight_scale = self.index_num_heads**-0.5
         self.use_fp4 = v32_indexer.dsa_indexer_uses_fp4(vllm_config)
+        self.rocm_tiled_fp4 = self.use_fp4
+        self.shardq_layer_name = ""
         # MXFP4 decode prep in the indexer's Triton quantize launches.
         self.fused_prep = self.use_fp4 and envs.VLLM_K3_FUSED_INDEXER_PREP
         if self.use_fp4 and (
@@ -732,11 +768,25 @@ class KimiK3DSAIndexer(nn.Module):
             # q_lora_rank is None: MultiHeadLatentAttention.forward_native
             # passes q_c=None, so the indexer query reads hidden_states.
             index_q_input = hidden_states
+        weight_input = hidden_states
+        if self.shardq_layer_name:
+            ctx = get_forward_context()
+            if (
+                ctx.cudagraph_runtime_mode == CUDAGraphMode.NONE
+                and not torch.cuda.is_current_stream_capturing()
+                and isinstance(ctx.attn_metadata, dict)
+            ):
+                plan = getattr(
+                    ctx.attn_metadata.get(self.shardq_layer_name), "shardq", None
+                )
+                if plan is not None:
+                    index_q_input = index_q_input.index_select(0, plan.indexer_rows)
+                    weight_input = hidden_states.index_select(0, plan.indexer_rows)
         index_q = self.wq_index(index_q_input)[0].view(
             -1, self.index_num_heads, self.index_head_dim
         )
         index_k = self.wk_index(hidden_states)[0]
-        index_v = self.wv_index(hidden_states)[0]
+        index_v = self.wv_index(weight_input)[0]
         if self.use_fp4:
             # The fused key store applies the LayerNorm itself.
             k_norm = self.k_index_norm
@@ -761,6 +811,7 @@ class KimiK3DSAIndexer(nn.Module):
                 k_norm.weight if fuse_norm else None,
                 k_norm.bias if fuse_norm else None,
                 k_norm.eps if fuse_norm else 0.0,
+                shardq_layer_name=self.shardq_layer_name,
             )
             return self.topk_indices_buffer
         index_k = self.k_index_norm(index_k)
@@ -1709,6 +1760,29 @@ class KimiK3DSAAttention(nn.Module):
             prefix,
             **wrapper_kwargs,
         )
+        mla_layer = self.mla_attn.mla_attn
+        if self.dsa_indexer.use_fp4 and getattr(mla_layer.impl, "use_shardq", False):
+            from vllm.v1.attention.ops.shardq import max_rank_tokens
+
+            scheduler = vllm_config.scheduler_config
+            world = vllm_config.parallel_config.decode_context_parallel_size
+            max_rows = scheduler.max_num_batched_tokens
+            rank_rows = max_rank_tokens(max_rows, scheduler.max_num_seqs, world)
+            self.dsa_indexer.shardq_q_dtype = (
+                torch.float8_e4m3fn if mla_layer.impl.shardq_fp8_q else torch.bfloat16
+            )
+            # FP8 Q uses one byte, BF16 output two. Include mixed-step decode
+            # rows in output capacity, as unshard_out reserves their prefix.
+            self.dsa_indexer.shardq_peer_bytes = (
+                rank_rows
+                * world
+                * self.num_local_heads
+                * (self.kv_lora_rank + self.qk_rope_head_dim)
+                * (1 if mla_layer.impl.shardq_fp8_q else 2),
+                max_rows * self.num_local_heads * self.kv_lora_rank * 2,
+            )
+            mla_layer.use_shardq = True
+            self.dsa_indexer.shardq_layer_name = mla_layer.layer_name
         if isinstance(self.mla_attn, KimiK3DSAMultiStreamMLAWrapper):
             # The sparse MLA backend takes the aux-stream merge from here.
             self.mla_attn.mla_attn.impl._dsa_ms_state = self.mla_attn.ms_state  # type: ignore[attr-defined]
