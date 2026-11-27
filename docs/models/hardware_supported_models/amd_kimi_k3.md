@@ -142,3 +142,14 @@ below the large-input threshold. Unsupported combinations fail rather than
 passing an oversized batch to the main workspace. This configuration does
 not change expert placement or numerical precision; measure memory and
 performance on the actual workload before adopting it.
+## DSpark auxiliary projection memory
+
+On ROCm, DSpark processes auxiliary hidden-state concatenation and projection
+in chunks of at most 4096 tokens. This bounds the temporary concatenation for
+long prefill batches; it does not shrink the KV pool or change projection dtype.
+The existing FULL-graph prefix staging retains its fixed addresses. Other
+DFlash users retain the unchunked path unless they opt into chunking.
+
+Smaller projection GEMMs can have different rounding and launch overhead.
+Validate model accuracy and prefill performance for the deployed shapes;
+short decode batches remain a single projection call.
