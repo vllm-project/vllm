@@ -50,8 +50,17 @@ def _block(tp, rows, seed, routing, max_rows=None):
 
 @needs_gfx942
 @pytest.mark.parametrize("tp", TPS)
-@pytest.mark.parametrize("rows", [1024, 3000])
-@pytest.mark.parametrize("routing", ["uniform", "skewed"])
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param(1024, id="M1024-min"),
+        pytest.param(3000, id="M3000-not-tile-aligned"),
+    ],
+)
+@pytest.mark.parametrize(
+    "routing",
+    [pytest.param("uniform", id="uniform"), pytest.param("skewed", id="skewed")],
+)
 def test_prefill_block_matches_fp64_reference(tp: int, rows: int, routing: str):
     block, (w13, w13_s, w2, w2_s, inter), x, topk, tw = _block(
         tp, rows, rows + tp, routing
