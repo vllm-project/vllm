@@ -83,7 +83,7 @@ def test_tile_sort_lists_every_pick_once():
         b.count.data_ptr(),
         torch.cuda.current_stream(),
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     n = int(b.count[0])
     tab = b.table[:n].cpu()
     flat = ids.reshape(-1).cpu()
