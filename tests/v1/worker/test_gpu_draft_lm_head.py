@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
@@ -219,3 +220,44 @@ def test_layerwise_reload_of_drafter_keeps_copy(
     assert after.keys() == before.keys()
     for name, tensor in before.items():
         assert torch.equal(after[name], tensor), name
+
+
+@requires_cuda
+def test_forced_linear_backend_falls_back_for_copy(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """The copy is derived at runtime, so --linear-backend (chosen for the
+    checkpoint) may have no kernel for it: b12x's FP8 kernel needs static
+    activation scales and only runs on SM12x. The copy then uses automatic
+    selection."""
+    head = _target_head(monkeypatch)
+    expected = _tensors(quantized_lm_head_copy(head, "fp8"))
+
+    forced = VllmConfig(kernel_config=KernelConfig(linear_backend="b12x"))
+    with set_current_vllm_config(forced):
+        draft_head = quantized_lm_head_copy(head, "fp8")
+
+    for name, tensor in _tensors(draft_head).items():
+        assert torch.equal(tensor, expected[name]), name
+
+
+@requires_cuda
+@pytest.mark.parametrize("linear_backend", ["auto", "b12x"])
+def test_per_quant_override_is_kept_for_copy(
+    default_vllm_config, dist_init, monkeypatch, linear_backend
+):
+    """Only the global --linear-backend is ignored for the copy. An explicit
+    fp8_w8a8 override still applies, so a copy it cannot run still fails, and
+    with --linear-backend auto the error is raised as before."""
+    head = _target_head(monkeypatch)
+    config = VllmConfig(
+        kernel_config=KernelConfig(
+            linear_backend=linear_backend,
+            linear_backend_per_quant={"fp8_w8a8": "b12x"},
+        )
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError, match="Failed to find a kernel"),
+    ):
+        quantized_lm_head_copy(head, "fp8")

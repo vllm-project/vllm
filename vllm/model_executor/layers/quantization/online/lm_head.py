@@ -6,6 +6,7 @@ private quantized copies of an already-loaded lm_head for speculative-decoding
 drafters (`draft_lm_head_quantization`)."""
 
 from abc import abstractmethod
+from collections.abc import Callable
 from itertools import chain
 from math import lcm
 from typing import ClassVar, Literal
@@ -19,6 +20,7 @@ from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
+    ignore_global_linear_backend,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.online.fp8 import (
@@ -290,17 +292,21 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
     dtype = lm_head.weight.dtype
-    with set_default_torch_dtype(dtype):
-        head = ParallelLMHead(
-            lm_head.num_embeddings,
-            lm_head.embedding_dim,
-            params_dtype=dtype,
-            org_num_embeddings=lm_head.org_vocab_size,
-            padding_size=lm_head.padding_size,
-            prefix=lm_head.prefix,
-            disable_tp=lm_head.disable_tp,
-            quant_method=_LM_HEAD_METHODS[quantization](),
-        )
+
+    def build() -> ParallelLMHead:
+        with set_default_torch_dtype(dtype):
+            return ParallelLMHead(
+                lm_head.num_embeddings,
+                lm_head.embedding_dim,
+                params_dtype=dtype,
+                org_num_embeddings=lm_head.org_vocab_size,
+                padding_size=lm_head.padding_size,
+                prefix=lm_head.prefix,
+                disable_tp=lm_head.disable_tp,
+                quant_method=_LM_HEAD_METHODS[quantization](),
+            )
+
+    head = _build_with_backend_fallback(build, quantization)
     # Never loaded: a new param sharing the source storage, never a copy of it.
     head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
     head.quant_method.process_weights_after_loading(head)
@@ -310,6 +316,41 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
         if hasattr(param, "weight_loader"):
             del param.weight_loader
     return head
+
+
+def _build_with_backend_fallback(
+    build: Callable[[], ParallelLMHead], quantization: str
+) -> ParallelLMHead:
+    """Build a quantized lm_head copy, falling back from a forced global
+    --linear-backend that cannot run it.
+
+    The copy is not part of the checkpoint, so --linear-backend (chosen for the
+    checkpoint's layers) may have no kernel for it: e.g. b12x's FP8 kernel needs
+    static per-tensor activation scales, while the FP8 head quantizes
+    activations dynamically per token. Per-quantization overrides still apply.
+    """
+    try:
+        return build()
+    except ValueError as err:
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+        backend = "auto" if config is None else config.kernel_config.linear_backend
+        if backend == "auto":
+            raise
+        try:
+            with ignore_global_linear_backend():
+                head = build()
+        except ValueError:
+            raise err from None
+        logger.warning_once(
+            "--linear-backend=%s cannot run the %s lm_head copy (%s). Using "
+            "automatic kernel selection for it instead.",
+            backend,
+            quantization,
+            err,
+        )
+        return head
 
 
 # Each quantized copy maps to the head it is derived from. Weak keys, and no
