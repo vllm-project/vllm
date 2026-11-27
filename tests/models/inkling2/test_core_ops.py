@@ -3,6 +3,7 @@
 """Inkling2 core kernels against plain torch references of the same math."""
 
 from collections.abc import Iterator
+from importlib import import_module
 from types import SimpleNamespace
 from typing import Any
 
@@ -35,6 +36,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 DEVICE = "cuda"
+# The looped model's modules of this platform's implementation.
+_LOOP_PACKAGE = "vllm.models.inkling2." + ("amd" if _is_rocm else "nvidia")
 
 
 @pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float32])
@@ -48,12 +51,11 @@ def test_rms_norm_rounds_once_to_bf16(in_dtype, width):
     torch.testing.assert_close(out, ref.bfloat16(), atol=0, rtol=1e-2)
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("tokens", [0, 1, 8, 37, 8192])
 @pytest.mark.parametrize("broadcast", [False, True])
 def test_loop_norm_preserves_stacked_reference_and_graph(tokens, broadcast):
     """The fused upstream pair norm preserves direct-write normalization."""
-    from vllm.models.inkling2.nvidia.ops.loop import pair_rms_norm
+    pair_rms_norm = import_module(f"{_LOOP_PACKAGE}.ops.loop").pair_rms_norm
 
     torch.manual_seed(42)
     streams, width = 3, 2304
@@ -266,7 +268,6 @@ def test_attn_res_matches_softmax_mix_then_norm(
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-2)
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("num_stack,with_addend", [(1, False), (3, True)])
 # Small batches keep rows in registers; large ones loop over D chunks.
 @pytest.mark.parametrize("tokens", [29, 300])
@@ -292,16 +293,14 @@ def test_attn_res_without_norm_returns_fp32_mix(num_stack, with_addend, tokens):
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-4)
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("tokens", [1, 300])
 def test_loop_blend_matches_per_stream_controllers(tokens):
     """The stream-batched controllers (shared `dest` and norm weight, as a
     local layer's q/k/v) equal each stream's reference controller followed by
     its RMSNorm."""
-    from vllm.models.inkling2.nvidia.loop import (
-        Inkling2LoopDecoderLayer,
-        Inkling2MessageController,
-    )
+    loop = import_module(f"{_LOOP_PACKAGE}.loop")
+    Inkling2LoopDecoderLayer = loop.Inkling2LoopDecoderLayer
+    Inkling2MessageController = loop.Inkling2MessageController
 
     dim, rank, streams = 2304, 64, 3
     down = torch.randn(streams, rank, 2 * dim, device=DEVICE) * 0.02
