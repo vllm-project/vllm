@@ -47,6 +47,7 @@ start_voltron_service.ps1 depuis ~/.claude.json, jamais écrite sur disque).
 Absent → phase C sautée, la réponse porte stage="a" + note.
 """
 import concurrent.futures
+import hashlib
 import http.client
 import json
 import os
@@ -100,7 +101,8 @@ MAX_BODY_BYTES = 2 * 1024 * 1024  # borne POST (CHANGES_REQUESTED §6)
 # trace ne disait QUI avait appelé.
 CALLER_HEADER = "X-Voltron-Caller"
 CALLER_MAX = 32           # au-delà, les nouveaux noms tombent dans « _others »
-_CALLER_RE = re.compile(r"[^A-Za-z0-9._-]")
+CALLER_MAX_LEN = 40       # longueur de la clé AVANT le condensat de troncature
+_CALLER_KEEP = re.compile(r"[A-Za-z0-9.-]")
 _UA_RE = re.compile(r"[^\x20-\x7e]")
 # Routes d'EXÉCUTION : les seules dont le journal d'accès porte l'appelant
 _EXEC_ROUTES = {"/v1/task", "/v1/jobs", "/v1/chat/completions"}
@@ -916,13 +918,41 @@ def _load_usage():
         return None, False
 
 
+def _caller_key(raw):
+    """Nom d'appelant → clé de compteur INJECTIVE (revue #618 : l'ancien
+    `sub("")` SUPPRIMAIT les caractères interdits, et fusionnait deux appelants
+    distincts — « po-2028 claudish » et « po-2028:claudish » tombaient dans la
+    même clé, le compteur attribuait à l'un les tâches de l'autre).
+    Tout caractère hors [A-Za-z0-9.-] devient `_xx_` (hex des octets UTF-8) et
+    le `_` lui-même est échappé (`_5f_`) : un nom ne contient jamais de `_`
+    littéral, la relecture est donc sans ambiguïté."""
+    out = []
+    for ch in raw:
+        if _CALLER_KEEP.match(ch):
+            out.append(ch)
+        else:
+            out.append("_" + ch.encode("utf-8").hex() + "_")
+    return "".join(out)
+
+
 def caller_id(headers):
     """Nom déclaré par l'appelant (`X-Voltron-Caller`), normalisé : minuscules,
-    seuls lettres, chiffres, `._-`, 40 caractères. Absent ou illisible → None
-    (compté comme « anonymous »). Un en-tête est une déclaration, pas une
-    authentification : il sert à distinguer, jamais à autoriser."""
+    caractères sûrs conservés, les autres ÉCHAPPÉS (jamais supprimés), clé de
+    ≤ 40 caractères (+ un condensat si le nom dépasse). Absent ou sans aucun
+    caractère lisible → None (compté comme « anonymous »). Un en-tête est une
+    déclaration, pas une authentification : il sert à distinguer, jamais à
+    autoriser."""
     raw = (headers.get(CALLER_HEADER) if headers is not None else None) or ""
-    return _CALLER_RE.sub("", raw.strip())[:40].lower() or None
+    raw = raw.strip()
+    if not raw or not any(_CALLER_KEEP.match(ch) for ch in raw):
+        return None
+    key = _caller_key(raw).lower()
+    if len(key) > CALLER_MAX_LEN:
+        # troncature : deux noms longs qui partagent leur début ne doivent pas
+        # fusionner — le condensat porte sur le nom ENTIER
+        key = key[:CALLER_MAX_LEN] + "_" + hashlib.sha256(
+            raw.encode("utf-8")).hexdigest()[:8]
+    return key or None
 
 
 def _bump_usage(ttype, ok, job=False, via_job=False, caller=None):

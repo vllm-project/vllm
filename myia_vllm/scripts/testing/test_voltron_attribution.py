@@ -5,8 +5,10 @@ SANS engine : mêmes gardes que test_voltron_facade.py (module chargé hors
 main(), `run_task` factice, `engine_healthy` vrai, aucun Docker).
 
 Couvre :
-  1. `caller_id` : normalisation (minuscules, caractères sûrs) et refus d'un
-     en-tête vide ou entièrement illisible ;
+  1. `caller_id` : normalisation (minuscules, caractères sûrs conservés, les
+     autres ÉCHAPPÉS — jamais supprimés) et refus d'un en-tête vide ou
+     entièrement illisible ; la normalisation est injective (revue #618) : deux
+     appelants distincts ne partagent jamais une clé ;
   2. `by_caller` dans le compteur : chaque appelant déclaré a sa ligne, un
      appel sans en-tête tombe sous « anonymous », une sonde (`X-Voltron-Probe`)
      n'entre pas dans le compteur ;
@@ -46,13 +48,52 @@ def test_caller_id_normalise():
     scratch = tempfile.mkdtemp(prefix="vha_id_")
     try:
         mod = load_module(scratch)
-        assert mod.caller_id({"X-Voltron-Caller": "  Po-2028/VLLM "}) == "po-2028vllm"
-        assert mod.caller_id({"X-Voltron-Caller": "lane a\tb\r\nx"}) == "laneabx"
-        assert mod.caller_id({"X-Voltron-Caller": "x" * 80}) == "x" * 40
+        assert mod.caller_id({"X-Voltron-Caller": "  Po-2028/VLLM "}) == "po-2028_2f_vllm"
+        assert mod.caller_id({"X-Voltron-Caller": "lane a\tb\r\nx"}) == "lane_20_a_09_b_0d__0a_x"
+        long = mod.caller_id({"X-Voltron-Caller": "x" * 80})
+        assert long.startswith("x" * 40) and len(long) == 49, long
         assert mod.caller_id({}) is None
         assert mod.caller_id(None) is None
         assert mod.caller_id({"X-Voltron-Caller": "  ///  "}) is None
     finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_caller_id_ne_fusionne_jamais_deux_appelants():
+    """Revue #618 : la normalisation doit être INJECTIVE. L'ancienne supprimait
+    les caractères interdits — « po-2028 claudish » et « po-2028:claudish »
+    (deux lanes distinctes) tombaient dans la même clé, de même que `a_b` et
+    `a.b`-avec-espace, ou deux noms longs de même début."""
+    scratch = tempfile.mkdtemp(prefix="vha_inj_")
+    srv = None
+    try:
+        mod = load_module(scratch)
+        names = ["po-2028 claudish", "po-2028:claudish", "po-2028_claudish", "po-2028claudish",
+                 "lane a", "lane-a", "lane.a", "lane_a", "lane/a", "claude-72",
+                 "z" * 60 + "a", "z" * 60 + "b", "café", "cafe"]
+        keys = [mod.caller_id({"X-Voltron-Caller": n}) for n in names]
+        assert all(keys), keys
+        merged = sorted({k for k in keys if keys.count(k) > 1})
+        assert merged == [], f"des appelants distincts partagent une clé: {merged}"
+        # l'échappement est lisible sans ambiguïté : `_` littéral ≠ séparateur
+        assert mod.caller_id({"X-Voltron-Caller": "a_b"}) == "a_5f_b"
+        assert mod.caller_id({"X-Voltron-Caller": "a b"}) == "a_20_b"
+        assert mod.caller_id({"X-Voltron-Caller": "a:b"}) == "a_3a_b"
+        # et deux déclarations qui ne diffèrent que par la casse restent UNE clé
+        assert mod.caller_id({"X-Voltron-Caller": "Lane-9"}) == \
+            mod.caller_id({"X-Voltron-Caller": "LANE-9"})
+        # le compteur compte bien deux appelants, pas un
+        srv, port = serve(mod)
+        for n in ("po-2028 claudish", "po-2028:claudish"):
+            status, _, _ = _post_task(port, {"X-Voltron-Caller": n})
+            assert status == 200, status
+        bc = read_usage(mod)["by_caller"]
+        assert bc["po-2028_20_claudish"]["n"] == 1, bc
+        assert bc["po-2028_3a_claudish"]["n"] == 1, bc
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
         shutil.rmtree(scratch, ignore_errors=True)
 
 
