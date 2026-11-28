@@ -70,7 +70,7 @@ async fn remote_context_limit_uses_config_source_and_honors_cli_override() {
     let Command::Serve(serve) = Cli::try_parse_from(args).unwrap().command else {
         panic!("expected serve");
     };
-    assert_eq!(serve.remote_max_model_len().await.unwrap().get(), 2048);
+    assert_eq!(serve.resolve_max_model_len().await.unwrap().get(), 2048);
 
     std::fs::remove_file(path).unwrap();
     let Command::Serve(serve) =
@@ -80,7 +80,7 @@ async fn remote_context_limit_uses_config_source_and_honors_cli_override() {
     else {
         panic!("expected serve");
     };
-    assert_eq!(serve.remote_max_model_len().await.unwrap().get(), 512);
+    assert_eq!(serve.resolve_max_model_len().await.unwrap().get(), 512);
 }
 
 #[test]

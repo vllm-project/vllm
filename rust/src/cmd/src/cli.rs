@@ -1683,7 +1683,7 @@ impl ServeArgs {
         self.runtime.server_config(listener_mode, grpc_listener_mode)
     }
 
-    pub(super) async fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
+    pub(super) async fn resolve_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
         if let Some(value) = self.managed_engine.max_model_len.as_deref() {
             return parse_human_readable_int(value)
                 .and_then(|n| u32::try_from(n).ok())
