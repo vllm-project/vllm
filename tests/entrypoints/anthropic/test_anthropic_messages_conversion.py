@@ -2680,3 +2680,18 @@ class TestWatermarking:
         params = _convert(request).to_sampling_params(16, {})
 
         assert params.watermarking is watermarking
+
+
+def test_activation_scores_rejected():
+    """Anthropic Messages cannot return activation scores, so asking for them
+    fails instead of silently returning none."""
+    body = {
+        "model": "m",
+        "max_tokens": 4,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    AnthropicMessagesRequest.model_validate({**body, "return_activation_scores": False})
+    with pytest.raises(VLLMValidationError, match="return_activation_scores"):
+        AnthropicMessagesRequest.model_validate(
+            {**body, "return_activation_scores": True}
+        )

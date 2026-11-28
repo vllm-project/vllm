@@ -12,15 +12,20 @@ from starlette.requests import Request
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionResponseChoice,
+    ChatMessage,
+)
 from vllm.entrypoints.openai.completion.protocol import (
     CompletionRequest,
     CompletionResponse,
+    CompletionResponseChoice,
 )
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.render.serving import ServingRender
-from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse, ModelCard
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs.engine import tokens_input
@@ -1473,3 +1478,32 @@ def test_non_integer_logprobs_rejected(field_name, value):
             max_tokens=10,
             **{field_name: value},
         )
+
+
+def test_activation_scores_rejected_for_prompt_only_echo():
+    """A prompt-only request samples one token that is never returned, so it
+    has no score row to return."""
+    request = dict(model="m", prompt="hi", echo=True, return_activation_scores=True)
+    with pytest.raises(VLLMValidationError, match="max_tokens=0"):
+        CompletionRequest(**request, max_tokens=0)
+    CompletionRequest(**request, max_tokens=1)
+
+
+@pytest.mark.parametrize(
+    ("model", "field"),
+    [
+        (CompletionResponseChoice(index=0, text="x"), "activation_scores"),
+        (
+            ChatCompletionResponseChoice(
+                index=0, message=ChatMessage(role="assistant", content="x")
+            ),
+            "activation_scores",
+        ),
+        (ModelCard(id="m"), "activation_score_outputs"),
+    ],
+)
+def test_activation_fields_omitted_when_absent(model, field):
+    """Clients that never use activation monitors keep their response shape."""
+    assert field not in json.loads(model.model_dump_json())
+    setattr(model, field, [[0.5]] if field == "activation_scores" else [])
+    assert field in json.loads(model.model_dump_json())

@@ -380,7 +380,7 @@ You can suppress reasoning content from API responses using the `include_reasoni
 
 The parameter is supported in both the Chat Completions API and the Responses API, for streaming and non-streaming requests.
 
-When `include_reasoning=false`, vLLM also suppresses per-token metadata (logprobs and token IDs) to prevent leaking reasoning content through decoded token text in logprob entries or raw token IDs.
+When `include_reasoning=false`, vLLM also suppresses per-token metadata (logprobs and token IDs) to prevent leaking reasoning content through decoded token text in logprob entries or raw token IDs. In the Chat Completions API, a tool parser without a reasoning parser hides nothing, so this metadata is kept.
 
 ### Chat Completions API
 

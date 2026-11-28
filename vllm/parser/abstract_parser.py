@@ -193,6 +193,12 @@ class Parser:
         """The underlying tool parser, if any."""
         return self._tool_parser
 
+    @property
+    def separates_reasoning(self) -> bool:
+        """Whether this parser may split reasoning out of the content, so
+        hiding reasoning must also hide per-token metadata."""
+        return True
+
     def _initialize_history_tool_call_cnt(
         self,
         request: ChatCompletionRequest | ResponsesRequest,
@@ -356,6 +362,11 @@ class DelegatingParser(Parser):
     If either parser is None, the corresponding methods will return default
     values (no reasoning extraction, no tool calls).
     """
+
+    @property
+    def separates_reasoning(self) -> bool:
+        # Without a reasoning parser, reasoning markup stays in the content.
+        return self._reasoning_parser is not None
 
     def extract_reasoning(
         self,

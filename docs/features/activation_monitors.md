@@ -34,13 +34,40 @@ complete script.
 ## Request scores
 
 Scores are opt-in per request, like logprobs, and the probe only runs on steps
-where at least one request asked for them. Set
-`SamplingParams.return_activation_scores=True`; each `CompletionOutput` then
-carries `activation_scores`, a `[num_tokens, num_outputs]` numpy array aligned
-with `token_ids`.
+where at least one request asked for them. Set `return_activation_scores` on
+OpenAI-compatible completion and chat requests:
 
-The column names and score types are available as
-`llm.llm_engine.vllm_config.activation_monitor_config.outputs`.
+```bash
+curl http://localhost:8000/v1/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model": "MODEL_ID", "prompt": "Hello", "max_tokens": 2,
+         "return_token_ids": true, "return_activation_scores": true}'
+```
+
+Each choice then carries one row per generated token, with one column per probe
+output:
+
+```json
+{"token_ids": [123, 456], "activation_scores": [[0.25], [0.75]]}
+```
+
+Responses without scores, and servers without a monitor, omit these fields, so
+existing clients see the same response shape as before.
+
+The column names and score types are listed once, on the base model in
+`GET /v1/models`:
+
+```json
+{"id": "MODEL_ID", "activation_score_outputs": [{"name": "signal", "score_type": "logit"}]}
+```
+
+In Python they are available as `llm.llm_engine.vllm_config.activation_monitor_config.outputs`.
+
+Streaming responses carry the rows for the tokens in each chunk. When a reasoning
+parser is configured and a chat request hides reasoning
+(`include_reasoning: false`), the response carries no scores at all, including
+for the visible answer, so no row describes a hidden token. A tool parser alone
+hides nothing, so scores are returned.
 
 Row `i` scores the position that predicted token `i`, so the first row comes
 from the last prompt position. Scores are the probe's raw outputs; logits are
@@ -115,8 +142,11 @@ Startup fails for:
 - models without the EAGLE-3 aux hidden state interface
 - platforms other than CUDA and ROCm
 
-Requests fail for `return_activation_scores` when the engine has no
-activation monitor.
+Requests fail for `return_activation_scores` when the server has no
+activation monitor, with beam search, for prompt-only completions
+(`echo=true, max_tokens=0`), and on APIs that cannot return scores yet: the
+token-in/token-out generate API, the Responses API, Anthropic Messages, and
+Cohere Chat.
 
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
 speculative methods without aux hidden states (such as MTP and n-gram) are

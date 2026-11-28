@@ -20,6 +20,7 @@ from vllm.entrypoints.generate.base.protocol import (
 )
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
+    activation_scores_as_list,
     build_per_request_timing_metrics,
     build_spec_decoding_metrics,
     chat_top_logprobs_limit,
@@ -760,6 +761,9 @@ class OpenAIServingChat(GenerateBaseServing):
                     # wasn't ready to send a token, then
                     #   get the next token without streaming a chunk
                     hide_stream_metadata = processor.hide_metadata
+                    activation_scores = activation_scores_as_list(
+                        None if hide_stream_metadata else output.activation_scores
+                    )
                     if hide_stream_metadata:
                         logprobs = None
 
@@ -770,6 +774,7 @@ class OpenAIServingChat(GenerateBaseServing):
                         if (
                             output.finish_reason is None
                             and logprobs is None
+                            and activation_scores is None
                             and (not request.return_token_ids or hide_stream_metadata)
                         ):
                             continue
@@ -839,6 +844,11 @@ class OpenAIServingChat(GenerateBaseServing):
                         )
 
                         finish_reason_sent[i] = True
+
+                    if activation_scores is not None:
+                        # Set only when present: chunks are serialized with
+                        # `exclude_unset`, so other streams keep their shape.
+                        choice_data.activation_scores = activation_scores
 
                     chunk = ChatCompletionStreamResponse(
                         id=request_id,
@@ -1048,7 +1058,9 @@ class OpenAIServingChat(GenerateBaseServing):
                     enable_auto_tools=self.enable_auto_tools,
                     model_output_token_ids=token_ids,
                 )
-                suppress_metadata = not request.include_reasoning and parser is not None
+                suppress_metadata = (
+                    not request.include_reasoning and parser.separates_reasoning
+                )
                 total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
                 if suppress_metadata:
                     logprobs = None
@@ -1094,6 +1106,9 @@ class OpenAIServingChat(GenerateBaseServing):
                     output.finish_reason, request, bool(message.tool_calls)
                 ),
                 stop_reason=output.stop_reason,
+                activation_scores=activation_scores_as_list(
+                    None if suppress_metadata else output.activation_scores
+                ),
                 token_ids=(
                     as_list(output.token_ids)
                     if request.return_token_ids and not suppress_metadata
