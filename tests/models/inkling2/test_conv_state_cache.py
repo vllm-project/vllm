@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Prefix-cache hits on Inkling 2's short-conv state, through the KV cache
+planner and manager the engine uses (CPU only).
+
+A hit at `h` resumes the convolutions at `h`, which read the conv state of the
+`sliding_window - 1` positions before it. Those blocks must be real cached
+blocks: the conv-state manager backs only each prefill chunk's tail, so the
+blocks below a tail are the null block, and a hit that maps them reads its
+contents as conv state.
+"""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+import vllm.models.inkling.amd.sconv_swa_attn as sconv_swa_attn
+import vllm.models.inkling2.amd.sconv as inkling2_sconv
+from tests.models.inkling2.test_model import TINY_CONFIG
+from tests.v1.core.utils import full_layer
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_planning import (
+    get_global_kv_cache_groups,
+    get_kv_cache_configs,
+)
+from vllm.v1.core.kv_cache_utils import (
+    generate_scheduler_kv_cache_config,
+    get_request_block_hasher,
+    init_none_hash,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.request import Request
+
+pytestmark = pytest.mark.cpu_test
+
+CHUNK = 256  # prefill chunk (max_num_batched_tokens)
+PROMPT = 1000  # the first request's prompt: four chunks, not hit-aligned
+
+
+@pytest.fixture(params=[1, 2], ids=lambda tp: f"tp{tp}")
+def manager(request, tmp_path, monkeypatch):
+    """A prefix-caching KV cache manager over one full-attention layer and one
+    Inkling 2 conv state, as planned by the engine."""
+    tp_size = request.param
+    for module in (sconv_swa_attn, inkling2_sconv):
+        monkeypatch.setattr(
+            module, "get_tensor_model_parallel_world_size", lambda: tp_size
+        )
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            max_model_len=4096,
+        )
+    )
+    config.cache_config.kv_cache_layout = "BLHNC"
+    text = TINY_CONFIG["text_config"]
+    num_kv_heads = text["num_key_value_heads"]
+    with set_current_vllm_config(config):
+        conv_state = inkling2_sconv.Inkling2ConvState(
+            num_kv_heads=num_kv_heads,
+            head_dim=text["head_dim"],
+            hidden_size=text["hidden_size"],
+            kernel_size=4,
+            prefix="layers.0.conv_state",
+        )
+        layers = {
+            "layers.0.attn": full_layer(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=num_kv_heads // tp_size,
+                    head_size=text["head_dim"],
+                    dtype=torch.bfloat16,
+                )
+            ),
+            "layers.0.conv_state": conv_state.get_kv_cache_config(config),
+        }
+        groups = get_global_kv_cache_groups(config, [layers])
+        kv_cache_config = generate_scheduler_kv_cache_config(
+            get_kv_cache_configs(config, [layers], [2**30], groups)
+        )
+
+    conv_group = next(
+        i
+        for i, group in enumerate(kv_cache_config.kv_cache_groups)
+        if "layers.0.conv_state" in group.layer_names
+    )
+    block_sizes = [g.block_size for g in kv_cache_config.kv_cache_groups]
+    alignment = max(block_sizes)
+    assert all(alignment % size == 0 for size in block_sizes)
+    init_none_hash(sha256)
+    return SimpleNamespace(
+        kv=KVCacheManager(
+            kv_cache_config,
+            max_model_len=4096,
+            enable_caching=True,
+            hash_block_size=min(block_sizes),
+            scheduler_block_size=alignment,
+        ),
+        conv_group=conv_group,
+        window=conv_state.sliding_window,
+        alignment=alignment,
+        hash_block_size=min(block_sizes),
+    )
+
+
+def make_request(manager, request_id, token_ids):
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=token_ids,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(manager.hash_block_size, sha256),
+    )
+
+
+def prefill(manager, request):
+    """Prefill a request in CHUNK-token steps after its prefix hit."""
+    kv_cache_manager = manager.kv
+    computed, num_hit, request.shared_prefix_boundary = (
+        kv_cache_manager.get_computed_blocks(request)
+    )
+    num_new = min(CHUNK, request.num_tokens - num_hit)
+    assert kv_cache_manager.allocate_slots(request, num_new, num_hit, computed)
+    request.num_computed_tokens = num_hit + num_new
+    while request.num_computed_tokens < request.num_tokens:
+        num_new = min(CHUNK, request.num_tokens - request.num_computed_tokens)
+        assert kv_cache_manager.allocate_slots(request, num_new)
+        request.num_computed_tokens += num_new
+    kv_cache_manager.free(request)
+
+
+def assert_hit_reads_cached_conv_state(manager, request):
+    """The hit's conv blocks for the `window - 1` positions before it are real
+    (non-null) blocks. Returns the hit length."""
+    computed, hit, _ = manager.kv.get_computed_blocks(request)
+    conv_block_ids = computed.get_block_ids()[manager.conv_group]
+    block_size = manager.kv.kv_cache_config.kv_cache_groups[
+        manager.conv_group
+    ].block_size
+    assert len(conv_block_ids) == hit // block_size
+    read = range(max(0, hit - manager.window + 1), hit)
+    null_block_id = manager.kv.block_pool.null_block.block_id
+    null_reads = [p for p in read if conv_block_ids[p // block_size] == null_block_id]
+    assert not null_reads, (
+        f"a hit at {hit} maps conv-state positions {null_reads} to the null block"
+    )
+    return hit
+
+
+def test_follow_up_hit_reads_cached_conv_state(manager):
+    """A chat follow-up (the earlier prompt plus new tokens) hits at the last
+    aligned position below the earlier prompt's end, with its conv state."""
+    prompt = list(range(PROMPT))
+    prefill(manager, make_request(manager, "0", prompt))
+
+    follow_up = make_request(manager, "1", prompt + list(range(5000, 5100)))
+    hit = assert_hit_reads_cached_conv_state(manager, follow_up)
+    assert hit == PROMPT // manager.alignment * manager.alignment
+
+
+@pytest.mark.parametrize("num_shared", [300, 700, 900])
+def test_mid_prompt_hit_reads_cached_conv_state(manager, num_shared):
+    """A request sharing only part of an earlier prompt must not hit at an
+    aligned position whose conv state was never backed (inside a chunk, below
+    its tail)."""
+    prompt = list(range(PROMPT))
+    prefill(manager, make_request(manager, "0", prompt))
+
+    request = make_request(manager, "1", prompt[:num_shared] + list(range(5000, 5100)))
+    hit = assert_hit_reads_cached_conv_state(manager, request)
+    assert hit <= num_shared
