@@ -66,7 +66,6 @@ _SWITCH_POINTS: dict[str, int] = {
     "EARLY_TRIGGER_MAX": 384,
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736}[NUM_RANKS],
     "TC_MAX": _TC_MAX,
-    "TC_OWN_MAX": 128,
     "RED_SPLIT_MAX": 512,
     "FEW_CTAS_MAX": 16,
     "LAMPORT_MAX": 512,
@@ -81,10 +80,11 @@ _TC_OWN_HINTS = (8, 16, 32, 64, 128)
 TINY_SORT_RECV_TOKENS = 256
 _NO_TINY_SORT = (
     "qwen4_mega_moe: up to Q4MOE_TINY_SORT tokens per rank (256 received) "
-    "DispatchSort does not sort and TcGemm builds its own expert tables; with "
-    "TcGemm off there (Q4MOE_TC_MAX or Q4MOE_TC_OWN_MAX below it) these sizes "
-    "need a one-CTA sort, which is not implemented. Set Q4MOE_TINY_SORT=0 to "
-    "sort them with all DispatchSort CTAs instead."
+    "DispatchSort does not sort and TcGemm builds its own expert tables, so "
+    "Q4MOE_TINY_SORT must not exceed Q4MOE_TC_MAX nor the "
+    f"{_TC_OWN_HINTS[-1]} tokens TcGemm's own tables are built for; a one-CTA "
+    "sort for these sizes is not implemented. Set Q4MOE_TINY_SORT=0 to sort "
+    "them with all DispatchSort CTAs instead."
 )
 # FC1's first-tile prefetch runs while DispatchSort sorts the received tokens
 # and takes M-tile m as local expert m. Below the first bound the sort is too
@@ -279,11 +279,10 @@ class Qwen4MegaMoEWorkspace:
         # that prefetch overlaps its sort too.
         self.fc1_exact_tiles = 1
         # Up to this many tokens one TcGemm launch replaces FC1 and FC2 (no
-        # direct writes); up to tc_own_max_tokens (where DispatchSort does not
+        # direct writes); up to tiny_sort_tokens (where DispatchSort does not
         # sort) it builds its tables from the received routing.
         self.tc_max_tokens = min(_switch_point("TC_MAX"), TC_BUILD_MAX)
-        self.tc_own_max_tokens = min(_switch_point("TC_OWN_MAX"), _TC_OWN_HINTS[-1])
-        if self.tiny_sort_tokens > min(self.tc_max_tokens, self.tc_own_max_tokens):
+        if self.tiny_sort_tokens > min(self.tc_max_tokens, _TC_OWN_HINTS[-1]):
             raise ValueError(_NO_TINY_SORT)
         self._tc_recv = NUM_RANKS * min(self.cap, TC_BUILD_MAX)
         # With own tables DispatchSort launches TcGemm at its start, and
@@ -636,9 +635,9 @@ class Qwen4MegaMoEWorkspace:
             not tc
             and self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens
         )
-        own = tc and mode_d == 2 and hint <= self.tc_own_max_tokens
-        if mode_d == 2 and not own:
-            raise RuntimeError(_NO_TINY_SORT)
+        # DispatchSort does not sort: TcGemm (tc holds, tiny_sort_tokens <=
+        # tc_max_tokens) builds its own tables
+        own = mode_d == 2
         tc_early = own and bool(self.tc_early)
         disp, comb = self._kernels(
             mode_d,
