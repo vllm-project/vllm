@@ -213,6 +213,13 @@ def _cap_allocator_headroom() -> None:
     reserved = torch.cuda.memory_reserved()
     nontorch = total - free - reserved
     cap = total - nontorch - gib * (1 << 30)
+    allocated = torch.accelerator.memory_allocated()
+    if allocated > cap:
+        raise RuntimeError(
+            f"Allocator headroom cannot be satisfied: {allocated / (1 << 30):.2f} "
+            f"GiB live exceeds the {cap / (1 << 30):.2f} GiB cap for {gib:.1f} "
+            "GiB headroom. The KV budget must include startup and runtime memory."
+        )
     frac = max(0.0, min(1.0, cap / total))
     torch.cuda.set_per_process_memory_fraction(frac)
     logger.info(
@@ -1150,6 +1157,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         capture_decoder = self.cudagraph_manager.needs_capture()
         if not capture_encoder and not capture_decoder:
+            if not profile_only:
+                _cap_allocator_headroom()
             logger.warning(
                 "Skipping encoder and decoder CUDA graph capture. To enable "
                 "encoder capture, ensure `cudagraph_mm_encoder` is enabled; "

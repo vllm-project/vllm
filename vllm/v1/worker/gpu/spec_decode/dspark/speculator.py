@@ -63,6 +63,11 @@ class DSparkSpeculator(DFlashSpeculator):
         self.hidden_states = torch.zeros(
             self.max_num_tokens, draft_hidden, dtype=self.dtype, device=device
         )
+        # A long Kimi prefill can concatenate more than 1 GiB of auxiliary
+        # features. Keep that temporary bounded without shrinking the KV pool
+        # or changing the draft's projection/precision. Decode remains one call.
+        if current_platform.is_rocm():
+            self._aux_combine_chunk_tokens = 4096
 
         self._step_cols = torch.arange(
             self.num_speculative_steps, dtype=torch.int32, device=device

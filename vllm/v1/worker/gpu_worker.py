@@ -548,8 +548,25 @@ class Worker(WorkerBase):
             # take current memory snapshot after external weights are ready
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
             self.requested_memory = request_memory(
-                init_snapshot, self.cache_config, external_weight_memory
+                init_snapshot,
+                self.cache_config,
+                external_weight_memory,
+                memory_headroom_bytes=(
+                    max(0, int(envs.VLLM_ROCM_MEM_HEADROOM_GIB * GiB_bytes))
+                    if current_platform.is_rocm()
+                    and self.cache_config.kv_cache_memory_bytes is None
+                    else 0
+                ),
             )
+            if current_platform.is_rocm() and envs.VLLM_ROCM_MEM_HEADROOM_GIB > 0:
+                logger.info(
+                    "Headroom-aware memory budget: %.2f GiB; initial free %.2f GiB, "
+                    "GMU %.4f, requested headroom %.1f GiB",
+                    self.requested_memory / GiB_bytes,
+                    init_snapshot.free_memory / GiB_bytes,
+                    self.cache_config.gpu_memory_utilization,
+                    envs.VLLM_ROCM_MEM_HEADROOM_GIB,
+                )
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
                 "worker requested memory: %sGiB", format_gib(self.requested_memory)
@@ -623,6 +640,14 @@ class Worker(WorkerBase):
         # for profiling and compilation so Dynamo's global-state guards remain
         # valid when requests arrive.
         set_torch_threads_for_runtime()
+
+        if "vllm.models.kimi_k3.amd.kda" in sys.modules:
+            # Route warmup constructs up to 8192-token scratch inputs even on
+            # decode workers. Do this before persistent KV and graph pools use
+            # the profiled memory budget.
+            from vllm.models.kimi_k3.amd import akr_prefill_warmup
+
+            akr_prefill_warmup.run(self.vllm_config)
 
     def update_config(self, overrides: dict[str, Any]) -> None:
         """Apply config overrides to the worker, its model runner and the
@@ -1105,10 +1130,9 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
 
         if "vllm.models.kimi_k3.amd.kda" in sys.modules:
-            # Kimi-K3.1 on ROCm: compile the amd_kernels prefill routes before serving
             from vllm.models.kimi_k3.amd import akr_prefill_warmup
 
-            akr_prefill_warmup.run(self.vllm_config)
+            akr_prefill_warmup.arm_compile_watch()
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

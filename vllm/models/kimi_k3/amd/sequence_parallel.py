@@ -391,6 +391,30 @@ class _Bf16Replicated:
         return torch.nn.functional.linear(x, self.weight)
 
 
+class _Bf16ReplicatedGateUp(_Bf16Replicated):
+    """Keep gathered [gate_r; up_r] shards contiguous for their TP aliases."""
+
+    def __init__(self, weight: torch.Tensor, shards: int):
+        super().__init__(weight)
+        if shards < 1 or weight.shape[0] % (2 * shards):
+            raise ValueError("gate/up rows must be divisible by twice the TP size")
+        self.shards = shards
+
+    def activate(self, x: torch.Tensor, act_fn) -> torch.Tensor:
+        # Preserve the original GEMM row order as well as SiTU's gate/up order.
+        # Reordering output channels can change BF16 GEMM rounding on ROCm.
+        pairs = self.weight.view(
+            self.shards, 2, self.weight.shape[0] // (2 * self.shards), -1
+        )
+        ordered = pairs.transpose(0, 1).reshape_as(self.weight)
+        return act_fn(torch.nn.functional.linear(x, ordered))
+
+
+def _share_tp_rows(shard: torch.Tensor, full: torch.Tensor, rank: int) -> None:
+    """Preserve the TP tensor and its contiguous rows without a second storage."""
+    shard.data = full.narrow(0, rank * shard.shape[0], shard.shape[0])
+
+
 def prepare_mega_local(moe, tp=None) -> None:
     """Load-time setup of VLLM_ROCM_K31_LATENT_UP_PROJ_DP and
     VLLM_ROCM_K31_SHARED_EXPERT_DP on a MegaMoE
@@ -452,13 +476,17 @@ def prepare_mega_local(moe, tp=None) -> None:
         gu = mlp.gate_up_proj.weight.data
         n = gu.shape[0] // 2
         full = tp.all_gather(gu.contiguous(), dim=0)
-        full = full.view(tp.world_size, 2, n, gu.shape[1]).transpose(0, 1)
         rep = (
             _Mxfp4Replicated
             if envs.VLLM_ROCM_K31_SHARED_EXPERT_MXFP4
             else _Bf16Replicated
         )
-        runner._k3_local_gate_up = rep(full.reshape(-1, gu.shape[1]))
+        if envs.VLLM_ROCM_K31_SHARED_EXPERT_MXFP4:
+            full = full.view(tp.world_size, 2, n, gu.shape[1]).transpose(0, 1)
+            runner._k3_local_gate_up = rep(full.reshape(-1, gu.shape[1]))
+        else:
+            runner._k3_local_gate_up = _Bf16ReplicatedGateUp(full, tp.world_size)
+            _share_tp_rows(mlp.gate_up_proj.weight, full, tp.rank_in_group)
         del full
         # Rank r holds the input columns [r I/TP, (r+1) I/TP), matching act.
         full = tp.all_gather(mlp.down_proj.weight.data.contiguous(), dim=1)
@@ -466,6 +494,7 @@ def prepare_mega_local(moe, tp=None) -> None:
         del full
     # [hidden, latent]: whole latent rows times the full up_proj.
     runner._k3_local_up = tp.all_gather(t.up_proj.weight.data.contiguous(), dim=0)
+    _share_tp_rows(t.up_proj.weight, runner._k3_local_up, tp.rank_in_group)
     logger.info_once(
         "Kimi-K3 MegaMoE SP prefill: routed tail on own rows%s.",
         (
@@ -492,7 +521,12 @@ def _mega_moe_local(
     mlp = moe.shared_experts
     gate_up = getattr(runner, "_k3_local_gate_up", None)
     if gate_up is not None:
-        res = runner._k3_local_down(mlp.act_fn(gate_up(y)))
+        shared = (
+            gate_up.activate(y, mlp.act_fn)
+            if isinstance(gate_up, _Bf16ReplicatedGateUp)
+            else mlp.act_fn(gate_up(y))
+        )
+        res = runner._k3_local_down(shared)
     else:
         # Gathered after MegaMoE, never beside it (see _moe).
         x, ev_x = sp.ag_async(y, "x", _CTAS_OVERLAP)
@@ -744,6 +778,28 @@ def eligible(
     return ok
 
 
+class _AuxHiddenStates:
+    """Keep auxiliary states sharded until attention workspaces are dead."""
+
+    def __init__(self, sp: _SPState, valid_rows: int, embedding: torch.Tensor | None):
+        self.sp = sp
+        self.valid_rows = valid_rows
+        self.embedding = embedding
+        self.shards: list[torch.Tensor] = []
+
+    def append(self, hidden: torch.Tensor, delta: torch.Tensor) -> None:
+        # The residual stream can be mutated by later layers. Keep the sum,
+        # rather than references to either input, in the original BF16 order.
+        self.shards.append(hidden + delta)
+
+    def gather(self) -> list[torch.Tensor]:
+        result = [] if self.embedding is None else [self.embedding]
+        for shard in self.shards:
+            result.append(self.sp.ag(shard)[: self.valid_rows])
+        self.shards.clear()
+        return result
+
+
 def forward(
     model: "KimiLinearModel",
     input_ids: torch.Tensor | None,
@@ -777,7 +833,9 @@ def forward(
     nblocks = cdiv(model.end_layer, model.config.attn_res_block_size)
     residual = h.new_empty(R, nblocks, H)
     prefix_delta = None
-    aux = [hidden] if model.start_layer in model.aux_hidden_state_layers else []
+    aux_hidden_states = _AuxHiddenStates(
+        sp, T, hidden if model.start_layer in model.aux_hidden_state_layers else None
+    )
     for layer_idx, layer in enumerate(
         model.layers[model.start_layer : model.end_layer], start=model.start_layer
     ):
@@ -785,7 +843,7 @@ def forward(
             sp, lin, layer, positions, h, residual, prefix_delta, T, rows
         )
         if (layer_idx + 1) in model.aux_hidden_state_layers:
-            aux.append(sp.ag(h + prefix_delta)[:T])
+            aux_hidden_states.append(h, prefix_delta)
     out = lin._apply_attn_res(
         h,
         residual,
@@ -797,6 +855,7 @@ def forward(
     if lin.akr_final.applied(model):  # compute_logits skips the final norm then
         out = model.norm(out, None)
     out = sp.ag(out)[:T]
+    aux = aux_hidden_states.gather()
     if aux:
         return out, aux
     return out

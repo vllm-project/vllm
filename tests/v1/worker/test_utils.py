@@ -1519,3 +1519,40 @@ def test_request_memory_charges_external_weights():
         request_memory(
             _memory_snapshot(total_gib=100, free_gib=10), cache_config, 70 * GiB_bytes
         )
+
+
+@pytest.mark.parametrize(
+    "total,free,util,external,headroom,expected",
+    [
+        (288, 278, 0.96, 0, 8, 270),
+        (100, 94, 0.9, 0, 8, 86),
+        (100, 100, 0.8, 0, 8, 80),
+        (100, 30, 0.9, 70, 8, 20),
+        (100, 30, 0.98, 70, 8, 22),
+        (100, 94, 0.9, 0, 0, 90),
+    ],
+)
+def test_request_memory_reserves_physical_headroom(
+    total, free, util, external, headroom, expected
+):
+    """Profiled consumption is relative to initial free memory, so an opt-in
+    physical reserve must also exclude memory already occupied at startup."""
+    assert (
+        request_memory(
+            _memory_snapshot(total, free),
+            CacheConfig(gpu_memory_utilization=util),
+            external * GiB_bytes,
+            memory_headroom_bytes=headroom * GiB_bytes,
+        )
+        == expected * GiB_bytes
+    )
+
+
+@pytest.mark.parametrize("headroom", [8, 9])
+def test_request_memory_rejects_exhausted_physical_headroom(headroom):
+    with pytest.raises(ValueError, match="cannot satisfy requested headroom"):
+        request_memory(
+            _memory_snapshot(100, 8),
+            CacheConfig(gpu_memory_utilization=0.05),
+            memory_headroom_bytes=headroom * GiB_bytes,
+        )

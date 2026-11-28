@@ -99,3 +99,146 @@ def test_sp_collectives(world: int) -> None:
     if torch.cuda.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
     mp.spawn(_worker, args=(world, 29511 + world), nprocs=world, join=True)
+
+
+@pytest.mark.parametrize("shards", [2, 8])
+@pytest.mark.parametrize("rows", [1, 48, 256, 2304])
+def test_replicated_gate_up_reuses_shards(shards: int, rows: int) -> None:
+    """Storage sharing must preserve both local TP rows and full SiTU output."""
+    from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.activation import SituAndMul
+    from vllm.models.kimi_k3.amd.sequence_parallel import (
+        _Bf16ReplicatedGateUp,
+        _share_tp_rows,
+    )
+
+    torch.manual_seed(42)
+    local_rows, hidden = 768, 7168
+    pieces = [
+        torch.nn.Parameter(
+            torch.randn(2 * local_rows, hidden, device="cuda", dtype=torch.bfloat16),
+            requires_grad=False,
+        )
+        for _ in range(shards)
+    ]
+    saved = [p.detach().clone() for p in pieces]
+    gathered = torch.cat([p.detach() for p in pieces], dim=0)
+    reference_weight = (
+        gathered.view(shards, 2, local_rows, hidden).transpose(0, 1).reshape(-1, hidden)
+    )
+    replicated = _Bf16ReplicatedGateUp(gathered, shards)
+    for rank, piece in enumerate(pieces):
+        _share_tp_rows(piece, gathered, rank)
+        assert piece.is_contiguous()
+        assert piece.untyped_storage().data_ptr() == gathered.data_ptr()
+        assert torch.equal(piece, saved[rank])
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    config = VllmConfig(
+        compilation_config=CompilationConfig(custom_ops=["+situ_and_mul"])
+    )
+    with set_current_vllm_config(config):
+        act = SituAndMul(beta=4.0, linear_beta=25.0)
+        expected = act(torch.nn.functional.linear(x, reference_weight))
+        actual = replicated.activate(x, act)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_replicated_up_reuses_rows() -> None:
+    """The fallback TP GEMM keeps its contiguous original weights as a view."""
+    from vllm.models.kimi_k3.amd.sequence_parallel import _share_tp_rows
+
+    full = torch.randn(7168, 3584, device="cuda", dtype=torch.bfloat16)
+    shard = torch.nn.Parameter(full[3 * 896 : 4 * 896].clone(), requires_grad=False)
+    x = torch.randn(48, 3584, device="cuda", dtype=torch.bfloat16)
+    expected = torch.nn.functional.linear(x, shard)
+    _share_tp_rows(shard, full, 3)
+    assert shard.is_contiguous()
+    assert shard.untyped_storage().data_ptr() == full.data_ptr()
+    torch.testing.assert_close(
+        torch.nn.functional.linear(x, shard), expected, rtol=0, atol=0
+    )
+
+
+def _aux_worker(rank: int, world: int, port: int) -> None:
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.models.kimi_k3.amd.sequence_parallel import (
+        _AuxHiddenStates,
+        _SPState,
+    )
+
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(world, rank, f"tcp://127.0.0.1:{port}", rank)
+        initialize_model_parallel(tensor_model_parallel_size=world)
+        sp = _SPState(18432)
+        for valid in (1000, 18424):
+            rows = (valid + 127) // 128 * 128
+            shape = (rows // world, 7168)
+            gen = torch.Generator(device=device).manual_seed(42 + rank)
+            initial = torch.randn(
+                shape, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            delta = torch.randn(
+                shape, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            # Warm both real symmetric buffers before measuring retained live.
+            for name in ("p", "x"):
+                warm = sp.ag(initial, name)
+                del warm
+            for include_embedding in (False, True):
+                embedding = sp.ag(initial)[:valid] if include_embedding else None
+                expected = [] if embedding is None else [embedding.cpu()]
+                hidden, change = initial.clone(), delta.clone()
+                for _ in range(5):
+                    # The exact eager schedule being replaced, with the same
+                    # BF16 addition, gather and truncation; keep references on CPU.
+                    expected.append(sp.ag(hidden + change)[:valid].cpu())
+                    hidden.add_(1)
+                    change.mul_(0.5)
+                expected_output = sp.ag(hidden).cpu()
+                del hidden, change
+                hidden, change = initial.clone(), delta.clone()
+                aux = _AuxHiddenStates(sp, valid, embedding)
+                before = torch.cuda.memory_allocated()
+                for _ in range(5):
+                    aux.append(hidden, change)
+                    hidden.add_(1)
+                    change.mul_(0.5)
+                retained = torch.cuda.memory_allocated() - before
+                assert retained == 5 * initial.numel() * initial.element_size()
+                # The final output gather now precedes the auxiliary gathers;
+                # this must not overwrite their own-row inputs or reorder rows.
+                output = sp.ag(hidden)
+                torch.testing.assert_close(
+                    output.cpu(), expected_output, rtol=0, atol=0
+                )
+                actual = aux.gather()
+                assert len(actual) == len(expected)
+                for got, want in zip(actual, expected):
+                    torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+                if embedding is not None:
+                    assert actual[0] is embedding
+                del got, want, actual, expected, output, aux, hidden, change, embedding
+                del expected_output
+            del initial, delta
+        assert _AuxHiddenStates(sp, 1000, None).gather() == []
+        torch.cuda.synchronize()
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("world", [2, 8])
+def test_aux_hidden_states_stay_sharded_until_gather(world: int) -> None:
+    """Five auxiliary states must retain only own rows and match eager outputs."""
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
+    mp.spawn(_aux_worker, args=(world, 29551 + world), nprocs=world, join=True)

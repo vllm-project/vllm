@@ -107,3 +107,49 @@ same DI build with `VLLM_KIMI_AKR=0`. Include RecoverSSM and replicated-Q cases
 when those features are enabled. Multi-rank scripts under `tests/models/kimi_k3/akr`
 and `tests/kimi_dsams/run_dsa_akr.py` require separate 8-GPU execution; skipped
 tests without the package do not count as GPU validation.
+
+## ROCm memory headroom
+
+With `VLLM_ROCM_MEM_HEADROOM_GIB` enabled, automatic KV sizing limits the
+process's growth budget to the smaller of the GMU quota and initial free memory
+minus the requested headroom. The initial snapshot is taken after communication
+and BLAS initialization; profiling measures subsequent consumption relative to
+that snapshot. GMU is an upper bound, so the physical headroom constraint can
+reduce the automatically selected KV capacity without an explicit KV override.
+
+An explicit KV budget retains manual control. The final allocator cap rejects
+startup if live torch allocations already exceed its allowance. Initialization
+profiling skips attention, so a high-GMU recipe also needs validation of its
+history-dependent attention workspaces and ragged long-context batches.
+
+Kimi amd_kernels prefill variants are warmed before persistent KV allocation and
+graph capture: their compilation inputs can exceed the serving batch size.
+Runtime compilation monitoring starts after the remaining startup work.
+
+## MegaMoE main and large-input capacity
+
+For `--moe-backend aiter_mega_moe`, `VLLM_ROCM_K31_MEGA_MOE_MTPR`
+retains the full per-rank input capacity. Set
+`VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR` to a smaller power of two to size the
+main-path workspace independently, while retaining the full capacity for
+the large-input path. Zero keeps the existing shared capacity.
+
+For example, TP8 with `max-num-batched-tokens=18432` requires 2304 rows per
+rank: a full capacity of 4096 can be paired with a main capacity of 1024.
+This requires an AITER build supporting `large_m_max_tok_per_rank` and an
+eligible large-M path. Main capacity must cover graph captures and calls
+below the large-input threshold. Unsupported combinations fail rather than
+passing an oversized batch to the main workspace. This configuration does
+not change expert placement or numerical precision; measure memory and
+performance on the actual workload before adopting it.
+## DSpark auxiliary projection memory
+
+On ROCm, DSpark processes auxiliary hidden-state concatenation and projection
+in chunks of at most 4096 tokens. This bounds the temporary concatenation for
+long prefill batches; it does not shrink the KV pool or change projection dtype.
+The existing FULL-graph prefix staging retains its fixed addresses. Other
+DFlash users retain the unchunked path unless they opt into chunking.
+
+Smaller projection GEMMs can have different rounding and launch overhead.
+Validate model accuracy and prefill performance for the deployed shapes;
+short decode batches remain a single projection call.
