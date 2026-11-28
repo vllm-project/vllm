@@ -180,11 +180,23 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 os.environ["RUNAI_STREAMER_S3_ENDPOINT"] = aws_endpoint_url
 
     def _prepare_weights(
-        self, model_name_or_path: str, revision: str | None
+        self,
+        model_name_or_path: str,
+        revision: str | None,
+        allow_patterns_overrides: list[str] | None = None,
     ) -> list[str]:
         """Prepare weights for the model.
 
         If the model is not local, it will be downloaded."""
+        if allow_patterns_overrides is not None:
+            nested = [p for p in allow_patterns_overrides if "/" in p]
+            if nested:
+                # list_safetensors does not recurse, so these could never match.
+                raise ValueError(
+                    "The RunAI streamer loader reads only the top level of a "
+                    f"model folder; allow_patterns_overrides {nested} name a "
+                    "subdirectory"
+                )
         is_object_storage_path = is_runai_obj_uri(model_name_or_path)
         is_local = os.path.isdir(model_name_or_path)
         safetensors_pattern = "*.safetensors"
@@ -201,12 +213,26 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             else download_weights_from_hf(
                 model_name_or_path,
                 self.load_config.download_dir,
-                [safetensors_pattern],
+                allow_patterns_overrides or [safetensors_pattern],
                 revision,
                 ignore_patterns=self.load_config.ignore_patterns,
             )
         )
         hf_weights_files = list_safetensors(path=hf_folder)
+        if allow_patterns_overrides is not None:
+            hf_weights_files = [
+                path
+                for path in hf_weights_files
+                if any(
+                    fnmatch.fnmatch(posixpath.basename(path), pattern)
+                    for pattern in allow_patterns_overrides
+                )
+            ]
+            if not hf_weights_files:
+                raise RuntimeError(
+                    f"No safetensors file in `{model_name_or_path}` matches the "
+                    f"model's allow_patterns_overrides {allow_patterns_overrides}"
+                )
 
         if not is_local and not is_object_storage_path:
             download_safetensors_index_file_from_hf(
@@ -231,21 +257,9 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         allow_patterns_overrides: list[str] | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
-        hf_weights_files = self._prepare_weights(model_or_path, revision)
-        if allow_patterns_overrides is not None:
-            hf_weights_files = [
-                path
-                for path in hf_weights_files
-                if any(
-                    fnmatch.fnmatch(posixpath.basename(path), pattern)
-                    for pattern in allow_patterns_overrides
-                )
-            ]
-            if not hf_weights_files:
-                raise RuntimeError(
-                    f"No safetensors file in `{model_or_path}` matches the "
-                    f"model's allow_patterns_overrides {allow_patterns_overrides}"
-                )
+        hf_weights_files = self._prepare_weights(
+            model_or_path, revision, allow_patterns_overrides
+        )
         selected_files = hf_weights_files
         # Other pipeline stages do not load a model built as a single stage, so
         # collectives that include their ranks would hang.
