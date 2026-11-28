@@ -55,7 +55,6 @@ SF_ATOM = 512
 SFA_BYTES = CHUNKS * SF_ATOM
 B_OFF = A_BYTES + SFA_BYTES
 STAGE_TX = A_BYTES + SFA_BYTES
-NSTAGES = 3
 FC1_N = 2 * INTER
 FC1_JOBS = FC1_N // ROWS
 FC1_STAGES = HIDDEN // KC
@@ -85,16 +84,15 @@ _F_CLAIM = 80
 FLAG_WORDS = 128
 QUEUE = 32
 # misc words: TMEM address, the call's tag, virtual experts, the CTA's first
-# claimed job number, the staged FC2 stage per ring slot, jobs in the queue,
-# the call's first job number
+# claimed job number, jobs in the queue, the call's first job number, then
+# the staged FC2 stage per ring slot
 _M_TMEM = 0
 _M_TAG = 1
 _M_NV = 2
 _M_FIRST = 3
-_M_STAGED = 4
-_M_QLEN = 8
-_M_CBASE = 9
-MISC_WORDS = 10
+_M_QLEN = 4
+_M_CBASE = 5
+_M_STAGED = 6
 
 _EPI_BAR = 2
 _SMEM = cute.AddressSpace.smem
@@ -117,7 +115,9 @@ def job_flag_words(max_recv: int, nb: int = 8) -> int:
 class _Layout:
     """Smem byte offsets for up to `max_recv` received rows, `nb` tokens
     per virtual expert; with `own_hint` the tables are built from the
-    received routing of up to that many tokens per source."""
+    received routing of up to that many tokens per source. The weight ring
+    has as many stages (`nstages`) as fit in smem and their scales in
+    TMEM."""
 
     def __init__(self, max_recv: int, nb: int, own_hint: int):
         assert nb % 8 == 0 and nb <= 32
@@ -141,15 +141,32 @@ class _Layout:
         self.stage = _align(
             self.sfb_off + (CHUNKS - 1) * self.sfb_pitch + SF_ATOM, 1024
         )
-        ring = NSTAGES * self.stage
+        # FC1: gate exchange; FC2: per-warp bf16 transpose; two, by job parity
+        self.gsz = max(64 * nb * 4, nb * ROWS * 2)
+        self.own_hint = own_hint
+        self.acc_col = 0
+        # scales of ring slot ``i`` at ``sfa_col + i * SF_COLS`` (SFA, then
+        # SFB): a slot's copies must not wait for the previous stage's UMMAs
+        self.sfa_col = NACC * nb
+        cap = umma.smem_capacity()
+        n = 2
+        while (
+            self.sfa_col + (n + 1) * SF_COLS <= umma.TMEM_COLS
+            and self._place(n + 1) <= cap
+        ):
+            n += 1
+        self.nstages = n
+        assert self._place(n) <= cap, self.smem
         # own tables: the experts' row masks live in the ring while the
         # tables are built
         self.mask = 0
         if own_hint:
-            assert LOCAL_EXPERTS * self.mw * 4 <= ring
-        # FC1: gate exchange; FC2: per-warp bf16 transpose; two, by job parity
-        self.gsz = max(64 * nb * 4, nb * ROWS * 2)
-        self.gbuf = ring
+            assert LOCAL_EXPERTS * self.mw * 4 <= n * self.stage
+
+    def _place(self, nstages: int) -> int:
+        """The offsets past a ring of `nstages` stages; returns the smem
+        size."""
+        self.gbuf = nstages * self.stage
         self.alpha = self.gbuf + 2 * self.gsz
         # per virtual expert: expert | first list position << 9 | tokens << 25
         self.vinfo = self.alpha + 2 * LOCAL_EXPERTS * 4
@@ -158,18 +175,14 @@ class _Layout:
         # pairs (row * SLOTS + slot, rows enumerated as source * own_hint +
         # token) by expert, then row
         self.pbase = self.wsum + WARPS * 4
-        self.list = self.pbase + (LOCAL_EXPERTS * 4 if own_hint else 0)
+        self.list = self.pbase + (LOCAL_EXPERTS * 4 if self.own_hint else 0)
         self.queue = _align(self.list + self.pairs * 2, 16)
         self.bar = _align(self.queue + QUEUE * 4, 8)
-        self.nbar = 2 * NSTAGES + 2 * NACC
+        self.nbar = 2 * nstages + 2 * NACC
         self.misc = self.bar + self.nbar * 8
-        self.smem = self.misc + MISC_WORDS * 4
-        self.acc_col = 0
-        # scales of ring slot ``i`` at ``sfa_col + i * SF_COLS`` (SFA, then
-        # SFB): a slot's copies must not wait for the previous stage's UMMAs
-        self.sfa_col = NACC * nb
-        assert self.sfa_col + NSTAGES * SF_COLS <= umma.TMEM_COLS
-        assert self.smem <= umma.smem_capacity(), self.smem
+        self.misc_words = _M_STAGED + nstages
+        self.smem = self.misc + self.misc_words * 4
+        return self.smem
 
 
 def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int) -> str:
@@ -363,7 +376,7 @@ class TcGemm:
         )
 
     def _misc(self, base):
-        return _smem(base + self.L.misc, MISC_WORDS)
+        return _smem(base + self.L.misc, self.L.misc_words)
 
     @cute.jit
     def _claim(self, flags):
@@ -438,16 +451,15 @@ class TcGemm:
         base = smem.toint()
         misc = self._misc(base)
 
+        ns = L.nstages
         if tidx == 0:
-            for i in cutlass.range_constexpr(NSTAGES):
+            for i in cutlass.range_constexpr(ns):
                 cute.arch.mbarrier_init(self._bar(base, i), 2)
-                cute.arch.mbarrier_init(self._bar(base, NSTAGES + i), 1)
+                cute.arch.mbarrier_init(self._bar(base, ns + i), 1)
             for a in cutlass.range_constexpr(NACC):
-                cute.arch.mbarrier_init(self._bar(base, 2 * NSTAGES + a), 1)
-                cute.arch.mbarrier_init(
-                    self._bar(base, 2 * NSTAGES + NACC + a), EPI_WARPS
-                )
-            for i in cutlass.range_constexpr(NSTAGES):
+                cute.arch.mbarrier_init(self._bar(base, 2 * ns + a), 1)
+                cute.arch.mbarrier_init(self._bar(base, 2 * ns + NACC + a), EPI_WARPS)
+            for i in cutlass.range_constexpr(ns):
                 misc[_M_STAGED + i] = Int32(0)
             misc[_M_QLEN] = Int32(0)
             cute.arch.mbarrier_init_fence()
@@ -692,13 +704,14 @@ class TcGemm:
 
     @cute.jit
     def _issue(self, s, tmap, row0, z, sfsrc, base):
-        """Producer warp: weights of stage `s` into ring slot `s % NSTAGES`:
+        """Producer warp: weights of stage `s` into ring slot `s % nstages`:
         128 rows from `row0` and 64 B K chunks `z..` of `tmap`, then the
         stage's 10 scale atoms from `sfsrc`."""
         lane = cute.arch.lane_idx()
-        slot = s % NSTAGES
-        if s >= NSTAGES:
-            self._wait(self._bar(base, NSTAGES + slot), ((s // NSTAGES) + 1) & 1)
+        ns = self.L.nstages
+        slot = s % ns
+        if s >= ns:
+            self._wait(self._bar(base, ns + slot), ((s // ns) + 1) & 1)
         if lane == 0:
             full = self._bar(base, slot)
             dst = base + slot * self.L.stage
@@ -779,8 +792,9 @@ class TcGemm:
         """MMA warp: the 10 K-64 UMMAs of stage `s` into accumulator `a`
         (`acc0`: the first one accumulates too), then frees the slot and,
         for the job's `last` stage, signals the accumulator."""
-        slot = s % NSTAGES
-        self._wait(self._bar(base, slot), (s // NSTAGES) & 1)
+        ns = self.L.nstages
+        slot = s % ns
+        self._wait(self._bar(base, slot), (s // ns) & 1)
         _fence_after()
         sfa = taddr + self.L.sfa_col + slot * SF_COLS
         _issue_stage(
@@ -790,8 +804,8 @@ class TcGemm:
             sfa + 4 * CHUNKS,
             acc0,
             idesc,
-            self._bar(base, NSTAGES + slot).toint(),
-            self._bar(base, 2 * NSTAGES + a).toint() * last,
+            self._bar(base, ns + slot).toint(),
+            self._bar(base, 2 * ns + a).toint() * last,
             text=self.text,
         )
 
@@ -801,6 +815,7 @@ class TcGemm:
         (`NACC` of them, `nb` columns each), an FC2 job each stage into
         its own; N is the virtual expert's token count rounded up to 8."""
         taddr = self._misc(base)[_M_TMEM]
+        ns = self.L.nstages
         total = nu * (FC1_JOBS + FC2_JOBS)
         idesc0 = Int32(umma.instr_desc_nvf4(8) & ~(63 << 17))
         s = Int32(0)
@@ -817,7 +832,7 @@ class TcGemm:
                 a = ka % NACC
                 if ka >= NACC:
                     self._wait(
-                        self._bar(base, 2 * NSTAGES + NACC + a),
+                        self._bar(base, 2 * ns + NACC + a),
                         ((ka // NACC) + 1) & 1,
                     )
                 q = Int32(0)
@@ -841,7 +856,7 @@ class TcGemm:
                     a = ka % NACC
                     if ka >= NACC:
                         self._wait(
-                            self._bar(base, 2 * NSTAGES + NACC + a),
+                            self._bar(base, 2 * ns + NACC + a),
                             ((ka // NACC) + 1) & 1,
                         )
                     self._mma_stage(s, a, Int32(0), Int32(1), idesc, taddr, base)
@@ -852,7 +867,7 @@ class TcGemm:
     @cute.jit
     def _publish(self, s, base, fc2: bool):
         """Staging warp: stage `s`'s B operand is in place."""
-        slot = s % NSTAGES
+        slot = s % self.L.nstages
         cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_warp()
         if cute.arch.lane_idx() == 0:
@@ -874,6 +889,7 @@ class TcGemm:
         warp = cute.arch.thread_idx()[0] // 32
         lane = cute.arch.lane_idx()
         kw = warp - STG_WARP
+        ns = self.L.nstages
         tag = self._misc(base)[_M_TAG]
         total = nu * (FC1_JOBS + FC2_JOBS)
         s = Int32(0)
@@ -894,12 +910,9 @@ class TcGemm:
                         local + sl.x + row * X_BYTES + q * SLICE,
                         local + sl.sf + row * SF_BYTES + q * SLICE_SF,
                     )
-                    if sq >= NSTAGES:
-                        self._wait(
-                            self._bar(base, NSTAGES + sq % NSTAGES),
-                            ((sq // NSTAGES) + 1) & 1,
-                        )
-                    self._store_b(b, lane, cnt, base + (sq % NSTAGES) * self.L.stage)
+                    if sq >= ns:
+                        self._wait(self._bar(base, ns + sq % ns), ((sq // ns) + 1) & 1)
+                    self._store_b(b, lane, cnt, base + (sq % ns) * self.L.stage)
                     self._publish(sq, base, False)
                     q += 2
                 s += FC1_STAGES
@@ -944,6 +957,7 @@ class TcGemm:
         """Staging warp: FC2 job `g`'s intermediates into stages `s ..`
         (one per 128-row w2 block of the job, the same B operand)."""
         lane = cute.arch.lane_idx()
+        ns = self.L.nstages
         v = g // FC2_JOBS
         _, start, cnt = self._info(base, v)
         fl = _gptr(wfl + (v * JOB_FLAGS + lane % JOB_FLAGS) * 4)
@@ -956,12 +970,10 @@ class TcGemm:
         b = self._load_b(rq + Int64(pos) * I_ROW, rs + Int64(pos) * IS_ROW)
         for h in cutlass.range_constexpr(FP):
             sh = s + h
-            if sh >= NSTAGES:
-                self._wait(
-                    self._bar(base, NSTAGES + sh % NSTAGES), ((sh // NSTAGES) + 1) & 1
-                )
+            if sh >= ns:
+                self._wait(self._bar(base, ns + sh % ns), ((sh // ns) + 1) & 1)
         for h in cutlass.range_constexpr(FP):
-            self._store_b(b, lane, cnt, base + ((s + h) % NSTAGES) * self.L.stage)
+            self._store_b(b, lane, cnt, base + ((s + h) % ns) * self.L.stage)
         for h in cutlass.range_constexpr(FP):
             self._publish(s + h, base, True)
         if lane == 0:  # noqa: SIM102
@@ -1039,7 +1051,7 @@ class TcGemm:
                 cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
                 for h in cutlass.range_constexpr(FP):
                     ta = self._acc_wait(base, tl, ka)
-                    staged = misc.iterator + (_M_STAGED + s % NSTAGES)
+                    staged = misc.iterator + (_M_STAGED + s % L.nstages)
                     while (
                         cute.arch.load(staged, Int32, sem="acquire", scope="cta")
                         < s + 1
@@ -1067,7 +1079,7 @@ class TcGemm:
         """Epilogue warps: TMEM address of accumulator use `ka` once it is
         full."""
         a = ka % NACC
-        self._wait(self._bar(base, 2 * NSTAGES + a), (ka // NACC) & 1)
+        self._wait(self._bar(base, 2 * self.L.nstages + a), (ka // NACC) & 1)
         _fence_after()
         return tl + a * self.nb
 
@@ -1077,7 +1089,9 @@ class TcGemm:
         _fence_before()
         cute.arch.sync_warp()
         if cute.arch.lane_idx() == 0:
-            cute.arch.mbarrier_arrive(self._bar(base, 2 * NSTAGES + NACC + ka % NACC))
+            cute.arch.mbarrier_arrive(
+                self._bar(base, 2 * self.L.nstages + NACC + ka % NACC)
+            )
 
     @cute.jit
     def _fc1_out(self, v, g, gbuf, start, cnt, jb, a1, gs2, rq, rs):
