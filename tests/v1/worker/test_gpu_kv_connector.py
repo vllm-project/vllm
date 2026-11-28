@@ -464,6 +464,100 @@ def test_consecutive_sync_load_failures_stay_with_their_steps(
     assert not (outputs[0].finished_recving or outputs[1].finished_recving)
 
 
+def _backend(connector: ActiveKVConnector) -> Mock:
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    return backend
+
+
+def _input_batch() -> SimpleNamespace:
+    return SimpleNamespace(idx_mapping=torch.tensor([0]), req_ids=["r"], num_tokens=1)
+
+
+@pytest.mark.parametrize("capable", [False, True])
+@pytest.mark.parametrize("has_sync_kv_loads", [False, True])
+def test_sync_loads_start_before_state_prep(
+    monkeypatch: pytest.MonkeyPatch,
+    capable: bool,
+    has_sync_kv_loads: bool,
+):
+    """A capable connector's sync loads start before the runner prepares state
+    (e.g. the Mamba prefix-cache pre-copy, which reads loaded blocks), and
+    pre_forward then does not bind or start them again."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    _backend(connector).starts_sync_loads_before_state_prep = capable
+    output = _scheduler_output(has_sync_kv_loads)
+    early = capable and has_sync_kv_loads
+
+    # The runner drains preemptions first, then starts sync loads.
+    connector.handle_preemptions(output)
+    connector.start_sync_loads(output, _input_batch())
+    assert events == (["handle", "bind", "start"] if early else ["handle"])
+
+    connector.pre_forward(output, _input_batch(), attn_metadata={})
+    if early:
+        assert events == ["handle", "bind", "start"]
+    else:
+        assert events == (
+            ["handle", "bind", "start"] if has_sync_kv_loads else ["handle", "bind"]
+        )
+
+    connector.post_forward(set())
+    # Loads start exactly once per step, sync or async.
+    assert events.count("start") == 1
+    if early:
+        # Started without attention metadata, which does not exist yet.
+        kwargs = _backend(connector).start_load_kv.call_args.kwargs
+        assert "attn_metadata" not in kwargs
+        assert kwargs["scheduler_output"] is output
+
+
+def test_early_sync_load_start_applies_to_its_step_only(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """If a step fails after its early start, the next step's pre_forward still
+    binds and starts that step's loads."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    _backend(connector).starts_sync_loads_before_state_prep = True
+
+    first = _scheduler_output(True)
+    connector.handle_preemptions(first)
+    connector.start_sync_loads(first, _input_batch())
+    events.clear()
+    second = _scheduler_output(True)
+    connector.handle_preemptions(second)
+    connector.pre_forward(second, _input_batch(), attn_metadata={})
+    assert events == ["handle", "bind", "start"]
+
+
+def test_multi_connector_starts_sync_loads_early_only_if_all_children_do():
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
+    def multi(*flags: bool) -> MultiConnector:
+        connector = MultiConnector.__new__(MultiConnector)
+        connector._connectors = [
+            Mock(starts_sync_loads_before_state_prep=f) for f in flags
+        ]
+        return connector
+
+    assert multi(True, True).starts_sync_loads_before_state_prep
+    assert not multi(True, False).starts_sync_loads_before_state_prep
+    assert not multi().starts_sync_loads_before_state_prep
+
+
+def test_offloading_connector_starts_sync_loads_early():
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
+    connector = OffloadingConnector.__new__(OffloadingConnector)
+    assert connector.starts_sync_loads_before_state_prep
+
+
 def test_connector_reads_old_kv_before_block_reuse(
     vllm_runner, monkeypatch: pytest.MonkeyPatch, tmp_path
 ):
