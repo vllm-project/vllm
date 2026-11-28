@@ -21,6 +21,7 @@ from vllm.v1.engine.core import (
     EngineCoreProc,
     EngineShutdownState,
 )
+from vllm.v1.engine.core_client import AsyncMPClient
 from vllm.v1.engine.exceptions import EngineSleepingError, EngineUnhealthyError
 
 OK = EngineHealthState.OK
@@ -229,6 +230,9 @@ def make_async_engine(*rank_results) -> AsyncLLM:
         pytest.param([BUSY, (BUSY, 61.0)], "stalled", [1], id="one-dp-rank-stalled"),
         pytest.param([BUSY, None], "probe_timeout", [1], id="one-dp-rank-hung"),
         pytest.param(
+            [(BUSY, 61.0), None], "stalled", [0], id="stalled-before-probe-timeout"
+        ),
+        pytest.param(
             [OK, RuntimeError("CUDA error")], "probe_failed", [1], id="probe-failed"
         ),
     ],
@@ -279,3 +283,15 @@ async def test_stall_timeout_is_per_caller():
     await engine.check_health_generate(0.05, stall_timeout_s=0)
     with pytest.raises(EngineUnhealthyError, match="no progress"):
         await engine.check_health_generate(0.05, stall_timeout_s=60)
+
+
+@pytest.mark.asyncio
+async def test_async_client_decodes_health_reply():
+    """The utility reply arrives as a msgpack list, not a tuple of the enum."""
+    client = object.__new__(AsyncMPClient)
+    client._call_utility_async = AsyncMock(return_value=["busy", 61.5])
+
+    assert await client.check_health_generate_async(1) == (BUSY, 61.5)
+    client._call_utility_async.assert_awaited_once_with(
+        "check_health_generate", engine=b"\x01\x00"
+    )
