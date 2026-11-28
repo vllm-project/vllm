@@ -26,6 +26,7 @@ from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
 
+from .activation_monitor import ActivationMonitorConfig
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
 from .cache import CacheConfig
@@ -529,6 +530,8 @@ class VllmConfig:
     """The configurations for custom encoder cache manager."""
     reasoning_config: ReasoningConfig | None = None
     """The configurations for reasoning model."""
+    activation_monitor_config: ActivationMonitorConfig | None = None
+    """Probe that scores the residual stream of every sampled token."""
     # some opaque config, only used to provide additional information
     # for the hash computation, mainly used for testing, debugging or out of
     # tree config registration.
@@ -609,6 +612,7 @@ class VllmConfig:
             "kv_transfer": get_factors(self.kv_transfer_config),
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
+            "activation_monitor": get_factors(self.activation_monitor_config),
         }
         if include_version:
             from vllm import __version__
@@ -2555,6 +2559,44 @@ class VllmConfig:
         # Log the custom passes that are enabled
         self.compilation_config.pass_config.log_enabled_passes()
         self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
+
+        if self.activation_monitor_config is not None:
+            if not current_platform.is_cuda_alike():
+                # Only the GPU model runner feeds aux hidden states to the probe.
+                raise NotImplementedError(
+                    "Activation monitors are only supported on CUDA and ROCm"
+                )
+            if (
+                self.kv_transfer_config is not None
+                and self.cache_config.kv_offloading_size is None
+            ):
+                # A prefill instance samples the first token, so the decode
+                # instance would have no score row for it. Local KV offloading
+                # (--kv-offloading-size) samples every token here and is fine.
+                raise NotImplementedError(
+                    "Activation monitors do not support KV transfer "
+                    "(disaggregated prefill) yet"
+                )
+            if self.cache_config.kv_sharing_fast_prefill:
+                # The fast-prefill forward returns no aux hidden states.
+                raise NotImplementedError(
+                    "Activation monitors do not support --kv-sharing-fast-prefill"
+                )
+            model_config = self.model_config
+            speculative_config = self.speculative_config
+            # Draft-model speculators rebuild this config around the draft
+            # model, but the probe still reads the target.
+            if (
+                speculative_config is not None
+                and model_config is speculative_config.draft_model_config
+            ):
+                model_config = speculative_config.target_model_config
+            if model_config is not None:
+                self.activation_monitor_config.verify_with_model_config(model_config)
+            if speculative_config is not None:
+                self.activation_monitor_config.verify_with_speculative_config(
+                    speculative_config
+                )
 
     def _set_max_num_scheduled_tokens(self):
         """In most cases, the scheduler may schedule a batch with as many tokens as the

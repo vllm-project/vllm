@@ -17,6 +17,7 @@ from vllm.transformers_utils import repo_utils
 
 if TYPE_CHECKING:
     from vllm.config.model import ModelConfig
+    from vllm.config.speculative import SpeculativeConfig
 
 FINAL_RESIDUAL_TAP = "model.final_residual"
 _LAYER_TAP = re.compile(r"layer\.(\d+)\.input")
@@ -290,6 +291,19 @@ class ActivationMonitorConfig:
             raise ValueError(
                 f"Activation monitor declares hidden_size {declared}, but "
                 f"the model has {hf_config.hidden_size}"
+            )
+
+    def verify_with_speculative_config(self, spec_config: "SpeculativeConfig") -> None:
+        if spec_config.enable_adaptive_verification:
+            # Not yet validated with a monitor for any speculator.
+            raise NotImplementedError(
+                "Activation monitors do not support adaptive verification"
+            )
+        if spec_config.uses_aux_hidden_states:
+            method = spec_config.custom_method or spec_config.method
+            raise NotImplementedError(
+                "Activation monitors cannot share aux hidden states with "
+                f"speculative method {method!r}"
             )
 
     def compile_factors(self) -> CompileFactors:

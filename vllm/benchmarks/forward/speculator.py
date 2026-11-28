@@ -20,6 +20,11 @@ class DraftBench:
                 f"Drafter timing does not support {self.method!r}; "
                 "use --exclude-drafter for target-only timing."
             )
+        if runner.vllm_config.activation_monitor_config is not None:
+            raise ValueError(
+                "Drafter timing does not support activation monitors; "
+                "use --exclude-drafter for target-only timing."
+            )
 
     def prepare(self, input_batch, context):
         runner = self.runner

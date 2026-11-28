@@ -96,6 +96,7 @@ from vllm.v1.metrics.iteration_workload import (
 from vllm.v1.metrics.stats import SchedulerIterationDetails
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
+    ActivationScores,
     DraftTokenIds,
     ECConnectorOutput,
     KVConnectorOutput,
@@ -2265,6 +2266,55 @@ def test_update_from_output_routes_sampling_masks_by_request():
     for out in outputs:
         assert out.new_sampling_mask is not None
         assert out.new_sampling_mask.offsets is None
+
+
+@pytest.mark.parametrize(
+    ("scores", "cu_num_logits", "failed"),
+    [
+        # Request 0 has no row of its own and must not read request 1's.
+        (np.zeros((1, 1), np.float32), np.array([0, 0, 1]), {"0"}),
+        (np.array([[np.nan], [0]], np.float32), np.array([0, 1, 2]), {"0"}),
+        (np.zeros((2, 2), np.float32), np.array([0, 1, 2]), {"0", "1"}),
+        # The step carries no scores at all.
+        (None, None, {"0", "1"}),
+    ],
+)
+def test_malformed_activation_scores_fail_only_affected_requests(
+    scores, cu_num_logits, failed
+):
+    """A request whose score rows are missing, non-finite or the wrong width
+    gets no tokens from this step and is terminated with an error; the others
+    are unaffected."""
+    scheduler = create_scheduler()
+    # A one-output monitor; a real monitor config needs CUDA or ROCm.
+    scheduler.num_activation_outputs = 1
+    requests = create_requests(
+        num_requests=2,
+        sampling_params=SamplingParams(max_tokens=10, return_activation_scores=True),
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    model_output = ModelRunnerOutput(
+        req_ids=[req.request_id for req in requests],
+        sampled_token_ids=[[1], [2]],
+        activation_scores=(
+            None if scores is None else ActivationScores(scores, cu_num_logits)
+        ),
+    )
+
+    outputs = scheduler.update_from_output(scheduler_output, model_output)[0].outputs
+
+    assert sorted(out.request_id for out in outputs) == ["0", "1"]
+    for out in outputs:
+        if out.request_id in failed:
+            assert out.finish_reason == FinishReason.ERROR
+            assert out.new_token_ids == []
+            assert out.error is not None
+        else:
+            assert out.finish_reason is None
+            np.testing.assert_array_equal(out.new_activation_scores, scores[-1:])
+    assert {req.request_id for req in scheduler.running} == {"0", "1"} - failed
 
 
 def test_update_from_output_routes_multi_position_sampling_masks():

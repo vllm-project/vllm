@@ -34,6 +34,7 @@ from typing_extensions import TypeIs
 
 import vllm.envs as envs
 from vllm.config import (
+    ActivationMonitorConfig,
     AttentionConfig,
     AuxOutputConfig,
     CacheConfig,
@@ -787,6 +788,9 @@ class EngineArgs:
     logging_config: LoggingConfig | None = None
     log_level: LogLevel | None = None
 
+    activation_monitor_config: ActivationMonitorConfig | None = get_field(
+        VllmConfig, "activation_monitor_config"
+    )
     kv_transfer_config: KVTransferConfig | None = None
     kv_events_config: KVEventsConfig | None = None
 
@@ -884,6 +888,10 @@ class EngineArgs:
     kda_decode_backend: Literal["auto", "native", "flashinfer", "triton"] | None = None
 
     def __post_init__(self):
+        if isinstance(self.activation_monitor_config, dict):
+            self.activation_monitor_config = ActivationMonitorConfig(
+                **self.activation_monitor_config
+            )
         # support `EngineArgs(compilation_config={...})`
         # without having to manually construct a
         # CompilationConfig object
@@ -1941,6 +1949,9 @@ class EngineArgs:
         vllm_group.add_argument(
             "--kv-transfer-config", **vllm_kwargs["kv_transfer_config"]
         )
+        vllm_group.add_argument(
+            "--activation-monitor-config", **vllm_kwargs["activation_monitor_config"]
+        )
         vllm_group.add_argument("--kv-events-config", **vllm_kwargs["kv_events_config"])
         vllm_group.add_argument("--ec-events-config", **vllm_kwargs["ec_events_config"])
         vllm_group.add_argument(
@@ -2988,6 +2999,7 @@ class EngineArgs:
             reasoning_config=self.reasoning_config,
             profiler_config=self.profiler_config,
             additional_config=self.additional_config,
+            activation_monitor_config=self.activation_monitor_config,
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             weight_transfer_config=self.weight_transfer_config,

@@ -520,6 +520,10 @@ class Scheduler(SchedulerInterface):
             else None
         )
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
+        monitor_config = vllm_config.activation_monitor_config
+        self.num_activation_outputs = (
+            len(monitor_config.spec.outputs) if monitor_config is not None else 0
+        )
 
         self._pause_state: PauseState = PauseState.UNPAUSED
 
@@ -2700,6 +2704,8 @@ class Scheduler(SchedulerInterface):
             stopped = False
             num_logprob_positions = None
             new_sampling_mask = None
+            new_activation_scores = None
+            error = None
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             kv_transfer_params = None
@@ -2760,6 +2766,29 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.FINISHED_ERROR
                 request.resumable = False
                 stopped = True
+
+            params = request.sampling_params
+            if new_token_ids and params is not None and params.return_activation_scores:
+                activation_scores = model_runner_output.activation_scores
+                if activation_scores is not None:
+                    new_activation_scores = activation_scores.slice_request(
+                        req_index, len(new_token_ids), self.num_activation_outputs
+                    )
+                if new_activation_scores is None:
+                    logger.error(
+                        "Malformed activation scores for request %s. "
+                        "Terminating request.",
+                        req_id,
+                    )
+                    # Never return tokens without their scores.
+                    new_token_ids = []
+                    request.status = RequestStatus.FINISHED_ERROR
+                    request.resumable = False
+                    stopped = True
+                    error = RequestError(
+                        code="activation_monitor_error",
+                        message="The activation monitor returned malformed scores",
+                    )
 
             routed_experts = None
             aux_objects = None
@@ -2849,6 +2878,7 @@ class Scheduler(SchedulerInterface):
                         new_token_ids=new_token_ids,
                         finish_reason=finish_reason,
                         new_sampling_mask=new_sampling_mask,
+                        new_activation_scores=new_activation_scores,
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         prompt_token_id_logprobs=prompt_token_id_logprobs,
                         pooling_output=pooler_output,
@@ -2867,6 +2897,7 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
+                        error=error,
                     )
                 )
             else:

@@ -77,6 +77,7 @@ def test_delta_output_without_new_tokens_returns_empty_logprobs(
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
     state.aux_objects = None
+    state.activation_score_chunks = []
     state.spec_decode_metrics = None
 
     output = state._new_completion_output([], None, None)
@@ -103,6 +104,7 @@ def test_completion_output_preserves_each_sampling_mask_position() -> None:
     ]
     state.routed_experts_chunks = []
     state.aux_objects = None
+    state.activation_score_chunks = []
     state.spec_decode_metrics = None
     state.weight_version_starts = []
 
@@ -1984,6 +1986,7 @@ def test_sampling_masks_follow_output_kind(output_kind):
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
     state.aux_objects = None
+    state.activation_score_chunks = []
     state.spec_decode_metrics = None
     state.weight_version_starts = []
 
@@ -2026,6 +2029,124 @@ def test_request_output_add_merges_delta_sampling_masks():
 
     assert merged.outputs[0].token_ids == [10, 20]
     assert merged.outputs[0].sampling_mask.token_ids == [[10, 11], [20]]
+
+
+def _activation_score_request(**sampling_kwargs) -> EngineCoreRequest:
+    return EngineCoreRequest(
+        request_id="request-0-int",
+        external_req_id="request-0",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(
+            return_activation_scores=True, **sampling_kwargs
+        ),
+        pooling_params=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.CUMULATIVE]
+)
+def test_activation_scores_follow_output_kind(output_kind):
+    """Delta outputs carry each step's rows; cumulative outputs carry all rows
+    so far, aligned with `token_ids`."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(detokenize=False, output_kind=output_kind),
+        prompt=None,
+    )
+    steps = [
+        ([10], np.array([[0.1, 0.2]], dtype=np.float32)),
+        ([11, 12], np.array([[0.3, 0.4], [0.5, 0.6]], dtype=np.float32)),
+    ]
+    completions = []
+    for token_ids, scores in steps:
+        processed = output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=token_ids,
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+        output = processed.request_outputs[0]
+        assert isinstance(output, RequestOutput)
+        completions.append(output.outputs[0])
+
+    if output_kind == RequestOutputKind.DELTA:
+        for completion, (token_ids, scores) in zip(completions, steps):
+            assert list(completion.token_ids) == token_ids
+            np.testing.assert_array_equal(completion.activation_scores, scores)
+    else:
+        assert list(completions[-1].token_ids) == [10, 11, 12]
+        np.testing.assert_array_equal(
+            completions[-1].activation_scores,
+            np.concatenate([scores for _, scores in steps]),
+        )
+
+
+def test_stop_string_trims_activation_scores(dummy_test_vectors):
+    """Tokens dropped after a stop string inside a multi-token step take their
+    score rows with them."""
+    tokenizer = dummy_test_vectors.tokenizer
+    output_processor = OutputProcessor(tokenizer, collect_stats=False)
+    output_processor.add_request(_activation_score_request(stop=["."]), prompt=None)
+    token_ids = tokenizer.encode(
+        "Hello there. More text after", add_special_tokens=False
+    )
+    scores = np.arange(len(token_ids) * 2, dtype=np.float32).reshape(-1, 2)
+
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=list(token_ids),
+                new_activation_scores=scores,
+            )
+        ]
+    )
+
+    output = processed.request_outputs[0]
+    assert isinstance(output, RequestOutput)
+    completion = output.outputs[0]
+    assert completion.finish_reason == "stop"
+    assert 0 < len(completion.token_ids) < len(token_ids)
+    np.testing.assert_array_equal(
+        completion.activation_scores, scores[: len(completion.token_ids)]
+    )
+
+
+def test_request_output_add_merges_activation_scores():
+    def delta(token_ids, scores):
+        completion = CompletionOutput(
+            index=0,
+            text="",
+            token_ids=token_ids,
+            cumulative_logprob=None,
+            logprobs=None,
+            activation_scores=scores,
+        )
+        return RequestOutput(
+            request_id="request",
+            prompt=None,
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            outputs=[completion],
+            finished=False,
+        )
+
+    merged = delta([], None)
+    merged.add(delta([10], np.array([[0.1]])), aggregate=True)
+    merged.add(delta([20, 30], np.array([[0.2], [0.3]])), aggregate=True)
+
+    np.testing.assert_array_equal(
+        merged.outputs[0].activation_scores, np.array([[0.1], [0.2], [0.3]])
+    )
 
 
 @pytest.mark.skip_global_cleanup

@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import hashlib
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import huggingface_hub
+import numpy as np
 import pytest
 import regex as re
 import torch
@@ -13,10 +15,21 @@ from safetensors.torch import save_file
 from transformers import Qwen2Config
 
 from tests.utils import create_new_process_for_each_test
-from vllm.config import ActivationMonitorConfig, ModelConfig
+from vllm.config import (
+    ActivationMonitorConfig,
+    ModelConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+    replace,
+)
 from vllm.config.activation_monitor import NoNormalization
 from vllm.model_executor.layers.activation_monitor import load_activation_monitor
+from vllm.sampling_params import SamplingParams
 from vllm.transformers_utils import repo_utils
+from vllm.v1.outputs import ActivationScores
+from vllm.v1.worker.gpu.activation_monitor import ActivationMonitorRunner
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 HIDDEN = 8
 NUM_LAYERS = 4
@@ -857,6 +870,219 @@ def test_probe_revision_does_not_hide_unexpected_errors(hub_cache, monkeypatch):
     monkeypatch.setattr(repo_utils, "hf_api", BrokenApi)
     with pytest.raises(RuntimeError, match="bug"):
         ActivationMonitorConfig(model="org/probe")
+
+
+def test_activation_scores_slice_by_logits_row():
+    # Request 0 verified two drafts (3 logits rows), request 1 decoded one.
+    scores = ActivationScores(
+        scores=np.arange(8, dtype=np.float32).reshape(4, 2),
+        cu_num_logits=np.array([0, 3, 4]),
+    )
+    # Only the first two of request 0's tokens were accepted.
+    np.testing.assert_array_equal(scores.slice_request(0, 2, 2), [[0, 1], [2, 3]])
+    np.testing.assert_array_equal(scores.slice_request(1, 1, 2), [[6, 7]])
+    # More tokens than logits rows, or the wrong width, is malformed.
+    assert scores.slice_request(1, 2, 2) is None
+    assert scores.slice_request(0, 1, 3) is None
+
+
+def test_runner_scores_logits_rows_of_opted_in_batches(tmp_path):
+    """The runner hook scores each logits row, with offsets matching the
+    batch, only on steps where a request in the batch opted in."""
+    config = _write_probe(
+        tmp_path,
+        {
+            "layers.1.weight": torch.randn(1, HIDDEN),
+            "layers.3.weight": torch.randn(1, HIDDEN),
+        },
+        architecture="linear",
+        tap_ids=["layer.1.input", "layer.3.input"],
+    )
+    runner = ActivationMonitorRunner(
+        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+    )
+    batch = InputBatch.make_dummy(2, 6, InputBuffers(4, 8, CPU))
+    aux_hidden_states = [torch.randn(6, HIDDEN) for _ in runner.monitor.aux_layers]
+    scored, unscored = batch.req_ids
+
+    runner.add_request(unscored, SamplingParams())
+    assert runner.score(aux_hidden_states, batch) is None
+
+    runner.add_request(scored, SamplingParams(return_activation_scores=True))
+    scored_rows = runner.score(aux_hidden_states, batch)
+    assert scored_rows is not None
+    scores, cu_num_logits = scored_rows
+    expected = runner.monitor([h[batch.logits_indices] for h in aux_hidden_states])
+    torch.testing.assert_close(scores, expected, atol=0, rtol=0)
+    torch.testing.assert_close(cu_num_logits, batch.cu_num_logits)
+
+    runner.remove_request(scored)
+    assert runner.score(aux_hidden_states, batch) is None
+
+
+def test_runner_checks_the_model_returns_every_layer(tmp_path):
+    """A decoder that skips a layer the probe reads fails the dummy run,
+    not the first request that asks for scores."""
+    config = _write_probe(
+        tmp_path,
+        {
+            "layers.1.weight": torch.randn(1, HIDDEN),
+            "layers.4.weight": torch.randn(1, HIDDEN),
+        },
+        architecture="linear",
+        tap_ids=["layer.1.input", "model.final_residual"],
+    )
+    runner = ActivationMonitorRunner(
+        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+    )
+    aux_hidden_states = [torch.randn(2, HIDDEN), torch.randn(2, HIDDEN)]
+    runner.check_aux_hidden_states(aux_hidden_states)
+    for returned in (aux_hidden_states[:1], None):
+        with pytest.raises(
+            ValueError,
+            match=r"per layer \[1, 4\], but the model returned [01]$",
+        ):
+            runner.check_aux_hidden_states(returned)
+
+
+def test_speculator_gets_no_aux_hidden_states_with_a_monitor(tmp_path):
+    """With a monitor, a speculator that reads no aux hidden states gets none:
+    MTP and EAGLE-1 would take any it gets for EAGLE-3's."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    config = _write_probe(
+        tmp_path,
+        {"layers.1.weight": torch.randn(1, HIDDEN)},
+        architecture="linear",
+        tap_ids=["layer.1.input"],
+    )
+    runner = ActivationMonitorRunner(
+        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+    )
+    aux_hidden_states = [torch.randn(2, HIDDEN)]
+    with_monitor = SimpleNamespace(activation_monitor=runner)
+    without_monitor = SimpleNamespace(activation_monitor=None)
+    assert (
+        GPUModelRunner._drafter_aux_hidden_states(with_monitor, aux_hidden_states)
+        is None
+    )
+    assert (
+        GPUModelRunner._drafter_aux_hidden_states(without_monitor, aux_hidden_states)
+        is aux_hidden_states
+    )
+
+
+def test_drafter_timing_rejects_a_monitor():
+    """`vllm bench forward` hands the drafter the decoder's aux hidden states
+    directly, so drafter timing rejects a monitor."""
+    from vllm.benchmarks.forward.speculator import DraftBench
+
+    runner = SimpleNamespace(
+        speculator=None,
+        vllm_config=SimpleNamespace(
+            speculative_config=SimpleNamespace(
+                method="mtp", uses_target_hidden_states=True
+            ),
+            activation_monitor_config=None,
+        ),
+    )
+    DraftBench(runner)
+    runner.vllm_config.activation_monitor_config = object()
+    with pytest.raises(ValueError, match="does not support activation monitors"):
+        DraftBench(runner)
+
+
+def _speculative_config(tmp_path, method, **kwargs):
+    """A real speculative config over a tiny target model, built offline."""
+    _save_checkpoint(tmp_path / "target")
+    return SpeculativeConfig(
+        method=method,
+        num_speculative_tokens=kwargs.pop("num_speculative_tokens", 3),
+        target_model_config=ModelConfig(
+            str(tmp_path / "target"), skip_tokenizer_init=True
+        ),
+        target_parallel_config=ParallelConfig(),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "kwargs", "match"),
+    [
+        ("ngram", {}, None),
+        # Not yet validated, even for speculators that read no aux states.
+        ("ngram", {"enable_adaptive_verification": True}, "adaptive verification"),
+        (
+            "extract_hidden_states",
+            {"num_speculative_tokens": 1},
+            "cannot share aux hidden states",
+        ),
+    ],
+)
+def test_monitor_checks_speculative_config(tmp_path, method, kwargs, match):
+    config = _write_probe(
+        tmp_path,
+        {"layers.1.weight": torch.randn(1, HIDDEN)},
+        architecture="linear",
+        tap_ids=["layer.1.input"],
+    )
+    spec_config = _speculative_config(tmp_path, method, **kwargs)
+    if match is None:
+        config.verify_with_speculative_config(spec_config)
+    else:
+        with pytest.raises(NotImplementedError, match=match):
+            config.verify_with_speculative_config(spec_config)
+
+
+@pytest.fixture
+def gpu_platform(monkeypatch):
+    """VllmConfig accepts a monitor only on CUDA and ROCm."""
+    from vllm.config.vllm import current_platform
+
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "uses_standalone_cpu_model_runner", lambda: False
+    )
+
+
+def test_vllm_config_checks_monitor_with_speculative_config(tmp_path, gpu_platform):
+    config = _write_probe(
+        tmp_path,
+        {"layers.1.weight": torch.randn(1, HIDDEN)},
+        architecture="linear",
+        tap_ids=["layer.1.input"],
+    )
+    spec_config = _speculative_config(
+        tmp_path, "extract_hidden_states", num_speculative_tokens=1
+    )
+    with pytest.raises(NotImplementedError, match="cannot share aux hidden states"):
+        VllmConfig(
+            model_config=spec_config.target_model_config,
+            speculative_config=spec_config,
+            activation_monitor_config=config,
+        )
+
+
+def test_drafter_config_checks_probe_against_target(tmp_path, gpu_platform):
+    """Draft-model speculators rebuild the config around the draft model, but
+    the probe still reads the target."""
+    _save_checkpoint(tmp_path / "draft")
+    spec_config = _speculative_config(
+        tmp_path, "draft_model", model=str(tmp_path / "draft")
+    )
+    config = _write_probe(
+        tmp_path,
+        {"layers.1.weight": torch.randn(1, HIDDEN)},
+        architecture="linear",
+        tap_ids=["layer.1.input"],
+        base_model={"id": str(tmp_path / "target")},
+    )
+    vllm_config = VllmConfig(
+        model_config=spec_config.target_model_config,
+        speculative_config=spec_config,
+        activation_monitor_config=config,
+    )
+    replace(vllm_config, model_config=spec_config.draft_model_config)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")
