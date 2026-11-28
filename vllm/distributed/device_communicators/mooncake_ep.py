@@ -15,6 +15,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
     All2AllManagerBase,
 )
 from vllm.distributed.utils import StatelessProcessGroup
+from vllm.platforms import current_platform
 
 
 @dataclass
@@ -220,7 +221,9 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
         assert state is not None
         if MooncakeEPAll2AllManager._mask is None:
             MooncakeEPAll2AllManager._mask = torch.zeros(
-                state.max_num_ep_ranks, device="cuda", dtype=torch.int32
+                state.max_num_ep_ranks,
+                device=current_platform.device_type,
+                dtype=torch.int32,
             )
         state.buffer.query_mask_buffer(MooncakeEPAll2AllManager._mask)
         return MooncakeEPAll2AllManager._mask[: state.active_ep_size]
@@ -254,7 +257,9 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
         last = MooncakeEPAll2AllManager._last_mask
         if last is None or last.shape[0] != state.active_ep_size:
             MooncakeEPAll2AllManager._last_mask = torch.zeros(
-                state.active_ep_size, device="cuda", dtype=torch.int32
+                state.active_ep_size,
+                device=current_platform.device_type,
+                dtype=torch.int32,
             )
             last = MooncakeEPAll2AllManager._last_mask
         last[rank] = int(masked)
