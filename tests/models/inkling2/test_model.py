@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""End-to-end smoke test of a tiny random-weight Inkling2 model (TP=1)."""
+"""End-to-end Inkling2 tests with tiny random-weight and released models."""
 
 import copy
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
 
-from vllm import LLM, SamplingParams
+from vllm import LLM, RequestOutput, SamplingParams
+from vllm.config import CompilationConfig
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.models.inkling2.configs import (
     Inkling2DSparkConfig,
@@ -18,6 +19,9 @@ from vllm.models.inkling2.configs import (
     Inkling2ModelConfig,
 )
 from vllm.platforms import current_platform
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.engine.core_client import InprocClient
 
 if not (
     current_platform.is_device_capability_family(100)
@@ -317,6 +321,107 @@ def test_tiny_model_generates(
         )
         assert drafted > 0
         assert 0 <= accepted <= drafted
+
+
+def test_dspark_prefill_cache_cap_covers_real_allocations(monkeypatch, vllm_runner):
+    """Real speculative prefill must stay within the declared local-cache bounds."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    observations = []
+    saw_final_prefill = False
+    finished: list[RequestOutput] = []
+    with vllm_runner(
+        "thinkingmachines/Inkling-2-Mini",
+        revision="7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
+        tokenizer_revision="7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
+        model_impl="vllm",
+        skip_tokenizer_init=False,
+        dtype="auto",
+        seed=42,
+        enforce_eager=True,
+        max_model_len=4096,
+        max_num_seqs=1,
+        max_num_batched_tokens=125,
+        block_size=64,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        scheduler_reserve_full_isl=True,
+        watermark=0.0,
+        async_scheduling=False,
+        disable_log_stats=False,
+        enable_extensible_kv_cache=False,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        data_parallel_size=1,
+        distributed_executor_backend="uni",
+        num_gpu_blocks_override=512,
+        kernel_config={"enable_jit_warmup": True},
+        compilation_config=CompilationConfig(),
+        speculative_config={
+            "method": "dspark",
+            "revision": "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
+            "num_speculative_tokens": 7,
+            "draft_sample_method": "greedy",
+        },
+    ) as runner:
+        engine = runner.get_llm().llm_engine
+        assert isinstance(engine.engine_core, InprocClient)
+        scheduler = cast(Scheduler, engine.engine_core.engine_core.scheduler)
+        config = engine.vllm_config
+        assert config.num_lookahead_tokens == 8 and config.max_in_flight_tokens == 125
+        managers = scheduler.kv_cache_manager.coordinator.single_type_managers
+        local_groups = [
+            (group, manager)
+            for group, manager in zip(
+                scheduler.kv_cache_config.kv_cache_groups, managers, strict=True
+            )
+            if type(manager) is SlidingWindowManager
+        ]
+        request_id = "local-cap"
+        internal_id = engine.add_request(
+            request_id,
+            {"prompt_token_ids": [1000] * 250},
+            SamplingParams(
+                temperature=0, max_tokens=4, ignore_eos=True, detokenize=False
+            ),
+        )
+        try:
+            for _ in range(12):
+                finished.extend(output for output in engine.step() if output.finished)
+                request = scheduler.requests.get(internal_id)
+                if request is not None:
+                    saw_final_prefill |= (
+                        request.num_computed_tokens == request.num_prompt_tokens
+                        and not request.is_prefill_chunk
+                    )
+                for group, manager in local_groups:
+                    held = sum(
+                        not block.is_null
+                        for block in manager.req_to_blocks.get(internal_id, ())
+                    )
+                    observations.append(
+                        (
+                            held,
+                            manager.max_admission_blocks_per_request,
+                            group.max_allocated_blocks_per_request(config),
+                        )
+                    )
+                if finished:
+                    break
+        finally:
+            engine.abort_request([request_id])
+        unfinished = engine.get_num_unfinished_requests()
+        pool_usage = scheduler.kv_cache_manager.block_pool.get_usage()
+    assert unfinished == 0 and pool_usage == 0
+    assert len(finished) == 1 and finished[0].request_id == request_id
+    assert len(finished[0].outputs) == 1
+    assert len(finished[0].outputs[0].token_ids) == 4
+    assert finished[0].outputs[0].finish_reason == "length"
+    assert saw_final_prefill
+    assert observations and any(held > 0 for held, _, _ in observations)
+    assert all(
+        cap is not None and startup is not None and held <= cap and held <= startup
+        for held, cap, startup in observations
+    ), observations
 
 
 def _record_moe_routing(model: torch.nn.Module) -> None:
