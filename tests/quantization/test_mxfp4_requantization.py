@@ -14,7 +14,6 @@ from tests.quantization.utils import quant_config_args
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config.kernel import KernelConfig
-from vllm.logger import _print_warning_once
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.online.base import (
@@ -187,14 +186,17 @@ def test_block_fp8_silu_limit_requires_dispatch_and_ck_stage1(
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
-    min_e8m0: int, intermediate_size: int, default_vllm_config, caplog_vllm
+    min_e8m0: int,
+    intermediate_size: int,
+    default_vllm_config,
+    caplog_vllm,
+    disable_log_dedup,
 ) -> None:
     """MXFP4 experts targeted by `fp8_per_block` keep every weight value when the
     E8M0 scales of a 128x128 block span at most 2**14 (113 to 127). A wider span
     rounds values, and the conversion warns with their number."""
     from tests.quantization.test_online import _materialize_requantization_source
 
-    _print_warning_once.cache_clear()
     # Triton keeps the natural weight layout, so values compare directly.
     default_vllm_config.kernel_config = KernelConfig(moe_backend="triton")
     quant_config = Mxfp4Config()
