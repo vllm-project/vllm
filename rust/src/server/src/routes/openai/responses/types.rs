@@ -383,6 +383,9 @@ pub struct ResponsesRequest {
     /// Return the model's input and output messages on the response.
     #[serde(default)]
     pub enable_response_messages: bool,
+    /// Accepted only to reject it: this API cannot return activation scores.
+    #[serde(default)]
+    pub return_activation_scores: bool,
     #[serde(default)]
     pub structured_outputs: Option<Value>,
     #[serde(default)]

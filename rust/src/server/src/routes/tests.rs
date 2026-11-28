@@ -25,13 +25,16 @@ use tower::{Service as _, ServiceExt as _};
 use vllm_chat::{
     ChatBackend, ChatContent, ChatContentPart, ChatLlm, ChatMessage, ChatRenderer, ChatRequest,
     ChatRequestProcessor, ChatTextBackend, DefaultChatOutputProcessor, DynChatOutputProcessor,
-    DynChatRenderer, NewChatOutputProcessorOptions, ParserSelection, ResolvedParsers,
+    DynChatRenderer, HarmonyChatOutputProcessor, NewChatOutputProcessorOptions, ParserSelection,
+    ResolvedParsers,
 };
 use vllm_engine_core_client::mock_engine::DEFAULT_MOCK_MAX_MODEL_LEN;
 use vllm_engine_core_client::mock_engine::default_ready_response;
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
-use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
+use vllm_engine_core_client::protocol::handshake::{
+    ActivationScoreOutput, EngineCoreReadyResponse,
+};
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
 };
@@ -59,7 +62,7 @@ use vllm_metrics::METRICS;
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, TextBackend, TextLlm, TextRequestProcessor};
 use vllm_tokenizer::test_utils::TestTokenizer;
-use vllm_tokenizer::{Tokenizer as _, UnavailableTokenizer};
+use vllm_tokenizer::{Tokenizer, TokenizerError, UnavailableTokenizer};
 use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
@@ -466,6 +469,8 @@ struct FakeChatBackend {
     parsers: ResolvedParsers,
     /// A tokenizer replacing [`fake_chat_tokenizer`].
     tokenizer: Option<Arc<TestTokenizer>>,
+    /// Parse output with native Harmony and its vocabulary, like GPT-OSS.
+    harmony: bool,
 }
 
 /// Synthetic BOS id used when `add_special_tokens` is true in tests.
@@ -500,6 +505,15 @@ impl FakeChatBackend {
         }
     }
 
+    /// A GPT-OSS-like backend: native Harmony output parsing with no
+    /// reasoning parser from the registry.
+    fn harmony() -> Self {
+        Self {
+            harmony: true,
+            ..Self::with_model_id("openai/gpt-oss-20b")
+        }
+    }
+
     fn without_tokenizer() -> Self {
         Self {
             skip_tokenizer_init: true,
@@ -524,6 +538,7 @@ impl FakeChatBackend {
             chat_renderer: None,
             parsers,
             tokenizer: None,
+            harmony: false,
         }
     }
 
@@ -572,6 +587,9 @@ impl TextBackend for FakeChatBackend {
         if let Some(tokenizer) = &self.tokenizer {
             return tokenizer.clone();
         }
+        if self.harmony {
+            return Arc::new(HarmonyTestTokenizer);
+        }
         Arc::new(fake_chat_tokenizer())
     }
 
@@ -598,6 +616,9 @@ impl ChatBackend for FakeChatBackend {
         request: &mut ChatRequest,
         options: NewChatOutputProcessorOptions,
     ) -> vllm_chat::Result<DynChatOutputProcessor> {
+        if self.harmony {
+            return Ok(Box::new(HarmonyChatOutputProcessor::new(request)?));
+        }
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
             &self.parsers,
@@ -612,6 +633,67 @@ impl ChatBackend for FakeChatBackend {
     fn reasoning_parser_name(&self) -> Option<&str> {
         self.parsers.reasoning_parser_name()
     }
+
+    fn parses_reasoning_natively(&self) -> bool {
+        self.harmony
+    }
+}
+
+fn harmony_encoding() -> &'static openai_harmony::HarmonyEncoding {
+    static ENCODING: std::sync::LazyLock<openai_harmony::HarmonyEncoding> =
+        std::sync::LazyLock::new(|| {
+            openai_harmony::load_harmony_encoding(
+                openai_harmony::HarmonyEncodingName::HarmonyGptOss,
+            )
+            .expect("load harmony encoding")
+        });
+    &ENCODING
+}
+
+/// The GPT-OSS vocabulary, so the Harmony fake backend decodes its tokens.
+struct HarmonyTestTokenizer;
+
+impl Tokenizer for HarmonyTestTokenizer {
+    fn encode(&self, text: &str, _add_special_tokens: bool) -> vllm_tokenizer::Result<Vec<u32>> {
+        Ok(harmony_encoding().tokenizer().encode_with_special_tokens(text))
+    }
+
+    fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
+        Ok(harmony_encoding().tokenizer().encode_ordinary(text))
+    }
+
+    fn decode(
+        &self,
+        token_ids: &[u32],
+        _skip_special_tokens: bool,
+    ) -> vllm_tokenizer::Result<String> {
+        let bytes = harmony_encoding().tokenizer().decode_bytes(token_ids).map_err(|error| {
+            TokenizerError::Backend {
+                message: error.to_string(),
+            }
+        })?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn token_to_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+
+    fn id_to_token(&self, _id: u32) -> Option<String> {
+        None
+    }
+}
+
+/// Harmony completion tokens for `messages`, without the assistant prefix
+/// that the prompt already ends with.
+fn harmony_completion_tokens(messages: &[openai_harmony::chat::Message]) -> Vec<u32> {
+    use openai_harmony::chat::{Message, Role};
+    let encoding = harmony_encoding();
+    let prefix = encoding
+        .render_conversation_for_completion(std::iter::empty::<&Message>(), Role::Assistant, None)
+        .unwrap();
+    let rendered = encoding.render_conversation(messages.iter(), None).unwrap();
+    rendered[prefix.len()..].to_vec()
 }
 
 impl ChatRenderer for FakeChatBackend {
@@ -5643,6 +5725,551 @@ async fn openai_non_stream_returns_routed_experts_cut_at_stop_string() {
             [0, 7, b'h', 7, b'i', 7, b'!', 7],
             "{endpoint}"
         );
+    }
+}
+
+/// A ready response from an engine that runs a two-column activation monitor.
+fn activation_monitor_ready_response() -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        activation_score_outputs: Some(
+            ["a", "b"]
+                .map(|name| ActivationScoreOutput {
+                    name: name.to_string(),
+                    score_type: "logit".to_string(),
+                })
+                .to_vec(),
+        ),
+        ..default_ready_response()
+    }
+}
+
+/// Send `body` to `endpoint` on a router over `backend` and a mock engine
+/// running `script`, and return the status and the response body.
+async fn openai_response_from_engine_script<F>(
+    endpoint: &str,
+    body: serde_json::Value,
+    ready_response: EngineCoreReadyResponse,
+    backend: FakeChatBackend,
+    script: F,
+) -> (StatusCode, String)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        ready_response,
+        Arc::new(backend),
+        |state| state,
+        script,
+    )
+    .await;
+    // Kept alive until the body is read: a streamed body needs the engine.
+    let mut app = build_router(state);
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri(endpoint)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    (
+        status,
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body"),
+    )
+}
+
+/// Like [`openai_response_from_engine_script`], but return the choices: one
+/// per streamed chunk, and none unless the status is OK.
+async fn openai_choices_from_engine_script<F>(
+    endpoint: &str,
+    body: serde_json::Value,
+    ready_response: EngineCoreReadyResponse,
+    backend: FakeChatBackend,
+    script: F,
+) -> (StatusCode, Vec<serde_json::Value>)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let (status, text) =
+        openai_response_from_engine_script(endpoint, body, ready_response, backend, script).await;
+    let choices = if status != StatusCode::OK {
+        Vec::new()
+    } else if stream {
+        sse_json_payloads(&text)
+            .into_iter()
+            .flat_map(|chunk| chunk["choices"].as_array().cloned().unwrap_or_default())
+            .collect()
+    } else {
+        let json: serde_json::Value = serde_json::from_str(&text).expect("json body");
+        json["choices"].as_array().cloned().expect("choices")
+    };
+    (status, choices)
+}
+
+/// Engine output of `token_ids` with one `[0.5, 0.5]` score row per token.
+fn scored_output(
+    request_id: &str,
+    token_ids: Vec<u32>,
+    finish_reason: Option<EngineCoreFinishReason>,
+) -> EngineCoreOutput {
+    let rows = vec![0.5_f32; token_ids.len() * 2];
+    let shape = vec![token_ids.len(), 2];
+    let mut output = request_output(request_id, token_ids, finish_reason);
+    output.new_activation_scores = Some(Box::new(WireNdArray::from_f32(shape, rows).unwrap()));
+    output
+}
+
+/// Send one OpenAI request that asks for activation scores to a mock engine
+/// that streams `h`, `i`, `!x` with one `[a, b]` score row per token, and
+/// return the response status and its choices (one per streamed chunk).
+async fn activation_scores_request(
+    endpoint: &str,
+    stream: bool,
+    return_token_ids: bool,
+    ready_response: EngineCoreReadyResponse,
+) -> (StatusCode, Vec<serde_json::Value>) {
+    let has_monitor = ready_response.activation_score_outputs.is_some();
+    let mut body = json!({
+        "max_tokens": 8,
+        "stop": ["!"],
+        "stream": stream,
+        "return_token_ids": return_token_ids,
+        "return_activation_scores": true,
+    });
+    if endpoint == "/v1/chat/completions" {
+        body["messages"] = json!([{"role": "user", "content": "hi"}]);
+    } else {
+        body["prompt"] = json!("hi");
+    }
+    openai_choices_from_engine_script(
+        endpoint,
+        body,
+        ready_response,
+        FakeChatBackend::new(),
+        move |dealer, push| {
+            boxed_test_future(async move {
+                // Without a monitor the frontend should reject the request
+                // before it reaches the engine. If it arrives anyway, answer
+                // it so the test fails on the status instead of hanging.
+                let add = if has_monitor {
+                    recv_engine_message(dealer).await
+                } else {
+                    match tokio::time::timeout(
+                        Duration::from_millis(500),
+                        recv_engine_message(dealer),
+                    )
+                    .await
+                    {
+                        Ok(add) => add,
+                        Err(_) => return,
+                    }
+                };
+                let request: EngineCoreRequest =
+                    rmp_serde::from_slice(&add[1]).expect("decode request");
+                let params = request.sampling_params.as_ref().expect("sampling params");
+                assert!(params.return_activation_scores);
+                // One `[score_a, score_b]` row per token. The stop string
+                // `!` ends the request inside the last output, so the row
+                // of the trailing `x` is cut.
+                for (token_ids, rows) in [
+                    (&b"h"[..], vec![0.25_f32, 0.3]),
+                    (b"i", vec![-1.5, 2.0]),
+                    (b"!x", vec![0.5, 0.75, 9.0, 9.0]),
+                ] {
+                    let mut output = request_output(
+                        &request.request_id,
+                        token_ids.iter().map(|&token| token as u32).collect(),
+                        None,
+                    );
+                    output.new_activation_scores = Some(Box::new(
+                        WireNdArray::from_f32(vec![token_ids.len(), 2], rows).unwrap(),
+                    ));
+                    send_outputs(
+                        push,
+                        RequestBatchOutputs {
+                            outputs: vec![output],
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                    .await;
+                }
+            })
+        },
+    )
+    .await
+}
+
+/// Like Python, responses without scores omit the new fields, so clients that
+/// never use activation monitors get the response shape they had before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_responses_omit_activation_fields_when_absent() {
+    for (endpoint, stream) in [
+        ("/v1/completions", false),
+        ("/v1/completions", true),
+        ("/v1/chat/completions", false),
+        ("/v1/chat/completions", true),
+    ] {
+        let mut body = json!({"max_tokens": 4, "stream": stream});
+        if endpoint == "/v1/chat/completions" {
+            body["messages"] = json!([{"role": "user", "content": "hi"}]);
+        } else {
+            body["prompt"] = json!("hi");
+        }
+        let (status, choices) = openai_choices_from_engine_script(
+            endpoint,
+            body,
+            default_ready_response(),
+            FakeChatBackend::new(),
+            |dealer, push| {
+                boxed_test_future(async move {
+                    let add = recv_engine_message(dealer).await;
+                    let request = decode_add_request(&add);
+                    send_outputs(
+                        push,
+                        RequestBatchOutputs {
+                            outputs: vec![request_output(
+                                &request.request_id,
+                                bytes_to_token_ids(b"ok"),
+                                Some(EngineCoreFinishReason::Length),
+                            )],
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                    .await;
+                })
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{endpoint} stream={stream}");
+        assert!(!choices.is_empty(), "{endpoint} stream={stream}");
+        for choice in &choices {
+            assert!(
+                choice.get("activation_scores").is_none(),
+                "{endpoint} stream={stream}: {choice}"
+            );
+        }
+    }
+
+    for (ready_response, listed) in [
+        (default_ready_response(), false),
+        (activation_monitor_ready_response(), true),
+    ] {
+        let (state, _engine_task) = test_admin_state_with_backend_and_engine_script(
+            ready_response,
+            Arc::new(FakeChatBackend::new()),
+            |state| state,
+            |_dealer, _push| boxed_test_future(async {}),
+        )
+        .await;
+        let models = build_router(state)
+            .oneshot(
+                Request::builder().uri("/v1/models").body(Body::empty()).expect("build request"),
+            )
+            .await
+            .expect("call app");
+        let body = to_bytes(models.into_body(), usize::MAX).await.expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        let card = json["data"][0].as_object().expect("model card");
+        assert_eq!(
+            card.contains_key("activation_score_outputs"),
+            listed,
+            "{json}"
+        );
+    }
+}
+
+/// Activation monitor scores reach both OpenAI routes, streaming and not,
+/// aligned with the generated tokens and cut with them at a stop string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_returns_activation_scores_cut_at_stop_string() {
+    for (endpoint, stream) in [
+        ("/v1/completions", false),
+        ("/v1/completions", true),
+        ("/v1/chat/completions", false),
+        ("/v1/chat/completions", true),
+    ] {
+        let (status, choices) =
+            activation_scores_request(endpoint, stream, true, activation_monitor_ready_response())
+                .await;
+        assert_eq!(status, StatusCode::OK, "{endpoint} stream={stream}");
+        let mut token_ids = Vec::new();
+        let mut scores = Vec::new();
+        for choice in &choices {
+            let choice_tokens = choice["token_ids"].as_array().cloned().unwrap_or_default();
+            let choice_scores = choice["activation_scores"].as_array().cloned().unwrap_or_default();
+            assert_eq!(
+                choice_tokens.len(),
+                choice_scores.len(),
+                "{endpoint} stream={stream}: {choice}"
+            );
+            token_ids.extend(choice_tokens);
+            scores.extend(choice_scores);
+        }
+        assert_eq!(
+            token_ids,
+            json!([b'h', b'i', b'!']).as_array().unwrap().clone()
+        );
+        // Widened from float32 like Python's `tolist()`.
+        assert_eq!(
+            serde_json::Value::Array(scores),
+            json!([[0.25, 0.30000001192092896], [-1.5, 2.0], [0.5, 0.75]]),
+            "{endpoint} stream={stream}"
+        );
+    }
+}
+
+/// Without token IDs or logprobs, streamed chat chunks still carry each
+/// update's score rows on the same choice as its content, framed exactly as
+/// when token IDs are requested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_chat_stream_attaches_activation_scores_to_content() {
+    let endpoint = "/v1/chat/completions";
+    let (_, with_ids) =
+        activation_scores_request(endpoint, true, true, activation_monitor_ready_response()).await;
+    let (status, without_ids) =
+        activation_scores_request(endpoint, true, false, activation_monitor_ready_response()).await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = |choices: &[serde_json::Value]| {
+        choices
+            .iter()
+            .map(|choice| {
+                (
+                    choice["delta"]["content"].clone(),
+                    choice["activation_scores"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(frames(&without_ids), frames(&with_ids));
+    for choice in &without_ids {
+        if choice["delta"]["content"].is_string() {
+            assert!(
+                choice["activation_scores"].is_array(),
+                "content without its scores: {without_ids:?}"
+            );
+        }
+    }
+}
+
+/// An output whose tokens lack score rows (too few rows, or none at all) fails
+/// the request, streaming or collected, and contributes no generated text or
+/// token IDs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_fails_request_with_missing_activation_score_rows() {
+    for row_count in [Some(1), None] {
+        for endpoint in ["/v1/completions", "/v1/chat/completions"] {
+            for stream in [false, true] {
+                let case = format!("{endpoint} stream={stream} rows={row_count:?}");
+                let mut body = json!({
+                    "max_tokens": 8,
+                    "stream": stream,
+                    "return_token_ids": true,
+                    "return_activation_scores": true,
+                });
+                if endpoint == "/v1/chat/completions" {
+                    body["messages"] = json!([{"role": "user", "content": "hi"}]);
+                } else {
+                    body["prompt"] = json!("hi");
+                }
+                let (status, text) = openai_response_from_engine_script(
+                    endpoint,
+                    body,
+                    activation_monitor_ready_response(),
+                    FakeChatBackend::new(),
+                    move |dealer, push| {
+                        boxed_test_future(async move {
+                            let add = recv_engine_message(dealer).await;
+                            let request = decode_add_request(&add);
+                            let mut output = request_output(
+                                &request.request_id,
+                                bytes_to_token_ids(b"ab"),
+                                Some(EngineCoreFinishReason::Length),
+                            );
+                            output.new_activation_scores = row_count.map(|rows| {
+                                Box::new(
+                                    WireNdArray::from_f32(vec![rows, 2], vec![0.5; rows * 2])
+                                        .unwrap(),
+                                )
+                            });
+                            send_outputs(
+                                push,
+                                RequestBatchOutputs {
+                                    outputs: vec![output],
+                                    ..Default::default()
+                                }
+                                .into(),
+                            )
+                            .await;
+                        })
+                    },
+                )
+                .await;
+                let errors: Vec<serde_json::Value> = if stream {
+                    assert_eq!(status, StatusCode::OK, "{case}");
+                    let payloads = sse_json_payloads(&text);
+                    let choices =
+                        payloads.iter().filter_map(|chunk| chunk["choices"].as_array()).flatten();
+                    for choice in choices {
+                        let generated = choice["text"]
+                            .as_str()
+                            .or(choice["delta"]["content"].as_str())
+                            .unwrap_or_default();
+                        assert!(generated.is_empty(), "{case}: {text}");
+                        assert!(
+                            choice["token_ids"].as_array().is_none_or(Vec::is_empty),
+                            "{case}: {text}"
+                        );
+                        assert!(choice.get("activation_scores").is_none(), "{case}: {text}");
+                    }
+                    payloads.into_iter().filter(|chunk| chunk.get("error").is_some()).collect()
+                } else {
+                    assert!(status.is_server_error(), "{case}: {status} {text}");
+                    vec![serde_json::from_str(&text).expect("json body")]
+                };
+                assert_eq!(errors.len(), 1, "{case}: {text}");
+                let message = errors[0]["error"]["message"].as_str().unwrap_or_default();
+                let expected = format!("{} rows for 2 generated tokens", row_count.unwrap_or(0));
+                assert!(message.contains(&expected), "{case}: {text}");
+            }
+        }
+    }
+}
+
+/// Like Python, a score request fails when the engine runs no activation
+/// monitor, rather than succeeding with no scores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_rejects_activation_scores_without_monitor() {
+    for endpoint in ["/v1/completions", "/v1/chat/completions"] {
+        for stream in [false, true] {
+            let (status, _) =
+                activation_scores_request(endpoint, stream, false, default_ready_response()).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{endpoint} stream={stream}"
+            );
+        }
+    }
+}
+
+/// Like Python, a chat request that hides reasoning gets no activation scores
+/// at all, streaming or not, even for the visible content after the reasoning:
+/// the policy is per response, not per update. Covers a reasoning parser from
+/// the registry (Qwen3) and native Harmony (GPT-OSS), which has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_chat_hidden_reasoning_drops_all_activation_scores() {
+    use openai_harmony::chat::{Message, Role};
+
+    let harmony_reasoning =
+        harmony_completion_tokens(&[
+            Message::from_role_and_content(Role::Assistant, "think").with_channel("analysis")
+        ]);
+    let harmony_all = harmony_completion_tokens(&[
+        Message::from_role_and_content(Role::Assistant, "think").with_channel("analysis"),
+        Message::from_role_and_content(Role::Assistant, "the answer is here").with_channel("final"),
+    ]);
+    let (harmony_answer, harmony_tail) = harmony_all[harmony_reasoning.len()..]
+        .split_at(harmony_all.len() - harmony_reasoning.len() - 2);
+    // Separate batches, so the last one is a purely visible update.
+    let cases = [
+        (
+            FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
+            vec![
+                token_ids("<think>think</think>"),
+                bytes_to_token_ids(b"ans"),
+                bytes_to_token_ids(b"wer"),
+            ],
+            "answer",
+        ),
+        (
+            FakeChatBackend::harmony(),
+            vec![
+                harmony_reasoning.clone(),
+                harmony_answer.to_vec(),
+                harmony_tail.to_vec(),
+            ],
+            "the answer is here",
+        ),
+    ];
+    for (backend, batches, answer) in cases {
+        for (stream, include_reasoning) in [(true, false), (false, false), (true, true)] {
+            let case = format!(
+                "{} stream={stream} include_reasoning={include_reasoning}",
+                backend.model_id
+            );
+            let batches = batches.clone();
+            let body = json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "stream": stream,
+                "include_reasoning": include_reasoning,
+                "return_activation_scores": true,
+                "messages": [{"role": "user", "content": "hello"}]
+            });
+            let (status, choices) = openai_choices_from_engine_script(
+                "/v1/chat/completions",
+                body,
+                activation_monitor_ready_response(),
+                backend.clone(),
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        let add = recv_engine_message(dealer).await;
+                        let request = decode_add_request(&add);
+                        let last = batches.len() - 1;
+                        for (i, token_ids) in batches.into_iter().enumerate() {
+                            let finish_reason =
+                                (i == last).then_some(EngineCoreFinishReason::Length);
+                            send_outputs(
+                                push,
+                                RequestBatchOutputs {
+                                    outputs: vec![scored_output(
+                                        &request.request_id,
+                                        token_ids,
+                                        finish_reason,
+                                    )],
+                                    ..Default::default()
+                                }
+                                .into(),
+                            )
+                            .await;
+                        }
+                    })
+                },
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{case}");
+            let content: String = choices
+                .iter()
+                .filter_map(|choice| {
+                    choice["delta"]["content"].as_str().or(choice["message"]["content"].as_str())
+                })
+                .collect();
+            assert_eq!(content, answer, "{case}");
+            let num_rows: usize = choices
+                .iter()
+                .filter_map(|choice| choice["activation_scores"].as_array())
+                .map(Vec::len)
+                .sum();
+            if include_reasoning {
+                assert!(num_rows > 0, "{case}: scores missing: {choices:?}");
+            } else {
+                assert_eq!(num_rows, 0, "{case}: {choices:?}");
+            }
+        }
     }
 }
 
@@ -12688,6 +13315,7 @@ impl Llm for UnavailableLlm {
 /// The facts of a test `Llm` without an engine-core client.
 fn test_llm_info() -> LlmInfo {
     LlmInfo {
+        activation_score_outputs: None,
         max_model_len: 4096,
         model_dtype: None,
         supports_lora: true,

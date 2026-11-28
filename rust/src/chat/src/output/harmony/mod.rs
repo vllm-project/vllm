@@ -414,6 +414,7 @@ async fn harmony_assistant_event_stream(
                         timestamp,
                         token_ids,
                         logprobs,
+                        activation_scores,
                         ..
                     },
                 finished,
@@ -434,6 +435,7 @@ async fn harmony_assistant_event_stream(
                     y.yield_ok(AssistantEvent::LogprobsDelta {
                         logprobs,
                         token_ids,
+                        activation_scores,
                     })
                     .await;
                 }

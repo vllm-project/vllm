@@ -79,6 +79,7 @@ fn decoded_tokens(
             token_ids,
             logprobs,
             sampling_mask: None,
+            activation_scores: None,
         },
         finished: finished.map(Box::new),
     }

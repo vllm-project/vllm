@@ -212,6 +212,8 @@ pub enum ChatEvent {
     LogprobsDelta {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
+        /// Activation monitor scores aligned with `token_ids`, when requested.
+        activation_scores: Option<WireNdArray>,
     },
     /// One assistant output block has ended.
     BlockEnd {

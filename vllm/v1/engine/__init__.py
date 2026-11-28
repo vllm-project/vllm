@@ -181,6 +181,9 @@ class EngineCoreReadyResponse:
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None
+    # Name and score_type of each activation monitor score column, for
+    # frontends without a VllmConfig (the Rust frontend) to list on /v1/models.
+    activation_score_outputs: list[dict[str, str]] | None = None
 
 
 class EngineCoreRequest(

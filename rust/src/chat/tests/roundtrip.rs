@@ -1186,6 +1186,7 @@ fn decoded_completion_stream(
                     token_ids: chunk.token_ids,
                     logprobs: None,
                     sampling_mask: None,
+                    activation_scores: None,
                 },
                 finished: finished.map(Box::new),
             });

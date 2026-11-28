@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use tracing::Span;
 use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
+use vllm_engine_core_client::protocol::handshake::ActivationScoreOutput;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -70,6 +71,8 @@ pub struct LlmInfo {
     /// The engine configuration that the `system_fingerprint` of responses
     /// describes.
     pub fingerprint: LlmFingerprint,
+    /// Activation monitor score columns, when the engine has a monitor.
+    pub activation_score_outputs: Option<Vec<ActivationScoreOutput>>,
 }
 
 /// Token-level generation: a [`GenerateRequest`] in, a [`GenerateOutput`]
@@ -177,6 +180,7 @@ impl EngineCoreLlm {
                 &client.ready_responses(),
                 client.data_parallel_size(),
             ),
+            activation_score_outputs: client.ready_response().activation_score_outputs.clone(),
         };
         let admission = Admission::new(client.model_name(), AdmissionLimits::default());
         Self {
@@ -301,6 +305,12 @@ impl EngineCoreLlm {
     ) -> Result<Vec<GenerateOutputStream>> {
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
         self.check_mm_embeds_fit(req.mm_features.as_ref())?;
+        // Like Python's input processor; the engine itself would just return
+        // no score rows.
+        if req.sampling_params.return_activation_scores && !self.client.supports_activation_scores()
+        {
+            return Err(Error::ActivationMonitorMissing);
+        }
 
         // Clamp the request's stream interval to the frontend-level one, like
         // Python. Engine-core ignores it; the client batches deliveries by it.
@@ -382,6 +392,8 @@ impl EngineCoreLlm {
         let prompt_len = prompt_token_ids.len() as u32;
         let watermark_requested =
             (engine_request.sampling_params.as_ref()).is_some_and(|p| p.watermarking);
+        let activation_scores_requested =
+            (engine_request.sampling_params.as_ref()).is_some_and(|p| p.return_activation_scores);
 
         let stream = self.client.call_observed(engine_request, Box::new(admission)).await?;
 
@@ -401,6 +413,7 @@ impl EngineCoreLlm {
         Ok(GenerateOutputStream::new(
             prompt_token_ids.clone(),
             remote_prefill_cached_tokens,
+            activation_scores_requested,
             stream,
             request_metrics,
             guard,
