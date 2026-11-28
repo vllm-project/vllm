@@ -3,6 +3,8 @@
 """E2E tests for render endpoints via `vllm launch` (GPU-less serving)."""
 
 import hashlib
+import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -11,6 +13,9 @@ import pytest_asyncio
 from tests.utils import RemoteLaunchRenderServer
 
 MODEL_NAME = "vllm-project/tiny-random-LlamaForCausalLM"
+FINGERPRINT_FIXTURE = (
+    Path(__file__).parents[3] / "renderers" / "render_fingerprint_fixture"
+)
 
 
 @pytest.fixture(scope="module")
@@ -275,3 +280,30 @@ def test_render_fingerprint_keeps_a_long_inline_chat_template():
         response = httpx.get(srv.url_for("inference/v1/render_fingerprint"))
 
     assert response.json()["manifest"]["flags"]["chat_template"] == template
+
+
+def test_render_fingerprint_flags_match_the_shared_fixture(tmp_path):
+    """The shared fixture pins the `flags` each frontend must report for one
+    set of command-line flags. The server must map those flags to the same
+    manifest keys, or two frontends with equal flags would never match."""
+    expected = json.loads(
+        (FINGERPRINT_FIXTURE / "expected.json").read_text(encoding="utf-8")
+    )["manifest"]["flags"]
+    template = tmp_path / "template.jinja"
+    template.write_bytes(expected["chat_template"].encode())
+    args = [
+        "--chat-template",
+        str(template),
+        "--chat-template-content-format",
+        expected["chat_template_content_format"],
+        "--default-chat-template-kwargs",
+        json.dumps(expected["default_chat_template_kwargs"]),
+        "--reasoning-parser",
+        expected["reasoning_parser"],
+        "--trust-request-chat-template",
+    ]
+
+    with RemoteLaunchRenderServer(MODEL_NAME, args, max_wait_seconds=120) as srv:
+        response = httpx.get(srv.url_for("inference/v1/render_fingerprint"))
+
+    assert response.json()["manifest"]["flags"] == expected
