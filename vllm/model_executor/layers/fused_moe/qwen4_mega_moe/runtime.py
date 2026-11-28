@@ -303,7 +303,6 @@ class Qwen4MegaMoEWorkspace:
         # From push_big_min_tokens on, push_ctas_big CTAs push (0 = off).
         self.push_ctas_big = int(os.environ.get("Q4MOE_PUSH_CTAS_BIG", "32"))
         self.push_big_min_tokens = _switch_point("PUSH_BIG_MIN")
-        self.push_warps = int(os.environ.get("Q4MOE_PUSH_WARPS", "11"))
         self._pushers: dict = {}
         ptrs = [int(p) for p in self.handle.buffer_ptrs]
         # Combine slot of this rank on each home rank: comb[rank][t].
@@ -454,9 +453,7 @@ class Qwen4MegaMoEWorkspace:
         ctas = self.push_ctas_big if big else self.push_ctas
         key = (ctas, stream_group)
         if key not in self._pushers:
-            self._pushers[key] = DispatchPush(
-                self.cap, ctas, stream_group, self.push_warps
-            )
+            self._pushers[key] = DispatchPush(self.cap, ctas, stream_group)
         return self._pushers[key]
 
     def _fc1(

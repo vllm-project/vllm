@@ -13,6 +13,8 @@ to the token's home rank, then each rank sums at most `NUM_RANKS` partial
 rows per token in fp32.
 """
 
+import copy
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -673,33 +675,45 @@ class DispatchPush:
     """
 
     LAG = 2  # units accounted once this many newer ones were committed
+    MAX_WARPS = 16
 
     def __init__(
         self,
         cap: int,
         num_ctas: int,
         stream_group: int,
-        warps: int = 8,
         ring: int = 2,
     ):
         self.cap = cap
         self.num_ctas = num_ctas
-        # pushing warps (the CTA may have more; they only join the barriers)
-        self.warps = warps
+        # pushing warps, set by `fit` from the host kernel's smem (the CTA may
+        # have more; they only join the barriers)
+        self.warps = 0
         # 4-row units per warp being loaded / sent (>= 2)
         self.ring = ring
         self.num_groups = LOCAL_EXPERTS // stream_group
         self.num_segs = self.num_groups * (NUM_RANKS - 1)
         assert self.num_groups <= MAX_GROUPS
-        assert (2 * MAX_SEGS + 32 + warps * self.LAG) * 4 <= self.TABLE_BYTES
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
 
-    # segment unit starts, counts, per-warp lag queues (up to 16 warps)
-    TABLE_BYTES = max(2048, (2 * MAX_SEGS + 32 + 16 * LAG) * 4 + 127) // 128 * 128
+    # segment unit starts, counts, per-warp lag queues
+    TABLE_BYTES = (
+        max(2048, (2 * MAX_SEGS + 32 + MAX_WARPS * LAG) * 4 + 127) // 128 * 128
+    )
 
     def key(self):
-        return (self.cap, self.num_ctas, self.num_groups, self.warps, self.ring)
+        return (self.cap, self.num_ctas, self.num_groups, self.ring)
+
+    def fit(self, smem_bytes: int, cta_warps: int) -> "DispatchPush":
+        """Copy pushing on as many of the CTA's `cta_warps` warps as
+        `smem_bytes` of staging hold."""
+        unit = self.ring * 4 * SLOT_BYTES
+        warps = min(cta_warps, self.MAX_WARPS, (smem_bytes - self.TABLE_BYTES) // unit)
+        assert warps > 0, (smem_bytes, unit)
+        p = copy.copy(self)
+        p.warps = warps
+        return p
 
     def smem_bytes(self) -> int:
         """Shared memory of `run` besides its mbarriers (128 B aligned)."""

@@ -117,11 +117,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # source's whole-dispatch counter reached epoch + 1). 0 = off.
         self.stream_group = stream_group
         self.stream_sources = stream_sources
-        # qwen4_mega_moe: object with ``num_ctas``, ``warps``, ``ring``,
-        # ``smem_bytes()`` and ``run(peers, rank, lws, cta, smem, mbars)``. Its
-        # first ``num_ctas`` CTAs run it (staging in the B stages) before
-        # their roles; tiles are then claimed from a counter, so these CTAs
-        # join the GEMM once done.
+        # qwen4_mega_moe: object with ``num_ctas``, ``ring``, ``fit(smem,
+        # warps)`` (a copy sized to the B stages, with ``warps``) and ``run(peers,
+        # rank, lws, cta, smem, mbars)``. Its first ``num_ctas`` CTAs run it
+        # (staging in the B stages) before their roles; tiles are then claimed
+        # from a counter, so these CTAs join the GEMM once done.
         self.pusher = pusher
         # B (weight) tiles are read once per call: load them evict-first so
         # they do not push the FC1 output out of L2 before FC2 reads it.
@@ -554,11 +554,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # Define shared storage for kernel
         num_push_mbar = 1
         if cutlass.const_expr(self.pusher is not None):
-            num_push_mbar = self.pusher.warps * self.pusher.ring
             b_bytes = (
                 cute.cosize(self.b_smem_layout_staged.outer) * self.b_dtype.width // 8
             )
-            assert b_bytes >= self.pusher.smem_bytes(), (b_bytes, self.pusher)
+            self.pusher = self.pusher.fit(b_bytes, self.threads_per_cta // 32)
+            num_push_mbar = self.pusher.warps * self.pusher.ring
 
         @cute.struct
         class SharedStorage:
