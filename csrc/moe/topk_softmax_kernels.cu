@@ -995,6 +995,17 @@ void dispatch_topk_launch(
     }
 }
 
+// The kernels write each token's top-k results as one dense row.
+static void check_topk_outputs(const torch::stable::Tensor& topk_weights,
+                               const torch::stable::Tensor& topk_indices,
+                               const torch::stable::Tensor& token_expert_indices)
+{
+    STD_TORCH_CHECK(topk_weights.is_contiguous(), "topk_weights must be contiguous");
+    STD_TORCH_CHECK(topk_indices.is_contiguous(), "topk_indices must be contiguous");
+    STD_TORCH_CHECK(token_expert_indices.is_contiguous(),
+                    "token_expert_indices must be contiguous");
+}
+
 void topk_softmax(
     torch::stable::Tensor& topk_weights,                // [num_tokens, topk]
     torch::stable::Tensor& topk_indices,                // [num_tokens, topk]
@@ -1011,6 +1022,10 @@ void topk_softmax(
                     "gating_output's last dimension must be contiguous");
     const auto num_tokens = gating_output.numel() / num_experts;
     const int topk = topk_weights.size(-1);
+    check_topk_outputs(topk_weights, topk_indices, token_expert_indices);
+    if (num_tokens == 0) {
+        return;
+    }
 
     const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
     const bool needs_workspace = !is_pow_2 || num_experts > 256 ||
@@ -1057,6 +1072,10 @@ void topk_sigmoid(
                     "gating_output's last dimension must be contiguous");
     const auto num_tokens = gating_output.numel() / num_experts;
     const int topk = topk_weights.size(-1);
+    check_topk_outputs(topk_weights, topk_indices, token_expert_indices);
+    if (num_tokens == 0) {
+        return;
+    }
 
     const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
     const bool needs_workspace = !is_pow_2 || num_experts > 256 ||
