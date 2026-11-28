@@ -45,8 +45,9 @@ KV_CACHE_DTYPES = [
 
 
 def _needle_prompt_factory(tok):
-    """`prompt(text, question, n_tokens)`: a chat prompt of exactly `n_tokens`
-    tokens with `text` at the start and `question` at the end."""
+    """`prompt(text, question, n_tokens, answer="")`: a chat prompt of exactly
+    `n_tokens` tokens with `text` at the start, then `question` and the start of
+    the assistant's `answer` at the end."""
     head, end = tok.apply_chat_template(
         [{"role": "user", "content": "@@"}],
         tokenize=False,
@@ -55,9 +56,9 @@ def _needle_prompt_factory(tok):
     ).split("@@")
     filler = tok.encode("The grass is green. The sky is blue. " * 300)
 
-    def prompt(text, question, n_tokens):
+    def prompt(text, question, n_tokens, answer=""):
         pre = tok.encode(head + text)
-        post = tok.encode(question + end)
+        post = tok.encode(question + end + answer)
         ids = pre + filler[: n_tokens - len(pre) - len(post)] + post
         assert len(ids) == n_tokens
         return TokensPrompt(prompt_token_ids=ids)
@@ -100,7 +101,15 @@ def test_cache_read_keeps_needle(vllm_runner, monkeypatch, kv_cache_dtype, layou
         for n_tokens, n_cached in NEEDLE_LENS.items():
             longer = prompt("", " Summarize.", n_tokens + 64)
             for code in CODES:
-                needle = prompt(f"The secret code is {code}.", QUESTION, n_tokens)
+                # The prompt ends with the start of the answer, so the first
+                # generated token (the code's first digit) comes from the shared
+                # step itself; the trailing space is its own token in Qwen3.
+                needle = prompt(
+                    f"The secret code is {code}.",
+                    QUESTION,
+                    n_tokens,
+                    "The secret code is ",
+                )
                 if layout == "prefix":
                     head = TokensPrompt(
                         prompt_token_ids=needle["prompt_token_ids"][:n_cached]
