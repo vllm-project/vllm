@@ -86,11 +86,9 @@ _NO_TINY_SORT = (
     "sort for these sizes is not implemented. Set Q4MOE_TINY_SORT=0 to sort "
     "them with all DispatchSort CTAs instead."
 )
-# FC1's first-tile prefetch runs while DispatchSort sorts the received tokens
-# and takes M-tile m as local expert m. Below the first bound the sort is too
-# short to pay for it; above the second the experts get a second M-tile
-# (about 105 rows each on average) and the guess fails.
-FC1_PREFETCH_RECV_TOKENS = (256, 5376)
+# FC1's first-tile prefetch runs while DispatchSort sorts the received tokens;
+# below this bound the sort is too short to pay for it.
+FC1_PREFETCH_RECV_TOKENS = 256
 # FC1's A-scale warp pays once the experts get about 140 rows each.
 FC1_SFA_WARP_RECV_TOKENS = 7168
 
@@ -243,13 +241,16 @@ class Qwen4MegaMoEWorkspace:
         # Up to this many tokens, FC2's CTAs L2-prefetch the weights of their
         # first tile while FC1 finishes.
         self.fc2_prefetch_max_tokens = _switch_point("FC2_PREFETCH_MAX")
-        # From fc1_prefetch_min_tokens to fc1_prefetch_max_tokens, while
-        # DispatchSort triggers FC1 before sorting (PDL), FC1's CTAs
-        # L2-prefetch the weights of their first fc1_prefetch_tiles tiles
-        # during the sort.
-        self.fc1_prefetch_min_tokens, self.fc1_prefetch_max_tokens = (
-            int(os.environ.get(f"Q4MOE_FC1_PREFETCH_{k}", recv // NUM_RANKS))
-            for k, recv in zip(("MIN", "MAX"), FC1_PREFETCH_RECV_TOKENS)
+        # From fc1_prefetch_min_tokens, while DispatchSort triggers FC1 before
+        # sorting (the early trigger), FC1's CTAs L2-prefetch the weights of
+        # their first fc1_prefetch_tiles tiles during the sort, taking M-tile
+        # m as local expert m. That holds while the experts have one M-tile
+        # each (up to about 5376 received tokens, 105 rows per expert), above
+        # the early-trigger window on every EP.
+        self.fc1_prefetch_min_tokens = int(
+            os.environ.get(
+                "Q4MOE_FC1_PREFETCH_MIN", FC1_PREFETCH_RECV_TOKENS // NUM_RANKS
+            )
         )
         self.fc1_prefetch_tiles = 2
         # In this range, DispatchSort (with PDL) launches FC1 right after its
@@ -334,9 +335,8 @@ class Qwen4MegaMoEWorkspace:
             bounds |= {self.evict_first_max_tokens, self.evict_first_max_tokens + 1}
         if self.fc2_prefetch_max_tokens:
             bounds |= {self.fc2_prefetch_max_tokens, self.fc2_prefetch_max_tokens + 1}
-        if self.fc1_prefetch_min_tokens <= self.fc1_prefetch_max_tokens:
-            for b in (self.fc1_prefetch_min_tokens, self.fc1_prefetch_max_tokens):
-                bounds |= {max(b - 1, 1), b, b + 1}
+        b = self.fc1_prefetch_min_tokens
+        bounds |= {max(b - 1, 1), b, b + 1}
         if self.early_trigger_min_tokens <= self.early_trigger_max_tokens:
             for b in (self.early_trigger_min_tokens, self.early_trigger_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
@@ -674,9 +674,7 @@ class Qwen4MegaMoEWorkspace:
         fc1_pf = 0
         if exact:
             fc1_pf = self.fc1_exact_tiles
-        elif mode_d > 0 and (
-            self.fc1_prefetch_min_tokens <= hint <= self.fc1_prefetch_max_tokens
-        ):
+        elif mode_d > 0 and hint >= self.fc1_prefetch_min_tokens:
             fc1_pf = self.fc1_prefetch_tiles
         self._fc1(
             w,
