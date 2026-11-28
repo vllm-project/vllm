@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -32,6 +32,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
@@ -82,13 +83,38 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
-# Reply-first scheduling: while replies need the GPU, a zero-token warm-up waits
-# REPLY_FIRST_HOLDBACK_S seconds after queuing, then shares
-# REPLY_FIRST_WARMUP_TOKENS tokens per step with the other warm-ups. At most
-# REPLY_FIRST_WARMUP_SLOTS warm-ups hold a running slot.
-REPLY_FIRST_WARMUP_SLOTS = 4
-REPLY_FIRST_HOLDBACK_S = 0.2
-REPLY_FIRST_WARMUP_TOKENS = 1536
+
+class ReplyFirstBudget(NamedTuple):
+    """While replies need the GPU, a zero-token warm-up waits `holdback_s` after
+    queuing, then shares `warmup_tokens` tokens per step with the other
+    warm-ups; at most `warmup_slots` warm-ups hold a running slot."""
+
+    warmup_slots: int
+    holdback_s: float
+    # None: a sixteenth of the step's token budget, up to 512.
+    warmup_tokens: int | None
+
+
+# Budgets measured with Gemma 4 31B, by GPU model.
+REPLY_FIRST_BUDGETS = {
+    "B200": ReplyFirstBudget(warmup_slots=4, holdback_s=0.2, warmup_tokens=1536),
+    "H200": ReplyFirstBudget(warmup_slots=4, holdback_s=1.0, warmup_tokens=512),
+}
+
+
+def get_reply_first_budget(max_num_active_reqs: int) -> ReplyFirstBudget:
+    """The budget measured on this GPU model, else a quarter of the active
+    slots, a 1 s holdback and the default token share."""
+    if current_platform.is_cuda():
+        gpu_name = current_platform.get_device_name().split()
+        for model, budget in REPLY_FIRST_BUDGETS.items():
+            if model in gpu_name:
+                return budget
+    return ReplyFirstBudget(
+        warmup_slots=max(1, max_num_active_reqs // 4),
+        holdback_s=1.0,
+        warmup_tokens=None,
+    )
 
 
 class Scheduler(SchedulerInterface):
@@ -147,13 +173,18 @@ class Scheduler(SchedulerInterface):
             and self.scheduler_config.enable_chunked_prefill
             and self.scheduler_config.prefill_schedule_interval == 1
         )
+        (
+            self.reply_first_prefill_slots,
+            self.reply_first_holdback_s,
+            self.reply_first_warmup_tokens,
+        ) = get_reply_first_budget(self.max_num_active_reqs)
         if self.reply_first:
             logger.info(
                 "Reply-first scheduling enabled (%d warm-up slots, "
-                "holdback=%.2fs, warmup_tokens=%d)",
-                REPLY_FIRST_WARMUP_SLOTS,
-                REPLY_FIRST_HOLDBACK_S,
-                REPLY_FIRST_WARMUP_TOKENS,
+                "holdback=%.2fs, warmup_tokens=%s)",
+                self.reply_first_prefill_slots,
+                self.reply_first_holdback_s,
+                self.reply_first_warmup_tokens,
             )
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
@@ -842,7 +873,13 @@ class Scheduler(SchedulerInterface):
             )
         )
         # Aged warm-ups share a small allowance while replies need the GPU.
-        warmup_tokens = min(REPLY_FIRST_WARMUP_TOKENS, token_budget)
+        warmup_cap = getattr(self, "reply_first_warmup_tokens", None)
+        holdback_s = getattr(self, "reply_first_holdback_s", 1.0)
+        warmup_tokens = (
+            min(warmup_cap, token_budget)
+            if warmup_cap is not None
+            else min(512, max(1, token_budget // 16))
+        )
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -851,8 +888,7 @@ class Scheduler(SchedulerInterface):
             limit_warmup = reply_work and request.prefill_only
             if limit_warmup and (
                 not warmup_tokens
-                or scheduled_timestamp - request.reply_first_queued_at
-                < REPLY_FIRST_HOLDBACK_S
+                or scheduled_timestamp - request.reply_first_queued_at < holdback_s
             ):
                 req_index += 1
                 continue
@@ -1203,12 +1239,14 @@ class Scheduler(SchedulerInterface):
                     and request_queue is not self.kv_holding_waiting
                 )
                 limit_warmup = reply_work and request.prefill_only
-                if (new_warmup_slot and warmup_slots >= REPLY_FIRST_WARMUP_SLOTS) or (
+                if (
+                    new_warmup_slot and warmup_slots >= self.reply_first_prefill_slots
+                ) or (
                     limit_warmup
                     and (
                         not warmup_tokens
                         or scheduled_timestamp - request.reply_first_queued_at
-                        < REPLY_FIRST_HOLDBACK_S
+                        < holdback_s
                     )
                 ):
                     skip_request(request_queue, track_capacity=False)

@@ -165,12 +165,7 @@ def engine():
     load(
         ns,
         "vllm/v1/core/sched/scheduler.py",
-        {
-            "Scheduler",
-            "REPLY_FIRST_WARMUP_SLOTS",
-            "REPLY_FIRST_HOLDBACK_S",
-            "REPLY_FIRST_WARMUP_TOKENS",
-        },
+        {"Scheduler"},
         {
             "update_from_output",
             "_update_after_schedule",
