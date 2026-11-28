@@ -36,6 +36,15 @@ def test_unreadable_state_reads_as_none(tmp_path, raw):
     assert read_expert_loads(str(tmp_path / "missing.json")) == {}
 
 
+def test_a_deeply_nested_file_is_ignored_and_replaced(tmp_path):
+    # json raises RecursionError on deep nesting, which is not a ValueError
+    path = tmp_path / "eplb.json"
+    path.write_text("[" * 100_000 + "]" * 100_000)
+    assert read_expert_loads(str(path)) == {}
+    write_expert_loads(str(path), {L0: [1, 0, 2]})
+    assert read_expert_loads(str(path)) == {L0: [1, 0, 2]}
+
+
 @pytest.mark.parametrize(
     "loads",
     [
@@ -44,6 +53,7 @@ def test_unreadable_state_reads_as_none(tmp_path, raw):
         "[NaN, 1, 1, 1]",
         f"[{2**63}, 1, 1, 1]",  # does not fit the int64 load
         "[-1, 1, 1, 1]",
+        "[-0.5, 1, 1, 1]",  # negative, although int() would read it as 0
         '["1", 1, 1, 1]',
         "7",
     ],
