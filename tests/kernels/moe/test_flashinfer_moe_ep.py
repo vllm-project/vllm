@@ -26,7 +26,8 @@ FlashInfer installed.
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -66,6 +67,12 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
     PassThroughPrepareAndFinalize,
 )
+from vllm.model_executor.layers.fused_moe.runner import moe_runner
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
@@ -1370,6 +1377,163 @@ def test_sm90_mxfp4_router_emits_the_kernel_id_dtype(monkeypatch: pytest.MonkeyP
             PassThroughPrepareAndFinalize(), FlashInferMoeEpExperts(moe, quant_config)
         )
         assert kernel.prepare_finalize.topk_indices_dtype() is dtype
+
+
+def _megakernel_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    launches: list[str],
+    *,
+    weight_format: str = "mxfp4",
+    routing_method: RoutingMethodType = RoutingMethodType.DeepseekV4,
+    fold: bool = False,
+) -> MoERunner:
+    """A `MoERunner` on the stand-in megakernel whose modules log their
+    launches, with the custom op logged as "op"."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    _fake_mega_layer(
+        monkeypatch,
+        moe_ep,
+        [],
+        supports_direct_output=True,
+        supports_output_addend=fold,
+    )
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    monkeypatch.setattr(
+        moe_runner, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(moe_runner, "tensor_model_parallel_all_reduce", lambda x: x)
+    monkeypatch.setattr(moe_runner, "get_current_vllm_config", lambda: None)
+    monkeypatch.setattr(
+        moe_runner, "register_layer_for_moe_forward_op", lambda *_: None
+    )
+    monkeypatch.setattr(MoERunner, "_sequence_parallel_context", nullcontext)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    # The modular kernel then allocates without the workspace manager.
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: True)
+    moe = replace(
+        make_dummy_moe_config(
+            num_experts=TINY_SM90.num_experts,
+            experts_per_token=TINY_SM90.top_k,
+            hidden_dim=TINY_SM90.hidden_size,
+            intermediate_size=TINY_SM90.intermediate_size,
+        ),
+        moe_backend=FLASHINFER_MOE_EP_CUTEDSL,
+        routing_method=routing_method,
+    )
+    quant_config = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
+    )
+    experts = FlashInferMoeEpExperts(moe, quant_config)
+    experts._adapter = (
+        FlashInferMoeEp(
+            moe,
+            _tiny_block_fp8_weights(),
+            apply_topk_in_fc1=apply_topk_in_fc1(moe),
+            weight_format="fp8_block",
+        )
+        if weight_format == "fp8_block"
+        else _sm90_fp4_adapter(moe)
+    )
+    method = object.__new__(Mxfp4MoEMethod)
+    method.mxfp4_backend = Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL
+    method.moe_kernel = mk.FusedMoEKernel(PassThroughPrepareAndFinalize(), experts)
+
+    def logged(name: str, result: Callable) -> Callable:
+        def launch(*args, **kwargs):
+            launches.append(name)
+            return result(*args, **kwargs)
+
+        return launch
+
+    def select_experts(hidden_states: torch.Tensor, **kwargs):
+        shape = (len(hidden_states), moe.experts_per_token)
+        return torch.ones(shape), torch.zeros(shape, dtype=torch.int64)
+
+    weight = torch.zeros(1, 1, 1)
+    routed = SimpleNamespace(
+        quant_method=method,
+        w13_weight=weight,
+        w2_weight=weight,
+        activation=MoEActivation.SILU,
+        global_num_experts=moe.num_experts,
+        apply_router_weight_on_input=False,
+        expert_map=None,
+        _ensure_moe_quant_config_init=lambda: None,
+    )
+    routed.forward_modular = lambda **kwargs: method.apply(layer=routed, **kwargs)
+    runner = MoERunner(
+        "moe",
+        moe,
+        SimpleNamespace(select_experts=logged("topk", select_experts)),
+        routed,
+        gate=_Logged(logged("gate", lambda x: (x, None))),
+        shared_experts=_Logged(logged("shared", lambda x: x * 4)),
+    )
+    runner._forward_entry = logged(
+        "op",
+        lambda x, logits, shared_input, input_ids, *_: runner._forward_impl(
+            x, logits, shared_input, input_ids
+        ),
+    )
+    return runner
+
+
+class _Logged(torch.nn.Module):
+    def __init__(self, forward: Callable) -> None:
+        super().__init__()
+        self.forward = forward
+
+
+@pytest.mark.parametrize(
+    "weight_format, routing_method, capturing, expected",
+    [
+        ("mxfp4", RoutingMethodType.DeepseekV4, True, ["gate", "fork"]),
+        ("mxfp4", RoutingMethodType.TopK, True, ["fork", "gate"]),
+        ("fp8_block", RoutingMethodType.DeepseekV4, True, ["fork", "gate"]),
+        ("mxfp4", RoutingMethodType.DeepseekV4, False, ["gate", "shared"]),
+        ("fp8_block", RoutingMethodType.DeepseekV4, False, ["fork", "gate"]),
+    ],
+    ids=["dsv4", "topk", "fp8-block", "dsv4-uncaptured", "fp8-block-uncaptured"],
+)
+def test_shared_experts_placement_around_the_megakernel(
+    monkeypatch: pytest.MonkeyPatch,
+    weight_format: str,
+    routing_method: RoutingMethodType,
+    capturing: bool,
+    expected: list[str],
+):
+    """Beside a Hopper FP4 megakernel the shared experts take the second
+    stream only inside a CUDA graph, where the DeepSeek-V4 router forks them
+    behind its gate GEMM. Other layers fork before the gate, captured or not."""
+    launches: list[str] = []
+    runner = _megakernel_runner(
+        monkeypatch,
+        launches,
+        weight_format=weight_format,
+        routing_method=routing_method,
+    )
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    shared = runner.shared_experts
+    assert shared is not None
+    shared._stream = object()
+
+    def fork(x: torch.Tensor) -> bool:
+        if (
+            shared._determine_shared_experts_order(x)
+            is SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+        ):
+            launches.append("fork")
+            shared._output[0] = x
+            return True
+        return False
+
+    monkeypatch.setattr(shared, "maybe_forward_async", fork)
+    monkeypatch.setattr(shared, "wait", lambda: None)
+    hidden_states = torch.ones(3, TINY_SM90.hidden_size, dtype=torch.bfloat16)
+    runner._forward_impl(hidden_states, torch.empty(0), hidden_states)
+
+    assert launches[:2] == expected
 
 
 @pytest.mark.parametrize(
