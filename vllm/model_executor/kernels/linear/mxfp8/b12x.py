@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import torch
 
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
@@ -12,7 +13,14 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
-from vllm.utils.b12x import B12xWarmupUnit, reuse_packed_weight_storage
+from vllm.utils.b12x import (
+    B12xWarmupUnit,
+    plan_b12x_blockscaled,
+    reuse_packed_weight_storage,
+)
+from vllm.utils.b12x import (
+    get_b12x_blockscaled as _import_b12x_blockscaled,
+)
 from vllm.utils.b12x import (
     get_b12x_mxfp8_linear as _import_b12x_mxfp8,
 )
@@ -43,7 +51,12 @@ def _apply_b12x_mxfp8_packed_linear(
 
 
 class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
-    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path."""
+    """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path.
+
+    BF16 models quantize activations to MXFP8 on every call, from a plan made at
+    load, including the calls of up to 8 rows that b12x's default runs with BF16
+    activations.
+    """
 
     @classmethod
     def is_supported(
@@ -104,6 +117,37 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         replace_parameter(layer, "weight_scale", weight_scale.new_empty((0,)))
         layer.b12x_warmup_provider = self
 
+        query_fields = dict(
+            recipe="mxfp8",
+            in_features=packed_weight.in_features,
+            padded_in_features=packed_weight.padded_in_features,
+            out_features=packed_weight.out_features,
+            activation_mode="quantized",
+        )
+        # A weight reload keeps the prepared plan when the shapes are unchanged.
+        planned = getattr(layer, "b12x_mxfp8_plan_query", None)
+        if planned is not None and all(
+            getattr(planned, name) == value for name, value in query_fields.items()
+        ):
+            return
+        layer.b12x_mxfp8_plan = layer.b12x_mxfp8_plan_query = None
+        # b12x plans packed MXFP8 for BF16 sources only.
+        if torch.get_default_dtype() != torch.bfloat16:
+            return
+        vllm_config = get_current_vllm_config()
+        # Compiled calls always use the plan (see apply_weights), so a model
+        # that compiles its multimodal encoder, whose calls can exceed the
+        # capacity, is not planned.
+        if vllm_config.compilation_config.compile_mm_encoder:
+            return
+        blockscaled = _import_b12x_blockscaled()
+        assert blockscaled is not None
+        query, plan = plan_b12x_blockscaled(
+            blockscaled, vllm_config, query_fields, a16_max_tokens=0
+        )
+        layer.b12x_mxfp8_plan = plan
+        layer.b12x_mxfp8_plan_query = query
+
     def get_b12x_warmup_unit(
         self,
         layer: torch.nn.Module,
@@ -112,6 +156,24 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
     ) -> B12xWarmupUnit:
         packed_weight = layer.b12x_mxfp8_packed_weight
         device = torch.device(packed_weight.weight.values.device)
+        plan = layer.b12x_mxfp8_plan
+        if plan is not None:
+
+            def compile_plan() -> None:
+                for tokens in sorted(set(token_counts) | set(plan.token_counts)):
+                    source = torch.zeros(
+                        (tokens, int(packed_weight.in_features)),
+                        dtype=output_dtype,
+                        device=device,
+                    )
+                    self.apply_weights(layer, source)
+
+            return B12xWarmupUnit(
+                name="MXFP8",
+                # Every layer owns a plan that must be prepared before capture.
+                key=(type(self), plan.handle, output_dtype),
+                compile=compile_plan,
+            )
 
         def compile() -> None:
             mxfp8 = _import_b12x_mxfp8()
@@ -148,4 +210,24 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
+        plan = layer.b12x_mxfp8_plan
+        # Calls above the planned capacity (the scheduler's token budget), such
+        # as vision-encoder patches, keep b12x's per-call choice, which also
+        # quantizes calls of more than 8 rows. Compiled code cannot branch on
+        # the row count and always uses the plan.
+        if plan is None or (
+            not torch.compiler.is_compiling()
+            and x.shape[:-1].numel() > layer.b12x_mxfp8_plan_query.num_tokens
+        ):
+            return _apply_b12x_mxfp8_packed_linear(layer, x, bias)
+        mxfp8 = _import_b12x_mxfp8()
+        assert mxfp8 is not None
+        output = mxfp8.mm(
+            x.reshape(-1, x.shape[-1]).contiguous(),
+            layer.b12x_mxfp8_packed_weight,
+            plan=plan,
+            required_mode="any",
+        )
+        if bias is not None:
+            output = output + bias
+        return output.view(*x.shape[:-1], output.shape[-1])
