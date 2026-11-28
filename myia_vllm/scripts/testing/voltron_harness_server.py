@@ -1394,11 +1394,28 @@ FACADE_HELP = {
 }
 
 
+def _first_json_value(text, opener):
+    """Premier objet (`{`) ou tableau (`[`) JSON complet balayé dans du texte.
+    La fin de la valeur vient du parseur (raw_decode), jamais de la dernière
+    accolade : une phrase qui SUIT l'objet et contient une `}` — ou un second
+    objet — ne casse plus la lecture (revue #617). None si rien ne se parse."""
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != opener:
+            continue
+        try:
+            obj, _ = dec.raw_decode(text, i)
+        except ValueError:
+            continue
+        return obj
+    return None
+
+
 def task_from_text(text):
     """Contenu du dernier message user → (nature, tâche). 'task' : l'objet JSON
-    de POST /v1/task, seul, en bloc ```json, ou imbriqué dans du texte (première
-    `{` … dernière `}`) ; 'batch' : un tableau JSON — plusieurs tâches, un job ;
-    'invalid' : tâche annoncée mais JSON cassé, `tâche` porte l'erreur ;
+    de POST /v1/task, seul, en bloc ```json, ou imbriqué dans du texte (premier
+    objet que le parseur referme) ; 'batch' : un tableau JSON — plusieurs tâches,
+    un job ; 'invalid' : tâche annoncée mais JSON cassé, `tâche` porte l'erreur ;
     'help' : rien de reconnaissable."""
     text = (text or "").strip()
     if text.startswith(("{", "[")):
@@ -1411,18 +1428,26 @@ def task_from_text(text):
             return "task", obj
         return ("batch", None) if isinstance(obj, list) else ("help", None)
     fenced = [m.group(1).strip() for m in _FENCE_RE.finditer(text)]
-    embedded = [text[text.index("{"):text.rindex("}") + 1]] if "{" in text and "}" in text else []
-    for i, cand in enumerate(fenced + embedded):
+    for cand in fenced:
         try:
             obj = json.loads(cand)
         except Exception as exc:
-            if i == 0 and cand.startswith("{"):
+            if cand.startswith("{"):
                 return "invalid", f"JSON invalide ({exc})"
             continue
         if isinstance(obj, dict):
             return "task", obj
         if isinstance(obj, list):
             return "batch", None
+    obj = _first_json_value(text, "{")
+    if isinstance(obj, dict):
+        return "task", obj
+    if "{" in text and "}" in text:
+        # rien ne se referme : rendre l'erreur du premier objet, pas le silence
+        try:
+            json.loads(text[text.index("{"):text.rindex("}") + 1])
+        except Exception as exc:
+            return "invalid", f"JSON invalide ({exc})"
     return "help", None
 
 
@@ -1454,11 +1479,22 @@ def _reject(detail):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 sur la ligne de statut (revue #617 : la façade répondait
+    # « HTTP/1.0 ») — et la connexion est FERMÉE après chaque réponse : le flux
+    # SSE n'a pas de Content-Length (il est délimité par la fermeture) et aucune
+    # connexion ne reste ouverte côté serveur.
+    protocol_version = "HTTP/1.1"
+
+    def _close_after(self):
+        self.send_header("Connection", "close")
+        self.close_connection = True
+
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._close_after()
         self.end_headers()
         self.wfile.write(body)
 
@@ -1485,6 +1521,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         model = body["model"] if isinstance(body.get("model"), str) and body["model"] \
             else FACADE_MODEL
+        if model != FACADE_MODEL:
+            # même refus que GET /v1/models/<id> : un id inconnu n'est jamais
+            # servi en silence (la réponse l'aurait renvoyé comme servi)
+            self._send_openai_error(404, f"le service ne sert qu'un modèle: {FACADE_MODEL}",
+                                    "model", err_code="model_not_found")
+            return
         cid, created = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
         stream = bool(body.get("stream"))
         head = {"id": cid, "created": created, "model": model}
@@ -1494,6 +1536,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self._close_after()
             self.end_headers()  # pas de Content-Length : corps délimité par la fermeture
             self._sse({**head, "object": "chat.completion.chunk",
                        "choices": [{"index": 0, "logprobs": None, "finish_reason": None,
@@ -1647,6 +1690,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Allow", "GET, POST, OPTIONS")
         self.send_header("Content-Length", "0")
+        self._close_after()
         self.end_headers()
 
 
