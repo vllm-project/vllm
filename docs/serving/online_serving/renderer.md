@@ -64,10 +64,12 @@ service rejects unknown enum values. The existing typed `Render.RenderChat` RPC 
 The response returns `generate_request`, the `GenerateRequest` to send to
 `Inference.Generate`. It holds the prompt token IDs, the effective
 structured-output constraint, the reasoning gate, the preprocessed media, and
-the generation settings of the JSON body:
+the sampling, decoding and stopping settings of the JSON body:
 
 - The caller sets `request_id` and the output selection
-  (`response.output_text`, `response.output_token_ids`).
+  (`response.output_text`, `response.output_token_ids`). The body's fields
+  that only shape the client response, such as `stream`, `stream_options`,
+  `echo` and `return_token_ids`, are not carried.
 - A setting the body omits stays unset, and the worker resolves it from its
   model defaults.
 - `lora_name` is the LoRA adapter that the body's `model` names, and `model` is
@@ -77,9 +79,9 @@ the generation settings of the JSON body:
   worker matches the stop strings.
 - `sampling.num_sequences` carries `n`. `Inference.Generate` rejects a value
   above 1.
-- A body that sets a value with no `GenerateRequest` field, such as
-  `repetition_detection` or a custom `vllm_xargs` key, fails with
-  `INVALID_ARGUMENT`.
+- A body that sets a sampling, decoding or stopping setting with no
+  `GenerateRequest` field, such as `repetition_detection` or a custom
+  `vllm_xargs` key, fails with `INVALID_ARGUMENT`.
 
 ## Get Responses prompt token IDs
 

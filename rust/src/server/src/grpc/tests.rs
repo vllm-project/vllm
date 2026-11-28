@@ -3123,6 +3123,7 @@ const RENDER_EOS_TOKEN_ID: u32 = 0xF010;
 struct FakeRenderBackend {
     tool_call_parser: ParserSelection,
     reasoning_parser: ParserSelection,
+    sampling_hints: SamplingHints,
 }
 
 impl TextBackend for FakeRenderBackend {
@@ -3133,6 +3134,10 @@ impl TextBackend for FakeRenderBackend {
                 .with_regular_token("</think>", 0xF002)
                 .with_special_token("<|im_end|>", RENDER_EOS_TOKEN_ID),
         )
+    }
+
+    fn sampling_hints(&self) -> vllm_text::Result<SamplingHints> {
+        Ok(self.sampling_hints.clone())
     }
 
     fn model_id(&self) -> &str {
@@ -3332,6 +3337,7 @@ async fn render_chat_echoes_structured_output_without_parsers() {
     let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
         tool_call_parser: ParserSelection::None,
         reasoning_parser: ParserSelection::None,
+        ..Default::default()
     })));
     let chat = pb::ChatRequest {
         tools: Vec::new(),
@@ -3743,6 +3749,7 @@ async fn render_chat_rejects_tools_when_tool_parsing_is_disabled() {
     let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
         tool_call_parser: ParserSelection::None,
         reasoning_parser: ParserSelection::None,
+        ..Default::default()
     })));
 
     let status = service
@@ -4028,96 +4035,117 @@ async fn render_raw_chat_accepts_lora_adapter_model() {
 /// chat route, and the worker its decode options.
 #[tokio::test]
 async fn render_raw_chat_returns_generation_settings_of_the_chat_route() {
-    let state = Arc::new(render_state());
-    let body = serde_json::json!({
-        "model": "render-model",
-        "messages": [{"role": "user", "content": "Weather in Paris?"}],
-        "n": 2,
-        "temperature": 0.0,
-        "top_p": 0.9,
-        "top_k": 40,
-        "min_p": 0.05,
-        "seed": 7,
-        "max_completion_tokens": 64,
-        "min_tokens": 2,
-        "presence_penalty": 0.5,
-        "frequency_penalty": 0.25,
-        "repetition_penalty": 1.1,
-        "logit_bias": {"3": 1.5},
-        "allowed_token_ids": [1, 2, 3],
-        "bad_words": ["Paris"],
-        "stop": ["END"],
-        "include_stop_str_in_output": true,
-        "stop_token_ids": [5],
-        "ignore_eos": true,
-        "skip_special_tokens": false,
-        "thinking_token_budget": 16,
-        "logprobs": true,
-        "top_logprobs": 3,
-        "watermarking": false,
-        "priority": 2,
-        "cache_salt": "tenant-a",
-        "session_id": "session-a",
-        "kv_transfer_params": {"do_remote_decode": true}
-    });
-    let body = serde_json::to_vec(&body).unwrap();
+    for selection in [
+        serde_json::json!({
+            "logprobs": true,
+            "top_logprobs": 3,
+            "kv_transfer_params": {"do_remote_decode": true}
+        }),
+        serde_json::json!({
+            "logprobs": true,
+            "logprob_token_ids": [1, 2],
+            "prompt_logprobs": 2,
+            "ec_transfer_params": {"do_remote_encode": true}
+        }),
+    ] {
+        let state = Arc::new(render_state());
+        let mut body = serde_json::json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "n": 2,
+            "temperature": 0.0,
+            "top_p": 0.9,
+            "top_k": 40,
+            "min_p": 0.05,
+            "seed": 7,
+            "max_completion_tokens": 64,
+            "min_tokens": 2,
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.25,
+            "repetition_penalty": 1.1,
+            "logit_bias": {"3": 1.5},
+            "allowed_token_ids": [1, 2, 3],
+            "bad_words": ["Paris"],
+            "stop": ["END"],
+            "include_stop_str_in_output": true,
+            "stop_token_ids": [5],
+            "ignore_eos": true,
+            "skip_special_tokens": false,
+            "thinking_token_budget": 16,
+            "watermarking": false,
+            "priority": 2,
+            "cache_salt": "tenant-a",
+            "session_id": "session-a"
+        });
+        body.as_object_mut().unwrap().extend(selection.as_object().unwrap().clone());
+        let body = serde_json::to_vec(&body).unwrap();
 
-    let chat_request = crate::routes::render::lower_chat_render_request(
-        state.as_ref(),
-        serde_json::from_slice(&body).unwrap(),
-        &axum::http::HeaderMap::new(),
-    )
-    .await
-    .expect("lower chat request")
-    .chat_request;
-    let text_request = (state.chat)
-        .prepare(chat_request, std::num::NonZeroU32::MIN, &state.text)
+        let chat_request = crate::routes::render::lower_chat_render_request(
+            state.as_ref(),
+            serde_json::from_slice(&body).unwrap(),
+            &axum::http::HeaderMap::new(),
+        )
         .await
-        .expect("prepare chat request")
-        .text_request;
-    let expected = state.text.prepare(text_request).expect("prepare text request");
+        .expect("lower chat request")
+        .chat_request;
+        let text_request = (state.chat)
+            .prepare(chat_request, std::num::NonZeroU32::MIN, &state.text)
+            .await
+            .expect("prepare chat request")
+            .text_request;
+        let expected = state.text.prepare(text_request).expect("prepare text request");
 
-    let mut generate_request = render_raw(
-        &RenderServiceImpl::new(state.clone()),
-        pb::RenderRequest {
-            api: pb::Api::Chat as i32,
-            body,
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("render raw chat");
-    let sampling = generate_request.sampling.as_mut().expect("sampling");
-    assert_eq!(sampling.num_sequences, 2);
-    // Inference.Generate does not fan out `n` yet.
-    sampling.num_sequences = 0;
-    let text_request =
-        super::convert::to_text_request(generate_request, false, &state.served_model_names)
-            .expect("generate request");
-    let actual = state.text.prepare(text_request).expect("prepare generate request");
+        let mut generate_request = render_raw(
+            &RenderServiceImpl::new(state.clone()),
+            pb::RenderRequest {
+                api: pb::Api::Chat as i32,
+                body,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("render raw chat");
+        let sampling = generate_request.sampling.as_mut().expect("sampling");
+        assert_eq!(sampling.num_sequences, 2);
+        // Inference.Generate does not fan out `n` yet.
+        sampling.num_sequences = 0;
+        let text_request =
+            super::convert::to_text_request(generate_request, false, &state.served_model_names)
+                .expect("generate request");
+        let actual = state.text.prepare(text_request).expect("prepare generate request");
 
-    assert_eq!(
-        actual.generate_request.sampling_params,
-        expected.generate_request.sampling_params
-    );
-    assert_eq!(
-        actual.text_request.decode_options,
-        expected.text_request.decode_options
-    );
-    assert_eq!(actual.generate_request.priority, 2);
-    assert_eq!(
-        actual.generate_request.cache_salt.as_deref(),
-        Some("tenant-a")
-    );
-    assert_eq!(
-        actual.generate_request.session_id.as_deref(),
-        Some("session-a")
-    );
+        assert_eq!(
+            actual.generate_request.sampling_params,
+            expected.generate_request.sampling_params
+        );
+        assert_eq!(
+            actual.text_request.decode_options,
+            expected.text_request.decode_options
+        );
+        assert_eq!(actual.generate_request.priority, 2);
+        assert_eq!(
+            actual.generate_request.cache_salt.as_deref(),
+            Some("tenant-a")
+        );
+        assert_eq!(
+            actual.generate_request.session_id.as_deref(),
+            Some("session-a")
+        );
+    }
 }
 
-/// The worker resolves a setting the body omits from its model defaults.
+/// The worker resolves a setting the body omits from its own model defaults,
+/// which can differ from the defaults of the render side.
 #[tokio::test]
 async fn render_raw_chat_leaves_omitted_generation_settings_unset() {
+    let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
+        sampling_hints: SamplingHints {
+            default_temperature: Some(0.6),
+            default_skip_special_tokens: Some(false),
+            ..Default::default()
+        },
+        ..Default::default()
+    })));
     let body = serde_json::json!({
         "model": "render-model",
         "messages": [{"role": "user", "content": "Weather in Paris?"}]
@@ -4127,7 +4155,7 @@ async fn render_raw_chat_leaves_omitted_generation_settings_unset() {
         body: serde_json::to_vec(&body).unwrap(),
         ..Default::default()
     };
-    let rendered = render_raw(&render_service(), request).await.expect("render raw chat");
+    let rendered = render_raw(&service, request).await.expect("render raw chat");
 
     assert_eq!(
         rendered,
@@ -4140,6 +4168,25 @@ async fn render_raw_chat_leaves_omitted_generation_settings_unset() {
     );
 }
 
+/// The chat route reads `vllm_xargs.session_id` as the session ID, so it is
+/// not an unknown `vllm_xargs` key.
+#[tokio::test]
+async fn render_raw_chat_reads_the_session_id_from_vllm_xargs() {
+    let body = serde_json::json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "vllm_xargs": {"session_id": "session-a"}
+    });
+    let request = pb::RenderRequest {
+        api: pb::Api::Chat as i32,
+        body: serde_json::to_vec(&body).unwrap(),
+        ..Default::default()
+    };
+    let rendered = render_raw(&render_service(), request).await.expect("render raw chat");
+
+    assert_eq!(rendered.session_id.as_deref(), Some("session-a"));
+}
+
 /// A setting that `GenerateRequest` cannot carry fails instead of being
 /// dropped.
 #[tokio::test]
@@ -4150,6 +4197,8 @@ async fn render_raw_chat_rejects_settings_without_a_generate_request_field() {
             serde_json::json!({"max_pattern_size": 4, "min_count": 2}),
         ),
         ("vllm_xargs", serde_json::json!({"custom": 1})),
+        ("stream_interval", serde_json::json!(4)),
+        ("routed_experts_prompt_start", serde_json::json!(1)),
     ] {
         let mut body = serde_json::json!({
             "model": "render-model",

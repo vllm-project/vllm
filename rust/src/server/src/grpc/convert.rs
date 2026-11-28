@@ -416,6 +416,8 @@ pub(super) fn generation_to_proto(
         let params = match key.as_str() {
             "kv_transfer_params" => &mut kv_transfer_params,
             "ec_transfer_params" => &mut ec_transfer_params,
+            // Read as the session ID when the request is lowered.
+            "session_id" => continue,
             _ => {
                 unsupported.push(format!("vllm_xargs.{key}"));
                 continue;

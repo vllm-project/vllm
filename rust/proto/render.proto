@@ -73,11 +73,13 @@ message RenderResponse {
   //   most Inference.Generate accepts; larger media fail with
   //   RESOURCE_EXHAUSTED. Such responses exceed the 4 MiB default receive
   //   limit of many gRPC clients.
-  // - The generation settings are those of the body, lowered as the HTTP
-  //   route of the API lowers them, with `bad_words` as
+  // - `engine_reasoning_gate` carries the reasoning state of the prompt and
+  //   the chat template kwargs that rendered it.
+  // - The sampling, decoding and stopping settings are those of the body,
+  //   lowered as the HTTP route of the API lowers them, with `bad_words` as
   //   `decoding.bad_words_token_ids` and `n` as `sampling.num_sequences`. A
   //   setting the body omits stays unset, so Inference.Generate resolves it
-  //   from the model defaults. A body that sets a value with no
+  //   from the model defaults. A body that sets such a setting with no
   //   GenerateRequest field fails with INVALID_ARGUMENT.
   // - `kv.kv_transfer_params` and `kv.ec_transfer_params` are the body's own,
   //   unchanged. A caller that sets the transfer parameters of each stage
@@ -87,7 +89,10 @@ message RenderResponse {
   //
   // The caller sets `request_id` and the output selection
   // (`response.output_text`, `response.output_token_ids`); `output_text` must
-  // stay on when `stopping.stop_strings` is set.
+  // stay on when `stopping.stop_strings` is set. A renderer with no tokenizer
+  // sets `output_text` to false. The body's fields that only shape the client
+  // response (`stream`, `stream_options`, `echo`, `return_token_ids`,
+  // `request_id`) are not carried: they are for the caller and for Derender.
   GenerateRequest generate_request = 6;
 }
 

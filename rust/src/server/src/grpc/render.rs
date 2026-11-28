@@ -208,6 +208,9 @@ async fn prepare_and_render_chat(
         .await
         .map_err(chat_error_to_status)?
         .text_request;
+    // Preparing resolves an unset value from this side's generation config;
+    // the worker resolves it from its own.
+    let skip_special_tokens = text_request.decode_options.skip_special_tokens;
     let prepared = state.text_processor().prepare(text_request).map_err(text_error_to_status)?;
     if prepared.generate_request.prompt_token_ids.is_empty() {
         return Err(Status::invalid_argument(
@@ -256,7 +259,10 @@ async fn prepare_and_render_chat(
         session_id: text_request.session_id,
         ..convert::generation_to_proto(
             text_request.sampling_params,
-            text_request.decode_options,
+            TextDecodeOptions {
+                skip_special_tokens,
+                ..text_request.decode_options
+            },
             text_request.cache_salt,
             prepared.generate_request.sampling_params.bad_words_token_ids,
             structured_output.clone(),
