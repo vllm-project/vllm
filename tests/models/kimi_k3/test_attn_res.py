@@ -303,6 +303,48 @@ def test_sm100_variants_do_not_fall_back_to_triton(
     )
 
 
+@pytest.mark.parametrize("num_blocks", [6, 7, 8])
+def test_sm100_attn_res_is_deterministic(num_blocks: int):
+    """Identical inputs give identical outputs when the sources span three
+    chunks."""
+    if not current_platform.is_device_capability_family(100) or not hasattr(
+        torch.ops._C, "kimi_k3_attn_res"
+    ):
+        pytest.skip("native AttnRes requires an SM100 build")
+
+    num_tokens = 4096
+    device = current_platform.device_type
+    prefix = torch.randn(num_tokens, HIDDEN_SIZE, device=device, dtype=torch.bfloat16)
+    delta = torch.randn_like(prefix)
+    blocks = torch.randn(
+        num_tokens, MAX_BLOCKS, HIDDEN_SIZE, device=device, dtype=torch.bfloat16
+    )
+    norm_weight = 1 + 0.1 * torch.randn(
+        HIDDEN_SIZE, device=device, dtype=torch.bfloat16
+    )
+    qk_weight = torch.randn_like(norm_weight) / HIDDEN_SIZE**0.5
+    output_norm_weight = 1 + 0.1 * torch.randn_like(norm_weight)
+
+    outputs = [
+        attn_res(
+            prefix.clone(),
+            delta,
+            blocks,
+            norm_weight,
+            qk_weight,
+            output_norm_weight,
+            num_blocks,
+            -1,
+            EPS,
+            EPS,
+        )
+        for _ in range(6)
+    ]
+
+    for output in outputs[1:]:
+        torch.testing.assert_close(output, outputs[0], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("num_tokens", [0, 1, 17])
 def test_fused_mtp_input(num_tokens: int):
     positions = torch.arange(num_tokens, device=current_platform.device_type)

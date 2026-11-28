@@ -608,6 +608,9 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
         if (stat_n < N_CHUNK) {
           totals = plan.ws_stats[stat_w][stat_n];
         }
+        // Every warp must finish reading ws_stats before any warp overwrites
+        // it with the next chunk's partial sums.
+        named_barrier_sync(CONSUMER_THREADS, 1);
   #pragma unroll
         for (int offset = CONSUMER_WARPS / 2; offset > 0; offset >>= 1) {
           totals.x +=
@@ -825,6 +828,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
         }
         named_barrier_sync(CONSUMER_THREADS, 0);
         float total_sq = lane < CONSUMER_WARPS ? plan.ws_stats[lane][0].x : 0.f;
+        named_barrier_sync(CONSUMER_THREADS, 1);
   #pragma unroll
         for (int offset = CONSUMER_WARPS / 2; offset > 0; offset >>= 1) {
           total_sq +=
