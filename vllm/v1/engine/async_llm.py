@@ -88,8 +88,7 @@ from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
 
-# An EngineCore's health state, and for a busy one the seconds since it last
-# made progress.
+# An EngineCore's health state and, if busy, the seconds since its last progress.
 ProbeResult = tuple[EngineHealthState, float]
 
 
