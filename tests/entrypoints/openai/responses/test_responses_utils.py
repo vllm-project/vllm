@@ -276,6 +276,34 @@ class TestResponsesUtils:
         assert formatted_item["role"] == "assistant"
         assert formatted_item["content"] == ""
 
+    def test_assistant_message_keeps_all_output_text_parts(self):
+        parts = [
+            ResponseOutputText(
+                annotations=[], text=text, type="output_text", logprobs=None
+            )
+            for text in ("Part one.", " Part two.")
+        ]
+        output_item = ResponseOutputMessage(
+            id="msg_multi_part",
+            content=parts,
+            role="assistant",
+            status="completed",
+            type="message",
+        )
+        formatted_item = _single_chat_message(output_item)
+        assert formatted_item["content"] == "Part one. Part two."
+
+        dict_item = {
+            "role": "assistant",
+            "content": [
+                {"type": "output_text", "text": "Part one."},
+                {"type": "output_text", "text": " Part two."},
+                {"type": "output_text", "text": None},
+            ],
+        }
+        formatted_item = _single_chat_message(dict_item)
+        assert formatted_item["content"] == "Part one. Part two."
+
     def test_build_output_items_keeps_empty_reasoning(self):
         """An empty reasoning block ("") is kept as a reasoning item so clients
         can replay it; None still means the model produced no reasoning."""

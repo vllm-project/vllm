@@ -594,9 +594,10 @@ def _construct_message_from_response_item(
         }
     elif isinstance(item, ResponseOutputMessage):
         # Assistant messages may legitimately have empty content (e.g. when the
-        # assistant emitted only a tool call). Fall back to empty string instead
-        # of crashing on item.content[0].text.
-        output_text = item.content[0].text if item.content else ""
+        # assistant emitted only a tool call), in which case this is "".
+        output_text = "".join(
+            getattr(part, "text", None) or "" for part in item.content
+        )
         if prev_assistant_msg:
             previous_content = prev_assistant_msg.get("content")
             if previous_content is None:
@@ -666,12 +667,14 @@ def _construct_message_from_response_item(
         # Dict-form assistant message (e.g. from TypedDict union parsing).
         content = item.get("content")
         if content and not isinstance(content, str):
-            content = list(content)
-            if len(content) >= 1:
-                first = content[0]
-                text = first.get("text", "") if isinstance(first, dict) else first
-            else:
-                text = ""
+            text = "".join(
+                part
+                if isinstance(part, str)
+                else part.get("text") or ""
+                if isinstance(part, dict)
+                else getattr(part, "text", None) or ""
+                for part in content
+            )
         elif isinstance(content, str):
             text = content
         else:
