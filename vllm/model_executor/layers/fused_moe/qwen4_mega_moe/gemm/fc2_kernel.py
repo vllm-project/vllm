@@ -45,7 +45,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from .. import ptx
+from .. import ptx, umma
 from .utils import (
     L2_EVICT_FIRST,
     blk_reduce_bf16,
@@ -164,7 +164,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             barrier_id=4,
             num_threads=self.threads_per_warp,
         )
-        self.num_smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
+        self.num_smem_capacity = umma.smem_capacity()
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -346,7 +346,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         )
 
         # Compute the number of tensor memory allocation columns
-        self.num_tmem_alloc_cols = 512
+        self.num_tmem_alloc_cols = umma.TMEM_COLS
 
     @cute.jit
     def __call__(

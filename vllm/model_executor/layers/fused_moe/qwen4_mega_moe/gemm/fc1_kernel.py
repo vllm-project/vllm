@@ -45,7 +45,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass._mlir.dialects import math
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from .. import ptx
+from .. import ptx, umma
 from .custom_pipeline import PipelineCpAsyncUmma
 from .utils import (
     DEFAULT_SWIGLU_ALPHA,
@@ -216,9 +216,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             num_threads=self.threads_per_warp,
         )
 
-        self.num_smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
-        SM100_TMEM_CAPACITY_COLUMNS = 512
-        self.num_tmem_alloc_cols = SM100_TMEM_CAPACITY_COLUMNS
+        self.num_smem_capacity = umma.smem_capacity()
+        self.num_tmem_alloc_cols = umma.TMEM_COLS
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs

@@ -69,7 +69,6 @@ EPI_WARPS = 4
 MMA_WARP = 4
 STG_WARP = 5
 PROD_WARP = WARPS - 1
-TMEM_COLS = 512
 SF_COLS = 2 * 4 * CHUNKS
 I_ROW = INTER // 2
 IS_ROW = INTER // 16
@@ -169,8 +168,8 @@ class _Layout:
         # scales of ring slot ``i`` at ``sfa_col + i * SF_COLS`` (SFA, then
         # SFB): a slot's copies must not wait for the previous stage's UMMAs
         self.sfa_col = NACC * nb
-        assert self.sfa_col + NSTAGES * SF_COLS <= TMEM_COLS
-        assert self.smem <= 232448, self.smem
+        assert self.sfa_col + NSTAGES * SF_COLS <= umma.TMEM_COLS
+        assert self.smem <= umma.smem_capacity(), self.smem
 
 
 def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int) -> str:
@@ -453,7 +452,7 @@ class TcGemm:
             misc[_M_QLEN] = Int32(0)
             cute.arch.mbarrier_init_fence()
         if warp == MMA_WARP:
-            cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + _M_TMEM)
+            cute.arch.alloc_tmem(umma.TMEM_COLS, misc.iterator + _M_TMEM)
             cute.arch.relinquish_tmem_alloc_permit()
         alphas = []
         for k in cutlass.range_constexpr((2 * LOCAL_EXPERTS + THREADS - 1) // THREADS):
@@ -510,7 +509,7 @@ class TcGemm:
             _fence_after()
             cute.arch.dealloc_tmem(
                 cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + _M_TMEM),
-                TMEM_COLS,
+                umma.TMEM_COLS,
             )
         if cutlass.const_expr(self.early):
             # complete only after DispatchSort, as Combine's wait assumes

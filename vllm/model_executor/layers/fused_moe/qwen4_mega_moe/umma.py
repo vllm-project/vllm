@@ -4,7 +4,11 @@
 K-major operands, E4M3 block scales of 16 elements) on raw smem and TMEM
 addresses."""
 
+import functools
+
 import cuda.bindings.driver as cuda
+import cutlass.memory
+import torch
 from cutlass import Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -13,6 +17,15 @@ from . import ptx
 
 SW_NONE = 0
 SW_64B = 4
+# TMEM columns of an SM (sm_100, sm_103); the GEMM kernels allocate them all.
+TMEM_COLS = 512
+
+
+@functools.cache
+def smem_capacity() -> int:
+    """Shared memory one CTA can use on the current device's arch."""
+    major, minor = torch.cuda.get_device_capability()
+    return cutlass.memory.get_smem_capacity_in_bytes(f"sm_{major}{minor}")
 
 
 def desc_bits(lbo: int, sbo: int, layout: int) -> int:
