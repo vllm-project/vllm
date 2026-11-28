@@ -53,11 +53,11 @@ use crate::routes::output_log::{
     LoggedOutput, StreamDeltaLog, assistant_output_text, chat_output_text,
 };
 use crate::state::AppState;
-use crate::utils::npy_base64;
 use crate::utils::{
     InstrumentStreamExt as _, Json, ResolvedRequestContext, openai_sse_stream,
     resolve_request_context, sse_response, unix_timestamp,
 };
+use crate::utils::{activation_scores_json, npy_base64};
 
 /// Lower a chat completion request for `/v1/chat/completions/render`.
 ///
@@ -92,7 +92,12 @@ pub async fn chat_completions(
         .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
         .await;
 
-    let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    let mut prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    // Like Python, drop activation scores from the whole response when the
+    // output parser separates reasoning (a registry parser or native Harmony)
+    // and reasoning is hidden, so no row ever describes a hidden token.
+    prepared.options.hide_activation_scores =
+        !prepared.options.include_reasoning && state.chat.parses_reasoning();
     validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
     validate_max_output_tokens(
         "max_completion_tokens",
@@ -235,6 +240,9 @@ async fn collect_chat_completion(
         return_tokens_as_token_ids,
         return_weight_versions,
         is_named_tool_choice,
+        // Ignored: the engine returns rows only when the request asked.
+        return_activation_scores: _,
+        hide_activation_scores,
     }: ResponseOptions,
 ) -> Result<ChatCompletionResponse, ApiError> {
     let return_tokens_as_token_ids =
@@ -258,6 +266,7 @@ async fn collect_chat_completion(
         ec_transfer_params,
         weight_versions,
         routed_experts,
+        activation_scores,
     } = collected;
     let routed_experts = routed_experts.as_ref().map(npy_base64).transpose()?;
     let stop_reason = finish_reason.as_stop_reason().map(stop_reason_to_json);
@@ -374,6 +383,11 @@ async fn collect_chat_completion(
             finish_reason: Some(finish_reason),
             stop_reason,
             token_ids: (return_token_ids && include_output_metadata).then_some(token_ids),
+            activation_scores: activation_scores_json(
+                activation_scores
+                    .as_ref()
+                    .filter(|_| include_output_metadata && !hide_activation_scores),
+            )?,
             routed_experts,
             weight_versions: weight_versions.filter(|_| return_weight_versions),
         }],
@@ -420,6 +434,8 @@ async fn chat_completion_chunk_stream(
         return_token_ids,
         return_tokens_as_token_ids,
         return_weight_versions,
+        return_activation_scores,
+        hide_activation_scores,
         is_named_tool_choice,
     }: ResponseOptions,
     mut y: TryYielder<ChatCompletionStreamResponse, ApiError>,
@@ -454,12 +470,15 @@ async fn chat_completion_chunk_stream(
         }};
     }
 
-    // If the client requested logprobs or token_ids, we need to buffer chunks until
-    // we receive the separate `LogprobsDelta` event, so that we can emit one
-    // combined chunk with both the semantic delta and its per-update metadata.
-    // Continuous usage also buffers so the token count from `LogprobsDelta` can
-    // be attached to the matching semantic chunk.
-    let mut pending_chunk = (requested_logprobs || return_token_ids || include_continuous_usage)
+    // If the client requested logprobs, token_ids or activation scores, we need
+    // to buffer chunks until we receive the separate `LogprobsDelta` event, so
+    // that we can emit one combined chunk with both the semantic delta and its
+    // per-update metadata. Continuous usage also buffers so the token count
+    // from `LogprobsDelta` can be attached to the matching semantic chunk.
+    let mut pending_chunk = (requested_logprobs
+        || return_token_ids
+        || return_activation_scores
+        || include_continuous_usage)
         .then(PendingChatChunk::default);
 
     while let Some(next) = stream.next().await {
@@ -515,6 +534,7 @@ async fn chat_completion_chunk_stream(
             Ok(ChatEvent::LogprobsDelta {
                 logprobs,
                 token_ids,
+                activation_scores,
             }) => {
                 let delta_token_count = token_ids.len();
                 continuous_usage.add_output_tokens(delta_token_count);
@@ -542,14 +562,24 @@ async fn chat_completion_chunk_stream(
                     .then_some(token_ids)
                     .and_then(|token_ids| return_token_ids.then_some(token_ids))
                     .filter(|t| !t.is_empty());
+                let openai_activation_scores = activation_scores_json(
+                    activation_scores
+                        .as_ref()
+                        .filter(|_| include_metadata && !hide_activation_scores),
+                )?;
                 if let Some(pending_chunk) = pending_chunk.as_mut() {
                     pending_chunk.logprobs = openai_logprobs;
                     pending_chunk.token_ids = openai_token_ids;
+                    pending_chunk.activation_scores = openai_activation_scores;
                     if let Some(chunk) = pending_chunk.take_chunk(&envelope) {
                         yield_chunk!(chunk);
                     }
-                } else if let Some(logprobs) = openai_logprobs {
-                    yield_chunk!(logprobs_only_chunk(&envelope, logprobs));
+                } else if openai_logprobs.is_some() || openai_activation_scores.is_some() {
+                    yield_chunk!(metadata_only_chunk(
+                        &envelope,
+                        openai_logprobs,
+                        openai_activation_scores
+                    ));
                 }
             }
             Ok(ChatEvent::BlockStart { kind, .. }) => {
@@ -734,6 +764,8 @@ struct PendingChatChunk {
     logprobs: Option<ChatLogProbs>,
     /// Per-update output token IDs for the same decoded update.
     token_ids: Option<Vec<u32>>,
+    /// Activation monitor scores for the same decoded update.
+    activation_scores: Option<Vec<Vec<f64>>>,
 }
 
 impl PendingChatChunk {
@@ -795,7 +827,8 @@ impl PendingChatChunk {
             || self.delta.tool_calls.is_some();
         let logprobs = self.logprobs.take();
         let token_ids = self.token_ids.take();
-        if !has_delta && logprobs.is_none() && token_ids.is_none() {
+        let activation_scores = self.activation_scores.take();
+        if !has_delta && logprobs.is_none() && token_ids.is_none() && activation_scores.is_none() {
             return None;
         }
 
@@ -804,6 +837,7 @@ impl PendingChatChunk {
             delta: self.take_delta(),
             logprobs,
             token_ids,
+            activation_scores,
             ..Default::default()
         });
         Some(chunk)
@@ -920,13 +954,15 @@ fn tool_call_arguments_chunk(
     chunk
 }
 
-fn logprobs_only_chunk(
+fn metadata_only_chunk(
     envelope: &Arc<StreamResponseEnvelope>,
-    logprobs: ChatLogProbs,
+    logprobs: Option<ChatLogProbs>,
+    activation_scores: Option<Vec<Vec<f64>>>,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
     chunk.choices.push(ChatCompletionStreamChoice {
-        logprobs: Some(logprobs),
+        logprobs,
+        activation_scores,
         ..Default::default()
     });
     chunk
@@ -1145,6 +1181,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![],
+                activation_scores: None,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1257,6 +1294,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![],
+                activation_scores: None,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1454,6 +1492,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![11],
+                activation_scores: None,
             }),
             Ok(ChatEvent::BlockDelta {
                 index: 1,
@@ -1473,6 +1512,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![22],
+                activation_scores: None,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1553,6 +1593,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![11],
+                activation_scores: None,
             }),
             Ok(ChatEvent::BlockDelta {
                 index: 0,
@@ -1572,6 +1613,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![12],
+                activation_scores: None,
             }),
             Ok(ChatEvent::BlockEnd {
                 index: 0,
@@ -1591,6 +1633,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![13],
+                activation_scores: None,
             }),
             Ok(ChatEvent::BlockStart {
                 index: 1,
@@ -1614,6 +1657,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![22],
+                activation_scores: None,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1771,6 +1815,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: None,
                 token_ids: vec![20],
+                activation_scores: None,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1845,6 +1890,7 @@ mod tests {
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: None,
                 token_ids: vec![20, 21],
+                activation_scores: None,
             }),
             Ok(ChatEvent::BlockDelta {
                 index: 1,

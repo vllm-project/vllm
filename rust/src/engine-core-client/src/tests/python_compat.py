@@ -49,6 +49,7 @@ class EngineCoreSamplingParams(msgspec.Struct, dict=True, omit_defaults=True):
     _eos_token_id: int | None = None
     _all_stop_token_ids: set[int] = set()
     routed_experts_prompt_start: int = 0
+    return_activation_scores: bool = False
     output_kind: RequestOutputKind = RequestOutputKind.DELTA
 
 
@@ -140,6 +141,7 @@ class EngineCoreOutput(
     error: RequestError | None = None
     watermarking: bool | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    new_activation_scores: object | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -193,6 +195,7 @@ request = EngineCoreRequest(
         _eos_token_id=151645,
         _all_stop_token_ids={151643, 151645},
         routed_experts_prompt_start=1,
+        return_activation_scores=True,
         output_kind=RequestOutputKind.FINAL_ONLY,
     ),
     pooling_params=None,
@@ -305,6 +308,13 @@ outputs = EngineCoreOutputs(
                 np.arange(4, dtype=np.uint8).reshape(2, 1, 2).dtype.str,
                 [2, 1, 2],
                 msgspec.msgpack.Ext(3, np.arange(4, dtype=np.uint8).tobytes()),
+            ],
+            new_activation_scores=[
+                np.dtype(np.float32).str,
+                [2, 2],
+                msgspec.msgpack.Ext(
+                    3, np.array([[0.25, 0.3], [-1.5, 2.0]], np.float32).tobytes()
+                ),
             ],
         )
     ],
@@ -584,6 +594,7 @@ class EngineCoreReadyResponse:
     device_type: str | None = None
     kv_connectors: list[str] = field(default_factory=list)
     kv_cache_metrics: bool = False
+    activation_score_outputs: list[dict[str, str]] | None = None
 
 
 ready_response = EngineCoreReadyResponse(
@@ -604,6 +615,7 @@ ready_response = EngineCoreReadyResponse(
     instance_id="test-instance",
     supports_lora=True,
     max_loras=8,
+    activation_score_outputs=[{"name": "signal", "score_type": "logit"}],
     weight_transfer_backend="nccl",
     enable_sleep_mode=True,
     supports_draft_weight_updates=True,

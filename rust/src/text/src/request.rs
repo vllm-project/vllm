@@ -151,6 +151,9 @@ pub struct SamplingParams {
     /// Number of prompt tokens to skip from returned routed-expert data.
     /// `None` returns routing for the whole prompt.
     pub routed_experts_prompt_start: Option<u32>,
+    /// Whether to return activation monitor scores for each generated token.
+    #[serde(default)]
+    pub return_activation_scores: bool,
     /// Additional request parameters for custom extensions.
     ///
     /// Python's `SamplingParams` names this `extra_args`, which clients of the
@@ -195,6 +198,7 @@ impl Default for SamplingParams {
             structured_outputs: None,
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: None,
+            return_activation_scores: false,
             vllm_xargs: None,
             stream_interval: None,
         }

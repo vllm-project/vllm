@@ -324,6 +324,36 @@ impl WireNdArray {
     }
 }
 
+impl WireNdArray {
+    /// Decode a 2-D float32 array into rows of `f64`, so values print like
+    /// Python's `tolist()`. Returns `None` when the array is not 2-D float32
+    /// with at least one column, or its data is not inline raw bytes.
+    pub fn f32_rows_as_f64(&self) -> Option<Vec<Vec<f64>>> {
+        let [_, num_cols] = self.shape[..] else {
+            return None;
+        };
+        if self.dtype.scalar != TensorDtype::F32 || num_cols == 0 {
+            return None;
+        }
+        let decode = match self.dtype.endianness {
+            Endianness::Little => f32::from_le_bytes,
+            Endianness::Big => f32::from_be_bytes,
+            Endianness::Native => f32::from_ne_bytes,
+        };
+        let bytes = self.data.as_raw_view()?;
+        Some(
+            bytes
+                .chunks_exact(4 * num_cols)
+                .map(|row| {
+                    row.chunks_exact(4)
+                        .map(|value| f64::from(decode(value.try_into().unwrap())))
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+}
+
 /// Python array/tensor payload reference inside [`WireNdArray`].
 ///
 /// The data can be either an inline msgpack raw-view extension or an index into

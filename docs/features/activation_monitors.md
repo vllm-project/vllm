@@ -150,3 +150,16 @@ activation monitor, and on the token-in/token-out generate API.
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
 speculative methods without aux hidden states (such as MTP and n-gram) are
 supported.
+
+## Rust frontend
+
+The Rust frontend returns the same fields as the Python frontend:
+`return_activation_scores` on completion and chat requests, `activation_scores`
+on each choice (trimmed at stop strings and streamed with the tokens in each
+chunk), and `activation_score_outputs` on the base model in `GET /v1/models`.
+When reasoning is hidden, the response carries no scores, as in Python.
+
+It rejects `return_activation_scores` when the server has no activation
+monitor, for prompt-only completions, and on the token-in/token-out generate
+API and the Responses API. The Rust frontend has no Anthropic Messages or
+Cohere Chat routes.
