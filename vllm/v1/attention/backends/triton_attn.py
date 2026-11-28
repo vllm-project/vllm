@@ -245,7 +245,9 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             and kv_cache_spec.num_kv_heads == 2
         ):
             max_reqs = vllm_config.scheduler_config.max_num_seqs
-            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            capture_sizes = list(
+                vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            )
             if capture_sizes:
                 max_reqs = max(max_reqs, max(capture_sizes))
             part_o_elems, part_ml_elems = hd512_partial_scratch_shape(max_reqs)
