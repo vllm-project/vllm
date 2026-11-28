@@ -18,7 +18,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.inputs import batched_tensors_equal
 from vllm.multimodal.processing.context import InputProcessingContext
-from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.platforms import current_platform
 
 from ....conftest import ImageTestAssets
@@ -567,8 +566,20 @@ def _build_qwen2_5_vl_video_mm_data(num_frames: int, fps: float) -> dict[str, An
     return {"video": [(video, metadata)]}
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "unsupported"),
+    [
+        ({}, None),
+        ({"fps": 2.0}, None),
+        ({"ordinary_options": [1, 2]}, None),
+        ({"fps": [2.0, 4.0], "videos_kwargs": {"fps": 2.0}}, None),
+        ({"fps": [2.0, 4.0]}, "fps"),
+        ({"videos_kwargs": {"num_frames": [8, 16]}}, "num_frames"),
+        ({"second_per_grid_ts": [0.5, 1.25]}, "second_per_grid_ts"),
+    ],
+)
 @pytest.mark.skip_global_cleanup
-def test_qwen2_5_vl_rejects_valid_epd_partition_for_unsupported_processor():
+def test_qwen2_5_vl_epd_partition_for_undeclared_processor(kwargs, unsupported):
     model_id = "Qwen/Qwen2.5-VL-3B-Instruct"
     ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 0, "video": 1})
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
@@ -578,21 +589,29 @@ def test_qwen2_5_vl_rejects_valid_epd_partition_for_unsupported_processor():
     prompt = "<|vision_start|><|video_pad|><|vision_end|>"
     uuids = {"video": ["test-video"]}
 
-    with pytest.raises(VLLMValidationError, match="does not support EPD video kwargs"):
-        processor(
+    def run(hf_kwargs):
+        return processor(
             prompt,
             mm_items=mm_items,
             mm_uuid_items=uuids,
-            hf_processor_mm_kwargs={"_epd_video_partition": [1, 2]},
+            hf_processor_mm_kwargs=hf_kwargs,
         )
 
-    # Opt-out fan-out sends no positional metadata, preserving the base key.
-    processed = processor(prompt, mm_items=mm_items, mm_uuid_items=uuids)
-    base_hashes = ProcessorInputs([], mm_items, uuids).get_mm_hashes(
-        processor.info.model_id, ctx.get_mm_config().mm_hasher_algorithm
+    positional_kwargs = {**kwargs, "_epd_video_partition": [1, 2]}
+    if unsupported:
+        with pytest.raises(
+            VLLMValidationError, match=f"does not support.*{unsupported}"
+        ):
+            run(positional_kwargs)
+        return
+
+    direct = run(kwargs)
+    encoder = run(positional_kwargs)
+    for key in ("prompt_token_ids", "mm_hashes", "mm_placeholders"):
+        assert direct[key] == encoder[key]
+    assert batched_tensors_equal(
+        direct["mm_kwargs"].get_data(), encoder["mm_kwargs"].get_data()
     )
-    assert processed["mm_hashes"] == base_hashes
-    assert len(processed["mm_placeholders"]["video"]) == 1
 
 
 @pytest.mark.parametrize("model_id", ["Qwen/Qwen2.5-VL-3B-Instruct"])

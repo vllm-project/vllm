@@ -754,6 +754,28 @@ def test_processor_rejects_invalid_epd_video_position(partition: object) -> None
         )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"second_per_grid_ts": [0.5, 1.25]}, "does not support.*second_per_grid_ts"),
+        ({"num_frames": [8, 16]}, "requires a single raw video"),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_processor_validates_active_epd_video_overrides(kwargs, error):
+    ctx = build_model_context(MODEL_ID, limit_mm_per_prompt={"video": 2})
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    video = _build_video_mm_data(num_frames=16)["video"][0]
+    items = processor.info.parse_mm_data({"video": [video, video]})
+
+    with pytest.raises(VLLMValidationError, match=error):
+        processor(
+            "<|vision_start|><|video_pad|><|vision_end|>" * 2,
+            mm_items=items,
+            hf_processor_mm_kwargs={**kwargs, "_epd_video_partition": [1, 2]},
+        )
+
+
 @pytest.mark.parametrize("model_id", [MODEL_ID])
 @pytest.mark.parametrize("form", ["flat", "scoped", "shadowed"])
 @pytest.mark.parametrize(("key", "value"), [("num_frames", 16), ("fps", 4.0)])

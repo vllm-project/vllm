@@ -86,7 +86,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
@@ -1345,15 +1344,13 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
 
 
 class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo]):
+    per_video_kwargs = ("fps", "num_frames")
+
     def _get_per_video_kwargs(
         self, kwargs: Mapping[str, object], num_videos: int | None = None
     ) -> dict[str, list[Any]]:
         merged = self.info._merge_and_resolve_mm_processor_kwargs(kwargs)
-        per_video_kwargs = {
-            key: value
-            for key, value in merged.get("videos_kwargs", {}).items()
-            if key in ("fps", "num_frames") and isinstance(value, list)
-        }
+        per_video_kwargs = self._get_per_video_lists(merged.get("videos_kwargs", {}))
         if num_videos:
             for key, values in per_video_kwargs.items():
                 if len(values) < num_videos:
@@ -1404,15 +1401,13 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
         per_video_kwargs = self._get_per_video_kwargs(
             inputs.hf_processor_mm_kwargs, video_index + len(hashes["video"])
         )
-        algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
-        hashes["video"] = [
-            MultiModalHasher.hash_kwargs(
-                algorithm,
-                mm_hash=mm_hash,
-                **{key: values[i] for key, values in per_video_kwargs.items()},
-            )
-            for i, mm_hash in enumerate(hashes["video"], start=video_index)
-        ]
+        hashes["video"] = self._hash_video_items(
+            hashes["video"],
+            (
+                {key: values[i] for key, values in per_video_kwargs.items()}
+                for i in range(video_index, video_index + len(hashes["video"]))
+            ),
+        )
         return hashes
 
     def _partition_video_kwargs(
@@ -1423,15 +1418,14 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
         )
         if not per_video:
             return inputs
+        selected = self._select_epd_video_kwargs(inputs, per_video, video_index)
         # Compute keys from the original kwargs so non-video features retain
         # their identity and the positional metadata never enters the hash.
         hashes = self._get_mm_hashes(inputs, video_index=video_index)
         kwargs = self.info._merge_and_resolve_mm_processor_kwargs(
             inputs.hf_processor_mm_kwargs
         )
-        kwargs["videos_kwargs"].update(
-            {key: [values[video_index]] for key, values in per_video.items()}
-        )
+        kwargs["videos_kwargs"].update(selected)
         return replace(inputs, hf_processor_mm_kwargs=kwargs, mm_hashes_override=hashes)
 
     def _get_cache_missing_processor_kwargs(
@@ -1448,14 +1442,10 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             inputs.hf_processor_mm_kwargs
         )
         kwargs["videos_kwargs"].update(
-            {
-                key: [
-                    value
-                    for value, hit in zip(values, mm_is_cached["video"])
-                    if not hit
-                ]
-                for key, values in per_video_kwargs.items()
-            }
+            self._select_per_video_kwargs(
+                per_video_kwargs,
+                (i for i, hit in enumerate(mm_is_cached["video"]) if not hit),
+            )
         )
         return kwargs
 

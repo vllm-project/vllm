@@ -115,8 +115,10 @@ If you enable prefill instance (`--prefill-servers-urls` not disabled), you will
 | `--host`, `--port` | Bind address for the proxy itself (defaults: `0.0.0.0:8000`). |
 
 When using `--enable-per-video-kwargs-slicing`, partitioning is applied only to
-requests with non-empty `mm_processor_kwargs`. For audio extracted from video,
-put per-video `fps` or `num_frames` lists inside
+requests with non-empty `mm_processor_kwargs`. Processors declare the fields they
+can partition. Other kwargs pass through, while explicit lists for known per-video
+fields that a processor does not support are rejected. For audio extracted from
+video, put per-video `fps` or `num_frames` lists inside
 `mm_processor_kwargs.videos_kwargs` so the audio cache keys match across stages.
 
 ### Dynamic registration

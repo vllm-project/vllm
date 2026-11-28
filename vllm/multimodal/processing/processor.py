@@ -8,6 +8,7 @@ from enum import StrEnum
 from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
+    Any,
     ClassVar,
     Generic,
     NamedTuple,
@@ -33,6 +34,7 @@ from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import flatten_2d_lists, full_groupby
 
+from ..hasher import MultiModalHasher
 from ..inputs import (
     MultiModalFieldConfig,
     MultiModalFlatField,
@@ -52,6 +54,9 @@ else:
     BaseMultiModalProcessorCache = object
 
 logger = init_logger(__name__)
+
+_EPD_VIDEO_SAMPLING_FIELDS = ("fps", "num_frames")
+_EPD_VIDEO_TIMING_FIELD = "second_per_grid_ts"
 
 
 @lru_cache(maxsize=2048)
@@ -1035,6 +1040,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     """
 
     requires_tokenizer: ClassVar[bool] = True
+    per_video_kwargs: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -1477,13 +1483,73 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         """Select processor options for the items missing from the cache."""
         return inputs.hf_processor_mm_kwargs
 
+    def _get_per_video_lists(
+        self, kwargs: Mapping[str, object]
+    ) -> dict[str, list[Any]]:
+        return {
+            key: value
+            for key in self.per_video_kwargs
+            if isinstance(value := kwargs.get(key), list)
+        }
+
+    @staticmethod
+    def _select_per_video_kwargs(
+        values: Mapping[str, Sequence[Any]], indices: Iterable[int]
+    ) -> dict[str, list[Any]]:
+        indices = tuple(indices)
+        return {key: [items[i] for i in indices] for key, items in values.items()}
+
+    def _select_epd_video_kwargs(
+        self,
+        inputs: ProcessorInputs,
+        values: Mapping[str, Sequence[Any]],
+        video_index: int,
+    ) -> dict[str, list[Any]]:
+        videos = inputs.mm_data_items.get("video")
+        if (
+            not isinstance(videos, VideoProcessorItems)
+            or len(videos) != 1
+            or videos[0] is None
+        ):
+            raise VLLMValidationError(
+                "EPD video kwargs partitioning requires a single raw video.",
+                parameter="mm_processor_kwargs",
+            )
+        return self._select_per_video_kwargs(values, (video_index,))
+
+    def _hash_video_items(
+        self, base_hashes: Iterable[str], factors: Iterable[Mapping[str, object]]
+    ) -> list[str]:
+        algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
+        return [
+            MultiModalHasher.hash_kwargs(algorithm, mm_hash=base_hash, **item_factors)
+            for base_hash, item_factors in zip(base_hashes, factors, strict=True)
+        ]
+
+    def _reject_unsupported_epd_video_kwargs(
+        self, kwargs: Mapping[str, object]
+    ) -> None:
+        scoped = kwargs.get("videos_kwargs")
+        sampling = scoped if isinstance(scoped, Mapping) else {}
+        for key in (*_EPD_VIDEO_SAMPLING_FIELDS, _EPD_VIDEO_TIMING_FIELD):
+            if key in self.per_video_kwargs:
+                continue
+            value = (
+                kwargs.get(key)
+                if key == _EPD_VIDEO_TIMING_FIELD
+                else sampling.get(key, kwargs.get(key))
+            )
+            if isinstance(value, (list, tuple)):
+                raise VLLMValidationError(
+                    f"This processor does not support EPD video kwargs "
+                    f"partitioning for {key}.",
+                    parameter="mm_processor_kwargs",
+                )
+
     def _partition_video_kwargs(
         self, inputs: ProcessorInputs, video_index: int, num_videos: int
     ) -> ProcessorInputs:
-        raise VLLMValidationError(
-            "This processor does not support EPD video kwargs partitioning.",
-            parameter="mm_processor_kwargs",
-        )
+        return inputs
 
     def _merge_mm_kwargs(
         self,
@@ -1914,20 +1980,17 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         if EPD_VIDEO_PARTITION_KEY in inputs.hf_processor_mm_kwargs:
             kwargs = dict(inputs.hf_processor_mm_kwargs)
             partition = kwargs.pop(EPD_VIDEO_PARTITION_KEY)
-            videos = inputs.mm_data_items.get("video")
             if (
                 not isinstance(partition, list)
                 or len(partition) != 2
                 or any(type(value) is not int for value in partition)
                 or not 0 <= partition[0] < partition[1]
-                or not isinstance(videos, VideoProcessorItems)
-                or len(videos) != 1
-                or videos[0] is None
             ):
                 raise VLLMValidationError(
-                    "Invalid EPD video position for a single raw video.",
+                    "Invalid EPD video position.",
                     parameter="mm_processor_kwargs",
                 )
+            self._reject_unsupported_epd_video_kwargs(kwargs)
             inputs = self._partition_video_kwargs(
                 replace(inputs, hf_processor_mm_kwargs=kwargs), *partition
             )

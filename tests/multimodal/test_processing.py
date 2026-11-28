@@ -10,12 +10,16 @@ from typing import TypedDict
 
 import numpy as np
 import pytest
+import torch
+from transformers.feature_extraction_utils import BatchFeature
 
 from vllm.config import ModelConfig, SchedulerConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.hasher import MultiModalHasher
+from vllm.multimodal.inputs import MultiModalFieldConfig, batched_tensors_equal
 from vllm.multimodal.parse import MultiModalDataParser
 from vllm.multimodal.processing.context import (
     BaseProcessingInfo,
@@ -1548,6 +1552,58 @@ def test_get_merged_mm_kwargs_merges_before_routing():
             },
         },
     }
+
+
+class _VisionChunkProcessor(BaseMultiModalProcessor):
+    """A processor whose media parser has already converted videos to chunks."""
+
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        self.received_kwargs = dict(hf_kwargs)
+        return BatchFeature({"chunk_values": torch.tensor([hf_kwargs["chunk_sizes"]])})
+
+    def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
+        return {"chunk_values": MultiModalFieldConfig.batched("vision_chunk")}
+
+    def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
+        return [PromptReplacement("vision_chunk", [1], [1, 2])]
+
+
+def test_epd_partition_passthrough_preserves_vision_chunk_processing():
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_cache_gb=1,
+    )
+    qwen_processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor = _VisionChunkProcessor(qwen_processor.info, qwen_processor.dummy_inputs)
+    items = MultiModalDataParser().parse_mm_data({"vision_chunk": [{"video": "chunk"}]})
+    kwargs = {
+        "chunk_sizes": [3, 5],
+        "images_kwargs": {"num_frames": [8, 16]},
+        "audio_kwargs": {"fps": [2.0, 4.0]},
+    }
+
+    def run(hf_kwargs):
+        return processor(
+            [1],
+            mm_items=items,
+            hf_processor_mm_kwargs=hf_kwargs,
+            cache=MultiModalProcessorOnlyCache(ctx.model_config),
+        )
+
+    direct = run(kwargs)
+    direct_kwargs = processor.received_kwargs
+    encoder = run({**kwargs, "_epd_video_partition": [1, 2]})
+    assert direct_kwargs == processor.received_kwargs == kwargs
+    for key in ("prompt_token_ids", "mm_hashes", "mm_placeholders"):
+        assert direct[key] == encoder[key]
+    assert batched_tensors_equal(
+        direct["mm_kwargs"].get_data(), encoder["mm_kwargs"].get_data()
+    )
+
+    with pytest.raises(VLLMValidationError, match="does not support.*fps"):
+        run({**kwargs, "fps": [2.0, 4.0], "_epd_video_partition": [1, 2]})
+    with pytest.raises(VLLMValidationError, match="Invalid EPD video position"):
+        run({**kwargs, "_epd_video_partition": [2, 2]})
 
 
 def test_processor_inputs_hashes_partial_uuids():

@@ -9,7 +9,6 @@ from functools import partial
 
 import torch
 
-from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.multimodal.parse import (
     DictEmbeddingItems,
@@ -264,6 +263,8 @@ class HYV4VLDummyInputsBuilder(BaseDummyInputsBuilder[HYV4VLProcessingInfo]):
 
 
 class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
+    per_video_kwargs = ("second_per_grid_ts",)
+
     def apply(self, inputs, timing_ctx):
         kwargs = {
             key: value
@@ -308,12 +309,11 @@ class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
         intervals = self._get_video_intervals(inputs, num_videos)
         if intervals is None:
             return inputs
+        selected = self._select_epd_video_kwargs(
+            inputs, {"second_per_grid_ts": intervals}, video_index
+        )
         return replace(
-            inputs,
-            hf_processor_mm_kwargs={
-                **inputs.hf_processor_mm_kwargs,
-                "second_per_grid_ts": [intervals[video_index]],
-            },
+            inputs, hf_processor_mm_kwargs={**inputs.hf_processor_mm_kwargs, **selected}
         )
 
     def _cached_apply_hf_processor(self, inputs, timing_ctx):
@@ -344,13 +344,10 @@ class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
             # Explicit UUIDs bypass the media metadata when computing base keys.
             # Fold the effective interval in for both raw and metadata-only items.
             hashes = dict(self._get_mm_hashes(inputs))
-            algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
-            hashes["video"] = [
-                MultiModalHasher.hash_kwargs(
-                    algorithm, mm_hash=key, second_per_grid_t=float(interval)
-                )
-                for key, interval in zip(hashes["video"], intervals, strict=True)
-            ]
+            hashes["video"] = self._hash_video_items(
+                hashes["video"],
+                ({"second_per_grid_t": float(interval)} for interval in intervals),
+            )
             inputs = replace(inputs, mm_hashes_override=hashes)
         return super()._cached_apply_hf_processor(inputs, timing_ctx)
 
