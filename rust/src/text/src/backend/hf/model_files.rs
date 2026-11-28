@@ -81,7 +81,7 @@ impl ModelFileSources {
         let source = self.hf_config.as_ref().unwrap_or(&self.model);
         let files = SourceFiles::open(source, RequiredFile::Config, self.hf_token.as_ref()).await?;
         let path = files.config_path(self.hf_config.as_ref()).await?;
-        let overridden_config = materialize_config_with_overrides(path.as_deref(), overrides)?;
+        let overridden_config = materialize_config(path.as_deref(), overrides)?;
         load_model_config(overridden_config.as_deref().or(path.as_deref()))
     }
 }
@@ -108,9 +108,7 @@ pub struct ResolvedModelFiles {
 impl ResolvedModelFiles {
     /// Materialize a merge-patched config owned by these resolved model files.
     pub fn apply_overrides(&mut self, overrides: &HfOverrides) -> Result<()> {
-        if let Some(path) =
-            materialize_config_with_overrides(self.config_path.as_deref(), overrides)?
-        {
+        if let Some(path) = materialize_config(self.config_path.as_deref(), overrides)? {
             self.config_path = Some(path.to_path_buf());
             self.config_temp_path = Some(Arc::new(path));
         }
@@ -195,7 +193,7 @@ impl ResolvedModelFiles {
     }
 }
 
-fn materialize_config_with_overrides(
+fn materialize_config(
     path: Option<&Path>,
     overrides: &HfOverrides,
 ) -> Result<Option<tempfile::TempPath>> {
