@@ -1012,6 +1012,34 @@ def test_dropped_object_is_computed_and_written_again():
     engine.close()
 
 
+def test_reset_keeps_dropped_spans_while_external_kv_tier_is_kept():
+    engine = _Engine(_connector_scheduler())
+    _turn(engine, "first", 40)
+    (probe,) = _requests(["probe"], 40, 1)
+    engine.connector.objects_dropped([_block_keys(probe)[1]])
+    assert engine.connector.cap_external_hit(probe, 0, 32) == 0
+    assert engine.scheduler.reset_prefix_cache(reset_connector=False)
+    assert engine.connector.cap_external_hit(probe, 0, 32) == 0
+    _add(engine, "second", 40, 1)
+    scheduler_output = engine.schedule()
+    assert scheduler_output.num_scheduled_tokens == {"second": 40}
+    engine.step(scheduler_output, {"second": [0]})
+    assert engine.connector.cap_external_hit(probe, 0, 32) == 32
+    engine.connector.objects_dropped([_block_keys(probe)[1]])
+    assert engine.scheduler.connector is not None
+    engine.scheduler.connector.reset_cache = lambda: True  # type: ignore[method-assign]
+    assert engine.scheduler.reset_prefix_cache(reset_connector=True)
+    assert engine.connector.cap_external_hit(probe, 0, 32) == 32
+    engine.close()
+
+    local_only = _Engine()
+    _turn(local_only, "first", 40)
+    local_only.connector.objects_dropped([_block_keys(probe)[1]])
+    assert local_only.scheduler.reset_prefix_cache(reset_connector=False)
+    assert local_only.connector.cap_external_hit(probe, 0, 32) == 32
+    local_only.close()
+
+
 @pytest.mark.parametrize(
     "prompt,max_tokens,prompt_start,hit,expected",
     [

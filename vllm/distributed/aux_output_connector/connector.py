@@ -594,7 +594,7 @@ class AuxOutputSchedulerConnector:
         self._sent_hash_counts[request.request_id] = num_keyed
         return self._pack_hashes(block_hashes[num_sent:num_keyed])
 
-    def reset(self) -> None:
+    def reset(self, *, clear_dropped: bool = True) -> None:
         """Start a new auxiliary output namespace after a prefix-cache reset.
 
         The worker drops its runs: a preempted namespace request starts a new
@@ -610,4 +610,5 @@ class AuxOutputSchedulerConnector:
         self._released_hashes.extend(chain.from_iterable(self._kv_cached.values()))
         self._kv_cached.clear()
         self._rowless.clear()
-        self._dropped.clear()
+        if clear_dropped:
+            self._dropped.clear()
