@@ -67,7 +67,10 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
     PassThroughPrepareAndFinalize,
 )
-from vllm.model_executor.layers.fused_moe.runner import moe_runner
+from vllm.model_executor.layers.fused_moe.runner import (
+    moe_runner,
+    moe_runner_eager,
+)
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExpertsOrder,
@@ -80,6 +83,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
     kNvfp4Static,
 )
+from vllm.models.deepseek_v41.nvidia.quantization import MarlinMxfp4MoEMethod
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -1386,6 +1390,7 @@ def _megakernel_runner(
     weight_format: str = "mxfp4",
     routing_method: RoutingMethodType = RoutingMethodType.DeepseekV4,
     fold: bool = False,
+    method_cls: type[Mxfp4MoEMethod] = Mxfp4MoEMethod,
 ) -> MoERunner:
     """A `MoERunner` on the stand-in megakernel whose modules log their
     launches, with the custom op logged as "op"."""
@@ -1407,6 +1412,7 @@ def _megakernel_runner(
         moe_runner, "register_layer_for_moe_forward_op", lambda *_: None
     )
     monkeypatch.setattr(MoERunner, "_sequence_parallel_context", nullcontext)
+    monkeypatch.setattr(moe_runner_eager, "_USE_LAYERNAME", True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     # The modular kernel then allocates without the workspace manager.
     monkeypatch.setattr(current_platform, "is_cpu", lambda: True)
@@ -1434,7 +1440,7 @@ def _megakernel_runner(
         if weight_format == "fp8_block"
         else _sm90_fp4_adapter(moe)
     )
-    method = object.__new__(Mxfp4MoEMethod)
+    method = object.__new__(method_cls)
     method.mxfp4_backend = Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL
     method.moe_kernel = mk.FusedMoEKernel(PassThroughPrepareAndFinalize(), experts)
 
@@ -1482,6 +1488,53 @@ class _Logged(torch.nn.Module):
     def __init__(self, forward: Callable) -> None:
         super().__init__()
         self.forward = forward
+
+
+@pytest.mark.parametrize("fold", [True, False])
+def test_eager_forward_issues_the_launches_of_the_generic_forward(
+    monkeypatch: pytest.MonkeyPatch, fold: bool
+):
+    """Outside a CUDA graph a layer on the Hopper FP4 megakernel skips the
+    custom op and the modular-kernel stages: the same launches in the same
+    order and the same output as the generic forward, with or without the
+    reducer adding the shared-expert output."""
+    launches: list[str] = []
+    runner = _megakernel_runner(monkeypatch, launches, fold=fold)
+    hidden_states = torch.ones(3, TINY_SM90.hidden_size, dtype=torch.bfloat16)
+
+    eager = runner.forward(hidden_states, torch.empty(0))
+    eager_launches, launches[:] = launches[:], []
+    monkeypatch.setattr(moe_runner, "eager_forward", lambda *_: None)
+    generic = runner.forward(hidden_states, torch.empty(0))
+
+    assert ["op", *eager_launches] == launches == ["op", "gate", "shared", "topk"]
+    assert torch.equal(eager, generic)
+    assert torch.equal(eager, hidden_states * 5 + 1)
+
+
+class _OwnApply(Mxfp4MoEMethod):
+    def apply(self, *args, **kwargs):
+        return super().apply(*args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "method_cls, covered",
+    [(MarlinMxfp4MoEMethod, True), (_OwnApply, False)],
+    ids=["keeps-apply", "own-apply"],
+)
+def test_eager_forward_covers_a_method_by_its_apply(
+    monkeypatch: pytest.MonkeyPatch, method_cls: type[Mxfp4MoEMethod], covered: bool
+):
+    """A subclass takes the eager forward when it keeps an `apply` that only
+    hands the call to the kernel (DeepSeek-V4's MXFP4 method on Hopper), and
+    the generic forward when it brings its own."""
+    launches: list[str] = []
+    runner = _megakernel_runner(monkeypatch, launches, method_cls=method_cls)
+    hidden_states = torch.ones(3, TINY_SM90.hidden_size, dtype=torch.bfloat16)
+
+    runner.forward(hidden_states, torch.empty(0))
+
+    assert ("op" not in launches) is covered
 
 
 @pytest.mark.parametrize(
