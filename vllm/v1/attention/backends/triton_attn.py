@@ -9,7 +9,7 @@ import torch
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -34,6 +34,11 @@ from vllm.v1.attention.backends.utils import (
     compute_mm_prefix_range_tensor,
     get_num_attention_heads_from_layers,
     set_triton_ptr_range,
+)
+from vllm.v1.attention.ops.prefix_lm_hd512 import (
+    prefix_lm_hd512_attention,
+    prefix_lm_hd512_segments,
+    reserve_prefix_lm_hd512_workspace,
 )
 from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
@@ -91,6 +96,9 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    # (q_start, q_end, request, key_len) per PrefixLM block, set when every
+    # scheduled token of the step is in one (see prefix_lm_hd512_segments).
+    prefix_lm_hd512_segments: list[tuple[int, int, int, int]] | None = None
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -116,6 +124,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
         self.num_heads_kv = kv_cache_spec.num_kv_heads
         self.headdim = kv_cache_spec.head_size
+        self.prefix_lm_hd512 = (
+            self.headdim == 512
+            and current_platform.is_device_capability(80)
+            and kv_cache_spec.dtype in (torch.bfloat16, torch.float16)
+        )
 
         # Check if CUDA Graphs are enabled for decode
         self.decode_cudagraph_enabled = (
@@ -285,6 +298,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             attn_metadata.mm_prefix_range_tensor = compute_mm_prefix_range_tensor(
                 mm_ranges, num_reqs, seq_lens.device
             )
+            if self.prefix_lm_hd512:
+                attn_metadata.prefix_lm_hd512_segments = prefix_lm_hd512_segments(
+                    common_attn_metadata
+                )
 
         rswa_prefix_lens = common_attn_metadata.rswa_prefix_lens
         if self.rswa_window is not None and rswa_prefix_lens is not None:
@@ -588,6 +605,32 @@ class TritonAttentionImpl(AttentionImpl):
         else:
             self.use_td = td_override
         self._set_kv_ptr_range = current_platform.is_rocm()
+        # Non-causal PrefixLM blocks at head_dim 512 on SM80 (FlashAttention-2
+        # stops at 256) run the two-pass kernel when nothing else changes the
+        # scores.
+        self._prefix_lm_hd512 = (
+            head_size == 512
+            and attn_type == AttentionType.DECODER
+            and current_platform.is_device_capability(80)
+            and self._kv_quant_mode == KVQuantMode.NONE
+            and alibi_slopes is None
+            and sinks is None
+            and sliding_window is None
+            and not logits_soft_cap
+        )
+        if self._prefix_lm_hd512:
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is not None and vllm_config.model_config is not None:
+                scheduler_cls = vllm_config.scheduler_config.scheduler_cls
+                if vllm_config.model_config.is_mm_prefix_lm or (
+                    isinstance(scheduler_cls, str) and "PrefixLM" in scheduler_cls
+                ):
+                    reserve_prefix_lm_hd512_workspace(
+                        torch.device(
+                            current_platform.device_type,
+                            torch.accelerator.current_device_index(),
+                        )
+                    )
 
     def forward(
         self,
@@ -692,6 +735,26 @@ class TritonAttentionImpl(AttentionImpl):
             v_descale = layer._v_scale.expand(descale_shape)
             k_scale_cache = None
             v_scale_cache = None
+
+        if (
+            self._prefix_lm_hd512
+            and attn_metadata.prefix_lm_hd512_segments is not None
+            and output_scale is None
+            and query.dtype == key_cache.dtype
+        ):
+            q = query[:num_actual_tokens].view(-1, self.num_heads, self.head_size)
+            o = output[:num_actual_tokens].view(-1, self.num_heads, self.head_size)
+            for a, b, req, key_len in attn_metadata.prefix_lm_hd512_segments:
+                prefix_lm_hd512_attention(
+                    q[a:b].transpose(0, 1),
+                    key_cache,
+                    value_cache,
+                    attn_metadata.block_table[req],
+                    key_len,
+                    o[a:b].transpose(0, 1),
+                    self.scale,
+                )
+            return output
 
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens

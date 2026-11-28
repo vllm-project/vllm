@@ -635,6 +635,145 @@ def test_mm_prefix_kv_cache_path(head_size: int):
     )
 
 
+def test_prefix_lm_hd512_segments_require_blocks_to_tile_the_step():
+    from types import SimpleNamespace
+
+    from vllm.v1.attention.ops.prefix_lm_hd512 import prefix_lm_hd512_segments
+
+    def common(query_lens, seq_lens, ranges):
+        return SimpleNamespace(
+            mm_req_doc_ranges=ranges,
+            seq_lens_cpu_upper_bound=torch.tensor(seq_lens),
+            query_start_loc_cpu=torch.tensor([0, *query_lens]).cumsum(0),
+            num_reqs=len(query_lens),
+        )
+
+    ranges = {0: [(0, 599)], 1: [(0, 699), (700, 739)]}
+    assert prefix_lm_hd512_segments(common([600, 40], [600, 740], ranges)) == [
+        (0, 600, 0, 600),
+        (600, 640, 1, 740),
+    ]
+    # A causal token after the last block, or a request without blocks, keeps
+    # the whole step on unified attention.
+    assert prefix_lm_hd512_segments(common([41], [741], {0: ranges[1]})) is None
+    assert prefix_lm_hd512_segments(common([600, 1], [600, 9], {0: ranges[0]})) is None
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(80),
+    reason="the head_dim-512 PrefixLM path of TRITON_ATTN is enabled on SM80",
+)
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
+def test_triton_prefix_lm_hd512_matches_dense_reference(layout, monkeypatch):
+    """A step whose tokens all sit in PrefixLM blocks at head_dim 512 runs the
+    two-pass kernel through the paged cache and matches the dense reference:
+    request 0 prefills its prefix block, request 1 its question block after a
+    cached prefix."""
+    from tests.v1.attention.test_attention_backends import (
+        MockAttentionLayer,
+        create_and_prepopulate_kv_cache,
+    )
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.attention.backends import triton_attn
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    torch.manual_seed(0)
+    head_size, num_heads, num_kv_heads, scale = 512, 16, 2, 512**-0.5
+    seq_lens, query_lens = [600, 740], [600, 40]
+    ranges = {0: [(0, 599)], 1: [(0, 699), (700, 739)]}
+    vllm_config = _enable_mm_prefix(
+        create_vllm_config(
+            model_name=MODEL,
+            max_model_len=1024,
+            block_size=BLOCK_SIZE,
+            num_gpu_blocks=256,
+        )
+    )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=seq_lens, query_lens=query_lens), BLOCK_SIZE, DEVICE
+    )
+    common.mm_req_doc_ranges = ranges
+
+    k_fulls = [
+        torch.randn(n, num_kv_heads, head_size, dtype=DTYPE, device=DEVICE)
+        for n in seq_lens
+    ]
+    v_fulls = [torch.randn_like(k) for k in k_fulls]
+    ctx = [s - q for s, q in zip(seq_lens, query_lens)]
+    query = torch.randn(
+        sum(query_lens), num_heads, head_size, dtype=DTYPE, device=DEVICE
+    )
+    key = torch.cat([k[c:] for k, c in zip(k_fulls, ctx)])
+    value = torch.cat([v[c:] for v, c in zip(v_fulls, ctx)])
+    kv_cache = create_and_prepopulate_kv_cache(
+        k_contexts=[k[:c] for k, c in zip(k_fulls, ctx)],
+        v_contexts=[v[:c] for v, c in zip(v_fulls, ctx)],
+        block_size=BLOCK_SIZE,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=DTYPE,
+        device=DEVICE,
+        num_blocks=256,
+        common_attn_metadata=common,
+        layout=layout,
+        randomize_blocks=True,
+    )
+
+    calls: list[int] = []
+    kernel = triton_attn.prefix_lm_hd512_attention
+
+    def counting_kernel(*args):
+        calls.append(args[4])
+        kernel(*args)
+
+    monkeypatch.setattr(triton_attn, "prefix_lm_hd512_attention", counting_kernel)
+    with set_current_vllm_config(vllm_config):
+        spec = AttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=DTYPE,
+        )
+        builder = triton_attn.TritonAttentionMetadataBuilder(
+            spec, ["model.layers.0.self_attn.attn"], vllm_config, DEVICE
+        )
+        md = builder.build(common_prefix_len=0, common_attn_metadata=common)
+        impl = triton_attn.TritonAttentionImpl(
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=scale,
+            num_kv_heads=num_kv_heads,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="auto",
+        )
+        # An mm-prefix (or PrefixLM-scheduled) model reserves the kernel's
+        # workspace at construction, so memory profiling accounts for it.
+        from vllm.v1.attention.ops import prefix_lm_hd512
+
+        assert prefix_lm_hd512._workspaces
+        layer = MockAttentionLayer(DEVICE)
+        impl.do_kv_cache_update(layer, key, value, kv_cache, md.slot_mapping)
+        actual = impl.forward(
+            layer, query, key, value, kv_cache, md, output=torch.empty_like(query)
+        )
+
+    assert calls == [600, 740]
+    expected = _dense_reference(
+        query, k_fulls, v_fulls, query_lens, seq_lens, ranges, None, scale
+    )
+    torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+    causal = _dense_reference(
+        query, k_fulls, v_fulls, query_lens, seq_lens, {}, None, scale
+    )
+    assert not torch.allclose(expected, causal, atol=2e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize(
     "query_len,seq_len,spans,expected,unclamped_expected",
     [
