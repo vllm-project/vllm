@@ -65,7 +65,6 @@ _SWITCH_POINTS: dict[str, int] = {
     "EARLY_TRIGGER_MIN": 64,
     "EARLY_TRIGGER_MAX": 384,
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736}[NUM_RANKS],
-    "PUSH_BIG_MIN": 12288,
     "TC_MAX": _TC_MAX,
     "TC_OWN_MAX": 128,
     "RED_SPLIT_MAX": 512,
@@ -300,9 +299,6 @@ class Qwen4MegaMoEWorkspace:
         self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "8"))
         self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
         self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
-        # From push_big_min_tokens on, push_ctas_big CTAs push (0 = off).
-        self.push_ctas_big = int(os.environ.get("Q4MOE_PUSH_CTAS_BIG", "32"))
-        self.push_big_min_tokens = _switch_point("PUSH_BIG_MIN")
         self._pushers: dict = {}
         ptrs = [int(p) for p in self.handle.buffer_ptrs]
         # Combine slot of this rank on each home rank: comb[rank][t].
@@ -335,8 +331,6 @@ class Qwen4MegaMoEWorkspace:
             self.chunked_min_tokens,
             self.stream_min_tokens,
         }
-        if self.push_big_min_tokens:
-            bounds.add(self.push_big_min_tokens)
         if self.evict_first_max_tokens:
             bounds |= {self.evict_first_max_tokens, self.evict_first_max_tokens + 1}
         if self.fc2_prefetch_max_tokens:
@@ -446,15 +440,14 @@ class Qwen4MegaMoEWorkspace:
             )
         return self._dispatch_fns[kd], self._combine_fns[kc]
 
-    def _pusher(self, hint: int, stream_group: int):
+    def _pusher(self, stream_group: int):
         from .comm import DispatchPush
 
-        big = self.push_big_min_tokens and hint >= self.push_big_min_tokens
-        ctas = self.push_ctas_big if big else self.push_ctas
-        key = (ctas, stream_group)
-        if key not in self._pushers:
-            self._pushers[key] = DispatchPush(self.cap, ctas, stream_group)
-        return self._pushers[key]
+        if stream_group not in self._pushers:
+            self._pushers[stream_group] = DispatchPush(
+                self.cap, self.push_ctas, stream_group
+            )
+        return self._pushers[stream_group]
 
     def _fc1(
         self,
@@ -689,7 +682,7 @@ class Qwen4MegaMoEWorkspace:
         self._fc1(
             w,
             sg,
-            self._pusher(hint, sg) if sg else None,
+            self._pusher(sg) if sg else None,
             ef,
             fc1_pf,
             pair,
