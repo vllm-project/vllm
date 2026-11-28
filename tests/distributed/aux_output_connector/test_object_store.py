@@ -652,3 +652,76 @@ def test_writer_writes_a_refused_drop_marker_after_the_next_put_that_lands():
     writer.close()
     writer._thread.join(10)
     assert {"h/0", "g/0.dropped"} <= set(client.objects)
+
+
+def test_writer_removes_stale_drop_marker_before_rewriting_a_key():
+    drop_once = [True]
+    in_rewrite, release = threading.Event(), threading.Event()
+
+    def put(keys):
+        if keys == ["g/0"]:
+            if drop_once[0]:
+                drop_once[0] = False
+                return -900
+            in_rewrite.set()
+            release.wait(10)
+        return None
+
+    client, store, writer = _writer(put, 5.0)
+    writer.put(_objects("g/0"))
+    deadline = time.monotonic() + 5
+    while "g/0.dropped" not in client.objects and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "g/0.dropped" in client.objects and "g/0" not in client.objects
+    writer.put(_objects("g/0"))
+    assert in_rewrite.wait(5)
+    assert "g/0.dropped" not in client.objects
+    timer = threading.Timer(0.2, release.set)
+    timer.start()
+    rows = read_aux_rows(store, ["g/0"], "routed_experts", timeout_s=5.0)
+    timer.cancel()
+    assert len(rows) == 1
+    writer.close()
+    writer._thread.join(10)
+    assert "g/0" in client.objects and "g/0.dropped" not in client.objects
+
+
+def test_writer_discards_deferred_drop_marker_when_rewriting_a_key():
+    accept = threading.Event()
+    attempts: list[list[str]] = []
+
+    def put(keys):
+        attempts.append(keys)
+        return None if accept.is_set() else -200
+
+    client, _, writer = _writer(put, 0.5)
+    writer.put(_objects("g/0"))
+    deadline = time.monotonic() + 5
+    while ["g/0.dropped"] not in attempts and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "g/0.dropped" not in client.objects
+    accept.set()
+    writer.put(_objects("g/0"))
+    wait_for_writer(writer)
+    writer.close()
+    writer._thread.join(10)
+    assert "g/0" in client.objects and "g/0.dropped" not in client.objects
+
+
+def test_read_aux_rows_rechecks_key_when_it_lands_before_marker_check():
+    _, store = fake_store()
+    store.put_batch(["job/g/0.dropped"], [b"earlier drop"])
+    payload = save({"routed_experts": _rows(0, 4)})
+    orig_get = store.get
+    first = [True]
+
+    def racing_get(key):
+        if key == "job/g/0" and first[0]:
+            first[0] = False
+            store.put_batch(["job/g/0"], [payload])
+            return None
+        return orig_get(key)
+
+    store.get = racing_get  # type: ignore[method-assign]
+    rows = read_aux_rows(store, ["job/g/0"], "routed_experts", timeout_s=1.0)
+    np.testing.assert_array_equal(rows, _rows(0, 4))

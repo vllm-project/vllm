@@ -31,7 +31,7 @@ class AuxObjectStore(Protocol):
     and is retried until the batch's deadline;
     any other exception drops the batch. The class connects with the
     classmethod `create(**object_store_extra_config)`; the engine calls
-    `put_batch` and `close` from one writer thread."""
+    `put_batch`, `remove_prefix` and `close` from one writer thread."""
 
     def put_batch(self, keys: Sequence[str], values: Sequence[bytes]) -> None: ...
 
@@ -176,6 +176,8 @@ def read_aux_rows(
     for key in keys:
         while (data := store.get(key)) is None:
             if (reason := store.get(_drop_marker(key))) is not None:
+                if (data := store.get(key)) is not None:
+                    break
                 raise BlockObjectStoreError(
                     f"auxiliary-output object {key!r} is missing, and the engine "
                     f"dropped it: {reason.decode()}"
@@ -228,6 +230,7 @@ class AuxObjectWriter:
         self._failing = False
         self._markers: dict[str, bytes] = {}
         self._unwritten_markers: dict[str, bytes] = {}
+        self._marked: set[str] = set()
         self._dropped: list[str] = []
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="vllm-aux-object-writer"
@@ -248,6 +251,8 @@ class AuxObjectWriter:
                     objects, "the queue is full after a write missed its deadline"
                 )
                 return
+            for key, _ in objects:
+                self._markers.pop(_drop_marker(key), None)
             self._pending.append(_Batch(objects, time.monotonic() + self._timeout_s))
             self._cond.notify_all()
 
@@ -275,6 +280,9 @@ class AuxObjectWriter:
                     if not self._pending:
                         break
                     batch = self._active = self._pending.popleft()
+                    for key, _ in batch.objects:
+                        self._markers.pop(_drop_marker(key), None)
+                self._clear_markers(batch.objects)
                 error: object = None
                 try:
                     error = self._write(batch.deadline, batch.objects)
@@ -285,6 +293,8 @@ class AuxObjectWriter:
                     self._active = None
                     if error is None:
                         self._failing = False
+                        for key, _ in batch.objects:
+                            self._markers.pop(_drop_marker(key), None)
                     else:
                         self._drop(batch.objects, error)
                         self._failing |= late
@@ -292,6 +302,7 @@ class AuxObjectWriter:
                     self._cond.notify_all()
                     markers, self._markers = self._markers, {}
                 if error is None:
+                    self._clear_markers(batch.objects)
                     markers = self._unwritten_markers | markers
                     self._unwritten_markers = {}
                 if markers:
@@ -317,7 +328,20 @@ class AuxObjectWriter:
             dropped, self._dropped = self._dropped, []
         return dropped
 
+    def _clear_markers(self, objects: AuxObjects) -> None:
+        for key, _ in objects:
+            marker = _drop_marker(key)
+            self._unwritten_markers.pop(marker, None)
+            if marker in self._marked:
+                try:
+                    self._store.remove_prefix(marker)
+                except Exception as e:
+                    logger.warning("Drop marker %r could not be removed: %s", marker, e)
+                else:
+                    self._marked.discard(marker)
+
     def _write_markers(self, markers: dict[str, bytes]) -> None:
+        self._marked.update(markers)
         try:
             self._store.put_batch(list(markers), list(markers.values()))
         except Exception as e:
