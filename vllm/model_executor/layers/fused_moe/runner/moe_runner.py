@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -12,6 +12,7 @@ from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
     get_ep_group,
     get_pcp_group,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbLayerState
@@ -25,7 +26,12 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     RoutedScaleMode,
+    RoutingMethodType,
 )
+from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (
+    FlashInferMoeEpExperts,
+)
+from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import FlashInferMoeEp
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
@@ -302,6 +308,7 @@ class MoERunner(MoERunnerInterface):
                 moe_config=moe_config,
                 enable_dbo=enable_dbo,
                 mk_can_overlap_shared_experts=can_overlap,
+                overlap_in_graphs_only=lambda: self._megakernel_adapter() is not None,
             )
 
         # Needed for string -> MoERunner layer lookup in custom ops.
@@ -613,6 +620,42 @@ class MoERunner(MoERunnerInterface):
 
         return hidden_states, pre_xform_trunc_size, post_xform_trunc_size
 
+    def _megakernel_adapter(self) -> FlashInferMoeEp | None:
+        """The adapter of routed experts on a Hopper FlashInfer FP4 megakernel."""
+        experts = getattr(self._quant_method.moe_kernel, "fused_experts", None)
+        if isinstance(experts, FlashInferMoeEpExperts):
+            adapter = experts.adapter
+            if adapter is not None and adapter.sm90_fp4:
+                return adapter
+        return None
+
+    def _adds_shared_output_only(self) -> bool:
+        """Whether `forward` does nothing to the kernel's output but add the
+        shared experts' to it."""
+        config = self.moe_config
+        return (
+            self._shared_experts is not None
+            and self.routed_scaling_factor == 1.0
+            and self.routed_input_transform is None
+            and self.routed_output_transform is None
+            and not isinstance(self.router, ZeroExpertRouter)
+            and config.pcp_size == 1
+            and config.hidden_dim == config.hidden_dim_unpadded
+            and (config.is_sequence_parallel or get_tp_group().world_size == 1)
+        )
+
+    def _fold_adapter(self) -> FlashInferMoeEp | None:
+        """The adapter whose reducer adds the shared-expert output to the
+        routed one, so that `forward` must not."""
+        adapter = self._megakernel_adapter()
+        if (
+            adapter is not None
+            and adapter.folds_shared_output
+            and self._adds_shared_output_only()
+        ):
+            return adapter
+        return None
+
     def _maybe_apply_shared_experts(
         self,
         shared_experts_input: torch.Tensor | None,
@@ -688,13 +731,26 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
+            fold: AbstractContextManager[None] = nullcontext()
+            adapter = self._fold_adapter()
+            if adapter is not None:
+                # FlashInfer joins the aux stream in front of its reducer, so
+                # only the reducer waits for the shared experts.
+                shared_experts = cast(SharedExperts, self._shared_experts)
+                fold = adapter.folding(
+                    shared_experts.peek_output(),
+                    shared_experts.wait if shared_experts_overlapping else None,
+                )
+                shared_experts_overlapping = False
+
+            with fold:
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
@@ -812,6 +868,8 @@ class MoERunner(MoERunnerInterface):
         # Extract outputs from result
         shared_output, fused_output = _unpack(result)
         fused_output = cast(torch.Tensor, fused_output)
+        if self._fold_adapter() is not None:
+            shared_output = None
 
         if og_hidden_dim_pre_xform is not None:
             fused_output = fused_output[..., :og_hidden_dim_pre_xform]
@@ -989,8 +1047,16 @@ class MoERunner(MoERunnerInterface):
 
         # If using multi-stream overlap for shared experts, we must launch it
         # before routed expert dispatch.
+        # The DeepSeek-V4 top-k follows the gate GEMM on the main stream. Forked
+        # before the gate, the shared experts' first GEMM can reach the GPU
+        # ahead of it and delay the routed experts of a Hopper FP4 megakernel.
+        fork_after_gate = (
+            self.gate is not None
+            and self.moe_config.routing_method is RoutingMethodType.DeepseekV4
+            and self._megakernel_adapter() is not None
+        )
         shared_experts_overlapping = False
-        if self._shared_experts is not None:
+        if self._shared_experts is not None and not fork_after_gate:
             shared_experts_overlapping = self._shared_experts.maybe_forward_async(
                 shared_experts_input
             )
@@ -1005,6 +1071,11 @@ class MoERunner(MoERunnerInterface):
                 )
             else:
                 router_logits, _ = self.gate(hidden_states)
+
+        if self._shared_experts is not None and fork_after_gate:
+            shared_experts_overlapping = self._shared_experts.maybe_forward_async(
+                shared_experts_input
+            )
 
         with self._sequence_parallel_context():
             # TODO(bnell): parts of the dispatch/combine steps will go away once
