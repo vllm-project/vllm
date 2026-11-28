@@ -259,6 +259,18 @@ le budget. Nouveau `stage: "b"`, et un compteur durable `by_stage` dans
 en trafic réel. Un échec du hub en `b` n'est jamais `transient` (le rejeu
 redonnerait le même résultat) et retombe sur `c`.
 
+**Ce que le hub voit de chaque étage** (revue #646) : chaque appel au hub
+porte son `User-Agent` — `voltron-harness/stage-b` pour le mini,
+`voltron-harness/stage-c` pour le coordinateur ; le `Python-urllib/3.x` par
+défaut ne disait rien de l'étage qui appelle. **Garde anti-boucle** : le hub
+route `voltron-harness` vers CE service — le lui demander au hub se
+renverrait la tâche à soi-même ; le serveur refuse de démarrer si
+`VOLTRON_DUO_MODEL` ou `VOLTRON_HUB_MODEL` vaut `voltron-harness`.
+**Cohérence de la réponse** : le livrable est toujours le brouillon que le
+`detail` raconte en premier (celui de `a` quand c'est celui de `a`, celui de
+`c` quand c'est celui de `c`) ; l'échec de `b` y est nommé **une fois**, et
+`stage` nomme le dernier étage ayant réellement tourné.
+
 **Mesure hors-ligne, tâche à tâche** (`duo_bench.py` + `duo_analyze.py`, mêmes
 bancs gelés, un bras par modèle, porte = celle du banc — plus proche de la
 vérité que la porte du service ; relevés dans

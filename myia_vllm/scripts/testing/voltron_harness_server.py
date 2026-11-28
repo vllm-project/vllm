@@ -130,6 +130,10 @@ DUO_TIMEOUT_S = float(os.environ.get("VOLTRON_DUO_TIMEOUT_S", "120"))
 # thinking coupé : mesuré sur le hub — réponse directe (36 jetons), sans trace
 # de raisonnement à extraire ; chat_template_kwargs est un corps de requête.
 DUO_EXTRA_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
+# User-Agent des appels au hub (revue #646) : le « Python-urllib/3.x » par
+# défaut ne dit pas quel étage a appelé — le hub attribue ainsi b et c.
+UA_STAGE_B = "voltron-harness/stage-b"
+UA_STAGE_C = "voltron-harness/stage-c"
 
 _jobs_lock = threading.Lock()
 _jobs = {}  # id -> dict(status, name, total, done, results)
@@ -138,7 +142,7 @@ _jobs = {}  # id -> dict(status, name, total, done, results)
 # ---------------------------------------------------------------- transport
 
 def chat(url, model, messages, max_tokens=400, timeout=120, api_key=None, prefill=None,
-         extra_body=None):
+         extra_body=None, user_agent=None):
     msgs = list(messages)
     if prefill:
         msgs.append({"role": "assistant", "content": prefill})
@@ -156,6 +160,8 @@ def chat(url, model, messages, max_tokens=400, timeout=120, api_key=None, prefil
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    if user_agent:
+        headers["User-Agent"] = user_agent
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions",
                                  data=json.dumps(payload).encode(), headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -494,7 +500,8 @@ def ask_duo(prompt):
     le gate de l'appelant juge. Lève si le hub échoue — l'appelant continue."""
     return clean_answer(chat(HUB_URL, DUO_MODEL, [{"role": "user", "content": prompt}],
                             max_tokens=DUO_MAX_TOKENS, timeout=DUO_TIMEOUT_S,
-                            api_key=HUB_KEY, extra_body=DUO_EXTRA_BODY))
+                            api_key=HUB_KEY, extra_body=DUO_EXTRA_BODY,
+                            user_agent=UA_STAGE_B))
 
 
 def run_classify(t):
@@ -631,20 +638,23 @@ def run_classify(t):
     # relecture ai-01 : posés avant le test de clé, ils étiquetaient "c" une
     # phase qui n'a pas tourné et gonflaient la métrique appels/tâche).
     coord_note = ""
-    stage = "a"
+    # `stage` reste celui du dernier étage ayant TOURNÉ (b si b a échoué) : ne
+    # le remettre à "a" ici étiquetait "a" un échec de b quand c ne tourne pas.
     if HUB_KEY and HUB_URL:
         stage = "c"
         turns += 1
         try:
             out = clean_answer(chat(HUB_URL, HUB_MODEL,
                                     [{"role": "user", "content": prompt + COORD_NOTE}],
-                                    max_tokens=3000, timeout=300, api_key=HUB_KEY))
+                                    max_tokens=3000, timeout=300, api_key=HUB_KEY,
+                                    user_agent=UA_STAGE_C))
             ok, detail = gate(out)
             return {"ok": ok, "stage": stage, "answer": clean_answer(out),
                     "detail": detail + duo_trace, "turns": turns,
                     "dt_s": round(time.time() - t0, 2)}
         except Exception as exc:
-            detail = f"worker 2-étapes échoué ({detail}){duo_trace}; coordinateur hub échoué: {exc!r}"
+            # duo_trace est recollé par le retour commun : pas deux fois
+            detail = f"worker 2-étapes échoué ({detail}); coordinateur hub échoué: {exc!r}"
     else:
         coord_note = " (coordinateur indisponible: ZAI_API_KEY ou VOLTRON_HUB_URL absent au démarrage)"
     return {"ok": False, "stage": stage, "answer": combined,
@@ -702,6 +712,7 @@ def run_task(t):
         stage = "b"
         turns += 1
         detail_a = detail
+        out_a = out          # complétion de a (sans le préremplissage)
         try:
             out = ask_duo(prompt)
             ok, detail = gate(out)
@@ -710,6 +721,9 @@ def run_task(t):
         if not ok:
             duo_trace = f"; second lecteur {DUO_MODEL} échoué: {detail}"
             detail = detail_a
+            # le brouillon livré est celui que `detail` décrit (celui de a) ;
+            # l'échec de b reste lisible dans duo_trace
+            out = out_a
 
     # --- phase C : coordinateur hub, prompt SEC (mesuré : les brouillons du 1.7B
     # polluent le 27B), réponse re-gatée comme les autres.
@@ -720,10 +734,12 @@ def run_task(t):
         try:
             out = clean_answer(chat(HUB_URL, HUB_MODEL,
                                     [{"role": "user", "content": prompt + COORD_NOTE}],
-                                    max_tokens=3000, timeout=300, api_key=HUB_KEY))
+                                    max_tokens=3000, timeout=300, api_key=HUB_KEY,
+                                    user_agent=UA_STAGE_C))
             ok, detail = gate(out)
         except Exception as exc:
-            detail = f"résiduel après worker (phase A échouée: {detail}){duo_trace}; coordinateur hub échoué: {exc!r}"
+            # duo_trace est recollé par le retour commun : pas deux fois
+            detail = f"résiduel après worker (phase A échouée: {detail}); coordinateur hub échoué: {exc!r}"
     elif not ok:
         coord_note = " (coordinateur indisponible: ZAI_API_KEY ou VOLTRON_HUB_URL absent au démarrage du serveur)"
 
@@ -1695,6 +1711,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # Boucle interdite : le hub route « voltron-harness » vers CE service —
+    # lui demander ce modèle se renverrait la tâche à soi-même (revue #646).
+    for _role, _name in (("VOLTRON_DUO_MODEL", DUO_MODEL),
+                         ("VOLTRON_HUB_MODEL", HUB_MODEL)):
+        if _name and _name == FACADE_MODEL:
+            print(f"REFUS de démarrer: {_role}={_name} est le modèle de CE "
+                  f"service — le hub le routerait vers lui (boucle)", flush=True)
+            raise SystemExit(2)
     print(f"harnais serveur sur 127.0.0.1:{PORT} — engine {ENGINE_URL}, "
           f"hub {HUB_URL or '(VOLTRON_HUB_URL absent)'} "
           f"({'clé OK' if HUB_KEY else 'SANS clé → phase C désactivée'}), "
