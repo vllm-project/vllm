@@ -214,6 +214,21 @@ class KVConnectorBase_V1(ABC):
         acceptance may drop."""
         return True
 
+    @property
+    def starts_sync_loads_before_state_prep(self) -> bool:
+        """Whether this step's sync loads may start before the model runner
+        prepares the step's state.
+
+        Some model states read loaded blocks before the forward pass: with
+        Mamba prefix caching, the pre-copy moves each request's recurrent
+        state out of its cache-hit block. A sync load started in pre_forward
+        lands after that read. A connector returning True has
+        start_load_kv() submit and finish its sync loads without attention
+        metadata or a forward context, so the runner starts them first.
+        Defaults to False.
+        """
+        return False
+
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
         """How the connector's workers reach the device KV cache, as
