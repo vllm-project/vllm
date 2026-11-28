@@ -5,7 +5,8 @@
 A probe reads the residual stream at one or more layer boundaries ("taps") and
 returns a small vector of scores for each token. The model runner feeds it the
 aux hidden states at the rows used for sampling, so each score row lines up
-with the token predicted from that position.
+with the token predicted from that position. See
+`docs/features/activation_monitors.md` for the checkpoint format.
 """
 
 import hashlib

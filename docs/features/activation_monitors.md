@@ -1,0 +1,126 @@
+# Activation monitors
+
+An activation monitor runs a small trained probe on the model's residual stream
+and returns a score vector for every generated token. vLLM computes the scores;
+your application decides what they mean and what to do about them.
+
+Each engine loads at most one probe. A probe can have several named outputs.
+
+## Enable a monitor
+
+Point `--activation-monitor-config` at a local probe directory or a Hugging Face
+repository:
+
+```bash
+vllm serve MODEL_ID \
+    --activation-monitor-config '{"model": "PROBE_ID", "revision": "PROBE_REVISION"}'
+```
+
+A Hugging Face `revision` is resolved to a commit at startup; the probe's
+`config.json` and weights both come from that commit.
+
+Offline:
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(model="MODEL_ID", activation_monitor_config={"model": "PROBE_ID"})
+params = SamplingParams(max_tokens=16, return_activation_scores=True)
+completion = llm.generate("Hello", params)[0].outputs[0]
+print(completion.token_ids)
+print(completion.activation_scores)  # numpy array, [num_tokens, num_outputs]
+```
+
+See [the offline example](../../examples/features/activation_monitor.py) for a
+complete script.
+
+## Request scores
+
+Scores are opt-in per request, like logprobs, and the probe only runs on steps
+where at least one request asked for them. Set
+`SamplingParams.return_activation_scores=True`; each `CompletionOutput` then
+carries `activation_scores`, a `[num_tokens, num_outputs]` numpy array aligned
+with `token_ids`.
+
+The columns are the probe's `outputs`, in order; their names and score types
+are available as
+`llm.llm_engine.vllm_config.activation_monitor_config.spec.outputs`.
+
+Row `i` scores the position that predicted token `i`, so the first row comes
+from the last prompt position. Scores are the probe's raw outputs; logits are
+not converted to probabilities.
+
+## Probe format
+
+A probe directory contains a `config.json` and a safetensors file:
+
+```json
+{
+  "format_version": 1,
+  "architecture": "linear",
+  "weights": "probe.safetensors",
+  "tap_ids": ["layer.12.input", "model.final_residual"],
+  "outputs": [{"name": "signal", "score_type": "logit"}],
+  "normalization": {"type": "rms_norm", "epsilon": 1e-6,
+                    "input_dtype": "bfloat16", "output_dtype": "bfloat16"}
+}
+```
+
+- `weights`: a relative path inside the probe directory, holding exactly the
+  tensors listed below for the probe's architecture.
+- `weights_sha256` (optional): the SHA-256 of the weights file, checked at
+  load time. Weights must be finite, also after casting to `compute_dtype`
+  and folding normalization.
+- `base_model.id` (optional): the model the probe was trained on. Startup fails
+  if the served model is a different one. A local directory matches only if its
+  path includes the model's Hugging Face cache folder, `models--org--name`, as
+  a cache snapshot does; set it to `null` to skip the check.
+- `base_model.revision` (optional): the commit of that model. Startup fails if
+  the served model resolves to another commit, or if its commit cannot be
+  determined (for example, a plain local directory). Set it to `null` to skip
+  the check.
+- `tap_ids`: `layer.N.input` is the residual entering decoder layer `N`, for `N`
+  below the model's layer count (`layer.0.input` is the embeddings);
+  `model.final_residual` is the residual before the final norm.
+- `architecture: "linear"`: tensors `layers.N.weight` (`[num_outputs, hidden]`)
+  per tap and an optional `bias`. `N` is the tap's layer, or the model's layer
+  count for `model.final_residual`. Normalization may be `none`, `rms_norm`
+  (`layers.N.gain`; `epsilon`, `input_dtype` and `output_dtype` are required)
+  or `per_tap_standardization` (`layers.N.mean`, `layers.N.scale`). `null`
+  means no normalization.
+- `architecture: "mlp"`: a single tap with `feature.{weight,bias}`,
+  `readout.{weight,bias}` and, exactly when normalization is `rms_norm`,
+  `input_norm.weight`. Normalization may only be `none` or `rms_norm`. The
+  probe runs in `compute_dtype` (default `float32`). The optional `hidden_size`
+  and `feature_size` are checked against the model and the weights.
+
+## How it works
+
+The probe reads the decoder's aux hidden states, the same per-layer residual
+outputs that EAGLE-3 uses, so CUDA graphs and `torch.compile` need no changes.
+After sampling, the model runner scores the logits rows. The scores follow the
+same path as logprobs, so speculative-decoding rejection and stop-string
+trimming apply to them too.
+
+If a step's scores for a request are missing or malformed, the request ends
+with an error and that step's tokens are not returned.
+
+## Limitations
+
+Startup fails for:
+
+- pipeline parallelism
+- speculative methods that use aux hidden states, such as EAGLE-3 and DFlash
+- adaptive verification (`enable_adaptive_verification`)
+- KV transfer (disaggregated prefill), since the prefill instance samples the
+  first token. Local KV offloading through `--kv-offloading-size` is supported.
+- `--kv-sharing-fast-prefill`, whose forward pass returns no aux hidden states
+- models without the EAGLE-3 aux hidden state interface
+- platforms other than CUDA and ROCm
+
+Requests fail for `return_activation_scores` when the engine has no
+activation monitor.
+
+Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
+speculative methods without aux hidden states (such as MTP and n-gram) are
+supported.

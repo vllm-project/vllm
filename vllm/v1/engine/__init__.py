@@ -361,6 +361,10 @@ class EngineCoreOutput(
 
     aux_objects: list[tuple[str, int, int]] | None = None
 
+    # [num_new_tokens, num_outputs] activation monitor scores, when requested.
+    # Appended last for array_like compatibility.
+    new_activation_scores: np.ndarray | None = None
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None
