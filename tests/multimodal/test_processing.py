@@ -1610,20 +1610,44 @@ def test_epd_partition_passthrough_preserves_vision_chunk_processing():
 
 class _DeclaredVideoProcessor(_VisionChunkProcessor):
     modality = "video"
-    per_video_kwargs = ("num_frames",)
+    per_video_kwargs = ("num_frames", "fps")
 
     def _apply_hf_processor_main(self, mm_items, hf_kwargs):
         self.received_kwargs = dict(hf_kwargs)
-        frames = hf_kwargs.get("videos_kwargs", hf_kwargs)["num_frames"]
-        return BatchFeature({"chunk_values": torch.tensor(frames).reshape(-1, 1)})
+        return self.info.ctx.call_hf_processor(
+            self._sample, {"videos": mm_items.get("video", [])}, hf_kwargs
+        )
+
+    @staticmethod
+    def _sample(videos, **kwargs):
+        options = kwargs.get("videos_kwargs", kwargs)
+        frames = options["num_frames"]
+        fps = options.get("fps", [1] * len(frames))
+        values = [frames[i] * fps[i] for i in range(len(videos))]
+        return BatchFeature({"chunk_values": torch.tensor(values).reshape(-1, 1)})
 
 
-@pytest.mark.parametrize("scoped", [False, True])
-def test_epd_video_declaration_enables_partition_and_cache_keys(scoped):
+@pytest.mark.parametrize(
+    ("scoped", "configured_video_kwargs"),
+    [
+        (False, None),
+        (True, None),
+        (False, {"num_frames": [8, 16]}),
+        (False, {"num_frames": [8, 16], "fps": [1, 2]}),
+    ],
+)
+def test_epd_video_declaration_enables_partition_and_cache_keys(
+    scoped, configured_video_kwargs
+):
     ctx = build_model_context(
         "Qwen/Qwen2.5-VL-3B-Instruct",
         mm_processor_cache_gb=1,
         limit_mm_per_prompt={"video": 2},
+        mm_processor_kwargs=(
+            {"videos_kwargs": configured_video_kwargs}
+            if configured_video_kwargs
+            else None
+        ),
     )
     qwen = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     processor = _DeclaredVideoProcessor(qwen.info, qwen.dummy_inputs)
@@ -1655,13 +1679,34 @@ def test_epd_video_declaration_enables_partition_and_cache_keys(scoped):
             cache=cache,
         )
 
-    child = run([1], [8, 16], position=[1, 2], cache=cache)
-    assert processor.received_kwargs == options([16])
-    parent = run([0, 1], [8, 16], cache=cache)
-    assert processor.received_kwargs == options([8])
-    assert child["mm_hashes"]["video"] == parent["mm_hashes"]["video"][1:]
-    assert parent["mm_kwargs"].get_data()["chunk_values"].tolist() == [[8], [16]]
-    changed = run([0, 1], [32, 16])
+    # A request's flat num_frames wins over configured scoped num_frames.
+    values = [32, 64] if configured_video_kwargs else [8, 16]
+    inherited_fps = (configured_video_kwargs or {}).get("fps", [1, 1])
+    expected = [[value * fps] for value, fps in zip(values, inherited_fps, strict=True)]
+    direct = run([0, 1], values)
+    assert direct["mm_kwargs"].get_data()["chunk_values"].tolist() == expected
+
+    child = run([1], values, position=[1, 2], cache=cache)
+    assert child["mm_kwargs"].get_data()["chunk_values"].tolist() == expected[1:]
+    assert child["mm_hashes"]["video"] == direct["mm_hashes"]["video"][1:]
+    parent = run([0, 1], values, cache=cache)
+    assert parent["mm_hashes"] == direct["mm_hashes"]
+    assert parent["mm_kwargs"].get_data()["chunk_values"].tolist() == expected
+    applied = ctx.get_merged_mm_kwargs(processor.received_kwargs)
+    applied_video = applied.get("videos_kwargs", applied)
+    assert applied_video["num_frames"] == values[:1]
+    if "fps" in (configured_video_kwargs or {}):
+        assert applied_video["fps"] == inherited_fps[:1]
+        algorithm = ctx.get_mm_config().mm_hasher_algorithm
+        expected_child_key = MultiModalHasher.hash_kwargs(
+            algorithm,
+            mm_hash="uuid:video-1",
+            num_frames=values[1],
+            fps=inherited_fps[1],
+        )
+        assert child["mm_hashes"]["video"] == [expected_child_key]
+
+    changed = run([0, 1], [values[0] + 8, values[1]])
     assert changed["mm_hashes"]["video"][0] != parent["mm_hashes"]["video"][0]
     assert changed["mm_hashes"]["video"][1] == parent["mm_hashes"]["video"][1]
 

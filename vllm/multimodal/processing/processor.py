@@ -1536,7 +1536,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         self, kwargs: Mapping[str, object]
     ) -> Mapping[str, object]:
         """Resolve the model's processor kwargs before selecting video lists."""
-        return kwargs
+        return self.info.ctx.get_merged_mm_kwargs(kwargs)
 
     @staticmethod
     def _video_kwarg_scope(kwargs: Mapping[str, Any], key: str) -> Mapping[str, Any]:
