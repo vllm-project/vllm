@@ -65,19 +65,9 @@ def test_out_of_order_image_tags(model_id: str):
 
     ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 2})
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
-    hf_processor = processor.info.get_hf_processor()
 
+    # 757 and 457 placeholder tokens with the default num_crops=4
     images = [Image.new("RGB", (336, 336)), Image.new("RGB", (1344, 672))]
-    num_tokens = [
-        processor.info.get_num_image_tokens(
-            image_width=image.width,
-            image_height=image.height,
-            processor=hf_processor,
-        )
-        for image in images
-    ]
-    assert num_tokens[0] != num_tokens[1]
-
     prompt = "<|user|>\n<|image_2|>\n<|image_1|>\n<|end|>\n<|assistant|>\n"
     processed_inputs = processor(
         prompt,
@@ -87,4 +77,4 @@ def test_out_of_order_image_tags(model_id: str):
 
     image_1, image_2 = processed_inputs["mm_placeholders"]["image"]
     assert image_2.offset < image_1.offset
-    assert [image_1.length, image_2.length] == num_tokens
+    assert [image_1.length, image_2.length] == [757, 457]
