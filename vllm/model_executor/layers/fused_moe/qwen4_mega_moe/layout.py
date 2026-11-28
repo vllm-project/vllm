@@ -22,8 +22,8 @@ SF_BYTES = HIDDEN // SF_VEC
 ROW_BYTES = HIDDEN * 2
 TILE_M = 128
 # Sort tables are sized for 32 lanes x (SORT_EXPERTS // 32) experts >=
-# GEMM_EXPERTS; DispatchSort and Combine need at least SORT_EXPERTS threads.
-SORT_EXPERTS = max(160, (GEMM_EXPERTS + 31) // 32 * 32)
+# GEMM_EXPERTS; DispatchSort needs at least SORT_EXPERTS threads.
+SORT_EXPERTS = (GEMM_EXPERTS + 31) // 32 * 32
 # Token chunks of the chunked combine (push and reduce overlap per chunk).
 MAX_CHUNKS = 16
 # Landing rows per source of the Lamport combine (tokens per rank): the

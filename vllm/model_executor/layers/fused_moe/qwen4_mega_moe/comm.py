@@ -118,6 +118,7 @@ class DispatchSort:
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
         self.threads = (warps + int(sort)) * 32
+        assert self.threads >= SORT_EXPERTS
 
     @cute.jit
     def _stamp(self, lws, kernel_id: int, slot: int):
@@ -361,7 +362,7 @@ class DispatchSort:
         counts = lws + ll.counts + par * SORT_EXPERTS * 4
         self._stamp(lws, 0, 5)
 
-        # per-expert padded starts (warp 0, 4 experts per lane)
+        # per-expert padded starts (warp 0, EPL experts per lane)
         if warp == 0:
             c = []
             nt = []
