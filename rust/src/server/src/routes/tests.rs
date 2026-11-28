@@ -1149,10 +1149,58 @@ async fn unimplemented_python_routes_return_not_implemented() {
         ("POST", "/v1/chat/completions/batch"),
         ("POST", "/scale_elastic_ep"),
         ("POST", "/is_scaling_elastic_ep"),
-        ("POST", "/invocations"),
     ] {
         assert_route_not_supported(&app, method, uri, uri).await;
     }
+}
+
+/// SageMaker's `/invocations` serves a chat body as a chat completion and a
+/// prompt body as a completion, like Python.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn invocations_routes_by_request_shape() {
+    for (body, object, text) in [
+        (
+            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "messages": [{"role": "user", "content": "hello"}]}),
+            "chat.completion",
+            "/choices/0/message/content",
+        ),
+        (
+            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hello"}),
+            "text_completion",
+            "/choices/0/text",
+        ),
+    ] {
+        let (mut app, engine_task) = test_app_with_engine_handle().await;
+        let (status, json) = post_json(&mut app, "/invocations", body).await;
+        engine_task.await.expect("mock engine task");
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["object"], object, "{json}");
+        assert_eq!(json.pointer(text), Some(&json!("hi")), "{json}");
+    }
+}
+
+/// When no request type fits, `/invocations` reports the error of the type
+/// the body was meant for, as that endpoint would, and a body that is not an
+/// object gets Python's "no suitable handler" error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn invocations_reports_the_intended_request_type_error() {
+    let (mut app, _engine_task) = test_app().await;
+
+    let mut errors = Vec::new();
+    for body in [
+        json!({"messages": "hi", "prompt": 5}),
+        json!({"prompt": {"text": "hi"}}),
+        json!(["hi"]),
+    ] {
+        let (status, json) = post_json(&mut app, "/invocations", body.clone()).await;
+        errors.push(format!("{body} -> {status} {json}"));
+    }
+    expect_test::expect![[r#"
+        {"messages":"hi","prompt":5} -> 400 Bad Request {"error":{"message":"Failed to deserialize the JSON body into the target type: messages: invalid type: string \"hi\", expected a sequence at line 1 column 16","type":"Bad Request","param":"body.messages","code":400}}
+        {"prompt":{"text":"hi"}} -> 400 Bad Request {"error":{"message":"Failed to deserialize the JSON body into the target type: prompt: data did not match any variant of untagged enum CompletionPrompt at line 1 column 24","type":"Bad Request","param":"body.prompt","code":400}}
+        ["hi"] -> 400 Bad Request {"error":{"message":"Cannot find suitable handler for request. Expected one of: ['ChatCompletionRequest', 'CompletionRequest']","type":"BadRequestError","param":null,"code":400}}"#]].assert_eq(&errors.join("\n"));
 }
 
 /// Engine script for `/generative_scoring`: receive one add request per
