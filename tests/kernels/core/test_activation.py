@@ -41,6 +41,54 @@ CUDA_DEVICES = [
 ]
 
 
+CUDA_ACTIVATION_CASES = [
+    # Op name, input width per output feature, extra arguments.
+    ("silu_and_mul", 2, ()),
+    ("silu_and_mul_with_clamp", 2, (7.0,)),
+    ("mul_and_silu", 2, ()),
+    ("gelu_and_mul", 2, ()),
+    ("gelu_tanh_and_mul", 2, ()),
+    ("fatrelu_and_mul", 2, (0.1,)),
+    ("swigluoai_and_mul", 2, ()),
+    ("situ_and_mul", 2, ()),
+    ("gelu_new", 1, ()),
+    ("gelu_fast", 1, ()),
+    ("gelu_quick", 1, ()),
+    ("relu_squared", 1, ()),
+]
+
+
+@pytest.mark.parametrize("op,factor,args", CUDA_ACTIVATION_CASES)
+@pytest.mark.parametrize("side", ["input", "output"])
+def test_activation_rejects_noncontiguous(op, factor, args, side):
+    def make_tensor(name: str, width: int) -> torch.Tensor:
+        # Leave a gap between rows while keeping stride(-1) == 1.
+        row_width = 2 * width if side == name else width
+        base = torch.zeros(2, row_width, dtype=torch.float16, device=CUDA_DEVICES[0])
+        return base[:, :width]
+
+    x = make_tensor("input", 16 * factor)
+    out = make_tensor("output", 16)
+    with pytest.raises(RuntimeError, match=f"{side} must be contiguous"):
+        getattr(torch.ops._C, op)(out, x, *args)
+
+
+@pytest.mark.parametrize("op,factor,args", CUDA_ACTIVATION_CASES)
+@pytest.mark.parametrize("rows,width", [(2, 0), (0, 16)])
+def test_activation_empty_is_noop(op, factor, args, rows, width):
+    x = torch.empty(rows, width * factor, dtype=torch.float16, device=CUDA_DEVICES[0])
+    backing = x.new_full((2, 16), 42)
+    getattr(torch.ops._C, op)(backing[:rows, :width], x, *args)
+    torch.accelerator.synchronize(x.device)
+    assert torch.all(backing == 42)
+
+
+def test_gated_activation_rejects_odd_width():
+    x = torch.empty(2, 33, dtype=torch.float16, device=CUDA_DEVICES[0])
+    with pytest.raises(RuntimeError, match="even last dimension"):
+        torch.ops._C.silu_and_mul(x.new_empty((2, 16)), x)
+
+
 def test_masked_moe_activation_rejects_unsupported_activation() -> None:
     input = torch.empty(1, 1, 2)
     output = torch.empty(1, 1, 1)

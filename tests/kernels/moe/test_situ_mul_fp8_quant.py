@@ -63,6 +63,41 @@ def token_random(num_tokens: int, twod: int, dtype: torch.dtype) -> torch.Tensor
     return (base * (2.0**exps)).to(dtype)
 
 
+@pytest.mark.parametrize("side", ["input", "output", "scale"])
+def test_situ_and_mul_quant_rejects_noncontiguous(side):
+    tensors = {
+        "input": torch.zeros(2, 512, dtype=torch.float16, device=DEVICE),
+        "output": torch.empty(2, 256, dtype=fp8_dtype, device=DEVICE),
+        "scale": torch.zeros(2, 2, dtype=torch.float32, device=DEVICE),
+    }
+    tensors[side] = tensors[side].T.contiguous().T
+    with pytest.raises(RuntimeError, match=f"{side} must be contiguous"):
+        situ_and_mul_quant(
+            **tensors,
+            beta=SITU_BETA,
+            linear_beta=SITU_LINEAR_BETA,
+            group_size=GROUP_SIZE,
+        )
+
+
+@pytest.mark.parametrize("rows,width", [(2, 0), (0, GROUP_SIZE)])
+def test_situ_and_mul_quant_empty_is_noop(rows, width):
+    x = torch.empty(rows, 2 * width, dtype=torch.float16, device=DEVICE)
+    out = torch.zeros(2, GROUP_SIZE, dtype=torch.uint8, device=DEVICE)
+    scale = torch.full((2, 1), -1.0, device=DEVICE, dtype=torch.float32)
+    situ_and_mul_quant(
+        out.view(fp8_dtype)[:rows, :width],
+        scale[:rows, : width // GROUP_SIZE],
+        x,
+        beta=SITU_BETA,
+        linear_beta=SITU_LINEAR_BETA,
+        group_size=GROUP_SIZE,
+    )
+    torch.accelerator.synchronize(x.device)
+    assert torch.all(out == 0)
+    assert torch.all(scale == -1)
+
+
 def ref_situ_block_fp8_quant(
     inp: torch.Tensor, beta: float, linear_beta: float, group_size: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
