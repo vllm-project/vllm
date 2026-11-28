@@ -119,5 +119,52 @@ Read in full: repository `README.md`, `qwen3.8-27b/README.md`, `qwen3.8-27b/resu
 E047, E053 and the GDN-decode-kernel note of `qwen3.8-27b/vllm/v0.33.0/README.md`; `ext/meow_wc/`
 (`SOURCES.txt`, `fetch_sources.sh`, `build.sh`). Read on our side: the four locations in the table above,
 inside `vllm-openai-v0340-fsadmit:v1`. Not read: the 14 `.patch` files themselves (they target v0.33.0
-files; no decision here depends on their content beyond the cards), `AGENTS.md`, the `skills/` folders,
+files; no decision here depends on their content beyond the cards), `AGENTS.md`, the `skills/` folders
+other than `skills/measurement/references/validation.md` (read for the follow-up below),
 `results/step-anatomy.md`.
+
+## Follow-up (2026-11-28 16:3x-16:5xZ): the logit-KL gate is built
+
+`myia_vllm/scripts/testing/logit_kl_gate.py` (stdlib only, 15 tests in `test_logit_kl_gate.py`). It
+implements the method of `validation.md` (Apache-2.0); no code was copied.
+
+- `gen` runs a greedy chat generation and keeps the top-20 logprobs at every generated token, so it
+  measures the decode path.
+- `cmp` computes the KL token by token, up to and including the first divergent token.
+- `gate` compares a candidate pair against a same-build floor pair. It returns PASS, FAIL or
+  INCONCLUSIVE, with exit codes 0, 1 and 2.
+
+Measured on prod with no window and no restart: Swift-1.5-27B, `fsadmit` overlay, 8 built-in prompts ×
+128 tokens, 842 positions per run, live traffic at 4 running, about 6,000 decode tokens in total.
+
+| Pair (same build) | Mean KL | Divergences | Top-1 agreement |
+|---|---|---|---|
+| serial vs serial | 7.1e-5 | 0 | 1.000 |
+| serial vs serial, alias model name | 8.4e-5 | 0 | 1.000 |
+| serial vs serial, prompt + trailing space | 7.9e-5 | 0 | 1.000 |
+| serial vs 8 in flight | 5.7e-4 / 6.0e-4 | 2-3 | 0.995-0.997 |
+| 8 in flight vs 8 in flight | 5.3e-4 | 3 | 0.995 |
+
+Three readings:
+
+- **Batch composition alone moves the mean KL about 8×.** The floor pair and the candidate pair must be
+  generated at the same concurrency. The gate checks this from the files' metadata (concurrency,
+  max_tokens, top, thinking, and a hash of each prompt's text), and returns INCONCLUSIVE otherwise. With
+  that check off (`--allow-mismatch`), the gate does FAIL serial vs 8 in flight at 8.4× the serial floor.
+  That FAIL is the only sensitivity datum we have so far: a purely numeric change (same weights, same
+  context) is detected. A positive control at matched conditions needs a second build, so it will come
+  from the first window A/B.
+- **A trailing space is not a perturbation.** The chat template trims message content: the tokens were
+  identical and the KL stayed at the floor.
+- **Our serial floor is the same order as the source's.** We measured 7–8e-5, theirs is 1.72e-4 (same
+  build plus one concurrent request). The default factor 3.0 comes from their adopted patches, which sit
+  2.4–2.7× above their floor. It is a starting convention; it is not calibrated on our host.
+
+Protocol for a window A/B:
+
+1. On the current build, run `gen` twice at concurrency C. This pair is the floor.
+2. Switch to the candidate build and run `gen` once at concurrency C.
+3. Run `gate --floor base1 base2 --cand base1 cand`.
+
+Keep C the same on both sides. Background traffic is part of the noise. A spec-dec candidate (MTP) is
+lossless if its KL stays near the matched floor, which is the statement the 09/11 A/B could not make.
