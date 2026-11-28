@@ -277,6 +277,10 @@ class CacheConfig:
     scales per 16 values by minimizing squared reconstruction error.
     "nvfp4_swa_fp8" and "nvfp4_4over6_swa_fp8" store full-attention layers in
     "nvfp4" / "nvfp4_4over6" and sliding-window layers in "fp8".
+    "k8v4_per_token_head" stores the keys as int8 and the values as int4, with
+    dynamic per-(token, head) scales (Triton attention backend). It sits
+    between "int4_per_token_head" and "int8_per_token_head" in memory and
+    accuracy.
     """
     is_attention_free: bool = False
     """Whether the model is attention-free. This is primarily set in
