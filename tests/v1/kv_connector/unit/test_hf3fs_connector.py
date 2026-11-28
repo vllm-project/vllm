@@ -15,6 +15,7 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
     HF3FSKVConnectorStats,
+    _build_kv_cache_layouts,
     _ptrs_to_int64,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils.hf3fs_mock_client import (
@@ -84,6 +85,22 @@ class TestHf3fsMockClient:
         assert torch.equal(tensor_write, tensor_read), (
             "Read tensor should match written tensor"
         )
+        client.close()
+
+    def test_batch_write_and_read_raw_uint8_page(self, tmp_path):
+        """Raw byte pages should round-trip without dtype reinterpretation."""
+        page_bytes = 176
+        path = str(tmp_path / "raw_page")
+        client = MockHf3fsClient(
+            path=path, size=page_bytes * 2, bytes_per_page=page_bytes, entries=2
+        )
+        tensor_write = torch.arange(page_bytes, dtype=torch.uint8)
+        tensor_read = torch.zeros_like(tensor_write)
+        event = _make_event()
+
+        assert client.batch_write([0], [tensor_write], event) == [page_bytes]
+        assert client.batch_read([0], [tensor_read]) == [page_bytes]
+        assert torch.equal(tensor_write, tensor_read)
         client.close()
 
     def test_batch_read_empty_file_returns_error(self, tmp_path):
@@ -257,3 +274,64 @@ def test_ptrs_to_int64(ptr, expected):
     # Must fit in an int64 tensor and round-trip to the original bit pattern.
     t = torch.tensor([converted], dtype=torch.int64)
     assert t.item() & (2**64 - 1) == ptr
+
+
+# ---------------------------------------------------------------------------
+# KV-cache page layout
+# ---------------------------------------------------------------------------
+
+
+def test_build_layouts_supports_multiple_cache_shapes():
+    """Different model cache shapes share one page through separate regions."""
+    mla_cache = torch.empty((4, 1, 4, 8), dtype=torch.float16)
+    mla_cache_2 = torch.empty_like(mla_cache)
+    indexer_cache = torch.empty((4, 2, 4, 4), dtype=torch.float32)
+
+    layouts, page_bytes = _build_kv_cache_layouts(
+        {
+            "model.layers.0.mla": mla_cache,
+            "model.layers.1.mla": mla_cache_2,
+            "model.layers.0.indexer": indexer_cache,
+        }
+    )
+
+    assert len(layouts) == 2
+    mla_layout = next(
+        layout for layout in layouts if "model.layers.0.mla" in layout.layer_names
+    )
+    indexer_layout = next(
+        layout for layout in layouts if "model.layers.0.indexer" in layout.layer_names
+    )
+    assert mla_layout.layer_names == (
+        "model.layers.0.mla",
+        "model.layers.1.mla",
+    )
+    assert mla_layout.shape_per_page == (2, 1, 4, 8)
+    assert mla_layout.byte_offset == 0
+    assert mla_layout.byte_size == 2 * 1 * 4 * 8 * 2
+    assert indexer_layout.layer_names == ("model.layers.0.indexer",)
+    assert indexer_layout.shape_per_page == (1, 2, 4, 4)
+    assert indexer_layout.byte_offset == mla_layout.byte_size
+    assert indexer_layout.byte_size == 1 * 2 * 4 * 4 * 4
+    assert page_bytes == indexer_layout.byte_offset + indexer_layout.byte_size
+
+
+def test_build_layouts_deduplicates_shared_cache_views():
+    """KV-sharing aliases are stored once and loaded through the same pointer."""
+    shared_cache = torch.empty((2, 1, 4, 8), dtype=torch.float16)
+
+    layouts, page_bytes = _build_kv_cache_layouts(
+        {
+            "model.layers.0": shared_cache,
+            "model.layers.1": shared_cache,
+        }
+    )
+
+    assert len(layouts) == 1
+    assert layouts[0].layer_names == ("model.layers.0",)
+    assert page_bytes == layouts[0].byte_size
+
+
+def test_build_layouts_rejects_non_4d_cache():
+    with pytest.raises(ValueError, match=r"\[B, H, N, C\]"):
+        _build_kv_cache_layouts({"bad": torch.empty((2, 4, 8))})
