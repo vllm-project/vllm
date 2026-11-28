@@ -64,7 +64,6 @@ _SWITCH_POINTS: dict[str, int] = {
     "STREAM_MIN": _STREAM_MIN,
     "EVICT_FIRST_MAX": 6144,
     "FC2_PREFETCH_MAX": 1024,
-    "EARLY_TRIGGER_MIN": 64,
     "EARLY_TRIGGER_MAX": 384,
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736}[NUM_RANKS],
     "TC_MAX": _TC_MAX,
@@ -86,9 +85,6 @@ _NO_TINY_SORT = (
     "sort for these sizes is not implemented. Set Q4MOE_TINY_SORT=0 to sort "
     "them with all DispatchSort CTAs instead."
 )
-# FC1's first-tile prefetch runs while DispatchSort sorts the received tokens;
-# below this bound the sort is too short to pay for it.
-FC1_PREFETCH_RECV_TOKENS = 256
 # FC1's A-scale warp pays once the experts get about 140 rows each.
 FC1_SFA_WARP_RECV_TOKENS = 7168
 
@@ -241,21 +237,16 @@ class Qwen4MegaMoEWorkspace:
         # Up to this many tokens, FC2's CTAs L2-prefetch the weights of their
         # first tile while FC1 finishes.
         self.fc2_prefetch_max_tokens = _switch_point("FC2_PREFETCH_MAX")
-        # From fc1_prefetch_min_tokens, while DispatchSort triggers FC1 before
-        # sorting (the early trigger), FC1's CTAs L2-prefetch the weights of
-        # their first fc1_prefetch_tiles tiles during the sort, taking M-tile
-        # m as local expert m. That holds while the experts have one M-tile
-        # each (up to about 5376 received tokens, 105 rows per expert), above
-        # the early-trigger window on every EP.
-        self.fc1_prefetch_min_tokens = int(
-            os.environ.get(
-                "Q4MOE_FC1_PREFETCH_MIN", FC1_PREFETCH_RECV_TOKENS // NUM_RANKS
-            )
-        )
+        # While DispatchSort triggers FC1 before sorting (the early trigger),
+        # FC1's CTAs L2-prefetch the weights of their first fc1_prefetch_tiles
+        # tiles during the sort, taking M-tile m as local expert m. That holds
+        # while the experts have one M-tile each (up to about 5376 received
+        # tokens, 105 rows per expert), above the early-trigger window on
+        # every EP.
         self.fc1_prefetch_tiles = 2
-        # In this range, DispatchSort (with PDL) launches FC1 right after its
-        # own grid dependency wait instead of after the exchange.
-        self.early_trigger_min_tokens = _switch_point("EARLY_TRIGGER_MIN")
+        # Up to this many tokens (above TcGemm), DispatchSort (with PDL)
+        # launches FC1 right after its own grid dependency wait instead of
+        # after the exchange.
         self.early_trigger_max_tokens = _switch_point("EARLY_TRIGGER_MAX")
         # From this many tokens (without the streaming dispatch), FC1 runs on
         # (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
@@ -344,11 +335,8 @@ class Qwen4MegaMoEWorkspace:
             bounds |= {self.evict_first_max_tokens, self.evict_first_max_tokens + 1}
         if self.fc2_prefetch_max_tokens:
             bounds |= {self.fc2_prefetch_max_tokens, self.fc2_prefetch_max_tokens + 1}
-        b = self.fc1_prefetch_min_tokens
+        b = self.early_trigger_max_tokens
         bounds |= {max(b - 1, 1), b, b + 1}
-        if self.early_trigger_min_tokens <= self.early_trigger_max_tokens:
-            for b in (self.early_trigger_min_tokens, self.early_trigger_max_tokens):
-                bounds |= {max(b - 1, 1), b, b + 1}
         b = self.tiny_sort_tokens
         bounds |= {max(b - 1, 1), b, b + 1}
         bounds |= {self.fc1_pair_min_tokens, self.fc1_sfa_warp_min_tokens}
@@ -645,10 +633,7 @@ class Qwen4MegaMoEWorkspace:
         # The early trigger pays only for FC1: launched before the exchange, its
         # guessed prefetch overlaps it (waiting for the tile tables would not).
         # TcGemm has no guessed prefetch.
-        early = (
-            not tc
-            and self.early_trigger_min_tokens <= hint <= self.early_trigger_max_tokens
-        )
+        early = not tc and hint <= self.early_trigger_max_tokens
         # DispatchSort does not sort: TcGemm (tc holds, tiny_sort_tokens <=
         # tc_max_tokens) builds its own tables
         own = mode_d == 2
@@ -684,11 +669,11 @@ class Qwen4MegaMoEWorkspace:
         if tc:
             self._tc(w, ef, hint, own, tc_early)
             return self._combine_into(comb, output, topk_ids, m)
-        exact = sg == 0 and not early and hint >= self.fc1_prefetch_min_tokens
+        exact = sg == 0 and not early
         fc1_pf = 0
         if exact:
             fc1_pf = self.fc1_exact_tiles
-        elif mode_d > 0 and hint >= self.fc1_prefetch_min_tokens:
+        elif mode_d > 0:
             fc1_pf = self.fc1_prefetch_tiles
         self._fc1(
             w,
