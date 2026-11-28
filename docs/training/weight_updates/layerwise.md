@@ -68,6 +68,9 @@ The layerwise reloading system is integrated with the post-training weight trans
 
 Layerwise reloading is also exposed via the `reload_weights` API. This interface can be called using the following code:
 
+!!! note
+    A worker RPC does not reach the scheduler, so the prefix cache keeps KV computed with the old weights. `LLM.reload_weights` takes the same arguments and also resets the caches; see [Trainer in the Same Process](README.md#trainer-in-the-same-process).
+
 ```python
 from vllm import LLM
 

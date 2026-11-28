@@ -17,6 +17,7 @@ from vllm.model_executor.model_loader.base_loader import (
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.utils import weights_already_processed
 
+from .direct import reloads_directly
 from .lifecycle import finish_reload, start_reload
 from .types import WeightReloadValidator
 
@@ -71,6 +72,13 @@ def reload_weights(
 
     # TODO(@kylesayrs): generalize to all runners and loaders
     if weights_iterator is not None:
+        if is_checkpoint_format and not reloads_directly(model):
+            # A layerwise reload keeps a layer's tensors until the layer is
+            # complete, but the caller may reuse a tensor once it yields the
+            # next one.
+            weights_iterator = (
+                (name, tensor.detach().clone()) for name, tensor in weights_iterator
+            )
         reload_weights_from_iterator(
             vllm_config, model, weights_iterator, is_checkpoint_format
         )

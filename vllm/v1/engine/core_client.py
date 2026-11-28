@@ -9,7 +9,7 @@ import weakref
 from abc import ABC, abstractmethod
 from array import array
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from multiprocessing.queues import Queue
@@ -19,6 +19,7 @@ from typing import Any, TypeAlias, TypeVar
 import msgspec
 import msgspec.msgpack
 import numpy as np
+import torch
 import zmq
 import zmq.asyncio
 
@@ -56,7 +57,11 @@ from vllm.v1.engine import (
     UtilityOutput,
 )
 from vllm.v1.engine.coordinator import DPCoordinator
-from vllm.v1.engine.core import EngineCore, EngineCoreProc
+from vllm.v1.engine.core import (
+    WEIGHTS_ITERATOR_NEEDS_INPROC_WORKER,
+    EngineCore,
+    EngineCoreProc,
+)
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
 from vllm.v1.engine.utils import (
@@ -284,6 +289,14 @@ class EngineCoreClient(ABC):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        raise NotImplementedError
+
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
         raise NotImplementedError
 
     def dp_engines_running(self) -> bool:
@@ -530,6 +543,16 @@ class InprocClient(EngineCoreClient):
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
         return self.engine_core.collective_rpc(method, timeout, args, kwargs)
+
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        self.engine_core.reload_weights(
+            weights_iterator, weights_path, is_checkpoint_format
+        )
 
     def dp_engines_running(self) -> bool:
         return False
@@ -1181,6 +1204,16 @@ class SyncMPClient(MPClient):
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
         return self.call_utility("collective_rpc", method, timeout, args, kwargs)
+
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        if weights_iterator is not None:
+            raise ValueError(WEIGHTS_ITERATOR_NEEDS_INPROC_WORKER)
+        self.call_utility("reload_weights", None, weights_path, is_checkpoint_format)
 
     def save_sharded_state(
         self, path: str, pattern: str | None = None, max_size: int | None = None
