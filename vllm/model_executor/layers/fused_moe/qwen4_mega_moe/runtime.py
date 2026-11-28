@@ -27,6 +27,7 @@ from .layout import (
     SF_BYTES,
     SLOTS,
     TILE_M,
+    TRACE_CTAS,
     X_BYTES,
     LocalLayout,
     SymmLayout,
@@ -173,9 +174,9 @@ class Qwen4MegaMoEWorkspace:
         self.perm = i32[ll.perm // 4 : ll.perm // 4 + ll.max_perm]
         self.ntiles = i32[ll.ntiles // 4 : ll.ntiles // 4 + 1]
         self.trace_buf = (
-            i32[ll.trace // 4 : ll.trace // 4 + 2 * 256 * 8 * 2]
+            i32[ll.trace // 4 : ll.trace // 4 + 2 * TRACE_CTAS * 8 * 2]
             .view(torch.int64)
-            .view(2, 256, 8)
+            .view(2, TRACE_CTAS, 8)
         )
         self.inter = torch.empty(
             ll.max_perm, INTER // 2, dtype=torch.uint8, device=device

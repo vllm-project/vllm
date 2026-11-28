@@ -23,6 +23,7 @@ from cutlass import Float32, Int32, Int64
 from . import ptx
 from .layout import (
     GEMM_EXPERTS,
+    LINE,
     LOCAL_EXPERTS,
     MAX_CHUNKS,
     MAX_GROUPS,
@@ -37,6 +38,7 @@ from .layout import (
     SORT_EXPERTS,
     TILE_M,
     TOPK,
+    TRACE_CTAS,
     X_BYTES,
     LocalLayout,
     SymmLayout,
@@ -77,6 +79,7 @@ class DispatchSort:
         self.warps = warps
         self.slots = slots
         self.trace = trace
+        assert not trace or num_ctas <= TRACE_CTAS
         self.pdl = pdl
         # To sort, an extra warp per CTA counts its share of this rank's pairs
         # per expert while the others push (into send_hist); the last one
@@ -127,7 +130,9 @@ class DispatchSort:
             tidx, _, _ = cute.arch.thread_idx()
             if tidx == 0:
                 addr = (
-                    lws + self.ll.trace + Int64((kernel_id * 256 + bidx) * 8 + slot) * 8
+                    lws
+                    + self.ll.trace
+                    + Int64((kernel_id * TRACE_CTAS + bidx) * 8 + slot) * 8
                 )
                 ptx.st_b64(addr, ptx.globaltimer())
 
@@ -737,7 +742,7 @@ class DispatchPush:
     def _seg_done(self, lws, pb, rank, ep, sg, s_ustart):
         """Count one landed unit of segment sg; flag the segment when complete."""
         ptx.fence_proxy_async()
-        ctr = lws + self.ll.seg_done + sg * 128
+        ctr = lws + self.ll.seg_done + sg * LINE
         units = ptx.lds_b32(s_ustart + (sg + 1) * 4) - ptx.lds_b32(s_ustart + sg * 4)
         old = ptx.atom_add_acq_rel_gpu(ctr, 1)
         if old + 1 == units:
@@ -911,7 +916,7 @@ class DispatchPush:
                     k += 1
         cute.arch.barrier()
         if tidx == 0:
-            arrive = lws + ll.push_ctl + 128
+            arrive = lws + ll.push_arrive
             old = ptx.atom_add_acq_rel_gpu(arrive, 1)
             if old == G - 1:
                 ptx.st_b32(arrive, 0)
@@ -952,6 +957,7 @@ class Combine:
         self.warps = warps
         self.slots = slots
         self.trace = trace
+        assert not trace or num_ctas <= TRACE_CTAS
         # Flat combine without completion signals: rows are stored straight
         # into the home rank's armed landing rows (`lcomb`), which the home
         # rank polls, reads and re-arms. A row is rewritten only in the next
@@ -990,7 +996,9 @@ class Combine:
             tidx, _, _ = cute.arch.thread_idx()
             if tidx == 0:
                 addr = (
-                    lws + self.ll.trace + Int64((kernel_id * 256 + bidx) * 8 + slot) * 8
+                    lws
+                    + self.ll.trace
+                    + Int64((kernel_id * TRACE_CTAS + bidx) * 8 + slot) * 8
                 )
                 ptx.st_b64(addr, ptx.globaltimer())
 
@@ -1426,7 +1434,7 @@ class Combine:
         if lane == 0:
             ptx.bulk_wait(lag)
             ptx.fence_proxy_async()
-            ctr = lws + ll.chunk_cnt + cw * 128
+            ctr = lws + ll.chunk_cnt + cw * LINE
             old = ptx.atom_add_acq_rel_gpu(ctr, nu)
             if old + nu == units:
                 ptx.st_b32(ctr, 0)
