@@ -183,7 +183,7 @@ class SpecializedDraft(LayerStages):
                 mtp.enorm.variance_epsilon,
             )
         with planned_step():
-            x = mtp.eh_proj(x)
+            x = mtp.eh_projection(x)
             residual = x
             x = layer.input_layernorm(x)
             x, partial = self.attention(layer, x, step)

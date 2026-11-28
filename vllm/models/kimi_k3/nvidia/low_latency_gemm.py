@@ -578,7 +578,7 @@ def run_kda_projection_overlap(
         aux_stream: Stream for the F_A/beta then F_B branch.
         events: Start and completion events for the stream fork and join.
         qkvg_gemm: The packed projection's unquantized GEMM, used for QKVG on
-            SM100/SM103, where the aux branch runs `torch.mm`.
+            SM100/SM103, where the aux branch runs `F.linear`.
 
     Returns:
         The Q/K/V/G projection, F_B output, and beta projection.
@@ -604,8 +604,8 @@ def run_kda_projection_overlap(
 
     def run_fab_fb() -> tuple[torch.Tensor, torch.Tensor]:
         if generic:
-            projected_fab = torch.mm(hidden_states, packed_weight[_KDA_QKVG_SIZE:].t())
-            g1 = torch.mm(projected_fab[:, :128], f_b_weight.t())
+            projected_fab = F.linear(hidden_states, packed_weight[_KDA_QKVG_SIZE:])
+            g1 = F.linear(projected_fab[:, :128], f_b_weight)
             return g1, projected_fab[:, 128:140]
         if num_tokens == 1:
             projected_fab = shape_dynamic_skinny_gemm(
