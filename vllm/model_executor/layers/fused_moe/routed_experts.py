@@ -35,6 +35,9 @@ from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from vllm.distributed.eplb.expert_weights import ExpertWeight
+    from vllm.model_executor.layers.fused_moe.expert_slot_tiers import (
+        ExpertSlotTiers,
+    )
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 
 
@@ -82,6 +85,8 @@ class RoutedExperts(PluggableLayer):
 
     # Hash-routing table, owned by the gate.
     hash_indices_table: torch.Tensor | None = None
+    # Expert slots in device and host tiers (--cpu-offload-per-expert).
+    expert_tiers: "ExpertSlotTiers | None" = None
 
     def __init__(
         self,
@@ -203,8 +208,39 @@ class RoutedExperts(PluggableLayer):
             self.intermediate_size_per_partition
         )
 
+        moe_quant_params: dict[str, Any] = {
+            "num_experts": moe_config.num_local_experts,
+            "hidden_size": self.hidden_size,
+            "unpadded_hidden_size": self.moe_config.hidden_dim_unpadded,
+            "intermediate_size_per_partition": (
+                self.moe_config.intermediate_size_per_partition
+            ),
+            "params_dtype": params_dtype,
+            "weight_loader": self.weight_loader,
+            "global_num_experts": moe_config.num_experts,
+        }
+
+        # Expert slots in tiers (--cpu-offload-per-expert): the params hold
+        # the fast slots, the platform's tiers the others.
+        from vllm.model_executor.layers.fused_moe.expert_slot_tiers import (
+            maybe_expert_slot_tiers,
+        )
+
+        self.expert_tiers = maybe_expert_slot_tiers(
+            self.layer_name,
+            moe_config,
+            self.expert_map_manager,
+            self.quant_method,
+            moe_quant_params,
+        )
+        if self.expert_tiers is not None:
+            moe_quant_params["num_experts"] = self.expert_tiers.num_fast
+
+        # A layer in slot tiers hands EPLB the tiers' weights, which the
+        # platform admitted for this method; any other layer needs the method.
         if (
             self.moe_config.moe_parallel_config.enable_eplb
+            and self.expert_tiers is None
             and not self.quant_method.supports_eplb
         ):
             # TODO: Add support for additional quantization methods.
@@ -218,19 +254,9 @@ class RoutedExperts(PluggableLayer):
                 f"EPLB is not supported {self.quant_method.__class__.__name__}."
             )
 
-        moe_quant_params: dict[str, Any] = {
-            "num_experts": moe_config.num_local_experts,
-            "hidden_size": self.hidden_size,
-            "unpadded_hidden_size": self.moe_config.hidden_dim_unpadded,
-            "intermediate_size_per_partition": (
-                self.moe_config.intermediate_size_per_partition
-            ),
-            "params_dtype": params_dtype,
-            "weight_loader": self.weight_loader,
-            "global_num_experts": moe_config.num_experts,
-        }
-
         self.quant_method.create_weights(layer=self, **moe_quant_params)
+        if self.expert_tiers is not None:
+            self.expert_tiers.attach(self)
 
         loader = self.shared_expert_online_loader
         if loader is not None and loader.stages_shared_experts:
@@ -784,6 +810,15 @@ class RoutedExperts(PluggableLayer):
             )
             if loaded is not None:
                 return loaded if return_success else None
+
+        # Expert slots in tiers: a fast slot loads into its param row, a slow
+        # one where the tiers keep it.
+        if self.expert_tiers is not None:
+            if len(loaded_weight.shape) == 3:
+                raise NotImplementedError(
+                    "--cpu-offload-per-expert: fused 3-D expert tensors"
+                )
+            param, expert_id = self.expert_tiers.route(param, expert_id)
 
         # is_transposed: if the dim to shard the weight
         # should be flipped. Required by GPTQ/AWQ (K-first format).

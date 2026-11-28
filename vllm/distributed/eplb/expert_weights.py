@@ -5,7 +5,7 @@
 A plain expert tensor is viewed as `[num_local_slots, -1]`, one storage. A
 layer may instead keep its slots in tiers of different memory, for example
 the first slots in device memory and the rest in pinned host memory that the
-kernels read through UVA. Such a tensor is a
+kernels read through UVA (`--cpu-offload-per-expert`). Such a tensor is a
 `TieredExpertWeight`: EPLB indexes it by slot like a plain tensor, so its
 transfer plan, buffers and maps stay the same, and the slot order doubles as
 the tier order. Its policy step `order_slots_by_tier` keeps the most-loaded

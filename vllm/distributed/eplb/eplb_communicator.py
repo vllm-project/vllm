@@ -887,7 +887,7 @@ def create_eplb_communicator(
         raise ValueError(
             f"EPLB communicator '{backend}' needs each expert weight in one "
             "device tensor; with experts in tiered slots "
-            "(TieredExpertWeight) use 'torch_gloo', 'torch_nccl', "
+            "(--cpu-offload-per-expert) use 'torch_gloo', 'torch_nccl', "
             "'pynccl' or 'torch_xccl'."
         )
     plain_weights = cast(Sequence[Sequence[torch.Tensor]], expert_weights)

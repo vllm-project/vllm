@@ -2204,6 +2204,7 @@ class VllmConfig:
         self._disable_cudagraphs_for_stock_torch_compile()
         self._validate_model_runner()
         self._resolve_extensible_kv_cache()
+        self._validate_eplb_world()
 
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
@@ -3391,6 +3392,47 @@ class VllmConfig:
             unsupported.append("multimodal tower and connector LoRA")
 
         return unsupported
+
+    def _validate_eplb_world(self) -> None:
+        """EPLB balances the ranks of the EP group, which spans the TP x PCP x
+        DP ranks. On a single rank it only has work with expert slots in
+        tiers (`--cpu-offload-per-expert`), which EPLB places and which need
+        it. Checked here, before any weight loads."""
+        from vllm.model_executor.layers.fused_moe.expert_slot_tiers import (
+            selects_expert_tiers,
+        )
+
+        pc = self.parallel_config
+        if selects_expert_tiers(self.offload_config):
+            if not pc.enable_eplb:
+                raise ValueError(
+                    "--cpu-offload-per-expert places experts with EPLB: add "
+                    "--enable-eplb (with --enable-expert-parallel), on one "
+                    "rank too."
+                )
+            if pc.enable_elastic_ep:
+                # Elastic EP reshards expert weights by data_ptr(); tiered
+                # slots span two storages and have none.
+                raise ValueError(
+                    "--cpu-offload-per-expert does not support elastic EP "
+                    "(--enable-elastic-ep)."
+                )
+            return
+        if not pc.enable_eplb:
+            return
+        if (
+            pc.tensor_parallel_size
+            * pc.prefill_context_parallel_size
+            * pc.data_parallel_size
+            <= 1
+        ):
+            raise ValueError(
+                "EPLB requires tensor, prefill-context, or data parallelism, "
+                f"but got TP={pc.tensor_parallel_size}, "
+                f"PCP={pc.prefill_context_parallel_size}, "
+                f"DP={pc.data_parallel_size} (or --cpu-offload-per-expert on a "
+                "platform with expert slot tiers)."
+            )
 
     def _resolve_extensible_kv_cache(self) -> None:
         """Settle `enable_extensible_kv_cache`: on where supported if unset, an

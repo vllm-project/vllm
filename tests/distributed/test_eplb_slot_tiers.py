@@ -3,7 +3,7 @@
 """EPLB with expert slots in tiers (`TieredExpertWeight`).
 
 A layer may keep its first local slots in device memory and the rest in host
-memory read through UVA. EPLB addresses both storages as one row
+memory (`--cpu-offload-per-expert`). EPLB addresses both storages as one row
 per slot, and its tier step keeps each rank's most-loaded experts in the fast
 slots.
 """
