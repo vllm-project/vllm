@@ -224,8 +224,9 @@ From an MXFP4 source, `fp8_per_block` keeps power-of-two block scales. The
 conversion is then exact when the E8M0 scales within each 128×128 block of a
 tensor-parallel shard span a factor of at most 2^14, which holds for every
 routed expert of DeepSeek-V4.1-Flash-1017 with a tensor parallel size of 1, 2,
-4 or 8. In other blocks the smallest values are rounded. The expert weights
-take twice the memory (8 instead of 4 bits per value).
+4 or 8. In other blocks the smallest values are rounded, and vLLM logs a
+warning with their number. The expert weights take twice the memory (8 instead
+of 4 bits per value).
 
 DeepSeek-V4.1 clamps its SwiGLU (`swiglu_limit`). AITER's block-FP8 MoE
 kernels apply such a clamp from AITER v0.1.30

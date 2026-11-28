@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,6 +16,7 @@ if TYPE_CHECKING:
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
+from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
@@ -77,6 +77,8 @@ from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import per_block_cast_to_fp8
 from vllm.utils.math_utils import round_up
 
+logger = init_logger(__name__)
+
 # ---------------------------------------------------------------------------
 # Online FP8 Linear Methods
 # ---------------------------------------------------------------------------
@@ -118,11 +120,15 @@ def _fp8_quant_per_channel(weight: torch.Tensor, scale: torch.Tensor) -> torch.T
 
 def _per_block_cast_to_fp8_pow2(
     x: torch.Tensor, block_size: list[int]
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Block-quantize a 2D weight to FP8 with power-of-two scales.
 
     Values with power-of-two group scales, such as MXFP4, stay exact when the
     exponents within a block span no more than the FP8 format.
+
+    Returns:
+        The FP8 weight, its block scales and the number of values FP8 rounded.
+
     """
     fp8_dtype = current_platform.fp8_dtype()
     _, fp8_max = get_fp8_min_max()
@@ -137,8 +143,15 @@ def _per_block_cast_to_fp8_pow2(
     # amax / scale = mantissa * fp8_max with mantissa in [0.5, 1).
     _, exponent = torch.frexp(amax / fp8_max)
     scale = torch.where(amax > 0, torch.ldexp(torch.ones_like(amax), exponent), 1.0)
-    quantized = (blocks / scale).to(fp8_dtype).view_as(padded)[:m, :n]
-    return quantized.contiguous(), scale.view(blocks.shape[0], blocks.shape[2])
+    scaled = blocks / scale
+    quantized = scaled.to(fp8_dtype)
+    rounded = (quantized.to(scaled.dtype) != scaled).sum()
+    quantized = quantized.view_as(padded)[:m, :n]
+    return (
+        quantized.contiguous(),
+        scale.view(blocks.shape[0], blocks.shape[2]),
+        rounded,
+    )
 
 
 def _is_tp_sharded(layer: Module, *, reduces_output_dim: bool = True) -> bool:
@@ -1016,15 +1029,42 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
             device=w2.device,
         )
 
-        cast = (
-            _per_block_cast_to_fp8_pow2
-            if getattr(self.requantization_source, "power_of_two_weight_scales", False)
-            else partial(per_block_cast_to_fp8, use_ue8m0=False)
-        )
-        for expert in range(num_experts):
-            w13[expert], w13_scale[expert] = cast(w13_weight[expert], block_size)
-            w2[expert], w2_scale[expert] = cast(w2_weight[expert], block_size)
+        if not getattr(self.requantization_source, "power_of_two_weight_scales", False):
+            for expert in range(num_experts):
+                w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
+                    w13_weight[expert],
+                    block_size=block_size,
+                    use_ue8m0=False,
+                )
+                w2[expert], w2_scale[expert] = per_block_cast_to_fp8(
+                    w2_weight[expert],
+                    block_size=block_size,
+                    use_ue8m0=False,
+                )
+            return w13, w2, w13_scale, w2_scale
 
+        # Fused shared experts come last and may not have power-of-two scales.
+        num_routed = num_experts - layer.expert_map_manager.num_fused_shared_experts
+        rounded = torch.zeros((), dtype=torch.int64, device=w13.device)
+        for expert in range(num_experts):
+            w13[expert], w13_scale[expert], w13_rounded = _per_block_cast_to_fp8_pow2(
+                w13_weight[expert], block_size
+            )
+            w2[expert], w2_scale[expert], w2_rounded = _per_block_cast_to_fp8_pow2(
+                w2_weight[expert], block_size
+            )
+            if expert < num_routed:
+                rounded += w13_rounded + w2_rounded
+        if num_rounded := int(rounded):
+            logger.warning_once(
+                "Block-FP8 requantization rounded %d of %d routed expert weights: "
+                "the scales within a %dx%d block span more than FP8 holds with one "
+                "power-of-two block scale.",
+                num_rounded,
+                w13_weight[:num_routed].numel() + w2_weight[:num_routed].numel(),
+                *block_size,
+                scope="process",
+            )
         return w13, w2, w13_scale, w2_scale
 
 

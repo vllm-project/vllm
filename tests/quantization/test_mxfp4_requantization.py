@@ -11,6 +11,7 @@ import vllm.model_executor.layers.quantization.online.fp8 as online_fp8
 from tests.quantization.utils import quant_config_args
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config.kernel import KernelConfig
+from vllm.logger import _print_warning_once
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.online.base import (
@@ -141,9 +142,12 @@ def test_power_of_two_block_fp8_keeps_mxfp4_exact(
     values = torch.zeros(384, 256, dtype=torch.bfloat16)
     values[:288] = dequantize_mxfp4_weight(weight, scale, torch.bfloat16)
 
-    quantized, block_scale = online_fp8._per_block_cast_to_fp8_pow2(values, [128, 128])
+    quantized, block_scale, rounded = online_fp8._per_block_cast_to_fp8_pow2(
+        values, [128, 128]
+    )
 
     assert quantized.dtype == fp8_dtype and block_scale.shape == (3, 2)
+    assert rounded == 0
     mantissa, _ = torch.frexp(block_scale)
     assert torch.all(mantissa == 0.5)
     restored = (
@@ -179,15 +183,18 @@ def test_block_fp8_silu_limit_requires_dispatch_and_ck_stage1(
 
 # 192 is not a multiple of the 128 block: the shard is zero-padded to 256.
 @pytest.mark.parametrize("intermediate_size", [256, 192])
+@pytest.mark.parametrize("min_e8m0", [113, 100])
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
-def test_online_block_fp8_moe_requantizes_mxfp4_checkpoint_exactly(
-    intermediate_size: int, default_vllm_config
+def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
+    min_e8m0: int, intermediate_size: int, default_vllm_config, caplog_vllm
 ) -> None:
     """MXFP4 experts targeted by `fp8_per_block` keep every weight value when the
-    E8M0 scales of a 128x128 block span at most 2**14."""
+    E8M0 scales of a 128x128 block span at most 2**14 (113 to 127). A wider span
+    rounds values, and the conversion warns with their number."""
     from tests.quantization.test_online import _materialize_requantization_source
 
+    _print_warning_once.cache_clear()
     # Triton keeps the natural weight layout, so values compare directly.
     default_vllm_config.kernel_config = KernelConfig(moe_backend="triton")
     quant_config = Mxfp4Config()
@@ -216,13 +223,16 @@ def test_online_block_fp8_moe_requantizes_mxfp4_checkpoint_exactly(
             weight = getattr(layer, f"{name}_weight")
             scale = getattr(layer, f"{name}_weight_scale")
             weight.data.copy_(torch.randint(0, 256, weight.shape, dtype=torch.uint8))
-            scale.data.copy_(torch.randint(113, 128, scale.shape, dtype=torch.uint8))
+            scale.data.copy_(
+                torch.randint(min_e8m0, 128, scale.shape, dtype=torch.uint8)
+            )
             source[name] = (weight.data.cpu(), scale.data.cpu())
         method.process_weights_after_loading(layer)
 
     # The source parameters are released once requantized.
     assert not hasattr(layer, "w13_weight_scale")
     assert not hasattr(layer, "w2_weight_scale")
+    rounded = 0
     for name in ("w13", "w2"):
         weight = getattr(layer, f"{name}_weight")
         assert weight.dtype == current_platform.fp8_dtype()
@@ -234,4 +244,9 @@ def test_online_block_fp8_moe_requantizes_mxfp4_checkpoint_exactly(
         assert not restored[:, :, intermediate_size:].any()
         reference = _reference(*source[name])
         restored = restored[:, :, :intermediate_size].reshape(reference.shape)
-        assert torch.equal(restored, reference)
+        rounded += int((restored != reference).sum())
+    warnings = [m for m in caplog_vllm.messages if "requantization rounded" in m]
+    if min_e8m0 == 113:
+        assert rounded == 0 and not warnings
+    else:
+        assert rounded > 0 and f"rounded {rounded} of" in warnings[0]
