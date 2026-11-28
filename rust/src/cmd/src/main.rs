@@ -173,11 +173,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             let server_config = args.to_server_config();
             if let Some(url) = &args.remote_generation_url {
                 let shutdown = shutdown_signal();
-                let limit = tokio::select! {
+                let max_model_len = tokio::select! {
                     result = args.remote_max_model_len() => result?,
                     _ = shutdown.cancelled() => return Ok(()),
                 };
-                let llm = GrpcLlm::from_url(url.clone(), limit)?;
+                let llm = GrpcLlm::from_url(url.clone(), max_model_len)?;
                 return Server::new(server_config, LlmSource::Provided(Box::new(llm)))
                     .serve(shutdown)
                     .await;
