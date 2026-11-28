@@ -161,7 +161,7 @@ impl TextBackend for HfTextBackend {
     }
 
     fn max_model_len(&self) -> Result<Option<u32>> {
-        self.model_config.max_model_len()
+        Ok(self.model_config.max_model_len()?.map(|limit| limit.get()))
     }
 
     fn model_id(&self) -> &str {

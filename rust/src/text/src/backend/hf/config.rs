@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -277,12 +278,12 @@ impl ModelConfig {
 
     /// Return the checkpoint's declared context length. Prefer `model_max_length`
     /// over `max_position_embeddings` when both are present, as for Command R.
-    pub(super) fn max_model_len(&self) -> Result<Option<u32>> {
+    pub fn max_model_len(&self) -> Result<Option<NonZeroU32>> {
         let text = self.effective_text_config();
         text.model_max_length
             .as_ref()
             .or(text.max_position_embeddings.as_ref())
-            .map(u32::deserialize)
+            .map(NonZeroU32::deserialize)
             .transpose()
             .map_err(|error| {
                 Error::Tokenizer(format!(
@@ -431,6 +432,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::{HfTokenizerConfig, ModelConfig, ModelDtype, SamplingDefaults};
+
+    #[test]
+    fn model_config_distinguishes_missing_context_length_from_zero() {
+        assert_eq!(ModelConfig::default().max_model_len().unwrap(), None);
+        let config: ModelConfig = serde_json::from_str(
+            r#"{"text_config":{"model_max_length":0,"max_position_embeddings":512}}"#,
+        )
+        .unwrap();
+        assert!(config.max_model_len().is_err());
+    }
 
     #[test]
     fn config_json_reads_bare_constants_as_null() {
