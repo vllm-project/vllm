@@ -45,9 +45,9 @@ _TC_MAX = {2: 432, 4: 176, 8: 104}[NUM_RANKS]
 _TILE_N = 256
 
 # The streaming dispatch does not pay off with a single peer; below these
-# sizes the non-streaming path (tile pairs, exact FC1 prefetch)
-# wins.
-_STREAM_MIN = {2: _OFF, 4: 6144, 8: 5120}[NUM_RANKS]
+# sizes the non-streaming path (tile pairs, exact FC1 prefetch) wins, also
+# with skewed routing.
+_STREAM_MIN = {2: _OFF, 4: 6400, 8: 5120}[NUM_RANKS]
 
 # Kernel variant switch points in tokens per rank; the Q4MOE_* environment
 # variables of the same names override them.
