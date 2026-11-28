@@ -65,7 +65,6 @@ _SWITCH_POINTS: dict[str, int] = {
     "EARLY_TRIGGER_MIN": 64,
     "EARLY_TRIGGER_MAX": 384,
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736}[NUM_RANKS],
-    "DISPATCH_PDL_MAX": _OFF,
     "PUSH_BIG_MIN": 12288,
     "TC_MAX": _TC_MAX,
     "TC_OWN_MAX": 128,
@@ -277,10 +276,9 @@ class Qwen4MegaMoEWorkspace:
         # grid barrier). Outside the early-trigger window and the streaming
         # dispatch FC1's first-tile prefetch waits for them and takes the real
         # experts instead of guessing: the weights of fc1_exact_tiles tiles per
-        # CTA. Up to dispatch_pdl_max_tokens the 148-CTA DispatchSort also
-        # uses PDL, so that prefetch overlaps its sort too.
+        # CTA. Outside the streaming dispatch DispatchSort always uses PDL, so
+        # that prefetch overlaps its sort too.
         self.fc1_exact_tiles = 1
-        self.dispatch_pdl_max_tokens = _switch_point("DISPATCH_PDL_MAX")
         # Up to this many tokens one TcGemm launch replaces FC1 and FC2 (no
         # direct writes); up to tc_own_max_tokens (where DispatchSort does not
         # sort) it builds its tables from the received routing.
@@ -350,8 +348,8 @@ class Qwen4MegaMoEWorkspace:
         if self.early_trigger_min_tokens <= self.early_trigger_max_tokens:
             for b in (self.early_trigger_min_tokens, self.early_trigger_max_tokens):
                 bounds |= {max(b - 1, 1), b, b + 1}
-        for b in (self.tiny_sort_tokens, self.dispatch_pdl_max_tokens):
-            bounds |= {max(b - 1, 1), b, b + 1}
+        b = self.tiny_sort_tokens
+        bounds |= {max(b - 1, 1), b, b + 1}
         bounds |= {self.fc1_pair_min_tokens, self.fc1_sfa_warp_min_tokens}
         bounds |= {self.tc_max_tokens, self.tc_max_tokens + 1}
         bounds |= {self.red_split_max_tokens, self.red_split_max_tokens + 1}
@@ -651,7 +649,6 @@ class Qwen4MegaMoEWorkspace:
         own = tc and mode_d == 2 and hint <= self.tc_own_max_tokens
         if mode_d == 2 and not own:
             raise RuntimeError(_NO_TINY_SORT)
-        pdl = mode_d > 0 or (sg == 0 and hint <= self.dispatch_pdl_max_tokens)
         tc_early = own and bool(self.tc_early)
         disp, comb = self._kernels(
             mode_d,
@@ -662,7 +659,7 @@ class Qwen4MegaMoEWorkspace:
             self.dyn and hint >= self.combine_dyn_min_tokens,
             early or tc_early,
             pair and bool(self.fc1_pair_order),
-            pdl,
+            sg == 0,
             not own,
             hint <= self.red_split_max_tokens,
             hint <= self.lamport_max_tokens,
@@ -684,7 +681,7 @@ class Qwen4MegaMoEWorkspace:
         if tc:
             self._tc(w, ef, hint, own, tc_early)
             return self._combine_into(comb, output, topk_ids, m)
-        exact = sg == 0 and not early and pdl and hint >= self.fc1_prefetch_min_tokens
+        exact = sg == 0 and not early and hint >= self.fc1_prefetch_min_tokens
         fc1_pf = 0
         if exact:
             fc1_pf = self.fc1_exact_tiles
