@@ -129,8 +129,6 @@ class Qwen4MegaMoEWorkspace:
         group: dist.ProcessGroup,
         cap: int,
         device: torch.device,
-        dispatch_ctas: int = 148,
-        combine_ctas: int = 148,
     ):
         from cutlass import Int32, Int64
 
@@ -319,7 +317,6 @@ class Qwen4MegaMoEWorkspace:
         ) + (0,) * (8 - NUM_RANKS)
         self._trace = trace
         self._small_ctas = small_ctas
-        self._big_ctas = (dispatch_ctas, combine_ctas)
         # variant -> compiled kernel, compiled on first use (warmup
         # runs before CUDA-graph capture).
         self._dispatch_fns: dict = {}
@@ -378,7 +375,7 @@ class Qwen4MegaMoEWorkspace:
         lamport: bool = False,
         few: bool = False,
     ):
-        """mode_d: 0 = 148 CTAs, 1 = 48 CTAs, 2 = 48 CTAs without a sort;
+        """mode_d: 0 = one CTA per SM, 1 = 48 CTAs, 2 = 48 CTAs without a sort;
         `few`: few_ctas CTAs instead of 48."""
         import cutlass.cute as cute
 
@@ -403,7 +400,7 @@ class Qwen4MegaMoEWorkspace:
         if kd not in self._dispatch_fns:
             d = DispatchSort(
                 self.cap,
-                small_ctas if mode_d else self._big_ctas[0],
+                small_ctas if mode_d else self._num_sms,
                 trace=self._trace,
                 pdl=pdl,
                 direct_write_home_rank=direct,
@@ -435,7 +432,7 @@ class Qwen4MegaMoEWorkspace:
         if kc not in self._combine_fns:
             c = Combine(
                 self.cap,
-                small_ctas if small_c else self._big_ctas[1],
+                small_ctas if small_c else self._num_sms,
                 trace=self._trace,
                 dyn=c_dyn,
                 direct_write_home_rank=direct,
