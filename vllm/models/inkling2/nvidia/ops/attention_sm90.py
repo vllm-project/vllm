@@ -16,6 +16,7 @@ holds for every replay of a CUDA graph.
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 # The query tile of tml_fa4 that shears the relative logits.
@@ -54,6 +55,97 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
         pack=1,
     )
     return tl.interleave(lo, hi).to(dtype)
+
+
+@triton.jit
+def _sm80_kv_loop(
+    q,
+    K,
+    V,
+    block_table,
+    kv_off,
+    offs_n,
+    offs_d,
+    row_valid,
+    seqlen_k,
+    qk_scale,
+    stride_kv_blk,
+    stride_kv_slot,
+    n_lo,
+    split,
+    num_splits,
+    rel_row,
+    pos,
+    i_start,
+    i_end,
+    m_i,
+    l_i,
+    acc,
+    E: tl.constexpr,
+    PAGE: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SINGLE_PAGE: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    LOG2E: tl.constexpr = 1.4426950408889634
+    for i in range(i_start, i_end):
+        n = n_lo + split + i * num_splits
+        keys = n * BLOCK_N + offs_n
+        key_valid = keys < seqlen_k if NEED_MASK else (offs_n < BLOCK_N)
+        if SINGLE_PAGE:
+            page = tl.load(block_table + (n * BLOCK_N) // PAGE).to(tl.int64)
+            base = (
+                page * stride_kv_blk + ((n * BLOCK_N) % PAGE) * stride_kv_slot + kv_off
+            )
+            kv_ptrs = base + offs_n.to(tl.int64) * stride_kv_slot
+        else:
+            page = (
+                tl.load(block_table + keys // PAGE, mask=key_valid, other=0)
+                if NEED_MASK
+                else tl.load(block_table + keys // PAGE)
+            )
+            kv_ptrs = (
+                page.to(tl.int64) * stride_kv_blk
+                + (keys % PAGE) * stride_kv_slot
+                + kv_off
+            )
+        if NEED_MASK:
+            k = tl.load(
+                K + kv_ptrs[:, None] + offs_d[None, :],
+                mask=key_valid[:, None],
+                other=0.0,
+            ).to(q.dtype)
+        else:
+            k = tl.load(K + kv_ptrs[:, None] + offs_d[None, :]).to(q.dtype)
+
+        s = tl.dot(q, tl.trans(k)) * qk_scale
+        if NEED_MASK:
+            dist = pos[:, None] - keys[None, :]
+            visible = (dist >= 0) & key_valid[None, :]
+            if WINDOW > 0:
+                visible &= dist < WINDOW
+            in_extent = visible & (dist < E) & row_valid[:, None]
+            bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
+            s += bias.to(tl.float32) * LOG2E
+            s = tl.where(visible, s, float("-inf"))
+
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        alpha = tl.exp2(m_i - m_safe)
+        p = tl.exp2(s - m_safe[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        if NEED_MASK:
+            v = tl.load(
+                V + kv_ptrs[:, None] + offs_d[None, :],
+                mask=key_valid[:, None],
+                other=0.0,
+            ).to(q.dtype)
+        else:
+            v = tl.load(V + kv_ptrs[:, None] + offs_d[None, :]).to(q.dtype)
+        acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+        m_i = m_new
+    return m_i, l_i, acc
 
 
 @triton.jit(do_not_specialize_on_alignment=["SeqLens", "num_tokens", "stride_lse_h"])
@@ -95,6 +187,7 @@ def _rel_attention_kernel(
     MODE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    IS_SM80: tl.constexpr = False,
 ):
     TOKENS: tl.constexpr = BLOCK_M // G
     E_PAD: tl.constexpr = E + 256
@@ -150,47 +243,130 @@ def _rel_attention_kernel(
     acc = tl.zeros([BLOCK_M, D], tl.float32)
     block_table = BlockTable + req.to(tl.int64) * stride_bt
     kv_off = kv_head * stride_kv_h
-    for i in range(num_iters):
-        n = n_lo + split + i * num_splits
-        keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
-        key_valid = keys < seqlen_k
-        page = tl.load(block_table + keys // PAGE, mask=key_valid, other=0)
-        kv_ptrs = (
-            page.to(tl.int64) * stride_kv_blk + (keys % PAGE) * stride_kv_slot + kv_off
+    if IS_SM80:
+        SINGLE_PAGE: tl.constexpr = (PAGE >= BLOCK_N) and (PAGE % BLOCK_N == 0)
+        offs_n = tl.arange(0, BLOCK_N)
+        ctx = (
+            q,
+            K,
+            V,
+            block_table,
+            kv_off,
+            offs_n,
+            offs_d,
+            row_valid,
+            seqlen_k,
+            qk_scale,
+            stride_kv_blk,
+            stride_kv_slot,
+            n_lo,
+            split,
+            num_splits,
         )
-        if K.dtype.element_ty.primitive_bitwidth == 8:
-            k = _load_fp8_kv(K, kv_ptrs, key_valid, q.dtype, D).T
+        if WINDOW == 0:
+            # Interior blocks with dist >= E need neither causal mask nor relative bias.
+            n_safe_hi = tl.maximum(tl.minimum(pos_lo + 1, seqlen_k), 0) // BLOCK_N
+            n_bias_lo = tl.maximum(pos_lo - (E - 1), 0) // BLOCK_N
+            fast_lim = tl.minimum(n_bias_lo, n_safe_hi)
+            fast_iters = tl.minimum(
+                tl.maximum(fast_lim - n_lo - split + num_splits - 1, 0) // num_splits,
+                num_iters,
+            )
+            m_i, l_i, acc = _sm80_kv_loop(
+                *ctx,
+                Q,
+                rows,
+                0,
+                fast_iters,
+                m_i,
+                l_i,
+                acc,
+                E,
+                PAGE,
+                WINDOW,
+                BLOCK_N,
+                SINGLE_PAGE,
+                False,
+            )
+            m_i, l_i, acc = _sm80_kv_loop(
+                *ctx,
+                rel_row,
+                pos,
+                fast_iters,
+                num_iters,
+                m_i,
+                l_i,
+                acc,
+                E,
+                PAGE,
+                WINDOW,
+                BLOCK_N,
+                SINGLE_PAGE,
+                True,
+            )
         else:
-            k = tl.load(
-                K + kv_ptrs[None, :] + offs_d[:, None],
-                mask=key_valid[None, :],
-                other=0.0,
-            ).to(q.dtype)
-        s = tl.dot(q, k) * qk_scale
-        dist = pos[:, None] - keys[None, :]
-        visible = (dist >= 0) & key_valid[None, :]
-        if WINDOW > 0:
-            visible &= dist < WINDOW
-        if not DRAFT:
-            in_extent = visible & (dist < E) & row_valid[:, None]
-            bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
-            s += bias.to(tl.float32) * LOG2E
-        s = tl.where(visible, s, float("-inf"))
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-        alpha = tl.exp2(m_i - m_safe)
-        p = tl.exp2(s - m_safe[:, None])
-        l_i = l_i * alpha + tl.sum(p, 1)
-        if V.dtype.element_ty.primitive_bitwidth == 8:
-            v = _load_fp8_kv(V, kv_ptrs, key_valid, q.dtype, D)
-        else:
-            v = tl.load(
-                V + kv_ptrs[:, None] + offs_d[None, :],
-                mask=key_valid[:, None],
-                other=0.0,
-            ).to(q.dtype)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
-        m_i = m_new
+            m_i, l_i, acc = _sm80_kv_loop(
+                *ctx,
+                rel_row,
+                pos,
+                0,
+                num_iters,
+                m_i,
+                l_i,
+                acc,
+                E,
+                PAGE,
+                WINDOW,
+                BLOCK_N,
+                SINGLE_PAGE,
+                True,
+            )
+    else:
+        for i in range(num_iters):
+            n = n_lo + split + i * num_splits
+            keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
+            key_valid = keys < seqlen_k
+            page = tl.load(block_table + keys // PAGE, mask=key_valid, other=0)
+            kv_ptrs = (
+                page.to(tl.int64) * stride_kv_blk
+                + (keys % PAGE) * stride_kv_slot
+                + kv_off
+            )
+            if K.dtype.element_ty.primitive_bitwidth == 8:
+                k = _load_fp8_kv(K, kv_ptrs, key_valid, q.dtype, D).T
+            else:
+                k = tl.load(
+                    K + kv_ptrs[None, :] + offs_d[:, None],
+                    mask=key_valid[None, :],
+                    other=0.0,
+                ).to(q.dtype)
+            s = tl.dot(q, k) * qk_scale
+            dist = pos[:, None] - keys[None, :]
+            visible = (dist >= 0) & key_valid[None, :]
+            if WINDOW > 0:
+                visible &= dist < WINDOW
+            if not DRAFT:
+                in_extent = visible & (dist < E) & row_valid[:, None]
+                bias = tl.load(
+                    rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0
+                )
+                s += bias.to(tl.float32) * LOG2E
+            s = tl.where(visible, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+            alpha = tl.exp2(m_i - m_safe)
+            p = tl.exp2(s - m_safe[:, None])
+            l_i = l_i * alpha + tl.sum(p, 1)
+            if V.dtype.element_ty.primitive_bitwidth == 8:
+                v = _load_fp8_kv(V, kv_ptrs, key_valid, q.dtype, D)
+            else:
+                v = tl.load(
+                    V + kv_ptrs[:, None] + offs_d[None, :],
+                    mask=key_valid[:, None],
+                    other=0.0,
+                ).to(q.dtype)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            m_i = m_new
 
     empty = l_i == 0.0
     o = acc / tl.where(empty, 1.0, l_i)[:, None]
@@ -226,14 +402,34 @@ def _rel_attention_kernel(
             mask=row_valid[:, None],
         )
     else:
-        part = (split * num_tokens + token) * H + head
+        part = (
+            (split.to(tl.int64) if IS_SM80 else split) * num_tokens + token
+        ) * H + head
         tl.store(Lse + part, lse2, mask=row_valid)
         tl.store(Out + part[:, None] * D + offs_d[None, :], o, mask=row_valid[:, None])
 
 
 def _block_m(max_query_len: int, group: int) -> int:
-    rows = max_query_len * group
+    rows = max(max_query_len, 1) * group
     return 16 if rows <= 16 else 32 if rows <= 32 else 64 if rows <= 64 else 128
+
+
+def sm80_launch_config(
+    max_query_len: int, group: int, window: int, num_splits: int
+) -> tuple[int, int, int, int]:
+    """Return `(block_m, block_n, num_warps, num_stages)` tuned for A100 SM80."""
+    block_m = _block_m(max_query_len, group)
+    if block_m >= 128 and group <= 64 and (window > 0 or num_splits > 1):
+        return 64, 64, 4, 2
+    if block_m >= 128:
+        return 128, 64, 8, 3
+    if block_m == 32:
+        return 32, 64, 4, 3 if window == 0 else 2
+    if block_m == 16 and window == 0:
+        return 16, 64, 4, 3
+    if block_m == 16:
+        return 16, 128, 4, 2
+    return block_m, 64, 4, 2
 
 
 def rel_attention(
@@ -287,7 +483,21 @@ def rel_attention(
     sinks = q if sinks is None else sinks
     if lse is None:
         lse = out
-    block_m = _block_m(max_query_len, group)
+    is_sm80 = (
+        current_platform.is_device_capability(80, device_id=key_cache.device.index or 0)
+        and not draft
+        and key_cache.dtype in (torch.bfloat16, torch.float16)
+    )
+    if is_sm80:
+        block_m, block_n, num_warps, num_stages = sm80_launch_config(
+            max_query_len, group, window, num_splits
+        )
+    else:
+        block_m = _block_m(max_query_len, group)
+        block_n = 64 if block_m >= 128 else 128 if block_m <= 32 else 64
+        num_warps = 8 if block_m >= 128 else 4
+        num_stages = 2
+    assert block_m >= group
     tokens_per_tile = block_m // group
     num_reqs = cache_seqlens.shape[0]
     grid = (
@@ -337,7 +547,8 @@ def rel_attention(
         DRAFT=draft,
         MODE=mode,
         BLOCK_M=block_m,
-        BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
-        num_warps=8 if block_m >= 128 else 4,
-        num_stages=2,
+        BLOCK_N=block_n,
+        IS_SM80=is_sm80,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )

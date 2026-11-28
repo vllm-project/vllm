@@ -56,7 +56,9 @@ from .ops.attention import (
     gate_sink,
     plan_attention,
     plan_decode_attention,
+    plan_triton_prefill_splits,
     rel_decode_attention,
+    rel_prefill_attention,
 )
 from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
 from .ops.linear import linear
@@ -497,6 +499,21 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 num_decodes,
             )
         if num_decode_tokens < num_tokens:
+            if current_platform.is_device_capability(80, device_id=q.device.index or 0):
+                if md is None:
+                    output[num_decode_tokens:].zero_()
+                else:
+                    self._triton_prefill_attention(
+                        md,
+                        kv_cache,
+                        clipped_q[num_decode_tokens:],
+                        rel_logits[num_decode_tokens:],
+                        gate[num_decode_tokens:],
+                        sinks[num_decode_tokens:],
+                        output[num_decode_tokens:],
+                        num_decodes,
+                    )
+                return
             out = q.new_empty(
                 (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
                 dtype=torch.float32,
@@ -593,6 +610,59 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             num_actual_tokens=num_tokens,
             softmax_scale=self.scaling,
             is_local=self.is_local,
+            num_splits=num_splits,
+        )
+
+    def _triton_prefill_attention(
+        self,
+        md: Inkling2AttentionMetadata,
+        kv_cache: torch.Tensor,
+        q: torch.Tensor,
+        rel_logits: torch.Tensor,
+        gate: torch.Tensor,
+        sinks: torch.Tensor,
+        output: torch.Tensor,
+        num_decodes: int,
+    ) -> None:
+        """Triton prefill attention (fused gate/sink, with split-KV on long
+        underfilled full-attention contexts)."""
+        num_decode_tokens = md.num_decode_tokens if num_decodes else 0
+        nt = md.num_actual_tokens - num_decode_tokens
+        cu_seqlens_q = md.query_start_loc[num_decodes:]
+        if num_decodes:
+            cu_seqlens_q = cu_seqlens_q - num_decode_tokens
+        key_cache, value_cache = self._split_kv_cache(kv_cache)
+        prefill_seqlens = md.seq_lens_cpu[num_decodes:]
+        max_seqlen_k = int(prefill_seqlens.max()) if prefill_seqlens.size else 0
+        prefill_q_lens = md.query_lens_cpu[num_decodes:]
+        prefill_max_q = (
+            int(prefill_q_lens.max()) if prefill_q_lens.size else md.max_query_len
+        )
+        num_splits = plan_triton_prefill_splits(
+            self.is_local,
+            nt,
+            prefill_max_q,
+            max_seqlen_k,
+            int(prefill_seqlens.size),
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        )
+        rel_prefill_attention(
+            q,
+            key_cache,
+            value_cache,
+            rel_logits,
+            gate,
+            sinks,
+            output,
+            block_table=md.block_table[num_decodes:],
+            cache_seqlens=md.seq_lens[num_decodes:],
+            cu_seqlens_q=cu_seqlens_q,
+            max_query_len=md.max_query_len,
+            num_actual_tokens=nt,
+            softmax_scale=self.scaling,
+            window=self.sliding_window if self.is_local else 0,
             num_splits=num_splits,
         )
 

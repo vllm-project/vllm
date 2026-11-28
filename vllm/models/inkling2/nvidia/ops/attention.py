@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from packaging import version
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
@@ -23,7 +24,12 @@ from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
 from . import use_sm100_kernels
-from .attention_sm90 import MODE_GATED, MODE_PARTIAL, rel_attention
+from .attention_sm90 import (
+    MODE_GATED,
+    MODE_PARTIAL,
+    rel_attention,
+    sm80_launch_config,
+)
 
 TRITON_39 = HAS_TRITON and (version.parse(triton.__version__) >= version.parse("3.9.0"))
 
@@ -1402,3 +1408,144 @@ def _launch_rel_verify(
         num_warps=4,
         launch_pdl=True,
     )
+
+
+def plan_triton_prefill_splits(
+    is_local: bool,
+    num_tokens: int,
+    max_query_len: int,
+    max_seqlen_k: int,
+    num_reqs: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> int:
+    """Return power-of-two KV split count in `{1, 2, 4, 8, 16}` for Triton
+    prefill when query tiles underfill the GPU on long full-attention contexts."""
+    if (
+        is_local
+        or envs.VLLM_BATCH_INVARIANT
+        or max_seqlen_k < 2048
+        or max_query_len <= 0
+        or num_tokens <= 0
+        or num_reqs <= 0
+    ):
+        return 1
+    group = num_heads // num_kv_heads
+    if group <= 0 or group > 128:
+        return 1
+    base_bm = sm80_launch_config(max_query_len, group, 0, 1)[0]
+    if base_bm < group:
+        return 1
+    base_ctas = triton.cdiv(max_query_len, base_bm // group) * num_kv_heads * num_reqs
+    num_sms = num_compute_units()
+    if base_ctas * 10 >= num_sms * 9:
+        return 1
+    split_bm = sm80_launch_config(max_query_len, group, 0, 2)[0]
+    if split_bm < group:
+        return 1
+    split_ctas = triton.cdiv(max_query_len, split_bm // group) * num_kv_heads * num_reqs
+    partial_bytes = num_tokens * num_heads * head_dim * 4
+    max_mem_splits = max(1, (2**28) // max(partial_bytes, 1))
+    max_kv_splits = max(1, max_seqlen_k // (64 * 32))
+    want = max(1, triton.cdiv(8 * num_sms, max(split_ctas, 1)))
+    cap = min(16, max_mem_splits, max_kv_splits, want)
+    return 1 << (cap.bit_length() - 1) if cap >= 2 else 1
+
+
+def rel_prefill_attention(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    rel_logits: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_query_len: int,
+    num_actual_tokens: int,
+    softmax_scale: float,
+    window: int,
+    num_splits: int,
+) -> None:
+    """Triton prefill attention fused with gate/sink (single split) or split-KV
+    partials merged by `_rel_decode_combine_kernel`."""
+    if num_actual_tokens <= 0:
+        out.zero_()
+        return
+    num_heads, head_dim = q.shape[1], q.shape[2]
+    assert out.is_contiguous()
+    assert gate.stride(1) == sinks.stride(1) == 1
+    if num_splits <= 1:
+        rel_attention(
+            q[:num_actual_tokens],
+            key_cache,
+            value_cache,
+            out[:num_actual_tokens],
+            None,
+            rel_logits,
+            gate[:num_actual_tokens],
+            sinks[:num_actual_tokens],
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_query_len=max_query_len,
+            softmax_scale=softmax_scale,
+            window=window,
+            num_splits=1,
+            mode=MODE_GATED,
+        )
+        out[num_actual_tokens:].zero_()
+        return
+    o_part = q.new_empty(
+        (num_splits, num_actual_tokens, num_heads, head_dim), dtype=torch.float32
+    )
+    lse_part = q.new_empty(
+        (num_splits, num_actual_tokens, num_heads), dtype=torch.float32
+    )
+    rel_attention(
+        q[:num_actual_tokens],
+        key_cache,
+        value_cache,
+        o_part,
+        lse_part,
+        rel_logits,
+        gate[:num_actual_tokens],
+        sinks[:num_actual_tokens],
+        block_table=block_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        max_query_len=max_query_len,
+        softmax_scale=softmax_scale,
+        window=window,
+        num_splits=num_splits,
+        mode=MODE_PARTIAL,
+    )
+    if num_actual_tokens * num_heads >= 512:
+        block_d, num_warps = head_dim, 2 if num_splits > 32 else 1
+    else:
+        block_d, num_warps = 32, 4
+    assert head_dim % block_d == 0
+    _rel_decode_combine_kernel[(num_actual_tokens, num_heads, head_dim // block_d)](
+        o_part,
+        lse_part,
+        gate[:num_actual_tokens],
+        sinks[:num_actual_tokens],
+        out[:num_actual_tokens],
+        num_actual_tokens,
+        num_actual_tokens,
+        gate.stride(0),
+        sinks.stride(0),
+        H=num_heads,
+        D=head_dim,
+        NUM_SPLITS=num_splits,
+        BLOCK_S=triton.next_power_of_2(num_splits),
+        BLOCK_D=block_d,
+        GATED=True,
+        num_warps=num_warps,
+        launch_pdl=current_platform.is_arch_support_pdl(),
+    )
+    out[num_actual_tokens:].zero_()

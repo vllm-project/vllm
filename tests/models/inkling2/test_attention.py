@@ -15,9 +15,13 @@ from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
 from vllm.platforms import current_platform
 
 _cap = current_platform.get_device_capability() if current_platform.is_cuda() else None
-requires_sm90 = pytest.mark.skipif(
-    _cap is None or _cap.major not in (9, 10, 11, 12),
-    reason="Inkling2 attention requires Hopper or Blackwell",
+requires_sm80 = pytest.mark.skipif(
+    _cap is None or _cap.major < 8,
+    reason="Inkling2 attention requires Ampere or newer",
+)
+requires_native_e4m3 = pytest.mark.skipif(
+    _cap is None or _cap.to_int() < 89,
+    reason="Native E4M3 KV requires Ada, Hopper or Blackwell (SM89+)",
 )
 
 HEAD_DIM = 128
@@ -93,7 +97,7 @@ def _ref_attention(
     return out, lse
 
 
-@requires_sm90
+@requires_native_e4m3
 def test_e4m3_kv_load_preserves_all_byte_values_and_masks():
     from vllm.models.inkling2.nvidia.ops.attention_sm90 import _load_fp8_kv
     from vllm.triton_utils import tl, triton
@@ -115,7 +119,7 @@ def test_e4m3_kv_load_preserves_all_byte_values_and_masks():
     assert torch.equal(output[~nan].view(torch.int16), expected[~nan].view(torch.int16))
 
 
-@requires_sm90
+@requires_sm80
 @pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("query_len,splits", [(37, 1), (1, 1), (1, 3), (8, 1), (8, 3)])
 @pytest.mark.parametrize("window", [0, 1024])
@@ -130,6 +134,8 @@ def test_portable_attention_dequantizes_kv_before_mma(
         rel_attention,
     )
 
+    if cache_dtype == torch.float8_e4m3fn and (_cap is None or _cap.to_int() < 89):
+        pytest.skip("Native E4M3 KV requires SM89+")
     torch.manual_seed(42)
     heads, kv_heads, page, dim = 24, 8, 16, 128
     q = torch.randn(query_len, heads, dim, device="cuda").bfloat16()
@@ -172,7 +178,7 @@ def test_portable_attention_dequantizes_kv_before_mma(
         torch.testing.assert_close(observed, reference, atol=0, rtol=0)
 
 
-@requires_sm90
+@requires_sm80
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,block_size,window_left,scenario",
     [
@@ -292,7 +298,7 @@ def test_inkling2_rel_attention(
     torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=1e-5)
 
 
-@requires_sm90
+@requires_sm80
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,window_left",
     [
@@ -386,7 +392,7 @@ def test_inkling2_rel_decode_attention(
     assert (out[num_tokens:] == 0).all()
 
 
-@requires_sm90
+@requires_sm80
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("num_splits", [1, 9])
 @torch.inference_mode()
@@ -524,3 +530,315 @@ def test_gate_sink(num_tokens):
     expected = output.view(num_tokens, -1) * torch.sigmoid(gate.float()) * scale
     assert actual.dtype == torch.bfloat16
     torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
+
+
+def _make_prefill_case(
+    seqs, *, page_size=64, window=0, pad=0, strided=False, seed=17, packed_kv=False
+):
+    torch.manual_seed(seed)
+    heads, kv_heads, dim = 6, 2, HEAD_DIM
+    actual = sum(ql for ql, _ in seqs)
+    total = actual + pad
+    seqlens = [sl for _, sl in seqs]
+    nbs = [(s + page_size - 1) // page_size for s in seqlens]
+    max_blk = max(nbs)
+    q = torch.randn(total, heads, dim, device="cuda", dtype=torch.bfloat16) * 0.2
+    if packed_kv:
+        kv = (
+            torch.randn(
+                sum(nbs) + 2,
+                kv_heads,
+                page_size,
+                2 * dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            * 0.2
+        )
+        kc, vc = kv.transpose(1, 2).split(dim, dim=-1)
+    else:
+        kv = None
+        kc = (
+            torch.randn(
+                sum(nbs) + 2,
+                page_size,
+                kv_heads,
+                dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            * 0.2
+        )
+        vc = torch.randn_like(kc) * 0.2
+    g_extra, s_extra = (16, 4) if strided else (0, 0)
+    gate = torch.randn(
+        total, heads * dim + g_extra, device="cuda", dtype=torch.bfloat16
+    )[:, : heads * dim]
+    sinks = torch.randn(total, heads + s_extra, device="cuda", dtype=torch.bfloat16)[
+        :, :heads
+    ]
+    raw_bias = (
+        torch.randn(actual, heads, REL_EXTENT, device="cuda", dtype=torch.bfloat16)
+        * 0.1
+    )
+    rel = shear_rel_logits(raw_bias, seqs, 128, window > 0)
+    bt = torch.zeros(len(seqs), max_blk, device="cuda", dtype=torch.int32)
+    nxt, cu = 0, [0]
+    for r, ((ql, _), nb) in enumerate(zip(seqs, nbs)):
+        bt[r, :nb] = torch.arange(nxt, nxt + nb, device="cuda", dtype=torch.int32)
+        nxt += nb
+        cu.append(cu[-1] + ql)
+    return dict(
+        q=q,
+        kc=kc,
+        vc=vc,
+        kv=kv,
+        gate=gate,
+        sinks=sinks,
+        raw_bias=raw_bias,
+        rel=rel,
+        bt=bt,
+        seqlens=torch.tensor(seqlens, device="cuda", dtype=torch.int32),
+        cu=torch.tensor(cu, device="cuda", dtype=torch.int32),
+        actual=actual,
+        total=total,
+        max_q=max(ql for ql, _ in seqs),
+    )
+
+
+def _gated_ref(q, kc, vc, raw_bias, seqs, bt, gate, sinks, window=0):
+    ref_o, ref_lse = _ref_attention(
+        q,
+        kc,
+        vc,
+        raw_bias,
+        seqs,
+        bt,
+        HEAD_DIM**-0.5,
+        window - 1 if window > 0 else None,
+    )
+    return (
+        ref_o.reshape(q.shape[0], -1)
+        * torch.sigmoid(gate.float())
+        * torch.sigmoid(ref_lse - sinks.float()).repeat_interleave(HEAD_DIM, dim=-1)
+    ).to(torch.bfloat16)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
+def test_plan_triton_prefill_splits(monkeypatch):
+    import vllm.envs as envs
+    from vllm.models.inkling2.nvidia.ops.attention import plan_triton_prefill_splits
+    from vllm.models.inkling2.nvidia.ops.attention_sm90 import sm80_launch_config
+
+    monkeypatch.setattr(
+        "vllm.models.inkling2.nvidia.ops.attention.num_compute_units", lambda: 108
+    )
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    assert plan_triton_prefill_splits(True, 128, 128, 65536, 1, 24, 8, 128) == 1
+    assert plan_triton_prefill_splits(False, 128, 128, 1024, 1, 24, 8, 128) == 1
+    assert plan_triton_prefill_splits(False, 128, 0, 65536, 1, 24, 8, 128) == 1
+    assert plan_triton_prefill_splits(False, 512, 512, 65536, 1, 24, 8, 128) == 1
+    assert plan_triton_prefill_splits(False, 128, 128, 65536, 1, 24, 8, 128) in (
+        4,
+        8,
+        16,
+    )
+    for group in (1, 3, 64, 128):
+        assert sm80_launch_config(128, group, 0, 2)[0] >= group
+    g128 = plan_triton_prefill_splits(False, 16, 16, 65536, 1, 128, 1, 128)
+    assert g128 >= 2 and (g128 & (g128 - 1)) == 0
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert plan_triton_prefill_splits(False, 128, 128, 65536, 1, 24, 8, 128) == 1
+
+
+@requires_sm80
+@pytest.mark.parametrize("window", [0, 1024])
+@pytest.mark.parametrize("num_splits", [1, 4, 16])
+@pytest.mark.parametrize("page_size", [16, 64])
+@torch.inference_mode()
+def test_rel_prefill_attention_matches_reference(window, num_splits, page_size):
+    from vllm.models.inkling2.nvidia.ops.attention import rel_prefill_attention
+
+    seqs = [(135, 2235), (37, 37)]
+    c = _make_prefill_case(
+        seqs, page_size=page_size, window=window, pad=11, strided=True
+    )
+    out = torch.full(
+        (c["total"], 6 * HEAD_DIM), 7.0, device="cuda", dtype=torch.bfloat16
+    )
+    rel_prefill_attention(
+        c["q"],
+        c["kc"],
+        c["vc"],
+        c["rel"],
+        c["gate"],
+        c["sinks"],
+        out,
+        block_table=c["bt"],
+        cache_seqlens=c["seqlens"],
+        cu_seqlens_q=c["cu"],
+        max_query_len=c["max_q"],
+        num_actual_tokens=c["actual"],
+        softmax_scale=HEAD_DIM**-0.5,
+        window=window,
+        num_splits=num_splits,
+    )
+    a = c["actual"]
+    ref = _gated_ref(
+        c["q"][:a],
+        c["kc"],
+        c["vc"],
+        c["raw_bias"],
+        seqs,
+        c["bt"],
+        c["gate"][:a],
+        c["sinks"][:a],
+        window,
+    )
+    torch.testing.assert_close(out[:a], ref, atol=1e-2, rtol=1e-2)
+    assert (out[a:] == 0).all()
+
+
+@requires_sm80
+@torch.inference_mode()
+def test_rel_prefill_attention_cudagraph_and_edge_cases():
+    from vllm.models.inkling2.nvidia.ops.attention import rel_prefill_attention
+
+    c = _make_prefill_case([(8, 264)], seed=23)
+    kw = dict(
+        block_table=c["bt"],
+        cache_seqlens=c["seqlens"],
+        cu_seqlens_q=c["cu"],
+        max_query_len=c["max_q"],
+        softmax_scale=HEAD_DIM**-0.5,
+        window=0,
+    )
+    args = (c["q"], c["kc"], c["vc"], c["rel"], c["gate"], c["sinks"])
+    z_out = torch.full((8, 6 * HEAD_DIM), 5.0, device="cuda", dtype=torch.bfloat16)
+    rel_prefill_attention(*args, z_out, num_actual_tokens=0, num_splits=1, **kw)
+    assert (z_out == 0).all()
+    for splits in (1, 4):
+        out_cg, out_eager = torch.empty_like(z_out), torch.empty_like(z_out)
+        rel_prefill_attention(
+            *args, out_cg, num_actual_tokens=8, num_splits=splits, **kw
+        )
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            rel_prefill_attention(
+                *args, out_cg, num_actual_tokens=8, num_splits=splits, **kw
+            )
+        c["q"].normal_(0.0, 0.2)
+        c["kc"].normal_(0.0, 0.2)
+        g.replay()
+        rel_prefill_attention(
+            *args, out_eager, num_actual_tokens=8, num_splits=splits, **kw
+        )
+        torch.testing.assert_close(out_cg, out_eager, atol=0, rtol=0)
+    out_inf = torch.full_like(z_out, 3.0)
+    rel_prefill_attention(
+        c["q"],
+        c["kc"],
+        c["vc"],
+        torch.full_like(c["rel"], float("-inf")),
+        c["gate"],
+        c["sinks"],
+        out_inf,
+        num_actual_tokens=8,
+        num_splits=4,
+        **kw,
+    )
+    assert (out_inf == 0).all()
+
+
+@requires_sm80
+@torch.inference_mode()
+def test_triton_prefill_attention_mixed_decode_and_prefill(tmp_path, dist_init):
+    import json
+
+    import numpy as np
+
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
+    from vllm.models.inkling2.nvidia.attention import (
+        Inkling2Attention,
+        Inkling2AttentionMetadata,
+    )
+
+    seqs = [(1, 100), (40, 300)]
+    c = _make_prefill_case(seqs, pad=5, seed=31, packed_kv=True)
+    text_cfg = dict(
+        torch_dtype="bfloat16",
+        hidden_size=512,
+        num_hidden_layers=1,
+        local_layer_ids=[],
+        sliding_window_size=128,
+        vocab_size=1024,
+        unpadded_vocab_size=1000,
+        num_attention_heads=6,
+        num_key_value_heads=2,
+        head_dim=HEAD_DIM,
+        rel_extent=REL_EXTENT,
+        n_routed_experts=16,
+        num_experts_per_tok=8,
+        intermediate_size=256,
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            dict(
+                architectures=["Inkling2ForConditionalGeneration"],
+                model_type="inkling2",
+                eos_token_id=1,
+                text_config=text_cfg,
+            )
+        )
+    )
+    vllm_cfg = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
+    )
+    cfg = Inkling2ModelConfig(**text_cfg)
+    with set_current_vllm_config(vllm_cfg), torch.device("cuda"):
+        conv_state = InklingConvState(
+            num_kv_heads=2,
+            head_dim=HEAD_DIM,
+            hidden_size=cfg.hidden_size,
+            kernel_size=cfg.sconv_kernel_size,
+            prefix="test_mixed.conv_state",
+        )
+        attn = Inkling2Attention(
+            cfg, is_local=False, conv_state=conv_state, prefix="test_mixed.attn"
+        )
+    md = Inkling2AttentionMetadata(
+        num_actual_tokens=c["actual"],
+        max_query_len=512,
+        query_start_loc=c["cu"],
+        max_seq_len=300,
+        seq_lens=c["seqlens"],
+        block_table=c["bt"],
+        slot_mapping=torch.zeros(c["total"], device="cuda", dtype=torch.int64),
+        num_decode_reqs=1,
+        num_prefill_reqs=1,
+        num_decode_tokens=1,
+        num_prefill_tokens=40,
+        seq_lens_cpu=np.array([100, 300], dtype=np.int32),
+        query_lens_cpu=np.array([1, 40], dtype=np.int64),
+    )
+    out = torch.full(
+        (c["total"], 6 * HEAD_DIM), 9.0, device="cuda", dtype=torch.bfloat16
+    )
+    attn._triton_prefill_attention(
+        md, c["kv"], c["q"][1:], c["rel"][1:], c["gate"][1:], c["sinks"][1:], out[1:], 1
+    )
+    a = c["actual"]
+    ref = _gated_ref(
+        c["q"][1:a],
+        c["kc"],
+        c["vc"],
+        c["raw_bias"][1:],
+        [(40, 300)],
+        c["bt"][1:],
+        c["gate"][1:a],
+        c["sinks"][1:a],
+    )
+    torch.testing.assert_close(out[1:a], ref, atol=1e-2, rtol=1e-2)
+    assert (out[a:] == 0).all()
