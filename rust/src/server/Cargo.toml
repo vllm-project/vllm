@@ -55,6 +55,7 @@ vllm-llm.workspace = true
 vllm-metrics.workspace = true
 vllm-mm-cache.workspace = true
 vllm-proto.workspace = true
+vllm-remote-llm.workspace = true
 vllm-text.workspace = true
 
 [dev-dependencies]
