@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the `docker desktop restart` rails of the liveness guard.
+"""Unit tests for the rails of the liveness guard.
 
 Context (2026-11-26, cycle 182): under host memory pressure `docker version`
 timed out six times while the engine was answering real requests. Each timeout
@@ -15,6 +15,11 @@ mandate are locked here:
   * the pass returns at once instead of blocking on the restart;
   * a deliberately stopped Docker Desktop is still a SKIP.
 
+Context (2026-11-26, Maintenance `docker-desktop-orphan-stacking-po2023`): the
+task runs a pass under `ExecutionTimeLimit = PT10M`; a pass killed there
+survives as a detached orphan. The wall-clock budget of one pass is locked in
+`PassBudgetTests`, on a faked clock.
+
 Every probe and every subprocess is replaced: nothing here touches Docker, the
 network or a GPU.
 
@@ -28,6 +33,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 GUARD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "embedding_liveness_guard.py")
@@ -212,6 +218,205 @@ class RestartBudgetTests(unittest.TestCase):
             self.assertFalse(b.allow("x"))
             self.assertFalse(b.allow("x", cap=2))
             self.assertTrue(b.allow("x", cap=3))
+
+
+class PassBudgetTests(unittest.TestCase):
+    """One pass must end well before the launcher's PT10M.
+
+    The task runs the pass through a hidden `wscript` launcher under
+    `ExecutionTimeLimit = PT10M`. Past that limit the launcher is killed and the
+    Python process survives as a detached orphan, which `IgnoreNew` no longer
+    covers: the next tick starts a second pass on top. The summed timeouts of
+    the "everything is down" path were ~22 minutes (1 315 s).
+
+    Everything runs on a faked clock: each docker CLI call and each HTTP probe
+    costs the time written in `costs`. `age_seconds`, `container_state`,
+    `wait_healthy` and `engine_status` run for real against the fake CLI.
+    """
+
+    # What `docker inspect` answers: Go emits nanosecond precision.
+    STARTED = "2026-11-26T12:00:00.000000000Z"
+    # The fake clock starts one hour after STARTED, i.e. past the boot rail.
+    T0 = datetime(2026, 11, 26, 13, 0, 0, tzinfo=timezone.utc).timestamp()
+
+    def run_timed(self, *, costs, probe, states, version="29.9.3", sidecar_capped=False,
+                  desktop_running=True):
+        """Drive one_pass on a faked clock.
+
+        `probe(tag, restarted)` returns the probe result, `states(name)` the
+        `docker inspect` answer "status|health". Returns (result, elapsed_s, cmds).
+        """
+        clock = {"t": self.T0}
+        cmds = []
+
+        def fake_run(cmd, **kwargs):
+            cmds.append(list(cmd))
+            if cmd[:2] == ["docker", "version"]:
+                clock["t"] += costs["version"]
+                if version is None:
+                    raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+                return subprocess.CompletedProcess(cmd, 0, stdout=version + "\n", stderr="")
+            if cmd[:2] == ["docker", "inspect"]:
+                clock["t"] += costs["inspect"]
+                out = self.STARTED if "StartedAt" in cmd[-1] else states(cmd[2])
+                return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+            if cmd[:2] == ["docker", "restart"]:
+                clock["t"] += costs["restart"]
+                return subprocess.CompletedProcess(cmd, 0, stdout=cmd[2] + "\n", stderr="")
+            if cmd[:3] == ["docker", "desktop", "restart"]:
+                clock["t"] += costs["desktop"]
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError("unexpected command %r" % (cmd,))
+
+        def restarted():
+            return [c[2] for c in cmds if c[:2] == ["docker", "restart"]]
+
+        def fake_probe(url, key, tag):
+            clock["t"] += costs["probe"]
+            return probe(tag, restarted())
+
+        def fake_whisper(deep, key=None):
+            clock["t"] += 30
+            return whisper_ok()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "state.json")
+            if sidecar_capped:
+                with open(state, "w", encoding="utf-8") as fh:
+                    json.dump({guard.SIDECAR_CONTAINER: [self.T0 - 60, self.T0 - 120]}, fh)
+            args = argparse.Namespace(
+                env=os.path.join(tmp, "absent.env"),
+                log=os.path.join(tmp, "log.jsonl"),
+                state=state,
+                dry_run=False,
+                deep_whisper=False,
+                budget=guard.RestartBudget(state),
+            )
+            with mock.patch.object(guard, "read_key", return_value="test-key"), \
+                 mock.patch.object(guard, "probe_embeddings", side_effect=fake_probe), \
+                 mock.patch.object(guard, "probe_whisper", side_effect=fake_whisper), \
+                 mock.patch.object(guard, "docker_desktop_running", return_value=desktop_running), \
+                 mock.patch.object(guard.time, "time", lambda: clock["t"]), \
+                 mock.patch.object(guard.time, "sleep",
+                                   lambda s: clock.__setitem__("t", clock["t"] + s)), \
+                 mock.patch.object(guard.subprocess, "run", side_effect=fake_run):
+                result = guard.one_pass(args)
+        return result, round(clock["t"] - self.T0), cmds
+
+    @staticmethod
+    def restarts(result):
+        return [a for a in result["actions"] if "left in this pass" in a]
+
+    # -- the usual "everything is down" case is left untouched --------------
+    def test_fast_failures_still_walk_the_whole_ladder(self):
+        def probe(tag, restarted):
+            # the fake service comes back once the engine has been restarted
+            return emb_ok(tag) if guard.ENGINE_CONTAINER in restarted else emb_fail(tag, None)
+
+        def states(name):
+            return "running|none" if name == guard.SIDECAR_CONTAINER else "running|healthy"
+
+        result, elapsed, cmds = self.run_timed(
+            costs={"version": 1, "inspect": 1, "restart": 10, "probe": 1},
+            probe=probe, states=states)
+        # Engine first (2026-11-26 22:07Z): it is the likely culprit and the long
+        # step; the relay only follows when it is still dead afterwards.
+        self.assertEqual([c[2] for c in cmds if c[:2] == ["docker", "restart"]],
+                         [guard.ENGINE_CONTAINER, guard.SIDECAR_CONTAINER])
+        self.assertEqual(result["verdict"], "OK")
+        # the engine probe taken before the restart is history, not a failure
+        self.assertTrue(result["checks"][-2]["before_escalation"])
+        self.assertFalse(result["checks"][-2]["ok"])
+        self.assertTrue([c for c in result["checks"] if c.get("path") == "sidecar"][0]["ok_after_escalation"])
+        self.assertEqual(self.restarts(result), [])
+        self.assertFalse(any(c.get("skipped") for c in result["checks"]), result["checks"])
+        self.assertEqual(elapsed, 69)
+
+    # -- the rule: a restart starts only if its worst case fits -------------
+    def test_restart_is_refused_while_budget_remains(self):
+        # Slow host: every probe times out. The engine restart takes 40 s and
+        # fits; 167 s then remain, less than the 230 s a relay restart can cost,
+        # so the relay is left to the next pass.
+        def states(name):
+            return "running|none" if name == guard.SIDECAR_CONTAINER else "running|healthy"
+
+        result, elapsed, cmds = self.run_timed(
+            costs={"version": 45, "inspect": 25, "restart": 40, "probe": 30},
+            probe=lambda tag, restarted: emb_fail(tag, None), states=states)
+        self.assertEqual([c[2] for c in cmds if c[:2] == ["docker", "restart"]],
+                         [guard.ENGINE_CONTAINER])
+        self.assertEqual(self.restarts(result), [
+            "SKIP restart of %s: 167s left in this pass (< 230s) - the next pass decides"
+            % guard.SIDECAR_CONTAINER])
+        # 132 s remain: that covers the whisper check, which is evaluated
+        self.assertFalse(any(c.get("skipped") for c in result["checks"]), result["checks"])
+        self.assertEqual(elapsed, 318)
+        self.assertEqual(result["verdict"], "DEGRADED")
+
+    def test_health_wait_is_clipped_to_the_budget(self):
+        # Engine restart slow and never healthy: the wait stops at the budget,
+        # not 90 s later (552 s). The relay then has nothing left and waits.
+        result, elapsed, cmds = self.run_timed(
+            costs={"version": 45, "inspect": 25, "restart": 170, "probe": 30},
+            probe=lambda tag, restarted: emb_fail(tag, None),
+            states=lambda name: "running|starting")
+        self.assertEqual([c[2] for c in cmds if c[:2] == ["docker", "restart"]],
+                         [guard.ENGINE_CONTAINER])
+        self.assertEqual(self.restarts(result), [
+            "SKIP restart of %s: -22s left in this pass (< 230s) - the next pass decides"
+            % guard.SIDECAR_CONTAINER])
+        self.assertTrue(any("%s restarted (NOT healthy yet)" % guard.ENGINE_CONTAINER in a
+                            for a in result["actions"]), result["actions"])
+        self.assertLessEqual(elapsed, 480)
+        # an unchecked whisper is neither a failure nor healthy
+        skipped = [c for c in result["checks"] if c.get("check") == "whisper"]
+        self.assertEqual(len(skipped), 1)
+        self.assertTrue(skipped[0]["skipped"])
+        self.assertIsNone(skipped[0]["ok"])
+        self.assertEqual(result["verdict"], "DEGRADED")
+        self.assertEqual([f.split(":")[0] for f in result["failures"]], ["embeddings"])
+
+    def test_relay_cap_is_honoured_when_only_the_relay_is_dead(self):
+        # The engine answers directly, so only the relay is restarted - and its
+        # hourly cap still bites (the cap coverage the engine-first order moved
+        # out of the "everything is down" scenario).
+        result, elapsed, cmds = self.run_timed(
+            costs={"version": 1, "inspect": 1, "restart": 1, "probe": 1},
+            probe=lambda tag, restarted: emb_ok(tag) if tag == "engine" else emb_fail(tag, None),
+            states=lambda name: "running|none", sidecar_capped=True)
+        self.assertEqual([c for c in cmds if c[:2] == ["docker", "restart"]], [])
+        self.assertTrue(any("restart cap reached for %s this hour" % guard.SIDECAR_CONTAINER in a
+                            for a in result["actions"]), result["actions"])
+        self.assertEqual(result["verdict"], "DEGRADED")
+
+    def test_engine_mute_path_returns_well_within_the_task_limit(self):
+        result, elapsed, cmds = self.run_timed(
+            costs={"version": 45, "inspect": 25, "restart": 170, "probe": 30, "desktop": 120},
+            version=None, probe=lambda tag, restarted: emb_fail(tag, None),
+            states=lambda name: "running|none")
+        self.assertEqual(result["verdict"], "ENGINE_DOWN")
+        self.assertEqual([c[:2] for c in cmds], [["docker", "version"], ["docker", "desktop"]])
+        self.assertEqual(elapsed, 45 + 30 + 3 + 30 + 120)
+
+    def test_budget_leaves_margin_under_the_task_limit(self):
+        # Worst case, every call at its timeout: a restart started at the last
+        # second that allows it, the health wait clipped to the budget (plus
+        # one inspect and one sleep of overhang), the settle and the closing
+        # probe. The whisper check is skipped by then.
+        worst = guard.PASS_BUDGET_S + guard.INSPECT_TIMEOUT + 3 + 5 + 30
+        self.assertLess(worst, 600)
+        self.assertEqual(guard.RESTART_MIN_BUDGET_S, 2 * guard.INSPECT_TIMEOUT + guard.RESTART_CLI_TIMEOUT)
+
+    # -- the boot rail reads a Go timestamp: lock the template --------------
+    def test_age_reads_the_timestamp_docker_emits(self):
+        # A broken format template makes `docker inspect` fail, `age_seconds`
+        # return None and the boot rail vanish - silently (caught in diff,
+        # 2026-11-26: one missing brace).
+        out = subprocess.CompletedProcess([], 0, stdout=self.STARTED + "\n", stderr="")
+        with mock.patch.object(guard.subprocess, "run", return_value=out) as run:
+            age = guard.age_seconds("x")
+        self.assertGreater(age, guard.BOOT_RAIL)
+        self.assertEqual(run.call_args[0][0][-1], "{{.State.StartedAt}}")
 
 
 if __name__ == "__main__":

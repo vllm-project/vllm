@@ -9,8 +9,9 @@ coût de vérification est déjà payé (critère d'adoption FrogNano : vérific
 ≪ refaire soi-même).
 
 Types de tâches (familles mesurées, banc real_task_bench 40/40 en chaîne
-complète ; le service exécute A→C, la phase B sibling restant un outil de
-mesure hors-ligne — cf. docs/voltron-harness-adoption.md) :
+complète ; le service exécute a → réparation → b (second lecteur mini, si
+VOLTRON_DUO_MODEL) → c, chaque étage re-gaté — cf.
+docs/voltron-harness-adoption.md) :
 
   extract  {data, fields[, verbatim=True]}   → JSON exact, valeurs verbatim
   classify {data, classes}                   → {"classe","ligne_cle"} preuve verbatim
@@ -23,18 +24,35 @@ persistée sur disque) ; GET /v1/jobs/<id> pour suivre. Reprise : au boot, un
 job 'running' dont le thread est mort voit ses tâches restantes RELANCÉES
 (la charge est persistée) ; les jobs pré-reprise deviennent 'orphaned'.
 
+Façade OpenAI (26/11) : GET /v1/models + POST /v1/chat/completions — pour les
+clients qui ne savent qu'appeler un modèle (SDK OpenAI, proxys, présets
+sk-agent). UNE tâche par appel : l'objet JSON de /v1/task dans le contenu du
+dernier message user, le JSON du résultat dans choices[0].message.content.
+Pas de chat libre pour autant — le service n'a jamais livré de texte non gaté :
+un message sans tâche reconnaissable reçoit la carte d'emploi (FACADE_HELP).
+
+Attribution (26/11) : X-Voltron-Caller: <nom> range l'appel sous ce nom dans
+`by_caller` (GET /v1/usage) ; X-Voltron-Probe: 1 exécute HORS compteur
+d'adoption ; le journal d'accès des routes d'exécution porte l'appelant, la
+nature sonde/adoption et le User-Agent. Déclaratif — distingue, n'autorise rien.
+
 Auto-guérison : si l'engine :5028 est muet, `docker start voltron-harness`
 puis attente santé ≤240 s. Une tâche coupée par une indisponibilité TRANSITOIRE
 de l'engine est attendue puis rejouée (≤2 fois ; 1 h d'attente pour un job en
 fond, 2 min pour un appel synchrone) — elle n'est plus livrée en échec.
-Bind 127.0.0.1:5029 — usage local machine, même politique que l'engine
-d'éval (keyless, boucle locale).
+Bind par défaut 127.0.0.1:5029 (usage local machine, même politique que l'engine d'éval :
+keyless en boucle locale). VOLTRON_BIND hors loopback (hub claudish, 28/11) exige
+VOLTRON_INBOUND_KEY : sans clé le démarrage est REFUSÉ, et les appels distants
+portent `Authorization: Bearer <clé>` ou `X-Voltron-Key`. /health reste ouvert.
 
 Clé hub : env ZAI_API_KEY au lancement du serveur (résolue en mémoire par
 start_voltron_service.ps1 depuis ~/.claude.json, jamais écrite sur disque).
-Absent → phase C sautée, la réponse porte stage="a" + note.
+Absent → phase C sautée, la réponse porte stage="a" + note. VOLTRON_DUO_MODEL
+(phase B) exige la même clé : vide (défaut) = chaîne a→c d'avant.
 """
 import concurrent.futures
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -64,14 +82,68 @@ for _stream in (sys.stdout, sys.stderr):
         pass  # flux redirigé sans reconfigure : on garde le comportement d'avant
 
 ENGINE_URL = "http://127.0.0.1:5028"
-ENGINE_MODEL = "voltron-1-mini"
-ENGINE_CONTAINER = "voltron-harness"
+# Modèle et conteneur surchargeables par l'environnement : une bascule de
+# modèle (voltron 1.0 -> 1.1, 27/11) ne touche pas au code.
+ENGINE_MODEL = os.environ.get("VOLTRON_ENGINE_MODEL", "voltron-1-mini")
+ENGINE_CONTAINER = os.environ.get("VOLTRON_ENGINE_CONTAINER", "voltron-harness")
 # CHANGES_REQUESTED ai-01 §7-8 : aucune adresse LAN ni chemin machine versionnés
 # — tout par environnement, le lanceur local fournit les valeurs (exemple
 # documenté dans docs/voltron-harness-adoption.md §1).
 HUB_URL = os.environ.get("VOLTRON_HUB_URL", "")  # chat() ajoute /v1/chat/completions
 HUB_MODEL = os.environ.get("VOLTRON_HUB_MODEL", "swift-1.5-27b")
 PORT = 5029
+# --- exposition reseau (28/11) : le hub claudish ne peut pas joindre le
+# loopback d'une AUTRE machine. Le proprietaire du hub a donc nomme le
+# prerequis : ecoute LAN sur ce siege AVEC garde de cle entrante. La garde
+# passe en premier — un bind non-loopback sans cle refuse le demarrage.
+BIND = os.environ.get("VOLTRON_BIND", "127.0.0.1")
+INBOUND_KEY = os.environ.get("VOLTRON_INBOUND_KEY", "")
+INBOUND_HEADER = "X-Voltron-Key"
+
+
+def _is_loopback(ip):
+    """127.0.0.1/::1 (et la forme mappee ::ffff:127.0.0.1) = le siege lui-meme."""
+    ip = (ip or "").strip()
+    if ip.startswith("::ffff:"):
+        ip = ip[7:]
+    return ip in ("127.0.0.1", "::1") or ip.startswith("127.")
+
+
+def validate_bind(bind, key):
+    """None si l'exposition demandee est sure, message d'erreur sinon.
+
+    Loopback : aucune cle requise (comportement d'avant, service local).
+    Toute autre adresse : cle entrante OBLIGATOIRE — un bind LAN sans garde
+    ouvrirait a tout le reseau un service qui depense des jetons hub.
+    """
+    if _is_loopback(bind) or key:
+        return None
+    return ("VOLTRON_BIND=%r sans VOLTRON_INBOUND_KEY : exposition reseau refusee "
+            "(un service sans cle ne sort pas du loopback)" % bind)
+
+
+def inbound_authorized(client_ip, headers, key=None):
+    """True si la requete peut etre servie.
+
+    - aucune cle configuree : le service ne doit ecouter qu'en loopback
+      (validate_bind le garantit) ;
+    - requete du siege (loopback) : toujours servie — sondes de vigie inchangees ;
+    - sinon : cle exigee, en `Authorization: Bearer` (convention OpenAI, ce que
+      le hub sait deja envoyer) ou en en-tete `X-Voltron-Key`.
+
+    Comparaison a temps constant : une cle ne se devine pas au chronometre.
+    """
+    key = INBOUND_KEY if key is None else key
+    if not key or _is_loopback(client_ip):
+        return True
+    given = headers.get(INBOUND_HEADER) or ""
+    if not given:
+        auth = headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            given = auth[7:].strip()
+    return hmac.compare_digest(given, key)
+
+
 _data_root = os.path.join(os.path.expanduser("~"), ".voltron_harness")
 JOBS_DIR = os.environ.get("VOLTRON_JOBS_DIR") or os.path.join(_data_root, "jobs")
 USAGE_PATH = os.environ.get("VOLTRON_USAGE_PATH") or os.path.join(_data_root, "usage.json")
@@ -81,6 +153,18 @@ USAGE_PATH = os.environ.get("VOLTRON_USAGE_PATH") or os.path.join(_data_root, "u
 MAX_DATA_CHARS = 20000  # garde contexte 32K : data + prompt + réponse
 MAX_DEFS_CHARS = 4000   # class_definitions sérialisées (contexte, pas corpus)
 MAX_BODY_BYTES = 2 * 1024 * 1024  # borne POST (CHANGES_REQUESTED §6)
+# Attribution d'un appel (26/11). `X-Voltron-Caller` est DÉCLARATIF : l'appelant
+# se nomme pour être distingué dans `by_caller` (/v1/usage) et dans le journal
+# d'accès. Mesure fondatrice : deux appels comptés comme adoption le 26/11 à
+# 00:04Z étaient la sonde d'une session sœur sans X-Voltron-Probe — aucune
+# trace ne disait QUI avait appelé.
+CALLER_HEADER = "X-Voltron-Caller"
+CALLER_MAX = 32           # au-delà, les nouveaux noms tombent dans « _others »
+CALLER_MAX_LEN = 40       # longueur de la clé AVANT le condensat de troncature
+_CALLER_KEEP = re.compile(r"[A-Za-z0-9.-]")
+_UA_RE = re.compile(r"[^\x20-\x7e]")
+# Routes d'EXÉCUTION : les seules dont le journal d'accès porte l'appelant
+_EXEC_ROUTES = {"/v1/task", "/v1/jobs", "/v1/chat/completions"}
 JOB_CONCURRENCY = 6     # moteur mesuré N=64 (3 673 t/s) ; 6 laisse la place
                          # aux appels /v1/task directs et borne la charge hub
 MAX_REPAIR_ROUNDS = 2
@@ -105,13 +189,33 @@ ENGINE_WAIT_SYNC_S = 120  # borne d'ATTENTE du rejeu synchrone ; s'ajoute aux
 PREFILLS = {"extract": "{", "numbers": "Rapport : "}
 HUB_KEY = os.environ.get("ZAI_API_KEY")  # figé au démarrage du serveur
 
+# --- phase B : second lecteur, le mini tier de la flotte (frognano-4b, po-2025)
+# par le hub claudish, inséré entre le worker local (a) et le coordinateur 27B
+# (c). Mesuré le 28/11 sur les deux bancs gelés, tâche à tâche : la cascade
+# GÂTÉE a→b atteint le plafond de l'union — socle 93/120 (voltron 87, frog
+# 82), pack réel 32/40 (18, 28) — pour un appel mini par échec de a, et sans
+# coordinateur sur les tâches que b résout. Vide = étage absent (chaîne
+# d'avant). Jamais l'endpoint vLLM direct de po-2025 (:5003) : le mini se
+# consomme par le hub, qui porte l'attribution et garde sa clé de transport.
+DUO_MODEL = os.environ.get("VOLTRON_DUO_MODEL", "")
+DUO_MAX_TOKENS = int(os.environ.get("VOLTRON_DUO_MAX_TOKENS", "400"))
+DUO_TIMEOUT_S = float(os.environ.get("VOLTRON_DUO_TIMEOUT_S", "120"))
+# thinking coupé : mesuré sur le hub — réponse directe (36 jetons), sans trace
+# de raisonnement à extraire ; chat_template_kwargs est un corps de requête.
+DUO_EXTRA_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
+# User-Agent des appels au hub (revue #646) : le « Python-urllib/3.x » par
+# défaut ne dit pas quel étage a appelé — le hub attribue ainsi b et c.
+UA_STAGE_B = "voltron-harness/stage-b"
+UA_STAGE_C = "voltron-harness/stage-c"
+
 _jobs_lock = threading.Lock()
 _jobs = {}  # id -> dict(status, name, total, done, results)
 
 
 # ---------------------------------------------------------------- transport
 
-def chat(url, model, messages, max_tokens=400, timeout=120, api_key=None, prefill=None):
+def chat(url, model, messages, max_tokens=400, timeout=120, api_key=None, prefill=None,
+         extra_body=None, user_agent=None):
     msgs = list(messages)
     if prefill:
         msgs.append({"role": "assistant", "content": prefill})
@@ -123,9 +227,14 @@ def chat(url, model, messages, max_tokens=400, timeout=120, api_key=None, prefil
         # concatène prefill + complétion pour reconstituer le JSON complet.
         payload["continue_final_message"] = True
         payload["add_generation_prompt"] = False
+    if extra_body:
+        # corps propre au lecteur (ex. chat_template_kwargs du mini)
+        payload.update(extra_body)
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    if user_agent:
+        headers["User-Agent"] = user_agent
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions",
                                  data=json.dumps(payload).encode(), headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -133,32 +242,133 @@ def chat(url, model, messages, max_tokens=400, timeout=120, api_key=None, prefil
     return d["choices"][0]["message"]["content"] or ""
 
 
+_ALIVE_TTL_S = 10.0  # un verdict VRAI est réutilisé 10 s : les sondes de
+                     # surveillance ne facturent pas un forward chacune
+_alive_lock = threading.Lock()
+_engine_state = {"status": None, "detail": "", "at": 0.0}
+
+
+def _probe_generation(timeout):
+    """UNE génération d'un jeton : la seule preuve de vie du moteur.
+
+    Mesuré 27/11 21:08Z : `/health` rendait 200 sur un moteur au contexte
+    CUDA déjà perdu ; la première génération a rendu 500 (`EngineDeadError`).
+    Retourne (constat, détail) :
+      - "ok"     : le moteur génère ;
+      - "down"   : rien n'écoute, ou sonde sans réponse sous `timeout`
+                   (surcharge possible) -> start et attente, jamais restart ;
+      - "dead"   : l'API répond mais la sonde rend 5xx ou est coupée ->
+                   `docker restart` est le geste (`start` est un no-op) ;
+      - "config" : 4xx (nom de modèle inconnu) -> restart inutile, le
+                   détail est exposé par /health.
+    """
+    payload = {"model": ENGINE_MODEL, "max_tokens": 1, "temperature": 0.0,
+               "ignore_eos": True,
+               "messages": [{"role": "user", "content": "ok"}]}
+    req = urllib.request.Request(ENGINE_URL + "/v1/chat/completions",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            return "ok", ""
+    except urllib.error.HTTPError as exc:
+        try:
+            body = (exc.read() or b"")[:200].decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        kind = "dead" if 500 <= exc.code < 600 else "config"
+        return kind, f"génération HTTP {exc.code}: {body}"
+    except Exception as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, TimeoutError):
+            return "down", f"génération sans réponse sous {timeout} s: {exc!r}"[:200]
+        return "dead", f"génération coupée: {exc!r}"[:200]
+
+
 def engine_healthy(timeout=2):
+    """Vivacité REELLE : `/health` puis une génération d'un jeton.
+
+    Un verdict VRAI est mémorisé _ALIVE_TTL_S ; un verdict FAUX ne l'est
+    jamais — une décision de soin ou un échec de tâche ne se prennent pas
+    sur un cache. Le dernier constat reste lisible dans _engine_state."""
+    with _alive_lock:
+        if (_engine_state["status"] == "ok"
+                and time.monotonic() - _engine_state["at"] < _ALIVE_TTL_S):
+            return True
+    prev = _engine_state["status"]
+    status, detail = "down", ""
     try:
         with urllib.request.urlopen(ENGINE_URL + "/health", timeout=timeout) as r:
-            return r.status == 200
-    except Exception:
-        return False
+            if r.status == 200:
+                status, detail = _probe_generation(max(timeout, 10))
+            else:
+                detail = f"/health {r.status}"
+    except Exception as exc:
+        detail = repr(exc)[:200]
+    with _alive_lock:
+        _engine_state.update(status=status, detail=detail, at=time.monotonic())
+    if status != "ok" and status != prev:
+        print(f"[engine] vivacité {status}: {detail}", flush=True)
+    return status == "ok"
 
 
 def _docker_start():
-    """`docker start` du conteneur de l'engine, sans attendre. Retourne
-    (tentative, message) : faux seulement si la CLI est absente — plus rien à
-    tenter de ce côté. Une CLI bloquée ou un daemon injoignable (VM WSL en
-    cours de recyclage) n'est PAS une raison de renoncer : la politique de
-    restart du conteneur peut le ramener seule."""
+    """Relance le conteneur de l'engine, sans attendre. Le verbe suit le
+    dernier constat de vivacité (`_engine_state`) :
+      - rien n'écoute -> `docker start` : un conteneur arrêté ou en boot
+        n'est jamais redémarré (un restart tuerait le boot en cours) ;
+      - l'API répond mais la génération de sonde rend 5xx -> `docker restart` :
+        `start` est un no-op sur un conteneur en marche ;
+      - conteneur démarré depuis moins de ENGINE_BOOT_WAIT_S -> rien : le
+        boot n'est pas fini.
+    Retourne (tentative, message) : faux seulement si la CLI est absente —
+    plus rien à tenter de ce côté. Une CLI bloquée ou un daemon injoignable
+    (VM WSL en cours de recyclage) n'est PAS une raison de renoncer : la
+    politique de restart du conteneur peut le ramener seule."""
+    with _alive_lock:
+        dead = _engine_state["status"] == "dead"
+    verb = "start"
+    if dead:
+        try:
+            p = subprocess.run(
+                ["docker", "inspect", "--format",
+                 "{{.State.Running}} {{.State.StartedAt}}", ENGINE_CONTAINER],
+                capture_output=True, timeout=20)
+            fields = (p.stdout or b"").decode("utf-8", errors="replace").split()
+            running = p.returncode == 0 and bool(fields) and fields[0] == "true"
+            age = None
+            if running and len(fields) > 1:
+                try:
+                    started = datetime.strptime(
+                        fields[1][:19], "%Y-%m-%dT%H:%M:%S").replace(
+                        tzinfo=timezone.utc)
+                    age = (datetime.now(timezone.utc) - started).total_seconds()
+                except Exception:
+                    age = None
+            if running and (age is None or age < ENGINE_BOOT_WAIT_S):
+                return True, (f"{ENGINE_CONTAINER} démarré depuis moins de "
+                              f"{ENGINE_BOOT_WAIT_S} s ou date illisible — pas "
+                              f"de restart, boot en cours")
+            if running:
+                verb = "restart"
+        except FileNotFoundError as exc:
+            return False, f"docker inspect échoué: {exc!r}"
+        except Exception as exc:
+            # inspect illisible : on ne redémarre pas à l'aveugle
+            return True, f"docker restart non tenté ({exc!r})"
     try:
-        p = subprocess.run(["docker", "start", ENGINE_CONTAINER],
-                           capture_output=True, timeout=30)
+        p = subprocess.run(["docker", verb, ENGINE_CONTAINER],
+                           capture_output=True,
+                           timeout=120 if verb == "restart" else 30)
         if p.returncode != 0:
             # Un refus (conteneur inconnu, daemon indisponible) n'est pas un
             # succès : le diagnostic accompagne le retry, sans journal à 30 s.
             err = (p.stderr or b"").decode("utf-8", errors="replace").strip()
-            return True, f"docker start returncode={p.returncode}: {err[:400]}"
+            return True, f"docker {verb} returncode={p.returncode}: {err[:400]}"
     except FileNotFoundError as exc:
-        return False, f"docker start échoué: {exc!r}"
+        return False, f"docker {verb} échoué: {exc!r}"
     except Exception as exc:
-        return True, f"docker start sans effet ({exc!r})"
+        return True, f"docker {verb} sans effet ({exc!r})"
     return True, ""
 
 
@@ -173,7 +383,7 @@ def ensure_engine():
         return False, msg
     if _wait_engine(ENGINE_BOOT_WAIT_S):
         return True, ""
-    return False, f"engine {ENGINE_CONTAINER} muet après docker start " \
+    return False, f"engine {ENGINE_CONTAINER} muet après relance docker " \
                   f"({ENGINE_BOOT_WAIT_S} s)" + (f" ; {msg}" if msg else "")
 
 
@@ -354,6 +564,19 @@ def clean_answer(out):
     return out.split("</think>")[-1].strip() if "</think>" in out else out.strip()
 
 
+def duo_ready():
+    return bool(DUO_MODEL and HUB_URL and HUB_KEY)
+
+
+def ask_duo(prompt):
+    """Phase B : prompt SEC (jamais les brouillons de a), réponse nettoyée ;
+    le gate de l'appelant juge. Lève si le hub échoue — l'appelant continue."""
+    return clean_answer(chat(HUB_URL, DUO_MODEL, [{"role": "user", "content": prompt}],
+                            max_tokens=DUO_MAX_TOKENS, timeout=DUO_TIMEOUT_S,
+                            api_key=HUB_KEY, extra_body=DUO_EXTRA_BODY,
+                            user_agent=UA_STAGE_B))
+
+
 def run_classify(t):
     """Classify en DEUX appels préremplis, un champ chacun. Sur un prompt
     combiné, le 1.7B délibère en prose et n'émet jamais le JSON (mesuré 20/11 :
@@ -461,29 +684,54 @@ def run_classify(t):
         return {"ok": True, "stage": "a", "answer": combined, "detail": "",
                 "turns": turns, "dt_s": round(time.time() - t0, 2)}
 
+    # --- phase B : second lecteur mini par le hub, même contrat, re-gaté. Un
+    # seul prompt (le mini ne délibère pas en prose comme le 1.7B) ; les
+    # définitions du consommateur restent APRÈS la taxonomie, comme en a.
+    duo_trace = ""
+    if duo_ready():
+        stage = "b"
+        turns += 1
+        detail_a = detail
+        p_duo = prompt
+        if defs_ctx:
+            p_duo = prompt.replace(f"{classes}. Renvoie", f"{classes}.\n{defs_ctx}Renvoie", 1)
+        try:
+            out = ask_duo(p_duo)
+            ok, detail = gate(out)
+        except Exception as exc:
+            ok, detail = False, f"appel hub échoué: {exc!r}"
+        if ok:
+            return {"ok": True, "stage": stage, "answer": clean_answer(out), "detail": "",
+                    "turns": turns, "dt_s": round(time.time() - t0, 2)}
+        duo_trace = f"; second lecteur {DUO_MODEL} échoué: {detail}"
+        detail = detail_a
+
     # --- phase C : coordinateur hub sur le prompt combiné original, re-gaté.
     # stage/turns ne marquent QUE si l'appel a réellement eu lieu (complément
     # relecture ai-01 : posés avant le test de clé, ils étiquetaient "c" une
     # phase qui n'a pas tourné et gonflaient la métrique appels/tâche).
     coord_note = ""
-    stage = "a"
+    # `stage` reste celui du dernier étage ayant TOURNÉ (b si b a échoué) : ne
+    # le remettre à "a" ici étiquetait "a" un échec de b quand c ne tourne pas.
     if HUB_KEY and HUB_URL:
         stage = "c"
         turns += 1
         try:
             out = clean_answer(chat(HUB_URL, HUB_MODEL,
                                     [{"role": "user", "content": prompt + COORD_NOTE}],
-                                    max_tokens=3000, timeout=300, api_key=HUB_KEY))
+                                    max_tokens=3000, timeout=300, api_key=HUB_KEY,
+                                    user_agent=UA_STAGE_C))
             ok, detail = gate(out)
             return {"ok": ok, "stage": stage, "answer": clean_answer(out),
-                    "detail": detail, "turns": turns,
+                    "detail": detail + duo_trace, "turns": turns,
                     "dt_s": round(time.time() - t0, 2)}
         except Exception as exc:
+            # duo_trace est recollé par le retour commun : pas deux fois
             detail = f"worker 2-étapes échoué ({detail}); coordinateur hub échoué: {exc!r}"
     else:
         coord_note = " (coordinateur indisponible: ZAI_API_KEY ou VOLTRON_HUB_URL absent au démarrage)"
     return {"ok": False, "stage": stage, "answer": combined,
-            "detail": detail + coord_note, "turns": turns,
+            "detail": detail + duo_trace + coord_note, "turns": turns,
             "dt_s": round(time.time() - t0, 2)}
 
 
@@ -530,6 +778,26 @@ def run_task(t):
         ok, detail = gate((pre or "") + out)
         turns += 1
 
+    # --- phase B : second lecteur mini par le hub, même prompt SEC que le
+    # coordinateur, réponse re-gatée comme les autres (jamais préremplie).
+    duo_trace = ""
+    if not ok and duo_ready():
+        stage = "b"
+        turns += 1
+        detail_a = detail
+        out_a = out          # complétion de a (sans le préremplissage)
+        try:
+            out = ask_duo(prompt)
+            ok, detail = gate(out)
+        except Exception as exc:
+            ok, detail = False, f"appel hub échoué: {exc!r}"
+        if not ok:
+            duo_trace = f"; second lecteur {DUO_MODEL} échoué: {detail}"
+            detail = detail_a
+            # le brouillon livré est celui que `detail` décrit (celui de a) ;
+            # l'échec de b reste lisible dans duo_trace
+            out = out_a
+
     # --- phase C : coordinateur hub, prompt SEC (mesuré : les brouillons du 1.7B
     # polluent le 27B), réponse re-gatée comme les autres.
     coord_note = ""
@@ -539,9 +807,11 @@ def run_task(t):
         try:
             out = clean_answer(chat(HUB_URL, HUB_MODEL,
                                     [{"role": "user", "content": prompt + COORD_NOTE}],
-                                    max_tokens=3000, timeout=300, api_key=HUB_KEY))
+                                    max_tokens=3000, timeout=300, api_key=HUB_KEY,
+                                    user_agent=UA_STAGE_C))
             ok, detail = gate(out)
         except Exception as exc:
+            # duo_trace est recollé par le retour commun : pas deux fois
             detail = f"résiduel après worker (phase A échouée: {detail}); coordinateur hub échoué: {exc!r}"
     elif not ok:
         coord_note = " (coordinateur indisponible: ZAI_API_KEY ou VOLTRON_HUB_URL absent au démarrage du serveur)"
@@ -556,7 +826,7 @@ def run_task(t):
         if objs:
             ans = json.dumps(objs[0], ensure_ascii=False)
     return {"ok": ok, "stage": stage, "answer": ans,
-            "detail": detail + coord_note,
+            "detail": detail + duo_trace + coord_note,
             "turns": turns, "dt_s": round(time.time() - t0, 2)}
 
 
@@ -607,6 +877,19 @@ def _run_task_resilient(t, wait_s, job, retries, ctx=""):
         print(f"[engine] moteur revenu {ctx}— rejeu de la tâche", flush=True)
         res = run_task(t)
     return res
+
+
+def _run_sync(t, ctx):
+    """Appel synchrone (/v1/task, façade chat) : le rejeu sur coupure
+    transitoire d'engine, et une exception inattendue devient un résultat
+    d'erreur — même règle qu'en job (_run_tasks.one). Sans cette garde, une
+    tâche malformée (extract avec `data` numérique) fermait la connexion sans
+    réponse."""
+    try:
+        return _run_task_resilient(t, ENGINE_WAIT_SYNC_S, {}, ENGINE_RETRIES_SYNC, ctx=ctx)
+    except Exception as exc:
+        return {"ok": False, "stage": "error", "answer": "", "transient": False,
+                "detail": f"exécution tâche: {exc!r}", "turns": 0, "dt_s": 0.0}
 
 
 def _run_tasks(job_id, idx_tasks, count_usage=True,
@@ -660,7 +943,8 @@ def _run_tasks(job_id, idx_tasks, count_usage=True,
         # écrire ne doit pas changer une tâche réussie en « stage: error ».
         _persist_safe(job_id)
         if count_usage and isinstance(t, dict):
-            _bump_usage(t.get("type", "?"), res.get("ok"), via_job=True)
+            _bump_usage(t.get("type", "?"), res.get("ok"), via_job=True,
+                        stage=res.get("stage"), caller=job.get("caller"))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=JOB_CONCURRENCY) as ex:
         list(ex.map(one, idx_tasks))
@@ -852,7 +1136,8 @@ def _usage():
     survit aux restarts serveur ET engine). Lecture tolérante (affichage)."""
     u, _ = _load_usage()
     if u is None:
-        return {"tasks_total": 0, "ok": 0, "by_type": {}, "jobs_total": 0,
+        return {"tasks_total": 0, "ok": 0, "by_type": {}, "by_stage": {},
+                "by_caller": {}, "jobs_total": 0,
                 "job_tasks": 0, "first": datetime.now(timezone.utc).isoformat(),
                 "last": None}
     return u
@@ -879,14 +1164,57 @@ def _load_usage():
         return None, False
 
 
-def _bump_usage(ttype, ok, job=False, via_job=False):
-    """+1 tâche (ou +1 job si job=True) — écriture atomique tmp+fsync+replace."""
+def _caller_key(raw):
+    """Nom d'appelant → clé de compteur INJECTIVE (revue #618 : l'ancien
+    `sub("")` SUPPRIMAIT les caractères interdits, et fusionnait deux appelants
+    distincts — « po-2028 claudish » et « po-2028:claudish » tombaient dans la
+    même clé, le compteur attribuait à l'un les tâches de l'autre).
+    Tout caractère hors [A-Za-z0-9.-] devient `_xx_` (hex des octets UTF-8) et
+    le `_` lui-même est échappé (`_5f_`) : un nom ne contient jamais de `_`
+    littéral, la relecture est donc sans ambiguïté."""
+    out = []
+    for ch in raw:
+        if _CALLER_KEEP.match(ch):
+            out.append(ch)
+        else:
+            out.append("_" + ch.encode("utf-8").hex() + "_")
+    return "".join(out)
+
+
+def caller_id(headers):
+    """Nom déclaré par l'appelant (`X-Voltron-Caller`), normalisé : minuscules,
+    caractères sûrs conservés, les autres ÉCHAPPÉS (jamais supprimés), clé de
+    ≤ 40 caractères (+ un condensat si le nom dépasse). Absent ou sans aucun
+    caractère lisible → None (compté comme « anonymous »). Un en-tête est une
+    déclaration, pas une authentification : il sert à distinguer, jamais à
+    autoriser."""
+    raw = (headers.get(CALLER_HEADER) if headers is not None else None) or ""
+    raw = raw.strip()
+    if not raw or not any(_CALLER_KEEP.match(ch) for ch in raw):
+        return None
+    key = _caller_key(raw).lower()
+    if len(key) > CALLER_MAX_LEN:
+        # troncature : deux noms longs qui partagent leur début ne doivent pas
+        # fusionner — le condensat porte sur le nom ENTIER
+        key = key[:CALLER_MAX_LEN] + "_" + hashlib.sha256(
+            raw.encode("utf-8")).hexdigest()[:8]
+    return key or None
+
+
+def _bump_usage(ttype, ok, job=False, via_job=False, stage=None, caller=None):
+    """+1 tâche (ou +1 job si job=True) → écriture atomique tmp+fsync+replace.
+    `stage` (voir run_task) tient `by_stage` : {a|b|c: {n, ok}} — l'effet
+    mesurable du duo (28/11). `caller` (voir caller_id) tient `by_caller` :
+    {nom: {n, ok, jobs}} — la répartition de l'adoption par appelant, née le
+    26/11 (les tâches d'avant n'y sont pas : la somme de by_caller peut être
+    < tasks_total)."""
     with _usage_lock:
         u, writable = _load_usage()
         if not writable:
             return None
         if u is None:
-            u = {"tasks_total": 0, "ok": 0, "by_type": {}, "jobs_total": 0,
+            u = {"tasks_total": 0, "ok": 0, "by_type": {}, "by_stage": {},
+                 "by_caller": {}, "jobs_total": 0,
                  "job_tasks": 0, "first": datetime.now(timezone.utc).isoformat(),
                  "last": None}
         if job:
@@ -898,7 +1226,23 @@ def _bump_usage(ttype, ok, job=False, via_job=False):
             bt = u["by_type"].setdefault(str(ttype), {"n": 0, "ok": 0})
             bt["n"] += 1
             bt["ok"] += int(bool(ok))
+            if stage:  # distribution par étage : l'effet mesurable du duo
+                bs = u.setdefault("by_stage", {}).setdefault(str(stage), {"n": 0, "ok": 0})
+                bs["n"] += 1
+                bs["ok"] += int(bool(ok))
             u["ok"] = u.get("ok", 0) + int(bool(ok))
+        bc = u.setdefault("by_caller", {})
+        if not isinstance(bc, dict):
+            bc = u["by_caller"] = {}
+        name = caller or "anonymous"
+        if name not in bc and len(bc) >= CALLER_MAX:
+            name = "_others"  # un nom forgé à chaque appel ne peut pas gonfler le fichier
+        entry = bc.setdefault(name, {"n": 0, "ok": 0, "jobs": 0})
+        if job:
+            entry["jobs"] += 1
+        else:
+            entry["n"] += 1
+            entry["ok"] += int(bool(ok))
         u["last"] = datetime.now(timezone.utc).isoformat()
         # Même refus transitoire que sur les jobs (voir _persist_safe) : un
         # lecteur tient le fichier au moment du remplacement — mesuré 24/11,
@@ -932,17 +1276,27 @@ def _bump_usage(ttype, ok, job=False, via_job=False):
 
 CAPABILITIES = {
     "service": "harnais voltron — une requête, une réponse déjà gatée",
-    "chain": "A worker voltron-1.7B (réparation ≤2 tours, delta signé) → C coordinateur swift-1.5-27b (hub) ; "
+    "chain": "A worker voltron-1.7B (réparation ≤2 tours, delta signé) → B second lecteur "
+             "mini (hub, si VOLTRON_DUO_MODEL) → C coordinateur swift-1.5-27b (hub) ; "
              "chaque sortie re-gatée par le contrat de l'appelant",
     "endpoints": {
         "POST /v1/task": {"type": "extract|classify|numbers|diff", "...": "voir types"},
         "POST /v1/jobs": {"tasks": ["<task>..."], "name": "optionnel"},
         "GET /v1/jobs/<id>": "statut + résultats (persistés, REPRIS au restart serveur — "
                              "les tâches restantes d'un job interrompu sont relancées au boot)",
-        "GET /v1/usage": "compteurs d'usage DURABLES (survivent aux restarts) — l'instrument d'adoption",
+        "GET /v1/usage": "compteurs d'usage DURABLES (survivent aux restarts) — l'instrument "
+                         "d'adoption ; by_type par tâche, by_caller par appelant déclaré",
         "GET /health": "engine + hub + serveur",
+        "POST /v1/chat/completions": "façade OpenAI — UNE tâche par appel : l'objet JSON de /v1/task dans "
+                                     "le dernier message user ; content = JSON du résultat (ou carte "
+                                     "d'emploi) ; stream: SSE",
+        "GET /v1/models": "façade OpenAI — un seul modèle: voltron-harness",
         "GET /openapi.json": "contrat OpenAPI 3.1 du service (montage en tools)",
         "GET /v1/capabilities": "ce document"},
+    "attribution": "en-tête X-Voltron-Caller: <nom> (optionnel, déclaratif) range vos appels sous "
+                   "votre nom dans by_caller (GET /v1/usage) et dans le journal d'accès ; "
+                   "X-Voltron-Probe: 1 exécute la tâche HORS compteur d'adoption — toute sonde, "
+                   "toute vigie doit le poser (un appel sans en-tête est compté comme adoption)",
     "coupure_engine": "une tâche coupée par une indisponibilité transitoire du moteur est "
                        "attendue puis rejouée (1 h max par tâche en job, 2 min en appel "
                        "direct) ; un conteneur du moteur arrêté est relancé par le service ; "
@@ -953,7 +1307,8 @@ CAPABILITIES = {
                               "instruction (la sémantique de l'extraction, ex. « la catégorie "
                               "à la PLUS BASSE accuracy » — mesuré : sans elle, valeurs "
                               "verbatim mais hors-sujet)",
-                    "gate": "JSON exact à ces clés ; valeurs chaînes verbatim de la source"},
+                    "gate": "JSON exact à ces clés ; verbatim=true exige en plus des "
+                            "valeurs chaînes recopiées de la source"},
         "classify": {"champs": "data, classes [str] ; class_definitions {classe: definition} "
                                "OPTIONNEL (désambiguïsation fine — axe consommateur 20/11)",
                      "gate": "classe dans la taxonomie ; ligne_cle verbatim ≥8 chars"},
@@ -964,7 +1319,9 @@ CAPABILITIES = {
                          "rédige le rapport (chaque clé divergente + deux valeurs ; valeurs "
                          ">60 chars exemptées de citation verbatim)"}},
     "refuse": "verdicts/jugements, sorties non gatées, data >20000 chars — cf. docs/voltron-harness-adoption.md",
-    "mesures": "banc real_task_bench : chaîne complète 40/40 ; service A→C documenté dans docs/voltron-harness-adoption.md",
+    "mesures": "banc real_task_bench : chaîne complète 40/40 ; service a→b→c mesuré "
+               "le 28/11 sur 40 tâches réelles : service 40/40, vérité 32/40, 3 appels "
+               "27B évités sur 4, aucune perte (docs/voltron-harness-adoption.md §4bis)",
 }
 
 # Contrat OpenAPI 3.1 du service — le contrat doit être découvrable par un
@@ -1005,10 +1362,11 @@ _RESULT_SCHEMA = {
     "properties": {
         "ok": {"type": "boolean", "description": "Le contrat de l'appelant est tenu."},
         "stage": {"type": "string",
-                  "enum": ["a", "c", "reject", "error", "engine-down", "engine-error"],
-                  "description": "a = worker local seul ; c = coordinateur 27B ; reject = "
-                                 "contrat d'entrée invalide ; error = tâche non exécutable "
-                                 "(job) ; engine-* = moteur indisponible."},
+                  "enum": ["a", "b", "c", "reject", "error", "engine-down", "engine-error"],
+                  "description": "a = worker local seul ; b = second lecteur mini (hub) ; "
+                                 "c = coordinateur 27B ; reject = contrat d'entrée invalide ; "
+                                 "error = tâche non exécutable (job) ; engine-* = moteur "
+                                 "indisponible."},
         "answer": {"type": "string", "description": "Le livrable, déjà gaté (vide si ok=false)."},
         "detail": {"type": "string", "description": "Pourquoi ok=false — actionnable."},
         "turns": {"type": "integer", "description": "Appels modèle effectués."},
@@ -1018,11 +1376,61 @@ _RESULT_SCHEMA = {
                                      "re-POSTer la tâche plus tard."},
     },
 }
+
+# Façade OpenAI : la réponse chat est de forme OpenAI, son `content` reste le
+# JSON du résultat du service (ou la carte d'emploi).
+_CHAT_RESPONSE_SCHEMA = {
+    "type": "object",
+    "required": ["id", "object", "created", "model", "choices", "usage"],
+    "properties": {
+        "object": {"const": "chat.completion"},
+        "model": {"type": "string"},
+        "choices": {"type": "array", "minItems": 1, "maxItems": 1, "items": {
+            "type": "object",
+            "required": ["index", "message", "finish_reason"],
+            "properties": {
+                "index": {"const": 0},
+                "message": {"type": "object", "required": ["role", "content"],
+                            "properties": {"role": {"const": "assistant"},
+                                           "content": {"type": "string"}}},
+                "finish_reason": {"const": "stop"},
+            }}},
+        "usage": {"type": "object", "description": "Des zéros : le service ne compte pas en tokens."},
+        "x_voltron": {"type": "object", "required": ["kind"],
+                      "properties": {
+                          "kind": {"type": "string",
+                                   "enum": ["task", "batch", "invalid", "help"],
+                                   "description": "task = un résultat ; help = carte d'emploi "
+                                                  "(message sans tâche) ; batch = un tableau "
+                                                  "reçu (→ /v1/jobs) ; invalid = JSON cassé."},
+                          "ignored_params": {"type": "array", "items": {"type": "string"}},
+                      }},
+    },
+}
+_ERROR_SCHEMA = {
+    "type": "object", "required": ["error"],
+    "properties": {"error": {"type": "object", "required": ["message", "type"],
+                             "properties": {"message": {"type": "string"},
+                                            "type": {"type": "string"}}}},
+}
+# En-têtes d'attribution, communs aux trois routes d'exécution.
+_ATTR_HEADERS = [
+    {"name": "X-Voltron-Caller", "in": "header", "required": False,
+     "schema": {"type": "string", "maxLength": 40, "pattern": "^[A-Za-z0-9._-]+$"},
+     "description": "Nom de l'appelant (lane, agent, lot) — rangé dans `by_caller` de "
+                    "/v1/usage et dans le journal d'accès. Déclaratif : il distingue, "
+                    "il n'autorise rien."},
+    {"name": "X-Voltron-Probe", "in": "header", "required": False,
+     "schema": {"type": "string", "enum": ["1"]},
+     "description": "`1` = sonde de vigie : la tâche s'exécute mais n'entre pas dans le "
+                    "compteur d'adoption. Toute sonde doit le poser."},
+]
+
 OPENAPI = {
     "openapi": "3.1.0",
     "info": {
         "title": "harnais voltron",
-        "version": "2026-11-24",
+        "version": "2026-11-26",
         "description": "Une requête HTTP → une réponse déjà fiabilisée. Un petit modèle "
                        "local exécute la tâche, la répare (≤2 tours) et, si le vérificateur "
                        "mécanique refuse encore, un coordinateur 27B la reprend. La réponse "
@@ -1032,11 +1440,12 @@ OPENAPI = {
     },
     "paths": {
         "/v1/task": {"post": {
+            "parameters": _ATTR_HEADERS,
             "summary": "Tâche gatée en un appel : extraire des champs, classer un texte "
                        "avec preuve citée, rédiger un rapport de nombres fidèle, ou comparer "
                        "deux configs JSON",
             "description": "0,3 à 30 s. `stage` dit qui a fini la tâche (a : modèle local ; "
-                           "c : coordinateur 27B).",
+                           "b : second lecteur mini ; c : coordinateur 27B).",
             "requestBody": {"required": True,
                             "content": {"application/json": {"schema": _TASK_SCHEMA}}},
             "responses": {"200": {"description": "Toujours 200 — lire `ok`.",
@@ -1044,6 +1453,7 @@ OPENAPI = {
                                       "schema": _RESULT_SCHEMA}}}},
         }},
         "/v1/jobs": {"post": {
+            "parameters": _ATTR_HEADERS,
             "summary": "Lancer une liste de tâches en background et relire le résultat plus tard",
             "description": "Exécution en fond (concurrence 6), chaque résultat persisté au "
                            "fil de l'eau — survive au redémarrage du service et aux coupures "
@@ -1073,7 +1483,10 @@ OPENAPI = {
         }},
         "/v1/usage": {"get": {
             "summary": "Compteurs d'usage durables du service",
-            "responses": {"200": {"description": "Totaux par type de tâche."}},
+            "responses": {"200": {"description": "Totaux par type de tâche (`by_type`) et par "
+                                             "appelant déclaré (`by_caller` : {nom: {n, ok, jobs}}, "
+                                             "noms absents avant le 26/11 — sa somme peut être "
+                                             "inférieure à tasks_total)."}},
         }},
         "/health": {"get": {
             "summary": "Santé du serveur et de son moteur local",
@@ -1083,25 +1496,296 @@ OPENAPI = {
             "summary": "Le contrat du service en prose : types de tâches, gates, refus",
             "responses": {"200": {"description": "Le document de capacités."}},
         }},
+        "/v1/chat/completions": {"post": {
+            "parameters": _ATTR_HEADERS,
+            "summary": "Façade OpenAI : UNE tâche par appel chat-completions (SDK, proxy, préset)",
+            "description": "Le contenu du dernier message `user` porte l'objet JSON de `/v1/task` "
+                           "(seul, en bloc ```json, ou imbriqué dans du texte). "
+                           "`choices[0].message.content` est le JSON du résultat — ou la carte "
+                           "d'emploi si rien n'est reconnaissable (`x_voltron.kind`). Messages "
+                           "system, historique et paramètres d'échantillonnage sont ignorés "
+                           "(listés dans `x_voltron.ignored_params`) : le contrat de l'appelant "
+                           "décide, pas le tirage. Pas de chat libre, pas d'outils, pas d'image. "
+                           "`stream: true` : SSE (rôle, contenu, fin, `[DONE]`).",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["messages"],
+                "properties": {
+                    "model": {"type": "string", "description": "Ignoré — un seul modèle existe."},
+                    "messages": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+                    "stream": {"type": "boolean", "default": False},
+                }}}}},
+            "responses": {
+                "200": {"description": "Toujours 200 — lire `ok` dans le contenu.",
+                        "content": {"application/json": {"schema": _CHAT_RESPONSE_SCHEMA},
+                                    "text/event-stream": {"schema": {"type": "string"}}}},
+                "400": {"description": "`messages` absent ou sans message `user`.",
+                        "content": {"application/json": {"schema": _ERROR_SCHEMA}}},
+            },
+        }},
+        "/v1/models": {"get": {
+            "summary": "Façade OpenAI : le modèle servi — `voltron-harness` (le harnais, pas le 1.7B nu)",
+            "responses": {"200": {"description": "Un seul modèle : voltron-harness."}},
+        }},
     },
 }
 
 
+# ------------------------------------------------------- façade OpenAI chat
+# Un harnais de tâches n'est pas un modèle de chat — mais tous les clients
+# savent déjà appeler /v1/chat/completions (SDK OpenAI, proxys, présets
+# sk-agent). La façade fait tenir UNE tâche dans un appel chat : l'objet JSON
+# de POST /v1/task se lit dans le contenu du dernier message user ;
+# `choices[0].message.content` est le JSON du résultat. Pas de chat libre pour
+# autant — le service n'a jamais livré de texte non gaté : un message sans
+# tâche reconnaissable reçoit la carte d'emploi.
+FACADE_MODEL = "voltron-harness"
+FACADE_STARTED = int(time.time())
+# Clés de la requête chat que la façade lit ; toute autre est IGNORÉE et
+# signalée dans x_voltron.ignored_params (tools, temperature… : le contrat de
+# l'appelant décide, pas le tirage).
+_CHAT_KEYS_READ = {"model", "messages", "stream"}
+_FENCE_RE = re.compile(r"```[a-zA-Z]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.S)
+FACADE_HELP = {
+    "service": "harnais voltron — ce service exécute des tâches déjà vérifiées, "
+               "il ne fait pas de conversation",
+    "howto": "envoyer UNE tâche par appel : l'objet JSON ci-dessous (ou son bloc "
+             "```json) comme contenu du dernier message user",
+    "example": {"type": "extract", "data": "Rapport : temp 42, score 97",
+                "fields": ["temp", "score"], "verbatim": False},
+    "types": {"extract": "data + fields → JSON exact, valeurs recopiées",
+              "classify": "data + classes → classe + ligne prouvée (recopiée)",
+              "numbers": "data + report_prompt + numbers → rapport sans nombre inventé",
+              "diff": "a + b (JSON) → rapport des écarts"},
+    "result": "choices[0].message.content = JSON {ok, stage, answer, detail, turns, dt_s} ; "
+              "consommer answer quand ok=true, lire detail sinon",
+    "more": "GET /v1/capabilities (contrats, gates, refus) · plusieurs tâches ou tâche "
+            "longue : POST /v1/jobs",
+}
+
+
+def _first_json_value(text, opener):
+    """Premier objet (`{`) ou tableau (`[`) JSON complet balayé dans du texte.
+    La fin de la valeur vient du parseur (raw_decode), jamais de la dernière
+    accolade : une phrase qui SUIT l'objet et contient une `}` — ou un second
+    objet — ne casse plus la lecture (revue #617). None si rien ne se parse."""
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != opener:
+            continue
+        try:
+            obj, _ = dec.raw_decode(text, i)
+        except ValueError:
+            continue
+        return obj
+    return None
+
+
+def task_from_text(text):
+    """Contenu du dernier message user → (nature, tâche). 'task' : l'objet JSON
+    de POST /v1/task, seul, en bloc ```json, ou imbriqué dans du texte (premier
+    objet que le parseur referme) ; 'batch' : un tableau JSON — plusieurs tâches,
+    un job ; 'invalid' : tâche annoncée mais JSON cassé, `tâche` porte l'erreur ;
+    'help' : rien de reconnaissable."""
+    text = (text or "").strip()
+    if text.startswith(("{", "[")):
+        try:
+            obj = json.loads(text)
+        except Exception as exc:
+            return ("invalid", f"JSON invalide ({exc})") if text.startswith("{") \
+                else ("help", None)
+        if isinstance(obj, dict):
+            return "task", obj
+        return ("batch", None) if isinstance(obj, list) else ("help", None)
+    fenced = [m.group(1).strip() for m in _FENCE_RE.finditer(text)]
+    for cand in fenced:
+        try:
+            obj = json.loads(cand)
+        except Exception as exc:
+            if cand.startswith("{"):
+                return "invalid", f"JSON invalide ({exc})"
+            continue
+        if isinstance(obj, dict):
+            return "task", obj
+        if isinstance(obj, list):
+            return "batch", None
+    obj = _first_json_value(text, "{")
+    if isinstance(obj, dict):
+        return "task", obj
+    if "{" in text and "}" in text:
+        # rien ne se referme : rendre l'erreur du premier objet, pas le silence
+        try:
+            json.loads(text[text.index("{"):text.rindex("}") + 1])
+        except Exception as exc:
+            return "invalid", f"JSON invalide ({exc})"
+    return "help", None
+
+
+def last_user_text(messages):
+    """Texte du dernier message user — une chaîne, ou la jointure des parties
+    `{type: text}` (une image n'est pas une entrée du harnais). None sans
+    message user."""
+    for m in reversed(messages):
+        if not (isinstance(m, dict) and m.get("role") == "user"):
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            return "\n".join(str(p.get("text") or "") for p in c
+                             if isinstance(p, dict) and p.get("type") == "text")
+        return ""
+    return None
+
+
+def facade_model():
+    return {"id": FACADE_MODEL, "object": "model", "created": FACADE_STARTED,
+            "owned_by": "voltron-harness"}
+
+
+def _reject(detail):
+    return {"ok": False, "stage": "reject", "answer": "", "detail": detail,
+            "turns": 0, "dt_s": 0.0}
+
+
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 sur la ligne de statut (revue #617 : la façade répondait
+    # « HTTP/1.0 ») — et la connexion est FERMÉE après chaque réponse : le flux
+    # SSE n'a pas de Content-Length (il est délimité par la fermeture) et aucune
+    # connexion ne reste ouverte côté serveur.
+    protocol_version = "HTTP/1.1"
+
+    def _close_after(self):
+        self.send_header("Connection", "close")
+        self.close_connection = True
+
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._close_after()
         self.end_headers()
         self.wfile.write(body)
+
+    def _denied(self):
+        """401 si la cle entrante manque ou differe (corps non lu, ferme)."""
+        if inbound_authorized(self.client_address[0], self.headers):
+            return False
+        self.close_connection = True
+        self._send(401, {"error": {
+            "message": "cle entrante requise : Authorization: Bearer <cle> ou "
+                       "en-tete X-Voltron-Key (empreinte a demander au siege)",
+            "type": "invalid_request_error", "param": None, "code": "unauthorized"}})
+        return True
+
+    def _send_openai_error(self, status, message, param=None, err_code=None):
+        """Erreur au format OpenAI : un SDK affiche error.message."""
+        self._send(status, {"error": {"message": message, "type": "invalid_request_error",
+                                      "param": param, "code": err_code}})
+
+    def _sse(self, event):
+        self.wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode())
+
+    def _chat_completions(self, body):
+        """Façade OpenAI : UNE tâche par appel chat (voir FACADE_HELP)."""
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            self._send_openai_error(400, "'messages' = liste non vide de messages requise",
+                                    "messages")
+            return
+        text = last_user_text(messages)
+        if text is None:
+            self._send_openai_error(
+                400, "aucun message role=user : la tâche se lit dans le dernier message user",
+                "messages")
+            return
+        model = body["model"] if isinstance(body.get("model"), str) and body["model"] \
+            else FACADE_MODEL
+        if model != FACADE_MODEL:
+            # même refus que GET /v1/models/<id> : un id inconnu n'est jamais
+            # servi en silence (la réponse l'aurait renvoyé comme servi)
+            self._send_openai_error(404, f"le service ne sert qu'un modèle: {FACADE_MODEL}",
+                                    "model", err_code="model_not_found")
+            return
+        cid, created = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
+        stream = bool(body.get("stream"))
+        head = {"id": cid, "created": created, "model": model}
+        if stream:
+            # en-têtes + premier morceau AVANT la tâche : un flux ouvert n'a pas
+            # l'air d'un appel mort pendant un long préfill
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self._close_after()
+            self.end_headers()  # pas de Content-Length : corps délimité par la fermeture
+            self._sse({**head, "object": "chat.completion.chunk",
+                       "choices": [{"index": 0, "logprobs": None, "finish_reason": None,
+                                    "delta": {"role": "assistant", "content": ""}}]})
+
+        kind, task = task_from_text(text)
+        if kind == "task":
+            probe = self.headers.get("X-Voltron-Probe") == "1"
+            res = _run_sync(task, "appel /v1/chat/completions: ")
+            if not probe:  # trafic de test du siège : hors compteur d'adoption
+                _bump_usage(task.get("type", "?"), res.get("ok"), stage=res.get("stage"),
+                            caller=caller_id(self.headers))
+            content = res
+        elif kind == "batch":
+            content = _reject("la façade exécute UNE tâche par appel ; un lot se confie à "
+                              "POST /v1/jobs {\"tasks\": [...]} (exécution en fond)")
+        elif kind == "invalid":
+            content = _reject(f"tâche illisible: {task}")
+        else:
+            content = FACADE_HELP
+        out = json.dumps(content, ensure_ascii=False)
+        usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        extra = {"kind": kind,
+                 "ignored_params": sorted(k for k in body if k not in _CHAT_KEYS_READ)}
+        if not stream:
+            self._send(200, {**head, "object": "chat.completion", "usage": usage,
+                             "x_voltron": extra,
+                             "choices": [{"index": 0, "logprobs": None, "finish_reason": "stop",
+                                          "message": {"role": "assistant", "content": out}}]})
+            return
+        self._sse({**head, "object": "chat.completion.chunk",
+                   "choices": [{"index": 0, "logprobs": None, "finish_reason": None,
+                                "delta": {"content": out}}]})
+        self._sse({**head, "object": "chat.completion.chunk", "usage": usage,
+                   "x_voltron": extra,
+                   "choices": [{"index": 0, "logprobs": None, "finish_reason": "stop",
+                                "delta": {}}]})
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def log_request(self, code="-", size="-"):
+        # Journal d'accès ATTRIBUÉ sur les routes d'exécution : appelant déclaré,
+        # sonde ou adoption, User-Agent. Un appel sans X-Voltron-Probe est compté
+        # comme adoption — cette ligne est la seule trace qui dise QUI a appelé
+        # (26/11 00:04Z : deux appels comptés, attribués à la sonde d'une session
+        # sœur par recoupement de dashboards, faute de mieux).
+        line = f'"{self.command} {self.path} {self.request_version}" {code} {size}'
+        if self.path.split("?", 1)[0] in _EXEC_ROUTES:
+            ua = _UA_RE.sub(" ", self.headers.get("User-Agent") or "-").strip()
+            probe = self.headers.get("X-Voltron-Probe") == "1"
+            line += (f" caller={caller_id(self.headers) or '-'}"
+                     f" kind={'probe' if probe else 'adoption'} ua={ua[:60]!r}")
+        self.log_message("%s", line)
 
     def log_message(self, fmt, *args):
         print(f"[{datetime.now(timezone.utc).strftime('%H:%M:%SZ')}] {fmt % args}", flush=True)
 
     def do_GET(self):
+        # /health reste ouvert : c'est la sonde de vivacite (hub,
+        # surveillance). Toute autre route exige la cle entrante
+        # quand le service ecoute hors loopback.
+        if self.path != "/health" and self._denied():
+            return
         if self.path == "/health":
-            self._send(200, {"server": "up", "engine": engine_healthy(),
+            alive = engine_healthy()
+            with _alive_lock:
+                engine_detail = _engine_state["detail"]
+            self._send(200, {"server": "up", "engine": alive,
+                             "engine_detail": engine_detail,
                              "hub_key": bool(HUB_KEY), "jobs": len(_jobs),
                              "engine_url": ENGINE_URL})
         elif self.path in ("/", "/v1/capabilities"):
@@ -1110,6 +1794,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, CAPABILITIES)
         elif self.path == "/openapi.json":
             self._send(200, OPENAPI)
+        elif self.path == "/v1/models":
+            self._send(200, {"object": "list", "data": [facade_model()]})
+        elif self.path == f"/v1/models/{FACADE_MODEL}":
+            self._send(200, facade_model())
+        elif self.path.startswith("/v1/models/"):
+            self._send_openai_error(404, f"le service ne sert qu'un modèle: {FACADE_MODEL}",
+                                    "model", err_code="model_not_found")
         elif self.path == "/v1/usage":
             with _usage_lock:
                 self._send(200, _usage())
@@ -1143,6 +1834,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "route inconnue"})
 
     def do_POST(self):
+        if self._denied():  # avant le corps : rien n'est lu, la
+            return           # connexion se ferme sur le 401
         length = int(self.headers.get("Content-Length", 0))
         if length < 0:  # re-review 22/11 : read(-1) lit jusqu'à l'EOF
             self._send(400, {"error": "Content-Length négatif"})
@@ -1155,27 +1848,34 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send(400, {"error": f"JSON invalide: {exc}"})
             return
-        if self.path == "/v1/task":
+        if not isinstance(body, dict):
+            # même réponse qu'une charge de job malformée — avant, un corps non
+            # objet fermait la connexion sans réponse
+            self._send(400, {"error": "objet JSON attendu (la tâche)"})
+        elif self.path == "/v1/task":
             probe = self.headers.get("X-Voltron-Probe") == "1"
+            who = caller_id(self.headers)
             # coupure transitoire d'engine : UNE attente courte + rejeu
-            res = _run_task_resilient(body, ENGINE_WAIT_SYNC_S, {},
-                                      ENGINE_RETRIES_SYNC, ctx="appel /v1/task: ")
+            res = _run_sync(body, "appel /v1/task: ")
             if not probe:  # trafic de test du siège : hors compteur d'adoption
-                _bump_usage(body.get("type", "?"), res.get("ok"))
+                _bump_usage(body.get("type", "?"), res.get("ok"), stage=res.get("stage"), caller=who)
             self._send(200, res)
+        elif self.path == "/v1/chat/completions":
+            self._chat_completions(body)
         elif self.path == "/v1/jobs":
             tasks = body.get("tasks")
             if not isinstance(tasks, list) or not tasks:
                 self._send(400, {"error": "'tasks' = liste non vide requis"})
                 return
             probe = self.headers.get("X-Voltron-Probe") == "1"
+            who = caller_id(self.headers)
             if not probe:
-                _bump_usage(None, None, job=True)
+                _bump_usage(None, None, job=True, caller=who)
             jid = f"job-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
             with _jobs_lock:
                 _jobs[jid] = {"status": "running", "name": body.get("name", ""),
                               "total": len(tasks), "done": 0, "results": [],
-                              "tasks": tasks, "probe": probe,
+                              "tasks": tasks, "probe": probe, "caller": who,
                               "created": datetime.now(timezone.utc).isoformat()}
             # la charge est sur disque AVANT le premier tour — un kill immédiat
             # reste reprisable (reprise au boot, 21/11). Un refus d'écriture ne
@@ -1195,18 +1895,34 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Allow", "GET, POST, OPTIONS")
         self.send_header("Content-Length", "0")
+        self._close_after()
         self.end_headers()
 
 
 def main():
-    print(f"harnais serveur sur 127.0.0.1:{PORT} — engine {ENGINE_URL}, "
+    err = validate_bind(BIND, INBOUND_KEY)
+    if err:  # la garde d'abord : jamais d'ecoute nue
+        print("REFUS DE DEMARRAGE : " + err, flush=True)
+        raise SystemExit(1)
+    # Boucle interdite : le hub route « voltron-harness » vers CE service —
+    # lui demander ce modèle se renverrait la tâche à soi-même (revue #646).
+    for _role, _name in (("VOLTRON_DUO_MODEL", DUO_MODEL),
+                         ("VOLTRON_HUB_MODEL", HUB_MODEL)):
+        if _name and _name == FACADE_MODEL:
+            print(f"REFUS de démarrer: {_role}={_name} est le modèle de CE "
+                  f"service — le hub le routerait vers lui (boucle)", flush=True)
+            raise SystemExit(2)
+    _fp = hashlib.sha256(INBOUND_KEY.encode()).hexdigest()[:12] if INBOUND_KEY else "-"
+    print(f"harnais serveur sur {BIND}:{PORT} — engine {ENGINE_URL}, "
           f"hub {HUB_URL or '(VOLTRON_HUB_URL absent)'} "
-          f"({'clé OK' if HUB_KEY else 'SANS clé → phase C désactivée'})",
+          f"({'clé OK' if HUB_KEY else 'SANS clé → phase C désactivée'}), "
+          f"second lecteur {DUO_MODEL or '(VOLTRON_DUO_MODEL vide)'}, "
+          f"clé entrante {('empreinte ' + _fp) if INBOUND_KEY else 'aucune (loopback)'}",
           flush=True)
     # BIND AVANT REPRISE (complément relecture ai-01) : le bind qui échoue
     # garantit l'instance unique — un second lancement meurt ici au lieu de
     # relancer les jobs 'running' du disque en double exécution.
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    srv = ThreadingHTTPServer((BIND, PORT), Handler)
     _recover_orphans()  # instance unique acquise : reprendre, puis servir
     srv.serve_forever()
 

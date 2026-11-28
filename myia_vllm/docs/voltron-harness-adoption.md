@@ -2,8 +2,9 @@
 
 **Le produit** : une requête HTTP → une réponse **déjà fiabilisée**. La chaîne
 worker (voltron-1.7B, po-2028, moteur local) + réparation dirigée (≤2 tours,
-delta signé du gate — jamais la réponse) + coordinateur (swift-1.5-27b via hub
-claudish, prompt sec) tourne **dans le service** ; chaque sortie est re-gatée
+delta signé du gate — jamais la réponse) + second lecteur mini (frognano-4b de
+la flotte, via hub claudish — étage `b`, 28/11) + coordinateur (swift-1.5-27b
+via hub claudish, prompt sec) tourne **dans le service** ; chaque sortie est re-gatée
 par le **contrat que l'appelant fournit**. L'appelant lit `ok`/`detail` — le
 coût de vérification est déjà payé (critère d'adoption FrogNano : coût de
 vérification ≪ coût de refaire soi-même).
@@ -19,17 +20,18 @@ et le **gain de temps** (le service gère réparation + escalade tout seul).
 
 | | |
 | --- | --- |
-| URL | `http://127.0.0.1:5029` (po-2028, bind local machine) |
+| URL | `http://127.0.0.1:5029` par défaut (po-2028, bind local). `VOLTRON_BIND` non-loopback = écoute LAN **avec clé entrante obligatoire** (§4ter) |
 | Moteur | `voltron-harness` (docker, `--restart unless-stopped`, config fp8 validée : KV 159K tok, ~7,1/8 Gio VRAM ; **tier RAM retiré 24/11** — 4 Gio de shm pour 0 octet relu sur ~24 h, conteneur ~7 Gio → ~3 Gio) |
-| Endpoints | `GET /health` · `GET /v1/capabilities` · `GET /openapi.json` (24/11 — découverte OpenAPI 3.1, sans `servers` : le chargeur d'outils ne montait pas le service, 404 mesurés 23/11) · `POST /v1/task` · `POST /v1/jobs` + `GET /v1/jobs/<id>` (reprise au restart serveur, 21/11) · `GET /v1/usage` (compteurs durables — l'instrument d'adoption) · `OPTIONS` sur chaque route (204 + `Allow`, **aucun en-tête CORS** : service sans clé qui dépense des tokens hub, une page web ne doit pas pouvoir l'appeler) |
+| Endpoints | `GET /health` · `GET /v1/capabilities` · `GET /openapi.json` (24/11 — découverte OpenAPI 3.1, sans `servers` : le chargeur d'outils ne montait pas le service, 404 mesurés 23/11) · `POST /v1/task` · `POST /v1/jobs` + `GET /v1/jobs/<id>` (reprise au restart serveur, 21/11) · `GET /v1/usage` (compteurs durables — l'instrument d'adoption) · **façade OpenAI 26/11** : `GET /v1/models` + `POST /v1/chat/completions` (JSON et SSE — §6c) · `OPTIONS` sur chaque route (204 + `Allow`, **aucun en-tête CORS** : service sans clé qui dépense des tokens hub, une page web ne doit pas pouvoir l'appeler) |
 | Auto-guérison | engine muet → `docker start voltron-harness` (un seul partagé entre threads, puis ≤1/30 s pendant l'attente) + attente ≤240 s (boot mesuré 115-150 s ; un `docker start` bloqué ne fait plus renoncer — la politique de restart du conteneur ramène l'engine pendant l'attente ; `returncode`/`stderr` sont rapportés dans le résultat et journalisés seulement au changement d'erreur) |
 | Démarrage | `pwsh -File myia_vllm/scripts/testing/start_voltron_service.ps1` (résout la clé hub en mémoire depuis `~/.claude.json`) |
-| Config locale | `VOLTRON_HUB_URL` / `VOLTRON_JOBS_DIR` / `VOLTRON_USAGE_PATH` (env ; sur po-2028 via `D:\vllm-data\bench\v2_service.env`, hors dépôt — aucune adresse LAN ni chemin machine dans le code). Sans eux : `~/.voltron_harness/`, phase C désactivée |
+| Config locale | `VOLTRON_HUB_URL` / `VOLTRON_JOBS_DIR` / `VOLTRON_USAGE_PATH` / `VOLTRON_DUO_MODEL` / `VOLTRON_BIND` / `VOLTRON_INBOUND_KEY` (env ; sur po-2028 via `D:\vllm-data\bench\v2_service.env`, hors dépôt — aucune adresse LAN ni chemin machine dans le code). Sans eux : `~/.voltron_harness/`, phase C désactivée ; `VOLTRON_DUO_MODEL` vide = étage `b` absent (§4bis) |
 | Rollback | **arrêter d'abord le process python :5029**, puis `docker stop voltron-harness` — sinon le service relance son moteur ; aucune donnée perdue |
-| Logs | `D:\vllm-data\bench\v2_server.log` · jobs persistés `D:\vllm-data\bench\v2_jobs\` |
+| Logs | `D:\vllm-data\bench\v2_server.log` (routes d'exécution **attribuées** depuis le 26/11 : `caller=… kind=probe\|adoption ua=…` — §6d) · jobs persistés `D:\vllm-data\bench\v2_jobs\` |
 
-Réponse type : `{"ok": true, "stage": "a"|"c", "answer": "...", "detail": "",
-"turns": 2, "dt_s": 8.4}`. `stage=c` signale que le coordinateur 27B a fini
+Réponse type : `{"ok": true, "stage": "a"|"b"|"c", "answer": "...", "detail": "",
+"turns": 2, "dt_s": 8.4}`. `stage=b` : le second lecteur mini a fini (§4bis) ;
+`stage=c` signale que le coordinateur 27B a fini
 la tâche (worker insuffisant) ; `ok=false` rend le **meilleur effort + le
 détail du gate** — un échec est actionnable, pas un aveuglement.
 **Coupures d'engine (24/11)** : un résultat coupé porte `stage="engine-error"`
@@ -229,13 +231,150 @@ réparation dirigée du banc ferme (json_eq à valeur d'égalité). **Le contrat
 appelant est tenu à 40/40 sur les 4 passes** — un `ok=false` du service est
 toujours accompagné du détail actionnable, jamais d'un échec muet.
 
-La phase B (critique sibling 2xmerge) nécessite un deuxième engine 1.7B —
-impossible en simultané sur la GPU 8 Gio (contrainte mesurée) ; elle reste un
-outil de mesure hors-ligne du banc. Le service exécute A→C et **rend son
+La phase B du BANC (critique sibling 2xmerge) nécessitait un deuxième engine
+1.7B — impossible en simultané sur la GPU 8 Gio (contrainte mesurée) : elle
+reste un outil de mesure hors-ligne. L'étage `b` du SERVICE (28/11, §4bis) est
+autre chose : un second LECTEUR pris sur la flotte (`frognano-4b`, po-2025, par
+le hub), donc sans second engine local. Le service exécute A→B→C et **rend son
 propre verdict** : `ok` + `detail` = l'appelant sait exactement quoi refaire
 ou escalader.
 
-## 4bis. Carte de confiance (26/11) — ce qui est mesuré, ce qui ne l'est pas
+## 4bis. Le duo : second lecteur pris sur la flotte (28/11, mandat user)
+
+Mandat user (28/11 09:12Z) : « s'il est trop faible pour être utile, essayer de
+caler un harnais sk-agent avec le modèle de po-2025, peut-être qu'à deux ils
+seront meilleurs ». L'étage `b` met ce second modèle **dans la chaîne du
+service** : quand le worker local et ses deux réparations échouent, le mini de
+la flotte (`frognano-4b`, po-2025) relit le **prompt sec** de l'appelant — même
+prompt que le coordinateur, même gate, `enable_thinking: false`, 400 jetons —
+puis le 27B ne reprend que ce que le mini a aussi raté. Le mini se consomme
+**par le hub claudish** (jamais l'endpoint vLLM direct de po-2025 : la clé de
+transport du hub resterait sur le client).
+
+Activation : `VOLTRON_DUO_MODEL=frognano-4b` dans
+`D:\vllm-data\bench\v2_service.env` (hors dépôt) ; variable vide = chaîne a→c
+d'avant. `VOLTRON_DUO_MAX_TOKENS` (400) et `VOLTRON_DUO_TIMEOUT_S` (120) règlent
+le budget. Nouveau `stage: "b"`, et un compteur durable `by_stage` dans
+`GET /v1/usage` (`{"a": {"n", "ok"}, "b": …}`) : c'est l'effet mesurable du duo
+en trafic réel. Un échec du hub en `b` n'est jamais `transient` (le rejeu
+redonnerait le même résultat) et retombe sur `c`.
+
+**Ce que le hub voit de chaque étage** (revue #646) : chaque appel au hub
+porte son `User-Agent` — `voltron-harness/stage-b` pour le mini,
+`voltron-harness/stage-c` pour le coordinateur ; le `Python-urllib/3.x` par
+défaut ne disait rien de l'étage qui appelle. **Garde anti-boucle** : le hub
+route `voltron-harness` vers CE service — le lui demander au hub se
+renverrait la tâche à soi-même ; le serveur refuse de démarrer si
+`VOLTRON_DUO_MODEL` ou `VOLTRON_HUB_MODEL` vaut `voltron-harness`.
+**Cohérence de la réponse** : le livrable est toujours le brouillon que le
+`detail` raconte en premier (celui de `a` quand c'est celui de `a`, celui de
+`c` quand c'est celui de `c`) ; l'échec de `b` y est nommé **une fois**, et
+`stage` nomme le dernier étage ayant réellement tourné.
+
+**Mesure hors-ligne, tâche à tâche** (`duo_bench.py` + `duo_analyze.py`, mêmes
+bancs gelés, un bras par modèle, porte = celle du banc — plus proche de la
+vérité que la porte du service ; relevés dans
+`D:\vllm-data\bench\duo_20261128\`) :
+
+| Banc | voltron | frog | les deux | cascade gâtée a→b | plafond de l'union |
+| --- | --- | --- | --- | --- | --- |
+| Socle 120 (arith, extract, count, json, grounded, constraint, sort, transform) | 87 | 82 | 76 | **93/120** | 93 |
+| Pack réel 40 (classify, fidelity, fail-extract, cfg-diff) | 18 | 28 | 14 | **32/40** | 32 |
+
+La cascade en ordre inverse rend le même chiffre, et un routeur par type de
+contrat n'apporte rien de plus : **pas de table de routage à maintenir**. Le
+mini est plus fort que le local sur la classification réelle et l'extraction
+(12/12 vs 7/12, 10/12 vs 3/12), le local sur la fidélité numérique (8/10 vs
+5/10) — d'où la cascade, qui prend le premier qui passe le gate de l'appelant.
+Accord des deux réponses : 79/120 au socle (76 justes) contre 6/40 au pack
+(6 justes) ⇒ l'accord est fiable mais trop rare sur les tâches réelles pour
+servir de règle ; la cascade reste la seule règle mesurée.
+
+**Mesure au niveau du SERVICE** (28/11, 40 tâches réelles, `duo_service_eval.py`
+— serveur patché chargé en processus, même moteur, même hub, compteur et jobs
+en répertoire jetable, Docker interdit ; bras l'un après l'autre) :
+
+| Bras | Service (`ok`) | Vérité banc | Étages | Appels moteur / mini / 27B | Somme des appels 27B |
+| --- | --- | --- | --- | --- | --- |
+| a→c (d'avant) | 40/40 | 32/40 | a 36, c 4 | 66 / 0 / 4 | 754 s |
+| a→b→c (duo) | 40/40 | 32/40 | a 36, **b 3**, c 1 | 64 / 4 / **1** | 146 s |
+
+Les 3 tâches reprises par `b` (2 classify, 1 diff) sont justes à l'oracle, et
+`c` les avait aussi dans l'autre bras : **aucune perte, aucun court-circuit** —
+le risque réel (un `b` qui passe le gate en étant faux et prive `c` de la tâche)
+ne s'est pas matérialisé sur ce banc. La 4ᵉ tâche que `b` n'a pas close (un
+rapport chiffré) revient au 27B, qui la résout. Coût : 4 appels mini (3,6 s
+cumulés) contre 3 appels 27B évités (−608 s de temps de coordinateur sur ces
+40 tâches ; une part de l'écart vient du cache de préfixe, le second bras
+tournant après le premier). `duo` sans coordinateur (dérivé, non rejoué) :
+39/40 tâches rentrées, 31 justes — le 27B gagne encore 1 tâche.
+
+**La limite, mesurée, et le levier qui suit** : le second lecteur ne se
+déclenche que là où la porte du service échoue, et cette porte est **bien plus
+faible que la vérité** sur `extract` sans `verbatim` — elle ne vérifie que les
+clés du JSON. Sur les 12 tâches `fail-extract` du pack, le service répond 12/12
+`ok` et la vérité n'en valide que 6 : **6 erreurs de valeurs sont invisibles
+pour la chaîne** (ni réparation, ni `b`, ni `c` ne peuvent les voir ni les
+corriger). Le duo paye donc là où le gate refuse (classify à preuve
+invérifiable, numbers, diff) et reste muet ailleurs. Le levier suivant n'est pas
+un troisième modèle mais un **gate plus fort** : type attendu par champ,
+`verbatim: true` quand l'appelant peut le déclarer, énumérations. Chaque point
+de gate gagné est un point que la chaîne sait ensuite réparer.
+
+## 4ter. Écoute LAN et clé entrante (28/11) — la garde passe avant l'écoute
+
+Le hub claudish (`192.168.0.50`) ne peut pas joindre le loopback d'une autre
+machine : sans écoute LAN, une entrée d'endpoint au hub ne servirait qu'un 502
+(constat du propriétaire du hub, 28/11). L'écoute est donc ouverte — jamais nue.
+
+| Réglage | Défaut | Effet |
+| --- | --- | --- |
+| `VOLTRON_BIND` | `127.0.0.1` | adresse d'écoute. Toute valeur non-loopback **exige** une clé : sans elle, `REFUS DE DEMARRAGE` + exit 1 — le service ne s'ouvre pas |
+| `VOLTRON_INBOUND_KEY` | vide | clé entrante. Les appels distants la portent en `Authorization: Bearer <clé>` (convention OpenAI, ce que le hub sait déjà envoyer) ou en `X-Voltron-Key` ; comparaison `hmac.compare_digest` |
+
+Règles fixées par `test_voltron_inbound.py` (6 tests, **preuve rouge 6/6** sur
+le serveur d'avant le 28/11) :
+
+- **loopback = toujours servi**, clé configurée ou non : les sondes de vigie du
+  siège n'ont pas changé d'un octet ;
+- `GET /health` reste ouvert même à distance (sonde de vivacité, aucun
+  identifiant) ; toute autre route distante sans clé juste rend **401 sans lire
+  le corps** — le moteur n'est jamais atteint (testé : zéro appel) ;
+- la clé ne s'écrit jamais dans le dépôt : elle vit dans
+  `D:\vllm-data\bench\v2_service.env` (hors dépôt) ou dans l'environnement du
+  lanceur. La bannière de démarrage n'imprime que l'empreinte `sha256[:12]`,
+  qui est exactement ce qu'on publie — la valeur ne sort pas du siège.
+
+**Ordre tenu** : (1) la garde (code + tests) ; (2) **mesure du pare-feu** ;
+(3) `VOLTRON_BIND` non-loopback + clé ; (4) l'annonce (adresse, port,
+empreinte).
+
+**Le geste élevé prévu s'est révélé inutile — mesuré le 28/11 10:19Z** : ce
+siège porte déjà deux règles entrantes `Allow` pour l'interpréteur même du
+service (`C:\Users\jsboi\miniconda3\envs\mcp-jupyter\python.exe`, TCP **port
+quelconque**, `RemoteAddress: Any`, profils Private+Public), posées par un autre
+usage de cet interpréteur. Aucune règle 5029 ne les restreint : ouvrir l'écoute
+n'exige donc **aucune** fenêtre UAC. C'est aussi une limite, et elle est plus
+large que ce service : tout processus de cet interpréteur est déjà joignable.
+Constat, pas modification — rien n'a été touché au pare-feu.
+
+**Mesures après bascule (28/11 10:19Z, `0.0.0.0:5029`)** : loopback sans clé
+**200** (47 sondes, dont 30 d'affilée), adresse LAN sans clé **401**, `Bearer`
+**200**, `X-Voltron-Key` **200**, `Bearer` faux **401**, `/health` distant
+**200**, `POST /v1/task` distant sans clé **401**, génération réelle en loopback
+`stage=a` en 0,7 s. **Non mesuré ici** : l'appel depuis une AUTRE machine (le
+chemin local vers sa propre adresse LAN ne traverse pas le pare-feu) — demandé
+au propriétaire du hub en même temps que l'annonce.
+
+**Fausse piste, notée pour ne pas la relancer** : une première lecture de ce
+relevé a vu un « 401 loopback ». Il n'y en a eu aucun — la ligne loopback du
+relevé imprimait 200. L'échec venait du script de mesure : sa boucle
+d'impression (`for name, st in rows`) réutilisait le nom `st` de la première
+sonde, donc l'assertion finale comparait le statut de la **dernière** ligne
+(`Bearer` faux = 401) à celui attendu du loopback. Les 47 sondes ont cherché
+une anomalie qui n'existait pas.
+
+## 4quater. Carte de confiance (26/11) — ce qui est mesuré, ce qui ne l'est pas
 
 Pour un consommateur qui doit décider s'il confie du travail : photographie du compteur durable `GET /v1/usage`, relevé le 26/11 vers 12:3xZ (baseline 0 du 19/11 05:50Z).
 
@@ -245,7 +384,7 @@ Pour un consommateur qui doit décider s'il confie du travail : photographie du 
 | `extract` | 20 | **aucun sous charge** — une sonde à 0,43 s (26/11 12:11Z) |
 | `numbers` | 5 | aucun |
 | `diff` | 1 | aucun |
-| façade OpenAI `/v1/chat/completions` | 0 | aucun (déployée le 26/11, PR #617 non fusionnée) |
+| façade OpenAI `/v1/chat/completions` | 0 | aucun (déployée le 26/11, PR #617 fusionnée le 28/11) |
 
 Capacité du moteur connue **sur charge générique seulement** (banc 17/11, prompts distincts ~200 tokens, 256 générés, `ignore_eos`) : N=1 91 · 16 1 185 · 32 2 141 · 48 2 849 · **64 3 673 tok/s agrégés**, mono-flux ~64 tok/s, prefill ~6 500 tok/s. **Le genou au-delà de N=64, le mélange de contrats et le comportement de la façade ne sont pas mesurés** — trois issues ouvertes les tracent : [jsboige/vllm#624](https://github.com/jsboige/vllm/issues/624) (débit/latence par contrat), [#625](https://github.com/jsboige/vllm/issues/625) (les preuves ne tournent pas en CI), [#626](https://github.com/jsboige/vllm/issues/626) (adoption : un consommateur le 20/11, aucun depuis).
 
@@ -305,15 +444,18 @@ function VTask($type, $data, $extra) {
 #   report_prompt = "Rapport une phrase citant mémoire GPU et température." }
 ```
 
-Résultat : `$r.ok` (bool), `$r.stage` (`a` worker seul · `c` coordinateur
-27B), `$r.answer` (le livrable **déjà gaté**), `$r.detail` (pourquoi pas si
+Résultat : `$r.ok` (bool), `$r.stage` (`a` worker seul · `b` second lecteur
+mini · `c` coordinateur 27B), `$r.answer` (le livrable **déjà gaté**), `$r.detail` (pourquoi pas si
 `ok=false`), `$r.turns`, `$r.dt_s`. **C'est `answer` qu'on consomme, pas un
 texte à re-lire** — le service a déjà payé la vérification.
 
 **Sondes de santé** : ajouter l'en-tête `X-Voltron-Probe: 1` (sur `/v1/task`
 comme sur `POST /v1/jobs`) pour que le trafic de test **ne gonfle pas le
 compteur d'adoption** — le compteur est l'instrument du mandat, il ne doit
-mesurer que les consommateurs réels.
+mesurer que les consommateurs réels. Et **nommer l'appelant** :
+`X-Voltron-Caller: <votre-lane>` range vos appels sous votre nom dans
+`by_caller` (§6d). Les deux en-têtes vont ensemble : la sonde dit « ne compte
+pas », l'appelant dit « c'est moi ».
 
 **Tâche longue en fond** (le réflexe « je lance et j'oublie ») :
 
@@ -334,6 +476,130 @@ pendant**, livrable forme fixe à la fin (contrat BG FrogNano). Depuis une
 **autre machine**, remplacer `127.0.0.1` par l'IP po-2028 — mais le service
 bind local : demander l'exposition hub au siège po-2028:vllm (§7).
 
+## 6c. Façade OpenAI (26/11) — pour les clients qui ne savent qu'appeler un modèle
+
+Beaucoup de clients ne parlent que `chat/completions` : SDK OpenAI, proxys,
+présets sk-agent. Le service expose donc ces deux routes, **sans devenir un
+chat** : une **tâche par appel**, et le résultat du harnais dans le contenu.
+
+| Route | Réponse |
+| --- | --- |
+| `GET /v1/models` | `{"object": "list", "data": [{"id": "voltron-harness", …}]}` — un seul modèle, qui est **le harnais**, pas le 1.7B nu |
+| `GET /v1/models/voltron-harness` | sa fiche ; tout autre id → **404** `model_not_found` (format d'erreur OpenAI) |
+| `POST /v1/chat/completions` | `choices[0].message.content` = **le JSON du résultat** (`{ok, stage, answer, detail, turns, dt_s}`) ; `stream: true` → SSE (rôle, contenu, fin, `[DONE]`) ; **un `model` autre que `voltron-harness` → 404 `model_not_found`** (même refus que `GET /v1/models/<id>`, aucune tâche exécutée) |
+
+La réponse est **HTTP/1.1** et **ferme la connexion** (`Connection: close`) :
+le flux SSE n'a pas de `Content-Length`, il est délimité par la fermeture.
+Mesuré avec le **vrai SDK OpenAI** (openai 2.54.0 / httpx 0.28.1, 28/11) :
+`stream:false` → 200 + JSON, `stream:true` → 3 chunks puis la fin, `models.list`
+→ l'unique id, id inconnu → `NotFoundError` (404).
+
+La tâche se lit dans le **contenu du dernier message `user`** : l'objet JSON de
+`POST /v1/task`, seul, dans un bloc ```` ```json ````, ou imbriqué dans du texte
+(**le premier objet que le parseur referme** — une phrase qui suit et contient
+une `}`, ou un second objet, ne casse plus la lecture). Messages
+`system`/assistant, historique et paramètres d'échantillonnage sont **ignorés**
+(listés dans `x_voltron.ignored_params`) : c'est le contrat de l'appelant qui
+décide, pas le tirage. `x_voltron.kind` dit ce qui a été compris : `task`,
+`batch` (un tableau JSON → refus actionnable renvoyant vers `/v1/jobs`),
+`invalid` (JSON cassé), `help` (rien de reconnaissable → **carte d'emploi**,
+aucune tâche exécutée).
+
+```python
+from openai import OpenAI
+c = OpenAI(base_url="http://127.0.0.1:5029/v1", api_key="local")  # clé non vérifiée : bind loopback
+r = c.chat.completions.create(model="voltron-harness", messages=[{"role": "user", "content":
+    '{"type": "extract", "data": "Rapport : temp 42, score 97", "fields": ["temp", "score"]}'}])
+print(r.choices[0].message.content)   # -> {"ok": true, "stage": "a", "answer": "{...}", ...}
+```
+
+```bash
+curl -s http://127.0.0.1:5029/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "voltron-harness",
+  "messages": [{"role": "user", "content": "{\"type\": \"classify\", \"data\": \"...\", \"classes\": [\"oom\",\"benign\"]}"}]}'
+```
+
+Limites vendues d'avance : pas d'outils, pas d'image, pas de chat libre ; une
+tâche par appel (un lot → `POST /v1/jobs`) ; `usage` à zéro (le service ne
+facture pas de tokens, il en dépense côté hub) ; échec **dans** la tâche =
+HTTP 200 + `ok: false` (lire `detail`), HTTP 400 seulement pour un corps
+malformé (`messages` absent ou sans message `user`). Le compteur d'adoption
+ne compte que les tâches réellement exécutées ; carte d'emploi et refus
+(`help`/`batch`/`invalid`) exclus, `X-Voltron-Probe: 1` exempte tout.
+**Le service reste en bind loopback** : une exposition via le hub claudish est
+une question ouverte (posée sur `global` et à claudish-2c le 25/11), pas un
+acquis — d'ici là, la façade sert les clients locaux de po-2028.
+
+## 6d. Attribution des appels (26/11) — savoir QUI appelle
+
+Jusqu'ici le compteur disait **combien**, jamais **qui** : le 26/11 à 00:04Z
+deux tâches sont entrées dans l'adoption sans qu'aucune trace ne dise d'où
+elles venaient — rattachées par recoupement (heures, nature des charges) à
+la sonde d'une session sœur : une inférence, faute de trace. Deux en-têtes
+suffisent désormais :
+
+| En-tête | Effet | Qui doit le poser |
+|---|---|---|
+| `X-Voltron-Caller: <nom>` | range l'appel sous ce nom dans `by_caller` (`GET /v1/usage`) et dans le journal d'accès | **tout appelant** (lane, agent, lot) — consommateur comme sonde |
+| `X-Voltron-Probe: 1` | la tâche s'exécute mais n'entre **pas** dans le compteur d'adoption | **toute sonde, toute vigie** |
+
+Le nom est **déclaratif** : minuscules, lettres/chiffres/`.`/`-` conservés, tout autre caractère **échappé** (`_xx_`, hex des octets UTF-8) — jamais retiré : deux appelants distincts ne peuvent pas tomber dans la même clé
+(un nom sans caractère lisible devient `anonymous`). Il distingue, il
+n'autorise rien — le service est sans clé. Au-delà de 32 noms distincts, les
+nouveaux tombent sous `_others`.
+
+```powershell
+# un consommateur se nomme ; une vigie se nomme ET se exempte
+Invoke-RestMethod "$SVC/v1/task" -Method POST -ContentType "application/json" `
+  -Headers @{ "X-Voltron-Caller" = "claudish-cd" } -Body $task
+Invoke-RestMethod "$SVC/v1/task" -Method POST -ContentType "application/json" `
+  -Headers @{ "X-Voltron-Caller" = "vigie-po2028"; "X-Voltron-Probe" = "1" } -Body $probe
+
+(Invoke-RestMethod "$SVC/v1/usage").by_caller
+# <nom> : { n = <tâches exécutées> ; ok = <réussies> ; jobs = <lots reçus> }
+# anonymous : les appels sans X-Voltron-Caller, _others : au-delà de 32 noms
+```
+
+`GET /v1/usage` gagne donc `by_caller` : `{nom: {n, ok, jobs}}` — `n`/`ok`
+comme `by_type`, `jobs` = lots reçus. Un job garde l'appelant de son `POST
+/v1/jobs` pour toutes ses tâches, y compris celles qui terminent après un
+redémarrage du service (une tâche déjà comptée n'est jamais comptée deux
+fois). **Les tâches d'avant le 26/11 ne sont dans aucune ligne** : la somme
+des `n` de `by_caller` est donc inférieure à `tasks_total` — l'écart est tout
+l'historique d'avant le 26/11, c'est attendu.
+
+Le **journal d'accès** du service (`v2_server.log`) porte, sur les trois
+routes d'exécution (`/v1/task`, `/v1/jobs`, `/v1/chat/completions`), la
+ligne `caller=<nom|-> kind=<probe|adoption> ua='<User-Agent>'` — c'est le
+témoin des appels **sans** en-tête, comptés comme adoption par défaut.
+
+Limites vendues d'avance : un appelant qui ne pose ni sonde ni nom reste
+`anonymous` dans le compteur — seule sa ligne de journal le distingue, par
+son User-Agent. L'attribution n'est pas une authentification.
+## 6e. Raccordement d'un proxy — ce qu'un hub doit déclarer (mesures du 28/11)
+
+Le service est branché sur le hub claudish (po-2025) : l'entrée
+`voltron-harness` est déclarée par le propriétaire du hub, qui a demandé trois
+confirmations. **Mesures du 28/11 sur le service vivant** (clé entrante
+obligatoire ; sondes `X-Voltron-Probe: 1` exclues du compteur d'adoption) :
+
+| Question | Réponse mesurée |
+| --- | --- |
+| La route chat existe-t-elle, en SSE **et** en JSON ? | **oui** — `POST /v1/chat/completions` : `stream:false` → 200 + JSON ; `stream:true` → SSE (`role`, contenu, fin, `[DONE]`) |
+| Quel id de modèle ? | **`voltron-harness`** — seul id de `GET /v1/models` ; un autre id → **404 `model_not_found`**, aucune tâche exécutée |
+| `contextLimit` ? | **24 576** — fenêtre moteur 32 768 ; une tâche maximale (19 500 caractères) compose **19 899 tokens de prompt** (mesurés sur `/metrics` du moteur), plus ≤3 000 de génération ⇒ ~22 900. 24 576 est la borne honnête : au-delà, la requête serait refusée |
+| `maxConcurrency` ? | **16** — 16 appels parallèles : **16/16 en 200 en 1,05 s** (32/32 en 0,84 s) ; le moteur tient `--max-num-seqs 64`, le worker de jobs 6 |
+
+Deux propriétés à connaître **avant** de router :
+
+- **une tâche trop grosse n'est pas un 4xx** : `data > 20 000 caractères` →
+  **HTTP 200** + `{"ok": false, "stage": "reject", "detail": "… data > 20000
+  caractères"}` (mesuré) — l'appelant doit lire `ok`, pas seulement le statut ;
+- **une tâche qui échoue son gate peut coûter un appel de coordinateur** :
+  mesuré à **46,9 s** pour une tâche maximale (le 1.7B échoue, le 27B du hub
+  tranche) ⇒ **prévoir un timeout d'appelant ≥ 120 s** (le service, lui, attend
+  300 s).
+
 ## 7. Feuille de route
 
 1. ✅ Service HTTP + moteur persistant + jobs background (ce document).
@@ -346,7 +612,18 @@ bind local : demander l'exposition hub au siège po-2028:vllm (§7).
    2-étapes stage a 0,26-0,64 s (escalade coordinateur systématique avant) ;
    seuil verbatim 15→8 ; extract/numbers livrent propre (extract reparsable) ;
    jobs ×6 concurrents ; `GET /` sert les capacités.
-3. ✅ **Présets sk-agent `voltron-*` livrés en exemple le 26/11** — quatre presets dans `myia_vllm/mcp/sk_agent_config.fleet.example.json` (modèle `voltron-harness`, une tâche JSON par message utilisateur). Disponibles **sur un siège** seulement après l'étape d'**ajout additif** au gabarit fleet (modèle + 4 presets : 48/48 résolus, 0 erreur, mesuré au chargeur réel ; une fusion en bloc perd des MCP en silence) **et** l'entrée hub — pas avant. Précondition : l'entrée `voltron-harness` dans le hub claudish — demande du 26/11 (global `[ASK] po2028-vllm-ask-voltron-exposure-20261126`, DM à po-2025:claudish ; GO user donné le 26/11).
+3. ✅ **Façade OpenAI livrée (26/11, §6c)** : `GET /v1/models` +
+   `POST /v1/chat/completions` (JSON + SSE) — le prérequis technique d'un
+   préset sk-agent ou d'un montage hub. **Exposition résolue depuis** :
+   écoute LAN gardée par clé entrante (§4ter, 28/11) ; il reste l'entrée
+   hub `voltron-harness` (demandée le 26/11, propriétaire po-2025:claudish).
+3b. Corrigé au passage (même commit) : `POST /v1/task` avec un corps non objet
+   répond **400** (au lieu de fermer la connexion), et une tâche malformée
+   devient un résultat `stage: "error"` — même garde que les jobs (21/11).
+3c. ✅ **Attribution des appels (26/11, §6d)** : `X-Voltron-Caller` →
+   `by_caller` dans `GET /v1/usage` + journal d'accès attribué (appelant,
+   sonde/adoption, User-Agent) sur les routes d'exécution.
+3d. ✅ **Présets sk-agent `voltron-*` livrés en exemple le 26/11** — quatre presets dans `myia_vllm/mcp/sk_agent_config.fleet.example.json` (modèle `voltron-harness`, une tâche JSON par message utilisateur). Disponibles **sur un siège** seulement après l'étape d'**ajout additif** au gabarit fleet (modèle + 4 presets : 48/48 résolus, 0 erreur, mesuré au chargeur réel ; une fusion en bloc perd des MCP en silence) **et** l'entrée hub — pas avant. Précondition : l'entrée `voltron-harness` dans le hub claudish — demande du 26/11 (global `[ASK] po2028-vllm-ask-voltron-exposure-20261126`, DM à po-2025:claudish ; GO user donné le 26/11).
    D'ici là les présets échouent au hub ; consommer par le §6b sur po-2028.
 4. Coordination migration po-2025 (flambeau FrogNano) : consommateurs hérités,
    recettes compatibles.
@@ -431,3 +708,22 @@ bind local : demander l'exposition hub au siège po-2028:vllm (§7).
    tâche non persistée peut être ré-exécutée, sans double comptage ni double
    livraison (§3). Tests : `test_voltron_recovery.py` **7/7**, `test_voltron_outage.py`
    **12/12** ; les deux nouveaux scénarios étaient rouges sur `main` avant correctif.
+11. ✅ **Étage b : le duo avec le mini de la flotte (28/11, mandat user)** —
+   §4bis. Le second lecteur (`frognano-4b`, po-2025, par le hub) s'insère entre
+   les réparations du worker et le coordinateur 27B, sur le prompt sec et derrière
+   le même gate. Hors-ligne, la cascade gâtée atteint le plafond de l'union
+   (socle 93/120, pack 32/40). Au niveau du service, sur 40 tâches réelles :
+   même service (40/40) et même vérité banc (32/40), **3 appels de coordinateur
+   sur 4 évités** (somme des appels 27B 754 s → 146 s), aucune tâche gagnée ni
+   perdue. Activation `VOLTRON_DUO_MODEL=frognano-4b` (env, hors dépôt).
+   Limite mesurée : le gate `extract` sans `verbatim` ne voit pas les erreurs de
+   valeur (12/12 `ok` contre 6/12 à la vérité sur le pack) — le levier suivant
+   est un gate plus fort, pas un troisième modèle. Tests : `test_voltron_duo.py`
+   11/11 (preuve rouge 10/11 sur le serveur d'avant).
+12. ✅ **Écoute LAN gardée par clé entrante (28/11)** — §4ter. Le prérequis
+   nommé par le propriétaire du hub : `VOLTRON_BIND` hors loopback avec
+   `VOLTRON_INBOUND_KEY`, garde du démarrage (refus sans clé), 401 distant sans
+   lecture du corps, `/health` ouvert, `Bearer` ou `X-Voltron-Key`, empreinte
+   `sha256[:12]` seule publiée. Tests : `test_voltron_inbound.py` 6/6 (preuve
+   rouge 6/6 sur `main`). Reste le geste élevé (règle de pare-feu TCP 5029),
+   puis l'annonce.
