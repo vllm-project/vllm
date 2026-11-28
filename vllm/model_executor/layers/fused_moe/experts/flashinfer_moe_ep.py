@@ -142,7 +142,8 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     @property
     def topk_indices_dtype(self) -> torch.dtype | None:
         """Expert-id dtype the router emits, so the adapter has nothing to cast."""
-        return torch.int64 if sm90_weight_format(self.quant_config) == "mxfp4" else None
+        sm90_format = sm90_weight_format(self.quant_config)
+        return torch.int64 if sm90_format in ("mxfp4", "nvfp4") else None
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
