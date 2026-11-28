@@ -697,6 +697,21 @@ class MultiModalDataParser:
                 len(embedding) != count for embedding, count in zip(embeds, counts)
             ):
                 raise ValueError("audio_num_tokens does not match audio_embeds")
+            for idx, embedding in enumerate(embeds):
+                if not isinstance(embedding, torch.Tensor) or embedding.ndim != 2:
+                    raise ValueError(
+                        f"audio_embeds[{idx}] must be a 2D (num_tokens, "
+                        "hidden_size) tensor"
+                    )
+                if (
+                    self.expected_hidden_size is not None
+                    and embedding.shape[-1] != self.expected_hidden_size
+                ):
+                    raise ValueError(
+                        f"audio_embeds[{idx}] hidden dimension mismatch: got "
+                        f"{embedding.shape[-1]}, but model expects "
+                        f"{self.expected_hidden_size}"
+                    )
 
         required, optional = self.embedding_field_sets("audio")
         return DictEmbeddingItems(

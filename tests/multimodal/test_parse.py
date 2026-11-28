@@ -56,6 +56,20 @@ def test_audio_metadata_checks_supplied_embedding_lengths():
         parser.parse_mm_data({"audio": data})
 
 
+@pytest.mark.parametrize(
+    ("embeds", "match"),
+    [
+        ([torch.zeros(3, 4), torch.zeros(5, 8)], "hidden dimension mismatch"),
+        ([torch.zeros(3, 8), torch.zeros(5, 8, 1)], "2D"),
+    ],
+)
+def test_audio_metadata_checks_supplied_embedding_shapes(embeds, match):
+    parser = AudioMetadataParser(expected_hidden_size=8)
+    data = {"audio_num_tokens": torch.tensor([3, 5]), "audio_embeds": embeds}
+    with pytest.raises(ValueError, match=match):
+        parser.parse_mm_data({"audio": data})
+
+
 @pytest.mark.parametrize("requires_grad", [False, True])
 def test_parse_audio_tensor_detaches_before_numpy(requires_grad):
     """Audio tensors are accepted even when they require gradients."""
