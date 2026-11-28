@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import importlib.util
 import io
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -611,7 +612,13 @@ class TestRenderPrompt:
         "renderer_cls",
         [
             HfRenderer,
-            CohereRenderer,
+            pytest.param(
+                CohereRenderer,
+                marks=pytest.mark.skipif(
+                    importlib.util.find_spec("cohere_melody") is None,
+                    reason="cohere_melody is not installed",
+                ),
+            ),
             DeepseekV32Renderer,
             DeepseekV4Renderer,
             DeepseekV41Renderer,
