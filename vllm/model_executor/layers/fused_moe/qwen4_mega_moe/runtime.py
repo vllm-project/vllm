@@ -55,8 +55,9 @@ _SWITCH_POINTS: dict[str, int] = {
     "SMALL_DISPATCH": {2: 1536, 4: 1536, 8: 1344}[NUM_RANKS],
     "SMALL_COMBINE": 48,
     "COMBINE_DYN_MIN": 1024,
-    # Never together with TcGemm, so it starts right after TcGemm on every EP.
-    "DIRECT_MIN": 97,
+    # Without the direct writes the flat combine up to LAMPORT_MAX is Lamport,
+    # which wins below these sizes; on DEP2 the direct writes never pay.
+    "DIRECT_MIN": {2: _OFF, 4: 513, 8: 192}[NUM_RANKS],
     "CHUNKED_MIN": {2: 3776, 4: 3456, 8: 2560}[NUM_RANKS],
     "STREAM_MIN": _STREAM_MIN,
     "EVICT_FIRST_MAX": 6144,
