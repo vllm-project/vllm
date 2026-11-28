@@ -9,9 +9,9 @@ use futures::{Stream, StreamExt as _};
 use serde::Serialize;
 use vllm_chat::{AssistantBlockKind, ChatEvent, ChatEventStream};
 
-use super::log_completion;
-use super::response::{AnthropicError, convert_usage, stop_reason, thinking_signature};
-use super::types::{MessagesResponse, MessagesStopReason, MessagesUsage, OutputContentBlock};
+use super::finish_message;
+use super::response::{AnthropicError, thinking_signature};
+use super::types::{MessagesResponse, MessagesUsage, OutputContentBlock, StopDelta};
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, server_error};
 use crate::routes::output_log::LoggedOutput;
@@ -157,16 +157,15 @@ async fn stream_events(
                 usage: final_usage,
                 ..
             } => {
-                let (reason, sequence) = stop_reason(&finish_reason, &message)?;
-                log_completion(
+                let (delta, usage) = finish_message(
                     options,
                     &model,
                     &message,
                     final_usage,
-                    reason,
+                    &finish_reason,
                     LoggedOutput::StreamComplete,
                     None,
-                );
+                )?;
                 if block_index == 0 {
                     let content_block = OutputContentBlock::Text {
                         text: String::new(),
@@ -178,14 +177,7 @@ async fn stream_events(
                     .await;
                     y.yield_ok(MessageStreamEvent::ContentBlockStop { index: block_index }).await;
                 }
-                y.yield_ok(MessageStreamEvent::MessageDelta {
-                    delta: StopDelta {
-                        stop_reason: reason,
-                        stop_sequence: sequence.map(str::to_owned),
-                    },
-                    usage: convert_usage(final_usage.engine, options.enable_prompt_tokens_details),
-                })
-                .await;
+                y.yield_ok(MessageStreamEvent::MessageDelta { delta, usage }).await;
                 y.yield_ok(MessageStreamEvent::MessageStop).await;
                 return Ok(());
             }
@@ -245,10 +237,4 @@ enum ContentDelta {
     ThinkingDelta { thinking: String },
     SignatureDelta { signature: String },
     InputJsonDelta { partial_json: String },
-}
-
-#[derive(Serialize)]
-struct StopDelta {
-    stop_reason: Option<MessagesStopReason>,
-    stop_sequence: Option<String>,
 }

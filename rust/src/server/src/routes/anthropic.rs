@@ -15,13 +15,13 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use tracing_futures::Instrument as _;
-use vllm_chat::{AssistantContentBlock, AssistantMessageExt as _, ChatTokenUsage};
+use vllm_chat::{AssistantContentBlock, AssistantMessageExt as _, ChatTokenUsage, FinishReason};
 
 use self::convert::{prepare_count_tokens_request, prepare_messages_request};
 use self::response::{AnthropicError, convert_output_blocks, convert_usage, stop_reason};
 use self::types::{
     ContextManagement, CountTokensRequest, CountTokensResponse, MessagesRequest, MessagesResponse,
-    MessagesStopReason,
+    MessagesStopReason, MessagesUsage, StopDelta,
 };
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, text_request_error};
@@ -98,28 +98,24 @@ pub(super) async fn messages(
             .collect_message()
             .await
             .map_err(|error| chat_request_error("failed to collect Messages response", error))?;
-        let (reason, sequence) = stop_reason(&completion.finish_reason, &completion.message)?;
-        log_completion(
+        let (stop, usage) = finish_message(
             options,
             &response_model,
             &completion.message,
             completion.usage,
-            reason,
+            &completion.finish_reason,
             LoggedOutput::Response,
             Some(&completion.token_ids),
-        );
-        let content = convert_output_blocks(completion.message.content, reason)?;
+        )?;
+        let content = convert_output_blocks(completion.message.content, stop.stop_reason)?;
         Ok::<_, ApiError>(MessagesResponse {
             id: request_id,
             role: "assistant",
             content,
             model: response_model,
-            stop_reason: reason,
-            stop_sequence: sequence.map(str::to_owned),
-            usage: convert_usage(
-                completion.usage.engine,
-                options.enable_prompt_tokens_details,
-            ),
+            stop_reason: stop.stop_reason,
+            stop_sequence: stop.stop_sequence,
+            usage,
             kv_transfer_params: completion.kv_transfer_params,
             ec_transfer_params: completion.ec_transfer_params,
         })
@@ -129,29 +125,37 @@ pub(super) async fn messages(
     Ok(Json(response).into_response())
 }
 
-fn log_completion(
+fn finish_message(
     options: ApiServerOptions,
     model: &str,
     message: &[AssistantContentBlock],
     usage: ChatTokenUsage,
-    reason: Option<MessagesStopReason>,
+    finish_reason: &FinishReason,
     kind: LoggedOutput,
     token_ids: Option<&[u32]>,
-) {
-    let reason = reason.as_ref().map(MessagesStopReason::as_str);
+) -> Result<(StopDelta, MessagesUsage), ApiError> {
+    let (reason, sequence) = stop_reason(finish_reason, message)?;
+    let logged_reason = reason.as_ref().map(MessagesStopReason::as_str);
     if options.enable_log_requests {
         tracing::info!(
             %model,
             prompt_tokens = usage.prompt_token_count,
             output_tokens = usage.output_token_count,
-            finish_reason = reason,
+            finish_reason = logged_reason,
             "Messages finished"
         );
     }
     if options.log_outputs.logs_complete() {
         let text = message.text();
         if !text.is_empty() {
-            options.log_outputs.log(kind, &text, token_ids, reason);
+            options.log_outputs.log(kind, &text, token_ids, logged_reason);
         }
     }
+    Ok((
+        StopDelta {
+            stop_reason: reason,
+            stop_sequence: sequence.map(str::to_owned),
+        },
+        convert_usage(usage.engine, options.enable_prompt_tokens_details),
+    ))
 }

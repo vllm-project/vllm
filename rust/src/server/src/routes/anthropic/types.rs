@@ -325,6 +325,12 @@ pub(super) struct MessagesResponse {
     pub(super) ec_transfer_params: Option<serde_json::Value>,
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct StopDelta {
+    pub(super) stop_reason: Option<MessagesStopReason>,
+    pub(super) stop_sequence: Option<String>,
+}
+
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum MessagesStopReason {
