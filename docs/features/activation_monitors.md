@@ -134,8 +134,8 @@ revision cannot be resolved, for example offline with nothing cached.
 Startup fails for:
 
 - pipeline parallelism
-- speculative methods that also use aux hidden states, including EAGLE-3 and
-  DFlash
+- EAGLE-3 and other speculative methods that use aux hidden states, except
+  fixed-width DFlash with adaptive verification disabled
 - KV transfer (disaggregated prefill), since the prefill instance samples the
   first token. Local KV offloading through `--kv-offloading-size` is supported.
 - `--kv-sharing-fast-prefill`, whose forward pass returns no aux hidden states
@@ -150,4 +150,6 @@ Cohere Chat.
 
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
 speculative methods without aux hidden states (such as MTP and n-gram) are
-supported.
+supported. Fixed-width DFlash includes Beam's DFlash2 drafter with
+`method="dflash"`, a fixed `num_speculative_tokens`, and
+`enable_adaptive_verification=false`.

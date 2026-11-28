@@ -9,15 +9,25 @@ import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
-from transformers import Qwen2Config
+from transformers import Qwen2Config, Qwen3Config
 
 from tests.utils import create_new_process_for_each_test
-from vllm.config import ActivationMonitorConfig, ModelConfig
+from vllm.config import (
+    ActivationMonitorConfig,
+    ModelConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.activation_monitor import load_activation_monitor
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import ActivationScores
 from vllm.v1.worker.gpu.activation_monitor import ActivationMonitorRunner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+    set_eagle3_aux_hidden_state_layers,
+)
 
 HIDDEN = 8
 NUM_LAYERS = 4
@@ -504,6 +514,45 @@ def test_activation_scores_slice_by_logits_row():
     # More tokens than logits rows, or the wrong width, is malformed.
     assert scores.slice_request(1, 2, 2) is None
     assert scores.slice_request(0, 1, 3) is None
+
+
+def test_dflash_and_monitor_share_residual_taps(tmp_path, dist_init):
+    """The drafter keeps its original tap order around an extra probe tap."""
+    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+
+    config = Qwen3Config(
+        architectures=["Qwen3ForCausalLM"],
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        vocab_size=128,
+        max_position_embeddings=128,
+    )
+    target_path, draft_path = tmp_path / "target", tmp_path / "draft"
+    config.save_pretrained(target_path)
+    config.architectures = ["DFlashDraftModel"]
+    config.dflash_config = {"target_layer_ids": [0, 2], "block_size": 4}
+    config.save_pretrained(draft_path)
+    model_config = ModelConfig(str(target_path), skip_tokenizer_init=True)
+    spec_config = SpeculativeConfig(
+        model=str(draft_path),
+        method="dflash",
+        num_speculative_tokens=3,
+        target_model_config=model_config,
+        target_parallel_config=ParallelConfig(),
+    )
+    vllm_config = VllmConfig(model_config=model_config)
+    with set_current_vllm_config(vllm_config):
+        model = Qwen3ForCausalLM(vllm_config=vllm_config)
+
+    indices = set_eagle3_aux_hidden_state_layers(
+        model, spec_config, additional_layers=(2, 3)
+    )
+    assert model.model.aux_hidden_state_layers == (1, 2, 3)
+    assert indices == ((0, 2), (1, 2))
 
 
 def test_runner_scores_logits_rows_of_opted_in_batches(tmp_path):

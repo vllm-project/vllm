@@ -61,11 +61,7 @@ class ActivationMonitorRunner:
 def init_activation_monitor(
     model: nn.Module, vllm_config: VllmConfig, device: torch.device
 ) -> ActivationMonitorRunner:
-    """Load the probe and make the decoder return the residuals it reads.
-
-    The residuals come back through the aux hidden state outputs that EAGLE-3
-    uses, so CUDA graphs and torch.compile need no special handling.
-    """
+    """Validate the worker configuration and load the probe."""
     config = vllm_config.activation_monitor_config
     assert config is not None
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
@@ -74,10 +70,19 @@ def init_activation_monitor(
         )
     spec_config = vllm_config.speculative_config
     if spec_config is not None and spec_config.uses_aux_hidden_states:
-        raise NotImplementedError(
-            "Activation monitors cannot yet share aux hidden states with "
-            f"speculative method {spec_config.method!r}"
-        )
+        if not spec_config.use_dflash():
+            raise NotImplementedError(
+                "Activation monitors cannot share aux hidden states with "
+                f"speculative method {spec_config.method!r}"
+            )
+        if (
+            spec_config.enable_adaptive_verification
+            or spec_config.uses_dynamic_speculative_decoding()
+        ):
+            raise NotImplementedError(
+                "Activation monitors require fixed-width DFlash with "
+                "adaptive verification disabled"
+            )
     if not supports_eagle3(model):
         raise ValueError(
             f"{type(model).__name__} does not expose aux hidden states, which "
@@ -91,7 +96,6 @@ def init_activation_monitor(
         num_hidden_layers=hf_config.num_hidden_layers,
         device=device,
     )
-    model.set_aux_hidden_state_layers(monitor.aux_layers)
     logger.info(
         "Loaded activation monitor %s (%s, taps=%s, outputs=%s)",
         config.model,
