@@ -76,6 +76,10 @@ SLICE = KC // 2
 SLICE_SF = KC // 16
 # per virtual expert: one per FC1 job
 JOB_FLAGS = FC1_JOBS
+# tokens per virtual expert (the UMMA N, at most 32)
+NB = 32
+# list positions in `vinfo` have 16 bits
+POS_LIMIT = 1 << 16
 # flag words: the last call's tag at 0, the call's first job number, FC2 jobs
 # that read their intermediates, the claim counter (128 B apart)
 _F_BASE = 16
@@ -103,13 +107,29 @@ def _align(x: int, a: int) -> int:
     return (x + a - 1) // a * a
 
 
-def max_vexperts(max_recv: int, nb: int) -> int:
-    """Virtual experts of up to `max_recv` received rows."""
+def max_vexperts(max_recv: int, nb: int, own_hint: int = 0) -> int:
+    """Virtual experts of up to `max_recv` received rows, or with `own_hint`
+    of the own tables of up to that many tokens per source."""
+    if own_hint:
+        return LOCAL_EXPERTS + (NUM_RANKS * own_hint * SLOTS + nb - 1) // nb
     return max_num_tiles(max_recv) + (max_recv * SLOTS + nb - 1) // nb
 
 
-def job_flag_words(max_recv: int, nb: int = 8) -> int:
-    return max_vexperts(max_recv, nb) * JOB_FLAGS
+def job_flag_words(max_recv: int, own_hint: int) -> int:
+    """Job flags of the TcGemms of up to `max_recv` received rows and of own
+    tables of up to `own_hint` tokens per source."""
+    return JOB_FLAGS * max(
+        max_vexperts(max_recv, NB), max_vexperts(max_recv, NB, own_hint)
+    )
+
+
+def max_tokens() -> int:
+    """The most tokens per rank whose received rows' list positions fit
+    `POS_LIMIT` (DispatchSort's tables)."""
+    t = 0
+    while max_num_tiles(NUM_RANKS * (t + 1)) * TILE_M < POS_LIMIT:
+        t += 1
+    return t
 
 
 class _Layout:
@@ -129,11 +149,10 @@ class _Layout:
             self.pairs = self.rows * SLOTS
             self.mw = (self.rows + 31) // 32
             self.npt = (self.pairs + THREADS - 1) // THREADS
-            self.nvmax = LOCAL_EXPERTS + (self.pairs + nb - 1) // nb
-            assert self.pairs < 1 << 16 and LOCAL_EXPERTS <= THREADS
+            assert self.pairs < POS_LIMIT and LOCAL_EXPERTS <= THREADS
         else:
-            self.nvmax = max_vexperts(max_recv, nb)
-            assert self.max_tiles * TILE_M < 1 << 16 and LOCAL_EXPERTS <= 512
+            assert self.max_tiles * TILE_M < POS_LIMIT and LOCAL_EXPERTS <= 512
+        self.nvmax = max_vexperts(max_recv, nb, own_hint)
         self.sfb_off = B_OFF + nb * SLICE
         # scale atoms of the B operand 16 * nb B apart: their rows nb.. (not
         # read by the UMMA) alias the next K chunk's
@@ -307,7 +326,6 @@ class TcGemm:
         num_ctas: int,
         cap: int,
         max_recv: int,
-        nb: int = 32,
         own_hint: int = 0,
         early: bool = False,
         evict_first: bool = True,
@@ -320,16 +338,16 @@ class TcGemm:
         evict-first."""
         self.G = num_ctas
         self.cap = cap
-        self.nb = nb
+        self.nb = NB
         self.own_hint = own_hint
         self.early = early
         assert own_hint or not early
         self.evict_first = evict_first
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
-        self.L = _Layout(max_recv, nb, own_hint)
+        self.L = _Layout(max_recv, NB, own_hint)
         assert self.L.max_tiles <= self.ll.max_tiles and own_hint <= cap
-        self.text = _stage_ptx(nb, self.L.sfb_off, self.L.sfb_pitch)
+        self.text = _stage_ptx(NB, self.L.sfb_off, self.L.sfb_pitch)
 
     @cute.jit
     def __call__(

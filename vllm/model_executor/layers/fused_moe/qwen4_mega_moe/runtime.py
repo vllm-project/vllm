@@ -73,9 +73,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "LAMPORT_MAX": LAMPORT_ROWS,
 }
 
-# TcGemm is built for up to this many tokens per rank, its own tables for up
-# to these many tokens per source.
-TC_BUILD_MAX = 512
+# TcGemm's own tables are built for up to these many tokens per source.
 _TC_OWN_HINTS = (8, 16, 32, 64, 128)
 
 
@@ -138,6 +136,7 @@ class Qwen4MegaMoEWorkspace:
 
         from .tc_gemm import FLAG_WORDS as TC_FLAG_WORDS
         from .tc_gemm import job_flag_words
+        from .tc_gemm import max_tokens as tc_limit
 
         assert group.size() == NUM_RANKS
         self.group = group
@@ -284,17 +283,27 @@ class Qwen4MegaMoEWorkspace:
         self.fc1_exact_tiles = 1
         # Up to this many tokens one TcGemm launch replaces FC1 and FC2 (no
         # direct writes); up to tiny_sort_tokens (where DispatchSort does not
-        # sort) it builds its tables from the received routing.
-        self.tc_max_tokens = min(_switch_point("TC_MAX"), TC_BUILD_MAX)
+        # sort) it builds its tables from the received routing. Its tables are
+        # sized for tc_max_tokens here.
+        self.tc_max_tokens = _switch_point("TC_MAX")
+        if self.tc_max_tokens > tc_limit():
+            raise ValueError(
+                f"qwen4_mega_moe: Q4MOE_TC_MAX={self.tc_max_tokens} is above "
+                f"{tc_limit()} tokens per rank, the most TcGemm's tables can "
+                f"address ({NUM_RANKS} x that many received rows, 16-bit list "
+                "positions)."
+            )
         if self.tiny_sort_tokens > min(self.tc_max_tokens, _TC_OWN_HINTS[-1]):
             raise ValueError(_NO_TINY_SORT)
-        self._tc_recv = NUM_RANKS * min(self.cap, TC_BUILD_MAX)
+        self._tc_tokens = min(self.cap, self.tc_max_tokens)
         # With own tables DispatchSort launches TcGemm at its start, and
         # TcGemm waits for the exchange flags itself.
         self.tc_early = 1
         self.tc_flags = torch.zeros(TC_FLAG_WORDS, dtype=torch.int32, device=device)
         self.tc_job_flags = torch.zeros(
-            job_flag_words(self._tc_recv), dtype=torch.int32, device=device
+            job_flag_words(NUM_RANKS * self._tc_tokens, _TC_OWN_HINTS[-1]),
+            dtype=torch.int32,
+            device=device,
         )
         self._num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         self._tc_fns: dict = {}
@@ -566,6 +575,11 @@ class Qwen4MegaMoEWorkspace:
 
         from .tc_gemm import TcGemm
 
+        if hint > self._tc_tokens:
+            raise RuntimeError(
+                f"qwen4_mega_moe: TcGemm's tables hold {self._tc_tokens} tokens "
+                f"per rank (Q4MOE_TC_MAX at workspace creation), got {hint}"
+            )
         I32, I64 = self._I32, self._I64
         tmap13, tmap2 = self.tc_tensor_maps(w)
         args = [
@@ -592,7 +606,7 @@ class Qwen4MegaMoEWorkspace:
             k = TcGemm(
                 self._num_sms,
                 self.cap,
-                self._tc_recv,
+                NUM_RANKS * self._tc_tokens,
                 own_hint=min(own_hint, self.cap),
                 early=early,
                 evict_first=evict_first,
