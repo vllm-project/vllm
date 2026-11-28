@@ -17,7 +17,7 @@ use crate::routes::openai::utils::metrics::{
     SpeculativeDecodingMetrics, StreamingSpeculativeDecodingMetrics,
 };
 use crate::routes::openai::utils::types::{
-    ChatLogProbs, PromptLogprobs, StreamOptions, StringOrArray, Usage,
+    ChatLogProbs, PromptLogprobs, StreamOptions, StringOrArray, ThinkingLoopBreak, Usage,
 };
 
 /// Sampling parameters for the token-in/token-out generate API.
@@ -53,6 +53,8 @@ pub struct GenerateSamplingParams {
     /// Auxiliary collection bounds are not supported by this frontend yet.
     pub aux_output_start: Option<usize>,
     pub aux_output_end: Option<usize>,
+    /// Per-request control of server-configured reasoning loop breaking.
+    pub thinking_loop_break: Option<ThinkingLoopBreak>,
     /// The supported sampling parameters, lowered to the engine.
     #[serde(flatten)]
     pub inner: SamplingParams,

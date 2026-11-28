@@ -439,6 +439,9 @@ def _thinking_loop_breaks(server: RemoteOpenAIServer) -> float:
     return sum(values)
 
 
+@pytest.mark.skip_rust_frontend(
+    "rejects thinking_loop_break and does not count loop breaks"
+)
 @pytest.mark.asyncio
 async def test_thinking_loop_breaks_are_counted(loop_break_server):
     """A broken loop adds one to `vllm:thinking_loop_breaks_total` and an
