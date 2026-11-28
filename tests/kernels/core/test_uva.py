@@ -28,16 +28,32 @@ DEVICES = [
     reason="Requires CUDA UVA.",
 )
 @pytest.mark.parametrize("length", [1, 257, 1025])
-def test_sm_metadata_copy_matches_h2d(length):
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_sm_metadata_copy_matches_h2d(length, dtype):
     """Masked copies preserve all offsets and leave neighboring entries intact."""
     source = np.arange(length * 2, dtype=np.int32)[::2] - 17
-    expected = torch.full((length + 2,), -999, dtype=torch.int32, device="cuda:0")
+    expected = torch.full((length + 2,), -999, dtype=dtype, device="cuda:0")
     actual = torch.full_like(expected, -999)
     async_tensor_h2d(source, out=expected[1:-1])
-    copier = buffer_utils.SmMetadataCopy(length, torch.int32, max_concurrency=2)
+    copier = buffer_utils.SmMetadataCopy(length, dtype, max_concurrency=2)
     copier.copy(source, actual[1:-1])
     source[:] = -1
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not is_uva_available(),
+    reason="Requires CUDA UVA.",
+)
+@pytest.mark.parametrize("invalid_output", ["strided", "short"])
+def test_sm_metadata_copy_rejects_invalid_output(invalid_output):
+    source = np.arange(17, dtype=np.int32)
+    storage = torch.full((34,), -999, dtype=torch.int32, device="cuda:0")
+    out = storage[::2] if invalid_output == "strided" else storage[:16]
+    copier = buffer_utils.SmMetadataCopy(17, torch.int32, max_concurrency=2)
+    with pytest.raises(AssertionError):
+        copier.copy(source, out)
+    torch.testing.assert_close(storage, torch.full_like(storage, -999))
 
 
 @pytest.mark.skipif(

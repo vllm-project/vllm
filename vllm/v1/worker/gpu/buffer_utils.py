@@ -147,7 +147,7 @@ class UvaBufferPool:
         return uva.clone() if out is None else out.copy_(uva, non_blocking=True)
 
 
-def _metadata_sm_copy_warmup_inputs(size: int, dtype: torch.dtype) -> dict[str, Any]:
+def _copy_from_uva_warmup_inputs(size: int, dtype: torch.dtype) -> dict[str, Any]:
     return dict(
         grid=(triton.cdiv(size, 256),),
         src=TritonWarmupTensor(dtype),
@@ -157,9 +157,9 @@ def _metadata_sm_copy_warmup_inputs(size: int, dtype: torch.dtype) -> dict[str, 
     )
 
 
-@triton_kernel_dispatcher_with_warmup(warmup_inputs=_metadata_sm_copy_warmup_inputs)
-@triton.jit
-def _metadata_sm_copy(src, dst, n: tl.constexpr, BLOCK_SIZE: tl.constexpr):
+@triton_kernel_dispatcher_with_warmup(warmup_inputs=_copy_from_uva_warmup_inputs)
+@triton.jit(do_not_specialize=["n"], do_not_specialize_on_alignment=["dst"])
+def _copy_from_uva_kernel(src, dst, n, BLOCK_SIZE: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     values = tl.load(src + offsets, mask=offsets < n, other=0)
     tl.store(dst + offsets, values, mask=offsets < n)
@@ -177,14 +177,17 @@ class SmMetadataCopy:
         self._pool = UvaBufferPool(size, dtype, max_concurrency)
         self._events: list[torch.Event | None] = [None] * max_concurrency
         self._slot = 0
-        _metadata_sm_copy.register_warmup(size=size, dtype=dtype)
+        _copy_from_uva_kernel.register_warmup(size=size, dtype=dtype)
 
     def copy(self, x: np.ndarray, out: torch.Tensor) -> None:
+        assert x.ndim == out.ndim == 1
+        assert out.is_contiguous()
+        assert out.numel() >= len(x)
         event = self._events[self._slot]
         if event is not None and not event.query():
             event.synchronize()
         src = self._pool.copy_to_uva(x)
-        _metadata_sm_copy[(triton.cdiv(len(x), 256),)](src, out, len(x), 256)
+        _copy_from_uva_kernel[(triton.cdiv(len(x), 256),)](src, out, len(x), 256)
         if event is None:
             event = self._events[self._slot] = torch.Event(device=out.device)
         event.record()
