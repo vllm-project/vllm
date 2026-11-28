@@ -572,6 +572,32 @@ def test_parse_chat_messages_empty_pil_image_with_uuid(
     assert_mm_uuids(mm_uuids, 1, expected_uuids=[uuid])
 
 
+@pytest.mark.parametrize("cached_first", [True, False])
+def test_parse_chat_messages_mixed_cached_and_new_image_embeds(
+    phi3v_model_config_image_embeds, cached_first
+):
+    hidden_size = phi3v_model_config_image_embeds.get_inputs_embeds_size()
+    new_part = {
+        "type": "image_embeds",
+        "image_embeds": tensor2base64(torch.randn(16, hidden_size)),
+    }
+    cached_part = {"type": "image_embeds", "image_embeds": None, "uuid": "cached"}
+    parts = [cached_part, new_part] if cached_first else [new_part, cached_part]
+
+    with pytest.raises(VLLMValidationError) as exc_info:
+        parse_chat_messages(
+            [
+                {
+                    "role": "user",
+                    "content": [*parts, {"type": "text", "text": "Compare."}],
+                }
+            ],
+            phi3v_model_config_image_embeds,
+            content_format="string",
+        )
+    assert exc_info.value.parameter == "image_embeds"
+
+
 def test_parse_chat_messages_empty_image_embeds_with_uuid(
     phi3v_model_config_image_embeds,
 ):

@@ -6,8 +6,11 @@ import weakref
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
+from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
+from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 
 
 @pytest.mark.asyncio
@@ -147,3 +150,10 @@ async def test_resolve_items_clears_tracked_items_on_failure():
         await tracker.resolve_items()
 
     assert not tracker._items_by_modality
+
+
+def test_get_embeds_data_rejects_mixed_tensor_and_dict_items():
+    items = [torch.zeros(4, 8), {"image_embeds": torch.zeros(4, 8)}]
+    with pytest.raises(VLLMValidationError) as exc_info:
+        _get_embeds_data("image", items, MagicMock())
+    assert exc_info.value.parameter == "image_embeds"
