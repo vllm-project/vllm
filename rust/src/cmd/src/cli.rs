@@ -1685,10 +1685,11 @@ impl ServeArgs {
 
     pub(super) async fn resolve_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
         if let Some(value) = self.managed_engine.max_model_len.as_deref() {
-            return parse_human_readable_int(value)
+            let max_model_len = parse_human_readable_int(value)
                 .and_then(|n| u32::try_from(n).ok())
                 .and_then(NonZeroU32::new)
-                .context("remote --max-model-len must be a positive token count");
+                .context("remote --max-model-len must be a positive token count")?;
+            return Ok(max_model_len);
         }
         let sources = self.runtime.model_args().file_sources();
         sources
