@@ -258,3 +258,35 @@ def test_gemma_rms_norm_mixed_input_weight_dtype(default_vllm_config) -> None:
 
     assert out.dtype == x.dtype
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA kernel")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("layout", ["odd_row_stride", "odd_start_offset"])
+def test_rms_norm_unaligned_strided_input(dtype: torch.dtype, layout: str) -> None:
+    """Rows of a strided view need not start on a 16-byte boundary; the kernel
+    must not use vector loads there."""
+    from vllm import _custom_ops as ops
+
+    set_random_seed(0)
+    if layout == "odd_row_stride":
+        x = torch.randn(15, 1025, dtype=dtype, device="cuda")[:, :1024]
+    else:
+        x = torch.randn(15 * 1024 + 1, dtype=dtype, device="cuda")[1:].view(15, 1024)
+    weight = torch.randn(1024, dtype=dtype, device="cuda")
+    out = torch.empty(15, 1024, dtype=dtype, device="cuda")
+    ops.rms_norm(out, x, weight, 1e-6)
+    expected = torch.empty_like(out)
+    ops.rms_norm(expected, x.contiguous(), weight, 1e-6)
+    torch.testing.assert_close(out, expected, **_rms_norm_tolerance(dtype))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA kernel")
+def test_fused_add_rms_norm_rejects_transposed_input() -> None:
+    from vllm import _custom_ops as ops
+
+    x = torch.randn(64, 32, dtype=torch.float16, device="cuda").t()
+    residual = torch.randn(32, 64, dtype=torch.float16, device="cuda")
+    weight = torch.ones(64, dtype=torch.float16, device="cuda")
+    with pytest.raises(RuntimeError):
+        ops.fused_add_rms_norm(x, residual, weight, 1e-6)
