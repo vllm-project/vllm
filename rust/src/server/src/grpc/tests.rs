@@ -933,7 +933,7 @@ async fn grpc_llm_uses_worker_default_with_frontend_aliases() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("config.json"),
-        r#"{"model_type":"qwen3","vocab_size":128,"max_position_embeddings":512}"#,
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
     )
     .unwrap();
     let mut frontend =
