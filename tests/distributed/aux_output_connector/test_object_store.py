@@ -518,10 +518,11 @@ def test_writer_does_not_block_while_the_store_refuses_every_write(monkeypatch):
     # finds the queue full.
     longest, fullest, start = 0.0, 0, time.monotonic()
     while time.monotonic() - start < 3.5:
+        with writer._cond:
+            fullest = max(fullest, writer._num_queued())
         before = time.monotonic()
         writer.put(_objects(f"h/{before}"))
         longest = max(longest, time.monotonic() - before)
-        fullest = max(fullest, len(writer._pending))
         time.sleep(0.01)
     assert longest < 0.5 and fullest == 2
     # A put that lands ends it: batches are written again.
