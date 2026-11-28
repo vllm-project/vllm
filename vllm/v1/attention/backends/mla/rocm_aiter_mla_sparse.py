@@ -1229,7 +1229,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         attn_metadata: ROCMAiterMLASparseMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         num_tokens = q.shape[0]
-        base_mla_num_heads = AiterMLAHelper.get_actual_mla_num_heads(self.num_heads)
+        base_mla_num_heads = AiterMLAHelper.get_actual_mla_num_heads(q.shape[1])
         mla_num_heads = base_mla_num_heads
         need_lse = self.sinks is not None
         from vllm.platforms.rocm import on_gfx942
