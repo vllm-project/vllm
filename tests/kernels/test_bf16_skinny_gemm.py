@@ -118,12 +118,6 @@ QWEN4_EXP_SM90_CASES = [
     for num_tokens, config in plans.items()
 ]
 
-QWEN4_EXP_SM100_CASES = [
-    (n, k, num_tokens, config)
-    for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM100_GEMM_PLANS.items()
-    for num_tokens, config in plans.items()
-]
-
 QWEN4_EXP_SM121_CASES = [
     (n, k, num_tokens, config)
     for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM121_GEMM_PLANS.items()
@@ -879,8 +873,8 @@ def test_qwen4_exp_hopper_plans_are_valid() -> None:
 @pytest.mark.parametrize(
     "capability,expected_plans",
     [
-        ((10, 3), qwen4_exp_gemm.QWEN4_EXP_SM103_GEMM_PLANS),
-        ((10, 0), qwen4_exp_gemm.QWEN4_EXP_SM100_GEMM_PLANS),
+        ((10, 3), {}),
+        ((10, 0), {}),
         ((9, 0), qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS),
         ((12, 1), qwen4_exp_gemm.QWEN4_EXP_SM121_GEMM_PLANS),
         ((12, 0), {}),
@@ -1083,29 +1077,6 @@ def test_qwen4_exp_sm90_selected_shapes(
     assert cosine > 0.999
 
 
-@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM100_CASES)
-def test_qwen4_exp_sm100_selected_shapes(
-    n: int,
-    k: int,
-    num_tokens: int,
-    config: SkinnyGemmConfig,
-) -> None:
-    _require_capability_and_cute((10, 0))
-    torch.manual_seed(42 + num_tokens)
-    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
-    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
-
-    selected = qwen4_exp_gemm.QWEN4_EXP_SM100_GEMM_PLANS[(n, k)][num_tokens]
-    assert selected == config
-    output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
-
-    reference = torch.nn.functional.linear(x, weight)
-    cosine = torch.nn.functional.cosine_similarity(
-        output.float().flatten(), reference.float().flatten(), dim=0
-    ).item()
-    assert cosine > 0.999
-
-
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM121_CASES)
 def test_qwen4_exp_sm121_selected_shapes(
     n: int,
@@ -1127,6 +1098,24 @@ def test_qwen4_exp_sm121_selected_shapes(
         output.float().flatten(), reference.float().flatten(), dim=0
     ).item()
     assert cosine > 0.999
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+def test_no_skinny_gemm_plans_on_sm100_sm103(
+    monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int]
+) -> None:
+    """SM100/SM103 BF16 GEMMs use only FlashInfer CuTe-DSL or F.linear."""
+    monkeypatch.setattr(
+        skinny_plans.current_platform, "get_device_capability", lambda: capability
+    )
+    monkeypatch.setattr(
+        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True
+    )
+    assert capability not in skinny_plans.SKINNY_GEMM_PLANS_BY_CAPABILITY
+    # Shapes that had SM100/SM103 plans (GDN in_proj_ba, LM head, dense Qwen3 o).
+    for n, k in ((32, 4096), (62080, 4096), (5120, 4096)):
+        assert skinny_plans.get_skinny_gemm_plan(n, k) is None
+    assert capability not in qwen4_exp_gemm.QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY
 
 
 @pytest.mark.parametrize(

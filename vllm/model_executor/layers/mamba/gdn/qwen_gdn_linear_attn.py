@@ -824,7 +824,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and vllm_config.lora_config is None
         )
         # linear_backend=auto runs BF16 GEMMs with M <= 32 on FlashInfer
-        # CuTe-DSL; keep ba on the default GEMM so that the overlap stays on.
+        # CuTe-DSL; keep ba on cuda_unquantized_gemm (F.linear on SM100/SM103)
+        # so that the overlap stays on.
         if overlap_ba and ba_method._auto_cutedsl:
             ba_method._gemm_impl = cuda_unquantized_gemm
         if overlap_ba and ba_method._gemm_impl is cuda_unquantized_gemm:
