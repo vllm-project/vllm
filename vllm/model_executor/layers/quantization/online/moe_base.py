@@ -34,6 +34,7 @@ class OnlineMoEMethodBase(OnlineRequantizationMixin, FusedMoEMethodBase):
         super().__init__(moe)
 
     def _source_intermediate_width(self, layer: torch.nn.Module) -> int:
+        """Per-partition intermediate width that the loaded weights fill."""
         return layer.moe_config.intermediate_size_per_partition_unpadded
 
     def create_weights(

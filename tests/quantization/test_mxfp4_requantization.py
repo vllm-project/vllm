@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MXFP4 MoE weights as a source for online block-FP8 requantization."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -10,6 +12,7 @@ import torch
 import vllm.model_executor.layers.quantization.online.fp8 as online_fp8
 from tests.quantization.utils import quant_config_args
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config.kernel import KernelConfig
 from vllm.logger import _print_warning_once
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
@@ -39,7 +42,10 @@ def _reference(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return values * factors.repeat_interleave(32, dim=-1)
 
 
-def _mxfp4(rows: int, cols: int, low: int, high: int, seed: int = 0):
+def _mxfp4(
+    rows: int, cols: int, low: int, high: int, seed: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Random packed MXFP4 codes with E8M0 scales in `[low, high]`."""
     generator = torch.Generator().manual_seed(seed)
     weight = torch.randint(
         0, 256, (rows, cols // 2), dtype=torch.uint8, generator=generator
@@ -159,14 +165,8 @@ def test_power_of_two_block_fp8_keeps_mxfp4_exact(
 @pytest.mark.parametrize("dispatcher", [False, True])
 @pytest.mark.parametrize("stage1", [False, True])
 def test_block_fp8_silu_limit_requires_dispatch_and_ck_stage1(
-    monkeypatch, dispatcher, stage1
-):
-    import sys
-    from types import ModuleType
-    from typing import Any
-
-    from vllm._aiter_ops import rocm_aiter_ops
-
+    monkeypatch: pytest.MonkeyPatch, dispatcher: bool, stage1: bool
+) -> None:
     fused: Any = ModuleType("aiter.fused_moe")
     # Older AITER already accepts the argument on the outer fused_moe.
     fused.fused_moe = lambda swiglu_limit: None
