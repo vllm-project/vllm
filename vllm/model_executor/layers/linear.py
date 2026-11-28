@@ -24,6 +24,7 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+from vllm.model_executor.layers.comm_hook import CommHook
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
@@ -46,6 +47,10 @@ from vllm.model_executor.parameter import (
     RowvLLMParameter,
 )
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_reduce_scatter,
+)
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -65,6 +70,23 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     # ModelOptLinearMethod self-registers via
     # register_weight_loader_v2_supported_method (see modelopt.py).
 ]
+
+
+def _get_forward_input(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> torch.Tensor:
+    if args:
+        return args[0]
+    return next(iter(kwargs.values()))
+
+
+def _replace_forward_input(
+    args: tuple[Any, ...], kwargs: dict[str, Any], x: torch.Tensor
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    if args:
+        return (x, *args[1:]), kwargs
+    input_name = next(iter(kwargs))
+    return args, {**kwargs, input_name: x}
 
 
 def register_weight_loader_v2_supported_method(cls):
@@ -269,6 +291,60 @@ class LinearBase(PluggableLayer):
     """
 
     requires_unquantized_input = False
+
+    def __new__(cls, *args, **kwargs):
+        # OOT replacements may not call the in-tree Linear __init__, so install
+        # the wrapper before either initializer runs.
+        module = super().__new__(cls)
+        comm_hook = CommHook(module)
+        object.__setattr__(module, "comm_hook", comm_hook)
+        object.__setattr__(module, "forward", comm_hook)
+        return module
+
+    def configure_sp(
+        self,
+        boundary: Any,
+        sp_num_tokens: Callable[[], int | None],
+    ) -> None:
+        self._sp_boundary = boundary
+        self._sp_num_tokens = sp_num_tokens
+
+    def pre_comm_hook(
+        self,
+        comm_hook: CommHook,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """Run communication owned by this linear before its GEMM.
+
+        OOT implementations should override the communication hooks instead
+        of issuing the same collectives from ``forward``.
+        """
+        return args, kwargs
+
+    def post_comm_hook(self, comm_hook: CommHook, output: Any) -> Any:
+        return output
+
+    def supports_sp_fusion(self) -> bool:
+        """Whether the communication hook may bypass this layer's GEMM."""
+        return True
+
+    def execute_gemm(
+        self,
+        input_: torch.Tensor | QuantizedActivation,
+        bias: Parameter | None,
+    ) -> torch.Tensor:
+        """Execute the GEMM selected by this layer's communication hook."""
+        comm_hook: CommHook | None = getattr(self, "comm_hook", None)
+        if comm_hook is not None:
+            fused_output = comm_hook.consume_fused_gemm_output()
+            if fused_output is not None:
+                return fused_output
+            if comm_hook.skip_gemm:
+                assert isinstance(input_, torch.Tensor)
+                return input_
+        apply = partial(self.quant_method.apply, self, bias=bias)
+        return apply_flattened(apply, input_)
 
     def __init__(
         self,
@@ -624,21 +700,36 @@ class ColumnParallelLinear(LinearBase):
             loaded_weight = loaded_weight.reshape(1)
         param.load_column_parallel_weight(loaded_weight=loaded_weight)
 
+    def pre_comm_hook(
+        self,
+        comm_hook: CommHook,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        sp_num_tokens = getattr(self, "_sp_num_tokens", None)
+        num_tokens = sp_num_tokens() if sp_num_tokens is not None else None
+        if num_tokens is None:
+            return args, kwargs
+        x = _get_forward_input(args, kwargs)
+        agmm = self._sp_boundary
+        if self.supports_sp_fusion() and agmm.can_fuse(x):
+            comm_hook.set_fused_gemm_output(agmm.fused(x, num_tokens))
+            return args, kwargs
+        return _replace_forward_input(args, kwargs, sp_all_gather(x)[:num_tokens])
+
+    def post_comm_hook(self, comm_hook: CommHook, output: Any) -> Any:
+        if self.gather_output and self.tp_size > 1:
+            if isinstance(output, tuple):
+                return tensor_model_parallel_all_gather(output[0]), output[1]
+            return tensor_model_parallel_all_gather(output)
+        return output
+
     def forward(
         self,
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         bias = self.bias if not self.skip_bias_add else None
-
-        # Matrix multiply.
-        apply = partial(self.quant_method.apply, self, bias=bias)
-        output_parallel = apply_flattened(apply, input_)
-
-        if self.gather_output and self.tp_size > 1:
-            # All-gather across the partitions.
-            output = tensor_model_parallel_all_gather(output_parallel)
-        else:
-            output = output_parallel
+        output = self.execute_gemm(input_, bias)
 
         if not self.return_bias:
             return output
@@ -1865,6 +1956,50 @@ class RowParallelLinear(LinearBase):
 
         param.load_row_parallel_weight(loaded_weight=loaded_weight)
 
+    def pre_comm_hook(
+        self,
+        comm_hook: CommHook,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        sp_num_tokens = getattr(self, "_sp_num_tokens", None)
+        comm_hook.num_tokens = (
+            sp_num_tokens() if sp_num_tokens is not None else None
+        )
+        comm_hook.enable_sp = comm_hook.num_tokens is not None
+        if not comm_hook.enable_sp:
+            return args, kwargs
+        x = _get_forward_input(args, kwargs)
+        mmrs = self._sp_boundary
+        if self.supports_sp_fusion() and mmrs.can_fuse(x):
+            comm_hook.fused_input = x
+            comm_hook.run_fused = True
+            comm_hook.skip_gemm = True
+        return args, kwargs
+
+    def post_comm_hook(self, comm_hook: CommHook, output: Any) -> Any:
+        if not comm_hook.enable_sp:
+            if self.reduce_results and self.tp_size > 1:
+                if isinstance(output, tuple):
+                    return tensor_model_parallel_all_reduce(output[0]), output[1]
+                return tensor_model_parallel_all_reduce(output)
+            return output
+        if comm_hook.run_fused:
+            assert comm_hook.fused_input is not None
+            assert comm_hook.num_tokens is not None
+            output = self._sp_boundary.fused(
+                comm_hook.fused_input, comm_hook.num_tokens
+            )
+            if self.return_bias:
+                output = (
+                    output,
+                    self.bias if self.skip_bias_add else None,
+                )
+            return output
+        if isinstance(output, tuple):
+            return sp_reduce_scatter(output[0]), output[1]
+        return sp_reduce_scatter(output)
+
     def forward(
         self,
         input_,
@@ -1881,13 +2016,7 @@ class RowParallelLinear(LinearBase):
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        apply = partial(self.quant_method.apply, self, bias=bias_)
-        output_parallel = apply_flattened(apply, input_parallel)
-
-        if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
-        else:
-            output = output_parallel
+        output = self.execute_gemm(input_parallel, bias_)
 
         if not self.return_bias:
             return output
