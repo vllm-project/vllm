@@ -507,7 +507,7 @@ aucune tâche exécutée).
 
 ```python
 from openai import OpenAI
-c = OpenAI(base_url="http://127.0.0.1:5029/v1", api_key="local")  # clé non vérifiée : bind loopback
+c = OpenAI(base_url="http://127.0.0.1:5029/v1", api_key="local")  # loopback : servi sans clé (§4ter)
 r = c.chat.completions.create(model="voltron-harness", messages=[{"role": "user", "content":
     '{"type": "extract", "data": "Rapport : temp 42, score 97", "fields": ["temp", "score"]}'}])
 print(r.choices[0].message.content)   # -> {"ok": true, "stage": "a", "answer": "{...}", ...}
@@ -526,9 +526,11 @@ HTTP 200 + `ok: false` (lire `detail`), HTTP 400 seulement pour un corps
 malformé (`messages` absent ou sans message `user`). Le compteur d'adoption
 ne compte que les tâches réellement exécutées ; carte d'emploi et refus
 (`help`/`batch`/`invalid`) exclus, `X-Voltron-Probe: 1` exempte tout.
-**Le service reste en bind loopback** : une exposition via le hub claudish est
-une question ouverte (posée sur `global` et à claudish-2c le 25/11), pas un
-acquis — d'ici là, la façade sert les clients locaux de po-2028.
+**Exposition (28/11, §4ter)** : l'écoute est ouverte sur le LAN, gardée par une
+clé entrante obligatoire (`VOLTRON_BIND` non-loopback refuse de démarrer sans
+`VOLTRON_INBOUND_KEY`). Ce qui reste ouvert est l'entrée d'endpoint
+`voltron-harness` au hub claudish (propriétaire po-2025:claudish) — d'ici là,
+la façade sert les clients locaux de po-2028 ; un appel distant porte la clé.
 
 ## 6d. Attribution des appels (26/11) — savoir QUI appelle
 
