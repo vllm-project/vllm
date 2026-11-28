@@ -248,9 +248,18 @@ class EPLBConfig:
     into the same file. A missing or unreadable file starts from the identity
     placement."""
 
+    tier_hysteresis: float = Field(default=1.1, ge=1.0)
+    """With expert slots in tiers (`TieredExpertWeight`), an expert in a slow
+    slot takes the fast slot of a rank's least-loaded fast expert only
+    while it carries more than this times that expert's load, so experts of
+    near-equal load do not move back and forth."""
+
     def compile_factors(self) -> CompileFactors:
-        # Where the loads are kept does not change the graph.
-        return get_compile_factors(self, ignored_factors={"state_path"})
+        # Where the loads are kept and when experts change tiers do not
+        # change the graph.
+        return get_compile_factors(
+            self, ignored_factors={"state_path", "tier_hysteresis"}
+        )
 
     @property
     def migration_batching_enabled(self) -> bool:

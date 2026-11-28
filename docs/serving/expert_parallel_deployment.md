@@ -270,6 +270,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB for reduced latency overhead | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `tier_hysteresis` | With expert slots in tiers (experts that hand EPLB `TieredExpertWeight`s), a rearrangement moves an expert from a slow slot into a rank's least-loaded fast slot only while it carries more than this times that expert's load | `1.1` |
 | `state_path` | JSON file of the expert loads per MoE layer. At start the experts are placed by the loads found in it (one blocking rearrangement before the memory profile); each rearrangement writes the loads of the window it used. A missing or unreadable file starts from the identity placement | `null` |
 
 For example:

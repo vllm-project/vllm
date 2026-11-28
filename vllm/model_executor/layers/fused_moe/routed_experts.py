@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -34,6 +34,7 @@ from vllm.model_executor.utils import copy_weight_, kernel_parameters
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.expert_weights import ExpertWeight
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 
 
@@ -1328,7 +1329,7 @@ class RoutedExperts(PluggableLayer):
 
         return fused_mapping + per_expert_mapping
 
-    def get_expert_weights(self) -> Iterable[torch.Tensor]:
+    def get_expert_weights(self) -> "Sequence[ExpertWeight]":
         def _maybe_make_contiguous(
             name: str, p: torch.nn.Parameter
         ) -> torch.nn.Parameter:
@@ -1366,6 +1367,12 @@ class RoutedExperts(PluggableLayer):
             return torch.nn.Parameter(
                 torch.transpose(p.data, 1, 2), requires_grad=False
             )
+
+        moe_kernel = getattr(self.quant_method, "moe_kernel", None)
+        if moe_kernel is not None:
+            slots = moe_kernel.fused_experts.eplb_expert_weights(self)
+            if slots is not None:
+                return slots
 
         # Kernel views of the params: live ones only, under their runtime names
         # (an aliased checkpoint name such as `w13_weight_packed` is reported as
