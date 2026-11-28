@@ -12,7 +12,6 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/models/test_initialization.py
   - tests/models/registry.py
-  - tests/models/test_minicpm5_moe.py
   - tests/models/test_beam_construction.py
   - tests/models/test_beam_numerics.py
   - tests/models/test_beam_weight_mapping.py
