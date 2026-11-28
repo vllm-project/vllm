@@ -943,10 +943,20 @@ async fn grpc_llm_uses_worker_default_with_frontend_aliases() {
     let state = crate::build_state(&frontend, crate::LlmSource::Provided(Box::new(llm)))
         .await
         .unwrap();
-    let mut stream = state.llm().generate(grpc_llm_request()).await.unwrap();
+    let request = axum::http::Request::post("/v1/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            r#"{"model":"chat","prompt":[21,43],"max_tokens":3,"return_token_ids":true}"#,
+        ))
+        .unwrap();
+    let response = crate::routes::build_router(state).oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let completion: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, axum::http::StatusCode::OK, "{completion}");
     assert_eq!(
-        stream.next().await.unwrap().unwrap().token_ids,
-        [u32::from(b'h')]
+        completion["choices"][0]["token_ids"],
+        serde_json::json!([104, 105, 33])
     );
     engine_task.await.expect("mock engine task");
     server_task.abort();
@@ -2252,13 +2262,14 @@ async fn grpc_without_keepalive_keeps_unresponsive_connection_open() {
     server_task.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn dropping_generate_stream_aborts_before_engine_output() {
+async fn assert_drop_aborts_before_engine_output<C, S>(
+    engine_id: impl Into<EngineId>,
+    open_stream: impl AsyncFnOnce(Channel) -> (C, S),
+) {
     let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
     let (inference_service, control_service, engine_health, engine_task) =
         setup_grpc_service_with_engine_script(
-            b"engine-grpc-cancel-pending-output".to_vec(),
+            engine_id,
             default_ready_response(),
             Arc::new(FakeTextBackend::default()),
             None,
@@ -2286,21 +2297,7 @@ async fn dropping_generate_stream_aborts_before_engine_output() {
         tokio_util::sync::CancellationToken::new(),
     )
     .await;
-    let mut client = InferenceClient::new(channel);
-    let stream = client
-        .generate_stream(pb::GenerateRequest {
-            request_id: "test-cancel-pending-output".to_string(),
-            model: "test-model".to_string(),
-            prompt: Some(pb::generate_request::Prompt::Text("hello".to_string())),
-            stopping: Some(pb::StoppingCriteria {
-                max_new_tokens: 10,
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await
-        .expect("start generation")
-        .into_inner();
+    let (_client, stream) = open_stream(channel).await;
     tokio::time::timeout(Duration::from_secs(5), submitted_rx)
         .await
         .expect("timed out waiting for engine submission")
@@ -2317,46 +2314,43 @@ async fn dropping_generate_stream_aborts_before_engine_output() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn grpc_llm_cancels_unpolled_stream_on_drop() {
-    let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
-    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
-        b"engine-grpc-llm-cancel-pending-output".to_vec(),
-        default_ready_response(),
-        Arc::new(FakeTextBackend::default()),
-        None,
-        move |dealer, _push| {
-            boxed_test_future(async move {
-                let add = recv_engine_message(dealer).await;
-                assert_eq!(add[0].as_ref(), &[0x00]);
-                let request = decode_add_request(&add);
-                submitted_tx.send(()).expect("signal submitted request");
-
-                // A queued request produces no output before cancellation.
-                let abort = recv_engine_message(dealer).await;
-                assert_eq!(abort[0].as_ref(), &[0x01]);
-                let request_ids: Vec<String> =
-                    rmp_serde::from_slice(&abort[1]).expect("decode abort request IDs");
-                assert_eq!(request_ids, [request.request_id]);
-            })
+async fn dropping_generate_stream_aborts_before_engine_output() {
+    assert_drop_aborts_before_engine_output(
+        b"engine-grpc-cancel-pending-output",
+        async |channel| {
+            let mut client = InferenceClient::new(channel);
+            let stream = client
+                .generate_stream(pb::GenerateRequest {
+                    request_id: "test-cancel-pending-output".to_string(),
+                    model: "test-model".to_string(),
+                    prompt: Some(pb::generate_request::Prompt::Text("hello".to_string())),
+                    stopping: Some(pb::StoppingCriteria {
+                        max_new_tokens: 10,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .expect("start generation")
+                .into_inner();
+            (client, stream)
         },
     )
     .await;
-    let (channel, server_task) =
-        start_grpc_test_server(inference, control, health, Default::default()).await;
-    let llm = GrpcLlm::new(channel, 512);
-    let stream = llm.generate(grpc_llm_request()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), submitted_rx)
-        .await
-        .expect("timed out waiting for engine submission")
-        .expect("engine submission signal");
+}
 
-    drop(stream);
-
-    let result = tokio::time::timeout(Duration::from_secs(5), engine_task).await;
-    server_task.abort();
-    result
-        .expect("dropping the stream must cancel the request")
-        .expect("mock engine task");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn grpc_llm_cancels_unpolled_stream_on_drop() {
+    assert_drop_aborts_before_engine_output(
+        b"engine-grpc-llm-cancel-pending-output",
+        async |channel| {
+            let llm = GrpcLlm::new(channel, 512);
+            let stream = llm.generate(grpc_llm_request()).await.unwrap();
+            (llm, stream)
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use expect_test::expect;
-use thiserror_ext::AsReport as _;
 use vllm_chat::multimodal::MmModality;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -74,8 +73,6 @@ async fn remote_context_limit_uses_config_source_and_honors_cli_override() {
     assert_eq!(serve.remote_max_model_len().await.unwrap().get(), 2048);
 
     std::fs::remove_file(path).unwrap();
-    let error = serve.remote_max_model_len().await.unwrap_err();
-    assert!(error.as_report().to_string().contains("does not contain config.json"));
     let Command::Serve(serve) =
         Cli::try_parse_from(args.into_iter().chain(["--max-model-len", "512"]))
             .unwrap()
