@@ -68,7 +68,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "EARLY_TRIGGER_MAX": 384,
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736}[NUM_RANKS],
     "TC_MAX": _TC_MAX,
-    "RED_SPLIT_MAX": 512,
+    "REDUCE_SPLIT_MAX": 512,
     "FEW_CTAS_MAX": 16,
     "LAMPORT_MAX": LAMPORT_ROWS,
 }
@@ -221,11 +221,11 @@ class Qwen4MegaMoEWorkspace:
         self.chunked = os.environ.get("Q4MOE_CHUNKED", "1") == "1"
         self.chunked_min_tokens = _switch_point("CHUNKED_MIN")
         self.num_chunks = int(os.environ.get("Q4MOE_NCH", "8"))
-        self.red_warps = int(os.environ.get("Q4MOE_RED_WARPS", "3"))
-        self.red_unit = int(os.environ.get("Q4MOE_RED_UNIT", "2"))
+        self.reduce_warps = int(os.environ.get("Q4MOE_REDUCE_WARPS", "3"))
+        self.reduce_unit = int(os.environ.get("Q4MOE_REDUCE_UNIT", "2"))
         # Up to this many tokens, the flat combine reduces each token on two
         # warps (column halves): one round of loads instead of two.
-        self.red_split_max_tokens = _switch_point("RED_SPLIT_MAX")
+        self.reduce_split_max_tokens = _switch_point("REDUCE_SPLIT_MAX")
         # Up to this many tokens the flat combine (TcGemm's sizes) stores the
         # rows into the home ranks' armed landing rows without completion
         # signals. There are sl.lrows of them per source (LAMPORT_ROWS, at
@@ -356,7 +356,7 @@ class Qwen4MegaMoEWorkspace:
         bounds |= {max(b - 1, 1), b, b + 1}
         bounds |= {self.fc1_pair_min_tokens, self.fc1_sfa_warp_min_tokens}
         bounds |= {self.tc_max_tokens, self.tc_max_tokens + 1}
-        bounds |= {self.red_split_max_tokens, self.red_split_max_tokens + 1}
+        bounds |= {self.reduce_split_max_tokens, self.reduce_split_max_tokens + 1}
         bounds |= {self.few_ctas_max_tokens, self.few_ctas_max_tokens + 1}
         bounds |= {self.lamport_max_tokens, self.lamport_max_tokens + 1}
         bounds |= {b + d for b in _TC_OWN_HINTS for d in (0, 1)}
@@ -374,7 +374,7 @@ class Qwen4MegaMoEWorkspace:
         pair_order: bool = False,
         pdl: bool = False,
         sort: bool = True,
-        red_split: bool = False,
+        reduce_split: bool = False,
         lamport: bool = False,
         few: bool = False,
     ):
@@ -417,7 +417,7 @@ class Qwen4MegaMoEWorkspace:
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
             )
         chunked = chunked and self.dyn and not small_c
-        red_split = red_split and not chunked
+        reduce_split = reduce_split and not chunked
         c_dyn = combine_dyn or chunked
         lamport = lamport and not (chunked or direct or c_dyn)
         kc = (
@@ -427,9 +427,9 @@ class Qwen4MegaMoEWorkspace:
             direct,
             chunked,
             self.num_chunks,
-            self.red_warps,
-            self.red_unit,
-            red_split,
+            self.reduce_warps,
+            self.reduce_unit,
+            reduce_split,
             lamport,
         )
         if kc not in self._combine_fns:
@@ -441,9 +441,9 @@ class Qwen4MegaMoEWorkspace:
                 direct_write_home_rank=direct,
                 chunked=chunked,
                 num_chunks=self.num_chunks,
-                red_warps=self.red_warps,
-                red_unit=self.red_unit,
-                red_split=red_split,
+                reduce_warps=self.reduce_warps,
+                reduce_unit=self.reduce_unit,
+                reduce_split=reduce_split,
                 lamport=lamport,
             )
             self._combine_fns[kc] = cute.compile(
@@ -667,7 +667,7 @@ class Qwen4MegaMoEWorkspace:
             pair and bool(self.fc1_pair_order),
             sg == 0,
             not own,
-            hint <= self.red_split_max_tokens,
+            hint <= self.reduce_split_max_tokens,
             hint <= self.lamport_max_tokens,
             hint <= self.few_ctas_max_tokens,
         )

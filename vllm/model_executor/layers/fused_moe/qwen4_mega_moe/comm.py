@@ -947,9 +947,9 @@ class Combine:
         direct_write_home_rank: bool = False,
         chunked: bool = False,
         num_chunks: int = 8,
-        red_warps: int = 3,
-        red_unit: int = 2,
-        red_split: bool = False,
+        reduce_warps: int = 3,
+        reduce_unit: int = 2,
+        reduce_split: bool = False,
         lamport: bool = False,
     ):
         self.cap = cap
@@ -967,7 +967,7 @@ class Combine:
         assert not lamport or not (chunked or direct_write_home_rank or dyn)
         # The flat combine reduces each token's two column halves on two
         # warps (one round of loads instead of two).
-        self.red_split = red_split
+        self.reduce_split = reduce_split
         # Rows/tokens are claimed in chunks from an atomic cursor instead of a
         # fixed stride, so CTAs that push faster take more of them.
         self.dyn = dyn
@@ -978,12 +978,12 @@ class Combine:
         self.direct_write_home_rank = direct_write_home_rank
         # Push and reduce overlap per token chunk: rows go out chunk by chunk,
         # each chunk is signalled to its home rank once all its rows landed,
-        # and ``red_warps`` warps per CTA (all warps after the push) reduce
-        # chunks as they complete, ``red_unit`` tokens per claim.
+        # and ``reduce_warps`` warps per CTA (all warps after the push) reduce
+        # chunks as they complete, ``reduce_unit`` tokens per claim.
         self.chunked = chunked
         self.num_chunks = num_chunks
-        self.red_warps = red_warps
-        self.red_unit = red_unit
+        self.reduce_warps = reduce_warps
+        self.reduce_unit = reduce_unit
         assert not chunked or (dyn and num_chunks <= MAX_CHUNKS)
         self.sl = SymmLayout(cap)
         self.ll = LocalLayout(cap)
@@ -1169,7 +1169,7 @@ class Combine:
                 if cutlass.const_expr(self.dyn):
                     ptx.st_b32(lws + ll.push_head, 0)
                 if cutlass.const_expr(self.chunked):
-                    ptx.st_b32(lws + ll.red_head, 0)
+                    ptx.st_b32(lws + ll.reduce_head, 0)
                 ptx.fence_acq_rel_gpu()
                 ptx.st_b32(lws + ll.epoch, ep + 1)
 
@@ -1245,7 +1245,7 @@ class Combine:
         # Phase 1: out[t] = sum of the partial rows of t's expert ranks
         # ------------------------------------------------------------------
         t = bidx * self.warps + warp
-        if cutlass.const_expr(self.red_split):
+        if cutlass.const_expr(self.reduce_split):
             while t < 2 * m:
                 self._reduce_token(out, ids, local, t // 2, lane, t % 2, 1)
                 t += G * self.warps
@@ -1298,7 +1298,7 @@ class Combine:
                 if tidx == d:
                     ptx.red_relaxed_sys_add(pb[d] + sl.comb_cnt + rank * 4, 1)
         t = bidx * self.warps + warp
-        if cutlass.const_expr(self.red_split):
+        if cutlass.const_expr(self.reduce_split):
             while t < 2 * m:
                 self._reduce_lamport(out, ids, local, t // 2, lane, t % 2, 1)
                 t += G * self.warps
@@ -1492,7 +1492,7 @@ class Combine:
         units = NUM_RANKS * quads
         slot = Int32(0)
         lag = 2
-        if warp < self.warps - self.red_warps:
+        if warp < self.warps - self.reduce_warps:
             # A chunk's units are accounted once `lag` newer bulk groups were
             # committed (wait_group lag), so warps do not all drain NVLink at
             # the chunk boundary.
@@ -1551,9 +1551,9 @@ class Combine:
                 self._chunk_done(lws, pb, rank, ep, cw, nu, units, lane, 0)
         self._stamp(lws, 1, 1)
 
-        ru = self.red_unit
+        ru = self.reduce_unit
         waited = Int32(-1)
-        t0 = _claim(lws + ll.red_head, ru, lane)
+        t0 = _claim(lws + ll.reduce_head, ru, lane)
         while t0 < nch * csz:
             c = t0 // csz
             if c != waited:
@@ -1564,7 +1564,7 @@ class Combine:
             while t < t_end:
                 self._reduce_token(out, ids, local, t, lane)
                 t += 1
-            t0 = _claim(lws + ll.red_head, ru, lane)
+            t0 = _claim(lws + ll.reduce_head, ru, lane)
 
 
 @cute.jit

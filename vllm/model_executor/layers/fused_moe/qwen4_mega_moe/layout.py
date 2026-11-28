@@ -237,7 +237,7 @@ class LocalLayout:
             ("push_head", 4, LINE),
             # chunked combine: reduce cursor, completed chunks, completed push
             # units per token chunk ([MAX_CHUNKS], LINE apart)
-            ("red_head", 4, LINE),
+            ("reduce_head", 4, LINE),
             ("chunks_done", 4, LINE),
             ("chunk_cnt", MAX_CHUNKS * LINE, LINE),
             ("tile_expert", self.max_tiles * 4, LINE),
@@ -307,8 +307,8 @@ class LocalLayout:
         return self._off["push_head"]
 
     @property
-    def red_head(self) -> int:
-        return self._off["red_head"]
+    def reduce_head(self) -> int:
+        return self._off["reduce_head"]
 
     @property
     def chunks_done(self) -> int:
