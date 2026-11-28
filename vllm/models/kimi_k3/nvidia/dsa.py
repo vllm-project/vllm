@@ -775,7 +775,7 @@ class KimiK3DSAAttention(nn.Module):
         attn = cast(Any, self.mla_attn.mla_attn)
         input_weight, query_weight = self._packed
         q_c, kv_c, k_pe, index_k, index_weights = low_latency_linear(
-            hidden_states, input_weight
+            hidden_states, input_weight, self.fused_qkv_a_proj.quant_method._gemm_impl
         ).split(
             [
                 self.q_lora_rank,
@@ -823,7 +823,9 @@ class KimiK3DSAAttention(nn.Module):
             *caches,
         )
 
-        q, index_q = low_latency_linear(q_c, query_weight).split(
+        q, index_q = low_latency_linear(
+            q_c, query_weight, self.q_b_proj.quant_method._gemm_impl
+        ).split(
             [
                 self.num_local_heads * self.qk_head_dim,
                 indexer.index_num_heads * indexer.index_head_dim,

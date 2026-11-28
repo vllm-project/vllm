@@ -942,6 +942,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 self.f_b_proj.weight,
                 projection_aux_stream,
                 projection_events,
+                self.in_proj_qkvgfab.quant_method._gemm_impl,
             )
             mixed_qkv, g_proj_states = projected_qkvg.split(
                 [3 * self.local_projection_size, self.local_projection_size],

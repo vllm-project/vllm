@@ -18,6 +18,7 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
@@ -73,6 +74,9 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
             if vllm_config.model_config.hf_config.model_type == "glm_moe_dsa"
             else None
         )
+        # Without a measured plan, eh_proj takes the generic unquantized GEMM
+        # dispatch (FlashInfer CuTe-DSL at low M on SM100/SM103).
+        self._eh_method = UnquantizedLinearMethod() if self._eh_plan is None else None
 
         topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -138,7 +142,10 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
             eh_input = sp_shard(eh_input)
         hidden_states = run_glm52_plan(self._eh_plan, eh_input, self.eh_proj.weight)
         if hidden_states is None:
-            hidden_states = self.eh_proj(eh_input)
+            if self._eh_method is not None and not envs.VLLM_BATCH_INVARIANT:
+                hidden_states = self._eh_method.apply(self.eh_proj, eh_input)
+            else:
+                hidden_states = self.eh_proj(eh_input)
         hidden_states, residual = self.mtp_block(
             positions=positions, hidden_states=hidden_states, residual=None
         )

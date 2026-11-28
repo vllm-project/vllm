@@ -30,9 +30,6 @@ ROUTER_SPLIT_K = (4, 4, torch.float32)
 
 # Token counts (requests x tokens per request) with a planned decode path.
 MAX_TOKENS = 64
-# BF16 projections of the DSA layer and its indexer that dsa_gemm routes.
-DSA_PROJECTIONS = ("fused_qkv_a_proj", "q_b_proj", "o_proj")
-INDEXER_PROJECTIONS = ("wq_b", "wk_weights_proj")
 
 
 def _override(obj, name: str, value, enabled: bool):
@@ -356,27 +353,10 @@ class SpecializedDecode(LayerStages):
                         layer.self_attn,
                         [b for b in self.batches if self.policy("kda", b)],
                         self.q,
-                        gemm=self.policy.enabled("kda_proj"),
                         gate_tokens=self.policy.tokens("kda_gate", "cute"),
                         fold_tokens=self.policy.tokens("kda", "split_gate"),
                     )
                     self.kda[layer.layer_idx] = stage
-        self.routed: list[str] = []
-        if self.policy.enabled("dsa_proj"):
-            from ..linear import route
-
-            split = [b for b in self.batches if self.policy("dsa_proj", b)]
-            for layer in self.layers:
-                if layer.layer_kind != "mla":
-                    continue
-                attn = layer.self_attn
-                modules = [getattr(attn, n, None) for n in DSA_PROJECTIONS]
-                indexer = getattr(attn, "indexer", None)
-                modules += [getattr(indexer, n, None) for n in INDEXER_PROJECTIONS]
-                for m in modules:
-                    if m is not None and route(m, split):
-                        self.routed.append(m.prefix)
-            logger.info("Specialized decode routes %d DSA GEMMs", len(self.routed))
         if self.policy.enabled("dsa_indexer"):
             from ..indexer import IndexerStage
 
@@ -424,8 +404,6 @@ class SpecializedDecode(LayerStages):
             }
         self.logits_gather: Any = None
         self.logits_tokens: set[int] = set()
-        self.head: Any = None
-        self.head_tokens: set[int] = set()
 
     def build_logits(self, logits_processor, lm_head) -> None:
         """The LM head GEMM and logits all-gather at the row counts the policy
@@ -446,20 +424,6 @@ class SpecializedDecode(LayerStages):
                 capacity=max(self.logits_tokens),
                 device=weight.device,
             )
-        tokens = self.policy.tokens("logits_head", "cute")
-        if (
-            tokens
-            and logits_processor.soft_cap is None
-            and logits_processor.scale == 1.0
-        ):
-            from ..gemm import Projection
-            from ..linear import MAX_TOKENS as SKINNY_MAX_TOKENS
-
-            # Verify steps sample every token of the planned batches.
-            split_k = [m for m in self.batches if m in tokens and m > SKINNY_MAX_TOKENS]
-            head = Projection(weight, split_k)
-            self.head_tokens = {m for m in tokens if head.supports(m)}
-            self.head = head
 
     def compute_logits(self, logits_processor, lm_head, hidden_states):
         """`logits_processor(lm_head, hidden_states)` on the CuTe head GEMM and
@@ -472,10 +436,7 @@ class SpecializedDecode(LayerStages):
             or torch.cuda.is_current_stream_capturing()
         ):
             return None
-        if rows in self.head_tokens and hidden_states.is_contiguous():
-            logits = self.head(hidden_states)
-        else:
-            logits = logits_processor(lm_head, hidden_states, skip_gather=True)
+        logits = logits_processor(lm_head, hidden_states, skip_gather=True)
         return self.logits_gather(logits)[:, : logits_processor.org_vocab_size]
 
     def _build_ar_mhc(self):

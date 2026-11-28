@@ -572,7 +572,11 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 lambda: self._apply_q_lora_attention(
                     positions,
                     hidden_states,
-                    low_latency_linear(hidden_states, qkv_a_weight),
+                    low_latency_linear(
+                        hidden_states,
+                        qkv_a_weight,
+                        fused_qkv_a_g_proj.quant_method._gemm_impl,
+                    ),
                 ),
                 lambda: low_latency_linear(hidden_states, gate_weight),
                 start_event,

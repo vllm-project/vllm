@@ -24,7 +24,6 @@ from .cutedsl.host import (
     to_cute,
 )
 from .dsa_attention import head_gemv
-from .gemm import Projection
 from .kda_split import executable
 
 HEAD_DIM = 128
@@ -43,18 +42,10 @@ class KdaStage:
         attention,
         batches,
         q,
-        gemm=False,
         gate_tokens=frozenset(),
         fold_tokens=frozenset(),
     ):
         self.attention = a = attention
-        # Skinny (in_proj, o_proj) GEMMs.
-        self.projections: tuple[Projection, Projection] | None = None
-        if gemm:
-            self.projections = (
-                Projection(a.in_proj_qkvbfg_a.weight),
-                Projection(a.o_proj.weight),
-            )
         self.heads = a.local_num_heads
         # The low-rank output gate's g_b_proj as a CuTe GEMV at gate_tokens
         # (policy kda_gate): its transposed weight, [1, rank, heads x 128].
@@ -133,10 +124,7 @@ class KdaStage:
     def run(self, x, metadata, q, reduce=True):
         """The attention output, TP-reduced unless `reduce` is False."""
         a = self.attention
-        skinny = self.projections
-        if skinny is not None and not skinny[0].supports(x.shape[0]):
-            skinny = None
-        projected = skinny[0](x) if skinny is not None else a.in_proj_qkvbfg_a(x)[0]
+        projected = a.in_proj_qkvbfg_a(x)[0]
         d = self.dim
         g_a, g_b = self._g_a(projected), None
         if x.shape[0] in self.fold_tokens:
@@ -160,9 +148,7 @@ class KdaStage:
         tensors = self._operands(a.kv_cache, projected, gate, slots, out, accepted, g_b)
         views = tuple(to_cute(t, 16) for t in tensors)
         self.kernels[key](*views[:13], *self.scalars, *views[13:], stream(self.device))
-        if skinny is not None:
-            partial = skinny[1](out)
-        elif reduce:
+        if reduce:
             return a.o_proj(out)[0]
         else:
             partial = a.o_proj.quant_method.apply(a.o_proj, out)

@@ -43,21 +43,12 @@ DEFAULT = {
     "kda_gate": "1-4:cute",
     # DSA W_UV value up-projection; cuBLAS's bmm wins at 8 (2.5 vs 3.0 us).
     "dsa_value_up": "1-4:cute",
-    # DSA BF16 projections (q/kv a, q_b, o_proj, indexer wq_b) as Kimi K3's
-    # split-K GEMM, where gemm.SPLIT_K has a tactic for the shape (cuBLAS
-    # elsewhere); 1-2 tokens take the skinny GEMM.
-    "dsa_proj": "4-64:split_k",
     # The LM head's logits all-gather as one NVLink kernel straight into the
     # [rows, vocab] layout: in situ 31 / 42 us at 32 / 64 rows, NCCL all-gather
     # + permute copy 63 / 79.
     "logits_gather": "1-64:nvlink",
-    # The LM head shard GEMM: the skinny GEMM at 1-2 rows, the split-K GEMM from
-    # 4 rows (the MTP head's tactics; in situ 55 -> 51.6 us at 64 rows).
-    "logits_head": "1-64:cute",
     # Stages without a per-token choice: on at every planned step, "" runs
-    # stock. kda_proj is the KDA skinny in_proj / o_proj GEMM, which picks its
-    # own tactic per token count.
-    "kda_proj": "1-64:cute",
+    # stock.
     "dsa_indexer": "1-64:cute",
     "dsa_attn": "1-64:cute",
     "dsa_kpool": "1-64:cute",
