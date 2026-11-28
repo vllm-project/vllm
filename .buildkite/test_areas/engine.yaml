@@ -277,6 +277,7 @@ steps:
       tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_materializes_only_accepted_boundary_with_compacted_rows
       tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_postprocess_commits_staged_transition
       tests/kernels/mamba/test_ssu_dispatch.py::test_shared_prefill_selected_slots_and_reuse
+      tests/kernels/mamba/test_ssu_dispatch.py::test_shared_int8_prefill_tiny_rows_keep_valid_scales
       tests/kernels/mamba/test_ssu_dispatch.py::test_shared_fp8_prefill_tiny_rows_keep_valid_scales
       tests/kernels/mamba/test_ssu_dispatch.py::test_shared_graph_mixed_flush_checkpoint_bytes
       tests/kernels/mamba/test_ssu_dispatch.py::test_mamba2_8bit_state_copies_scale_page
