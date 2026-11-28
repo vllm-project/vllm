@@ -251,6 +251,12 @@ class TestCoerceToSchemaType:
             types = extract_types_from_schema({"type": "string"})
             assert coerce_to_schema_type("null", types) == "null"
 
+        def test_string_schema_with_constraints_keeps_null_literal_as_text(self):
+            types = extract_types_from_schema(
+                {"type": "string", "allOf": [{"minLength": 1}]}
+            )
+            assert coerce_to_schema_type("null", types) == "null"
+
         def test_json_fallback_for_unknown_type(self):
             assert coerce_to_schema_type('{"a": 1}', "unknown_type") == {"a": 1}
 
@@ -286,6 +292,22 @@ class TestExtractTypesFromSchema:
     def test_allof(self):
         schema = {"allOf": [{"type": "object"}]}
         assert extract_types_from_schema(schema) == ["object"]
+
+    def test_constraint_only_allof_choice_contributes_nothing(self):
+        # A length bound does not make a typed schema nullable.
+        schema = {"type": "string", "allOf": [{"minLength": 1}]}
+        assert extract_types_from_schema(schema) == ["string"]
+
+    def test_explicit_null_in_allof_still_nullable(self):
+        schema = {"allOf": [{"type": "null"}, {"type": "string"}]}
+        result = set(extract_types_from_schema(schema))
+        assert result == {"null", "string"}
+
+    def test_constraint_only_schema_still_defaults_to_nullable(self):
+        assert extract_types_from_schema({"allOf": [{"minLength": 1}]}) == [
+            "string",
+            "null",
+        ]
 
     def test_enum_infers_types(self):
         schema = {"enum": [1, "a", None]}
