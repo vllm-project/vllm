@@ -81,8 +81,8 @@ impl ModelFileSources {
         let source = self.hf_config.as_ref().unwrap_or(&self.model);
         let files = SourceFiles::open(source, RequiredFile::Config, self.hf_token.as_ref()).await?;
         let path = files.config_path(self.hf_config.as_ref()).await?;
-        let patched = patched_config_path(path.as_deref(), overrides)?;
-        load_model_config(patched.as_deref().or(path.as_deref()))
+        let overridden_config = materialize_config_with_overrides(path.as_deref(), overrides)?;
+        load_model_config(overridden_config.as_deref().or(path.as_deref()))
     }
 }
 
@@ -108,7 +108,9 @@ pub struct ResolvedModelFiles {
 impl ResolvedModelFiles {
     /// Materialize a merge-patched config owned by these resolved model files.
     pub fn apply_overrides(&mut self, overrides: &HfOverrides) -> Result<()> {
-        if let Some(path) = patched_config_path(self.config_path.as_deref(), overrides)? {
+        if let Some(path) =
+            materialize_config_with_overrides(self.config_path.as_deref(), overrides)?
+        {
             self.config_path = Some(path.to_path_buf());
             self.config_temp_path = Some(Arc::new(path));
         }
@@ -193,37 +195,33 @@ impl ResolvedModelFiles {
     }
 }
 
-fn patched_config_path(
+fn materialize_config_with_overrides(
     path: Option<&Path>,
     overrides: &HfOverrides,
 ) -> Result<Option<tempfile::TempPath>> {
     if overrides.is_empty() {
         return Ok(None);
     }
-    materialize_config(path, overrides).map(Some).map_err(|error| {
+    let write_config = || -> anyhow::Result<_> {
+        let mut config: serde_json::Value = match path {
+            Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+            None => serde_json::json!({}),
+        };
+        anyhow::ensure!(config.is_object(), "HF model config must be a JSON object");
+        overrides.apply(&mut config);
+        let file = tempfile::Builder::new()
+            .prefix("vllm-rs-hf-config-")
+            .suffix(".json")
+            .tempfile()?;
+        serde_json::to_writer(file.as_file(), &config)?;
+        Ok(file.into_temp_path())
+    };
+    write_config().map(Some).map_err(|error| {
         Error::Tokenizer(format!(
             "failed to materialize HF overrides: {}",
             error.as_report()
         ))
     })
-}
-
-fn materialize_config(
-    path: Option<&Path>,
-    overrides: &HfOverrides,
-) -> anyhow::Result<tempfile::TempPath> {
-    let mut config: serde_json::Value = match path {
-        Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
-        None => serde_json::json!({}),
-    };
-    anyhow::ensure!(config.is_object(), "HF model config must be a JSON object");
-    overrides.apply(&mut config);
-    let file = tempfile::Builder::new()
-        .prefix("vllm-rs-hf-config-")
-        .suffix(".json")
-        .tempfile()?;
-    serde_json::to_writer(file.as_file(), &config)?;
-    Ok(file.into_temp_path())
 }
 
 /// The file a cached snapshot must contain to be used for a source.
