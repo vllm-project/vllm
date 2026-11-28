@@ -7,6 +7,7 @@ import torch
 
 import vllm.distributed as distributed
 from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe import (
@@ -312,6 +313,72 @@ def test_fp8_block_aligned_tp_flashinfer_matches_unsharded(
             f"unsharded_fi_vs_triton_l2={cross_backend_l2.item():.6f}"
         )
         assert relative_l2 < 0.01, relative_l2.item()
+
+
+@pytest.mark.skipif(
+    not is_aiter_found_and_supported(), reason="Requires ROCm with AITER."
+)
+def test_fp8_block_aligned_tp_aiter_reload_keeps_scale_parameters(monkeypatch):
+    """AITER reads the block scales held by the quant config. After a layerwise
+    reload they must be the layer's own parameters, not the temporaries the
+    reload drops, and hold the reloaded checkpoint.
+    """
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_aiter_ops, "_FMOE_ENABLED", True)
+    generator = torch.Generator().manual_seed(0)
+
+    def checkpoint() -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        shapes = {"w1": (2, 384, 256), "w3": (2, 384, 256), "w2": (2, 256, 384)}
+        return {
+            name: (
+                torch.randn(shape, generator=generator).to(torch.float8_e4m3fn),
+                torch.rand(2, shape[1] // 128, shape[2] // 128, generator=generator)
+                + 0.1,
+            )
+            for name, shape in shapes.items()
+        }
+
+    def make() -> RoutedExperts:
+        # 192 channels per rank, padded to two whole 128x128 blocks.
+        layer = _make_fp8_tp_experts(
+            monkeypatch, 2, 0, "aiter", mock_backend=False, intermediate_size=384
+        )
+        assert layer.moe_config.tp_shard_with_padding
+        return layer
+
+    def load(layer: RoutedExperts, tensors) -> None:
+        for name, (weight, scale) in tensors.items():
+            prefix = "w2" if name == "w2" else "w13"
+            for suffix, tensor in (("weight", weight), ("weight_scale_inv", scale)):
+                param = getattr(layer, f"{prefix}_{suffix}")
+                param.weight_loader(
+                    param, tensor.to("cuda"), f"{prefix}_{suffix}", name, 0
+                )
+
+    old, new = checkpoint(), checkpoint()
+    with torch.device("cuda"), set_current_vllm_config(VllmConfig()):
+        layer = make()
+        layerwise.record_metadata_for_reloading(layer)
+        load(layer, old)
+        layer.quant_method.process_weights_after_loading(layer)
+        layerwise.initialize_layerwise_reload(layer)
+        load(layer, new)
+        layerwise.finalize_layerwise_reload(
+            layer, SimpleNamespace(dtype=torch.bfloat16)
+        )
+        expected = make()
+        load(expected, new)
+        expected.quant_method.process_weights_after_loading(expected)
+
+    quant_config = layer.quant_method.moe_quant_config
+    assert quant_config is not None
+    assert quant_config.w1_scale is layer.w13_weight_scale_inv
+    assert quant_config.w2_scale is layer.w2_weight_scale_inv
+    for name, param in expected.named_parameters():
+        assert torch.equal(getattr(layer, name).float(), param.float()), name
 
 
 def _static_fp8() -> Fp8Config:

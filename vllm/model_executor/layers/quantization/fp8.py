@@ -811,15 +811,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             and self.moe.tp_shard_with_padding
         ):
             from vllm.model_executor.model_loader.reload.layerwise import (
-                get_layerwise_info,
+                LAYERWISE_INFO,
             )
 
             # After processing, layerwise reload copies the temporary results
             # back into the original parameters and reinstalls them on the layer.
             # AITER retains scale references in its runtime quantization config.
-            saved = get_layerwise_info(layer).kernel_tensors
-            if saved is not None:
-                parameters, _ = saved
+            info = LAYERWISE_INFO.get(layer)
+            if info is not None and info.kernel_tensors is not None:
+                parameters, _ = info.kernel_tensors
                 w1_scale = parameters[f"w13_{self.weight_scale_name}"]
                 w2_scale = parameters[f"w2_{self.weight_scale_name}"]
 
