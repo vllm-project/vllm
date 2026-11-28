@@ -315,8 +315,12 @@ pub struct EngineUnsupportedArgs {
     pub default_mm_loras: Option<Unsupported>,
 
     /// Target URL to which OpenTelemetry traces will be sent.
+    ///
+    /// Accepted so that deployments sharing flags with the Python frontend
+    /// start, but the Rust frontend exports no OpenTelemetry spans.
+    // TODO: export request spans over OTLP when this is set.
     #[arg(long)]
-    pub otlp_traces_endpoint: Option<Unsupported>,
+    pub otlp_traces_endpoint: Option<Noop>,
 
     /// It makes sense to set this only if `--otlp-traces-endpoint` is set.
     #[arg(long)]

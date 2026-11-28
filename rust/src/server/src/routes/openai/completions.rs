@@ -56,13 +56,13 @@ pub(crate) fn lower_completion_request(
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
     processor: &TextRequestProcessor,
-) -> Result<TextRequest, ApiError> {
+) -> Result<Vec<TextRequest>, ApiError> {
     prepare_completion_request(request, lora_resolution, ctx, processor)
-        .map(|prepared| prepared.text_request)
+        .map(|prepared| prepared.into_iter().map(|prepared| prepared.text_request).collect())
 }
 
 /// Validate one completions request and proxy it into the shared `vllm-text`
-/// stack.
+/// stack, one text request per prompt.
 pub async fn completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -72,23 +72,22 @@ pub async fn completions(
     let request_context = resolve_request_context(&headers, body.request_id.as_deref());
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state.resolve_model_with_loras(requested_model).await;
+    let processor = state.chat.text().request_processor();
 
-    let prepared = match prepare_completion_request(
-        body,
-        &lora_resolution,
-        request_context,
-        state.chat.text().request_processor(),
-    ) {
-        Ok(prepared) => prepared,
-        Err(error) => return error.into_response(),
-    };
-    if let Err(error) = validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)
-    {
+    let mut prepared =
+        match prepare_completion_request(body, &lora_resolution, request_context, processor) {
+            Ok(prepared) => prepared,
+            Err(error) => return error.into_response(),
+        };
+    // The prompts share every request-level field; only the prompts and their
+    // echo differ.
+    let first = &prepared[0];
+    if let Err(error) = validate_n_limit(first.n.get(), state.api_server_options.max_n_sequences) {
         return error.into_response();
     }
     if let Err(error) = validate_max_output_tokens(
         "max_tokens",
-        prepared.text_request.sampling_params.max_tokens,
+        first.text_request.sampling_params.max_tokens,
         state.llm().info().max_model_len,
     ) {
         return error.into_response();
@@ -96,8 +95,8 @@ pub async fn completions(
     // Without a tokenizer, string-form logprobs would key every candidate by
     // the same empty token string. The token-ID form needs no tokenizer.
     if !state.chat.text().has_tokenizer()
-        && prepared.options.requested_logprobs.is_some()
-        && !prepared
+        && first.options.requested_logprobs.is_some()
+        && !first
             .options
             .return_tokens_as_token_ids
             .unwrap_or(state.api_server_options.default_return_tokens_as_token_ids)
@@ -108,39 +107,57 @@ pub async fn completions(
         )
         .into_response();
     }
+    let request_id = first.request_id.clone();
+    let response_model = first.response_model.clone();
     let request_span = tracing::info_span!(
         "completions",
-        request_id = %prepared.request_id,
+        request_id = %request_id,
         engine_request_id = tracing::field::Empty,
     );
+    // The prompts of a batch usually share a long prefix: tokenize them
+    // together so that it is tokenized once.
+    if prepared.len() > 1
+        && let Err(error) = processor
+            .tokenize_batch_in_place(prepared.iter_mut().map(|prepared| &mut prepared.text_request))
+    {
+        return text_submit_error("failed to submit completion request", error).into_response();
+    }
 
     let created = unix_timestamp();
     let api_server_options = state.api_server_options;
-    let text_streams = match state
-        .chat
-        .text()
-        .generate_n(prepared.text_request, prepared.n)
-        .instrument(request_span.clone())
-        .await
-    {
-        Ok(streams) => streams,
-        Err(error) => {
-            return text_submit_error("failed to submit completion request", error).into_response();
+    // Submit the prompts in index order, so that each prompt's prompt-block
+    // hashes can reuse those of the prompts before it.
+    let mut prompt_streams = Vec::with_capacity(prepared.len());
+    for prepared in prepared {
+        match state
+            .chat
+            .text()
+            .generate_n(prepared.text_request, prepared.n)
+            .instrument(request_span.clone())
+            .await
+        {
+            Ok(streams) => prompt_streams.push((prepared.options, streams)),
+            Err(error) => {
+                return text_submit_error("failed to submit completion request", error)
+                    .into_response();
+            }
         }
-    };
+    }
 
     if stream {
+        // Lowering rejects streaming several prompts.
+        let (options, text_streams) = prompt_streams.pop().expect("one streamed prompt");
         let chunk_streams = text_streams
             .into_iter()
             .map(|text_stream| {
                 completion_chunk_stream(
                     text_stream,
-                    prepared.request_id.clone(),
-                    prepared.response_model.clone(),
+                    request_id.clone(),
+                    response_model.clone(),
                     created,
                     state.system_fingerprint.clone(),
                     api_server_options,
-                    prepared.options.clone(),
+                    options.clone(),
                 )
             })
             .collect();
@@ -149,21 +166,25 @@ pub async fn completions(
 
         sse_response(sse_stream, api_server_options.sse_keep_alive_interval)
     } else {
-        let responses = future::try_join_all(text_streams.into_iter().map(|text_stream| {
-            collect_completion(
-                text_stream,
-                prepared.request_id.clone(),
-                prepared.response_model.clone(),
-                created,
-                state.system_fingerprint.clone(),
-                api_server_options,
-                prepared.options.clone(),
-            )
-        }))
-        .instrument(request_span.clone())
-        .await;
+        let responses =
+            future::try_join_all(prompt_streams.into_iter().map(|(options, text_streams)| {
+                let responses = future::try_join_all(text_streams.into_iter().map(|text_stream| {
+                    collect_completion(
+                        text_stream,
+                        request_id.clone(),
+                        response_model.clone(),
+                        created,
+                        state.system_fingerprint.clone(),
+                        api_server_options,
+                        options.clone(),
+                    )
+                }));
+                async move { responses.await.map(merge_choice_responses) }
+            }))
+            .instrument(request_span.clone())
+            .await;
         match responses {
-            Ok(responses) => Json(merge_choice_responses(responses)).into_response(),
+            Ok(responses) => Json(merge_prompt_responses(responses)).into_response(),
             Err(error) => error.into_response(),
         }
     }
@@ -183,6 +204,28 @@ fn merge_choice_responses(responses: Vec<CompletionResponse>) -> CompletionRespo
         }
         merged.choices.extend(response.choices.into_iter().map(|mut choice| {
             choice.index = index;
+            choice
+        }));
+    }
+    merged
+}
+
+/// Merge the merged responses of a batch's prompts, in prompt order, like
+/// Python's `request_output_to_completion_response`: choice `i` of prompt `p`
+/// gets index `p * n + i`, usage adds up per [`Usage::add_prompt`], the
+/// transfer params come from the first prompt, and per-request metrics are
+/// reported only for a single prompt.
+fn merge_prompt_responses(responses: Vec<CompletionResponse>) -> CompletionResponse {
+    let mut responses = responses.into_iter();
+    let mut merged = responses.next().expect("a request has at least one prompt");
+    for response in responses {
+        merged.metrics = None;
+        if let (Some(usage), Some(other)) = (&mut merged.usage, &response.usage) {
+            usage.add_prompt(other);
+        }
+        let offset = u32::try_from(merged.choices.len()).expect("choice count fits in u32");
+        merged.choices.extend(response.choices.into_iter().map(|mut choice| {
+            choice.index += offset;
             choice
         }));
     }

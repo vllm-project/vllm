@@ -34,6 +34,8 @@ pub(super) struct PreparedRequest {
     pub response_model: String,
     /// Number of choices to generate.
     pub n: NonZeroU32,
+    /// Whether the request only caches its prompt: `max_completion_tokens=0`.
+    pub prefill_only: bool,
     /// Public response rendering options for route-layer helpers.
     pub options: ResponseOptions,
     /// Lowered chat request for `vllm-chat`.
@@ -79,6 +81,10 @@ pub(super) fn prepare_chat_request(
 ) -> Result<PreparedRequest, ApiError> {
     validate::validate_request_compat(&request, &lora_resolution.model_names)?;
     let n = resolve_n(request.n)?;
+    let prefill_only = request.max_completion_tokens == Some(0);
+    if prefill_only {
+        validate::validate_prefill_only(&request)?;
+    }
 
     let prompt_truncation = resolve_generation_prompt_truncation(
         request.truncate_prompt_tokens,
@@ -86,7 +92,11 @@ pub(super) fn prepare_chat_request(
     )
     .map_err(|error| text_submit_error("invalid prompt truncation", error))?;
 
-    let request_id = format!("chatcmpl-{}", ctx.request_id);
+    let request_id = if prefill_only {
+        format!("chatprefill-{}", ctx.request_id)
+    } else {
+        format!("chatcmpl-{}", ctx.request_id)
+    };
     let response_model = lora_resolution.response_model();
     let include_reasoning = request.include_reasoning;
     let echo = request
@@ -168,7 +178,7 @@ pub(super) fn prepare_chat_request(
     )
     .map_err(|error| chat_submit_error("failed to resolve request tools", error))?;
 
-    let chat_request = ChatRequest {
+    let mut chat_request = ChatRequest {
         request_id: request_id.clone(),
         messages,
         sampling_params: SamplingParams {
@@ -178,6 +188,7 @@ pub(super) fn prepare_chat_request(
             top_k: request.top_k,
             seed: request.seed,
             max_tokens: request.max_completion_tokens,
+            prefill_only: false,
             min_tokens: request.min_tokens,
             thinking_token_budget: request.thinking_token_budget,
             logprobs,
@@ -231,11 +242,21 @@ pub(super) fn prepare_chat_request(
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
     };
+    if prefill_only {
+        // Like Python, the prefill's sampling ignores the request's: nothing
+        // is sampled or decoded.
+        chat_request.sampling_params = SamplingParams::prefill_only();
+        chat_request.decode_options = vllm_text::output::TextDecodeOptions {
+            detokenize: false,
+            ..Default::default()
+        };
+    }
 
     Ok(PreparedRequest {
         request_id,
         response_model,
         n,
+        prefill_only,
         options: ResponseOptions {
             include_usage,
             include_continuous_usage,

@@ -3872,6 +3872,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             top_k: 0,
             seed: None,
             max_tokens: 16,
+            prefill_only: false,
             min_tokens: 0,
             thinking_token_budget: None,
             logprobs: None,

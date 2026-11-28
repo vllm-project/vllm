@@ -87,6 +87,14 @@ pub struct EngineCoreSamplingParams {
     /// Maximum number of tokens to generate per output sequence.
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// Prepare the prompt's KV cache without generating output tokens.
+    ///
+    /// `max_tokens` stays `1` as the engine's capacity sentinel; the engine
+    /// finishes the request with no output tokens once the prompt is cached.
+    /// Omitted when `false`, like Python's `omit_defaults`, so engines without
+    /// the field accept ordinary requests.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prefill_only: bool,
     /// Minimum number of tokens to generate before EOS or stop-token handling.
     pub min_tokens: u32,
     /// Maximum number of reasoning ("thinking") tokens to emit before the
@@ -179,6 +187,7 @@ impl EngineCoreSamplingParams {
             top_k: 0,
             seed: None,
             max_tokens: 65536,
+            prefill_only: false,
             min_tokens: 0,
             thinking_token_budget: None,
             logprobs: None,

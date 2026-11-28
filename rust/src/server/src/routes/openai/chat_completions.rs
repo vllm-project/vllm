@@ -26,6 +26,7 @@ use vllm_chat::{
 };
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
+use vllm_text::TextOutputStreamExt as _;
 
 use self::convert::{ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
@@ -96,6 +97,12 @@ pub async fn chat_completions(
 
     let created = unix_timestamp();
     let api_server_options = state.api_server_options;
+    if prepared.prefill_only {
+        return match chat_prefill(&state, prepared, created).instrument(request_span).await {
+            Ok(response) => Json(response).into_response(),
+            Err(error) => error.into_response(),
+        };
+    }
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
@@ -155,6 +162,78 @@ pub async fn chat_completions(
             Err(error) => error.into_response(),
         }
     }
+}
+
+/// Cache the prompt of a zero-token chat completion and answer with an empty
+/// assistant message, like the Mallow Python frontend's
+/// `_create_chat_prefill`.
+async fn chat_prefill(
+    state: &AppState,
+    prepared: convert::PreparedRequest,
+    created: u64,
+) -> Result<ChatCompletionResponse, ApiError> {
+    let convert::PreparedRequest {
+        request_id,
+        response_model,
+        options,
+        chat_request,
+        ..
+    } = prepared;
+    let (stream, prompt_text) = state
+        .chat
+        .prefill(chat_request)
+        .await
+        .map_err(|error| chat_submit_error("failed to submit chat prefill", error))?;
+    let collected = stream.collect_output().await.map_err(|error| {
+        server_error!("chat prefill stream failed: {}", error.to_report_string())
+    })?;
+    if !collected.token_ids.is_empty() || !matches!(collected.finish_reason, FinishReason::Stop(_))
+    {
+        bail_server_error!("The engine did not complete a zero-output prefill.");
+    }
+    // Like Python, a prefill always reports its prompt-token details.
+    let usage = Usage::from_token_usage(collected.usage, true, None);
+    if state.api_server_options.enable_log_requests {
+        info!(
+            model = %response_model,
+            prompt_tokens = usage.prompt_tokens,
+            "chat prefill finished"
+        );
+    }
+    Ok(ChatCompletionResponse {
+        id: request_id,
+        object: "chat.completion".to_string(),
+        created,
+        model: response_model,
+        choices: vec![ChatCompletionChoice {
+            index: 0,
+            message: ChatCompletionMessage {
+                role: AssistantRole,
+                content: Some(String::new()),
+                refusal: None,
+                annotations: None,
+                audio: None,
+                function_call: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+            logprobs: None,
+            finish_reason: Some("length".to_string()),
+            stop_reason: None,
+            token_ids: options.return_token_ids.then(Vec::new),
+            routed_experts: None,
+            weight_versions: None,
+        }],
+        service_tier: None,
+        usage: Some(usage),
+        metrics: None,
+        system_fingerprint: state.system_fingerprint.clone(),
+        prompt_logprobs: None,
+        prompt_token_ids: options.return_token_ids.then(|| collected.prompt_token_ids.to_vec()),
+        prompt_text,
+        kv_transfer_params: None,
+        ec_transfer_params: None,
+    })
 }
 
 /// Merge the responses of a request's choices, in index order, like Python's

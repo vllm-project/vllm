@@ -10,6 +10,7 @@ mod byte_level_decode;
 mod error;
 mod hf;
 mod incremental;
+mod prefix_cache;
 mod tekken;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
@@ -26,6 +27,12 @@ pub use unavailable::UnavailableTokenizer;
 pub trait Tokenizer: Send + Sync {
     /// Encode one prompt string into token IDs.
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>>;
+
+    /// Encode several prompt strings, in order, exactly like [`Self::encode`]
+    /// encodes each. Backends may tokenize a prefix the texts share once.
+    fn encode_batch(&self, texts: &[&str], add_special_tokens: bool) -> Result<Vec<Vec<u32>>> {
+        texts.iter().map(|text| self.encode(text, add_special_tokens)).collect()
+    }
 
     /// Equivalent to `encode(text, false)`, except that every added,
     /// special, and control-token matcher is bypassed.

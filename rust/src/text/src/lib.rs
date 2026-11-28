@@ -144,6 +144,41 @@ impl TextRequestProcessor {
         }
     }
 
+    /// Tokenize and truncate the prompts of several requests in place, like
+    /// [`Self::tokenize_in_place`] does for each, encoding the text prompts
+    /// together so that a prefix they share is tokenized once.
+    pub fn tokenize_batch_in_place<'r>(
+        &self,
+        requests: impl IntoIterator<Item = &'r mut TextRequest>,
+    ) -> Result<()> {
+        let mut requests: Vec<_> = requests.into_iter().collect();
+        for request in &requests {
+            request.validate()?;
+        }
+        let tokenizer = self.backend.tokenizer();
+        for add_special_tokens in [false, true] {
+            let (indexes, token_ids) = {
+                let (indexes, texts): (Vec<_>, Vec<_>) = (requests.iter().enumerate())
+                    .filter(|(_, request)| request.add_special_tokens == add_special_tokens)
+                    .filter_map(|(index, request)| {
+                        Some((index, request.prompt.as_text()?.as_str()))
+                    })
+                    .unzip();
+                if texts.is_empty() {
+                    continue;
+                }
+                (indexes, tokenizer.encode_batch(&texts, add_special_tokens)?)
+            };
+            for (index, token_ids) in indexes.into_iter().zip(token_ids) {
+                requests[index].prompt = Prompt::TokenIds(token_ids);
+            }
+        }
+        for request in requests {
+            self.tokenize_in_place(request)?;
+        }
+        Ok(())
+    }
+
     /// Prepare one request's prompt tokens without generation-specific lowering.
     pub fn tokenize(&self, request: TextRequest) -> Result<Vec<u32>> {
         request.validate()?;
@@ -317,6 +352,9 @@ impl TextLlm {
         // positive temperature below 0.01 to 0.01 first, so only zero is greedy.
         if n > NonZeroU32::MIN && generate_request.sampling_params.temperature == 0.0 {
             return Err(Error::GreedyParallelSampling { n: n.get() });
+        }
+        if n > NonZeroU32::MIN && generate_request.sampling_params.prefill_only {
+            return Err(SamplingParamsError::InvalidPrefillOnly.into());
         }
 
         let raw_streams = self.submit(generate_request, n).await?;

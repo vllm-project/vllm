@@ -71,6 +71,7 @@ use crate::model_names::ServedModelNames;
 use crate::render::RenderState;
 use crate::state::AppState;
 
+mod prefill_and_batches;
 mod responses;
 
 fn request_output(

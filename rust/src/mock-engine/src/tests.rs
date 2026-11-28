@@ -7,6 +7,7 @@ use anyhow::Result;
 use futures::StreamExt as _;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use vllm_engine_core_client::mock_engine::DEFAULT_MOCK_BLOCK_SIZE;
 use vllm_engine_core_client::protocol::output::EngineCoreFinishReason;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -53,6 +54,7 @@ async fn connect_with_mock(
             vocab_size: 32_000,
             seed: 0,
             log_requests: false,
+            prefix_hash_block_size: DEFAULT_MOCK_BLOCK_SIZE,
         },
         shutdown.clone(),
     ));
@@ -139,6 +141,42 @@ async fn chunk_size_one_outputs_one_token_per_update() {
     assert_eq!(third.new_token_ids.len(), 1);
     assert_eq!(third.finish_reason, Some(EngineCoreFinishReason::Length));
     assert!(third.prefill_stats.is_none());
+    assert!(stream.next().await.is_none());
+
+    shutdown_mock(client, shutdown, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_prompt_in_an_auxiliary_frame_is_served() {
+    let ipc = IpcNamespace::new().expect("ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let (client, shutdown, task) = connect_with_mock(handshake_address, 1, 1).await;
+    let mut request = sample_request("req-long", 1);
+    request.prompt_token_ids = Some((0..4096).collect::<Vec<u32>>().into());
+    let mut stream = client.call(request).await.expect("call").into_outputs();
+
+    let output = stream.next().await.expect("output").expect("output ok");
+    assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Length));
+    assert_eq!(
+        output.prefill_stats.as_ref().expect("prefill stats").num_prompt_tokens,
+        4096
+    );
+
+    shutdown_mock(client, shutdown, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefill_only_request_stops_without_output_tokens() {
+    let ipc = IpcNamespace::new().expect("ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let (client, shutdown, task) = connect_with_mock(handshake_address, 1, 1).await;
+    let mut request = sample_request("req-prefill", 1);
+    request.sampling_params.as_mut().unwrap().prefill_only = true;
+    let mut stream = client.call(request).await.expect("call").into_outputs();
+
+    let output = stream.next().await.expect("output").expect("output ok");
+    assert!(output.new_token_ids.is_empty());
+    assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Stop));
     assert!(stream.next().await.is_none());
 
     shutdown_mock(client, shutdown, task).await;

@@ -178,6 +178,11 @@ impl ActiveRequest {
         if max_tokens == 0 {
             return Err(EngineCoreFinishReason::Length);
         }
+        // Like engine-core, a prefill-only request stops once its prompt is
+        // cached, without output tokens.
+        if sampling_params.prefill_only {
+            return Err(EngineCoreFinishReason::Stop);
+        }
 
         Ok(ActiveRequest {
             rng: StdRng::seed_from_u64(request_seed(opt.seed, engine_index, &request_id)),

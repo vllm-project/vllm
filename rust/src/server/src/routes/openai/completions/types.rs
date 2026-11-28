@@ -40,9 +40,7 @@ pub struct CompletionRequest {
     pub model: Option<String>,
 
     /// The prompt(s) to generate completions for.
-    ///
-    /// We use [`vllm_text::Prompt`] here to support token-id input.
-    pub prompt: Prompt,
+    pub prompt: CompletionPrompt,
 
     /// Echo back the prompt in addition to the completion
     #[serde(default)]
@@ -229,6 +227,43 @@ pub struct CompletionRequest {
     /// Additional fields
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+/// The `prompt` of a completions request: one prompt, or a batch of prompts
+/// that each get their own completions, like Python's
+/// `str | list[str] | list[int] | list[list[int]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum CompletionPrompt {
+    /// One prompt text or token-ID prompt.
+    Single(Prompt),
+    /// Several prompt texts.
+    Texts(Vec<String>),
+    /// Several token-ID prompts.
+    TokenIds(Vec<Vec<u32>>),
+}
+
+impl CompletionPrompt {
+    /// Whether the request lists its prompts, so that each prompt's choices
+    /// and engine request are numbered within the batch.
+    pub fn is_batch(&self) -> bool {
+        !matches!(self, Self::Single(_))
+    }
+
+    /// The prompts to complete, in index order.
+    pub fn into_prompts(self) -> Vec<Prompt> {
+        match self {
+            Self::Single(prompt) => vec![prompt],
+            Self::Texts(texts) => texts.into_iter().map(Prompt::Text).collect(),
+            Self::TokenIds(token_ids) => token_ids.into_iter().map(Prompt::TokenIds).collect(),
+        }
+    }
+}
+
+impl Default for CompletionPrompt {
+    fn default() -> Self {
+        Self::Single(Prompt::default())
+    }
 }
 
 impl Normalizable for CompletionRequest {
