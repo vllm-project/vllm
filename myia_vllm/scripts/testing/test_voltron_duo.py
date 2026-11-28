@@ -17,7 +17,13 @@ frog 82), pack réel 32/40 (18, 28). Ces tests fixent la MÉCANIQUE du service :
      ligne_cle verbatim), définitions du consommant APRÈS la taxonomie ;
   7. la requête de b : prompt SEC (ni brouillon de a, ni note de coordinateur),
      thinking coupé, clé hub, budget de jetons mesuré ;
-  8. contrat : "b" dans l'énumération de `stage` ; compteur d'usage par étage.
+  8. contrat : "b" dans l'énumération de `stage` ; compteur d'usage par étage ;
+  9. (revue #646) chaque appel au hub porte un User-Agent par étage, et le hub
+     ne reçoit JAMAIS « voltron-harness » (le hub le routerait vers ce service) ;
+     le service refuse même de démarrer avec un tel modèle dans son étage ;
+ 10. (revue #646) b échoue : le brouillon livré est celui que `detail` décrit
+     (celui de a), l'échec de b y apparaît une seule fois, et `stage` nomme le
+     dernier étage ayant tourné — sur les deux chemins, tâche et classify.
 
 Aucun moteur, aucun hub, aucun Docker : `chat` est remplacé par un routeur
 qui journalise chaque appel.
@@ -93,10 +99,10 @@ class Router:
         self.kinds = {mod.ENGINE_MODEL: "engine", DUO: "duo", COORD: "coord"}
 
     def __call__(self, url, model, messages, max_tokens=400, timeout=120,
-                 api_key=None, prefill=None, extra_body=None):
+                 api_key=None, prefill=None, extra_body=None, user_agent=None):
         call = dict(url=url, model=model, messages=messages, max_tokens=max_tokens,
                     timeout=timeout, api_key=api_key, prefill=prefill,
-                    extra_body=extra_body)
+                    extra_body=extra_body, user_agent=user_agent)
         self.calls.append(call)
         kind = self.kinds[model]
         self.n[kind] = self.n.get(kind, 0) + 1
@@ -314,6 +320,105 @@ def test_requete_du_second_lecteur():
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+# ------------------------------------------------------------------ 9, 10 (revue #646)
+
+def test_user_agent_par_etage():
+    """Le « Python-urllib/3.x » par défaut ne dit pas quel étage a appelé."""
+    scratch = tempfile.mkdtemp(prefix="vd_ua_")
+    try:
+        mod = load_module(scratch)
+        router = arm(mod, always_fail, static(GOOD), static(GOOD))
+        mod.run_task(extract_task())                       # a échoue, b passe
+        assert router.of("duo")[0]["user_agent"] == mod.UA_STAGE_B == \
+            "voltron-harness/stage-b", router.calls
+        assert router.of("coord") == []
+
+        for task in (extract_task(), classify_task()):     # a et b échouent
+            router = arm(mod, always_fail, static("aucun JSON ici"), static(GOOD))
+            mod.run_task(task)
+            assert router.of("duo")[0]["user_agent"] == mod.UA_STAGE_B, router.calls
+            assert [c["user_agent"] for c in router.of("coord")] == [mod.UA_STAGE_C], \
+                router.calls
+        assert mod.UA_STAGE_C == "voltron-harness/stage-c"
+        # l'appel moteur, lui, ne se présente pas comme un étage du hub
+        router = arm(mod, static(GOOD), static(GOOD), static(GOOD))
+        mod.run_task(extract_task())
+        assert router.of("engine")[0]["user_agent"] is None, router.calls
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_le_hub_ne_reoit_jamais_le_modele_de_la_facade():
+    """Garde à tenir (po-2025:claudish) : le hub route « voltron-harness » vers
+    CE service — le lui demander tournerait en boucle."""
+    scratch = tempfile.mkdtemp(prefix="vd_loop_")
+    try:
+        mod = load_module(scratch)
+        assert mod.FACADE_MODEL == "voltron-harness"
+        router = arm(mod, always_fail, static("aucun JSON ici"), static(GOOD))
+        mod.run_task(extract_task())
+        mod.run_task(classify_task())
+        hub_calls = [c for c in router.calls if c["url"] == mod.HUB_URL]
+        assert len(hub_calls) == 4, router.calls
+        assert all(c["model"] != mod.FACADE_MODEL for c in hub_calls), hub_calls
+        assert {c["model"] for c in hub_calls} == {DUO, COORD}
+
+        # et le service refuse de démarrer avec ce modèle dans un étage
+        def _no_bind(*args, **kwargs):
+            raise AssertionError("le serveur a démarré : la garde de boucle n'a pas tenu")
+
+        for field in ("DUO_MODEL", "HUB_MODEL"):
+            with patched(mod, field, mod.FACADE_MODEL), \
+                    patched(mod, "ThreadingHTTPServer", _no_bind):
+                try:
+                    mod.main()
+                except SystemExit as exc:
+                    assert exc.code == 2, (field, exc.code)
+                else:
+                    raise AssertionError(f"{field}=voltron-harness : démarré sans refus")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_b_echoue_le_livrable_est_celui_que_le_detail_decrit():
+    """b échoue et le coordinateur lève : la réponse portait le brouillon de b
+    avec le détail d'échec de a, et l'échec de b deux fois."""
+    scratch = tempfile.mkdtemp(prefix="vd_coh_")
+    try:
+        mod = load_module(scratch)
+        down = static(urllib.error.URLError("hub muet"))
+        router = arm(mod, always_fail, static("aucun JSON ici"), down)
+        res = mod.run_task(extract_task())
+        assert res["ok"] is False and res["stage"] == "c", res
+        assert res["answer"] == "je ne sais pas du tout", ("le brouillon de a", res)
+        assert res["detail"].count("second lecteur") == 1, res["detail"]
+        assert "phase A échouée: aucun objet JSON" in res["detail"], res["detail"]
+        assert "second lecteur frognano-test échoué" in res["detail"] and \
+            "coordinateur hub échoué" in res["detail"], res["detail"]
+
+        # b lève (pas seulement refuse) : même règle
+        router = arm(mod, always_fail, down, down)
+        res = mod.run_task(extract_task())
+        assert res["answer"] == "je ne sais pas du tout", res
+        assert res["detail"].count("second lecteur") == 1, res["detail"]
+
+        # chemin classify : le brouillon reste celui de la chaîne 2 étapes, et
+        # l'échec de b n'est répété ni quand c lève, ni quand c refuse
+        router = arm(mod, always_fail, static('{"classe": "panne", "ligne_cle": "inventée"}'),
+                     down)
+        res = mod.run_task(classify_task())
+        assert res["ok"] is False and res["stage"] == "c", res
+        assert res["detail"].count("second lecteur") == 1, res["detail"]
+        assert "coordinateur hub échoué" in res["detail"], res["detail"]
+        router = arm(mod, always_fail, static('{"classe": "panne", "ligne_cle": "inventée"}'),
+                     static("hors taxonomie et sans JSON"))
+        res = mod.run_task(classify_task())
+        assert res["ok"] is False and res["stage"] == "c", res
+        assert res["detail"].count("second lecteur") == 1, res["detail"]
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 # ------------------------------------------------------------------ 8
 
 def test_contrat_schema_et_compteur_par_etage():
@@ -361,7 +466,7 @@ def test_http_et_job_portent_le_stage_b():
 
         res = _post(port, "/v1/task", extract_task())
         assert res["stage"] == "b" and res["ok"] is True, res
-        chat = {"model": mod.ENGINE_MODEL, "messages": [
+        chat = {"model": mod.FACADE_MODEL, "messages": [
             {"role": "user", "content": json.dumps(extract_task())}]}
         res = _post(port, "/v1/chat/completions", chat)
         assert json.loads(res["choices"][0]["message"]["content"])["stage"] == "b", res

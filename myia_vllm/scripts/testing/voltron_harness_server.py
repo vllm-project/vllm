@@ -187,6 +187,10 @@ DUO_TIMEOUT_S = float(os.environ.get("VOLTRON_DUO_TIMEOUT_S", "120"))
 # thinking coupé : mesuré sur le hub — réponse directe (36 jetons), sans trace
 # de raisonnement à extraire ; chat_template_kwargs est un corps de requête.
 DUO_EXTRA_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
+# User-Agent des appels au hub (revue #646) : le « Python-urllib/3.x » par
+# défaut ne dit pas quel étage a appelé — le hub attribue ainsi b et c.
+UA_STAGE_B = "voltron-harness/stage-b"
+UA_STAGE_C = "voltron-harness/stage-c"
 
 _jobs_lock = threading.Lock()
 _jobs = {}  # id -> dict(status, name, total, done, results)
@@ -195,7 +199,7 @@ _jobs = {}  # id -> dict(status, name, total, done, results)
 # ---------------------------------------------------------------- transport
 
 def chat(url, model, messages, max_tokens=400, timeout=120, api_key=None, prefill=None,
-         extra_body=None):
+         extra_body=None, user_agent=None):
     msgs = list(messages)
     if prefill:
         msgs.append({"role": "assistant", "content": prefill})
@@ -213,6 +217,8 @@ def chat(url, model, messages, max_tokens=400, timeout=120, api_key=None, prefil
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    if user_agent:
+        headers["User-Agent"] = user_agent
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions",
                                  data=json.dumps(payload).encode(), headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -551,7 +557,8 @@ def ask_duo(prompt):
     le gate de l'appelant juge. Lève si le hub échoue — l'appelant continue."""
     return clean_answer(chat(HUB_URL, DUO_MODEL, [{"role": "user", "content": prompt}],
                             max_tokens=DUO_MAX_TOKENS, timeout=DUO_TIMEOUT_S,
-                            api_key=HUB_KEY, extra_body=DUO_EXTRA_BODY))
+                            api_key=HUB_KEY, extra_body=DUO_EXTRA_BODY,
+                            user_agent=UA_STAGE_B))
 
 
 def run_classify(t):
@@ -688,20 +695,23 @@ def run_classify(t):
     # relecture ai-01 : posés avant le test de clé, ils étiquetaient "c" une
     # phase qui n'a pas tourné et gonflaient la métrique appels/tâche).
     coord_note = ""
-    stage = "a"
+    # `stage` reste celui du dernier étage ayant TOURNÉ (b si b a échoué) : ne
+    # le remettre à "a" ici étiquetait "a" un échec de b quand c ne tourne pas.
     if HUB_KEY and HUB_URL:
         stage = "c"
         turns += 1
         try:
             out = clean_answer(chat(HUB_URL, HUB_MODEL,
                                     [{"role": "user", "content": prompt + COORD_NOTE}],
-                                    max_tokens=3000, timeout=300, api_key=HUB_KEY))
+                                    max_tokens=3000, timeout=300, api_key=HUB_KEY,
+                                    user_agent=UA_STAGE_C))
             ok, detail = gate(out)
             return {"ok": ok, "stage": stage, "answer": clean_answer(out),
                     "detail": detail + duo_trace, "turns": turns,
                     "dt_s": round(time.time() - t0, 2)}
         except Exception as exc:
-            detail = f"worker 2-étapes échoué ({detail}){duo_trace}; coordinateur hub échoué: {exc!r}"
+            # duo_trace est recollé par le retour commun : pas deux fois
+            detail = f"worker 2-étapes échoué ({detail}); coordinateur hub échoué: {exc!r}"
     else:
         coord_note = " (coordinateur indisponible: ZAI_API_KEY ou VOLTRON_HUB_URL absent au démarrage)"
     return {"ok": False, "stage": stage, "answer": combined,
@@ -759,6 +769,7 @@ def run_task(t):
         stage = "b"
         turns += 1
         detail_a = detail
+        out_a = out          # complétion de a (sans le préremplissage)
         try:
             out = ask_duo(prompt)
             ok, detail = gate(out)
@@ -767,6 +778,9 @@ def run_task(t):
         if not ok:
             duo_trace = f"; second lecteur {DUO_MODEL} échoué: {detail}"
             detail = detail_a
+            # le brouillon livré est celui que `detail` décrit (celui de a) ;
+            # l'échec de b reste lisible dans duo_trace
+            out = out_a
 
     # --- phase C : coordinateur hub, prompt SEC (mesuré : les brouillons du 1.7B
     # polluent le 27B), réponse re-gatée comme les autres.
@@ -777,10 +791,12 @@ def run_task(t):
         try:
             out = clean_answer(chat(HUB_URL, HUB_MODEL,
                                     [{"role": "user", "content": prompt + COORD_NOTE}],
-                                    max_tokens=3000, timeout=300, api_key=HUB_KEY))
+                                    max_tokens=3000, timeout=300, api_key=HUB_KEY,
+                                    user_agent=UA_STAGE_C))
             ok, detail = gate(out)
         except Exception as exc:
-            detail = f"résiduel après worker (phase A échouée: {detail}){duo_trace}; coordinateur hub échoué: {exc!r}"
+            # duo_trace est recollé par le retour commun : pas deux fois
+            detail = f"résiduel après worker (phase A échouée: {detail}); coordinateur hub échoué: {exc!r}"
     elif not ok:
         coord_note = " (coordinateur indisponible: ZAI_API_KEY ou VOLTRON_HUB_URL absent au démarrage du serveur)"
 
@@ -1451,11 +1467,28 @@ FACADE_HELP = {
 }
 
 
+def _first_json_value(text, opener):
+    """Premier objet (`{`) ou tableau (`[`) JSON complet balayé dans du texte.
+    La fin de la valeur vient du parseur (raw_decode), jamais de la dernière
+    accolade : une phrase qui SUIT l'objet et contient une `}` — ou un second
+    objet — ne casse plus la lecture (revue #617). None si rien ne se parse."""
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != opener:
+            continue
+        try:
+            obj, _ = dec.raw_decode(text, i)
+        except ValueError:
+            continue
+        return obj
+    return None
+
+
 def task_from_text(text):
     """Contenu du dernier message user → (nature, tâche). 'task' : l'objet JSON
-    de POST /v1/task, seul, en bloc ```json, ou imbriqué dans du texte (première
-    `{` … dernière `}`) ; 'batch' : un tableau JSON — plusieurs tâches, un job ;
-    'invalid' : tâche annoncée mais JSON cassé, `tâche` porte l'erreur ;
+    de POST /v1/task, seul, en bloc ```json, ou imbriqué dans du texte (premier
+    objet que le parseur referme) ; 'batch' : un tableau JSON — plusieurs tâches,
+    un job ; 'invalid' : tâche annoncée mais JSON cassé, `tâche` porte l'erreur ;
     'help' : rien de reconnaissable."""
     text = (text or "").strip()
     if text.startswith(("{", "[")):
@@ -1468,18 +1501,26 @@ def task_from_text(text):
             return "task", obj
         return ("batch", None) if isinstance(obj, list) else ("help", None)
     fenced = [m.group(1).strip() for m in _FENCE_RE.finditer(text)]
-    embedded = [text[text.index("{"):text.rindex("}") + 1]] if "{" in text and "}" in text else []
-    for i, cand in enumerate(fenced + embedded):
+    for cand in fenced:
         try:
             obj = json.loads(cand)
         except Exception as exc:
-            if i == 0 and cand.startswith("{"):
+            if cand.startswith("{"):
                 return "invalid", f"JSON invalide ({exc})"
             continue
         if isinstance(obj, dict):
             return "task", obj
         if isinstance(obj, list):
             return "batch", None
+    obj = _first_json_value(text, "{")
+    if isinstance(obj, dict):
+        return "task", obj
+    if "{" in text and "}" in text:
+        # rien ne se referme : rendre l'erreur du premier objet, pas le silence
+        try:
+            json.loads(text[text.index("{"):text.rindex("}") + 1])
+        except Exception as exc:
+            return "invalid", f"JSON invalide ({exc})"
     return "help", None
 
 
@@ -1511,11 +1552,22 @@ def _reject(detail):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 sur la ligne de statut (revue #617 : la façade répondait
+    # « HTTP/1.0 ») — et la connexion est FERMÉE après chaque réponse : le flux
+    # SSE n'a pas de Content-Length (il est délimité par la fermeture) et aucune
+    # connexion ne reste ouverte côté serveur.
+    protocol_version = "HTTP/1.1"
+
+    def _close_after(self):
+        self.send_header("Connection", "close")
+        self.close_connection = True
+
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._close_after()
         self.end_headers()
         self.wfile.write(body)
 
@@ -1553,6 +1605,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         model = body["model"] if isinstance(body.get("model"), str) and body["model"] \
             else FACADE_MODEL
+        if model != FACADE_MODEL:
+            # même refus que GET /v1/models/<id> : un id inconnu n'est jamais
+            # servi en silence (la réponse l'aurait renvoyé comme servi)
+            self._send_openai_error(404, f"le service ne sert qu'un modèle: {FACADE_MODEL}",
+                                    "model", err_code="model_not_found")
+            return
         cid, created = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
         stream = bool(body.get("stream"))
         head = {"id": cid, "created": created, "model": model}
@@ -1562,6 +1620,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self._close_after()
             self.end_headers()  # pas de Content-Length : corps délimité par la fermeture
             self._sse({**head, "object": "chat.completion.chunk",
                        "choices": [{"index": 0, "logprobs": None, "finish_reason": None,
@@ -1722,6 +1781,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Allow", "GET, POST, OPTIONS")
         self.send_header("Content-Length", "0")
+        self._close_after()
         self.end_headers()
 
 
@@ -1730,6 +1790,14 @@ def main():
     if err:  # la garde d'abord : jamais d'ecoute nue
         print("REFUS DE DEMARRAGE : " + err, flush=True)
         raise SystemExit(1)
+    # Boucle interdite : le hub route « voltron-harness » vers CE service —
+    # lui demander ce modèle se renverrait la tâche à soi-même (revue #646).
+    for _role, _name in (("VOLTRON_DUO_MODEL", DUO_MODEL),
+                         ("VOLTRON_HUB_MODEL", HUB_MODEL)):
+        if _name and _name == FACADE_MODEL:
+            print(f"REFUS de démarrer: {_role}={_name} est le modèle de CE "
+                  f"service — le hub le routerait vers lui (boucle)", flush=True)
+            raise SystemExit(2)
     _fp = hashlib.sha256(INBOUND_KEY.encode()).hexdigest()[:12] if INBOUND_KEY else "-"
     print(f"harnais serveur sur {BIND}:{PORT} — engine {ENGINE_URL}, "
           f"hub {HUB_URL or '(VOLTRON_HUB_URL absent)'} "
