@@ -207,3 +207,53 @@ def test_registering_communicators_refuse_tiered_weights(backend):
     group = SimpleNamespace(cpu_group=None, device_group=None)
     with pytest.raises(ValueError, match="tiered"):
         create_eplb_communicator(group, backend, [[w]], [torch.zeros(3, 3)])
+
+
+def test_tier_step_stays_within_a_change_budget():
+    # one rank, 6 slots, 3 fast; the three hottest experts all sit in slow slots
+    phy2log = np.array([[0, 1, 2, 3, 4, 5]])
+    load = np.array([[1.0, 2.0, 3.0, 40.0, 50.0, 60.0]])
+    out = order_slots_by_tier(
+        phy2log, load, [3], 1, 1.1, previous=phy2log, max_changed_per_rank=2
+    )
+    # one swap (two slots), the hottest expert first
+    assert int((out != phy2log).sum()) == 2
+    assert 5 in out[0, :3]
+    # slots the policy already changed count against the same budget
+    moved = np.array([[0, 1, 2, 3, 4, 9]])
+    out = order_slots_by_tier(
+        moved,
+        np.append(load, [[70.0, 0, 0, 0]], axis=1),
+        [3],
+        1,
+        1.1,
+        previous=phy2log,
+        max_changed_per_rank=2,
+    )
+    assert int((out != phy2log).sum()) <= 2
+    # without a budget every hot expert moves at once
+    out = order_slots_by_tier(phy2log, load, [3], 1, 1.1)
+    assert set(out[0, :3]) == {3, 4, 5}
+
+
+@pytest.mark.usefixtures("one_rank_ep")
+def test_bounded_rearrangement_with_tiers_stays_within_the_buffer(monkeypatch):
+    # incremental policy: the transfer buffer holds max_moves_per_rank rows, so
+    # the tier step after the policy may not change more slots than that
+    written: list[int] = []
+    state = single_rank_eplb(monkeypatch, policy="incremental", max_moves_per_rank=2)
+    model = _tiered_model(num_layers=2, num_logical=8, fast=3, written=written)
+    add_model(state, model)
+    model_state = next(iter(state.model_states.values()))
+    loads = [[1, 1, 1, 0, 2, 40, 50, 60], [9, 8, 7, 1, 1, 1, 1, 1]]
+    previous = model_state.physical_to_logical_map.clone()
+    for _ in range(3):
+        _window(state, loads)
+        state.rearrange()
+        phy2log = model_state.physical_to_logical_map.clone()
+        assert int((phy2log != previous).sum(dim=1).max()) <= 2
+        assert physical_rows_hold(model, state)
+        previous = phy2log
+    # the bounded steps reach the same hot set as the unbounded one
+    assert set(phy2log[0, :3].tolist()) == {5, 6, 7}
+    assert phy2log[1, :3].tolist() == [0, 1, 2]

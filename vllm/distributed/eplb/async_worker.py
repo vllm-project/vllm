@@ -72,6 +72,7 @@ def run_rebalance_experts(
         new_physical_to_logical_map,
         eplb_stats.global_expert_load_window,
         eplb_stats.num_gpus,
+        physical_to_logical_map_cpu,
     )
     assert new_physical_to_logical_map.device == torch.device("cpu")
 

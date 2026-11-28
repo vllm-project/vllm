@@ -123,6 +123,8 @@ def order_slots_by_tier(
     fast_slots: Sequence[int | None],
     num_ranks: int,
     hysteresis: float,
+    previous: np.ndarray | None = None,
+    max_changed_per_rank: int | None = None,
 ) -> np.ndarray:
     """Keep the most-loaded experts of each rank in its fast slots.
 
@@ -138,6 +140,11 @@ def order_slots_by_tier(
         fast_slots: per layer, fast slots per rank, or None (no tiers).
         num_ranks: EP ranks; each owns `num_physical // num_ranks` slots.
         hysteresis: >= 1.
+        previous: the placement the experts are in now. With
+            `max_changed_per_rank`, a swap is made only while at most that many
+            slots of the rank hold another expert than in `previous` (the policy's
+            own changes count), so a bounded transfer buffer still fits.
+        max_changed_per_rank: the bound, or None (no bound).
 
     Returns:
         The new [layers, num_physical] map.
@@ -161,9 +168,20 @@ def order_slots_by_tier(
             slow_idx = np.arange(base + fast, base + per_rank)
             hot = slow_idx[np.argsort(-slot_load[slow_idx], kind="stable")]
             cold = fast_idx[np.argsort(slot_load[fast_idx], kind="stable")]
+            was = None
+            if previous is not None and max_changed_per_rank is not None:
+                was = previous[layer]
+                ours = slice(base, base + per_rank)
+                changed = int((row[ours] != was[ours]).sum())
             for s, f in zip(hot, cold):
                 if slot_load[s] <= hysteresis * max(slot_load[f], 0.0):
                     break
+                if was is not None and max_changed_per_rank is not None:
+                    delta = int(row[f] != was[s]) + int(row[s] != was[f])
+                    delta -= int(row[s] != was[s]) + int(row[f] != was[f])
+                    if changed + delta > max_changed_per_rank:
+                        continue
+                    changed += delta
                 row[s], row[f] = row[f], row[s]
                 slot_load[s], slot_load[f] = slot_load[f], slot_load[s]
     return out

@@ -702,17 +702,26 @@ class EplbState:
         physical_to_logical_map: torch.Tensor,
         load: torch.Tensor,
         num_ranks: int,
+        old_physical_to_logical_map: torch.Tensor,
     ) -> torch.Tensor:
         """The policy's placement with each rank's most-loaded experts in its
-        fast slots, for layers whose slots are in tiers (CPU tensors)."""
+        fast slots, for layers whose slots are in tiers (CPU tensors).
+
+        When the transfer buffer is sized for a bounded rearrangement, the
+        tier step's swaps share the bound with the policy's moves: a rank
+        changes at most that many slots against the old placement."""
         if model_state.fast_slots is None:
             return physical_to_logical_map
+        num_local = physical_to_logical_map.shape[1] // num_ranks
+        rows = self._transfer_buffer_rows(num_local)
         ordered = order_slots_by_tier(
             physical_to_logical_map.numpy(),
             load.float().numpy(),
             model_state.fast_slots,
             num_ranks,
             self.parallel_config.eplb_config.tier_hysteresis,
+            previous=old_physical_to_logical_map.numpy(),
+            max_changed_per_rank=rows if rows < num_local else None,
         )
         return torch.from_numpy(ordered)
 
@@ -1232,6 +1241,7 @@ class EplbState:
                     new_physical_to_logical_map,
                     load_window_cpu,
                     num_gpus,
+                    old_physical_to_logical_map,
                 )
 
                 skip_rearrange = False
