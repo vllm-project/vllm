@@ -55,6 +55,37 @@ Row `i` scores the position that predicted token `i`, so the first row comes
 from the last prompt position. Scores are the probe's raw outputs; logits are
 not converted to probabilities.
 
+## OpenAI-compatible server
+
+Set `return_activation_scores` on completion and chat requests:
+
+```bash
+curl http://localhost:8000/v1/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model": "MODEL_ID", "prompt": "Hello", "max_tokens": 2,
+         "return_token_ids": true, "return_activation_scores": true}'
+```
+
+Each choice then carries one row per generated token, with one column per probe
+output in the order of the `outputs` in the probe's `config.json`; responses do
+not repeat the column names:
+
+```json
+{"token_ids": [123, 456], "activation_scores": [[0.25], [0.75]]}
+```
+
+Responses without scores omit the field, so existing clients see the same
+response shape as before.
+
+Streaming responses carry the rows for the tokens in each chunk. Scores are
+hidden by the same rule as `token_ids`, so each row scores a token the response
+covers.
+
+Requests fail for `return_activation_scores` with beam search, for prompt-only
+completions (`echo=true, max_tokens=0`), on `/v1/chat/completions/batch`, on
+the token-in/token-out generate API, and on `/v1/chat/completions/render` and
+`/v1/completions/render`.
+
 ## Probe format
 
 A probe directory contains a `config.json` and a safetensors file:

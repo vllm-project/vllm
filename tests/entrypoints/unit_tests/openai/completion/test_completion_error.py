@@ -7,14 +7,21 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 from starlette.requests import Request
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionResponseChoice,
+    ChatMessage,
+)
 from vllm.entrypoints.openai.completion.protocol import (
     CompletionRequest,
     CompletionResponse,
+    CompletionResponseChoice,
 )
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
@@ -887,6 +894,7 @@ async def test_completion_logs_outputs_when_enabled(stream: bool):
         pytest.param({"logprobs": 1}, id="logprobs"),
         pytest.param({"return_token_ids": True}, id="token-ids"),
         pytest.param({"return_weight_versions": True}, id="weight-versions"),
+        pytest.param({"return_activation_scores": True}, id="activation-scores"),
         pytest.param({"request_id": "987654321"}, id="ambiguous-template"),
     ],
 )
@@ -939,6 +947,9 @@ async def test_completion_stream_matches_model_serialization(
                             stop_reason=" end" if finish_reason else None,
                             weight_versions=[WeightVersionSpan("v1", 0, 3)]
                             if finish_reason
+                            else None,
+                            activation_scores=np.full((1, 1), token_id, np.float32)
+                            if request.return_activation_scores
                             else None,
                         )
                         for i in range(2)
@@ -1012,6 +1023,12 @@ async def test_completion_stream_matches_model_serialization(
             choice["weight_versions"] == [{"version": "v1", "start": 0, "end": 3}]
             for choice in choices[-4:]
         )
+    if request.return_activation_scores:
+        assert [choice["activation_scores"] for choice in choices] == [
+            [[token_id]] for token_id in (100, 101, 102) for _ in range(4)
+        ]
+    else:
+        assert all("activation_scores" not in choice for choice in choices)
     if request.logprobs is not None:
         assert choices[0]["logprobs"]["token_logprobs"] == [-0.1]
     if request.stream_options and request.stream_options.include_usage:
@@ -1502,3 +1519,93 @@ async def test_completion_batch_gets_per_prompt_transfer_id(prompt, expected_ids
     ]
     assert transfer_ids == expected_ids
     assert request.kv_transfer_params == {"transfer_id": "xfer-1"}
+
+
+def test_activation_scores_rejected_for_prompt_only_echo():
+    """A prompt-only request generates no tokens for the client, so it is
+    rejected like `logprob_token_ids`."""
+    request = dict(model="m", prompt="hi", echo=True, return_activation_scores=True)
+    with pytest.raises(VLLMValidationError, match="max_tokens=0"):
+        CompletionRequest(**request, max_tokens=0)
+    CompletionRequest(**request, max_tokens=1)
+
+
+def test_activation_scores_rejected_with_beam_search():
+    """Beam search returns no activation scores, so the flag is rejected."""
+    with pytest.raises(VLLMValidationError, match="beam search"):
+        CompletionRequest(
+            model="m", prompt="hi", use_beam_search=True, return_activation_scores=True
+        )
+    with pytest.raises(VLLMValidationError, match="beam search"):
+        ChatCompletionRequest(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            use_beam_search=True,
+            return_activation_scores=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "make_request",
+    [
+        lambda **kwargs: CompletionRequest(model="m", prompt="hi", **kwargs),
+        lambda **kwargs: ChatCompletionRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}], **kwargs
+        ),
+    ],
+    ids=["completion", "chat"],
+)
+def test_activation_scores_flag_reaches_sampling_params(make_request):
+    params = make_request().to_sampling_params(1, {})
+    assert not params.return_activation_scores
+    params = make_request(return_activation_scores=True).to_sampling_params(1, {})
+    assert params.return_activation_scores
+
+
+def test_completion_response_returns_activation_scores():
+    scores = np.array([[0.5], [-1.0]], dtype=np.float32)
+    request_output = RequestOutput(
+        request_id="test-id",
+        prompt="Test prompt",
+        prompt_token_ids=[1, 2, 3],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="Hello",
+                token_ids=[100, 101],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="stop",
+                activation_scores=scores,
+            )
+        ],
+        finished=True,
+    )
+    request = CompletionRequest(
+        model=MODEL_NAME, prompt="Test prompt", return_activation_scores=True
+    )
+    response = _completion_response(
+        _build_minimal_metrics_serving_completion(enable_per_request_metrics=False),
+        request,
+        request_output,
+    )
+    assert response.choices[0].activation_scores == scores.tolist()
+
+
+@pytest.mark.parametrize(
+    "make_choice",
+    [
+        lambda: CompletionResponseChoice(index=0, text="x"),
+        lambda: ChatCompletionResponseChoice(
+            index=0, message=ChatMessage(role="assistant", content="x")
+        ),
+    ],
+    ids=["completion", "chat"],
+)
+def test_activation_scores_omitted_when_absent(make_choice):
+    """Clients that never use activation monitors keep their response shape."""
+    choice = make_choice()
+    assert "activation_scores" not in json.loads(choice.model_dump_json())
+    choice.activation_scores = [[0.5]]
+    assert "activation_scores" in json.loads(choice.model_dump_json())
