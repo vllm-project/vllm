@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import weakref
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, cast
@@ -54,6 +55,9 @@ from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import
 )
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
     ZeroExpertRouter,
+)
+from vllm.model_executor.layers.fused_moe.runner.moe_runner_eager import (
+    eager_forward,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (
     MoERunnerInterface,
@@ -265,6 +269,11 @@ class MoERunner(MoERunnerInterface):
     for different configurations (e.g., with/without shared experts, gates, etc.).
     """
 
+    # The MoE kernel `eager_forward` was last resolved for, and whether it
+    # covers the layer.
+    _eager_kernel: weakref.ref | None = None
+    _eager_covers = False
+
     def __init__(
         self,
         layer_name: str,
@@ -358,6 +367,7 @@ class MoERunner(MoERunnerInterface):
     # TODO(bnell): Hack for elastic_ep. Get rid of this
     def _set_moe_config(self, new_moe_config: FusedMoEConfig):
         self.moe_config = new_moe_config
+        self._eager_kernel = None
         self.routed_experts._set_moe_config(new_moe_config)
         if self._shared_experts is not None:
             self._shared_experts._set_moe_config(new_moe_config)
@@ -829,6 +839,9 @@ class MoERunner(MoERunnerInterface):
         # the original hidden states as ``shared_experts_input``; skip the
         # transform in that case so shared experts still see the original input.
         if shared_experts_input is None:
+            result = eager_forward(self, hidden_states, input_ids)
+            if result is not None:
+                return result
             hidden_states, shared_experts_input = self.apply_routed_input_transform(
                 hidden_states
             )
