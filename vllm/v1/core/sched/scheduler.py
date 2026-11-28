@@ -966,6 +966,11 @@ class Scheduler(SchedulerInterface):
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
                             scheduled_running_reqs.remove(preempted_req)
+                            # Its blocks for this step were cached on
+                            # allocation but will not be computed.
+                            self.kv_cache_manager.evict_uncomputed_cached_blocks(
+                                preempted_req
+                            )
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
                             input_budget += restored + draft_slots

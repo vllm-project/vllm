@@ -735,6 +735,29 @@ class KVCacheManager:
         """
         return self.coordinator.pop_blocks_for_free(request)
 
+    def evict_uncomputed_cached_blocks(self, request: Request) -> None:
+        """Evict a request's cached blocks that lie beyond its computed tokens.
+
+        `allocate_slots` caches the blocks of tokens scheduled in the current
+        step before their KV is written. If the request is then preempted in
+        the same step, those blocks are freed with their hashes intact and
+        could serve later prefix-cache hits without valid KV.
+        """
+        num_computed_tokens = request.num_computed_tokens
+        block_ids: set[int] = set()
+        for manager, blocks in zip(
+            self.coordinator.single_type_managers,
+            self.coordinator.get_blocks(request.request_id),
+        ):
+            first_uncomputed = num_computed_tokens // manager.block_size
+            block_ids.update(
+                block.block_id
+                for block in blocks[first_uncomputed:]
+                if not block.is_null and block.block_hash is not None
+            )
+        if block_ids:
+            self.block_pool.evict_blocks(block_ids)
+
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
 
