@@ -8258,7 +8258,11 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
     remaining = Mock(wraps=scheduler._request_remaining_blocks)
     monkeypatch.setattr(scheduler, "_request_remaining_blocks", remaining)
     new_ids = [f"new{i}" for i in range(8)]
-    for request in create_requests(num_requests=8, num_tokens=80, req_ids=new_ids):
+    # Prompts unlike the parked loads', whose transfers they would wait on.
+    requests = create_requests(
+        num_requests=72, num_tokens=80, req_ids=[*map(str, range(64)), *new_ids]
+    )
+    for request in requests[64:]:
         scheduler.add_request(request)
     scheduler.schedule()
 

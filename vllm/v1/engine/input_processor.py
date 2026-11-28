@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
@@ -34,6 +33,7 @@ from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.v1.worker.gpu.spec_decode.gemma4.config import uses_prompt_lookup
 
 logger = init_logger(__name__)
 
@@ -158,8 +158,7 @@ class InputProcessor:
             )
         spec = self.speculative_config
         if spec is not None and (
-            not spec.use_gemma4_mtp()
-            or not os.environ.get("MALLOW_PROMPT_LOOKUP_MAX")
+            not uses_prompt_lookup(spec)
             or spec.draft_sample_method != "greedy"
             or spec.enable_adaptive_verification
         ):

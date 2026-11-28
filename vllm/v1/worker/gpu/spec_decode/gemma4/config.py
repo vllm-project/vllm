@@ -7,6 +7,18 @@ from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig
 
+# With more verified slots than MTP_DRAFT_STEPS, MTP drafts the first
+# MTP_DRAFT_STEPS and prompt lookup fills the rest from n-grams of
+# PROMPT_LOOKUP_MIN to PROMPT_LOOKUP_MAX tokens.
+MTP_DRAFT_STEPS = 9
+PROMPT_LOOKUP_MIN = 1
+PROMPT_LOOKUP_MAX = 8
+
+
+def uses_prompt_lookup(spec: "SpeculativeConfig") -> bool:
+    """Whether Gemma 4 MTP extends its drafts with prompt lookup."""
+    return spec.use_gemma4_mtp() and spec.num_speculative_tokens > MTP_DRAFT_STEPS
+
 
 class Gemma4MTPSpeculatorConfig(MTPSpeculatorConfig):
     speculator_class = (

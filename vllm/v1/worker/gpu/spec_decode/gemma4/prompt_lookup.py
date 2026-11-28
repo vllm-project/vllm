@@ -3,36 +3,38 @@
 """Gemma 4 MTP drafting extended by prompt lookup.
 
 The target verifies `num_speculative_tokens` slots per request, but the MTP
-drafter runs only `MALLOW_MTP_DRAFT_STEPS` passes and fills the first slots, as
-it would alone. Prompt lookup fills the rest: a Triton kernel appends MTP's
-draft to the request's tokens (prompt and output), finds the latest earlier
+drafter runs only `MTP_DRAFT_STEPS` passes and fills the first slots, as it
+would alone. Prompt lookup fills the rest: a Triton kernel appends MTP's draft
+to the request's tokens (prompt and output), finds the latest earlier
 occurrence of the longest trailing n-gram of that sequence, from
-`MALLOW_PROMPT_LOOKUP_MAX` tokens down to `MALLOW_PROMPT_LOOKUP_MIN`, and copies
-the tokens that followed it. Where no occurrence exists, the slots repeat MTP's
-last token.
+`PROMPT_LOOKUP_MAX` tokens down to `PROMPT_LOOKUP_MIN`, and copies the tokens
+that followed it. Where no occurrence exists, the slots repeat MTP's last
+token.
 
 The lookup never changes MTP's tokens, so it only adds tokens on steps that
 accept MTP's whole draft. The extra slots are verified whatever they hold, so a
 wrong guess costs nothing more than padding, verification keeps outputs
 lossless, and every batch keeps its shape for CUDA graphs.
 
-Off unless `MALLOW_PROMPT_LOOKUP_MAX` is set: the speculator then drafts as the
-plain Gemma 4 MTP speculator.
+With `num_speculative_tokens` at most `MTP_DRAFT_STEPS`, the speculator drafts
+as the plain Gemma 4 MTP speculator.
 
-Zero-token prefill bypasses proposals on a single rank.
-`MALLOW_SKIP_PREFILL_DRAFT=1` also bypasses proposals for one-token requests.
+Zero-token prefill and one-token requests bypass proposals on a single rank.
 Mixed text batches draft only their remaining requests using
 independent Q-only queries against the target's frozen KV cache. Unsupported
 input modes and dummy/profile runs retain their original proposal path.
 """
-
-import os
 
 import numpy as np
 import torch
 
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.spec_decode.gemma4.config import (
+    MTP_DRAFT_STEPS,
+    PROMPT_LOOKUP_MAX,
+    PROMPT_LOOKUP_MIN,
+)
 from vllm.v1.worker.gpu.spec_decode.gemma4.prefill import can_compact_gemma4_prefill
 from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
 
@@ -203,30 +205,20 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
     """Gemma 4 MTP drafting the first slots of each draft, prompt lookup the
     rest."""
 
-    # Set from MALLOW_PROMPT_LOOKUP_MAX in __init__.
+    # Set from num_speculative_tokens in __init__.
     lookup_enabled = True
 
     def __init__(self, vllm_config, device: torch.device, req_states=None):
         super().__init__(vllm_config, device)
-        self.lookup_enabled = bool(os.environ.get("MALLOW_PROMPT_LOOKUP_MAX"))
+        self.lookup_enabled = self.num_speculative_steps > MTP_DRAFT_STEPS
         if not self.lookup_enabled:
             return
         # The base class sized its draft buffer for every slot; MTP itself runs
         # fewer passes.
         self.num_slots = self.num_speculative_steps
-        self.num_speculative_steps = int(os.environ["MALLOW_MTP_DRAFT_STEPS"])
-        self.lookup_max = int(os.environ["MALLOW_PROMPT_LOOKUP_MAX"])
-        self.lookup_min = int(os.environ.get("MALLOW_PROMPT_LOOKUP_MIN", 2))
-        if not 1 < self.num_speculative_steps < self.num_slots:
-            raise ValueError(
-                "need 1 < MALLOW_MTP_DRAFT_STEPS < num_speculative_tokens="
-                f"{self.num_slots}, got {self.num_speculative_steps}"
-            )
-        if not 1 <= self.lookup_min <= self.lookup_max:
-            raise ValueError(
-                "need 1 <= MALLOW_PROMPT_LOOKUP_MIN <= MALLOW_PROMPT_LOOKUP_MAX, "
-                f"got {self.lookup_min} and {self.lookup_max}"
-            )
+        self.num_speculative_steps = MTP_DRAFT_STEPS
+        self.lookup_min = PROMPT_LOOKUP_MIN
+        self.lookup_max = PROMPT_LOOKUP_MAX
         if self.speculative_config.draft_sample_method != "greedy":
             raise ValueError(
                 "prompt lookup proposes one-hot drafts; it needs "
@@ -243,9 +235,6 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
         self.max_seq_len_np: np.ndarray | None = None
         self.prefill_only_np: np.ndarray | None = None
         parallel = vllm_config.parallel_config
-        self.skip_single_token_draft = (
-            os.environ.get("MALLOW_SKIP_PREFILL_DRAFT") == "1"
-        )
         self.skip_prefill_draft = (
             parallel.tensor_parallel_size == 1
             and parallel.pipeline_parallel_size == 1
@@ -360,7 +349,6 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
         )
         if (
             self.skip_prefill_draft
-            and (explicit_prefill or self.skip_single_token_draft)
             and not dummy_run
             and not is_profile
             and dp_sync_state is None
@@ -383,14 +371,10 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                 and np.all(indices < len(self.max_seq_len_np))
             ):
                 skip_draft = (
-                    prefill_only_np[indices]
-                    if prefill_only_np is not None
-                    else np.zeros(len(indices), dtype=bool)
+                    self.max_seq_len_np[indices] - self.prompt_len_np[indices] == 1
                 )
-                if self.skip_single_token_draft:
-                    skip_draft |= (
-                        self.max_seq_len_np[indices] - self.prompt_len_np[indices] == 1
-                    )
+                if prefill_only_np is not None:
+                    skip_draft |= prefill_only_np[indices]
                 if np.all(skip_draft):
                     out = self.lookup_drafts[: input_batch.num_reqs]
                     out.zero_()

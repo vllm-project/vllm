@@ -1014,7 +1014,7 @@ def test_hisparse_async_admission_fits_beside_inflight_import(tmp_path):
     inflight = _add_hisparse_request(scheduler, "inflight", 3)
     assert inflight in scheduler._inflight_prefills
 
-    request = _add_hisparse_request(scheduler, "waiting", 4)
+    request = _add_hisparse_request(scheduler, "waiting", 4, offset=1000)
     assert request in scheduler._inflight_prefills
     assert manager.get_blocks(request.request_id).blocks[0]
 

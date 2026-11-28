@@ -117,28 +117,3 @@ def test_coalesce_contiguous_external_hit_and_partial_overlap():
     assert not any(h in s._inflight_kv_load_hashes for h in keys_b)
     # Idempotent clear does not raise.
     s._clear_inflight_kv_load("a")
-
-
-def test_envs_defaults_and_overrides(monkeypatch):
-    import vllm.envs as envs
-
-    monkeypatch.delenv("MALLOW_COALESCE_KV_LOADS", raising=False)
-    monkeypatch.delenv("MALLOW_REPLY_FIRST_MAX_SLOTS", raising=False)
-    monkeypatch.delenv("MALLOW_REPLY_FIRST_HOLDBACK_S", raising=False)
-    monkeypatch.delenv("MALLOW_REPLY_FIRST_WARMUP_TOKENS", raising=False)
-    monkeypatch.delenv("MALLOW_REPLY_FIRST", raising=False)
-
-    assert envs.MALLOW_COALESCE_KV_LOADS is False
-    assert envs.MALLOW_REPLY_FIRST is None
-    assert envs.MALLOW_REPLY_FIRST_MAX_SLOTS is None
-    assert envs.MALLOW_REPLY_FIRST_HOLDBACK_S == 1.0
-    assert envs.MALLOW_REPLY_FIRST_WARMUP_TOKENS is None
-
-    monkeypatch.setenv("MALLOW_COALESCE_KV_LOADS", "1")
-    monkeypatch.setenv("MALLOW_REPLY_FIRST_MAX_SLOTS", "4")
-    monkeypatch.setenv("MALLOW_REPLY_FIRST_HOLDBACK_S", "0.2")
-    monkeypatch.setenv("MALLOW_REPLY_FIRST_WARMUP_TOKENS", "1536")
-    assert envs.MALLOW_COALESCE_KV_LOADS is True
-    assert envs.MALLOW_REPLY_FIRST_MAX_SLOTS == 4
-    assert envs.MALLOW_REPLY_FIRST_HOLDBACK_S == 0.2
-    assert envs.MALLOW_REPLY_FIRST_WARMUP_TOKENS == 1536
