@@ -410,12 +410,11 @@ class Gemma4MultiTokenPredictor(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (draft_hidden_states, backbone_hidden_states).
+    ) -> torch.Tensor:
+        """Returns the draft-dim hidden states that compute_logits reads.
 
-        draft_hidden_states: draft-dim, used by compute_logits via lm_head.
-        backbone_hidden_states: backbone-dim, stored in the proposer's
-            hidden-state buffer and fed back as input to the next step.
+        project_to_backbone maps them to the backbone-dim hidden states that
+        the next draft step takes as input.
         """
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
@@ -431,20 +430,22 @@ class Gemma4MultiTokenPredictor(nn.Module):
                 residual=residual,
             )
 
-        draft_hidden_states = self.norm(hidden_states)
+        return self.norm(hidden_states)
 
+    def project_to_backbone(self, draft_hidden_states: torch.Tensor) -> torch.Tensor:
         backbone_hidden_states, _ = self.post_projection(draft_hidden_states)
-        return draft_hidden_states, backbone_hidden_states
+        return backbone_hidden_states
 
 
 @support_torch_compile
 class Gemma4MTP(nn.Module):
     """Gemma4 Multi-Token Prediction model for speculative decoding.
 
-    forward() returns (draft_hidden_states, backbone_hidden_states).
-    The proposer uses draft_hidden_states for compute_logits (via
-    the draft-dim lm_head) and backbone_hidden_states for the
-    hidden-state feedback buffer.
+    forward() returns the draft-dim hidden states, which compute_logits reads
+    through the draft-dim lm_head. project_to_backbone() maps them to the
+    backbone-dim hidden states fed back to the next draft step. It runs
+    outside the compiled forward, so the speculator skips it on the final
+    draft step, whose feedback nothing reads.
     """
 
     # The speculator this is a draft model of (see SpeculativeDraftModel).
@@ -537,7 +538,7 @@ class Gemma4MTP(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
         **kwargs: object,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         return self.model(
             input_ids,
             positions,
@@ -546,6 +547,18 @@ class Gemma4MTP(nn.Module):
             inputs_embeds,
             spec_step_idx,
         )
+
+    def project_to_backbone(self, draft_hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.model.project_to_backbone(draft_hidden_states)
+
+    def drop_final_logit_softcap(self) -> None:
+        """Compute draft logits without the final tanh softcap.
+
+        Softcapping is monotonic, so it never moves a greedy argmax except
+        where its rounding ties two distinct logits. Only valid when draft
+        tokens are argmax picks and nothing reads the draft probabilities.
+        """
+        self.logits_processor.soft_cap = None
 
     def _get_full_lm_head_weight(self) -> torch.Tensor:
         if self._stable_full_lm_head_weight is not None:

@@ -32,6 +32,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         )
         self.prefill_cudagraph_manager: SpeculatorCudaGraphManager | None = None
         self.decode_cudagraph_manager: SpeculatorCudaGraphManager | None = None
+        # True while the decode loop runs a draft step that no later step
+        # follows; only set where that step runs (or is captured) on its own.
+        self.is_final_draft_step = False
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Subclasses create prefill_cudagraph_manager before calling this.
@@ -275,18 +278,23 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
             self.current_draft_step.fill_(step)
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                # One graph replays every step, so it can't drop final-step work.
                 assert self.decode_cudagraph_manager is not None
                 self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             else:
-                self._decode(
-                    num_reqs,
-                    batch_desc.num_tokens,
-                    attn_metadata,
-                    slot_mappings_by_layer,
-                    num_tokens_across_dp,
-                    batch_desc.cg_mode,
-                    num_speculative_steps,
-                )
+                self.is_final_draft_step = step == num_speculative_steps - 1
+                try:
+                    self._decode(
+                        num_reqs,
+                        batch_desc.num_tokens,
+                        attn_metadata,
+                        slot_mappings_by_layer,
+                        num_tokens_across_dp,
+                        batch_desc.cg_mode,
+                        num_speculative_steps,
+                    )
+                finally:
+                    self.is_final_draft_step = False
 
     def _run_fused_multi_step_decode(
         self,
@@ -361,12 +369,17 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 self._update_draft_decode_metadata(attn_metadata, num_reqs)
 
             self.current_draft_step.fill_(step)
-            self._decode(
-                num_reqs,
-                num_tokens_padded,
-                attn_metadata,
-                slot_mappings,
-                num_tokens_across_dp,
-                cudagraph_runtime_mode,
-                num_speculative_steps,
-            )
+            # Captured and replayed as one graph, so each step keeps its own work.
+            self.is_final_draft_step = step == num_speculative_steps - 1
+            try:
+                self._decode(
+                    num_reqs,
+                    num_tokens_padded,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                    cudagraph_runtime_mode,
+                    num_speculative_steps,
+                )
+            finally:
+                self.is_final_draft_step = False

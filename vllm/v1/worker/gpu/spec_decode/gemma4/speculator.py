@@ -360,7 +360,21 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             draft_model.lm_head = quantized_lm_head_copy(
                 draft_model.lm_head, quantization
             )
+        if not self.use_draft_logits and not self.use_acceptance_estimator:
+            # Draft tokens are argmax picks and nothing reads draft probabilities.
+            draft_model.drop_final_logit_softcap()
         return draft_model
+
+    @torch.inference_mode()
+    def _run_model(self, *args, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        draft_hidden_states, _ = super()._run_model(*args, **kwargs)
+        if self.is_final_draft_step:
+            # update_draft_inputs never reads the final step's feedback hidden
+            # states; hand it the feedback buffer itself instead of projecting.
+            return draft_hidden_states, self.hidden_states[
+                : draft_hidden_states.shape[0]
+            ]
+        return draft_hidden_states, self.model.project_to_backbone(draft_hidden_states)
 
     def _create_draft_vllm_config(self) -> VllmConfig:
         """Preserve the target's forced TRITON_ATTN backend for draft layers.
