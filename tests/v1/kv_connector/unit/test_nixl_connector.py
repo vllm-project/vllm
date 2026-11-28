@@ -905,7 +905,7 @@ class TestNixlHandshake:
             slot_mapping={},
         )
 
-        def step(request_id=None, host=None, port=None) -> set[str]:
+        def step(request_id=None, host=None, port=None, generation=0) -> set[str]:
             metadata = NixlConnectorMetadata()
             if request_id is not None:
                 metadata.add_new_req_to_recv(
@@ -918,6 +918,7 @@ class TestNixlHandshake:
                         "remote_host": host,
                         "remote_port": port,
                         "remote_tp_size": 1,
+                        "remote_registration_generation": generation,
                     },
                 )
             connector.bind_connector_metadata(metadata)
@@ -936,16 +937,20 @@ class TestNixlHandshake:
         assert connector.get_block_ids_with_load_errors() == set()
 
         # Second peer reuses the engine_id from another address: the request
-        # fails and no transfer is issued through the first peer's agent.
+        # fails and no transfer is issued through the first peer's agent. Its
+        # higher registration generation must not evict the first peer either.
         with patch.object(
             worker.nixl_wrapper,
             "make_prepped_xfer",
             wraps=worker.nixl_wrapper.make_prepped_xfer,
         ) as make_xfer:
-            done = step("req-b", "host-b", 5678)
+            done = step("req-b", "host-b", 5678, generation=1)
             make_xfer.assert_not_called()
         assert "req-b" in done
         assert connector.get_block_ids_with_load_errors() == {1, 2, 3}
+        engine_id = FakeNixlConnectorWorker.REMOTE_ENGINE_ID
+        assert engine_id in worker._remote_agents
+        assert worker._engine_by_address[("host-a", 1234)] == engine_id
 
     @patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
