@@ -164,6 +164,9 @@ impl Error {
                 LlmError::PromptLogprobsUnsupported { parameter } => {
                     ErrorKind::invalid_param(parameter)
                 }
+                LlmError::ActivationMonitorMissing => {
+                    ErrorKind::invalid_param("return_activation_scores")
+                }
                 LlmError::Unsupported { field } => ErrorKind::invalid_param(field),
                 LlmError::MmEmbedsExceedEncoderCache { .. }
                 | LlmError::InvalidMultimodalInput { .. }
@@ -173,6 +176,7 @@ impl Error {
                 | LlmError::QueueFull
                 | LlmError::PrefillBacklogFull => ErrorKind::Unavailable,
                 LlmError::SamplingMaskTokenCountMismatch { .. }
+                | LlmError::ActivationScoreTokenCountMismatch { .. }
                 | LlmError::AuxOutputRows(_)
                 | LlmError::Remote { .. } => ErrorKind::Internal,
             },

@@ -135,6 +135,7 @@ pub(crate) fn prepare_responses_request(
         media_io_kwargs: _,
         mm_processor_kwargs: _,
         enable_response_messages: _,
+        return_activation_scores: _,
         structured_outputs,
         kv_transfer_params,
         ec_transfer_params,

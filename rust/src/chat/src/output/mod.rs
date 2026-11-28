@@ -45,6 +45,8 @@ pub(crate) enum AssistantEvent {
     LogprobsDelta {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
+        /// Activation monitor scores aligned with `token_ids`, when requested.
+        activation_scores: Option<WireNdArray>,
     },
     /// The start of a new tool call, with its declared name and generated ID.
     ToolCallStart { id: String, name: String },

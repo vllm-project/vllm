@@ -25,8 +25,8 @@ use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, Zmq
 use crate::metrics::SchedulerStatsRecorder;
 use crate::mock_engine::{MockEngineConfig, default_ready_response, wait_for_endpoint};
 use crate::protocol::handshake::{
-    EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
-    ReadyMessage,
+    ActivationScoreOutput, EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig,
+    PrefixHashConfig, ReadyMessage,
 };
 use crate::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use crate::protocol::logprobs::MaybeWireLogprobs;
@@ -173,6 +173,7 @@ fn sample_request_with_id(request_id: &str) -> EngineCoreRequest {
             eos_token_id: Some(151645),
             all_stop_token_ids: BTreeSet::from([151643, 151645]),
             routed_experts_prompt_start: 1,
+            return_activation_scores: true,
             ..EngineCoreSamplingParams::for_test()
         }),
         arrival_time: 42.5,
@@ -4040,6 +4041,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             skip_reading_prefix_cache: None,
             extra_args: None,
             routed_experts_prompt_start: 0,
+            return_activation_scores: false,
             stream_interval: None,
         },
     );
@@ -4151,6 +4153,21 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                                     16,
                                 ),
                             ],
+                        ),
+                        new_activation_scores: Some(
+                            WireArray {
+                                dtype: NumpyDtype {
+                                    scalar: F32,
+                                    endianness: Little,
+                                },
+                                shape: [
+                                    2,
+                                    2,
+                                ],
+                                data: RawView(
+                                    b"\0\0\x80>\x9a\x99\x99>\0\0\xc0\xbf\0\0\0@",
+                                ),
+                            },
                         ),
                     },
                 ],
@@ -4492,6 +4509,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         ..ready_response.clone()
     };
     assert_eq!(cuda_ready.kv_cache_device(), "GPU");
+    assert_eq!(
+        ready_response.activation_score_outputs,
+        Some(vec![ActivationScoreOutput {
+            name: "signal".to_string(),
+            score_type: "logit".to_string(),
+        }])
+    );
     assert_eq!(
         ready_response.cache_config_info,
         Some(BTreeMap::from([

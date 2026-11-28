@@ -901,6 +901,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions,
             routed_experts: Default::default(),
+            activation_scores: Default::default(),
             timestamps: Default::default(),
         }
     }
@@ -945,6 +946,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
+            activation_scores: None,
         }
     }
 

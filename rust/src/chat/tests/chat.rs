@@ -1485,6 +1485,7 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
                 }],
             }),
             token_ids: vec![b'H' as u32],
+            activation_scores: None,
         }
     );
     while !matches!(

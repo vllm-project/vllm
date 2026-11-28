@@ -160,6 +160,10 @@ pub struct EngineCoreOutput {
     /// set on its final output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
     pub aux_objects: Option<Vec<(String, u64, u64)>>,
+    /// Activation monitor scores `[num_new_tokens, num_outputs]` aligned with
+    /// `new_token_ids`, when the request set `return_activation_scores`.
+    #[serde(default)]
+    pub new_activation_scores: Option<Box<WireNdArray>>,
 }
 
 /// A request-level error that does not mark the engine as unhealthy.
@@ -243,6 +247,9 @@ impl EngineCoreOutput {
         if let Some(value) = &mut self.routed_experts {
             value.extract_aux_frame(aux_frames, threshold);
         }
+        if let Some(value) = &mut self.new_activation_scores {
+            value.extract_aux_frame(aux_frames, threshold);
+        }
     }
 
     /// Resolve all wire-format fields in-place by looking up aux frames and
@@ -263,6 +270,11 @@ impl EngineCoreOutput {
             value
                 .resolve_aux_frame(frames)
                 .map_err(|message| ext_value_decode!("routed_experts: {message}"))?;
+        }
+        if let Some(value) = self.new_activation_scores.as_mut() {
+            value
+                .resolve_aux_frame(frames)
+                .map_err(|message| ext_value_decode!("new_activation_scores: {message}"))?;
         }
         Ok(())
     }
@@ -670,6 +682,7 @@ mod tests {
                             error: None,
                             watermarking: None,
                             aux_objects: None,
+                            new_activation_scores: None,
                         },
                     ],
                     scheduler_stats: None,

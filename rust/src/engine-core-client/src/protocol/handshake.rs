@@ -169,6 +169,8 @@ pub struct EngineCoreReadyResponse {
     /// `None` from engines that predate the field.
     #[serde(default)]
     pub device_type: Option<String>,
+    #[serde(default)]
+    pub activation_score_outputs: Option<Vec<ActivationScoreOutput>>,
 }
 
 impl EngineCoreReadyResponse {
@@ -182,6 +184,13 @@ impl EngineCoreReadyResponse {
             Some(device_type) => device_type.to_uppercase(),
         }
     }
+}
+
+/// One activation monitor score column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivationScoreOutput {
+    pub name: String,
+    pub score_type: String,
 }
 
 fn supports_prompt_logprobs_default() -> bool {

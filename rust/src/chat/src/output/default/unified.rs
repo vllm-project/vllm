@@ -267,6 +267,7 @@ pub(crate) async fn unified_event_stream(
                         timestamp,
                         token_ids,
                         logprobs,
+                        activation_scores,
                         ..
                     },
                 finished,
@@ -279,6 +280,7 @@ pub(crate) async fn unified_event_stream(
                     y.yield_ok(AssistantEvent::LogprobsDelta {
                         logprobs,
                         token_ids,
+                        activation_scores,
                     })
                     .await;
                 }

@@ -40,6 +40,8 @@ pub struct CollectedAssistantMessage {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request, when the engine returned any.
     pub routed_experts: Option<WireNdArray>,
+    /// Activation monitor scores aligned with `token_ids`, when requested.
+    pub activation_scores: Option<WireNdArray>,
 }
 
 /// Per-request stream of chat events.
@@ -107,6 +109,7 @@ impl ChatEventStream {
         // Kept when empty: a beam can stop at EOS before returning any token.
         let mut output_logprobs: Option<DecodedLogprobs> = None;
         let mut token_ids: Vec<u32> = Vec::new();
+        let mut activation_scores: Vec<WireNdArray> = Vec::new();
         while let Some(event) = self.next().await.transpose()? {
             match event {
                 ChatEvent::Start {
@@ -121,6 +124,7 @@ impl ChatEventStream {
                 ChatEvent::LogprobsDelta {
                     logprobs,
                     token_ids: delta_ids,
+                    activation_scores: delta_scores,
                 } => {
                     if let Some(logprobs) = logprobs {
                         output_logprobs
@@ -129,6 +133,7 @@ impl ChatEventStream {
                             .extend(logprobs.positions);
                     }
                     token_ids.extend(delta_ids);
+                    activation_scores.extend(delta_scores);
                 }
                 ChatEvent::Done {
                     message: done,
@@ -142,6 +147,9 @@ impl ChatEventStream {
                     weight_versions,
                     routed_experts,
                 } => {
+                    let activation_scores = WireNdArray::concat_rows(activation_scores)
+                        .map_err(vllm_llm::Error::from)
+                        .map_err(vllm_text::Error::from)?;
                     return Ok(CollectedAssistantMessage {
                         message: done,
                         prompt_token_ids,
@@ -157,6 +165,7 @@ impl ChatEventStream {
                         ec_transfer_params: ec_transfer_params.map(|value| *value),
                         weight_versions,
                         routed_experts: routed_experts.map(|rows| *rows),
+                        activation_scores,
                     });
                 }
                 ChatEvent::ToolCallEnd { call, .. } => {
@@ -267,6 +276,7 @@ mod tests {
                         }],
                     }),
                     token_ids: vec![],
+                    activation_scores: None,
                 }),
                 Ok(ChatEvent::Done {
                     message: Default::default(),
@@ -340,6 +350,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                activation_scores: None,
             }
         );
     }
