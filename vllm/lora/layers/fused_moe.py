@@ -254,7 +254,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             )
             assert not moe_config.moe_parallel_config.is_sequence_parallel
 
-    def _init_lora_config(self, lora_config: LoRAConfig) -> None:
+    def _verify_lora_config(self, lora_config: LoRAConfig) -> None:
         # EP and fully_sharded LoRA both partition along the same TP group —
         # EP on the expert dim, fully_sharded on the LoRA rank dim — with
         # mutually contradictory assumptions about which rank holds which
@@ -280,7 +280,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         model_config: PreTrainedConfig | None = None,
     ) -> None:
         """Initializes lora matrices."""
-        self._init_lora_config(lora_config)
+        self._verify_lora_config(lora_config)
         self.enable_moe_shared_loras = lora_config.enable_moe_shared_loras
 
         self.adapter_enabled = torch.tensor(
@@ -549,7 +549,7 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
         architectures = model_config.architectures
         if not architectures:
             raise ValueError("model_config.architectures must be defined for MoE LoRA.")
-        self._init_lora_config(lora_config)
+        self._verify_lora_config(lora_config)
         self._base_model = architectures[0]
 
         self.adapter_enabled = torch.tensor(

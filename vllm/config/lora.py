@@ -168,6 +168,14 @@ class LoRAConfig:
                 "VLLM_LORA_ENABLE_DUAL_STREAM, set VLLM_LORA_ENABLE_DUAL_STREAM=False"
             )
             envs.VLLM_LORA_ENABLE_DUAL_STREAM = False
+        if self.max_expert_lora_rank is not None:
+            logger.warning_once(
+                "max_expert_lora_rank=%d limits routed MoE expert slots. "
+                "Adapters with a higher expert rank will be rejected. "
+                "Dense and attention layers use max_lora_rank=%d.",
+                self.max_expert_lora_rank,
+                self.max_lora_rank,
+            )
         return self
 
     def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
