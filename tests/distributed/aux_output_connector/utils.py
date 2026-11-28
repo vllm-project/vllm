@@ -76,10 +76,14 @@ def fake_store(code=0):
     return client, MooncakeAuxObjectStore(client, None)
 
 
+def _writer_busy(writer: AuxObjectWriter) -> bool:
+    with writer._cond:
+        return bool(writer._pending or writer._active or writer._markers)
+
+
 def wait_for_writer(writer: AuxObjectWriter, interval_s: float = 0.01) -> None:
     deadline = time.monotonic() + 5
-    while (
-        writer._pending or writer._active or writer._markers
-    ) and time.monotonic() < deadline:
+    while _writer_busy(writer) and time.monotonic() < deadline:
         time.sleep(interval_s)
-    assert not writer._pending and not writer._active and not writer._markers
+    with writer._cond:
+        assert not writer._pending and not writer._active and not writer._markers
