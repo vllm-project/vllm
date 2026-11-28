@@ -27,6 +27,7 @@ from vllm.distributed import (
     initialize_model_parallel,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.policy import EplbStats
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 
@@ -186,3 +187,12 @@ def physical_rows_hold(model: FakeMoEModel, state: EplbState) -> bool:
                 if not torch.equal(t[slot], expert_row(layer, logical, t.shape[1])):
                     return False
     return True
+
+
+def plan(policy, weight, num_replicas, num_groups, num_nodes, num_ranks, old=None):
+    """`policy`'s placement for `weight` (a policy class or instance)."""
+    if isinstance(policy, type):
+        policy = policy()
+    return policy.rebalance_experts(
+        EplbStats(weight, num_replicas, num_groups, num_nodes, num_ranks), old
+    )

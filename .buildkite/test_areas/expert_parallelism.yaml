@@ -18,6 +18,7 @@ steps:
   - tests/distributed/test_eplb_state_file.py
   - tests/distributed/eplb_single_rank.py
   - tests/distributed/test_eplb_slot_tiers.py
+  - tests/distributed/test_eplb_incremental_policy.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
   - vllm/model_executor/layers/fused_moe/oracle/int_wna16.py
@@ -36,6 +37,7 @@ steps:
   - pytest -v -s distributed/test_eplb_int4_wna16.py
   - pytest -v -s distributed/test_eplb_state_file.py
   - pytest -v -s distributed/test_eplb_slot_tiers.py
+  - pytest -v -s distributed/test_eplb_incremental_policy.py
   mirror:
     amd:
       automatic_shard: true

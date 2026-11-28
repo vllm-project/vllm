@@ -57,10 +57,14 @@ from .eplb_state_file import read_expert_loads, write_expert_loads
 from .eplb_utils import CpuGpuEvent
 from .expert_weights import (
     fast_slot_count,
-    new_expert_buffer,
     order_slots_by_tier,
 )
-from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
+from .policy import (
+    EPLB_POLICIES,
+    AbstractEplbPolicy,
+    EplbStats,
+    IncrementalEplbPolicy,
+)
 from .rebalance_execute import (
     AsyncEplbLayerResult,
     copy_rows,
@@ -409,6 +413,9 @@ class EplbState:
         """
         Exception that stopped the async worker thread, if any.
         """
+        self.last_rearrange_changed: bool = False
+        """Whether the last synchronous rearrangement changed any expert slot.
+        The same on every EP rank (the placement follows all-reduced loads)."""
         self.device_index: int | None = None
         """
         Device index for the async EPLB worker thread.
@@ -457,8 +464,13 @@ class EplbState:
         `rebalance_experts` runs on the background worker thread for asynchronous
         planning and on the main thread for synchronous planning and profiling.
         """
-        policy = self.parallel_config.eplb_config.policy
-        return EPLB_POLICIES["default" if policy is None else policy]()
+        eplb_config = self.parallel_config.eplb_config
+        policy = EPLB_POLICIES[
+            "default" if eplb_config.policy is None else eplb_config.policy
+        ]
+        if issubclass(policy, IncrementalEplbPolicy):
+            return policy.configured(eplb_config.max_moves_per_rank)
+        return policy()
 
     def add_model(
         self,
@@ -598,10 +610,18 @@ class EplbState:
         assert backend is not None, (
             "EPLB communicator backend must be set by ParallelConfig"
         )
+        num_buffer_rows = self._transfer_buffer_rows(
+            model.expert_weights[0][0].shape[0]
+        )
         expert_buffer = (
             None
             if backend == "symm_mem"
-            else [new_expert_buffer(w) for w in model.expert_weights[0]]
+            else [
+                torch.empty(
+                    (num_buffer_rows, *w.shape[1:]), dtype=w.dtype, device=w.device
+                )
+                for w in model.expert_weights[0]
+            ]
         )
         communicator = self.create_model_communicator(
             group_coordinator=get_eplb_group(),
@@ -696,6 +716,35 @@ class EplbState:
         )
         return torch.from_numpy(ordered)
 
+    def _transfer_buffer_rows(self, num_local_experts: int) -> int:
+        """Rows of the transfer buffer per expert tensor: one per local expert,
+        or, when the policy bounds how many slots of a rank a rearrangement
+        changes (`incremental`), that bound. The bounded size needs a
+        communicator that is handed buffer rows (not one that addresses the
+        buffer by expert row itself) and a fixed set of ranks."""
+        config = self.parallel_config.eplb_config
+        bounded = (
+            isinstance(self.policy, IncrementalEplbPolicy)
+            and config.communicator
+            in ("torch_nccl", "torch_gloo", "torch_xccl", "pynccl")
+            and not config.migration_batching_enabled
+            and not self.parallel_config.enable_elastic_ep
+        )
+        if not bounded:
+            return num_local_experts
+        return min(num_local_experts, config.max_moves_per_rank)
+
+    def _restore_rounds(self) -> int:
+        """Blocking rearrangements the restore may take: a bounded policy
+        reaches the saved placement over several."""
+        if not isinstance(self.policy, IncrementalEplbPolicy):
+            return 1
+        num_local = max(
+            s.model.num_physical_experts // get_ep_group().device_group.size()
+            for s in self.model_states.values()
+        )
+        return 2 * -(-num_local // self.policy.max_moves_per_rank)
+
     def restore_saved_placement(self) -> None:
         """Place the experts by the loads read from `EPLBConfig.state_path`,
         once, before serving. A blocking rearrangement on every EP rank; the
@@ -712,7 +761,12 @@ class EplbState:
         with gpu_sync_allowed():
             restore = bool(pending.item())
         if restore:
-            self.rearrange(use_last_expert_load=True, blocking=True)
+            # Every rank computes the same placement from the same loads, so
+            # every rank stops after the same round.
+            for _ in range(self._restore_rounds()):
+                self.rearrange(use_last_expert_load=True, blocking=True)
+                if not self.last_rearrange_changed:
+                    break
         for model_state in self.model_states.values():
             model_state.has_saved_load = False
 
@@ -1143,6 +1197,7 @@ class EplbState:
             )
 
         # Get new expert mappings
+        self.last_rearrange_changed = False
         for eplb_model_state, global_expert_load_window in zip(
             self.model_states.values(), global_expert_load_windows
         ):
@@ -1233,6 +1288,12 @@ class EplbState:
                             proposed_imbalance,
                         )
 
+                if not skip_rearrange and not is_profile:
+                    self.last_rearrange_changed |= bool(
+                        (old_physical_to_logical_map != new_physical_to_logical_map)
+                        .any()
+                        .item()
+                    )
                 if not skip_rearrange:
                     # Update expert weights
                     rearrange_expert_weights_inplace(
