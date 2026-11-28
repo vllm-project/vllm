@@ -46,6 +46,7 @@ from vllm.distributed.aux_output_connector.routed_experts import RoutedExpertsBu
 from vllm.distributed.aux_output_connector.store import BlockObjectStore
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
+    PendingAuxOutput,
     _ObjectRun,
 )
 from vllm.sampling_params import SamplingParams
@@ -64,6 +65,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.worker_base import WorkerBase
 
 pytestmark = pytest.mark.cpu_test
@@ -146,6 +148,32 @@ def _tag(row):
         int(row[2, 0]),
         int(row[2, 1]),
     )
+
+
+def _async_output(
+    model_runner_output: ModelRunnerOutput, pending: PendingAuxOutput
+) -> ModelRunnerOutput:
+    out = object.__new__(AsyncOutput)
+    out.copy_event = Mock()
+    rows = model_runner_output.sampled_token_ids
+    width = max((len(r) for r in rows), default=0)
+    out.sampled_token_ids = np.array(
+        [r + [0] * (width - len(r)) for r in rows], dtype=np.int64
+    ).reshape(len(rows), width)
+    out.num_sampled_tokens_np = np.array([len(r) for r in rows], dtype=np.int32)
+    out.model_runner_output = model_runner_output
+    out.num_drafted_tokens_per_req_np = None
+    out.num_verified_tokens_per_req_np = None
+    out.sampling_mask_tensors = None
+    out.num_nans = None
+    out.logprobs_tensors = None
+    out.prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
+    out.prompt_token_id_logprobs_dict = (
+        model_runner_output.prompt_token_id_logprobs_dict
+    )
+    out.pending_aux_output = pending
+    out._has_fault = None
+    return out.get_output()
 
 
 def _model_output(
@@ -378,7 +406,7 @@ class _Engine:
                     ]
                 ),
             )
-            model_runner_output.aux_output_connector_output = pending.process_output()
+            model_runner_output = _async_output(model_runner_output, pending)
         before = {
             request_id: request.num_tokens
             for request_id, (request, _, _) in scheduled.items()
@@ -1038,6 +1066,65 @@ def test_reset_keeps_dropped_spans_while_external_kv_tier_is_kept():
     assert local_only.scheduler.reset_prefix_cache(reset_connector=False)
     assert local_only.connector.cap_external_hit(probe, 0, 32) == 32
     local_only.close()
+
+
+def test_dropped_object_recomputes_through_worker_and_scheduler_output():
+    engine = _Engine(max_num_batched_tokens=16)
+    (probe,) = _requests(["probe"], 40, 1)
+    key0, key1 = _block_keys(probe, 2)
+    drop_once = [True]
+    dropped = threading.Event()
+    in_rewrite = threading.Event()
+    release_rewrite = threading.Event()
+    put_batch = engine.client.put_batch
+
+    def scripted_put(keys, values, config):
+        if keys == [key1]:
+            if drop_once[0]:
+                drop_once[0] = False
+                return -900
+            in_rewrite.set()
+            release_rewrite.wait(10)
+            return put_batch(keys, values, config)
+        rc = put_batch(keys, values, config)
+        if keys == [f"{key1}.dropped"]:
+            dropped.set()
+        return rc
+
+    engine.client.put_batch = scripted_put
+    _add(engine, "first", 40, 1)
+    engine.step(engine.schedule(), {})
+    engine.step(engine.schedule(), {})
+    last_step = engine.schedule()
+    assert dropped.wait(5)
+    engine.step(last_step, {"first": [0]})
+    engine.run()
+    engine.wait_for_writes()
+    assert key0 in engine.client.objects
+    assert key1 not in engine.client.objects
+    assert f"{key1}.dropped" in engine.client.objects
+
+    _add(engine, "second", 40, 1)
+    s_recompute = engine.schedule()
+    assert engine.hits["second"] == 16
+    assert s_recompute.num_scheduled_tokens == {"second": 16}
+    engine.step(s_recompute, {})
+    s_tail = engine.schedule()
+    assert in_rewrite.wait(5)
+    assert f"{key1}.dropped" not in engine.client.objects
+    timer = threading.Timer(0.2, release_rewrite.set)
+    timer.start()
+    engine.step(s_tail, {"second": [0]})
+    engine.run()
+    rows = read_aux_rows(
+        engine.store, _keys(engine, "second"), "routed_experts", timeout_s=5.0
+    )
+    timer.cancel()
+    assert len(rows) == 40
+    engine.wait_for_writes()
+    assert key1 in engine.client.objects
+    assert f"{key1}.dropped" not in engine.client.objects
+    engine.close()
 
 
 @pytest.mark.parametrize(
