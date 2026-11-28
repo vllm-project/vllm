@@ -374,6 +374,22 @@ sonde, donc l'assertion finale comparait le statut de la **dernière** ligne
 (`Bearer` faux = 401) à celui attendu du loopback. Les 47 sondes ont cherché
 une anomalie qui n'existait pas.
 
+## 4quater. Carte de confiance (26/11) — ce qui est mesuré, ce qui ne l'est pas
+
+Pour un consommateur qui doit décider s'il confie du travail : photographie du compteur durable `GET /v1/usage`, relevé le 26/11 vers 12:3xZ (baseline 0 du 19/11 05:50Z).
+
+| Contrat | Appels réels depuis le 19/11 | Débit / latence mesurés |
+| --- | ---: | --- |
+| `classify` | 5 709 | **un seul chiffre réel** : 5 586 tâches à 6 jobs concurrents ≈ 65 tâches/min, 85 min de mur, 99,5 % ok, 75 % servis en stage a (0,26-0,64 s/tâche) — job claudish-cd du 20/11 |
+| `extract` | 20 | **aucun sous charge** — une sonde à 0,43 s (26/11 12:11Z) |
+| `numbers` | 5 | aucun |
+| `diff` | 1 | aucun |
+| façade OpenAI `/v1/chat/completions` | 0 | aucun (déployée le 26/11, PR #617 fusionnée le 28/11) |
+
+Capacité du moteur connue **sur charge générique seulement** (banc 17/11, prompts distincts ~200 tokens, 256 générés, `ignore_eos`) : N=1 91 · 16 1 185 · 32 2 141 · 48 2 849 · **64 3 673 tok/s agrégés**, mono-flux ~64 tok/s, prefill ~6 500 tok/s. **Le genou au-delà de N=64, le mélange de contrats et le comportement de la façade ne sont pas mesurés** — trois issues ouvertes les tracent : [jsboige/vllm#624](https://github.com/jsboige/vllm/issues/624) (débit/latence par contrat), [#625](https://github.com/jsboige/vllm/issues/625) (les preuves ne tournent pas en CI), [#626](https://github.com/jsboige/vllm/issues/626) (adoption : un consommateur le 20/11, aucun depuis).
+
+Ce qu'un consommateur peut tenir pour acquis sans le revérifier : le service rend `ok`/`detail` sur chaque tâche (§4, contrat appelant 40/40), une coupure d'engine est taguée `transient` et rejouée (§3bis), un job survit au restart du serveur (§3). Ce qu'il doit vérifier sur SON corpus : la qualité fine de la classification — mesurée à ~60-75 % de précision fine sur les cellules de fondations du 20/11, donc un accélérateur de brouillon, pas un verdict.
+
 ## 5. Ce que le service REFUSE (limites vendues d'avance)
 
 - **Verdicts et jugements** (décisions, merges, priorisations de fond) — règle
@@ -491,7 +507,7 @@ aucune tâche exécutée).
 
 ```python
 from openai import OpenAI
-c = OpenAI(base_url="http://127.0.0.1:5029/v1", api_key="local")  # clé non vérifiée : bind loopback
+c = OpenAI(base_url="http://127.0.0.1:5029/v1", api_key="local")  # loopback : servi sans clé (§4ter)
 r = c.chat.completions.create(model="voltron-harness", messages=[{"role": "user", "content":
     '{"type": "extract", "data": "Rapport : temp 42, score 97", "fields": ["temp", "score"]}'}])
 print(r.choices[0].message.content)   # -> {"ok": true, "stage": "a", "answer": "{...}", ...}
@@ -510,9 +526,11 @@ HTTP 200 + `ok: false` (lire `detail`), HTTP 400 seulement pour un corps
 malformé (`messages` absent ou sans message `user`). Le compteur d'adoption
 ne compte que les tâches réellement exécutées ; carte d'emploi et refus
 (`help`/`batch`/`invalid`) exclus, `X-Voltron-Probe: 1` exempte tout.
-**Le service reste en bind loopback** : une exposition via le hub claudish est
-une question ouverte (posée sur `global` et à claudish-2c le 25/11), pas un
-acquis — d'ici là, la façade sert les clients locaux de po-2028.
+**Exposition (28/11, §4ter)** : l'écoute est ouverte sur le LAN, gardée par une
+clé entrante obligatoire (`VOLTRON_BIND` non-loopback refuse de démarrer sans
+`VOLTRON_INBOUND_KEY`). Ce qui reste ouvert est l'entrée d'endpoint
+`voltron-harness` au hub claudish (propriétaire po-2025:claudish) — d'ici là,
+la façade sert les clients locaux de po-2028 ; un appel distant porte la clé.
 
 ## 6d. Attribution des appels (26/11) — savoir QUI appelle
 
@@ -598,17 +616,17 @@ Deux propriétés à connaître **avant** de router :
    jobs ×6 concurrents ; `GET /` sert les capacités.
 3. ✅ **Façade OpenAI livrée (26/11, §6c)** : `GET /v1/models` +
    `POST /v1/chat/completions` (JSON + SSE) — le prérequis technique d'un
-   préset sk-agent ou d'un montage hub. **Reste la décision d'exposition** :
-   le service bind loopback ; la question (a fournisseur non-chat · b façade
-   livrée · c pas de place) est posée à po-2025:claudish / claudish-2c depuis
-   le 25/11, sans réponse ⇒ pause explicite datée au cycle suivant, service
-   inchangé sur loopback.
+   préset sk-agent ou d'un montage hub. **Exposition résolue depuis** :
+   écoute LAN gardée par clé entrante (§4ter, 28/11) ; il reste l'entrée
+   hub `voltron-harness` (demandée le 26/11, propriétaire po-2025:claudish).
 3b. Corrigé au passage (même commit) : `POST /v1/task` avec un corps non objet
    répond **400** (au lieu de fermer la connexion), et une tâche malformée
    devient un résultat `stage: "error"` — même garde que les jobs (21/11).
 3c. ✅ **Attribution des appels (26/11, §6d)** : `X-Voltron-Caller` →
    `by_caller` dans `GET /v1/usage` + journal d'accès attribué (appelant,
    sonde/adoption, User-Agent) sur les routes d'exécution.
+3d. ✅ **Présets sk-agent `voltron-*` livrés en exemple le 26/11** — quatre presets dans `myia_vllm/mcp/sk_agent_config.fleet.example.json` (modèle `voltron-harness`, une tâche JSON par message utilisateur). Disponibles **sur un siège** seulement après l'étape d'**ajout additif** au gabarit fleet (modèle + 4 presets : 48/48 résolus, 0 erreur, mesuré au chargeur réel ; une fusion en bloc perd des MCP en silence) **et** l'entrée hub — pas avant. Précondition : l'entrée `voltron-harness` dans le hub claudish — demande du 26/11 (global `[ASK] po2028-vllm-ask-voltron-exposure-20261126`, DM à po-2025:claudish ; GO user donné le 26/11).
+   D'ici là les présets échouent au hub ; consommer par le §6b sur po-2028.
 4. Coordination migration po-2025 (flambeau FrogNano) : consommateurs hérités,
    recettes compatibles.
 5. Veille capacité : le moteur est surveillé par le cron vigie 6h du siège
