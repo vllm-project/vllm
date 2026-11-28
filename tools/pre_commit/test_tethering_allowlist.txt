@@ -39,9 +39,6 @@ tests/distributed/test_weight_transfer_nccl_uid.py  # sibling test_weight_transf
 # tests/entrypoints/cli/
 tests/entrypoints/cli/test_serve.py  # added by #53124 (2026-09-15); no job collects tests/entrypoints/cli/
 
-# tests/kernels/
-tests/kernels/test_shuffle_rows.py  # explicitly --ignore'd in kernels.yaml with no follow-up job
-
 # tests/models/inkling2/ - B200 unit tests; not yet wired into a Buildkite job.
 tests/models/inkling2/test_attention.py  # Inkling2 B200 tests; CI job not added yet
 tests/models/inkling2/test_core_ops.py  # Inkling2 B200 tests; CI job not added yet

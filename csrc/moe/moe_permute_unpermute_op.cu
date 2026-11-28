@@ -248,17 +248,19 @@ void moe_unpermute(
   });
 }
 
-template <typename T>
+template <typename T, bool kVectorized>
 __global__ void shuffleInputRowsKernel(const T* input,
                                        const int32_t* dst2src_map, T* output,
                                        int64_t num_src_rows,
-                                       int64_t num_dst_rows, int64_t num_cols) {
+                                       int64_t num_dst_rows, int64_t num_cols,
+                                       int64_t input_row_stride) {
   int64_t dest_row_idx = blockIdx.x;
   if (blockIdx.x < num_dst_rows) {
     int64_t const source_row_idx = dst2src_map[dest_row_idx];
     // Load 128-bits per thread
-    constexpr int64_t ELEM_PER_THREAD = 128 / sizeof(T) / 8;
-    using DataElem = cutlass::Array<T, ELEM_PER_THREAD>;
+    constexpr int64_t ELEM_PER_THREAD = kVectorized ? 128 / sizeof(T) / 8 : 1;
+    using DataElem =
+        std::conditional_t<kVectorized, cutlass::Array<T, ELEM_PER_THREAD>, T>;
 
     auto* dest_row_ptr =
         reinterpret_cast<DataElem*>(output + dest_row_idx * num_cols);
@@ -268,7 +270,7 @@ __global__ void shuffleInputRowsKernel(const T* input,
 
     if (source_row_idx < 0 || source_row_idx >= num_src_rows) {
       DataElem const zero{};
-      for (int elem_index = start_offset; elem_index < num_elems_in_col;
+      for (int64_t elem_index = start_offset; elem_index < num_elems_in_col;
            elem_index += stride) {
         dest_row_ptr[elem_index] = zero;
       }
@@ -276,9 +278,9 @@ __global__ void shuffleInputRowsKernel(const T* input,
     }
 
     // Duplicate and permute rows
-    auto const* source_row_ptr =
-        reinterpret_cast<DataElem const*>(input + source_row_idx * num_cols);
-    for (int elem_index = start_offset; elem_index < num_elems_in_col;
+    auto const* source_row_ptr = reinterpret_cast<DataElem const*>(
+        input + source_row_idx * input_row_stride);
+    for (int64_t elem_index = start_offset; elem_index < num_elems_in_col;
          elem_index += stride) {
       dest_row_ptr[elem_index] = source_row_ptr[elem_index];
     }
@@ -290,26 +292,65 @@ void shuffle_rows(const torch::stable::Tensor& input_tensor,
                   torch::stable::Tensor& output_tensor) {
   STD_TORCH_CHECK(input_tensor.scalar_type() == output_tensor.scalar_type(),
                   "Input and output tensors must have the same data type");
+  STD_TORCH_CHECK(
+      input_tensor.get_device_index() == output_tensor.get_device_index() &&
+          dst2src_map.get_device_index() == output_tensor.get_device_index(),
+      "All tensors must be on the same device");
+  STD_TORCH_CHECK(input_tensor.dim() == 2 && output_tensor.dim() == 2,
+                  "Input and output tensors must be 2D");
+  STD_TORCH_CHECK(
+      dst2src_map.scalar_type() == torch::headeronly::ScalarType::Int &&
+          dst2src_map.dim() == 1 && dst2src_map.is_contiguous(),
+      "dst2src_map must be a contiguous 1D int32 tensor");
+  STD_TORCH_CHECK(dst2src_map.numel() == output_tensor.size(0),
+                  "dst2src_map must have one entry per output row");
+
+  const int64_t num_dest_rows = output_tensor.size(0);
+  const int64_t num_src_rows = input_tensor.size(0);
+  const int64_t num_cols = input_tensor.size(1);
+  STD_TORCH_CHECK(output_tensor.size(1) == num_cols,
+                  "Input and output tensors must have the same number of "
+                  "columns");
+  STD_TORCH_CHECK(output_tensor.is_contiguous(),
+                  "Output tensor must be contiguous");
+  // Rows may be strided (e.g. a column slice of a wider buffer), but the
+  // elements within a row must be contiguous.
+  STD_TORCH_CHECK(num_cols <= 1 || input_tensor.stride(1) == 1,
+                  "Input tensor rows must be contiguous (stride(1) == 1)");
+  const int64_t input_row_stride = input_tensor.stride(0);
+
+  if (num_dest_rows == 0 || num_cols == 0) {
+    return;
+  }
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       output_tensor.get_device_index());
   auto stream = get_current_cuda_stream(output_tensor.get_device_index());
-  const int64_t blocks = output_tensor.size(0);
+  const int64_t blocks = num_dest_rows;
   const int64_t threads = 256;
-  const int64_t num_dest_rows = output_tensor.size(0);
-  const int64_t num_src_rows = input_tensor.size(0);
-  const int64_t num_cols = input_tensor.size(1);
-
-  STD_TORCH_CHECK(!(num_cols % (128 / input_tensor.element_size() / 8)),
-                  "num_cols must be divisible by 128 / "
-                  "input_tensor.element_size() / 8");
 
   MOE_DISPATCH(input_tensor.scalar_type(), [&] {
-    shuffleInputRowsKernel<scalar_t><<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const scalar_t*>(input_tensor.const_data_ptr()),
-        reinterpret_cast<const int32_t*>(dst2src_map.const_data_ptr()),
-        reinterpret_cast<scalar_t*>(output_tensor.mutable_data_ptr()),
-        num_src_rows, num_dest_rows, num_cols);
+    auto const* input =
+        reinterpret_cast<const scalar_t*>(input_tensor.const_data_ptr());
+    auto* output =
+        reinterpret_cast<scalar_t*>(output_tensor.mutable_data_ptr());
+    // 128-bit accesses need 16-byte aligned rows in both tensors; otherwise
+    // copy one element at a time.
+    constexpr int64_t kVecBytes = 16;
+    constexpr int64_t kVecElems = kVecBytes / sizeof(scalar_t);
+    bool const vectorized =
+        num_cols % kVecElems == 0 && input_row_stride % kVecElems == 0 &&
+        reinterpret_cast<uintptr_t>(input) % kVecBytes == 0 &&
+        reinterpret_cast<uintptr_t>(output) % kVecBytes == 0;
+    if (vectorized) {
+      shuffleInputRowsKernel<scalar_t, true><<<blocks, threads, 0, stream>>>(
+          input, reinterpret_cast<const int32_t*>(dst2src_map.const_data_ptr()),
+          output, num_src_rows, num_dest_rows, num_cols, input_row_stride);
+    } else {
+      shuffleInputRowsKernel<scalar_t, false><<<blocks, threads, 0, stream>>>(
+          input, reinterpret_cast<const int32_t*>(dst2src_map.const_data_ptr()),
+          output, num_src_rows, num_dest_rows, num_cols, input_row_stride);
+    }
   });
 }
 
