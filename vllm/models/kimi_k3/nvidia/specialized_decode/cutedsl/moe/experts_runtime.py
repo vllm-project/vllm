@@ -7,13 +7,14 @@ the predecessor (incl. workspace rearm/counters) before shared state is read; ou
 rows keep the caller's top16 order."""
 
 import functools
-import os
 
 import cuda.bindings.driver as cuda
 import cutlass as c
 import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
+
+import vllm.envs as envs
 
 from ..common.host import check_residency, fake, stream, tensor_maps, to_cute
 from ..common.policy import batch_table
@@ -99,29 +100,24 @@ def tables(spec, default):
     return out
 
 
-# VLLM_KIMI_K3_TP8_EXPERTS_CLAIM: batches whose experts run the claimed work list
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: batches whose experts run the claimed work list
 # (`ExpertsKernel.claimed`: FC2 tile pairs (TP16: tiles) per claim; bit-identical
-# outputs); "1" = CLAIMED, the TP8 verify batches of two and three requests at k = 4
-# (measured faster in A/B: 1-GPU bench and 8-rank layer chain). Opt-in; default off.
-# VLLM_KIMI_K3_TP8_EXPERTS_CLAIM_GRID: their launch grids (default: the static engine's
-# grid, whose split cuts the FC1 tiles either way).
+# outputs): CLAIMED, the TP8 verify batches of two and three requests at k = 4, and
+# CLAIMED_WIDE, four to nine requests (measured faster in A/B: 1-GPU bench and 8-rank
+# layer chain). Default off. CLAIM_GRID: their launch grids where not the static
+# engine's (none: its split cuts the FC1 tiles either way).
 CLAIMED = "8=10:1,15:2"
-CLAIM = tables(os.environ.get("VLLM_KIMI_K3_TP8_EXPERTS_CLAIM", ""), CLAIMED)
-CLAIM_GRID = tables(os.environ.get("VLLM_KIMI_K3_TP8_EXPERTS_CLAIM_GRID", ""), "")
-# VLLM_KIMI_K3_TP8_EXPERTS_CLAIM_WIDE: more claimed batches, added to
-# VLLM_KIMI_K3_TP8_EXPERTS_CLAIM's tables ("1" = CLAIMED_WIDE, the TP8 verify batches of
-# four to nine requests at k = 4, measured faster in A/B: claim 1-GPU bench and 8-rank
-# layer chain). Opt-in; default off.
 CLAIMED_WIDE = "8=20:1,25:2,30:1,35:2,40:2,45:2"
+CLAIM = tables("1" if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE else "", CLAIMED)
 for _tp, _table in tables(
-    os.environ.get("VLLM_KIMI_K3_TP8_EXPERTS_CLAIM_WIDE", ""), CLAIMED_WIDE
+    "1" if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE else "", CLAIMED_WIDE
 ).items():
     CLAIM[_tp].update(_table)
+CLAIM_GRID = tables("", "")
 # Claimed grouped batches release the experts at the routing kernel's entry
 # (front.EARLY_ROUTE; here the standalone plan writer's), so their launch and the
 # prologue's pre-wait pass overlap routing as they did the unit-table kernel.
-# VLLM_KIMI_K3_TP8_EXPERTS_CLAIM_EARLY=0 keeps the late release.
-CLAIM_EARLY = os.environ.get("VLLM_KIMI_K3_TP8_EXPERTS_CLAIM_EARLY", "1") == "1"
+CLAIM_EARLY = True
 
 
 @functools.cache
@@ -250,9 +246,9 @@ class PersistentExperts:
         `listed` (wide): the routing kernel appended the routing lists
         (`buffers["lists"]`, passed to `run` as `ids`) and wrote the plan; no
         unit-table kernel runs. `claimed`: FC2 tile pairs per claim of the claimed
-        work list (default: VLLM_KIMI_K3_TP8_EXPERTS_CLAIM; 0: the static engine);
+        work list (default: CLAIM; 0: the static engine);
         `release`: claimed grouped batches' plan writer releases them at entry
-        (default VLLM_KIMI_K3_TP8_EXPERTS_CLAIM_EARLY)."""
+        (default CLAIM_EARLY)."""
         mode = "twoshot" if twoshot else bool(publish)
         grouped = pregrouped(self.tp, batch)
         listed = listed and batch > 64

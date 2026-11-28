@@ -8,7 +8,6 @@ latent partial, WaveMoeTail.push the shared shard and WaveMoeTail does the rest.
 `twoshot_batches` the latent all-reduce is `common.twoshot`: the experts push each
 partial chunk to its column owner, whose WaveMoeTail CTAs sum and multicast it."""
 
-import os
 from functools import cache
 
 import cuda.bindings.driver as cuda
@@ -17,6 +16,8 @@ import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8
 from cutlass.cute.runtime import make_fake_stream
+
+import vllm.envs as envs
 
 from ..common.host import fake, prepare_shared_carveout, stream, tensor_maps, to_cute
 from ..common.policy import batch_table
@@ -51,34 +52,24 @@ UMMA = {8: "9-64:1", 16: "33-64:1"}
 # pairs and batches: the defaults.
 TAIL_GATE = {(16, 16): "5-8:1"}
 POLL_NS = {(16, 16): "5-8:0"}
-_on = lambda name: os.environ.get(name, "0") == "1"
-# TP8 WaveMoeTail options (all default off; none changes what is loaded, summed or
-# stored, so the output bits are the same). VLLM_KIMI_K3_TP8_TAIL_DIRECT=1: past one
-# group (9-16 rows, two or three requests at k = 4), every CTA polls its slice of each
-# token from the sources itself instead of reading latent rows another cluster reduced
-# (WaveMoeTail.direct). VLLM_KIMI_K3_TP8_TAIL_POLL0=1: the published tails' polls (5-16
-# rows) retry without sleeping. VLLM_KIMI_K3_TP8_TAIL_VOTE=1: the published tails' polls
-# (5-16 rows) run on whole warps, each retry pass reloading every source, and a warp
-# vote ends them.
-TP8_TAIL = {8: "9-16:1" if _on("VLLM_KIMI_K3_TP8_TAIL_DIRECT") else ""}
-TP8_TAIL_POLL0 = {8: "5-16:1" if _on("VLLM_KIMI_K3_TP8_TAIL_POLL0") else ""}
-TP8_TAIL_VOTE = {8: "5-16:1" if _on("VLLM_KIMI_K3_TP8_TAIL_VOTE") else ""}
-# VLLM_KIMI_K3_TP8_TAIL_WIDE=1: the POLL0 and VOTE entries above (when on) reach 32 rows
-# (three or four groups at k = 4); VLLM_KIMI_K3_TP8_TAIL_DIRECT_WIDE=1: the TP8_TAIL
-# entry (when on) too. Same code paths, wider tables.
-if _on("VLLM_KIMI_K3_TP8_TAIL_WIDE"):
-    for _table in (TP8_TAIL_POLL0, TP8_TAIL_VOTE):
-        if _table[8]:
-            _table[8] = "5-32:1"
-if _on("VLLM_KIMI_K3_TP8_TAIL_DIRECT_WIDE") and TP8_TAIL[8]:
-    TP8_TAIL[8] = "9-32:1"
+# TP8 WaveMoeTail options under VLLM_KIMI_K3_LOW_LATENCY_DECODE=1 (none changes what is
+# loaded, summed or stored, so the output bits are the same): past one group (9-16 rows,
+# two or three requests at k = 4), every CTA polls its slice of each token from the
+# sources itself instead of reading latent rows another cluster reduced
+# (WaveMoeTail.direct); the published tails' polls (5-32 rows) retry without sleeping
+# (POLL0) and run on whole warps, each retry pass reloading every source, with a warp
+# vote ending them (VOTE).
+_LOW_LATENCY = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+TP8_TAIL = {8: "9-16:1" if _LOW_LATENCY else ""}
+TP8_TAIL_POLL0 = {8: "5-32:1" if _LOW_LATENCY else ""}
+TP8_TAIL_VOTE = {8: "5-32:1" if _LOW_LATENCY else ""}
 
 
-# VLLM_KIMI_K3_TP8_TAIL_LATE_RMS=1: TP8 published tcgen05 tails of 17-40 rows start the
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: TP8 published tcgen05 tails of 17-40 rows start the
 # up projection before the RMS exchange completes and scale each output line by its
 # token's inverse RMS (WaveMoeTail.late; not the same bits as normalize-first). Default
 # off.
-LATE = {8: "17-40:1"} if _on("VLLM_KIMI_K3_TP8_TAIL_LATE_RMS") else {}
+LATE = {8: "17-40:1"} if _LOW_LATENCY else {}
 
 
 def late(tp, batch):
