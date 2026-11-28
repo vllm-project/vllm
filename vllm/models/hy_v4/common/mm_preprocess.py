@@ -289,6 +289,10 @@ class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
                 )
         return super().apply(replace(inputs, prompt=prompt), timing_ctx)
 
+    def _get_per_video_lists(self, kwargs, num_videos=0):
+        # The timing path consumes the list while preparing video metadata.
+        return {}
+
     def _get_video_intervals(self, inputs, num_videos):
         options = self.info.ctx.get_merged_mm_kwargs(inputs.hf_processor_mm_kwargs)
         intervals = options.get("second_per_grid_ts")

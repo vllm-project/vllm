@@ -1561,11 +1561,13 @@ class _VisionChunkProcessor(BaseMultiModalProcessor):
         self.received_kwargs = dict(hf_kwargs)
         return BatchFeature({"chunk_values": torch.tensor([hf_kwargs["chunk_sizes"]])})
 
+    modality = "vision_chunk"
+
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
-        return {"chunk_values": MultiModalFieldConfig.batched("vision_chunk")}
+        return {"chunk_values": MultiModalFieldConfig.batched(self.modality)}
 
     def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
-        return [PromptReplacement("vision_chunk", [1], [1, 2])]
+        return [PromptReplacement(self.modality, [1], [1, 2])]
 
 
 def test_epd_partition_passthrough_preserves_vision_chunk_processing():
@@ -1604,6 +1606,64 @@ def test_epd_partition_passthrough_preserves_vision_chunk_processing():
         run({**kwargs, "fps": [2.0, 4.0], "_epd_video_partition": [1, 2]})
     with pytest.raises(VLLMValidationError, match="Invalid EPD video position"):
         run({**kwargs, "_epd_video_partition": [2, 2]})
+
+
+class _DeclaredVideoProcessor(_VisionChunkProcessor):
+    modality = "video"
+    per_video_kwargs = ("num_frames",)
+
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        self.received_kwargs = dict(hf_kwargs)
+        frames = hf_kwargs.get("videos_kwargs", hf_kwargs)["num_frames"]
+        return BatchFeature({"chunk_values": torch.tensor(frames).reshape(-1, 1)})
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_epd_video_declaration_enables_partition_and_cache_keys(scoped):
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_cache_gb=1,
+        limit_mm_per_prompt={"video": 2},
+    )
+    qwen = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor = _DeclaredVideoProcessor(qwen.info, qwen.dummy_inputs)
+    frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 1.0,
+        "total_num_frames": 2,
+        "frames_indices": [0, 1],
+        "video_backend": "opencv",
+        "do_sample_frames": False,
+    }
+    video = (frames, metadata)
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+
+    def options(values):
+        kwargs = {"num_frames": values}
+        return {"videos_kwargs": kwargs} if scoped else kwargs
+
+    def run(indices, values, *, position=None, cache=None):
+        kwargs = options(values)
+        if position is not None:
+            kwargs["_epd_video_partition"] = position
+        return processor(
+            [1] * len(indices),
+            processor.info.parse_mm_data({"video": [video] * len(indices)}),
+            mm_uuid_items={"video": [f"video-{i}" for i in indices]},
+            hf_processor_mm_kwargs=kwargs,
+            cache=cache,
+        )
+
+    child = run([1], [8, 16], position=[1, 2], cache=cache)
+    assert processor.received_kwargs == options([16])
+    parent = run([0, 1], [8, 16], cache=cache)
+    assert processor.received_kwargs == options([8])
+    assert child["mm_hashes"]["video"] == parent["mm_hashes"]["video"][1:]
+    assert parent["mm_kwargs"].get_data()["chunk_values"].tolist() == [[8], [16]]
+    changed = run([0, 1], [32, 16])
+    assert changed["mm_hashes"]["video"][0] != parent["mm_hashes"]["video"][0]
+    assert changed["mm_hashes"]["video"][1] == parent["mm_hashes"]["video"][1]
 
 
 def test_processor_inputs_hashes_partial_uuids():
