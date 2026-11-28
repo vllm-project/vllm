@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,8 +10,9 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+from transformers import AutoConfig, AutoProcessor
 
-from vllm.config import SchedulerConfig
+from vllm.config import ModelConfig, SchedulerConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.qwen2_vl import Qwen2VLProcessingInfo
@@ -608,30 +610,28 @@ def test_max_video_tokens_reads_scoped_video_size() -> None:
 
 
 def _build_qwen2_vl_with_video_size(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     video_longest_edge: int,
     max_model_len: int = 32768,
     video_options: dict[str, int] | None = None,
 ):
-    ctx = build_model_context(
-        "Qwen/Qwen2-VL-2B-Instruct",
-        model_config_kwargs={"max_model_len": max_model_len},
+    model_id = "Qwen/Qwen2-VL-2B-Instruct"
+    hf_processor = AutoProcessor.from_pretrained(model_id)
+    hf_processor.video_processor.size = {
+        "shortest_edge": hf_processor.video_processor.size["shortest_edge"],
+        "longest_edge": video_longest_edge,
+    }
+    hf_processor.save_pretrained(tmp_path)
+    AutoConfig.from_pretrained(model_id).save_pretrained(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        max_model_len=max_model_len,
         limit_mm_per_prompt={
             "image": 0,
             "video": {"count": 1, **video_options} if video_options else 1,
         },
     )
-    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
-    hf_processor = deepcopy(processor.info.get_hf_processor())
-    default_size = hf_processor.video_processor.size
-    assert default_size is not None
-    hf_processor.video_processor.size = {
-        "shortest_edge": default_size["shortest_edge"],
-        "longest_edge": video_longest_edge,
-    }
-    monkeypatch.setattr(
-        processor.info, "get_hf_processor", lambda **kwargs: hf_processor
-    )
+    processor = MULTIMODAL_REGISTRY.create_processor(model_config)
     max_tokens = processor.info.get_mm_max_tokens_per_item(
         seq_len=max_model_len, mm_counts={"video": 1}
     )
@@ -661,14 +661,14 @@ def _process_video(processor, num_frames: int, width: int, height: int):
     [(32768, 15, 896, 672), (8193, 26, 840, 588)],
 )
 def test_video_budget_uses_smaller_video_processor_limit(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     max_model_len: int,
     num_frames: int,
     width: int,
     height: int,
 ) -> None:
     processor, max_video_tokens = _build_qwen2_vl_with_video_size(
-        monkeypatch, 768 * 28 * 28, max_model_len
+        tmp_path, 768 * 28 * 28, max_model_len
     )
     _, encoder_cache_size = compute_mm_encoder_budget(
         SchedulerConfig(
@@ -695,13 +695,13 @@ def test_video_budget_uses_smaller_video_processor_limit(
     ],
 )
 def test_video_hints_keep_split_budget(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     video_options: dict[str, int],
     num_frames: int,
     dummy_tokens: int,
 ) -> None:
     processor, max_video_tokens = _build_qwen2_vl_with_video_size(
-        monkeypatch, 768 * 28 * 28, video_options=video_options
+        tmp_path, 768 * 28 * 28, video_options=video_options
     )
     _, encoder_cache_size = compute_mm_encoder_budget(
         SchedulerConfig(
@@ -717,6 +717,46 @@ def test_video_hints_keep_split_budget(
     assert _count_video_tokens(video) <= encoder_cache_size
     assert _count_video_tokens(dummy) == dummy_tokens
     assert _count_video_tokens(dummy) <= max_video_tokens
+
+
+@pytest.mark.parametrize(
+    "video_options", [{"width": 896, "height": 672}, {"width": 896}, {"height": 672}]
+)
+def test_size_hints_keep_dummy_video_with_larger_video_limit(
+    tmp_path: Path,
+    video_options: dict[str, int],
+) -> None:
+    ctx = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct",
+        model_config_kwargs={"max_model_len": 32768},
+        limit_mm_per_prompt={"image": 0, "video": {"count": 1, **video_options}},
+    )
+    standard = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor, max_video_tokens = _build_qwen2_vl_with_video_size(
+        tmp_path, 32768 * 28 * 28, video_options=video_options
+    )
+
+    def video_grid(processor_inputs) -> list[list[int]]:
+        return processor_inputs["mm_kwargs"].get_data()["video_grid_thw"].tolist()
+
+    dummy = processor.get_dummy_mm_inputs({"video": 1})
+    assert video_grid(dummy) == video_grid(standard.get_dummy_mm_inputs({"video": 1}))
+    assert _count_video_tokens(dummy) <= max_video_tokens
+
+
+@pytest.mark.parametrize(
+    "video_options", [{"width": 896, "height": 672}, {"width": 896}, {"height": 672}]
+)
+def test_size_hints_keep_dummy_video_within_context_with_smaller_video_limit(
+    tmp_path: Path,
+    video_options: dict[str, int],
+) -> None:
+    processor, max_video_tokens = _build_qwen2_vl_with_video_size(
+        tmp_path, 768 * 28 * 28, max_model_len=1500, video_options=video_options
+    )
+    dummy_tokens = _count_video_tokens(processor.get_dummy_mm_inputs({"video": 1}))
+
+    assert dummy_tokens <= max_video_tokens <= 1500
 
 
 def test_size_hints_keep_scoped_budget() -> None:
@@ -753,10 +793,10 @@ def test_size_hints_keep_scoped_budget() -> None:
 
 
 def test_dummy_video_frames_follow_larger_video_processor_limit(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     processor, max_video_tokens = _build_qwen2_vl_with_video_size(
-        monkeypatch, 32768 * 28 * 28
+        tmp_path, 32768 * 28 * 28
     )
     dummy = processor.get_dummy_mm_inputs({"video": 1})
     video = _process_video(processor, 2, 7168, 3584)

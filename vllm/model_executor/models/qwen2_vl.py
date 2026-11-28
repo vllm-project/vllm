@@ -1165,8 +1165,18 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         )
 
     def _get_max_video_frames(self, max_tokens: int, start_num_frames: int = 1) -> int:
+        return self._get_max_video_frames_for_size(
+            self._get_video_size_with_most_features(), max_tokens, start_num_frames
+        )
+
+    def _get_max_video_frames_for_size(
+        self,
+        size: ImageSize,
+        max_tokens: int,
+        start_num_frames: int = 1,
+    ) -> int:
         image_processor = self.get_image_processor()
-        target_width, target_height = self._get_video_size_with_most_features()
+        target_width, target_height = size
 
         num_frames = start_num_frames
 
@@ -1221,16 +1231,8 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
                 mm_kwargs={},
             )
 
-        max_size = self._get_video_size_with_most_features()
-        max_size_frames = self.get_num_frames_with_most_features(
-            seq_len, mm_counts.get("video", 0)
-        )
-
-        max_frames = _MAX_FRAMES_PER_VIDEO
         mm_config = self.ctx.get_mm_config()
         video_options = mm_config.limit_per_prompt.get("video")
-        if mm_config.is_multimodal_pruning_enabled():
-            return max_size, max_size_frames
         split_defaults = dict(self._get_video_default_size()) != dict(
             image_processor.size
         )
@@ -1239,7 +1241,24 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             and (video_options.width or video_options.height)
             and (use_hints or not split_defaults)
         ):
-            return self.get_image_size_with_most_features(), max_size_frames
+            image_size = self.get_image_size_with_most_features()
+            frame_size = min(
+                image_size,
+                self._get_video_size_with_most_features(),
+                key=lambda size: (size.width // unit) * (size.height // unit),
+            )
+            num_frames = self._get_max_video_frames_for_size(frame_size, seq_len)
+            num_frames //= max(mm_counts.get("video", 0), 1)
+            return image_size, max(min(num_frames, _MAX_FRAMES_PER_VIDEO), 1)
+
+        max_size = self._get_video_size_with_most_features()
+        max_size_frames = self.get_num_frames_with_most_features(
+            seq_len, mm_counts.get("video", 0)
+        )
+        if mm_config.is_multimodal_pruning_enabled():
+            return max_size, max_size_frames
+
+        max_frames = _MAX_FRAMES_PER_VIDEO
         max_step_tokens = num_tokens(max_size, temporal_patch_size)
         min_step_tokens = num_tokens(ImageSize(unit, unit), temporal_patch_size)
 
