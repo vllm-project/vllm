@@ -61,6 +61,7 @@ from vllm.models.deepseek_v41.common.engram import (
 )
 from vllm.models.qwen4_exp.common import ngram_embedding as ple_ops
 from vllm.platforms import current_platform
+from vllm.utils import host_memory
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
 from vllm.utils.vmm_driver import imex_channel_available
@@ -565,7 +566,7 @@ def _check_shared_storage_lifetime_and_failures(failure):
     import weakref
 
     group = get_engram_dp_group()
-    runtime = torch.cuda.cudart()
+    runtime = host_memory._cudart()
     make_file = engram_ops.tempfile.NamedTemporaryFile
     map_file = engram_ops.mmap.mmap
     paths, mappings, registrations, unregistrations = [], [], [], []
@@ -595,16 +596,16 @@ def _check_shared_storage_lifetime_and_failures(failure):
 
     def register(pointer, size, flags):
         if failure == "register" and group.rank_in_group == failed_rank:
-            return SimpleNamespace(value=1)
+            return 1
         result = runtime.cudaHostRegister(pointer, size, flags)
-        assert result.value == 0
+        assert result == 0
         registrations.append(pointer)
         return result
 
     def unregister(pointer):
         unregistrations.append(pointer)
         result = runtime.cudaHostUnregister(pointer)
-        assert result.value == 0
+        assert result == 0
         return result
 
     engram_host_table = _engram_host_table()
@@ -624,11 +625,12 @@ def _check_shared_storage_lifetime_and_failures(failure):
             SimpleNamespace(mmap=mapping, MAP_SHARED=engram_ops.mmap.MAP_SHARED),
         )
         patch.setattr(
-            torch.cuda,
-            "cudart",
+            host_memory,
+            "_cudart",
             lambda: SimpleNamespace(
                 cudaHostRegister=register,
                 cudaHostUnregister=unregister,
+                cudaGetLastError=runtime.cudaGetLastError,
             ),
         )
         if failure == "pinned" and group.rank_in_group == failed_rank:
