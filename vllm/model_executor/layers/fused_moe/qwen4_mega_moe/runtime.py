@@ -63,7 +63,6 @@ _SWITCH_POINTS: dict[str, int] = {
     "CHUNKED_MIN": {2: 3776, 4: 3456, 8: 2560}[NUM_RANKS],
     "STREAM_MIN": _STREAM_MIN,
     "EVICT_FIRST_MAX": 6144,
-    "FC2_PREFETCH_MAX": 1024,
     "EARLY_TRIGGER_MAX": 384,
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736}[NUM_RANKS],
     "TC_MAX": _TC_MAX,
@@ -234,9 +233,6 @@ class Qwen4MegaMoEWorkspace:
         # Up to this many tokens, the GEMMs load their weights L2 evict-first
         # so the weight stream does not push FC1's output out of L2.
         self.evict_first_max_tokens = _switch_point("EVICT_FIRST_MAX")
-        # Up to this many tokens, FC2's CTAs L2-prefetch the weights of their
-        # first tile while FC1 finishes.
-        self.fc2_prefetch_max_tokens = _switch_point("FC2_PREFETCH_MAX")
         # While DispatchSort triggers FC1 before sorting (the early trigger),
         # FC1's CTAs L2-prefetch the weights of their first fc1_prefetch_tiles
         # tiles during the sort, taking M-tile m as local expert m. That holds
@@ -333,8 +329,6 @@ class Qwen4MegaMoEWorkspace:
         }
         if self.evict_first_max_tokens:
             bounds |= {self.evict_first_max_tokens, self.evict_first_max_tokens + 1}
-        if self.fc2_prefetch_max_tokens:
-            bounds |= {self.fc2_prefetch_max_tokens, self.fc2_prefetch_max_tokens + 1}
         b = self.early_trigger_max_tokens
         bounds |= {max(b - 1, 1), b, b + 1}
         b = self.tiny_sort_tokens
@@ -510,8 +504,9 @@ class Qwen4MegaMoEWorkspace:
         w: Qwen4MegaMoEWeights,
         direct: bool,
         evict_first: bool = False,
-        prefetch_b: bool = False,
     ) -> None:
+        """FC2's CTAs L2-prefetch the weights of their first tile while FC1
+        finishes."""
         from .gemm import api as gemm_api
 
         gemm_api.fc2(
@@ -534,7 +529,7 @@ class Qwen4MegaMoEWorkspace:
                 if direct
                 else None
             ),
-            prefetch_b=prefetch_b,
+            prefetch_b=True,
             evict_first_b=evict_first,
         )
 
@@ -685,7 +680,7 @@ class Qwen4MegaMoEWorkspace:
             hint >= self.fc1_sfa_warp_min_tokens,
             exact,
         )
-        self._fc2(w, direct, ef, hint <= self.fc2_prefetch_max_tokens)
+        self._fc2(w, direct, ef)
         return self._combine_into(comb, output, topk_ids, m)
 
     def _combine_into(self, comb, output, topk_ids, m: int) -> torch.Tensor:
