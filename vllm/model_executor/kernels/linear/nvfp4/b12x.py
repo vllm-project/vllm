@@ -227,11 +227,12 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         blockscaled = _import_b12x_blockscaled()
         assert blockscaled is not None
         x_2d = x.reshape(-1, x.shape[-1]).contiguous()
-        # The plan covers every row count the scheduler can send. A larger
-        # call cannot prepare a new plan on first use without evicting kernels
-        # already captured in CUDA graphs.
+        # The plan covers every row count the scheduler can send, and b12x
+        # rejects a larger call instead of preparing a new plan. Explain it in
+        # eager mode only: branching on the token count fails to compile with
+        # unbacked dynamic shapes.
         capacity = layer.b12x_nvfp4_plan_query.num_tokens
-        if x_2d.shape[0] > capacity:
+        if not torch.compiler.is_compiling() and x_2d.shape[0] > capacity:
             raise ValueError(
                 f"b12x NVFP4 W4A16 got {x_2d.shape[0]} rows, above the planned "
                 f"capacity of {capacity} (the scheduler's token budget). Inputs "
