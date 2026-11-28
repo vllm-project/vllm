@@ -144,14 +144,10 @@ class DispatchSort:
         lws: Int64,
         stream: cuda.CUstream,
     ):
-        smem = self.warps * self.slots * SLOT_BYTES + 8 * SORT_EXPERTS * 4 + 256
-        smem += 2 * MAX_SEGS * 4 + 16
-        if cutlass.const_expr(self.sort):
-            smem += NUM_EXPERTS * 4 + 16
+        # dynamic smem: the DSL sums the kernel's SmemAllocator allocations
         self.kernel(hs, ids, w, m, gs_ptr, peers, rank, lws).launch(
             grid=[self.num_ctas, 1, 1],
             block=[self.threads, 1, 1],
-            smem=smem,
             stream=stream,
             use_pdl=self.pdl,
         )
@@ -1049,12 +1045,10 @@ class Combine:
         lws: Int64,
         stream: cuda.CUstream,
     ):
-        smem = 0 if self.lamport else self.warps * self.slots * ROW_BYTES
-        smem += 128
+        # dynamic smem: the DSL sums the kernel's SmemAllocator allocations
         self.kernel(out, ids, m, acc, peers, rank, lws).launch(
             grid=[self.num_ctas, 1, 1],
             block=[self.threads, 1, 1],
-            smem=smem,
             stream=stream,
             use_pdl=True,
         )
