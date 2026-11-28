@@ -5,7 +5,7 @@ meta:
   provider: "Thinking Machines Lab"
   description: "Looped multimodal (text and image in, text out) MoE from Thinking Machines Lab with 26B total and 3.5B active parameters and up to 1M context: its 12 middle layers run three passes per token, each with its own KV cache and gated messages from the previous pass. Bundles a DSpark speculator."
   date_added: 2026-11-20
-  date_updated: 2026-11-27
+  date_updated: 2026-11-28
   difficulty: intermediate
   tasks:
     - multimodal
@@ -126,7 +126,8 @@ guide: |
   128K-token sessions, about 45, 32 and 20 sessions run at 100 tokens/s per user.
 
   Ampere and Ada GPUs (SM80, SM86, SM89) are supported, with a BF16 KV cache and BF16 expert
-  activations.
+  activations; A100 (SM80) also supports an opt-in FP8 KV cache via `--kv-cache-dtype fp8`
+  (DSpark draft KV remains BF16).
 
   Tool calling uses the `inkling` tool-call parser (opt-in above).
 

@@ -561,6 +561,7 @@ def _attn_prologue_kernel(
     QR_TOKENS: tl.constexpr,
     FUSE_QR: tl.constexpr,
     launch_pdl: tl.constexpr,
+    STORE_FP8_SW: tl.constexpr = False,
 ):
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
@@ -644,6 +645,7 @@ def _attn_prologue_kernel(
             D,
             DYNAMIC,
             BT,
+            STORE_FP8_SW,
         )
 
 
@@ -716,6 +718,31 @@ def _qr_rel_kernel(
 
 
 @triton.jit
+def _fp32_to_e4m3_sw(x):
+    # Software FP32 -> E4M3FN (RNE, saturating at +-448, NaN -> 0x7F/0xFF).
+    bits = x.to(tl.uint32, bitcast=True)
+    sign = (bits >> 24) & 0x80
+    abs_bits = bits & 0x7FFFFFFF
+    is_nan = abs_bits > 0x7F800000
+    clamped = tl.minimum(abs_bits, 0x43E00000)
+    is_sub = clamped < 0x3C800000
+    # Normals (abs >= 2^-6): rebias exp 127 -> 7 and RNE-round mantissa to 3 bits.
+    norm_rnd = clamped - (120 << 23) + 0x7FFFF + ((clamped >> 20) & 1)
+    norm_byte = (norm_rnd >> 20) & 0x7F
+    # Subnormals (abs < 2^-6): integer shift of 24-bit significand with RNE (FTZ-safe).
+    exp = clamped >> 23
+    sig24 = (clamped & 0x7FFFFF) | 0x800000
+    shift = tl.minimum(141 - exp, 25)
+    half = 1 << (shift - 1)
+    rem = sig24 & ((1 << shift) - 1)
+    q = sig24 >> shift
+    round_up = (rem > half) | ((rem == half) & ((q & 1) != 0))
+    sub_byte = tl.where(exp < 116, 0, q + round_up.to(tl.uint32))
+    mag = tl.where(is_nan, 0x7F, tl.where(is_sub, sub_byte, norm_byte))
+    return (sign | mag).to(tl.uint8)
+
+
+@triton.jit
 def _kv_conv_tile(
     k_ptr,
     v_ptr,
@@ -757,6 +784,7 @@ def _kv_conv_tile(
     D: tl.constexpr,
     DYNAMIC: tl.constexpr,
     BT: tl.constexpr,
+    STORE_FP8_SW: tl.constexpr = False,
 ):
     toff = tl.program_id(0) * BT + tl.arange(0, BT)
     head = tl.program_id(1)
@@ -822,7 +850,10 @@ def _kv_conv_tile(
         + head * stride_kv_h
         + d_idx[None, :]
     )
-    tl.store(dst, y.to(cache.dtype.element_ty), mask=(kv_slot >= 0)[:, None])
+    if STORE_FP8_SW:
+        tl.store(dst, _fp32_to_e4m3_sw(y), mask=(kv_slot >= 0)[:, None])
+    else:
+        tl.store(dst, y.to(cache.dtype.element_ty), mask=(kv_slot >= 0)[:, None])
 
 
 # From this many tokens, q/r run in their own launch (8 tokens per program)
@@ -890,6 +921,17 @@ def attention_prologue(
     `(H * D, W)` taps, or with `(T, H * W)` per-token deltas
     `k/v_dynamic` the `(W, H * D)` static part.
     """
+    assert key_cache.dtype == value_cache.dtype
+    assert key_cache.dtype != torch.uint8, "pass float8_e4m3fn, not raw uint8"
+    store_fp8_sw = (
+        key_cache.dtype == torch.float8_e4m3fn
+        and current_platform.is_device_capability(
+            80, device_id=key_cache.device.index or 0
+        )
+    )
+    if store_fp8_sw:
+        key_cache = key_cache.view(torch.uint8)
+        value_cache = value_cache.view(torch.uint8)
     num_tokens = kv_slot_mapping.shape[0]
     num_heads, head_dim = key_cache.shape[2:]
     num_q_heads, d_rel = r.shape[1:]
@@ -993,6 +1035,7 @@ def attention_prologue(
         num_warps=4,
         enable_fp_fusion=False,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        STORE_FP8_SW=store_fp8_sw,
     )
     if qr_tokens:
         _qr_rel_kernel[(triton.cdiv(num_tokens, qr_tokens), qr_blocks)](
