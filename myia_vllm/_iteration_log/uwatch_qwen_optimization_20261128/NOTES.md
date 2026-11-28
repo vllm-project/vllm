@@ -168,3 +168,40 @@ Protocol for a window A/B:
 
 Keep C the same on both sides. Background traffic is part of the noise. A spec-dec candidate (MTP) is
 lossless if its KL stays near the matched floor, which is the statement the 09/11 A/B could not make.
+
+## Follow-up (2026-11-28 16:5xZ): E053 is already handled upstream, by replacing Marlin
+
+We opened no issue on the fixed cost of Marlin at small M. Upstream tracks the replacement of Marlin with
+Humming on every NVIDIA architecture in
+[vllm#65560](https://github.com/vllm-project/vllm/issues/65560) (opened 2026-11-04, 24 comments, read
+over REST):
+
+- SM89 is **Phase 3**: benchmark each format on A100/A10/L4/L40S/RTX 4090/T4, then flip the default
+  once Humming reaches parity.
+- Other contributors have already posted RTX 4090 results on that issue:
+  - end-to-end runs;
+  - a kernel microbenchmark per M, on Qwen3-8B shapes, with a heuristic fix in humming#195;
+  - decode at batch 1 and 8.
+
+Humming is already present in our image (`vllm/model_executor/layers/quantization/utils/humming/`, and
+the `humming` package imports). When SM89 flips, the next step is a Humming-vs-Marlin window A/B, with
+the logit-KL gate above as its correctness check.
+
+Side finding, read in our image `vllm-openai-v0340-fsadmit:v1`: **`VLLM_MARLIN_USE_ATOMIC_ADD=1` is
+inert on our deployment.** Two independent reasons:
+
+1. `marlin_utils.should_use_atomic_add_reduce` returns False for bf16 on capability < 9.0. The model's
+   dtype is bf16, and we serve it with `--dtype auto`.
+2. The path is only taken for n < 2048 and k ≥ 2048. The only such linears in Swift,
+   `linear_attn.in_proj_a/b`, are in the quantization ignore list, so they are not Marlin.
+
+The variable is still a key of `envs.compile_factors`: removing it forces a cold compile. Drop it at the
+next image bump, together with the three Q34 leftovers that the v0.34.0 bump of 2026-11-19 did not drop.
+Upstream deprecates it in #65558, still open, with removal planned for v0.35.0.
+
+While checking that the profile comment edit is inert (the compose service hash is identical before and
+after the edit), we found that **the running engine's `com.docker.compose.config-hash` (`26761ccb…`)
+differs from the current profile's (`0afbef59…`)**. The difference predates this edit. The container
+was created on 2026-11-22 14:16Z, and the profile changed after that. One candidate, not verified, is the
+24/11 container limits applied live with `docker update`. Consequence: any `up -d` that touches the engine
+service recreates it with the profile as written.
