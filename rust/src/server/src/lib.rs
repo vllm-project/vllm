@@ -160,7 +160,7 @@ async fn build_state(
     let text_backend = loaded.text_backend;
     let chat_backend = loaded.chat_backend;
 
-    let (llm, engine_core): (Box<dyn Llm>, _) = match llm {
+    let (llm, engine_core) = match llm {
         LlmSource::EngineCore(engine_core) => {
             let (llm, server_info) = connect_engine_core(
                 config,
@@ -170,7 +170,10 @@ async fn build_state(
                 metrics_model_name.clone(),
             )
             .await?;
-            (Box::new(llm), Some((engine_core, server_info)))
+            (
+                Box::new(llm) as Box<dyn Llm>,
+                Some((engine_core, server_info)),
+            )
         }
         LlmSource::Provided(llm) => {
             // Its reader count comes from the engine-core handshake.
