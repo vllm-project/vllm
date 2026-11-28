@@ -3522,7 +3522,7 @@ class Scheduler(SchedulerInterface):
             reset_successful = self.reset_connector_cache() and reset_successful
 
         if reset_successful and self.aux_output_connector is not None:
-            if reset_connector or self.connector is None:
+            if self.connector is None:
                 self.aux_output_connector.reset()
             else:
                 self.aux_output_connector.reset(clear_dropped=False)

@@ -1040,7 +1040,7 @@ def test_dropped_object_is_computed_and_written_again():
     engine.close()
 
 
-def test_reset_keeps_dropped_spans_while_external_kv_tier_is_kept():
+def test_reset_keeps_dropped_spans_while_a_kv_connector_is_configured():
     engine = _Engine(_connector_scheduler())
     _turn(engine, "first", 40)
     (probe,) = _requests(["probe"], 40, 1)
@@ -1057,7 +1057,7 @@ def test_reset_keeps_dropped_spans_while_external_kv_tier_is_kept():
     assert engine.scheduler.connector is not None
     engine.scheduler.connector.reset_cache = lambda: True  # type: ignore[method-assign]
     assert engine.scheduler.reset_prefix_cache(reset_connector=True)
-    assert engine.connector.cap_external_hit(probe, 0, 32) == 32
+    assert engine.connector.cap_external_hit(probe, 0, 32) == 0
     engine.close()
 
     local_only = _Engine()
