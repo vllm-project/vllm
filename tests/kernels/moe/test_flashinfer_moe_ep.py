@@ -540,7 +540,7 @@ def _check_sm90_modular_kernel(
     Rank 1 has no tokens, but the other ranks route to its experts and it owns
     part of the collective, so it must still enter the megakernel. A full batch
     on every rank is then replayed from a CUDA graph. The DP-wide token counts
-    come from the forward context, as in serving, so both use the 64-token
+    come from the forward context, as in serving, so both use the smallest
     workspace.
     """
     init_workspace_manager(device)
@@ -1219,6 +1219,159 @@ def test_sm90_mxfp4_adapter_hands_packed_weights_to_flashinfer(
     assert workspace_capacities == [64]
 
 
+def _sm90_fp4_adapter(
+    moe, weight_format: str = "mxfp4", epilogue: FlashInferMoeEpEpilogue | None = None
+) -> FlashInferMoeEp:
+    packed = torch.zeros(1, dtype=torch.uint8)
+    return FlashInferMoeEp(
+        moe,
+        FlashInferMoeEpWeights(packed, packed, packed, packed),
+        epilogue,
+        apply_topk_in_fc1=apply_topk_in_fc1(moe),
+        weight_format=weight_format,
+    )
+
+
+@pytest.mark.parametrize(
+    "tuned, sequence_parallel, expected",
+    [
+        (None, False, [64]),
+        ((8, 32, 128, 8192), False, [8, 32]),
+        ((1, 16, 512), True, [1, 16]),
+    ],
+    ids=["untuned", "tuned", "sequence-parallel"],
+)
+def test_sm90_workspaces_follow_flashinfer_and_the_rows_per_rank(
+    monkeypatch: pytest.MonkeyPatch,
+    tuned: tuple[int, ...] | None,
+    sequence_parallel: bool,
+    expected: list[int],
+):
+    """The extra workspaces are the capacities FlashInfer tuned for the layer,
+    below the most rows one rank gets. Under sequence-parallel MoE over the EP
+    group that is one shard of the batch, and each rank's own row count picks
+    the workspace."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    capacities: list[int] = []
+    used: list[object] = []
+    layer_args = _fake_mega_layer(
+        monkeypatch, moe_ep, capacities, used, default_workspace_capacities=tuned
+    )
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    sp_size = 2 if sequence_parallel else 1
+    moe = _adapter_moe(
+        FLASHINFER_MOE_EP_CUTEDSL,
+        TINY_SM90,
+        is_sequence_parallel=sequence_parallel,
+        sp_size=sp_size,
+    )
+    adapter = _sm90_fp4_adapter(moe)
+    adapter(
+        torch.zeros(3, TINY_SM90.hidden_size, dtype=torch.bfloat16),
+        torch.zeros(3, TINY_SM90.top_k, dtype=torch.int64),
+        torch.ones(3, TINY_SM90.top_k),
+    )
+
+    ((_, fleet_params, *_),) = layer_args
+    assert fleet_params.max_tokens_per_rank == MAX_TOKENS_PER_RANK // sp_size
+    assert capacities == expected
+    assert used == [("workspace", 16) if sequence_parallel else None]
+
+
+@pytest.mark.parametrize("folding", [True, False])
+def test_sm90_reducer_stores_into_the_output_and_adds_the_shared_output(
+    monkeypatch: pytest.MonkeyPatch, folding: bool
+):
+    """FlashInfer stores into the caller's tensor and, while a fold is open,
+    adds the shared-expert output behind the join. No fold outlives a call
+    that raised."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    _fake_mega_layer(
+        monkeypatch,
+        moe_ep,
+        [],
+        supports_direct_output=True,
+        supports_output_addend=True,
+    )
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    adapter = _sm90_fp4_adapter(_adapter_moe(FLASHINFER_MOE_EP_CUTEDSL, TINY_SM90))
+    hidden_states = torch.ones(3, TINY_SM90.hidden_size, dtype=torch.bfloat16)
+    call = (
+        hidden_states,
+        torch.zeros(3, TINY_SM90.top_k, dtype=torch.int64),
+        torch.ones(3, TINY_SM90.top_k),
+        torch.empty_like(hidden_states),
+    )
+    joins: list[None] = []
+    if folding:
+        too_many = torch.ones(MAX_TOKENS_PER_RANK + 1, TINY_SM90.hidden_size)
+        with (
+            pytest.raises(ValueError),
+            adapter.folding(hidden_states, lambda: joins.append(None)),
+        ):
+            adapter(too_many, *call[1:])
+        with adapter.folding(hidden_states * 4, lambda: joins.append(None)):
+            result = adapter(*call)
+    else:
+        result = adapter(*call)
+
+    assert result is call[3]
+    assert torch.equal(result, hidden_states * (5 if folding else 1) + 1)
+    assert len(joins) == folding
+    assert torch.equal(adapter(*call), hidden_states + 1)
+
+
+@pytest.mark.parametrize("has_field", [True, False])
+@pytest.mark.parametrize(
+    "routing_method", [RoutingMethodType.DeepseekV4, RoutingMethodType.TopK]
+)
+def test_sm90_mxfp4_reducer_takes_the_deepseek_v4_shared_output(
+    monkeypatch: pytest.MonkeyPatch,
+    routing_method: RoutingMethodType,
+    has_field: bool,
+):
+    """The kernel is built with an output addend for DeepSeek-V4 layers, on a
+    FlashInfer whose config has the field."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+
+    @dataclass
+    class Config:
+        intermediate_size: int
+        top_k: int
+        gate_up_clamp: float | None
+        if has_field:
+            enable_output_addend: bool = False
+
+    layer_args = _fake_mega_layer(monkeypatch, moe_ep, [])
+    monkeypatch.setattr(moe_ep, "Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig", Config)
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    _sm90_fp4_adapter(
+        _adapter_moe(
+            FLASHINFER_MOE_EP_CUTEDSL, TINY_SM90, routing_method=routing_method
+        )
+    )
+
+    ((*_, mega_config),) = layer_args
+    assert getattr(mega_config.megakernel, "enable_output_addend", False) == (
+        has_field and routing_method is RoutingMethodType.DeepseekV4
+    )
+
+
+def test_sm90_mxfp4_router_emits_the_kernel_id_dtype(monkeypatch: pytest.MonkeyPatch):
+    """The pass-through stage asks the router for the id dtype the Hopper
+    MXFP4 kernel takes, so the adapter casts nothing."""
+    quant_config = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
+    )
+    moe = make_dummy_moe_config()
+    for capability, dtype in (((9, 0), torch.int64), ((10, 0), None)):
+        monkeypatch.setattr(fi_ep, "_current_capability", lambda c=capability: c)
+        kernel = mk.FusedMoEKernel(
+            PassThroughPrepareAndFinalize(), FlashInferMoeEpExperts(moe, quant_config)
+        )
+        assert kernel.prepare_finalize.topk_indices_dtype() is dtype
+
+
 @pytest.mark.parametrize(
     "backend, capability, weight_format, expected",
     [
@@ -1356,23 +1509,43 @@ def _fake_mega_layer(
     moe_ep,
     workspace_capacities: list[int] | None = None,
     used_workspaces: list[object] | None = None,
+    **layer_attrs: object,
 ) -> list[tuple]:
+    """Stand-in for FlashInfer's layer: `forward` returns its input plus one,
+    in `tensors.output` (plus the addend, behind the join) for a direct-output
+    call."""
     layer_args: list[tuple] = []
 
     class FakeMegaLayer:
         def __init__(self, *args) -> None:
             layer_args.append(args)
             self._transformed = args[3].transformed_weights
+            vars(self).update(layer_attrs)
 
         def create_workspace(self, max_tokens_per_rank: int) -> object:
             assert workspace_capacities is not None
             workspace_capacities.append(max_tokens_per_rank)
             return ("workspace", max_tokens_per_rank)
 
-        def forward(self, tensors, workspace=None, return_workspace_view=False):
-            assert used_workspaces is not None
-            used_workspaces.append(workspace)
-            return torch.zeros_like(tensors.hidden_states)
+        def forward(
+            self,
+            tensors,
+            workspace=None,
+            return_workspace_view=False,
+            direct_output=False,
+            output_addend=None,
+            before_reduce=None,
+        ):
+            if used_workspaces is not None:
+                used_workspaces.append(workspace)
+            result = tensors.hidden_states + 1
+            if not direct_output:
+                return result
+            if before_reduce is not None:
+                before_reduce()
+            if output_addend is not None:
+                result += output_addend
+            return tensors.output.copy_(result)
 
         def destroy(self) -> None:
             pass
@@ -1390,9 +1563,10 @@ def _fake_mega_layer(
     return layer_args
 
 
-def _adapter_moe(backend: str, geometry: Geometry) -> SimpleNamespace:
-    return SimpleNamespace(
+def _adapter_moe(backend: str, geometry: Geometry, **overrides) -> SimpleNamespace:
+    moe = SimpleNamespace(
         moe_backend=backend,
+        is_sequence_parallel=False,
         num_experts=geometry.num_experts,
         experts_per_token=geometry.top_k,
         hidden_dim=geometry.hidden_size,
@@ -1401,3 +1575,5 @@ def _adapter_moe(backend: str, geometry: Geometry) -> SimpleNamespace:
         swiglu_limit=10.0,
         routing_method=_routing_method(backend),
     )
+    vars(moe).update(overrides)
+    return moe
