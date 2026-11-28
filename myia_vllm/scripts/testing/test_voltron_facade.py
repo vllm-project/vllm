@@ -24,7 +24,13 @@ Couvre :
   9. un corps non objet sur /v1/task est un 400, et une tâche malformée
      (`data` numérique) devient un résultat `stage: error` au lieu d'une
      connexion fermée sans réponse ;
- 10. /openapi.json publie les routes de la façade, sans adresse ni `servers`.
+ 10. /openapi.json publie les routes de la façade, sans adresse ni `servers` ;
+ 11. la réponse est annoncée HTTP/1.1 et ferme la connexion (JSON, erreur, SSE,
+     OPTIONS) — le flux SSE se termine par la fermeture ;
+ 12. un id de modèle inconnu est refusé (404 model_not_found) sans exécuter de
+     tâche ; `model` absent = celui du service ;
+ 13. une tâche imbriquée suivie d'une phrase contenant une `}` (ou un second
+     objet) est lue : le parseur referme le premier objet.
 
 Exécution : python -m pytest myia_vllm/scripts/testing/test_voltron_facade.py -v
             (ou directement : python test_voltron_facade.py)
@@ -362,6 +368,112 @@ def test_openapi_publie_la_facade():
         assert "choices" in schema["required"] and "x_voltron" in schema["properties"], schema
         caps = mod.FACADE_HELP
         assert "POST /v1/jobs" in caps["more"], caps
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_reponse_http11_et_connexion_fermee():
+    """Revue #617 : la ligne de statut dit HTTP/1.1 et chaque réponse FERME la
+    connexion (JSON, erreur, SSE, OPTIONS) — un flux sans Content-Length se
+    termine par la fermeture, jamais par une attente."""
+    scratch = tempfile.mkdtemp(prefix="vhf_h11_")
+    srv = None
+    try:
+        res = {"ok": True, "stage": "a", "answer": "{}", "detail": "", "turns": 1, "dt_s": 0.0}
+        mod = load_module(scratch, run_task=lambda t: dict(res))
+        srv, port = serve(mod)
+
+        def exchange(method, path, payload=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                body = None if payload is None else json.dumps(payload).encode()
+                conn.request(method, path, body=body,
+                             headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                return r.version, r.getheader("Connection"), r.status, r.read()
+            finally:
+                conn.close()
+
+        msg = [{"role": "user", "content": json.dumps(TASK)}]
+        for method, path, payload in (
+                ("GET", "/v1/models", None),
+                ("GET", "/v1/models/autre", None),
+                ("POST", "/v1/chat/completions", {"messages": msg}),
+                ("POST", "/v1/chat/completions", {"messages": msg, "stream": True})):
+            version, connection, status, raw = exchange(method, path, payload)
+            assert version == 11, (path, version)  # HTTP/1.1 sur la ligne de statut
+            assert connection == "close", (path, connection)
+        version, connection, status, raw = exchange("POST", "/v1/chat/completions",
+                                                     {"messages": msg, "stream": True})
+        events = sse_events(raw)  # read() est revenu : le flux s'est bien fermé
+        assert events[-1] is None and status == 200, (status, events[-2:])
+        version, connection, status, raw = exchange("OPTIONS", "/v1/chat/completions")
+        assert (version, connection, status) == (11, "close", 204), (version, connection, status)
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_chat_modele_inconnu_404():
+    """Un id inconnu n'est jamais servi en silence (mesuré 28/11 : la façade
+    exécutait la tâche et renvoyait l'id demandé) — même refus que
+    GET /v1/models/<id>, aucune tâche exécutée, compteur inchangé."""
+    scratch = tempfile.mkdtemp(prefix="vhf_model_")
+    srv = None
+    try:
+        seen = []
+        mod = load_module(scratch, run_task=lambda t: seen.append(t) or {})
+        srv, port = serve(mod)
+        body = {"model": "swift-1.5-27b",
+                "messages": [{"role": "user", "content": json.dumps(TASK)}]}
+        status, _, doc = chat(port, body)
+        assert status == 404, status
+        err = doc["error"]
+        assert err["code"] == "model_not_found" and err["param"] == "model", err
+        assert err["type"] == "invalid_request_error", err
+        assert seen == [], seen
+        assert read_usage(mod).get("tasks_total", 0) == 0, read_usage(mod)
+        # `model` absent : celui du service, servi normalement
+        status, _, doc = chat(port, {"messages": body["messages"]})
+        assert status == 200 and doc["model"] == "voltron-harness", doc
+        assert seen == [TASK], seen
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_tache_imbriquee_puis_phrase_avec_accolade():
+    """Revue #617 : un objet JSON suivi d'une phrase qui contient une `}` était
+    lu « JSON invalide » (première `{` … dernière `}`) — le parseur referme
+    maintenant le premier objet, accolades de la source comprises."""
+    scratch = tempfile.mkdtemp(prefix="vhf_nest_")
+    srv = None
+    try:
+        seen = []
+        mod = load_module(scratch, run_task=lambda t: seen.append(t) or
+                          {"ok": True, "stage": "a", "answer": "{}", "detail": "",
+                           "turns": 1, "dt_s": 0.0})
+        assert mod.task_from_text("Tâche : " + json.dumps(TASK)
+                                  + "\n(merci {d'avance})") == ("task", TASK)
+        t2 = {**TASK, "data": "accolade {dans} la source"}
+        assert mod.task_from_text("voici " + json.dumps(t2)
+                                  + ' et {"type": "x"}') == ("task", t2)
+        assert mod.task_from_text("voici {a: b} cassé}")[0] == "invalid", "rien ne se referme"
+        assert mod.task_from_text("Valeurs [1, 2] et du texte") == ("help", None), \
+            "un tableau dans de la prose n'est pas un lot"
+        assert mod.task_from_text("rien ici") == ("help", None)
+        srv, port = serve(mod)
+        status, _, doc = chat(port, {"messages": [
+            {"role": "user", "content": "Tâche : " + json.dumps(TASK) + "\n(merci {d'avance})"}]})
+        assert status == 200 and doc["x_voltron"]["kind"] == "task", doc
+        assert seen == [TASK], seen
     finally:
         if srv is not None:
             srv.shutdown()

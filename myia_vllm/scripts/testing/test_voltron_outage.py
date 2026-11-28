@@ -225,7 +225,9 @@ def test_longue_coupure_echec_rapide_puis_reprise():
         mod._run_tasks(jid, [(3, tasks[3]), (4, tasks[4])])
         job = mod._jobs[jid]
         assert "engine_outage" not in job, job
-        assert calls == ["t0", "t3", "t4"], calls
+        # t3 et t4 partent dans le même pool (JOB_CONCURRENCY) : leur ordre
+        # d'appel n'est pas garanti — seule la partition l'est (revue #646)
+        assert calls[0] == "t0" and sorted(calls[1:]) == ["t3", "t4"], calls
         assert job["status"] == "done" and job["done"] == 5, job
         u = read_usage(mod)
         assert u["tasks_total"] == 5 and u["ok"] == 2, u
