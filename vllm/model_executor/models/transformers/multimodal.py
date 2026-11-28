@@ -459,7 +459,13 @@ class MultiModalDummyInputsBuilder(BaseDummyInputsBuilder[MultiModalProcessingIn
         if self.info._is_video_model and (num_videos := mm_counts.get("video", 0)):
             processor = self.info.get_hf_processor()
             video_token = getattr(processor, "video_token", "")
-            text += video_token * num_videos
+            # Wrapped in the vision start/end markers if the processor has them,
+            # as the chat template does: some processors replace the whole
+            # wrapper (e.g. Qwen3-VL since huggingface/transformers#51229), and
+            # the placeholder text they report matching is the update target.
+            start_token = getattr(processor, "vision_start_token", None) or ""
+            end_token = getattr(processor, "vision_end_token", None) or ""
+            text += f"{start_token}{video_token}{end_token}" * num_videos
         return text
 
     def get_dummy_mm_data(
@@ -652,8 +658,9 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
         # Keys we wrote ourselves, rather than ones a sub-processor produced
         own_keys = {*_MODALITY_SIZE_KEYS.values(), "num_video_tokens"} | {
-            f"{modality}_replacement_{suffix}"
+            f"{modality}_{kind}_{suffix}"
             for modality in modalities
+            for kind in ("replacement", "target")
             for suffix in ("ids", "sizes")
         }
         # Registered by name below, so no sub-processor has to claim them
@@ -685,13 +692,14 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             mm_fields[_MODALITY_SIZE_KEYS[modality]] = MultiModalFieldConfig.batched(
                 modality, keep_on_cpu=True
             )
-            replacement_sizes = hf_inputs.get(f"{modality}_replacement_sizes")
-            if replacement_sizes is not None:
-                mm_fields[f"{modality}_replacement_ids"] = (
-                    MultiModalFieldConfig.flat_from_sizes(
-                        modality, replacement_sizes, keep_on_cpu=True
+            for kind in ("replacement", "target"):
+                kind_sizes = hf_inputs.get(f"{modality}_{kind}_sizes")
+                if kind_sizes is not None:
+                    mm_fields[f"{modality}_{kind}_ids"] = (
+                        MultiModalFieldConfig.flat_from_sizes(
+                            modality, kind_sizes, keep_on_cpu=True
+                        )
                     )
-                )
 
         if "audio" in modalities:
             mm_fields["audio_feature_lengths"] = MultiModalFieldConfig.batched(
@@ -851,11 +859,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         replacement text encodes to, marking which of them hold embeddings."""
         updates = []
         for modality, items in out_mm_kwargs.items():
-            target = self.info._get_placeholder_ids(modality)
             placeholder_id = self.info._get_placeholder_id(modality)
             # Popped so they are neither cached nor sent to the model; the updates
             # they produce are cached alongside the item instead
             replacements = []
+            targets = set()
             for item in items:
                 ids = item.pop(f"{modality}_replacement_ids").data
                 assert isinstance(ids, torch.Tensor)
@@ -864,6 +872,19 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                         ids.tolist(), _get_embed_token_id(ids, placeholder_id)
                     )
                 )
+                if f"{modality}_target_ids" in item:
+                    target_ids = item.pop(f"{modality}_target_ids").data
+                    assert isinstance(target_ids, torch.Tensor)
+                    targets.add(tuple(target_ids.tolist()))
+            # The placeholder the HF processor replaced, which can be more than the
+            # bare `<modality>_token`: e.g. Qwen3-VL replaces the chat template's
+            # whole `<|vision_start|><|video_pad|><|vision_end|>` for a video
+            # (huggingface/transformers#51229). One target per modality, so fall
+            # back to the bare token if the items matched different texts.
+            if len(targets) == 1:
+                target = list(next(iter(targets)))
+            else:
+                target = self.info._get_placeholder_ids(modality)
             updates.append(
                 PromptReplacement(
                     modality=modality,
@@ -1081,10 +1102,17 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
         tokenizer = self.info.get_tokenizer()
         replacements = defaultdict[str, list[list[int]]](list)
+        targets = defaultdict[str, list[list[int]]](list)
         for entry in offsets[0]:
             replacements[entry["type"]].append(
                 cached_encode(tokenizer, entry["replacement"], add_special_tokens=False)
             )
+            # The placeholder text the HF processor matched (older transformers
+            # versions may not report it)
+            if entry.get("text"):
+                targets[entry["type"]].append(
+                    cached_encode(tokenizer, entry["text"], add_special_tokens=False)
+                )
 
         if load_audio_from_video:
             audio_token_id = self.info._get_placeholder_id("audio")
@@ -1099,6 +1127,14 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             hf_inputs[f"{modality}_replacement_sizes"] = torch.tensor(
                 [len(seq) for seq in seqs]
             )
+            target_seqs = targets.get(modality, [])
+            if len(target_seqs) == len(seqs):
+                hf_inputs[f"{modality}_target_ids"] = torch.tensor(
+                    [token_id for seq in target_seqs for token_id in seq]
+                )
+                hf_inputs[f"{modality}_target_sizes"] = torch.tensor(
+                    [len(seq) for seq in target_seqs]
+                )
             if modality == "image":
                 hf_inputs["num_image_patches"] = self._get_num_image_patches(
                     hf_inputs, hf_data, len(seqs)

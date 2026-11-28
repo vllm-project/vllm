@@ -1441,12 +1441,31 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
 
     @staticmethod
     def _expands_only_video_token(hf_processor: ProcessorMixin) -> bool:
-        """Transformers>=5.10 processors override `replace_video_token`
-        to expand only the bare video token, keeping the prompt's outer
-        `<|vision_start|>`/`<|vision_end|>` markers."""
-        mixin_impl = getattr(ProcessorMixin, "replace_video_token", None)
-        proc_impl = getattr(type(hf_processor), "replace_video_token", None)
-        return proc_impl is not None and proc_impl is not mixin_impl
+        """Whether the HF processor expands only the bare video token, keeping
+        the prompt's outer `<|vision_start|>`/`<|vision_end|>` markers around
+        all the frames.
+
+        - transformers<5.10: the whole placeholder is replaced (no override of
+          `replace_video_token`).
+        - transformers>=5.10: processors override `replace_video_token`, and
+          the shared `ProcessorMixin.get_text_with_replacements` only matches
+          the bare video token, so the outer markers are kept.
+        - Processors that override `get_text_with_replacements` replace the
+          whole placeholder again: `Qwen3VLProcessor` since
+          huggingface/transformers#51229 (the pre-5.10 format, which Qwen3-VL
+          is trained with). Processors that keep the shared one (e.g. LFM3-VL,
+          Cohere Compass) still keep the outer markers.
+        """
+
+        def overrides(name: str) -> bool:
+            proc_impl = getattr(type(hf_processor), name, None)
+            return proc_impl is not None and proc_impl is not getattr(
+                ProcessorMixin, name, None
+            )
+
+        return overrides("replace_video_token") and not overrides(
+            "get_text_with_replacements"
+        )
 
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
