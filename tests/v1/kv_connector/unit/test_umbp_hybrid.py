@@ -352,6 +352,33 @@ def test_store_mask_keeps_coordinator_replay_window(length, partial_hits):
         scheduler.close()
 
 
+@pytest.mark.parametrize(
+    "junction,expected",
+    [(0, {6, 7}), (16, {0, 6, 7}), (32, {0, 1, 6, 7}), (48, {1, 2, 6, 7})],
+)
+def test_store_mask_preserves_shared_prefix_window(junction, expected):
+    """A sibling's junction must survive even when the parent ends much later."""
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector", kv_role="kv_both"
+        ),
+    )
+    cache = _kv_cache_config()
+    cache.prefix_cache_retention_interval = 0
+    sliding = _sliding_spec(uniform_spec(cache.kv_cache_groups[0]), 32)
+    cache.kv_cache_groups.append(new_kv_cache_group(["draft"], sliding))
+    scheduler = UMBPStoreConnectorScheduler(config, cache, None, None)
+    request = Request("fork", [42] * 129, SamplingParams(max_tokens=8), None)
+    request.shared_prefix_boundary = junction
+    try:
+        mask = scheduler._store_mask(request, 1, range(8))
+        assert mask is not None
+        assert {index for index, keep in enumerate(mask) if keep} == expected
+    finally:
+        scheduler.close()
+
+
 def test_store_plans_apply_core_reachable_block_mask(monkeypatch):
     config = _kv_cache_config()
     sliding = _sliding_spec(uniform_spec(config.kv_cache_groups[0]), 32)

@@ -23,6 +23,7 @@ once for all heads.
 """
 
 import functools
+import os
 
 import torch
 
@@ -52,6 +53,9 @@ _MAX_INDICES = 1 << 29
 
 # Head counts the many-head kernel serves (Kimi-K3.1: 12 local heads x DCP 8).
 MH_HEADS = (96,)
+# Local TP8 heads are padded from 12 to a single native 16-head tile.
+# Keep this separate: BF16/656B H=16 still uses the masked small-head kernel.
+_FP8_HEADS = (16, 96)
 
 # Many-head configs (hg, waves_per_eu), MI355X, ~128-512 keys per row:
 # one 96-head workgroup per row (12 waves) fills 176-256 rows best; below and
@@ -74,11 +78,23 @@ def _get_launcher(num_heads, has_invalid, return_lse):
 
 
 @functools.cache
-def _get_mh_launcher(num_heads, config, return_lse):
-    return build_sparse_mla_fp8ds_mh_module(num_heads, return_lse, *config)
+def _get_mh_launcher(
+    num_heads, config, return_lse, row_stride=0, q_fp8=False, kv_per_tensor=False
+):
+    return build_sparse_mla_fp8ds_mh_module(
+        num_heads,
+        return_lse,
+        *config,
+        row_stride=row_stride,
+        q_fp8=q_fp8,
+        kv_per_tensor=kv_per_tensor,
+        pv_fp8=kv_per_tensor and os.getenv("K31_EXPERIMENT_FP8_PV", "0") == "1",
+    )
 
 
 def _mh_config(num_tokens, num_heads):
+    if num_heads == 16:
+        return (1, 2)
     if num_heads == 96 and 176 <= num_tokens <= 256:
         return _MH_ROW_WG
     return _MH_SPLIT_WG
@@ -93,7 +109,7 @@ def _is_gfx950(device_index):
     return arch.split(":")[0] == "gfx950"
 
 
-def _kv_rows(kv):
+def _kv_rows(kv, record_bytes=RECORD_BYTES):
     """The cache as a 2-D [N, 656] uint8 view, or None if it is not flat records.
 
     Takes [N, 656], [N, 1, 656], [N, 1, 1, 656] and an unpadded paged pool
@@ -101,19 +117,19 @@ def _kv_rows(kv):
     """
     if kv.element_size() != 1 or kv.ndim not in (2, 3, 4):
         return None
-    if kv.shape[-1] != RECORD_BYTES or kv.stride(-1) != 1:
+    if kv.shape[-1] != record_bytes or kv.stride(-1) != 1:
         return None
     if kv.ndim == 4 and (kv.shape[1] != 1 or kv.shape[2] != 1):
         return None
     if kv.ndim == 3 and kv.shape[1] != 1:
         # A padded page pitch would need paged addressing, which this kernel
         # does not do.
-        if kv.stride(1) != RECORD_BYTES or kv.stride(0) != kv.shape[1] * RECORD_BYTES:
+        if kv.stride(1) != record_bytes or kv.stride(0) != kv.shape[1] * record_bytes:
             return None
-    elif kv.shape[0] > 1 and kv.stride(0) != RECORD_BYTES:
+    elif kv.shape[0] > 1 and kv.stride(0) != record_bytes:
         return None
     u8 = kv if kv.dtype == torch.uint8 else kv.view(torch.uint8)
-    return u8.reshape(-1, RECORD_BYTES)
+    return u8.reshape(-1, record_bytes)
 
 
 def flydsl_sparse_mla_fp8ds_supported(
@@ -140,6 +156,8 @@ def flydsl_sparse_mla_fp8ds_supported(
     inv_rope_positions: torch.Tensor | None = None,
     inv_rope_cos_sin_cache: torch.Tensor | None = None,
     out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    kv_row_stride: int = 0,
+    kv_per_tensor: bool = False,
 ) -> bool:
     """Can ``flydsl_sparse_mla_fp8ds_fwd`` serve this ``sparse_mla_fwd`` call?
 
@@ -148,8 +166,9 @@ def flydsl_sparse_mla_fp8ds_supported(
     accepted with either value, has_invalid too for H <= 16.
 
     True iff: gfx950; q is bf16 [T, H, 576] with 1 <= H <= 16, or H in MH_HEADS
-    (96) without has_invalid (the many-head kernel), stride(2) == 1,
-    even token/head strides and a 4 B aligned base; kv_buffer has a 16 B
+    (96) without has_invalid (the many-head kernel, also accepts E4M3 Q with
+    descale folded into softmax_scale); stride(2) == 1, token/head strides
+    aligned to 4 bytes and a 4 B aligned base; kv_buffer has a 16 B
     aligned base and holds 1-byte fp8_ds_mla records at a 656 B pitch
     ([N, 656], [N, 1, 656], [N, 1, 1, 656] or an unpadded [nb, block, 656])
     of any size (rows are addressed in 64 bits; slot ids are int32);
@@ -161,6 +180,11 @@ def flydsl_sparse_mla_fp8ds_supported(
     kv_scale, q_scale, attn_sink, the extra_* segment, the inverse-RoPE / MXFP8
     epilogue, kv_splits or skip_reduce is used, with dot_precision "bf16".
 
+    With kv_row_stride > 0, only the many-head kernel is supported: kv_indptr
+    holds T valid-prefix counts and kv_indices holds T * kv_row_stride slots.
+    Counts and the valid prefix are a caller contract, checked without a sync
+    by ShardQ's remapper, not by this host-only predicate.
+
     Not checkable here (it would need a device read): the per-128 KV scales
     must be powers of two <= 2^7, which vLLM's fp8_ds_mla writer guarantees
     for any latent with |x| <= 57344. See the kernel module docstring.
@@ -168,9 +192,15 @@ def flydsl_sparse_mla_fp8ds_supported(
     del return_lse  # both are served
     if not (torch.is_tensor(q) and q.is_cuda and q.ndim == 3):
         return False
-    if q.dtype != torch.bfloat16:
+    if q.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         return False
     num_tokens, num_heads, d_qk = q.shape
+    if kv_per_tensor and (
+        q.dtype != torch.float8_e4m3fn or num_heads not in _FP8_HEADS
+    ):
+        return False
+    if q.dtype == torch.float8_e4m3fn and (num_heads not in _FP8_HEADS or has_invalid):
+        return False
     if kv_lora_rank != KV_LORA_RANK or qk_rope_head_dim != QK_ROPE_HEAD_DIM:
         return False
     if d_qk != KV_LORA_RANK + QK_ROPE_HEAD_DIM:
@@ -201,7 +231,8 @@ def flydsl_sparse_mla_fp8ds_supported(
         device_index = torch.accelerator.current_device_index()
     if not _is_gfx950(device_index):
         return False
-    if q.stride(2) != 1 or q.stride(0) % 2 or q.stride(1) % 2:
+    q_alignment = 4 if q.dtype == torch.float8_e4m3fn else 2
+    if q.stride(2) != 1 or q.stride(0) % q_alignment or q.stride(1) % q_alignment:
         return False
     if q.data_ptr() % 4:
         return False
@@ -211,7 +242,7 @@ def flydsl_sparse_mla_fp8ds_supported(
         return False
     if not torch.is_tensor(kv_buffer) or kv_buffer.device != q.device:
         return False
-    kv = _kv_rows(kv_buffer)
+    kv = _kv_rows(kv_buffer, 576 if kv_per_tensor else RECORD_BYTES)
     if kv is None:
         return False
     if kv.data_ptr() % 16:
@@ -221,7 +252,15 @@ def flydsl_sparse_mla_fp8ds_supported(
             return False
         if t.dtype not in (torch.int32, torch.int64):
             return False
-    if kv_indptr.numel() != num_tokens + 1 or kv_indices.numel() >= _MAX_INDICES:
+    if not isinstance(kv_row_stride, int) or kv_row_stride < 0:
+        return False
+    if kv_row_stride and (
+        (num_heads not in MH_HEADS and q.dtype != torch.float8_e4m3fn)
+        or kv_indices.numel() != num_tokens * kv_row_stride
+    ):
+        return False
+    ptr_size = num_tokens if kv_row_stride else num_tokens + 1
+    if kv_indptr.numel() != ptr_size or kv_indices.numel() >= _MAX_INDICES:
         return False
     if out is not None:
         if out.dtype != torch.bfloat16 or out.device != q.device or out.ndim != 3:
@@ -249,17 +288,28 @@ def flydsl_sparse_mla_fp8ds_fwd(
     has_invalid: bool = False,
     out: torch.Tensor | None = None,
     return_lse: bool = False,
+    kv_row_stride: int = 0,
+    kv_per_tensor: bool = False,
+    output_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Sparse MLA over an fp8_ds_mla cache, ``sparse_mla_fwd`` semantics.
 
     Args:
         q: [T, H, 576] bf16, H <= 16, or H = 96 without has_invalid.
+            E4M3 Q is also supported for H = 96; pass softmax_scale multiplied
+            by its static per-tensor descale. No global BF16 copy is made.
         kv_buffer: fp8_ds_mla records (512 e4m3 | 4 f32 per-128 scales |
             64 bf16 rope), see ``flydsl_sparse_mla_fp8ds_supported``.
         kv_indptr: [T + 1] CSR offsets into kv_indices. Row q attends
             ``kv_indices[kv_indptr[q] : kv_indptr[q + 1]]``; any length >= 0,
             no alignment needed. int64 is accepted and copied to int32.
         kv_indices: flat GLOBAL slot ids.
+        kv_row_stride: for the many-head kernel, consume padded rows directly.
+            kv_indptr then holds T valid-prefix counts, each in [0, stride],
+            and kv_indices holds T * stride slots. Zero retains CSR semantics.
+        kv_per_tensor: Use 576-byte E4M3 rows; Q/K descales must be folded
+            into softmax_scale. Requires native FP8 Q and 16 or 96 heads.
+        output_scale: Per-tensor V descale, applied before BF16 output rounding.
         softmax_scale: the layer's softmax scale.
         kv_lora_rank: latent width; only 512 is served.
         qk_rope_head_dim: rope width; only 64 is served.
@@ -290,6 +340,8 @@ def flydsl_sparse_mla_fp8ds_fwd(
         qk_rope_head_dim=qk_rope_head_dim,
         has_invalid=has_invalid,
         out=out,
+        kv_row_stride=kv_row_stride,
+        kv_per_tensor=kv_per_tensor,
     ):
         raise ValueError(
             "flydsl_sparse_mla_fp8ds_fwd: unsupported call, check "
@@ -307,7 +359,7 @@ def flydsl_sparse_mla_fp8ds_fwd(
     )
     if num_tokens == 0:
         return out, lse
-    kv = _kv_rows(kv_buffer)
+    kv = _kv_rows(kv_buffer, 576 if kv_per_tensor else RECORD_BYTES)
     if kv_indptr.dtype != torch.int32 or not kv_indptr.is_contiguous():
         kv_indptr = kv_indptr.to(torch.int32).contiguous()
     if kv_indices.dtype != torch.int32 or not kv_indices.is_contiguous():
@@ -316,9 +368,15 @@ def flydsl_sparse_mla_fp8ds_fwd(
     if n_indices == 0:
         # Every row is empty; the kernel still wants a live index pointer.
         kv_indices = torch.zeros(1, dtype=torch.int32, device=q.device)
-    if num_heads > MAX_HEADS:
+    use_mh = num_heads > MAX_HEADS or q.dtype == torch.float8_e4m3fn
+    if use_mh:
         launcher = _get_mh_launcher(
-            num_heads, _mh_config(num_tokens, num_heads), bool(return_lse)
+            num_heads,
+            _mh_config(num_tokens, num_heads),
+            bool(return_lse),
+            kv_row_stride,
+            q.dtype == torch.float8_e4m3fn,
+            kv_per_tensor,
         )
     else:
         launcher = _get_launcher(num_heads, bool(has_invalid), bool(return_lse))
@@ -337,11 +395,97 @@ def flydsl_sparse_mla_fp8ds_fwd(
         out.stride(1),
         float(softmax_scale * LOG2E),
         n_indices * 4,
+        *([float(output_scale)] if use_mh else []),
         # Bound to q's device: current_stream() with no argument returns a
         # stream on the ambient device, which may be a different one.
         torch.cuda.current_stream(q.device),
     )
     return out, lse
+
+
+@functools.cache
+def warmup_per_tensor_mla(num_heads: int, device_index: int) -> None:
+    """Compile CSR decode/fallback variants, including LSE, before capture."""
+    dev = torch.device("cuda", device_index)
+    q = torch.zeros((1, num_heads, 576), dtype=torch.float8_e4m3fn, device=dev)
+    kv = torch.zeros((1, 576), dtype=torch.uint8, device=dev)
+    indptr = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    indices = torch.zeros(1, dtype=torch.int32, device=dev)
+    out = torch.empty((1, num_heads, 512), dtype=torch.bfloat16, device=dev)
+    lse = torch.empty((1, num_heads), dtype=torch.float32, device=dev)
+    configs = ((1, 2),) if num_heads == 16 else (_MH_SPLIT_WG, _MH_ROW_WG)
+    # Local-head KV gather has no LSE output; DCP partial attention needs it.
+    variants = ((config, ret_lse) for config in configs for ret_lse in (False, True))
+    for config, ret_lse in variants:
+        _run_compiled(
+            _get_mh_launcher(num_heads, config, ret_lse, 0, True, True),
+            q,
+            kv,
+            indices,
+            indptr,
+            out,
+            lse,
+            1,
+            q.stride(0),
+            q.stride(1),
+            out.stride(0),
+            out.stride(1),
+            LOG2E,
+            4,
+            1.0,
+            torch.cuda.current_stream(dev),
+        )
+    torch.cuda.synchronize(dev)
+
+
+@functools.cache
+def warmup_shardq_strided_mla(
+    num_heads: int,
+    row_stride: int,
+    device_index: int,
+    q_fp8: bool = False,
+    kv_per_tensor: bool = False,
+) -> bool:
+    """Compile both row-count launchers before serving/graph capture.
+
+    The pointer argument holds counts instead of CSR offsets. Counts must be
+    in [0, row_stride], and the corresponding prefix must contain valid slots.
+    ShardQ's remap kernel guarantees this without a device-to-host check.
+    """
+    dev = torch.device("cuda", device_index)
+    if num_heads not in MH_HEADS or row_stride <= 0 or not _is_gfx950(dev.index):
+        return False
+    q_dtype = torch.float8_e4m3fn if q_fp8 else torch.bfloat16
+    q = torch.zeros((1, num_heads, 576), dtype=q_dtype, device=dev)
+    kv = torch.zeros(
+        (1, 576 if kv_per_tensor else RECORD_BYTES), dtype=torch.uint8, device=dev
+    )
+    counts = torch.ones(1, dtype=torch.int32, device=dev)
+    indices = torch.zeros(row_stride, dtype=torch.int32, device=dev)
+    out = torch.empty((1, num_heads, 512), dtype=torch.bfloat16, device=dev)
+    for config in (_MH_SPLIT_WG, _MH_ROW_WG):
+        _run_compiled(
+            _get_mh_launcher(
+                num_heads, config, False, row_stride, q_fp8, kv_per_tensor
+            ),
+            q,
+            kv,
+            indices,
+            counts,
+            out,
+            out,
+            1,
+            q.stride(0),
+            q.stride(1),
+            out.stride(0),
+            out.stride(1),
+            LOG2E,
+            row_stride * 4,
+            1.0,
+            torch.cuda.current_stream(dev),
+        )
+    torch.cuda.synchronize(dev)
+    return True
 
 
 def flydsl_sparse_mla_fp8ds_warmup(
@@ -401,6 +545,7 @@ def flydsl_sparse_mla_fp8ds_warmup(
                         out.stride(1),
                         LOG2E,
                         4,
+                        1.0,
                         torch.cuda.current_stream(dev),
                     )
                 built.add((num_heads, False, rl))

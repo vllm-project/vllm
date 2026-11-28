@@ -535,6 +535,10 @@ steps:
   - tests/models/kimi_k3/test_amd_latent_moe_runner.py
   - tests/models/kimi_k3/test_amd_mega_moe_capacity.py
   - tests/models/kimi_k3/test_amd_q_replication.py
+  - tests/distributed/test_rocm_shardq_reference.py
+  - tests/distributed/rocm_shardq_reference.py
+  - vllm/v1/attention/ops/shardq.py
+  - vllm/v1/attention/ops/dcp_shardq/
   # The v1 code the levers (specialized_decode/levers/) wrap or copy.
   - vllm/v1/worker/gpu/model_runner.py
   - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
@@ -550,3 +554,6 @@ steps:
     pytest -v -s
     tests/models/kimi_k3/test_amd_latent_moe_runner.py::test_front_pair_real_constructor_reloads_graph_visible_weights
   - pytest -v -s tests/models/kimi_k3/test_amd_q_replication.py
+  - >-
+    python -c "import sys, torch; sys.exit(0 if torch.version.hip and torch.cuda.is_available() and torch.cuda.device_count() == 8 else 'ShardQ reference requires eight visible ROCm GPUs')"
+  - pytest -v -s tests/distributed/test_rocm_shardq_reference.py
