@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -135,15 +136,33 @@ class Scheduler(SchedulerInterface):
             else self.max_num_running_reqs
         )
         self.reply_first = (
-            self.max_num_active_reqs >= 2
+            getattr(envs, "MALLOW_REPLY_FIRST", None) != "0"
+            and self.max_num_active_reqs >= 2
             and self.scheduler_config.enable_chunked_prefill
             and self.scheduler_config.prefill_schedule_interval == 1
         )
-        self.reply_first_prefill_slots = max(1, self.max_num_active_reqs // 4)
+        max_slots = getattr(envs, "MALLOW_REPLY_FIRST_MAX_SLOTS", None)
+        self.reply_first_prefill_slots = (
+            max(1, max_slots)
+            if max_slots is not None
+            else max(1, self.max_num_active_reqs // 4)
+        )
+        self.reply_first_holdback_s = float(
+            getattr(envs, "MALLOW_REPLY_FIRST_HOLDBACK_S", 1.0)
+        )
+        self.reply_first_warmup_tokens = getattr(
+            envs, "MALLOW_REPLY_FIRST_WARMUP_TOKENS", None
+        )
+        self.coalesce_kv_loads = bool(
+            getattr(envs, "MALLOW_COALESCE_KV_LOADS", False)
+        )
         if self.reply_first:
             logger.info(
-                "Reply-first scheduling enabled (%d warm-up slots)",
+                "Reply-first scheduling enabled (%d warm-up slots, "
+                "holdback=%.2fs, warmup_tokens=%s)",
                 self.reply_first_prefill_slots,
+                self.reply_first_holdback_s,
+                self.reply_first_warmup_tokens,
             )
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
@@ -268,6 +287,10 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
+        # Coalescing state: prefix block hashes currently loading from external
+        # storage into unpublished GPU blocks.
+        self._inflight_kv_load_hashes: dict[Any, set[str]] = defaultdict(set)
+        self._inflight_kv_load_req_hashes: dict[str, set[Any]] = {}
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -828,7 +851,13 @@ class Scheduler(SchedulerInterface):
             )
         )
         # Aged warm-ups share a small allowance while replies need the GPU.
-        warmup_tokens = min(512, max(1, token_budget // 16))
+        warmup_cap = getattr(self, "reply_first_warmup_tokens", None)
+        holdback_s = getattr(self, "reply_first_holdback_s", 1.0)
+        warmup_tokens = (
+            min(warmup_cap, token_budget)
+            if warmup_cap is not None
+            else min(512, max(1, token_budget // 16))
+        )
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -837,7 +866,7 @@ class Scheduler(SchedulerInterface):
             limit_warmup = reply_work and request.prefill_only
             if limit_warmup and (
                 not warmup_tokens
-                or scheduled_timestamp - request.reply_first_queued_at < 1.0
+                or scheduled_timestamp - request.reply_first_queued_at < holdback_s
             ):
                 req_index += 1
                 continue
@@ -1194,7 +1223,8 @@ class Scheduler(SchedulerInterface):
                     limit_warmup
                     and (
                         not warmup_tokens
-                        or scheduled_timestamp - request.reply_first_queued_at < 1.0
+                        or scheduled_timestamp - request.reply_first_queued_at
+                        < holdback_s
                     )
                 ):
                     skip_request(request_queue, track_capacity=False)
@@ -1225,6 +1255,7 @@ class Scheduler(SchedulerInterface):
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
                 joint_cache_hit = None
+                inflight_load_keys: set[Any] | None = None
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
@@ -1400,6 +1431,23 @@ class Scheduler(SchedulerInterface):
                     if self._ec_transfer_pending(request, ec_computed_tokens):
                         skip_request(request_queue)
                         continue
+
+                    if load_kv_async and getattr(self, "coalesce_kv_loads", False):
+                        inflight_load_keys = self._extract_inflight_load_keys(
+                            request,
+                            joint_cache_hit,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
+                        if inflight_load_keys and any(
+                            h in self._inflight_kv_load_hashes
+                            for h in inflight_load_keys
+                        ):
+                            if joint_cache_hit is not None:
+                                joint_cache_hit.release()
+                                joint_cache_hit = None
+                            skip_request(request_queue)
+                            continue
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats and request.num_preemptions <= 0:
@@ -1744,6 +1792,8 @@ class Scheduler(SchedulerInterface):
                         )
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+                    if inflight_load_keys:
+                        self._register_inflight_kv_load(request_id, inflight_load_keys)
                     skip_request(request_queue)
                     continue
 
@@ -3340,6 +3390,8 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
+        if hasattr(self, "_clear_inflight_kv_load"):
+            self._clear_inflight_kv_load(request.request_id)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
@@ -3827,6 +3879,46 @@ class Scheduler(SchedulerInterface):
         elif request.num_computed_tokens == request.num_tokens:
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
+        self._clear_inflight_kv_load(request.request_id)
+
+    def _extract_inflight_load_keys(
+        self,
+        request: Request,
+        joint_cache_hit: Any,
+        num_local_tokens: int,
+        num_external_tokens: int,
+    ) -> set[Any]:
+        if joint_cache_hit is not None:
+            return {
+                source.block.block_hash
+                for group in joint_cache_hit.blocks
+                for source in group
+                if source.is_cpu and source.block.block_hash is not None
+            }
+        if num_external_tokens > 0 and self.hash_block_size:
+            start_idx = num_local_tokens // self.hash_block_size
+            end_idx = (num_local_tokens + num_external_tokens) // self.hash_block_size
+            return set(request.block_hashes[start_idx:end_idx])
+        return set()
+
+    def _register_inflight_kv_load(self, req_id: str, keys: set[Any]) -> None:
+        self._clear_inflight_kv_load(req_id)
+        if not keys:
+            return
+        self._inflight_kv_load_req_hashes[req_id] = keys
+        for h in keys:
+            self._inflight_kv_load_hashes[h].add(req_id)
+
+    def _clear_inflight_kv_load(self, req_id: str) -> None:
+        keys = self._inflight_kv_load_req_hashes.pop(req_id, None)
+        if not keys:
+            return
+        for h in keys:
+            owners = self._inflight_kv_load_hashes.get(h)
+            if owners is not None:
+                owners.discard(req_id)
+                if not owners:
+                    del self._inflight_kv_load_hashes[h]
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if

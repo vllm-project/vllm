@@ -358,6 +358,11 @@ if TYPE_CHECKING:
     VLLM_SKIP_VERSION_SUFFIX: bool = False
     MALLOW_FUSE_GELU_NVFP4: bool = False
     MALLOW_ALLOWED_ROWS_LM_HEAD: bool = False
+    MALLOW_COALESCE_KV_LOADS: bool = False
+    MALLOW_REPLY_FIRST: str | None = None
+    MALLOW_REPLY_FIRST_MAX_SLOTS: int | None = None
+    MALLOW_REPLY_FIRST_HOLDBACK_S: float = 1.0
+    MALLOW_REPLY_FIRST_WARMUP_TOKENS: int | None = None
 
 
 def get_default_cache_root():
@@ -2433,6 +2438,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # directly instead of the full vocabulary.
     "MALLOW_ALLOWED_ROWS_LM_HEAD": lambda: bool(
         int(os.getenv("MALLOW_ALLOWED_ROWS_LM_HEAD", "0"))
+    ),
+    # If set to 1, defer async external KV loads whose prefix blocks are already
+    # being fetched by an in-flight load so peer requests share the GPU blocks.
+    "MALLOW_COALESCE_KV_LOADS": lambda: bool(
+        int(os.getenv("MALLOW_COALESCE_KV_LOADS", "0"))
+    ),
+    # Override reply-first scheduling ("0" disables it) and its warm-up budget.
+    "MALLOW_REPLY_FIRST": lambda: os.getenv("MALLOW_REPLY_FIRST") or None,
+    "MALLOW_REPLY_FIRST_MAX_SLOTS": lambda: (
+        int(v) if (v := os.getenv("MALLOW_REPLY_FIRST_MAX_SLOTS")) else None
+    ),
+    "MALLOW_REPLY_FIRST_HOLDBACK_S": lambda: float(
+        os.getenv("MALLOW_REPLY_FIRST_HOLDBACK_S", "1.0")
+    ),
+    "MALLOW_REPLY_FIRST_WARMUP_TOKENS": lambda: (
+        int(v) if (v := os.getenv("MALLOW_REPLY_FIRST_WARMUP_TOKENS")) else None
     ),
 }
 
