@@ -50,8 +50,8 @@ def _mxfp4(rows: int, cols: int, low: int, high: int, seed: int = 0):
 
 
 def test_dequantize_mxfp4_weight_is_exact_with_positive_zero() -> None:
-    # Scales above 2**123 would overflow bf16 for the largest codes.
-    weight, scale = _mxfp4(64, 256, 0, 250)
+    # 6 * 2**125 (E8M0 252) is the largest product that bf16 and fp32 hold.
+    weight, scale = _mxfp4(64, 256, 0, 252)
     expected = _reference(weight, scale)
 
     actual = dequantize_mxfp4_weight(weight, scale, torch.float32)
@@ -67,6 +67,19 @@ def test_dequantize_mxfp4_weight_rejects_nan_scale() -> None:
     scale[3, 1] = 255
     with pytest.raises(ValueError, match="NaN"):
         dequantize_mxfp4_weight(weight, scale, torch.bfloat16)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+def test_dequantize_mxfp4_weight_rejects_overflow(out_dtype: torch.dtype) -> None:
+    """The largest E8M0 scales are valid; only a product past `out_dtype` raises."""
+    weight = torch.full((1, 16), 0x11, dtype=torch.uint8)  # 0.5 everywhere
+    scale = torch.full((1, 1), 254, dtype=torch.uint8)
+    actual = dequantize_mxfp4_weight(weight, scale, out_dtype)
+    assert torch.equal(actual.double(), _reference(weight, scale))
+
+    weight[0, 0] = 0x77  # 6 * 2**127
+    with pytest.raises(ValueError, match="overflow"):
+        dequantize_mxfp4_weight(weight, scale, out_dtype)
 
 
 @pytest.mark.parametrize("empty_partition", [False, True])

@@ -571,6 +571,9 @@ def dequantize_mxfp4_weight(
     Returns:
         `[..., N, K]` values, with negative zero mapped to positive zero.
 
+    Raises:
+        ValueError: If a scale is NaN or a value overflows `out_dtype`.
+
     """
     exponent = scale.view(torch.uint8)
     if (exponent == 255).any():
@@ -585,7 +588,15 @@ def dequantize_mxfp4_weight(
     factor = torch.ldexp(
         torch.ones_like(values[..., :1]), exponent.int().unsqueeze(-1) - 127
     )
-    return (values * factor).flatten(-2).to(out_dtype)
+    result = (values * factor).flatten(-2).to(out_dtype)
+    # Only the largest scales can take a value (at most 6) past `out_dtype`.
+    may_overflow = factor > torch.finfo(out_dtype).max / 6
+    if may_overflow.any() and not result.isfinite().all():
+        raise ValueError(
+            f"MXFP4 weights overflow {out_dtype}: E8M0 scales reach "
+            f"2**{int(exponent.max()) - 127}."
+        )
+    return result
 
 
 def repack_mxfp4_fnuz_checkpoint_blocks(
