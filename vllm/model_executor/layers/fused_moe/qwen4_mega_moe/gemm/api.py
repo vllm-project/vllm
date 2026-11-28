@@ -23,7 +23,6 @@ from vllm.logger import init_logger
 
 from ..layout import NUM_RANKS
 from .fc1_kernel import BlockScaledContiguousGatherGroupedGemmKernel
-from .fc2_astat_kernel import Fc2AStationaryKernel
 from .fc2_kernel import Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel
 from .utils import make_ptr
 
@@ -37,7 +36,6 @@ _GMEM = cute.AddressSpace.gmem
 # Values are (compiled kernel, set of validated (m, n, k, l) problem shapes).
 _fc1_cache: dict[tuple, tuple[Any, set[tuple[int, ...]]]] = {}
 _fc2_cache: dict[tuple, tuple[Any, set[tuple[int, ...]]]] = {}
-_fc2_astat_cache: dict[tuple, Any] = {}
 
 
 @functools.cache
@@ -427,142 +425,4 @@ def fc2(
             entry = _fc2_cache[key] = (compiled, set())
         entry[1].add(shape)
     entry[0](*ptrs, *dims, stream=stream)
-    return out
-
-
-def fc2_astat(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    a_scale: torch.Tensor,
-    b_scale: torch.Tensor,
-    alpha: torch.Tensor,
-    tile_idx_to_expert_idx: torch.Tensor,
-    num_non_exiting_tiles: torch.Tensor,
-    tile_idx_to_mn_limit: torch.Tensor,
-    permuted_idx_to_expanded_idx: torch.Tensor,
-    token_final_scales: torch.Tensor,
-    out: torch.Tensor,
-    *,
-    mma_tiler_mn: tuple[int, int],
-    cluster_shape_mn: tuple[int, int],
-    k_blocks: int = 2,
-    red_warps: int = 4,
-    red_groups: int = 1,
-    direct_write_home_rank: tuple[int, tuple[int, ...], int] | None = None,
-) -> torch.Tensor:
-    """FC2 with fused finalize, A-stationary schedule.
-
-    Same result as `fc2`, but each cluster keeps the A rows of an M tile in
-    shared memory while it walks all N tiles of it (see `fc2_astat_kernel`).
-    A, B and their scales load L2 evict-first.
-
-    Args:
-        a: (permuted_m, k // 2) packed NVFP4 activations (FC1 output).
-        b: (num_experts, n, k // 2) packed NVFP4 weights.
-        a_scale: E4M3 block scales of A, MMA layout.
-        b_scale: E4M3 block scales of B, MMA layout.
-        alpha: (num_experts,) float32 GEMM scale.
-        tile_idx_to_expert_idx: (num_tiles,) int32.
-        num_non_exiting_tiles: (1,) int32.
-        tile_idx_to_mn_limit: (num_tiles,) int32.
-        permuted_idx_to_expanded_idx: (permuted_m,) int32.
-        token_final_scales: (num_tokens, topk) float32 router weights.
-        out: (num_tokens, n) bf16, accumulated into.
-        mma_tiler_mn: MMA tile (M, N).
-        cluster_shape_mn: Cluster shape (M, N).
-        k_blocks: MMA instructions per K-tile.
-        red_warps: Warps dedicated to the bulk reduces and direct writes. They
-            take one column half of the output tile at a time while the
-            epilogue warps convert the next half.
-        red_groups: 2: half of the `red_warps` take column half 0, the
-            other half column half 1, so both halves are reduced at once.
-        direct_write_home_rank: See `fc2`.
-
-    Returns:
-        `out`.
-
-    """
-    permuted_m = a.shape[0]
-    num_experts, n, b_k = b.shape
-    k = a.shape[1] * 2
-    num_tokens, topk = token_final_scales.shape
-    if b_k * 2 != k:
-        raise ValueError(f"A and B logical K dimensions must match: {k} vs {b_k * 2}")
-    if token_final_scales.dtype != torch.float32:
-        raise TypeError("token_final_scales must be float32")
-    if tuple(out.shape) != (num_tokens, n):
-        raise ValueError(f"out shape {tuple(out.shape)} != {(num_tokens, n)}")
-    if out.dtype != torch.bfloat16 or not out.is_contiguous():
-        raise ValueError("out must be a contiguous bfloat16 tensor")
-    mma_tiler_mn = (mma_tiler_mn[0], mma_tiler_mn[1])
-    cluster_shape_mn = (cluster_shape_mn[0], cluster_shape_mn[1])
-    if not Fc2AStationaryKernel.can_implement(
-        mma_tiler_mn, cluster_shape_mn, n, k, k_blocks
-    ):
-        raise ValueError(
-            f"Unsupported A-stationary FC2 config: mma_tiler_mn={mma_tiler_mn}, "
-            f"cluster_shape_mn={cluster_shape_mn}, n={n}, k={k}"
-        )
-    mac = _max_active_clusters(cluster_shape_mn, a.device)
-    key = (
-        mma_tiler_mn,
-        cluster_shape_mn,
-        n,
-        k,
-        mac,
-        k_blocks,
-        red_warps,
-        red_groups,
-        direct_write_home_rank is not None,
-    )
-    rlocal, bases, rows_per_src = direct_write_home_rank or (0, (0,) * 8, 1)
-    ptrs = (
-        make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),
-        make_ptr(_AB_DTYPE, b.data_ptr(), _GMEM, assumed_align=32),
-        make_ptr(_SF_DTYPE, a_scale.data_ptr(), _GMEM, assumed_align=16),
-        make_ptr(_SF_DTYPE, b_scale.data_ptr(), _GMEM, assumed_align=16),
-        make_ptr(cutlass.BFloat16, out.data_ptr(), _GMEM, assumed_align=32),
-        make_ptr(cutlass.Float32, alpha.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, tile_idx_to_mn_limit.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, permuted_idx_to_expanded_idx.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, num_non_exiting_tiles.data_ptr(), _GMEM),
-        make_ptr(
-            cutlass.Float32, token_final_scales.data_ptr(), _GMEM, assumed_align=16
-        ),
-    )
-    dims = (
-        cutlass.Int64(permuted_m),
-        cutlass.Int64(num_experts),
-        cutlass.Int64(num_tokens),
-        cutlass.Int64(topk),
-        cutlass.Int64(rlocal),
-        *(cutlass.Int64(x) for x in bases),
-        cutlass.Int32(rows_per_src),
-    )
-    stream = _stream()
-    compiled = _fc2_astat_cache.get(key)
-    if compiled is None:
-        _check_sm100(a.device)
-        gemm = Fc2AStationaryKernel(
-            sf_vec_size=SF_VEC_SIZE,
-            mma_tiler_mn=mma_tiler_mn,
-            cluster_shape_mn=cluster_shape_mn,
-            n=n,
-            k=k,
-            direct_write_home_rank=direct_write_home_rank is not None,
-            k_blocks=k_blocks,
-            red_warps=red_warps,
-            red_groups=red_groups,
-        )
-        compiled = _fc2_astat_cache[key] = cute.compile(
-            gemm.wrapper,
-            *ptrs,
-            *dims,
-            tile_size=mma_tiler_mn[0],
-            scaling_vector_size=SF_VEC_SIZE,
-            max_active_clusters=mac,
-            stream=stream,
-        )
-    compiled(*ptrs, *dims, stream=stream)
     return out

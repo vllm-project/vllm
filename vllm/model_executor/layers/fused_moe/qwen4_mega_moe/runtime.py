@@ -44,10 +44,6 @@ _TC_MAX = {2: 384, 4: 176, 8: 96}[NUM_RANKS]
 # Above TcGemm the N-tile 256 wins on every EP: FC1 reads A half as often.
 _TILE_N = 256
 
-# The A-stationary FC2 pays only in these ranges; on DEP4 from 3584 on it
-# loses whatever its reduce warps.
-_FC2_ASTAT = {2: (1280, 14336), 4: (2560, 3072), 8: (12288, _OFF)}[NUM_RANKS]
-
 # The streaming dispatch does not pay off with a single peer; below these
 # sizes the non-streaming path (tile pairs, exact FC1 prefetch)
 # wins.
@@ -68,9 +64,6 @@ _SWITCH_POINTS: dict[str, int] = {
     "EARLY_TRIGGER_MIN": 64,
     "EARLY_TRIGGER_MAX": 384,
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736}[NUM_RANKS],
-    "FC2_ASTAT_MIN": _FC2_ASTAT[0],
-    "FC2_ASTAT_MAX": _FC2_ASTAT[1],
-    "FC2_ASTAT_SPLIT_MAX": 8192,
     "DISPATCH_PDL_MAX": _OFF,
     "PUSH_BIG_MIN": 12288,
     "TC_MAX": _TC_MAX,
@@ -278,16 +271,6 @@ class Qwen4MegaMoEWorkspace:
                 "Q4MOE_FC1_SFA_WARP_MIN", FC1_SFA_WARP_RECV_TOKENS // NUM_RANKS
             )
         )
-        # In this range, FC2 keeps each M tile's A rows in shared memory while
-        # it walks the tile's N tiles (``gemm.api.fc2_astat``), loads A and B
-        # L2 evict-first, and fc2_astat_red_warps warps issue its bulk reduces
-        # and direct writes; up to fc2_astat_split_max_tokens twice as many,
-        # one group per column half of the tile, so both halves are reduced at
-        # once.
-        self.fc2_astat_min_tokens = _switch_point("FC2_ASTAT_MIN")
-        self.fc2_astat_max_tokens = _switch_point("FC2_ASTAT_MAX")
-        self.fc2_astat_split_max_tokens = _switch_point("FC2_ASTAT_SPLIT_MAX")
-        self.fc2_astat_red_warps = 4
         # The sources send their pairs per expert with the exchange, so
         # DispatchSort writes the tile tables before it scans the routing (no
         # grid barrier). Outside the early-trigger window and the streaming
@@ -368,14 +351,7 @@ class Qwen4MegaMoEWorkspace:
                 bounds |= {max(b - 1, 1), b, b + 1}
         for b in (self.tiny_sort_tokens, self.dispatch_pdl_max_tokens):
             bounds |= {max(b - 1, 1), b, b + 1}
-        bounds |= {
-            self.fc1_pair_min_tokens,
-            self.fc1_sfa_warp_min_tokens,
-            self.fc2_astat_min_tokens,
-            self.fc2_astat_max_tokens + 1,
-            self.fc2_astat_split_max_tokens,
-            self.fc2_astat_split_max_tokens + 1,
-        }
+        bounds |= {self.fc1_pair_min_tokens, self.fc1_sfa_warp_min_tokens}
         bounds |= {self.tc_max_tokens, self.tc_max_tokens + 1}
         bounds |= {self.red_split_max_tokens, self.red_split_max_tokens + 1}
         bounds |= {self.few_ctas_max_tokens, self.few_ctas_max_tokens + 1}
@@ -550,12 +526,10 @@ class Qwen4MegaMoEWorkspace:
         direct: bool,
         evict_first: bool = False,
         prefetch_b: bool = False,
-        astat: bool = False,
-        astat_split: bool = False,
     ) -> None:
         from .gemm import api as gemm_api
 
-        args = dict(
+        gemm_api.fc2(
             a=self.inter,
             b=w.w2,
             a_scale=self.inter_sf,
@@ -575,19 +549,9 @@ class Qwen4MegaMoEWorkspace:
                 if direct
                 else None
             ),
+            prefetch_b=prefetch_b,
+            evict_first_b=evict_first,
         )
-        if astat:
-            gemm_api.fc2_astat(
-                **args,
-                red_warps=self.fc2_astat_red_warps * (2 if astat_split else 1),
-                red_groups=2 if astat_split else 1,
-            )
-        else:
-            gemm_api.fc2(
-                **args,
-                prefetch_b=prefetch_b,
-                evict_first_b=evict_first,
-            )
 
     def tc_tensor_maps(self, w: Qwen4MegaMoEWeights):
         """TMA descriptors of a layer's w13 and w2 for `TcGemm`; build them
@@ -737,14 +701,7 @@ class Qwen4MegaMoEWorkspace:
             hint >= self.fc1_sfa_warp_min_tokens,
             exact,
         )
-        self._fc2(
-            w,
-            direct,
-            ef,
-            hint <= self.fc2_prefetch_max_tokens,
-            self.fc2_astat_min_tokens <= hint <= self.fc2_astat_max_tokens,
-            hint <= self.fc2_astat_split_max_tokens,
-        )
+        self._fc2(w, direct, ef, hint <= self.fc2_prefetch_max_tokens)
         return self._combine_into(comb, output, topk_ids, m)
 
     def _combine_into(self, comb, output, topk_ids, m: int) -> torch.Tensor:
