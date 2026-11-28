@@ -35,6 +35,9 @@ def _covers(runner: "MoERunner") -> bool:
         or not runner._adds_shared_output_only()
     ):
         return False
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4FusedMoE,
+    )
     from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
     from vllm.model_executor.layers.quantization.online.moe_base import (
         OnlineMoEMethodBase,
@@ -45,6 +48,7 @@ def _covers(runner: "MoERunner") -> bool:
     return type(runner._quant_method).apply in (
         Mxfp4MoEMethod.apply,
         OnlineMoEMethodBase.apply,
+        ModelOptNvFp4FusedMoE.apply,
     )
 
 
