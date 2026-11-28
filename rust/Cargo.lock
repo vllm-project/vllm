@@ -5727,6 +5727,7 @@ dependencies = [
  "itertools 0.14.0",
  "mimalloc",
  "native-tls",
+ "reqwest 0.12.28",
  "rlimit",
  "serde",
  "serde_json",
@@ -5748,6 +5749,7 @@ dependencies = [
  "vllm-server",
  "vllm-text",
  "vllm-tracing",
+ "zeromq",
 ]
 
 [[package]]

@@ -318,6 +318,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dropping_unpolled_output_releases_worker_stream() {
+        let (worker, frames) = futures::channel::mpsc::unbounded();
+        let output = generate_outputs_from_proto("test".into(), frames);
+        assert!(!worker.is_closed());
+        drop(output);
+        assert!(worker.is_closed());
+    }
+
+    #[tokio::test]
+    async fn only_first_output_contains_prompt_info() {
+        let [prompt, terminal] = terminal_frames(2);
+        let delta = Ok(pb::GenerateResponse {
+            outputs: Some(pb::SequenceOutput {
+                token_ids: vec![31],
+                num_tokens: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let frames = futures::stream::iter([prompt, delta, terminal]);
+        let mut output = generate_outputs_from_proto("test".into(), frames).boxed();
+        let first = output.try_next().await.unwrap().unwrap();
+        assert!(first.prompt_info.is_some());
+        let last = output.try_next().await.unwrap().unwrap();
+        assert!(last.prompt_info.is_none());
+    }
+
     #[tokio::test]
     async fn terminal_frame_requires_successful_rpc_status() {
         let frames = futures::stream::iter(terminal_frames(1).into_iter().chain([Err(
