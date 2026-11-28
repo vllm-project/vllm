@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""GeluAndMul(approximate="tanh") fused with dynamic NVFP4 quantization.
+
+Reads ``[M, 2 * d]`` BF16 gate/up rows once and writes what the downstream
+NVFP4 linear consumes: ``[M, d / 2]`` packed E2M1 values (low nibble first)
+and E4M3 scales, one per 16 values, in the 128x4 swizzled layout of
+``scaled_fp4_quant(..., is_sf_swizzled_layout=True)``. The activation is
+rounded to BF16 once, like the unfused activation output, and quantized with
+``scaled_fp4_quant``'s arithmetic (``nvfp4_utils.cuh``). Every scale of the
+padded ``[round_up(M, 128), round_up(d / 16, 4)]`` tile is written, so the
+scale buffer may come from ``torch.empty``.
+"""
+
+import torch
+
+import vllm.envs as envs
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
+from vllm.platforms import current_platform
+from vllm.triton_utils import tl, tldevice, triton
+from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import direct_register_custom_op
+
+FP8_DTYPE = current_platform.fp8_dtype()
+
+# Scale groups (16 values each) per program: 1024 activation values.
+_GROUPS_PER_PROGRAM = 64
+
+
+@triton.jit
+def _rcp_approx(x):
+    return tl.inline_asm_elementwise(
+        "rcp.approx.ftz.f32 $0, $1;",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit(do_not_specialize=["num_rows"])
+def _gelu_tanh_and_mul_nvfp4_quant_kernel(
+    x_ptr,  # [num_rows, 2 * d] bf16
+    packed_ptr,  # [num_rows, d // 2] uint8
+    sf_ptr,  # [round_up(num_rows, 128) * num_k_tiles * 4] uint8 (E4M3 bytes)
+    global_scale_ptr,  # [1] fp32, the consumer's input_global_scale_inv
+    num_rows,
+    d,
+    num_k_tiles,  # round_up(d // 16, 4) // 4
+    GROUPS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    groups = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)
+    # Swizzled layout [m_tiles, k_tiles, 32, 4, 4]: row r, group g at
+    # (r // 128, g // 4, r % 32, (r // 32) % 4, g % 4).
+    sf_offsets = (
+        ((row // 128) * num_k_tiles + groups // 4) * 512
+        + (row % 32) * 16
+        + ((row // 32) % 4) * 4
+        + groups % 4
+    )
+    # Padding rows only need zeroed scale tiles; skip all activation & quant work.
+    if row >= num_rows:
+        tl.store(
+            sf_ptr + sf_offsets,
+            tl.zeros([GROUPS], dtype=tl.uint8),
+            mask=groups < num_k_tiles * 4,
+        )
+        return
+
+    num_groups = d // 16
+    valid = groups < num_groups
+
+    cols = groups[:, None] * 16 + tl.arange(0, 16)[None, :]
+    row_ptr = x_ptr + row * 2 * d
+    gate = tl.load(
+        row_ptr + cols, mask=valid[:, None], other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    up = tl.load(
+        row_ptr + d + cols,
+        mask=valid[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+
+    # GELU tanh approximation in fp32, in PyTorch's and gelu_tanh_and_mul's
+    # operation order.
+    gate_cube = gate * gate * gate
+    inner = 0.7978845608028654 * (gate + 0.044715 * gate_cube)
+    act = 0.5 * gate * (1.0 + tldevice.tanh(inner)) * up
+    # One BF16 rounding, as the unfused activation output.
+    act = act.to(tl.bfloat16).to(tl.float32)
+
+    # scaled_fp4_quant's arithmetic (cvt_warp_fp16_to_fp4).
+    global_scale = tl.load(global_scale_ptr)
+    amax = tl.max(tl.abs(act), axis=1)
+    sf = (global_scale * (amax * _rcp_approx(6.0))).to(tl.float8e4nv)
+    sf_f32 = sf.to(tl.float32)
+    out_scale = tl.where(
+        sf_f32 != 0.0, _rcp_approx(sf_f32 * _rcp_approx(global_scale)), 0.0
+    )
+    scaled = act * out_scale[:, None]
+    even, odd = tl.split(tl.reshape(scaled, [GROUPS, 8, 2]))
+    # The CUDA kernel's instruction: byte = {high: odd, low: even}.
+    packed = tl.inline_asm_elementwise(
+        "{ .reg .b8 t; .reg .b32 w;"
+        " cvt.rn.satfinite.e2m1x2.f32 t, $2, $1;"
+        " mov.b32 w, {t, t, t, t}; and.b32 $0, w, 255; }",
+        "=r,f,f",
+        [even, odd],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    ).to(tl.uint8)
+    packed_cols = groups[:, None] * 8 + tl.arange(0, 8)[None, :]
+    tl.store(packed_ptr + row * (d // 2) + packed_cols, packed, mask=valid[:, None])
+
+    tl.store(
+        sf_ptr + sf_offsets,
+        sf.to(tl.uint8, bitcast=True),
+        mask=groups < num_k_tiles * 4,
+    )
+
+
+def _gelu_tanh_and_mul_nvfp4_quant(
+    result: torch.Tensor,
+    result_block_scale: torch.Tensor,
+    input: torch.Tensor,
+    input_global_scale: torch.Tensor,
+) -> None:
+    num_rows, two_d = input.shape
+    d = two_d // 2
+    num_k_tiles = round_up(d // 16, 4) // 4
+    padded_rows = round_up(num_rows, 128)
+    assert input.dtype == torch.bfloat16 and input.is_contiguous()
+    assert d % 16 == 0, f"d must be a multiple of 16, got {d}"
+    assert result.dtype == torch.uint8 and result.shape == (num_rows, d // 2)
+    assert result.is_contiguous() and result_block_scale.is_contiguous()
+    assert result_block_scale.numel() * result_block_scale.element_size() == (
+        padded_rows * num_k_tiles * 4
+    )
+    if num_rows == 0:
+        return
+    grid = (padded_rows, triton.cdiv(num_k_tiles * 4, _GROUPS_PER_PROGRAM))
+    _gelu_tanh_and_mul_nvfp4_quant_kernel[grid](
+        input,
+        result,
+        result_block_scale.view(torch.uint8),
+        input_global_scale,
+        num_rows,
+        d,
+        num_k_tiles,
+        GROUPS=_GROUPS_PER_PROGRAM,
+        num_warps=4,
+    )
+
+
+def _gelu_tanh_and_mul_nvfp4_quant_fake(
+    result: torch.Tensor,
+    result_block_scale: torch.Tensor,
+    input: torch.Tensor,
+    input_global_scale: torch.Tensor,
+) -> None:
+    return None
+
+
+if current_platform.is_cuda():
+    direct_register_custom_op(
+        op_name="gelu_tanh_and_mul_nvfp4_quant",
+        op_func=_gelu_tanh_and_mul_nvfp4_quant,
+        mutates_args=["result", "result_block_scale"],
+        fake_impl=_gelu_tanh_and_mul_nvfp4_quant_fake,
+    )
+
+
+def gelu_tanh_and_mul_nvfp4_supported(
+    act_fn: torch.nn.Module, x: torch.Tensor, linear: LinearBase
+) -> bool:
+    """Whether the fused producer can feed `linear` from `x`."""
+    scale = getattr(linear, "input_global_scale_inv", None)
+    return (
+        envs.MALLOW_FUSE_GELU_NVFP4
+        and getattr(act_fn, "approximate", None) == "tanh"
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.shape[-1] % 32 == 0
+        and isinstance(scale, torch.Tensor)
+        and scale.dtype == torch.float32
+        and scale.numel() == 1
+    )
+
+
+def gelu_tanh_and_mul_nvfp4_dynamic(
+    x: torch.Tensor, linear: LinearBase
+) -> QuantizedActivation:
+    """GeluAndMul(approximate="tanh") + NVFP4 dynamic quantization."""
+    d = x.shape[-1] // 2
+    out_shape = x.shape[:-1] + (d,)
+    x = x.reshape(-1, x.shape[-1])
+    num_tokens = x.shape[0]
+    result = torch.empty((num_tokens, d // 2), dtype=torch.uint8, device=x.device)
+    # int32-packed like scaled_fp4_quant's allocator (create_fp4_scale_tensor).
+    block_scale = torch.empty(
+        (round_up(num_tokens, 128), round_up(d // 16, 4) // 4),
+        dtype=torch.int32,
+        device=x.device,
+    ).view(FP8_DTYPE)
+    # The reciprocal global scale, as the unfused scaled_fp4_quant path uses.
+    torch.ops.vllm.gelu_tanh_and_mul_nvfp4_quant(
+        result, block_scale, x, linear.input_global_scale_inv
+    )
+    return QuantizedActivation(
+        data=result.view(out_shape[:-1] + (d // 2,)),
+        scale=block_scale,
+        orig_dtype=x.dtype,
+        orig_shape=out_shape,
+        quant_key=kNvfp4Dynamic,
+    )

@@ -17,7 +17,11 @@ from collections.abc import Callable
 
 import torch
 
-from vllm.model_executor.layers.activation import ReLUSquaredActivation, SiluAndMul
+from vllm.model_executor.layers.activation import (
+    GeluAndMul,
+    ReLUSquaredActivation,
+    SiluAndMul,
+)
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
@@ -191,6 +195,18 @@ if current_platform.is_cuda_alike():
 # Add NVFP4 if supported (requires SM100+)
 if current_platform.is_cuda() and hasattr(torch.ops._C, "silu_and_mul_nvfp4_quant"):
     _FUSED_ACT_QUANT[(SiluAndMul, kNvfp4Dynamic)] = _silu_and_mul_nvfp4_dynamic
+
+# GELU-tanh + NVFP4, opt-in with MALLOW_FUSE_GELU_NVFP4=1. Only SM100+ NVFP4
+# kernels advertise kNvfp4Dynamic.
+if current_platform.is_cuda():
+    from vllm.model_executor.layers.fusion.gelu_tanh_nvfp4_quant import (
+        gelu_tanh_and_mul_nvfp4_dynamic,
+        gelu_tanh_and_mul_nvfp4_supported,
+    )
+
+    _GELU_TANH_NVFP4_KEY = (GeluAndMul, kNvfp4Dynamic)
+    _FUSED_ACT_QUANT[_GELU_TANH_NVFP4_KEY] = gelu_tanh_and_mul_nvfp4_dynamic
+    _FUSED_ACT_QUANT_SUPPORT[_GELU_TANH_NVFP4_KEY] = gelu_tanh_and_mul_nvfp4_supported
 
 
 def maybe_fused_act_quant(

@@ -356,6 +356,7 @@ if TYPE_CHECKING:
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
+    MALLOW_FUSE_GELU_NVFP4: bool = False
 
 
 def get_default_cache_root():
@@ -2420,6 +2421,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # If set to 1, a GeluAndMul(approximate="tanh") feeding an NVFP4 linear
+    # writes that linear's packed FP4 input and swizzled block scales in one
+    # kernel instead of a BF16 activation the linear then quantizes.
+    "MALLOW_FUSE_GELU_NVFP4": lambda: bool(
+        int(os.getenv("MALLOW_FUSE_GELU_NVFP4", "0"))
+    ),
 }
 
 
