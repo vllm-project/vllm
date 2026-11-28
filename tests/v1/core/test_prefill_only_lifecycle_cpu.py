@@ -165,7 +165,12 @@ def engine():
     load(
         ns,
         "vllm/v1/core/sched/scheduler.py",
-        {"Scheduler"},
+        {
+            "Scheduler",
+            "REPLY_FIRST_WARMUP_SLOTS",
+            "REPLY_FIRST_HOLDBACK_S",
+            "REPLY_FIRST_WARMUP_TOKENS",
+        },
         {
             "update_from_output",
             "_update_after_schedule",
@@ -195,6 +200,11 @@ def engine():
             "_update_after_schedule",
             "_update_request_with_output",
         },
+    )
+    load(
+        ns,
+        "vllm/v1/worker/gpu/spec_decode/gemma4/config.py",
+        {"MTP_DRAFT_STEPS", "uses_prompt_lookup"},
     )
     load(
         ns,
@@ -630,20 +640,19 @@ def test_admission_rejects_unsupported_modes_before_core_queue(
         proc.validate_prefill_only_config()
 
 
-def test_admission_without_optin_still_requires_compatible_speculator(
-    engine, monkeypatch
-):
+def test_admission_without_optin_still_requires_compatible_speculator(engine):
     proc = admission(engine)
     proc.validate_prefill_only_config()
+    # Prompt lookup runs only with more verified slots than MTP's own passes.
     proc.speculative_config = NS(
         use_gemma4_mtp=lambda: True,
+        num_speculative_tokens=9,
         draft_sample_method="greedy",
         enable_adaptive_verification=False,
     )
-    monkeypatch.delenv("MALLOW_PROMPT_LOOKUP_MAX", raising=False)
     with pytest.raises(ValidationError, match="speculator"):
         proc.validate_prefill_only_config()
-    monkeypatch.setenv("MALLOW_PROMPT_LOOKUP_MAX", "8")
+    proc.speculative_config.num_speculative_tokens = 15
     proc.validate_prefill_only_config()
     proc.speculative_config.enable_adaptive_verification = True
     with pytest.raises(ValidationError, match="speculator"):

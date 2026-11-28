@@ -7,7 +7,6 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
-import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -83,6 +82,14 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
+# Reply-first scheduling: while replies need the GPU, a zero-token warm-up waits
+# REPLY_FIRST_HOLDBACK_S seconds after queuing, then shares
+# REPLY_FIRST_WARMUP_TOKENS tokens per step with the other warm-ups. At most
+# REPLY_FIRST_WARMUP_SLOTS warm-ups hold a running slot.
+REPLY_FIRST_WARMUP_SLOTS = 4
+REPLY_FIRST_HOLDBACK_S = 0.2
+REPLY_FIRST_WARMUP_TOKENS = 1536
+
 
 class Scheduler(SchedulerInterface):
     def __init__(
@@ -136,33 +143,17 @@ class Scheduler(SchedulerInterface):
             else self.max_num_running_reqs
         )
         self.reply_first = (
-            getattr(envs, "MALLOW_REPLY_FIRST", None) != "0"
-            and self.max_num_active_reqs >= 2
+            self.max_num_active_reqs >= 2
             and self.scheduler_config.enable_chunked_prefill
             and self.scheduler_config.prefill_schedule_interval == 1
-        )
-        max_slots = getattr(envs, "MALLOW_REPLY_FIRST_MAX_SLOTS", None)
-        self.reply_first_prefill_slots = (
-            max(1, max_slots)
-            if max_slots is not None
-            else max(1, self.max_num_active_reqs // 4)
-        )
-        self.reply_first_holdback_s = float(
-            getattr(envs, "MALLOW_REPLY_FIRST_HOLDBACK_S", 1.0)
-        )
-        self.reply_first_warmup_tokens = getattr(
-            envs, "MALLOW_REPLY_FIRST_WARMUP_TOKENS", None
-        )
-        self.coalesce_kv_loads = bool(
-            getattr(envs, "MALLOW_COALESCE_KV_LOADS", False)
         )
         if self.reply_first:
             logger.info(
                 "Reply-first scheduling enabled (%d warm-up slots, "
-                "holdback=%.2fs, warmup_tokens=%s)",
-                self.reply_first_prefill_slots,
-                self.reply_first_holdback_s,
-                self.reply_first_warmup_tokens,
+                "holdback=%.2fs, warmup_tokens=%d)",
+                REPLY_FIRST_WARMUP_SLOTS,
+                REPLY_FIRST_HOLDBACK_S,
+                REPLY_FIRST_WARMUP_TOKENS,
             )
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
@@ -851,13 +842,7 @@ class Scheduler(SchedulerInterface):
             )
         )
         # Aged warm-ups share a small allowance while replies need the GPU.
-        warmup_cap = getattr(self, "reply_first_warmup_tokens", None)
-        holdback_s = getattr(self, "reply_first_holdback_s", 1.0)
-        warmup_tokens = (
-            min(warmup_cap, token_budget)
-            if warmup_cap is not None
-            else min(512, max(1, token_budget // 16))
-        )
+        warmup_tokens = min(REPLY_FIRST_WARMUP_TOKENS, token_budget)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -866,7 +851,8 @@ class Scheduler(SchedulerInterface):
             limit_warmup = reply_work and request.prefill_only
             if limit_warmup and (
                 not warmup_tokens
-                or scheduled_timestamp - request.reply_first_queued_at < holdback_s
+                or scheduled_timestamp - request.reply_first_queued_at
+                < REPLY_FIRST_HOLDBACK_S
             ):
                 req_index += 1
                 continue
@@ -1217,14 +1203,12 @@ class Scheduler(SchedulerInterface):
                     and request_queue is not self.kv_holding_waiting
                 )
                 limit_warmup = reply_work and request.prefill_only
-                if (
-                    new_warmup_slot and warmup_slots >= self.reply_first_prefill_slots
-                ) or (
+                if (new_warmup_slot and warmup_slots >= REPLY_FIRST_WARMUP_SLOTS) or (
                     limit_warmup
                     and (
                         not warmup_tokens
                         or scheduled_timestamp - request.reply_first_queued_at
-                        < holdback_s
+                        < REPLY_FIRST_HOLDBACK_S
                     )
                 ):
                     skip_request(request_queue, track_capacity=False)
@@ -1432,7 +1416,7 @@ class Scheduler(SchedulerInterface):
                         skip_request(request_queue)
                         continue
 
-                    if load_kv_async and getattr(self, "coalesce_kv_loads", False):
+                    if load_kv_async:
                         inflight_load_keys = self._extract_inflight_load_keys(
                             request,
                             joint_cache_hit,

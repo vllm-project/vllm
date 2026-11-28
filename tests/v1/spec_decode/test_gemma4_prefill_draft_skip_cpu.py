@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU control-flow tests for the opt-in one-token proposal bypass.
+"""CPU control-flow tests for the one-token proposal bypass.
 
 The existing prompt-lookup suite requires CUDA. Execute the actual class with
 its inference parent and lookup kernel replaced by spies, so these tests check
@@ -8,7 +8,6 @@ routing and tensor-state changes without loading the CUDA serving stack.
 """
 
 import ast
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,7 +19,7 @@ import torch
 
 
 @pytest.fixture
-def make_speculator(monkeypatch):
+def make_speculator():
     path = Path(__file__).resolve().parents[3] / (
         "vllm/v1/worker/gpu/spec_decode/gemma4/prompt_lookup.py"
     )
@@ -72,7 +71,9 @@ def make_speculator(monkeypatch):
         "Gemma4Speculator": Parent,
         "torch": torch,
         "np": np,
-        "os": os,
+        "MTP_DRAFT_STEPS": 9,
+        "PROMPT_LOOKUP_MIN": 1,
+        "PROMPT_LOOKUP_MAX": 8,
         "STATS": tuple(range(6)),
         "logger": Mock(),
         "prompt_lookup": lookup,
@@ -95,21 +96,10 @@ def make_speculator(monkeypatch):
     def make(
         limits=(1, 1, 1, 1),
         indices=(0, 1),
-        flag="1",
         attach=True,
         parallel=None,
         adaptive=False,
     ):
-        for key, value in {
-            "MALLOW_MTP_DRAFT_STEPS": "9",
-            "MALLOW_PROMPT_LOOKUP_MAX": "8",
-            "MALLOW_PROMPT_LOOKUP_MIN": "1",
-        }.items():
-            monkeypatch.setenv(key, value)
-        if flag is None:
-            monkeypatch.delenv("MALLOW_SKIP_PREFILL_DRAFT", raising=False)
-        else:
-            monkeypatch.setenv("MALLOW_SKIP_PREFILL_DRAFT", flag)
         topology = dict.fromkeys(
             (
                 "tensor_parallel_size",
@@ -184,7 +174,7 @@ def test_one_token_batch_skips_mtp_and_lookup_and_clears_drafts(
 def test_explicit_prefill_bypasses_drafting_independently_of_output_sentinel(
     make_speculator,
 ):
-    spec, batch, states, lookup = make_speculator(limits=(20, 20, 20, 20), flag=None)
+    spec, batch, states, lookup = make_speculator(limits=(20, 20, 20, 20))
     states.prefill_only = np.array([True, False, False, False])
     spec.attach_request_states(states)
     result = propose(spec, batch, sampled=0)
@@ -193,8 +183,8 @@ def test_explicit_prefill_bypasses_drafting_independently_of_output_sentinel(
     assert lookup.call_args.args[2].tolist() == [1]
 
 
-def test_homogeneous_explicit_prefill_skips_drafts_without_opt_in(make_speculator):
-    spec, batch, states, lookup = make_speculator(flag=None)
+def test_homogeneous_explicit_prefill_skips_drafts(make_speculator):
+    spec, batch, states, lookup = make_speculator()
     states.prefill_only = np.array([True, True, False, False])
     spec.attach_request_states(states)
     assert not propose(spec, batch, sampled=0).any()
@@ -203,7 +193,7 @@ def test_homogeneous_explicit_prefill_skips_drafts_without_opt_in(make_speculato
 
 
 def test_explicit_prefill_never_falls_back_to_unsupported_proposal(make_speculator):
-    spec, batch, states, lookup = make_speculator(flag=None, adaptive=True)
+    spec, batch, states, lookup = make_speculator(adaptive=True)
     states.prefill_only = np.array([True, False, False, False])
     spec.attach_request_states(states)
     with pytest.raises(RuntimeError, match="cannot enter draft proposal"):
@@ -215,9 +205,6 @@ def test_explicit_prefill_never_falls_back_to_unsupported_proposal(make_speculat
 @pytest.mark.parametrize(
     "options,kwargs,uses_lookup",
     [
-        ({"flag": None}, {}, True),
-        ({"flag": "0"}, {}, True),
-        ({"flag": "true"}, {}, True),
         ({"limits": (2, 2, 1, 1)}, {}, True),
         ({"attach": False}, {}, False),
         ({}, {"dummy_run": True}, False),
@@ -326,9 +313,8 @@ def test_dynamic_draft_budget_reaches_native_and_compact_paths(
     assert lookup.call_args.args[9] == mtp_steps
 
 
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_zero_dynamic_budget_skips_lookup_and_drafting(make_speculator, flag):
-    spec, batch, _, lookup = make_speculator(limits=(1, 128, 1, 1), flag=flag)
+def test_zero_dynamic_budget_skips_lookup_and_drafting(make_speculator):
+    spec, batch, _, lookup = make_speculator(limits=(1, 128, 1, 1))
     result = propose(spec, batch, num_speculative_tokens=0)
     assert result.tolist() == [[-1] * 15] * 2
     assert spec.lookup_extended.tolist() == [0, 0, 1, 1]

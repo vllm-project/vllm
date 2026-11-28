@@ -241,7 +241,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_block_zeroer: KVBlockZeroer | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
-        self.allowed_rows_lm_head = envs.MALLOW_ALLOWED_ROWS_LM_HEAD
         self.allowed_rows_model: nn.Module | None = None
         self.suppressed_output_ids: frozenset[int] = frozenset()
         self.max_model_len = self.model_config.max_model_len
@@ -426,27 +425,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     vllm_config=self.vllm_config,
                     model_config=self.vllm_config.model_config,
                 )
-            if self.allowed_rows_lm_head:
-                language_model = (
-                    self.model.get_language_model()
-                    if hasattr(self.model, "get_language_model")
-                    else self.model
+            language_model = (
+                self.model.get_language_model()
+                if hasattr(self.model, "get_language_model")
+                else self.model
+            )
+            if (
+                hasattr(language_model, "compute_allowed_argmax")
+                and language_model.lm_head.tp_size == 1
+                and language_model.lm_head.weight.dtype
+                in (torch.bfloat16, torch.float16)
+                and language_model.logits_processor.head_dtype is None
+                and language_model.logits_processor.scale == 1.0
+                and not self.model_config.enable_trace_replay
+                and self.lora_config is None
+                and self.vllm_config.watermark_config is None
+            ):
+                self.allowed_rows_model = language_model
+                self.suppressed_output_ids = frozenset(
+                    getattr(self.model, "_suppress_token_ids", None) or ()
                 )
-                if (
-                    hasattr(language_model, "compute_allowed_argmax")
-                    and language_model.lm_head.tp_size == 1
-                    and language_model.lm_head.weight.dtype
-                    in (torch.bfloat16, torch.float16)
-                    and language_model.logits_processor.head_dtype is None
-                    and language_model.logits_processor.scale == 1.0
-                    and not self.model_config.enable_trace_replay
-                    and self.lora_config is None
-                    and self.vllm_config.watermark_config is None
-                ):
-                    self.allowed_rows_model = language_model
-                    self.suppressed_output_ids = frozenset(
-                        getattr(self.model, "_suppress_token_ids", None) or ()
-                    )
             if self.lora_config:
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device

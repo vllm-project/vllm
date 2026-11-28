@@ -196,8 +196,7 @@ if current_platform.is_cuda_alike():
 if current_platform.is_cuda() and hasattr(torch.ops._C, "silu_and_mul_nvfp4_quant"):
     _FUSED_ACT_QUANT[(SiluAndMul, kNvfp4Dynamic)] = _silu_and_mul_nvfp4_dynamic
 
-# GELU-tanh + NVFP4, opt-in with MALLOW_FUSE_GELU_NVFP4=1. Only SM100+ NVFP4
-# kernels advertise kNvfp4Dynamic.
+# GELU-tanh + NVFP4. Only SM100+ NVFP4 kernels advertise kNvfp4Dynamic.
 if current_platform.is_cuda():
     from vllm.model_executor.layers.fusion.gelu_tanh_nvfp4_quant import (
         gelu_tanh_and_mul_nvfp4_dynamic,

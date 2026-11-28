@@ -14,7 +14,6 @@ scale buffer may come from ``torch.empty``.
 
 import torch
 
-import vllm.envs as envs
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
@@ -182,8 +181,7 @@ def gelu_tanh_and_mul_nvfp4_supported(
     """Whether the fused producer can feed `linear` from `x`."""
     scale = getattr(linear, "input_global_scale_inv", None)
     return (
-        envs.MALLOW_FUSE_GELU_NVFP4
-        and getattr(act_fn, "approximate", None) == "tanh"
+        getattr(act_fn, "approximate", None) == "tanh"
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
