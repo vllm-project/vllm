@@ -8,19 +8,13 @@ import time
 from argparse import ArgumentError, ArgumentParser
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO, NoReturn, Self
+from typing import BinaryIO, Self
 from urllib.parse import urlsplit
 
 import requests
 
 from vllm.benchmarks.lib.utils import parse_request_headers
-from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.network_utils import join_host_port
-
-
-class _BenchmarkArgsParser(FlexibleArgumentParser):
-    def error(self, message: str) -> NoReturn:
-        raise ArgumentError(None, message)
 
 
 class ServerProcess:
@@ -176,12 +170,15 @@ class ServerProcess:
         ):
             return None
 
-        from vllm.benchmarks.serve import add_cli_args
-
-        parser = _BenchmarkArgsParser(add_help=False, exit_on_error=False)
-        add_cli_args(parser)
+        # The Rust benchmark accepts options unknown to the Python CLI.
+        parser = ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+        parser.add_argument("--base-url", "--base_url")
+        parser.add_argument("--host", default="127.0.0.1")
+        parser.add_argument("--port", type=int, default=8000)
+        parser.add_argument("--endpoint", default="/v1/completions")
+        parser.add_argument("--header", nargs="*")
         try:
-            args = parser.parse_args(bench_cmd[3:])
+            args, _ = parser.parse_known_args(bench_cmd[3:])
             headers = parse_request_headers(args.header)
             if headers is None or "Authorization" not in headers:
                 return None

@@ -21,6 +21,48 @@ pytestmark = [
 ]
 
 
+def test_rust_benchmark_reset_preserves_explicit_authorization(monkeypatch):
+    """Rust-only options must not discard the inference credential at reset."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("VLLM_USE_RUST_BENCH", "1")
+    reset_calls = []
+
+    async def reset(request):
+        if request.headers.get("Authorization") != "Bearer cli=key":
+            return web.Response(status=401)
+        reset_calls.append(request.path)
+        return web.json_response({"success": True})
+
+    async def run():
+        app = web.Application()
+        for endpoint in ServerProcess.VLLM_RESET_CACHE_ENDPOINTS:
+            app.router.add_post(endpoint, reset)
+        async with TestServer(app) as target:
+            server = ServerProcess(
+                ["vllm", "serve", "stub", "--port", str(target.port)],
+                [],
+                show_stdout=True,
+            )
+            await asyncio.to_thread(
+                server.after_bench,
+                [
+                    "vllm",
+                    "bench",
+                    "serve",
+                    "--multi-turn",
+                    "--model",
+                    "stub",
+                    "--base-url",
+                    str(target.make_url("")).rstrip("/"),
+                    "--header",
+                    "authorization=Bearer cli=key",
+                ],
+            )
+
+    asyncio.run(run())
+    assert reset_calls == ServerProcess.VLLM_RESET_CACHE_ENDPOINTS
+
+
 @pytest.mark.parametrize("stop_kwargs", [{}, {"grace_period": 1.0}])
 @pytest.mark.parametrize("parent_exits", [False, True])
 def test_stop_cleans_up_server_process_group(parent_exits: bool, stop_kwargs):

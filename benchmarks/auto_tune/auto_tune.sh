@@ -198,7 +198,21 @@ run_benchmark() {
         request_rate=$((${throughput%.*} + 1))
         while ((request_rate > 0)); do
             # clear prefix cache
-            curl -X POST http://"${HOSTNAME}":8004/reset_prefix_cache
+            local reset_response
+            local reset_headers=()
+            if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+                reset_headers=(-H "Authorization: Bearer $OPENAI_API_KEY")
+            fi
+            if ! reset_response=$(curl --fail --silent --show-error -X POST \
+                "${reset_headers[@]}" "http://${HOSTNAME}:8004/reset_prefix_cache"); then
+                echo "Prefix cache reset failed; stopping auto-tune." >&2
+                return 1
+            fi
+            if ! echo "$reset_response" | python -c \
+                'import json, sys; sys.exit(json.load(sys.stdin).get("success") is not True)'; then
+                echo "Prefix cache reset did not succeed; stopping auto-tune." >&2
+                return 1
+            fi
             sleep 5
             bm_log="$LOG_FOLDER/bm_log_${max_num_seqs}_${max_num_batched_tokens}_requestrate_${request_rate}.txt"
             vllm bench serve \
@@ -284,7 +298,10 @@ fi
 
 for num_seqs in "${num_seqs_list[@]}"; do
     for num_batched_tokens in "${num_batched_tokens_list[@]}"; do
-        run_benchmark "$num_seqs" "$num_batched_tokens" "$gpu_memory_utilization"
+        if ! run_benchmark "$num_seqs" "$num_batched_tokens" "$gpu_memory_utilization"; then
+            pkill -if "vllm serve" || true
+            exit 1
+        fi
     done
 done
 echo "finish permutations"
