@@ -254,9 +254,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             and kv_cache_spec.num_kv_heads == 2
         ):
             max_reqs = vllm_config.scheduler_config.max_num_seqs
-            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
-            if capture_sizes:
-                max_reqs = max(max_reqs, max(capture_sizes))
+            hd512_capture_sizes = (
+                vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            )
+            if hd512_capture_sizes:
+                max_reqs = max(max_reqs, max(hd512_capture_sizes))
             part_o_elems, part_ml_elems = hd512_partial_scratch_shape(max_reqs)
             self.hd512_part_o = torch.empty(
                 part_o_elems, dtype=torch.float32, device=device

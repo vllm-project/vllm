@@ -396,6 +396,17 @@ class HD512MixedSplit:
     unified kernel over a packed subset.
     """
 
+    num_dec: int
+    dec_tok: torch.Tensor
+    bt_dec: torch.Tensor
+    sl_dec: torch.Tensor
+    num_chunk: int
+    chunk_tok: torch.Tensor | None
+    chunk_cu: torch.Tensor | None
+    bt_chunk: torch.Tensor | None
+    sl_chunk: torch.Tensor | None
+    chunk_max_q: int
+
     __slots__ = (
         "num_dec",
         "dec_tok",
