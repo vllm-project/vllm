@@ -108,7 +108,9 @@ def test_silu_mul_fp8_quant_deep_gemm(T: int, N: int):
     "counts", [[0, 1, 127, 128, 129, 0, 257, 13], [128] * 8, [0] * 8]
 )
 @pytest.mark.parametrize("group_size", [32, 128])
-@pytest.mark.parametrize("scale_format", ["packed", "float32", "ceil_ue8m0"])
+@pytest.mark.parametrize(
+    "scale_format", ["packed", "packed_row_ids", "float32", "ceil_ue8m0"]
+)
 @pytest.mark.parametrize("hidden_size", [256, 2048])
 @pytest.mark.parametrize("clamp_limit", [None, 10.0])
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm graph test")
@@ -130,9 +132,10 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
     x *= 16
     clean_x = x.clone()
     ends = torch.empty(len(counts), device=DEVICE, dtype=torch.int32)
+    row_ids = torch.empty(capacity, device=DEVICE, dtype=torch.int32)
     output_dtype = (
         torch.float8_e4m3fn
-        if scale_format == "packed"
+        if scale_format.startswith("packed")
         else current_platform.fp8_dtype()
     )
     output = torch.empty((capacity, hidden_size), device=DEVICE, dtype=output_dtype)
@@ -141,7 +144,11 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
         positions = []
         mask = torch.zeros(capacity, device=DEVICE, dtype=torch.bool)
         start = 0
-        for count in values:
+        if scale_format == "packed_row_ids":
+            row_ids.fill_(-1)
+        for expert, count in enumerate(values):
+            if scale_format == "packed_row_ids":
+                row_ids[start : start + count] = expert
             mask[start : start + count] = True
             positions.append(start + count)
             start += triton.cdiv(count, alignment) * alignment
@@ -149,7 +156,7 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
         return mask
 
     def quantize(x, output=None, **kwargs):
-        if scale_format == "packed":
+        if scale_format.startswith("packed"):
             return silu_mul_quant_fp8_packed_triton(
                 x,
                 group_size=group_size,
@@ -167,6 +174,8 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
         )
 
     def invoke():
+        if scale_format == "packed_row_ids":
+            return quantize(x, output=output, row_expert_ids=row_ids)
         return quantize(
             x,
             output=output,
@@ -185,6 +194,8 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
         x.copy_(clean_x)
         x[~live] = float("nan")
         output.view(torch.uint8).fill_(91)
+        if scale_format == "packed_row_ids":
+            actual_s.fill_(-1)
         graph.replay()
         reference_q, reference_s = quantize(x)
         assert actual_q.dtype == reference_q.dtype
@@ -196,6 +207,8 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
         )
         torch.testing.assert_close(actual_s[live], reference_s[live], rtol=0, atol=0)
         assert torch.all(actual_q.view(torch.uint8)[~live] == 91)
+        if scale_format == "packed_row_ids":
+            assert torch.all(actual_s[~live] == -1)
 
 
 @pytest.mark.parametrize("T", [128, 256, 512])

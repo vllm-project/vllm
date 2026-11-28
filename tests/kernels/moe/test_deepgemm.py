@@ -23,12 +23,14 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     FusedMoEQuantDesc,
     fp8_w8a8_moe_quant_config,
+    mxfp4_w4a8_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     deepgemm_moe_permute,
     ep_gather,
 )
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+    DeepGemmFP4Experts,
     _fp8_workspace_shape,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
@@ -185,6 +187,33 @@ def make_block_quant_fp8_weights(
     return w1, w2, w1_s, w2_s
 
 
+def _prepare_expert_replay(experts, x, scales, w1, w2, weights, ids, metadata=None):
+    e, m, n, k, topk = experts.moe_problem_size(x, w1, w2, ids)
+    shapes = experts.workspace_shapes(m, n, k, topk, e, e, metadata, MoEActivation.SILU)
+    ws1, ws2, output = [x.new_empty(shape, dtype=torch.bfloat16) for shape in shapes]
+
+    def invoke():
+        experts.apply(
+            output=output,
+            hidden_states=x,
+            w1=w1,
+            w2=w2,
+            topk_weights=weights,
+            topk_ids=ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=None,
+            a1q_scale=scales,
+            a2_scale=None,
+            workspace13=ws1,
+            workspace2=ws2,
+            expert_tokens_meta=metadata,
+            apply_router_weight_on_input=False,
+        )
+
+    return invoke, output, ws1, ws2
+
+
 @pytest.mark.parametrize("num_tokens", [16, 129, 512])
 @pytest.mark.parametrize("with_metadata", [False, True])
 @pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
@@ -215,9 +244,6 @@ def test_block_fp8_padding_on_graph_replay(num_tokens, with_metadata, monkeypatc
     weights = torch.full((num_tokens, topk), 0.5, device="cuda")
     counts = torch.zeros(e, device="cuda", dtype=torch.int32)
     metadata = mk.ExpertTokensMetadata(counts, None) if with_metadata else None
-    shapes = experts.workspace_shapes(
-        num_tokens, 2 * n, k, topk, e, e, metadata, MoEActivation.SILU
-    )
 
     def route(mode):
         ids[:, 0] = torch.arange(num_tokens, device="cuda") % e
@@ -232,28 +258,9 @@ def test_block_fp8_padding_on_graph_replay(num_tokens, with_metadata, monkeypatc
     route(0)
     variants = []
     for dense in (True, False):
-        ws1, ws2, output = [
-            torch.empty(shape, device="cuda", dtype=torch.bfloat16) for shape in shapes
-        ]
-
-        def invoke(output=output, ws1=ws1, ws2=ws2):
-            experts.apply(
-                output,
-                aq,
-                w1,
-                w2,
-                weights,
-                ids,
-                MoEActivation.SILU,
-                e,
-                None,
-                scales,
-                None,
-                ws1,
-                ws2,
-                metadata,
-                False,
-            )
+        invoke, output, ws1, ws2 = _prepare_expert_replay(
+            experts, aq, scales, w1, w2, weights, ids, metadata
+        )
 
         with monkeypatch.context() as mp:
             if dense:
@@ -756,6 +763,53 @@ def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format():
     )
     torch.testing.assert_close(layer.w13_weight_scale, expected[2], rtol=0, atol=0)
     torch.testing.assert_close(layer.w2_weight_scale, expected[3], rtol=0, atol=0)
+
+
+def test_sm120_fp4_quant_skips_padding_on_graph_replay():
+    from vllm.platforms import current_platform
+    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+
+    if not (
+        current_platform.is_device_capability_family(120) and is_deep_gemm_e8m0_used()
+    ):
+        pytest.skip("Requires SM120 packed UE8M0 DeepGEMM experts")
+
+    m, e, d = 3, 4, 512
+    with torch.device("cuda"):
+        # 0x22 packs two E2M1 ones. FC1 yields 32 for gate and up, so
+        # SiLU(gate) * up rounds to exactly 1024 in BF16.
+        w1 = torch.full((e, 2 * d, d // 2), 0x22, dtype=torch.uint8)
+        w2 = torch.full((e, d, d // 2), 0x22, dtype=torch.uint8)
+        s1 = torch.full((e, 2 * d, d // 32), 1 / 16, dtype=torch.float32)
+        gain = torch.exp2(torch.arange(e, dtype=torch.float32))
+        s2 = (gain[:, None, None] / d).expand(e, d, d // 32).contiguous()
+        experts = DeepGemmFP4Experts(
+            make_dummy_moe_config(), mxfp4_w4a8_moe_quant_config(s1, s2)
+        )
+        x = torch.ones(m, d).to(torch.float8_e4m3fn)
+        scales = torch.ones(m, d // 128, dtype=torch.float32)
+        ids = torch.zeros(m, 1, dtype=torch.int32)
+        weights = torch.ones(m, 1, dtype=torch.float32)
+
+    run, out, ws1, ws2 = _prepare_expert_replay(
+        experts, x, scales, w1, w2, weights, ids
+    )
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+
+    # FC1 input and FC2 input share the same FP8 row stride (N == K).
+    # Neither scatter nor quantization should touch the other workspace rows.
+    rows = ws1.view(torch.uint8).reshape(-1, d)
+    for route in ([0, 2, 2], [1, 1, 3]):
+        ids[:, 0] = torch.tensor(route, device=ids.device)
+        rows.fill_(0x7F)
+        ws2.zero_()  # A dense quantizer would turn the unused tail into FP8 zeros.
+        graph.replay()
+        assert (rows == 0x7F).all(dim=1).sum().item() == rows.size(0) - m
+        expected = (1024 * gain[ids.long()]).expand_as(out).to(out.dtype)
+        assert torch.equal(out, expected)
 
 
 # ---------------------------------------------------------------------------
