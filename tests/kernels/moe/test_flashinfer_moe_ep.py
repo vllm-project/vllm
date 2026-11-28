@@ -45,6 +45,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
+    FusedMoEQuantConfig,
     RoutingMethodType,
     fp8_w8a8_moe_quant_config,
 )
@@ -59,6 +60,9 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     apply_topk_in_fc1,
     mxfp4_moe_ep_weights,
     sm90_fp8_block_moe_ep_weights,
+)
+from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
+    FusedMoEMethodBase,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
@@ -75,6 +79,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExpertsOrder,
 )
+from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
@@ -315,6 +320,24 @@ def _local_mxfp4_expert_weights(
     w13, w13_scale = _mxfp4(weights.w13)
     w2, w2_scale = _mxfp4(weights.w2)
     return FlashInferMoeEpWeights(w13, w2, w13_scale, w2_scale)
+
+
+def _local_nvfp4_expert_weights(
+    geometry: Geometry, rank: int, num_local_experts: int, device: torch.device
+) -> FlashInferMoeEpWeights:
+    """The MXFP4 grid weights with unit NVFP4 block scales, one per 16 columns."""
+    weights = _local_mxfp4_expert_weights(geometry, rank, num_local_experts, device)
+
+    def unit(scale: torch.Tensor | None) -> torch.Tensor:
+        assert scale is not None
+        experts, rows, blocks = scale.shape
+        return torch.ones(experts, rows, 2 * blocks, device=device).to(
+            torch.float8_e4m3fn
+        )
+
+    return FlashInferMoeEpWeights(
+        weights.w13, weights.w2, unit(weights.w13_scale), unit(weights.w2_scale)
+    )
 
 
 def _expected_output(
@@ -565,6 +588,20 @@ def _check_sm90_modular_kernel(
             block_shape=[128, 128],
         )
         kernel_dtype = torch.float8_e4m3fn
+    elif sm90_format == "nvfp4":
+        weights = _local_nvfp4_expert_weights(
+            geometry, rank, moe.num_local_experts, device
+        )
+        scales = _unit_global_scales(moe.num_local_experts, device)
+        quant_config = FusedMoEQuantConfig.make(
+            "nvfp4",
+            weight_dtype="nvfp4",
+            w1_scale=weights.w13_scale,
+            w2_scale=weights.w2_scale,
+            g1_alphas=scales.fc1_alpha,
+            g2_alphas=scales.fc2_alpha,
+        )
+        kernel_dtype = torch.uint8
     else:
         assert sm90_format == "mxfp4"
         weights = _local_mxfp4_expert_weights(
@@ -642,6 +679,13 @@ def _check_sm90_modular_kernel(
         experts._adapter.destroy()
 
 
+def _unit_global_scales(
+    num_local_experts: int, device: torch.device | str = "cpu"
+) -> FlashInferMoeEpEpilogue:
+    ones = torch.ones(num_local_experts, device=device)
+    return FlashInferMoeEpEpilogue(fc1_alpha=ones, fc2_alpha=ones.clone())
+
+
 def _init_warmup_forward(
     env: dict[str, str],
     world_size: int,
@@ -677,6 +721,10 @@ def _init_warmup_forward(
             # The kernel scales FP8 activations per token: 448 pins it to 1.
             make_weights = _local_mxfp4_expert_weights
             sentinel = X_SENTINEL_FP8
+        elif sm90_format == "nvfp4":
+            weight_key, activation_key = kNvfp4Static, kNvfp4Dynamic
+            make_weights = _local_nvfp4_expert_weights
+            sentinel = X_SENTINEL_FP8
         else:
             make_weights = _local_expert_weights
             sentinel = X_SENTINEL
@@ -692,8 +740,11 @@ def _init_warmup_forward(
         adapter = FlashInferMoeEp(
             moe,
             make_weights(geometry, rank, moe.num_local_experts, device),
+            _unit_global_scales(moe.num_local_experts, device)
+            if sm90_format == "nvfp4"
+            else None,
             apply_topk_in_fc1=apply_topk_in_fc1(moe),
-            weight_format="fp8_block" if sm90_format == "fp8_block" else "mxfp4",
+            weight_format=sm90_format or "mxfp4",
         )
         try:
             adapter.warmup()
@@ -716,8 +767,11 @@ def _init_warmup_forward(
                 f"{[torch.nonzero(row).flatten().tolist() for row in output]}"
             )
 
-            # Hopper MXFP4 rejects EPLB.
-            if backend == FLASHINFER_MOE_EP_CUTEDSL and sm90_format != "mxfp4":
+            # Hopper FP4 rejects EPLB.
+            if backend == FLASHINFER_MOE_EP_CUTEDSL and sm90_format not in (
+                "mxfp4",
+                "nvfp4",
+            ):
                 _check_expert_views_alias_kernel_memory(
                     adapter, geometry, rank, moe.num_local_experts, device, sentinel
                 )
@@ -905,7 +959,7 @@ def test_sm107_nvfp4_init_warmup_forward_is_exact_on_grid_inputs(
 @pytest.mark.parametrize(
     "geometry", SM90_GEOMETRIES, ids=[g.name for g in SM90_GEOMETRIES]
 )
-@pytest.mark.parametrize("sm90_format", ["fp8_block", "mxfp4"])
+@pytest.mark.parametrize("sm90_format", ["fp8_block", "mxfp4", "nvfp4"])
 @pytest.mark.parametrize("world_size", [2, 4])
 def test_sm90_init_warmup_forward_is_exact_on_grid_inputs(
     world_size: int, sm90_format: str, geometry: Geometry
@@ -1230,6 +1284,30 @@ def test_sm90_mxfp4_adapter_hands_packed_weights_to_flashinfer(
     assert workspace_capacities == [64]
 
 
+def test_sm90_nvfp4_adapter_hands_global_scales_with_the_weights(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Hopper takes NVFP4 weights as loaded. Their per-expert global scales
+    go into the weight pack, and no launch-time alpha is left."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    layer_args = _fake_mega_layer(monkeypatch, moe_ep, [])
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    scales = _unit_global_scales(2)
+    adapter = _sm90_fp4_adapter(
+        _adapter_moe(FLASHINFER_MOE_EP_CUTEDSL, TINY_SM90), "nvfp4", scales
+    )
+
+    ((_, _, weight_pack, mega_config),) = layer_args
+    assert isinstance(weight_pack, moe_ep.Nvfp4WeightPack)
+    assert weight_pack.w13_global_scale is scales.fc1_alpha
+    assert weight_pack.w2_global_scale is scales.fc2_alpha
+    assert isinstance(
+        mega_config.megakernel, moe_ep.Sm90_Fp8_Nvfp4_Bf16_PullCutedsl_MegaMoeConfig
+    )
+    assert adapter.topk_indices_dtype == torch.int64
+    assert adapter._epilogue == FlashInferMoeEpEpilogue()
+
+
 def _sm90_fp4_adapter(
     moe, weight_format: str = "mxfp4", epilogue: FlashInferMoeEpEpilogue | None = None
 ) -> FlashInferMoeEp:
@@ -1368,11 +1446,18 @@ def test_sm90_mxfp4_reducer_takes_the_deepseek_v4_shared_output(
     )
 
 
-def test_sm90_mxfp4_router_emits_the_kernel_id_dtype(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("weight_dtype", ["mxfp4", "nvfp4"])
+def test_sm90_fp4_router_emits_the_kernel_id_dtype(
+    monkeypatch: pytest.MonkeyPatch, weight_dtype: str
+):
     """The pass-through stage asks the router for the id dtype the Hopper
-    MXFP4 kernel takes, so the adapter casts nothing."""
-    quant_config = make_mxfp4_moe_quant_config(
-        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
+    FP4 kernels take, so the adapter casts nothing."""
+    quant_config = (
+        make_mxfp4_moe_quant_config(
+            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
+        )
+        if weight_dtype == "mxfp4"
+        else FusedMoEQuantConfig.make("nvfp4", weight_dtype="nvfp4")
     )
     moe = make_dummy_moe_config()
     for capability, dtype in (((9, 0), torch.int64), ((10, 0), None)):
@@ -1390,7 +1475,7 @@ def _megakernel_runner(
     weight_format: str = "mxfp4",
     routing_method: RoutingMethodType = RoutingMethodType.DeepseekV4,
     fold: bool = False,
-    method_cls: type[Mxfp4MoEMethod] = Mxfp4MoEMethod,
+    method_cls: type[FusedMoEMethodBase] = Mxfp4MoEMethod,
 ) -> MoERunner:
     """A `MoERunner` on the stand-in megakernel whose modules log their
     launches, with the custom op logged as "op"."""
@@ -1441,7 +1526,7 @@ def _megakernel_runner(
         else _sm90_fp4_adapter(moe)
     )
     method = object.__new__(method_cls)
-    method.mxfp4_backend = Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL
+    method.mxfp4_backend = Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL  # type: ignore[attr-defined]
     method.moe_kernel = mk.FusedMoEKernel(PassThroughPrepareAndFinalize(), experts)
 
     def logged(name: str, result: Callable) -> Callable:
@@ -1519,11 +1604,17 @@ class _OwnApply(Mxfp4MoEMethod):
 
 @pytest.mark.parametrize(
     "method_cls, covered",
-    [(MarlinMxfp4MoEMethod, True), (_OwnApply, False)],
-    ids=["keeps-apply", "own-apply"],
+    [
+        (MarlinMxfp4MoEMethod, True),
+        (ModelOptNvFp4FusedMoE, True),
+        (_OwnApply, False),
+    ],
+    ids=["keeps-apply", "modelopt-nvfp4", "own-apply"],
 )
 def test_eager_forward_covers_a_method_by_its_apply(
-    monkeypatch: pytest.MonkeyPatch, method_cls: type[Mxfp4MoEMethod], covered: bool
+    monkeypatch: pytest.MonkeyPatch,
+    method_cls: type[FusedMoEMethodBase],
+    covered: bool,
 ):
     """A subclass takes the eager forward when it keeps an `apply` that only
     hands the call to the kernel (DeepSeek-V4's MXFP4 method on Hopper), and
@@ -1594,11 +1685,12 @@ def test_shared_experts_placement_around_the_megakernel(
     [
         (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "fp8_block", "cpu"),
         (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "mxfp4", "cpu"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "nvfp4", "cpu"),
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 0), "nvfp4", "cpu"),
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), "mxfp4", "cpu"),
         (FLASHINFER_MOE_EP_DEEP_GEMM, (10, 0), "mxfp4", "device"),
     ],
-    ids=["sm90-fp8-block", "sm90-mxfp4", "sm100", "sm107", "deep_gemm"],
+    ids=["sm90-fp8-block", "sm90-mxfp4", "sm90-nvfp4", "sm100", "sm107", "deep_gemm"],
 )
 def test_bootstrap_process_group(
     monkeypatch: pytest.MonkeyPatch,
@@ -1621,6 +1713,7 @@ def test_bootstrap_process_group(
     FlashInferMoeEp(
         moe,
         weights,
+        _unit_global_scales(2) if weight_format == "nvfp4" else None,
         apply_topk_in_fc1=apply_topk_in_fc1(moe),
         weight_format=weight_format,
     )
@@ -1675,7 +1768,7 @@ def test_sm90_fp8_block_weights_keep_checkpoint_values(power_of_two: bool):
         assert (error.norm() / expected.norm()).item() < 0.03
 
 
-@pytest.mark.parametrize("sm90_format", ["fp8_block", "mxfp4"])
+@pytest.mark.parametrize("sm90_format", ["fp8_block", "mxfp4", "nvfp4"])
 def test_sm90_megakernels_reject_input_side_router_weights(
     monkeypatch: pytest.MonkeyPatch, sm90_format: str
 ):
@@ -1691,6 +1784,8 @@ def test_sm90_megakernels_reject_input_side_router_weights(
             w2_scale=torch.ones(8, 2, 1),
             block_shape=[128, 128],
         )
+    elif sm90_format == "nvfp4":
+        quant_config = FusedMoEQuantConfig.make("nvfp4", weight_dtype="nvfp4")
     else:
         quant_config = make_mxfp4_moe_quant_config(
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None

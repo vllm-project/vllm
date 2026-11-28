@@ -177,11 +177,11 @@ Behavior:
 
 ### FlashInfer MegaMoE on Hopper
 
-`--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on Hopper (SM90) GPUs for block-FP8 and MXFP4 expert checkpoints, with FP8 activations. There is nothing to configure.
+`--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on Hopper (SM90) GPUs for block-FP8, MXFP4 and NVFP4 expert checkpoints, with FP8 activations. There is nothing to configure.
 
 - The megakernel's token buffers hold 64, 256 and 1024 tokens with `flashinfer-python` 0.7.4; a FlashInfer that provides capacities for the layer replaces them.
 - With sequence-parallel MoE and EP over the TP group, each rank's buffers hold `max_num_batched_tokens / tensor_parallel_size` rows.
-- EPLB is not supported with MXFP4 experts.
+- EPLB is not supported with MXFP4 or NVFP4 experts.
 
 ## Multi-Node Deployment
 
