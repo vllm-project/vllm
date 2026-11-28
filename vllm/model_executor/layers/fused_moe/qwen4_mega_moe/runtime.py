@@ -37,10 +37,9 @@ _OFF = 1 << 30
 # One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) replaces FC1
 # and FC2 up to this many tokens per rank: past about 20 rows per local
 # expert its jobs of up to 32 tokens start reading the weights twice, hot
-# experts much earlier. The bounds hold with skewed routing (max / mean expert
-# load 19); with uniform routing it wins up to 448 on DEP2 and ties up to 208
-# on DEP4.
-_TC_MAX = {2: 384, 4: 176, 8: 96}[NUM_RANKS]
+# experts much earlier. The bounds must hold with skewed routing (max / mean
+# expert load 19); uniform routing alone would allow DEP2 448 and DEP4 192.
+_TC_MAX = {2: 432, 4: 176, 8: 104}[NUM_RANKS]
 
 # Above TcGemm the N-tile 256 wins on every EP: FC1 reads A half as often.
 _TILE_N = 256
@@ -48,24 +47,27 @@ _TILE_N = 256
 # The streaming dispatch does not pay off with a single peer; below these
 # sizes the non-streaming path (tile pairs, exact FC1 prefetch)
 # wins.
-_STREAM_MIN = {2: _OFF, 4: 7168, 8: 5120}[NUM_RANKS]
+_STREAM_MIN = {2: _OFF, 4: 6144, 8: 5120}[NUM_RANKS]
 
 # Kernel variant switch points in tokens per rank; the Q4MOE_* environment
 # variables of the same names override them.
 _SWITCH_POINTS: dict[str, int] = {
-    "SMALL_DISPATCH": {2: 1536, 4: 1536, 8: 1344}[NUM_RANKS],
-    "SMALL_COMBINE": 48,
-    "COMBINE_DYN_MIN": 1024,
+    "SMALL_DISPATCH": {2: 2048, 4: 1920, 8: 1664}[NUM_RANKS],
+    "SMALL_COMBINE": 112,
+    # DEP8: with the direct writes
+    "COMBINE_DYN_MIN": {2: 1280, 4: 1024, 8: 192}[NUM_RANKS],
     # Without the direct writes the flat combine up to LAMPORT_ROWS is Lamport,
     # which wins below these sizes; on DEP2 the direct writes never pay.
     "DIRECT_MIN": {2: _OFF, 4: 513, 8: 192}[NUM_RANKS],
-    "CHUNKED_MIN": {2: 3776, 4: 3456, 8: 2560}[NUM_RANKS],
+    "CHUNKED_MIN": {2: 3584, 4: 3456, 8: 3072}[NUM_RANKS],
     "STREAM_MIN": _STREAM_MIN,
     "EVICT_FIRST_MAX": 6144,
-    "EARLY_TRIGGER_MAX": 384,
+    # only with the 48-CTA DispatchSort (up to SMALL_DISPATCH)
+    "EARLY_TRIGGER_MAX": {2: 768, 4: 1920, 8: 768}[NUM_RANKS],
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736}[NUM_RANKS],
     "TC_MAX": _TC_MAX,
-    "REDUCE_SPLIT_MAX": 512,
+    # DEP8: the whole flat combine (below CHUNKED_MIN)
+    "REDUCE_SPLIT_MAX": {2: 640, 4: 512, 8: 3071}[NUM_RANKS],
     "FEW_CTAS_MAX": 16,
 }
 
@@ -235,12 +237,12 @@ class Qwen4MegaMoEWorkspace:
         # FC1's CTAs L2-prefetch the weights of their first fc1_prefetch_tiles
         # tiles during the sort, taking M-tile m as local expert m. That holds
         # while the experts have one M-tile each (up to about 5376 received
-        # tokens, 105 rows per expert), above the early-trigger window on
-        # every EP.
+        # tokens, 105 rows per expert); the DEP4 and DEP8 windows reach past
+        # that.
         self.fc1_prefetch_tiles = 2
-        # Up to this many tokens (above TcGemm), DispatchSort (with PDL)
-        # launches FC1 right after its own grid dependency wait instead of
-        # after the exchange.
+        # Up to this many tokens (above TcGemm, with the 48-CTA DispatchSort),
+        # DispatchSort (with PDL) launches FC1 right after its own grid
+        # dependency wait instead of after the exchange.
         self.early_trigger_max_tokens = _switch_point("EARLY_TRIGGER_MAX")
         # From this many tokens (without the streaming dispatch), FC1 runs on
         # (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
@@ -626,7 +628,7 @@ class Qwen4MegaMoEWorkspace:
         # The early trigger pays only for FC1: launched before the exchange, its
         # guessed prefetch overlaps it (waiting for the tile tables would not).
         # TcGemm has no guessed prefetch.
-        early = not tc and hint <= self.early_trigger_max_tokens
+        early = not tc and mode_d > 0 and hint <= self.early_trigger_max_tokens
         # DispatchSort does not sort: TcGemm (tc holds, tiny_sort_tokens <=
         # tc_max_tokens) builds its own tables
         own = mode_d == 2
