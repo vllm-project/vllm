@@ -3311,6 +3311,8 @@ class rocm_aiter_ops:
         """Whether AITER's sparse indexer top-k beats the in-tree kernel for
         this shape."""
         if cls.is_gfx942_dsa_decode_top_k_enabled():
+            # Decode graphs cannot see the context length, so short rows take
+            # FlyDSL too: up to about 2 us slower there, far faster on long rows.
             return (
                 compress_ratio == 1
                 and not is_prefill
