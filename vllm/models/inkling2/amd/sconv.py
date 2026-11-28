@@ -53,8 +53,12 @@ class Inkling2ConvStateManager(DFlashSlidingWindowManager):
     at `h` reads the positions just before `h`, so hits take the plain
     sliding-window rule (real cached blocks covering `[h - W + 1, h)`), and
     each allocation backs `tail_margin` more positions of its tail so that an
-    aligned hit below the end of an earlier prefill finds them.
+    aligned hit below the end of an earlier prefill finds them. Only chunk
+    tails are backed, so the scheduler ends a chunk at a shared-prefix
+    junction for its state to be cached there.
     """
+
+    junction_needs_chunk_end = True
 
     @dataclass(frozen=True, slots=True)
     class Params(DFlashSlidingWindowManager.Params):
@@ -106,7 +110,8 @@ class Inkling2ConvState(InklingConvState):
         tail is a few blocks. The tail keeps one block-size alignment unit
         more, so a prefix hit at the last aligned position below the end of an
         earlier request's prefill (a chat follow-up) still finds its conv
-        state; hits inside an earlier prompt fall back to the nearest tail.
+        state. A shared start of different prompts is cached at the junction
+        the scheduler ends a chunk at, as for plain sliding window.
         """
         spec = super().get_kv_cache_config(vllm_config).spec
         return Inkling2ConvStateManager.layer_config(
