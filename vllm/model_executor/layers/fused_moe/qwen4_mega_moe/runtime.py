@@ -20,6 +20,7 @@ import torch.distributed._symmetric_memory as symm_mem
 from .layout import (
     HIDDEN,
     INTER,
+    LAMPORT_ROWS,
     LOCAL_EXPERTS,
     NUM_RANKS,
     ROW_BYTES,
@@ -68,7 +69,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "TC_MAX": _TC_MAX,
     "RED_SPLIT_MAX": 512,
     "FEW_CTAS_MAX": 16,
-    "LAMPORT_MAX": 512,
+    "LAMPORT_MAX": LAMPORT_ROWS,
 }
 
 # TcGemm is built for up to this many tokens per rank, its own tables for up
@@ -227,7 +228,8 @@ class Qwen4MegaMoEWorkspace:
         self.red_split_max_tokens = _switch_point("RED_SPLIT_MAX")
         # Up to this many tokens the flat combine (TcGemm's sizes) stores the
         # rows into the home ranks' armed landing rows without completion
-        # signals.
+        # signals. There are sl.lrows of them per source (LAMPORT_ROWS, at
+        # most cap): a larger Q4MOE_LAMPORT_MAX is clamped to that.
         self.lamport_max_tokens = min(_switch_point("LAMPORT_MAX"), sl.lrows)
         # From this many tokens, DispatchSort only exchanges routing and sorts
         # (and still sends the rows of the first stream_early local experts);

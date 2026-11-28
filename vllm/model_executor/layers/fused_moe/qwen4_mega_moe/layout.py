@@ -26,7 +26,8 @@ TILE_M = 128
 SORT_EXPERTS = max(160, (GEMM_EXPERTS + 31) // 32 * 32)
 # Token chunks of the chunked combine (push and reduce overlap per chunk).
 MAX_CHUNKS = 16
-# Landing rows per source of the Lamport combine (tokens per rank).
+# Landing rows per source of the Lamport combine (tokens per rank): the
+# default and largest LAMPORT_MAX switch point.
 LAMPORT_ROWS = 512
 # Bytes between the two epoch-parity sets of `recv_m` and `rhist`.
 RECV_M_SET = 64
