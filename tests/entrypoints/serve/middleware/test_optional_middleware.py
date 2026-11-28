@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from tests.utils import RemoteOpenAIServer
+from vllm.benchmarks.sweep.server import ServerProcess
 
 # Use a small embeddings model for faster startup and smaller memory footprint.
 # Since we are not testing any chat functionality,
@@ -52,7 +53,7 @@ async def test_no_api_token(server: RemoteOpenAIServer):
 @pytest.mark.parametrize(
     "server", [["--enable-cache-reset", "--api-key", "test"]], indirect=True
 )
-def test_cache_reset_without_developer_mode(server: RemoteOpenAIServer):
+def test_cache_reset_without_developer_mode(server: RemoteOpenAIServer, monkeypatch):
     headers = {"Authorization": "Bearer test"}
     for path in ("reset_prefix_cache", "reset_mm_cache", "reset_encoder_cache"):
         assert (
@@ -68,6 +69,47 @@ def test_cache_reset_without_developer_mode(server: RemoteOpenAIServer):
     )
     assert requests.post(server.url_for("sleep"), headers=headers).status_code == 404
     assert requests.get(server.url_for("v1/models"), headers=headers).status_code == 200
+
+    # A Rust-delegated command may contain options absent from the Python CLI.
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("VLLM_USE_RUST_BENCH", "1")
+    responses = []
+
+    def record_reset(response, **kwargs):
+        responses.append((response.status_code, response.request.url))
+
+    with requests.Session() as session:
+        session.hooks["response"].append(record_reset)
+        sweep_server = ServerProcess(
+            [
+                "vllm",
+                "serve",
+                MODEL_NAME,
+                "--host",
+                server.host or "127.0.0.1",
+                "--port",
+                str(server.port),
+            ],
+            [],
+            show_stdout=True,
+            session=session,
+        )
+        sweep_server.after_bench(
+            [
+                "vllm",
+                "bench",
+                "serve",
+                "--multi-turn",
+                "--base-url",
+                server.url_root,
+                "--header",
+                "Authorization=Bearer test",
+            ]
+        )
+    assert responses == [
+        (HTTPStatus.OK, server.url_for(path))
+        for path in ("reset_prefix_cache", "reset_mm_cache", "reset_encoder_cache")
+    ]
 
 
 @pytest.mark.asyncio
