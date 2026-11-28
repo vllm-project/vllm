@@ -4,6 +4,7 @@ import hashlib
 import json
 
 import huggingface_hub
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -13,6 +14,10 @@ from transformers import Qwen2Config
 from tests.utils import create_new_process_for_each_test
 from vllm.config import ActivationMonitorConfig, ModelConfig
 from vllm.model_executor.layers.activation_monitor import load_activation_monitor
+from vllm.sampling_params import SamplingParams
+from vllm.v1.outputs import ActivationScores
+from vllm.v1.worker.gpu.activation_monitor import ActivationMonitorRunner
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 HIDDEN = 8
 NUM_LAYERS = 4
@@ -485,6 +490,53 @@ def test_probe_rejects_duplicate_output_names(tmp_path):
                 {"name": "a", "score_type": "logit"},
             ],
         )
+
+
+def test_activation_scores_slice_by_logits_row():
+    # Request 0 verified two drafts (3 logits rows), request 1 decoded one.
+    scores = ActivationScores(
+        scores=np.arange(8, dtype=np.float32).reshape(4, 2),
+        cu_num_logits=np.array([0, 3, 4]),
+    )
+    # Only the first two of request 0's tokens were accepted.
+    np.testing.assert_array_equal(scores.slice_request(0, 2, 2), [[0, 1], [2, 3]])
+    np.testing.assert_array_equal(scores.slice_request(1, 1, 2), [[6, 7]])
+    # More tokens than logits rows, or the wrong width, is malformed.
+    assert scores.slice_request(1, 2, 2) is None
+    assert scores.slice_request(0, 1, 3) is None
+
+
+def test_runner_scores_logits_rows_of_opted_in_batches(tmp_path):
+    """The runner hook scores each logits row, with offsets matching the
+    batch, only on steps where a request in the batch opted in."""
+    config = _write_probe(
+        tmp_path,
+        {
+            "layers.1.weight": torch.randn(1, HIDDEN),
+            "layers.3.weight": torch.randn(1, HIDDEN),
+        },
+        architecture="linear",
+        tap_ids=["layer.1.input", "layer.3.input"],
+    )
+    runner = ActivationMonitorRunner(
+        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+    )
+    batch = InputBatch.make_dummy(2, 6, InputBuffers(4, 8, CPU))
+    aux_hidden_states = [torch.randn(6, HIDDEN) for _ in runner.monitor.aux_layers]
+    num_sampled = torch.ones(2, dtype=torch.int32)
+    scored, unscored = batch.req_ids
+
+    runner.add_request(unscored, SamplingParams())
+    assert runner.score(aux_hidden_states, batch, num_sampled) is None
+
+    runner.add_request(scored, SamplingParams(return_activation_scores=True))
+    scores, cu_num_logits = runner.score(aux_hidden_states, batch, num_sampled)
+    expected = runner.monitor([h[batch.logits_indices] for h in aux_hidden_states])
+    torch.testing.assert_close(scores, expected, atol=0, rtol=0)
+    torch.testing.assert_close(cu_num_logits, batch.cu_num_logits)
+
+    runner.remove_request(scored)
+    assert runner.score(aux_hidden_states, batch, num_sampled) is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")
