@@ -251,6 +251,43 @@ def test_aux_prompt_start_validated_before_engine_submission(start, alias, expec
 
 
 @pytest.mark.parametrize(
+    "offset", [-1, 4, 2**127], ids=["negative", "past-prompt", "huge"]
+)
+def test_aux_prompt_start_out_of_range_rejected_when_aux_is_disabled(offset):
+    processor = _mock_input_processor()
+    processor.vllm_config.aux_output_config = AuxOutputConfig()
+    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}
+    with pytest.raises(VLLMValidationError, match="aux_prompt_start") as exc_info:
+        InputProcessor.process_inputs(
+            processor,
+            "invalid",
+            prompt,
+            SamplingParams(aux_prompt_start=offset),
+            ("generate",),
+        )
+    assert exc_info.value.parameter == "aux_prompt_start"
+    valid = InputProcessor.process_inputs(
+        processor,
+        "valid",
+        prompt,
+        SamplingParams(aux_prompt_start=2),
+        ("generate",),
+    )
+    assert valid.sampling_params.aux_prompt_start == 2
+
+
+def test_reserved_cache_salt_rejected_with_prefix_when_aux_is_disabled():
+    processor = _mock_input_processor()
+    processor.vllm_config.aux_output_config = AuxOutputConfig(object_key_prefix="job")
+    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3], "cache_salt": "@x"}
+    with pytest.raises(VLLMValidationError, match="must not contain") as exc_info:
+        InputProcessor.process_inputs(
+            processor, "invalid", prompt, SamplingParams(), ("generate",)
+        )
+    assert exc_info.value.parameter == "cache_salt"
+
+
+@pytest.mark.parametrize(
     "key_prefix,enabled,resumable,stop,skip_clone,error",
     [
         ("job", True, False, None, False, None),
