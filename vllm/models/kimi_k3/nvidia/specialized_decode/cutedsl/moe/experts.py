@@ -1527,7 +1527,7 @@ class ExpertsKernel(ExpertsGeometry):
     def decode(self, sm, item, middle, t0, fc1, per, distinct, experts, batch, rows):
         """(unit word, a, b) of claimed item `item`: FC1 tiles a = the 14-bit mask of
         stages that close a K segment (where the static split over `cut_grid` CTAs
-        cuts the tile's group, ``partition``) and grouped, the unit's rows into
+        cuts the tile's group, `partition`) and grouped, the unit's rows into
         `rows` (warp); FC2 items (a, b) = their tile-pair (TP16: tile) jobs."""
         tiles = self.tiles
         word, a, b = (Int32(0), Int32(0), Int32(0))
