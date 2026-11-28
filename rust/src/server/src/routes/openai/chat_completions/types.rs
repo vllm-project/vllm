@@ -61,12 +61,11 @@ pub struct ChatCompletionRequest {
 
     /// Deprecated: Replaced by max_completion_tokens
     #[deprecated(note = "Use max_completion_tokens instead")]
-    #[validate(range(min = 1))]
     pub max_tokens: Option<u32>,
 
     /// An upper bound for the number of tokens that can be generated for a
-    /// completion
-    #[validate(range(min = 1))]
+    /// completion. Zero caches the prompt without generating, like the Mallow
+    /// Python frontend's zero-token chat completion.
     pub max_completion_tokens: Option<u32>,
 
     /// How many chat completion choices to generate for each input message

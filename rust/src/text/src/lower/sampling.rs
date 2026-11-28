@@ -19,6 +19,11 @@ pub enum SamplingParamsError {
          ({prompt_len}), inclusive, got {value}"
     )]
     RoutedExpertsPromptStartOutOfRange { value: u32, prompt_len: u32 },
+    #[error(
+        "prefill_only requires n=1, max_tokens=1, min_tokens=0 and no logprobs, \
+         structured outputs or thinking budget"
+    )]
+    InvalidPrefillOnly,
 }
 
 fn validate_frequency_penalty(value: f32) -> Result<(), SamplingParamsError> {
@@ -64,12 +69,32 @@ fn validate_repetition_penalty(value: f32) -> Result<(), SamplingParamsError> {
 pub(crate) fn validate_resolved_sampling_params(
     params: &EngineCoreSamplingParams,
 ) -> Result<(), SamplingParamsError> {
+    validate_prefill_only(params)?;
     validate_temperature(params.temperature)?;
     validate_top_p(params.top_p)?;
     validate_min_p(params.min_p)?;
     validate_frequency_penalty(params.frequency_penalty)?;
     validate_presence_penalty(params.presence_penalty)?;
     validate_repetition_penalty(params.repetition_penalty)
+}
+
+/// Mirrors the `prefill_only` check of Python's `SamplingParams._verify_args`.
+/// `n` is checked where the request is fanned out into samples.
+fn validate_prefill_only(params: &EngineCoreSamplingParams) -> Result<(), SamplingParamsError> {
+    let valid = !params.prefill_only
+        || (params.max_tokens == 1
+            && params.min_tokens == 0
+            && params.logprobs.is_none()
+            && params.prompt_logprobs.is_none()
+            && params.prompt_logprob_token_ids.is_none()
+            && params.logprob_token_ids.is_none()
+            && params.structured_outputs.is_none()
+            && params.thinking_token_budget.is_none());
+    if valid {
+        Ok(())
+    } else {
+        Err(SamplingParamsError::InvalidPrefillOnly)
+    }
 }
 
 fn validate_finite(parameter: &'static str, value: f32) -> Result<(), SamplingParamsError> {

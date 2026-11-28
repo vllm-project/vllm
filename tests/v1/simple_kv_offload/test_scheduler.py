@@ -31,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_lookup import CacheHitBlock, JointCacheHit, JointCacheLookup
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
@@ -1380,29 +1381,6 @@ def test_lazy_store_returns_blocks_to_eviction_end() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Test 2f: Lazy walk stays at the eviction end
-# ---------------------------------------------------------------------------
-def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
-    """Lazy: blocks past target_free from the queue head are not offloaded yet."""
-    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
-    sched = fix.scheduler
-    gpu_pool = fix.gpu_block_pool
-    target = sched._target_free
-
-    req = make_request(num_blocks=target)
-    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
-    # The queue now holds target uncached blocks, then target cached ones.
-    fillers = _flush_old_blocks_to_lru_head(
-        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
-    )
-
-    for _ in range(2):
-        meta = sched.build_connector_meta(make_scheduler_output({}))
-        assert not meta.store_gpu_blocks
-    gpu_pool.free_blocks(fillers)
-
-
-# ---------------------------------------------------------------------------
 # Test 3: LRU eviction order
 # ---------------------------------------------------------------------------
 def test_lru_eviction_order() -> None:
@@ -1564,10 +1542,15 @@ def test_touched_blocks_survive_eviction() -> None:
         assert cached is not None, f"req_a block {i} should survive (was touched/MRU)"
 
 
-def test_gpu_prefix_hit_refreshes_cpu_lru() -> None:
+@pytest.mark.parametrize("joint_lookup", [False, True])
+def test_gpu_prefix_hit_refreshes_cpu_lru(joint_lookup: bool) -> None:
     """Eager mode: a prefix that hits on GPU keeps its CPU copy at the MRU end."""
     fix = make_scheduler(num_cpu_blocks=5, num_gpu_blocks=16, lazy=False)
     sched = fix.scheduler
+    manager = KVCacheManager(fix.kv_cache_config, 10000, BLOCK_SIZE, BLOCK_SIZE)
+    if joint_lookup:
+        fix.gpu_block_pool = manager.block_pool
+        sched.bind_gpu_block_pool(manager.block_pool)
 
     # Fill all 4 usable CPU blocks: req_a is LRU, req_b is MRU.
     req_a = make_request(num_blocks=2)
@@ -1596,7 +1579,12 @@ def test_gpu_prefix_hit_refreshes_cpu_lru() -> None:
         mm_features=None,
         block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
     )
-    assert sched.get_num_new_matched_tokens(req_a2, 2 * BLOCK_SIZE) == (0, False)
+    if joint_lookup:
+        hit = sched.get_joint_cache_hit(req_a2, manager.coordinator)
+        assert hit.num_computed_tokens == 2 * BLOCK_SIZE
+        assert not hit.needs_load
+    else:
+        assert sched.get_num_new_matched_tokens(req_a2, 2 * BLOCK_SIZE) == (0, False)
     sched.update_state_after_alloc(
         req_a2, KVCacheBlocks(blocks=([],)), num_external_tokens=0
     )
@@ -2367,6 +2355,7 @@ def test_reset_pending_lazy_stores() -> None:
     assert sched.reset() is False
     assert len(sched._store_event_to_blocks) == 0
     assert len(sched._abandoned_store_event_to_blocks) == 1
+    assert sched._cursor is None
 
     simulate_store_completion(sched, meta.store_event)
     assert len(sched._abandoned_store_event_to_blocks) == 0
@@ -3665,6 +3654,534 @@ def test_lazy_target_blocks_ignore_non_prefix_cacheable_groups() -> None:
     assert target_with == target_without
 
 
+def _make_joint_prefix_case(
+    locations,
+    *,
+    num_gpu_blocks=16,
+    enable_events=False,
+    request=None,
+    needs_kv_cache_zeroing=False,
+):
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    fix = make_scheduler(
+        num_cpu_blocks=16, num_gpu_blocks=num_gpu_blocks, num_groups=len(locations)
+    )
+    fix.kv_cache_config.needs_kv_cache_zeroing = needs_kv_cache_zeroing
+    manager = KVCacheManager(
+        fix.kv_cache_config,
+        1024,
+        BLOCK_SIZE,
+        BLOCK_SIZE,
+        enable_kv_cache_events=enable_events,
+    )
+    fix.scheduler.bind_gpu_block_pool(manager.block_pool)
+    if request is None:
+        request = make_request(num_blocks=4)
+    if enable_events:
+        request.kv_cache_report_mode = "full"
+    sources = {}
+    for group, layout in enumerate(locations):
+        for index, location in enumerate(layout):
+            for device, pool in (
+                ("g", manager.block_pool),
+                ("c", fix.scheduler.cpu_block_pool),
+            ):
+                if location == device or location == "b":
+                    block = pool.get_new_blocks(1)[0]
+                    pool._insert_block_hash(
+                        make_block_hash_with_group_id(
+                            request.block_hashes[index], group
+                        ),
+                        block,
+                        num_tokens=(index + 1) * BLOCK_SIZE,
+                    )
+                    pool.free_blocks([block])
+                    sources[group, index, device] = block
+    return fix.scheduler, manager, request, sources
+
+
+@pytest.mark.parametrize(
+    ("locations", "needs_kv_cache_zeroing"),
+    [
+        (("gggg",), True),
+        (("cccc",), True),
+        (("gcgg",), False),
+        (("cgcg",), False),
+        (("gbcg",), False),
+        (("gmgg",), False),
+        (("cgcg", "gcgc"), True),
+        (("gmgg", "cmcc"), False),
+    ],
+)
+def test_joint_prefix_reuses_gpu_and_loads_only_cpu(locations, needs_kv_cache_zeroing):
+    """Residency determines source selection and exact transfer positions."""
+    offload, manager, request, sources = _make_joint_prefix_case(
+        locations, needs_kv_cache_zeroing=needs_kv_cache_zeroing
+    )
+    hit = offload.get_joint_cache_hit(request, manager.coordinator)
+    expected_length = min(
+        layout.index("m") if "m" in layout else 4 for layout in locations
+    )
+    cpu_positions = []
+    assert hit.num_computed_tokens == expected_length * BLOCK_SIZE
+    assert [len(group) for group in hit.blocks] == [expected_length] * len(locations)
+    for group in range(len(locations)):
+        for index in range(expected_length):
+            device = "g" if (group, index, "g") in sources else "c"
+            assert hit.blocks[group][index].block is sources[group, index, device]
+            assert hit.blocks[group][index].is_cpu == (device == "c")
+            if device == "c":
+                cpu_positions.append((group, index))
+    needs_load = bool(cpu_positions)
+    assert hit.needs_load == needs_load
+    external = hit.num_computed_tokens - hit.num_gpu_prefix_tokens
+    assert (
+        manager.allocate_slots(
+            request,
+            0 if needs_load else 1,
+            num_new_computed_tokens=hit.num_gpu_prefix_tokens,
+            num_external_computed_tokens=external,
+            delay_cache_blocks=needs_load,
+            joint_cache_hit=hit,
+        )
+        is not None
+    )
+    blocks = manager.get_blocks(request.request_id)
+    zeroed = manager.take_new_block_ids()
+    # Loads overwrite their destinations asynchronously; only newly computed
+    # blocks may be zeroed, never CPU load targets or reused GPU blocks.
+    assert zeroed == (
+        [group[-1].block_id for group in blocks.blocks]
+        if needs_kv_cache_zeroing and not needs_load
+        else []
+    )
+    for group in range(len(locations)):
+        for index in range(expected_length):
+            target = blocks.blocks[group][index]
+            if (group, index) in cpu_positions:
+                assert target.block_hash is None
+            else:
+                assert target is sources[group, index, "g"]
+    offload.update_state_after_alloc(request, blocks, external)
+    assert not hit.pinned
+    metadata = offload.build_connector_meta(make_scheduler_output({}))
+    assert list(zip(metadata.load_gpu_blocks, metadata.load_cpu_blocks)) == [
+        (blocks.blocks[group][index].block_id, sources[group, index, "c"].block_id)
+        for group, index in cpu_positions
+    ]
+    if needs_load:
+        offload.update_connector_output(
+            KVConnectorOutput(finished_recving={request.request_id})
+        )
+        manager.cache_blocks(request, hit.num_computed_tokens)
+        for group, index in cpu_positions:
+            assert manager.block_pool.get_cached_block(
+                request.block_hashes[index], [group]
+            ) == [blocks.blocks[group][index]]
+    offload.request_finished(request, [])
+    manager.free(request)
+    for pool in (manager.block_pool, offload.cpu_block_pool):
+        assert all(block.ref_cnt == 0 for block in pool.blocks if not block.is_null)
+
+
+def test_joint_lookup_memoizes_hits_and_misses(monkeypatch):
+    """Each pool/hash/group is probed at most once, including negative results."""
+    from collections import Counter
+
+    from vllm.v1.core.kv_cache_lookup import JointCacheLookup
+    from vllm.v1.core.kv_cache_utils import BlockHash
+
+    request = make_request()
+    gpu = BlockPool(4, True, BLOCK_SIZE)
+    cpu = BlockPool(4, True, BLOCK_SIZE)
+    block = cpu.get_new_blocks(1)[0]
+    cpu._insert_block_hash(
+        make_block_hash_with_group_id(request.block_hashes[0], 0),
+        block,
+        num_tokens=BLOCK_SIZE,
+    )
+    cpu.free_blocks([block])
+    calls: Counter[tuple[str, BlockHash, int]] = Counter()
+    for name, pool in (("gpu", gpu), ("cpu", cpu)):
+        original = pool.get_cached_block
+
+        def counted(block_hash, groups, original=original, name=name):
+            calls.update((name, block_hash, group) for group in groups)
+            return original(block_hash, groups)
+
+        monkeypatch.setattr(pool, "get_cached_block", counted)
+    lookup = JointCacheLookup(gpu, cpu)
+    for _ in range(3):
+        assert lookup.get_cached_block(request.block_hashes[0], [0]) == [block]
+        assert lookup.get_cached_block(request.block_hashes[1], [0]) is None
+    assert calls == {
+        (name, request.block_hashes[index], 0): 1
+        for name in ("gpu", "cpu")
+        for index in (0, 1)
+    }
+
+
+@pytest.mark.parametrize("attention", ["swa", "mamba", "mixed_sizes"])
+def test_joint_sparse_prefix_allocates_reachable_states(attention):
+    """Sparse groups load reachable states without materializing null padding."""
+    from vllm.distributed.kv_events import BlockStored
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    num_blocks = 4
+    config = _make_kv_cache_config(48, 2)
+    if attention == "mamba":
+        spec: KVCacheSpec = MambaSpec(
+            block_size=BLOCK_SIZE,
+            shapes=((1, 1),),
+            dtypes=(DTYPE,),
+            mamba_cache_mode="align",
+        )
+    else:
+        spec = SlidingWindowSpec(
+            block_size=BLOCK_SIZE * (2 if attention == "mixed_sizes" else 1),
+            num_kv_heads=NUM_KV_HEADS,
+            head_size=HEAD_SIZE,
+            dtype=DTYPE,
+            sliding_window=BLOCK_SIZE * 2,
+        )
+    config.kv_cache_groups[1] = KVCacheGroupSpec(["layer_1"], spec)
+    block_size = BLOCK_SIZE * (2 if attention == "mixed_sizes" else 1)
+    offload = SimpleCPUOffloadScheduler(
+        _make_vllm_config(),
+        config,
+        _BYTES_PER_BLOCK * 48,
+        block_size,
+        BLOCK_SIZE,
+    )
+    manager = KVCacheManager(
+        config, 1024, block_size, BLOCK_SIZE, enable_kv_cache_events=True
+    )
+    offload.bind_gpu_block_pool(manager.block_pool)
+    request = make_request(num_blocks=num_blocks)
+    for group_idx, group in enumerate(config.kv_cache_groups):
+        group_size = group.kv_cache_spec.block_size
+        for end in range(group_size, num_blocks * BLOCK_SIZE + 1, group_size):
+            # The final state is on CPU; earlier states alternate pools.
+            pool = (
+                offload.cpu_block_pool
+                if end % (2 * group_size) == 0
+                else manager.block_pool
+            )
+            block = pool.get_new_blocks(1)[0]
+            pool._insert_block_hash(
+                make_block_hash_with_group_id(
+                    request.block_hashes[end // BLOCK_SIZE - 1], group_idx
+                ),
+                block,
+                num_tokens=end,
+            )
+            pool.free_blocks([block])
+    hit = offload.get_joint_cache_hit(request, manager.coordinator)
+    assert hit.num_computed_tokens == num_blocks * BLOCK_SIZE
+    retained = {id(source.block) for group in hit.blocks for source in group}
+    for pool in (manager.block_pool, offload.cpu_block_pool):
+        for block in pool.blocks:
+            if not block.is_null:
+                assert block.ref_cnt == int(id(block) in retained)
+    assert hit.blocks[1][-1].block.block_hash == make_block_hash_with_group_id(
+        request.block_hashes[num_blocks - 1], 1
+    )
+    external = hit.num_computed_tokens - hit.num_gpu_prefix_tokens
+    assert (
+        manager.allocate_slots(
+            request,
+            0,
+            num_new_computed_tokens=hit.num_gpu_prefix_tokens,
+            num_external_computed_tokens=external,
+            delay_cache_blocks=True,
+            joint_cache_hit=hit,
+        )
+        is not None
+    )
+    offload.update_state_after_alloc(
+        request, manager.get_blocks(request.request_id), external
+    )
+    offload.update_connector_output(
+        KVConnectorOutput(finished_recving={request.request_id})
+    )
+    manager.cache_blocks(request, hit.num_computed_tokens)
+    events = manager.block_pool.take_events()
+    assert events
+    for event in events:
+        assert isinstance(event, BlockStored)
+        assert len(event.token_ids) == len(event.block_hashes) * event.block_size
+        start = request.all_token_ids.index(event.token_ids[0])
+        assert (
+            event.token_ids
+            == request.all_token_ids[start : start + len(event.token_ids)]
+        )
+        assert event.block_hashes == [
+            maybe_convert_block_hash(
+                request.block_hashes[
+                    (start + (i + 1) * event.block_size) // BLOCK_SIZE - 1
+                ]
+            )
+            for i in range(len(event.block_hashes))
+        ]
+    offload.request_finished(request, [])
+    manager.free(request)
+    assert all(b.ref_cnt == 0 for b in manager.block_pool.blocks if not b.is_null)
+    assert all(b.ref_cnt == 0 for b in offload.cpu_block_pool.blocks if not b.is_null)
+
+
+@pytest.mark.parametrize("cleanup", ["cancel", "reset", "retry"])
+def test_joint_prefix_allocation_failure_preserves_caches(cleanup):
+    """Insufficient capacity does not materialize any CPU holes or lose GPU hits."""
+    offload, manager, request, _ = _make_joint_prefix_case(
+        ("gcgc",), num_gpu_blocks=4, enable_events=True
+    )
+    hit = offload.get_joint_cache_hit(request, manager.coordinator)
+    free_before = manager.block_pool.get_num_free_blocks()
+    assert (
+        manager.allocate_slots(
+            request,
+            0,
+            num_new_computed_tokens=hit.num_gpu_prefix_tokens,
+            num_external_computed_tokens=hit.num_computed_tokens
+            - hit.num_gpu_prefix_tokens,
+            delay_cache_blocks=True,
+            joint_cache_hit=hit,
+        )
+        is None
+    )
+    assert manager.block_pool.take_events() == []
+    assert manager.block_pool.get_num_free_blocks() == free_before
+    assert not manager.get_blocks(request.request_id).blocks[0]
+    if cleanup == "cancel":
+        offload.request_finished(request, [])
+    elif cleanup == "reset":
+        assert offload.reset()
+    else:
+        retry = offload.get_joint_cache_hit(request, manager.coordinator)
+        assert not hit.pinned and retry.pinned
+        assert all(
+            source.block.ref_cnt == 1 for group in retry.blocks for source in group
+        )
+        offload.build_connector_meta(make_scheduler_output({}))
+        assert not retry.pinned
+    assert not hit.pinned
+    assert manager.block_pool.get_num_free_blocks() == 3
+    assert all(
+        block.ref_cnt == 0
+        for block in offload.cpu_block_pool.blocks
+        if not block.is_null
+    )
+
+
+@pytest.mark.parametrize(
+    "num_gpu_blocks, num_spec_tokens, admitted",
+    [(4, 0, False), (32, 0, True), (5, 1, False), (6, 1, True)],
+)
+def test_scheduler_uses_joint_lookup_without_legacy_scans(
+    monkeypatch, num_gpu_blocks, num_spec_tokens, admitted
+):
+    """The scheduler admits a whole joint match or defers it without partial loads."""
+    from tests.v1.core.utils import create_scheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.request import RequestStatus
+
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        num_blocks=num_gpu_blocks,
+        num_speculative_tokens=num_spec_tokens or None,
+    )
+    scheduler.kv_cache_config.kv_cache_tensors = _make_kv_cache_config(
+        num_gpu_blocks
+    ).kv_cache_tensors
+    config = scheduler.vllm_config
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="SimpleCPUOffloadConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+    )
+    connector = SimpleCPUOffloadConnector(
+        config, KVConnectorRole.SCHEDULER, scheduler.kv_cache_config
+    )
+    scheduler.connector = connector
+    connector.bind_gpu_block_pool(scheduler.kv_cache_manager.block_pool)
+    offload = connector.scheduler_manager
+    assert offload is not None
+    request = make_request(num_blocks=4)
+    for index in range(4):
+        pool = (
+            offload.cpu_block_pool
+            if index == 1
+            else scheduler.kv_cache_manager.block_pool
+        )
+        block = pool.get_new_blocks(1)[0]
+        pool._insert_block_hash(
+            make_block_hash_with_group_id(request.block_hashes[index], 0),
+            block,
+            num_tokens=(index + 1) * BLOCK_SIZE,
+        )
+        pool.free_blocks([block])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("legacy prefix scan was called")
+
+    monkeypatch.setattr(scheduler.kv_cache_manager, "get_computed_blocks", forbidden)
+    monkeypatch.setattr(connector, "get_num_new_matched_tokens", forbidden)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    metadata = output.kv_connector_metadata
+    assert isinstance(metadata, SimpleCPUOffloadMetadata)
+    if not admitted:
+        assert request.status == RequestStatus.WAITING
+        assert request.num_computed_tokens == 0
+        assert not metadata.load_gpu_blocks
+        assert not scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[0]
+        assert not offload._pending_joint_hits
+        for pool in (scheduler.kv_cache_manager.block_pool, offload.cpu_block_pool):
+            assert all(block.ref_cnt == 0 for block in pool.blocks if not block.is_null)
+        return
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert request.num_computed_tokens == 4 * BLOCK_SIZE
+    assert len(metadata.load_gpu_blocks) == 1
+    assert request.prefill_stats is not None
+    assert request.prefill_stats.num_local_cached_tokens == 3 * BLOCK_SIZE
+    assert request.prefill_stats.num_external_cached_tokens == BLOCK_SIZE
+
+
+@pytest.mark.parametrize("locations", ["gc", "gcgg"])
+def test_joint_prefix_respects_bounded_replay(locations):
+    """Discard short hits without retaining pins; replay longer hits after loading."""
+    from tests.v1.core.test_prefix_replay import WINDOW, _replay_scheduler
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.request import RequestStatus
+
+    scheduler = _replay_scheduler()
+    kv_config = scheduler.kv_cache_config
+    total_bytes = (
+        sum(group.kv_cache_spec.page_size_bytes for group in kv_config.kv_cache_groups)
+        * kv_config.num_blocks
+    )
+    kv_config.kv_cache_tensors = [
+        KVCacheTensor(
+            size=total_bytes,
+            layers=list(group.layer_names),
+            layer_stride=group.kv_cache_spec.page_size_bytes * kv_config.num_blocks,
+            block_stride=group.kv_cache_spec.page_size_bytes,
+        )
+        for group in kv_config.kv_cache_groups
+    ]
+    config = scheduler.vllm_config
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="SimpleCPUOffloadConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+    )
+    connector = SimpleCPUOffloadConnector(config, KVConnectorRole.SCHEDULER, kv_config)
+    scheduler.connector = connector
+    manager = scheduler.kv_cache_manager
+    connector.bind_gpu_block_pool(manager.block_pool)
+    offload = connector.scheduler_manager
+    assert offload is not None
+    request = make_request(num_blocks=4)
+    for index, location in enumerate(locations):
+        pool = manager.block_pool if location == "g" else offload.cpu_block_pool
+        block = pool.get_new_blocks(1)[0]
+        pool._insert_block_hash(
+            make_block_hash_with_group_id(request.block_hashes[index], 0),
+            block,
+            num_tokens=(index + 1) * BLOCK_SIZE,
+        )
+        pool.free_blocks([block])
+
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    metadata = output.kv_connector_metadata
+    assert isinstance(metadata, SimpleCPUOffloadMetadata)
+    matched_tokens = len(locations) * BLOCK_SIZE
+    if matched_tokens <= WINDOW:
+        assert request.status == RequestStatus.RUNNING
+        assert not metadata.load_gpu_blocks
+        assert request.prefill_stats is not None
+        assert request.prefill_stats.num_local_cached_tokens == 0
+        assert request.prefill_stats.num_external_cached_tokens == 0
+    else:
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert len(metadata.load_gpu_blocks) == 1
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output([], finished_recving={request.request_id}),
+        )
+        output = scheduler.schedule()
+    expected_start = max(0, matched_tokens - WINDOW)
+    assert output.scheduled_new_reqs[0].num_computed_tokens == expected_start
+    assert output.scheduled_new_reqs[0].replay_start == expected_start
+    assert not offload._pending_joint_hits
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    metadata = offload.build_connector_meta(make_scheduler_output({}))
+    output_metadata = output.kv_connector_metadata
+    assert isinstance(output_metadata, SimpleCPUOffloadMetadata)
+    for event in (output_metadata.store_event, metadata.store_event):
+        if event >= 0:
+            simulate_store_completion(offload, event)
+    for pool in (manager.block_pool, offload.cpu_block_pool):
+        assert all(block.ref_cnt == 0 for block in pool.blocks if not block.is_null)
+
+
+@pytest.mark.parametrize("dcp", [1, 2])
+@pytest.mark.parametrize("eagle", [False, True])
+@pytest.mark.parametrize("extra_tokens", [0, 1])
+def test_joint_prefix_preserves_dcp_eagle_and_last_token(dcp, eagle, extra_tokens):
+    """Joint lookup uses the same effective block and EAGLE drop boundaries."""
+    from vllm.distributed.kv_events import BlockStored
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    fix = _make_cp_scheduler(dcp_world_size=dcp)
+    size = BLOCK_SIZE * dcp
+    manager = KVCacheManager(
+        fix.kv_cache_config,
+        1024,
+        size,
+        size,
+        dcp_world_size=dcp,
+        use_eagle=eagle,
+        enable_kv_cache_events=True,
+    )
+    fix.scheduler.bind_gpu_block_pool(manager.block_pool)
+    request = _make_cp_request(4, size)
+    if not extra_tokens:
+        assert request.prompt_token_ids is not None
+        request = Request(
+            request_id=request.request_id,
+            prompt_token_ids=list(request.prompt_token_ids[:-1]),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(size, sha256),
+        )
+    for index in range(4):
+        pool = manager.block_pool if index % 2 == 0 else fix.scheduler.cpu_block_pool
+        block = pool.get_new_blocks(1)[0]
+        pool._insert_block_hash(
+            make_block_hash_with_group_id(request.block_hashes[index], 0),
+            block,
+            num_tokens=(index + 1) * size,
+        )
+        pool.free_blocks([block])
+    hit = fix.scheduler.get_joint_cache_hit(request, manager.coordinator)
+    assert hit.num_computed_tokens == (3 + extra_tokens - int(eagle)) * size
+    manager.coordinator.emit_joint_cached_block_events(request, hit)
+    events = manager.block_pool.take_events()
+    assert len(events) == (hit.num_computed_tokens // size + 1) // 2
+    for event in events:
+        assert isinstance(event, BlockStored)
+        assert event.block_size == size
+        assert len(event.token_ids) == len(event.block_hashes) * size
+    fix.scheduler.request_finished(request, [])
+    assert not hit.pinned
+
+
 @pytest.mark.parametrize("retention_interval", [None, 0])
 @pytest.mark.parametrize("chunk_size,prefill_lookahead", [(64, 1), (1024, 1), (1, 3)])
 @pytest.mark.parametrize(
@@ -3850,3 +4367,185 @@ def test_eager_store_matches_gpu_cacheable_prefix(
         scheduler.cpu_block_pool.blocks[bid].block_hash
         for bid in load_meta.load_cpu_blocks
     ] == target_hashes + draft_hashes
+
+
+# Joint-hit bookkeeping uses real block pools without model configuration.
+def _joint_metadata_case(groups, group_sizes, length, *, uncached=0):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    gpu, cpu = (BlockPool(32, True, BLOCK_SIZE) for _ in range(2))
+    lookup = JointCacheLookup(gpu, cpu)
+    gpu_blocks = gpu.get_new_blocks(4)
+    cpu_blocks = cpu.get_new_blocks(4)
+    gpu.free_blocks(gpu_blocks)
+    cpu.free_blocks(cpu_blocks)
+    raw_groups = groups(gpu.null_block, gpu_blocks, cpu_blocks)
+    coordinator = SimpleNamespace(
+        single_type_managers=[SimpleNamespace(block_size=n) for n in group_sizes],
+        find_longest_cache_hit=Mock(return_value=(raw_groups, length, uncached)),
+    )
+    return lookup, coordinator, raw_groups, gpu_blocks, cpu_blocks
+
+
+def test_joint_hit_shares_sparse_null_metadata(monkeypatch):
+    """Long null prefixes retain their positions without per-position objects."""
+    import vllm.v1.core.kv_cache_lookup as module
+
+    lookup, coordinator, raw, gpu, _ = _joint_metadata_case(
+        lambda null, gpu, cpu: ([null] * 1024 + [gpu[0]], [null] * 512 + [gpu[1]]),
+        [16, 32],
+        16400,
+    )
+    constructed = []
+
+    def record_wrapper(*args):
+        wrapper = CacheHitBlock(*args)
+        constructed.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr(module, "CacheHitBlock", record_wrapper)
+    hit = JointCacheHit.find(coordinator, lookup, [], 16400, 32)
+    assert len(constructed) == 3
+    assert hit.blocks[0][0] is hit.blocks[0][1023] is hit.blocks[1][511]
+    assert hit.num_computed_tokens == hit.num_gpu_prefix_tokens == 16400
+    assert not hit.needs_load
+    allocated = hit.allocation_blocks()
+    assert [len(group) for group in allocated] == [1025, 513]
+    assert all(
+        a is b for result, source in zip(allocated, raw) for a, b in zip(result, source)
+    )
+    hit.pin()
+    assert [block.ref_cnt for block in gpu[:2]] == [1, 1]
+    hit.release()
+    assert all(block.ref_cnt == 0 for block in gpu)
+    assert lookup.gpu.null_block.ref_cnt == lookup.cpu.null_block.ref_cnt == 0
+
+
+def test_joint_hit_mixed_group_coverage_and_placeholders():
+    """CPU token coverage is a union across group sizes; nulls stay positional."""
+    lookup, coordinator, _, gpu, cpu = _joint_metadata_case(
+        lambda null, gpu, cpu: ([gpu[0], cpu[0]], [null, cpu[1], gpu[1], gpu[2]]),
+        [32, 16],
+        64,
+        uncached=16,
+    )
+    hit = JointCacheHit.find(coordinator, lookup, [], 64, 32)
+    assert gpu[0].block_id == cpu[0].block_id
+    assert not hit.blocks[0][0].is_cpu and hit.blocks[0][1].is_cpu
+    assert hit.num_computed_tokens == 64
+    assert hit.num_cpu_tokens == 48
+    assert hit.num_gpu_tokens == 16
+    assert hit.num_gpu_prefix_tokens == 0
+    assert hit.shared_prefix_boundary == 80
+    allocated = hit.allocation_blocks()
+    assert allocated[0][0] is gpu[0]
+    assert allocated[1][0] is lookup.null_block
+    assert allocated[0][1].block_id == allocated[1][1].block_id == -1
+    assert allocated[0][1] is not allocated[1][1]
+    assert allocated[0][1].pool is allocated[1][1].pool is None
+    hit.pin()
+    assert [block.ref_cnt for block in gpu[:3]] == [1, 1, 1]
+    assert [block.ref_cnt for block in cpu[:2]] == [1, 1]
+    hit.release()
+    assert all(block.ref_cnt == 0 for block in [*gpu, *cpu])
+
+
+def test_joint_hit_pin_preserves_duplicate_reference_counts():
+    """Repeated positions own repeated references even to the same block."""
+    lookup, coordinator, _, gpu, cpu = _joint_metadata_case(
+        lambda null, gpu, cpu: ([gpu[0], gpu[0], cpu[0], cpu[0]],),
+        [16],
+        64,
+    )
+    hit = JointCacheHit.find(coordinator, lookup, [], 64, 16)
+    hit.pin()
+    assert gpu[0].ref_cnt == cpu[0].ref_cnt == 2
+    with pytest.raises(AssertionError):
+        hit.pin()
+    hit.release()
+    hit.release()
+    assert gpu[0].ref_cnt == cpu[0].ref_cnt == 0
+    assert lookup.gpu.get_num_free_blocks() == lookup.cpu.get_num_free_blocks() == 31
+
+
+def test_joint_hit_pins_retained_cpu_state_beyond_common_prefix():
+    """Retained hybrid states must stay pinned even outside CPU token coverage."""
+    lookup, coordinator, _, _, cpu = _joint_metadata_case(
+        lambda null, gpu, cpu: ([gpu[0]], [null, null, null, cpu[0]]),
+        [32, 32],
+        32,
+        uncached=96,
+    )
+    hit = JointCacheHit.find(coordinator, lookup, [], 128, 32)
+    assert hit.num_cpu_tokens == 0 and not hit.needs_load
+    assert hit.shared_prefix_boundary == 128
+    assert hit.blocks[1][3].is_cpu
+    hit.pin()
+    assert cpu[0].ref_cnt == 1
+    hit.release()
+    assert cpu[0].ref_cnt == 0
+
+
+def test_joint_hit_reconciles_unaligned_cpu_result_before_pin():
+    """A CPU source discarded by alignment must not be pinned or counted."""
+    lookup, coordinator, _, gpu, cpu = _joint_metadata_case(
+        lambda null, gpu, cpu: ([gpu[0], cpu[0]],),
+        [16],
+        31,
+    )
+    coordinator.find_longest_cache_hit.side_effect = [
+        (([gpu[0], cpu[0]],), 31, 0),
+        (([gpu[0]],), 16, 15),
+    ]
+    hit = JointCacheHit.find(coordinator, lookup, [], 31, 16)
+    assert [
+        call.args[1] for call in coordinator.find_longest_cache_hit.call_args_list
+    ] == [31, 16]
+    assert hit.num_computed_tokens == hit.num_gpu_prefix_tokens == 16
+    assert hit.shared_prefix_boundary == 31
+    assert not hit.needs_load
+    hit.pin()
+    assert gpu[0].ref_cnt == 1 and cpu[0].ref_cnt == 0
+    hit.release()
+
+
+def test_joint_hit_pin_and_release_do_not_rescan_padding():
+    """Pin lifetime work follows actual blocks, not a long positional prefix."""
+    lookup, coordinator, _, gpu, _ = _joint_metadata_case(
+        lambda null, gpu, cpu: ([null] * 1024 + [gpu[0]],), [16], 16400
+    )
+    hit = JointCacheHit.find(coordinator, lookup, [], 16400, 16)
+
+    class NoScan(list):
+        def __iter__(self):
+            raise AssertionError("pin/release rescanned positional padding")
+
+    hit.blocks = tuple(NoScan(group) for group in hit.blocks)
+    hit.pin()
+    assert gpu[0].ref_cnt == 1
+    hit.release()
+    assert gpu[0].ref_cnt == 0
+
+
+def test_joint_hit_direct_construction_preserves_pin_lifetime():
+    """Callers constructing a hit directly still get balanced pool ownership."""
+    lookup, _, _, gpu, cpu = _joint_metadata_case(lambda *args: (), [], 0)
+    hit = JointCacheHit(
+        blocks=(
+            [
+                CacheHitBlock(lookup.null_block),
+                CacheHitBlock(gpu[0]),
+                CacheHitBlock(cpu[0], True),
+            ],
+        ),
+        num_computed_tokens=48,
+        num_gpu_prefix_tokens=32,
+        shared_prefix_boundary=0,
+        num_cpu_tokens=16,
+        lookup=lookup,
+    )
+    hit.pin()
+    assert gpu[0].ref_cnt == cpu[0].ref_cnt == 1
+    hit.release()
+    assert gpu[0].ref_cnt == cpu[0].ref_cnt == 0

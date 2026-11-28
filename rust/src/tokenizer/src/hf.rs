@@ -19,6 +19,7 @@ use tracing::{info, warn};
 
 use crate::byte_level_decode::decode_byte_level;
 use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
+use crate::prefix_cache::{CutRules, PrefixCache};
 use crate::{Result, Tokenizer};
 
 mod added_tokens;
@@ -153,6 +154,12 @@ pub struct HuggingFaceTokenizer {
     special_token_ids: Arc<[u32]>,
     added_vocab: Box<[(String, u32)]>,
     vocab_size: usize,
+    /// Tokens of long prompts' prefixes, when the tokenizer's cuts can be
+    /// proven exact.
+    prefix_cache: Option<PrefixCache>,
+    /// Whether `add_special_tokens` adds no token, so that the prefix cache
+    /// also serves it.
+    adds_no_special_tokens: bool,
 }
 
 impl HuggingFaceTokenizer {
@@ -184,6 +191,8 @@ impl HuggingFaceTokenizer {
             special_token_ids,
             added_vocab,
             vocab_size,
+            prefix_cache: None,
+            adds_no_special_tokens: false,
         }
     }
 
@@ -228,6 +237,8 @@ impl HuggingFaceTokenizer {
             special_token_ids,
             added_vocab,
             vocab_size,
+            prefix_cache: None,
+            adds_no_special_tokens: false,
         }
     }
 
@@ -235,26 +246,28 @@ impl HuggingFaceTokenizer {
     pub fn new_fastokens(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with fastokens");
         let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
+        let cut_rules = CutRules::from_tokenizer_json(&tokenizer_json);
         let mut t = FastokensTokenizer::from_json(tokenizer_json)
             .map_err(|error| backend!("failed to load tokenizer: {}", error.as_report()))?;
         // fastokens applies `tokenizer.json`'s truncation and padding on encode, but
         // transformers resets both on every call, so the Python frontend never sees them.
         t.set_truncation(None);
         t.set_padding(None);
-        Ok(Self::from_fastokens_backend(t))
+        Self::from_fastokens_backend(t).with_prefix_cache(cut_rules)
     }
 
     /// Load from `tokenizer.json` with Hugging Face `tokenizers`.
     pub fn new_hf(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with huggingface tokenizers");
         let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
+        let cut_rules = CutRules::from_tokenizer_json(&tokenizer_json);
         let mut t = serde_json::from_value::<HfTokenizer>(tokenizer_json)
             .map_err(|error| backend!("failed to load tokenizer: {}", error.as_report()))?;
         // Like `new_fastokens`: the Python frontend never applies `tokenizer.json`'s
         // truncation and padding.
         t.with_truncation(None).expect("clearing truncation cannot fail");
         t.with_padding(None);
-        Ok(Self::from_hf_backend(t))
+        Self::from_hf_backend(t).with_prefix_cache(cut_rules)
     }
 
     /// Load from `tokenizer.json` via fastokens or HuggingFace tokenizers.
@@ -273,8 +286,33 @@ impl HuggingFaceTokenizer {
     }
 }
 
-impl Tokenizer for HuggingFaceTokenizer {
-    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+impl HuggingFaceTokenizer {
+    /// Cache the tokens of long prompts' prefixes at the cuts `cut_rules`
+    /// allow, if any.
+    fn with_prefix_cache(mut self, cut_rules: Option<CutRules>) -> Result<Self> {
+        let Some(cut_rules) = cut_rules else {
+            info!("tokenizer allows no exact prompt cuts; prefix tokenization cache disabled");
+            return Ok(self);
+        };
+        // Post-processors add fixed tokens around the text, so one text tells
+        // whether any are added.
+        let probe = "a\n";
+        self.adds_no_special_tokens =
+            self.encode_uncached(probe, true)? == self.encode_uncached(probe, false)?;
+        self.prefix_cache = Some(PrefixCache::new(cut_rules));
+        Ok(self)
+    }
+
+    /// The prefix cache, when it serves this `add_special_tokens`: pieces are
+    /// tokenized on their own, so no token may be added around them.
+    pub(crate) fn prefix_cache(&self, add_special_tokens: bool) -> Option<&PrefixCache> {
+        self.prefix_cache
+            .as_ref()
+            .filter(|_| !add_special_tokens || self.adds_no_special_tokens)
+    }
+
+    /// Encode with the backend, without the prefix cache.
+    pub(crate) fn encode_uncached(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
         match &self.backend {
             Backend::Hf(t) => {
                 let encoding = t
@@ -285,6 +323,28 @@ impl Tokenizer for HuggingFaceTokenizer {
             Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => t
                 .encode_with_special_tokens(text, add_special_tokens)
                 .map_err(|error| backend!("encoding failed: {}", error.as_report())),
+        }
+    }
+}
+
+impl Tokenizer for HuggingFaceTokenizer {
+    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        match self.prefix_cache(add_special_tokens) {
+            Some(cache) => cache.encode(text, |piece| {
+                self.encode_uncached(piece, add_special_tokens)
+            }),
+            None => self.encode_uncached(text, add_special_tokens),
+        }
+    }
+
+    fn encode_batch(&self, texts: &[&str], add_special_tokens: bool) -> Result<Vec<Vec<u32>>> {
+        match self.prefix_cache(add_special_tokens) {
+            Some(cache) => cache.encode_batch(texts, |piece| {
+                self.encode_uncached(piece, add_special_tokens)
+            }),
+            None => (texts.iter())
+                .map(|text| self.encode_uncached(text, add_special_tokens))
+                .collect(),
         }
     }
 

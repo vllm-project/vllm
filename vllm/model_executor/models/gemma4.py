@@ -23,6 +23,7 @@ from dataclasses import replace
 from itertools import islice
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
@@ -45,6 +46,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -297,7 +299,7 @@ class Gemma4MLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
         return x
 
@@ -752,11 +754,11 @@ class Gemma4DecoderLayer(nn.Module):
         )
 
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = hidden_states + residual
-        residual = hidden_states
 
-        # MLP runs unconditionally (same inputs for MoE and non-MoE)
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        # MLP runs unconditionally (same inputs for MoE and non-MoE).
+        hidden_states, residual = self.pre_feedforward_layernorm(
+            hidden_states, residual
+        )
         hidden_states = self.mlp(hidden_states)
 
         if self.enable_moe_block:
@@ -1522,6 +1524,23 @@ class Gemma4ForCausalLM(
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def compute_allowed_argmax(
+        self,
+        hidden_states: torch.Tensor,
+        row_ids: torch.Tensor,
+        row_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = F.linear(
+            hidden_states, self.lm_head.weight.index_select(0, row_ids)
+        )
+        soft_cap = self.logits_processor.soft_cap
+        if soft_cap is not None:
+            logits = logits / soft_cap
+            logits = torch.tanh(logits)
+            logits = logits * soft_cap
+        logits.masked_fill_(~row_mask, -torch.inf)
+        return row_ids[logits.argmax(dim=-1)], logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

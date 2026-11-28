@@ -84,6 +84,13 @@ pub struct SamplingParams {
     /// Maximum number of tokens to generate. `None` means no explicit user
     /// override.
     pub max_tokens: Option<u32>,
+    /// Prepare the prompt's KV cache without generating output tokens.
+    ///
+    /// Requires `max_tokens == 1`, which engine-core keeps as a capacity
+    /// sentinel, and no output-side sampling features. Mirrors Python's
+    /// `SamplingParams.prefill_only`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prefill_only: bool,
     /// Minimum number of tokens to generate before EOS or stop-token handling.
     pub min_tokens: Option<u32>,
     /// Maximum number of reasoning ("thinking") tokens to emit before the
@@ -174,6 +181,7 @@ impl Default for SamplingParams {
             top_k: None,
             seed: None,
             max_tokens: None,
+            prefill_only: false,
             min_tokens: None,
             thinking_token_budget: None,
             logprobs: None,
@@ -197,6 +205,20 @@ impl Default for SamplingParams {
             routed_experts_prompt_start: None,
             vllm_xargs: None,
             stream_interval: None,
+        }
+    }
+}
+
+impl SamplingParams {
+    /// Sampling params of a request that only caches its prompt, like the
+    /// Python frontend's zero-token chat completion: nothing is sampled, so no
+    /// sampling value of the caller applies.
+    pub fn prefill_only() -> Self {
+        Self {
+            max_tokens: Some(1),
+            prefill_only: true,
+            watermarking: Some(false),
+            ..Default::default()
         }
     }
 }

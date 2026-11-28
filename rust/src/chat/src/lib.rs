@@ -70,7 +70,7 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_llm::Llm;
-use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
+use vllm_text::{Prompt, TextLlm, TextOutputStream, TextRequest, TextRequestProcessor};
 
 /// Chat request preparation shared by inference and render-only frontends.
 pub struct ChatRequestProcessor {
@@ -273,11 +273,17 @@ impl ChatRequestProcessor {
     }
 
     /// Prepare one chat request for tokenization without constructing an output processor.
-    pub async fn prepare_for_tokenization(&self, mut request: ChatRequest) -> Result<TextRequest> {
+    pub async fn prepare_for_tokenization(&self, request: ChatRequest) -> Result<TextRequest> {
+        let (text_request, _) = self.render(request).await?;
+        Ok(text_request)
+    }
+
+    /// Render one chat request into a text request without output processors,
+    /// also returning the rendered prompt text when the request asked for it.
+    async fn render(&self, mut request: ChatRequest) -> Result<(TextRequest, Option<String>)> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
-        let (text_request, _) = self.prepare_text_request(request).await?;
-        Ok(text_request)
+        self.prepare_text_request(request).await
     }
 
     /// Prepare one chat request without submitting it to an engine.
@@ -509,6 +515,23 @@ impl ChatLlm {
                 )
             })
             .collect()
+    }
+
+    /// Render one chat request and submit it to cache its prompt without
+    /// generating, also returning the rendered prompt text when the request
+    /// asked for it.
+    ///
+    /// The request carries [`SamplingParams::prefill_only`]. Nothing is
+    /// generated, so no output processor parses the output or constrains it
+    /// with a grammar.
+    pub async fn prefill(
+        &self,
+        request: ChatRequest,
+    ) -> Result<(impl TextOutputStream + use<>, Option<String>)> {
+        let (text_request, prompt_text) = self.processor.render(request).await?;
+        let prepared = self.text.request_processor().prepare(text_request)?;
+        let stream = self.text.generate_prepared(prepared).await?;
+        Ok((stream, prompt_text))
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.

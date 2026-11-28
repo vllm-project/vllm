@@ -656,6 +656,15 @@ def _warmup_kernels(
             else SamplingParams.for_sampler_warmup()
         )
         pooling_params = None
+    req_sampling_params = [sampling_params] * num_reqs
+    if not greedy and sampling_params is not None and num_reqs > 1:
+        # A greedy request with processed logits (e.g. allowed_token_ids) keeps
+        # the batch off the fused top-k/top-p sampler and samples FP32 logits
+        # without temperature. The last request carries it, so the decode
+        # steps of request 0 alone still warm the fused sampler.
+        req_sampling_params[-1] = SamplingParams(
+            temperature=0, allowed_token_ids=[0, 1]
+        )
 
     # Assign distinct block IDs per request per group. 0 null block, start from 1.
     next_block_id = 1
@@ -675,7 +684,7 @@ def _warmup_kernels(
             Request(
                 req_ids[i],
                 prompt_token_ids,
-                sampling_params,
+                req_sampling_params[i],
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),

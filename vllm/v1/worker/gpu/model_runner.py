@@ -132,6 +132,7 @@ from vllm.v1.worker.gpu.input_batch import (
     InputBuffers,
     combine_sampled_and_draft_tokens,
     expand_idx_mapping,
+    get_num_sampled_and_rejected,
     post_update,
     post_update_num_computed_tokens,
     prepare_pos_seq_lens,
@@ -154,6 +155,11 @@ from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.prefill_only import (
+    check_prefill_only_support,
+    completion_inputs,
+    scatter_completion_output,
+)
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
     all_to_all_vocab_shards,
@@ -235,6 +241,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_block_zeroer: KVBlockZeroer | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
+        self.allowed_rows_lm_head = envs.MALLOW_ALLOWED_ROWS_LM_HEAD
+        self.allowed_rows_model: nn.Module | None = None
+        self.suppressed_output_ids: frozenset[int] = frozenset()
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
         self.max_num_reqs = self.scheduler_config.max_num_seqs
@@ -417,6 +426,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     vllm_config=self.vllm_config,
                     model_config=self.vllm_config.model_config,
                 )
+            if self.allowed_rows_lm_head:
+                language_model = (
+                    self.model.get_language_model()
+                    if hasattr(self.model, "get_language_model")
+                    else self.model
+                )
+                if (
+                    hasattr(language_model, "compute_allowed_argmax")
+                    and language_model.lm_head.tp_size == 1
+                    and language_model.lm_head.weight.dtype
+                    in (torch.bfloat16, torch.float16)
+                    and language_model.logits_processor.head_dtype is None
+                    and language_model.logits_processor.scale == 1.0
+                    and not self.model_config.enable_trace_replay
+                    and self.lora_config is None
+                    and self.vllm_config.watermark_config is None
+                ):
+                    self.allowed_rows_model = language_model
+                    self.suppressed_output_ids = frozenset(
+                        getattr(self.model, "_suppress_token_ids", None) or ()
+                    )
             if self.lora_config:
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device
@@ -508,6 +538,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "enable_trace_replay": self.model_config.enable_trace_replay,
                 "return_sampling_mask": self.model_config.return_sampling_mask,
                 "custom_logits_processors": custom_logits_processors,
+                "allowed_rows_lm_head": self.allowed_rows_model is not None,
             }
             if self.vllm_config.watermark_config is None:
                 self.sampler = Sampler(**sampler_kwargs)
@@ -1284,6 +1315,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
+            sampling_params = new_req_data.sampling_params
+            prefill_only = bool(
+                sampling_params and getattr(sampling_params, "prefill_only", False)
+            )
+            if prefill_only:
+                check_prefill_only_support(self)
 
             # Streaming input update: request already exists from a prior
             # chunk. Remove old state so it can be cleanly re-added below
@@ -1291,13 +1328,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._remove_request(req_id)
 
             prompt_len = new_req_data.prompt_len
-            sampling_params = new_req_data.sampling_params
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
                 all_token_ids=new_req_data.prefill_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+                prefill_only=prefill_only,
             )
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
@@ -1700,12 +1737,81 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _sample_allowed_rows(
+        self, hidden_states: torch.Tensor, input_batch: InputBatch
+    ) -> SamplerOutput | None:
+        model = self.allowed_rows_model
+        sampler = self.sampler
+        allowed_rows = getattr(sampler, "allowed_rows", None)
+        if (
+            model is None
+            or allowed_rows is None
+            or input_batch.num_draft_tokens
+            or input_batch.num_reqs == 0
+            or input_batch.logits_indices.shape[0] != input_batch.num_reqs
+        ):
+            return None
+        request_rows = []
+        all_allowed: set[int] = set()
+        for slot in input_batch.idx_mapping_np:
+            if slot < 0:
+                return None
+            allowed = allowed_rows[slot]
+            if not allowed:
+                return None
+            all_allowed.update(allowed)
+            if len(all_allowed) > 256:
+                return None
+            rows = set(allowed) - self.suppressed_output_ids
+            if not rows:
+                return None
+            request_rows.append(rows)
+        union = sorted(all_allowed - self.suppressed_output_ids)
+
+        row_ids = async_tensor_h2d(union, dtype=torch.int64, device=self.device)
+        row_mask = async_tensor_h2d(
+            np.array(
+                [[token in rows for token in union] for rows in request_rows],
+                dtype=np.bool_,
+            ),
+            device=self.device,
+        )
+        sampled, _ = model.compute_allowed_argmax(
+            hidden_states[input_batch.logits_indices], row_ids, row_mask
+        )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled.view(-1, 1),
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
+
     def sample(
         self,
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        if (
+            getattr(self, "allowed_rows_model", None) is not None
+            and grammar_output is None
+            and self.batch_sharder is None
+        ):
+            allowed_output = self._sample_allowed_rows(hidden_states, input_batch)
+            if allowed_output is not None:
+                return (
+                    allowed_output,
+                    allowed_output.num_sampled,
+                    allowed_output.num_rejected,
+                )
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
@@ -2264,9 +2370,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
+        sampling_batch, sampling_hidden_states, completion_rows = completion_inputs(
+            input_batch, hidden_states, self.req_states.prefill_only
         )
+        sampled_output = None
+        if sampling_batch is not None:
+            sampled_output, _, _ = self.sample(
+                sampling_hidden_states, sampling_batch, grammar_output
+            )
+        sampler_output = scatter_completion_output(
+            sampled_output,
+            completion_rows,
+            input_batch.num_reqs,
+            hidden_states.device,
+            sampling_batch.cu_num_logits_np if sampling_batch is not None else None,
+        )
+        num_sampled, num_rejected = (
+            sampler_output.num_sampled,
+            sampler_output.num_rejected,
+        )
+        assert num_sampled is not None and num_rejected is not None
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2278,22 +2401,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         assert self.prompt_logprobs_worker is not None
-        prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
-            self.model.compute_logits,
-            hidden_states,
-            input_batch,
-            self.req_states.all_token_ids.gpu,
-            self.req_states.num_computed_tokens.gpu,
-            self.req_states.prompt_len.np,
-        )
-        prompt_token_id_logprobs_dict = (
-            self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
+        prompt_logprobs_dict = {}
+        prompt_token_id_logprobs_dict = {}
+        if sampling_batch is not None:
+            prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
                 self.model.compute_logits,
-                hidden_states,
-                input_batch,
+                sampling_hidden_states,
+                sampling_batch,
+                self.req_states.all_token_ids.gpu,
+                self.req_states.num_computed_tokens.gpu,
                 self.req_states.prompt_len.np,
             )
-        )
+            prompt_token_id_logprobs_dict = (
+                self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
+                    self.model.compute_logits,
+                    sampling_hidden_states,
+                    sampling_batch,
+                    self.req_states.prompt_len.np,
+                )
+            )
 
         # Prepare the model runner output.
         model_runner_output = ModelRunnerOutput(

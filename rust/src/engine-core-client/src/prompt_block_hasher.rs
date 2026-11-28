@@ -15,10 +15,19 @@
 //! - `sha256` and `sha256_cbor`:
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/utils/hashing.py>
 
+use std::hash::Hasher as _;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHasher};
 use sha2::{Digest, Sha256};
 
 use crate::protocol::handshake::PrefixHashConfig;
 use crate::protocol::request::{BlockHash, EngineCoreRequest};
+
+/// Bytes of token IDs and hashes of recent prompts kept for reuse before the
+/// least recently used are evicted.
+const RECENT_PROMPTS_CAPACITY_BYTES: usize = 128 * 1024 * 1024;
 
 /// Python's C pickler starts a new frame once one reaches 64 KiB, which this
 /// encoder doesn't reproduce, so longer keys are left to the engine.
@@ -71,12 +80,124 @@ impl<'a> RequestExtraKeys<'a> {
 }
 
 /// Computes the hashes of a prompt's full blocks the way the engine would.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A block's hash chains its parent's hash with its tokens and extra keys, so
+/// a prompt that shares its first blocks with a recently hashed prompt, such
+/// as the next request of a chat or another prompt of a batch, reuses their
+/// hashes and only hashes the rest.
+#[derive(Debug)]
 pub(crate) struct PromptBlockHasher {
     encoding: KeyEncoding,
     block_size: usize,
     none_hash: Vec<u8>,
     num_lookahead_tokens: usize,
+    recent: Mutex<RecentPrompts>,
+}
+
+/// The request-level inputs of a prompt's extra keys, owned.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OwnedExtraKeys {
+    lora: Option<(String, String)>,
+    cache_salt: Option<String>,
+}
+
+/// One recently hashed prompt.
+#[derive(Debug)]
+struct RecentPrompt {
+    extra_keys: OwnedExtraKeys,
+    token_ids: Arc<[u32]>,
+    hashes: Arc<[BlockHash]>,
+    /// Each block's fingerprint, as indexed.
+    fingerprints: Box<[u64]>,
+    last_used: u64,
+}
+
+impl RecentPrompt {
+    fn size(&self) -> usize {
+        self.token_ids.len() * size_of::<u32>()
+            + self.hashes.len() * (size_of::<BlockHash>() + 32)
+            + self.fingerprints.len() * (2 * size_of::<u64>() + size_of::<(u64, u32)>())
+    }
+}
+
+/// Recently hashed prompts, indexed by the fingerprints of their blocks: a
+/// cheap hash of the extra keys and every token up to the block's end,
+/// lookahead included. A fingerprint only finds candidates; the tokens and
+/// extra keys are compared before any hash is reused.
+#[derive(Debug, Default)]
+struct RecentPrompts {
+    prompts: FxHashMap<u64, RecentPrompt>,
+    /// `(prompt id, block index)` of the newest prompt with each fingerprint.
+    blocks: FxHashMap<u64, (u64, u32)>,
+    next_id: u64,
+    clock: u64,
+    size: usize,
+}
+
+impl RecentPrompts {
+    /// The hashes of the longest run of first blocks that a recent prompt
+    /// shares with `token_ids`, which ends `lookahead` tokens after its last
+    /// block.
+    fn shared_hashes(
+        &mut self,
+        extra_keys: &OwnedExtraKeys,
+        token_ids: &[u32],
+        fingerprints: &[u64],
+        block_size: usize,
+        lookahead: usize,
+    ) -> Option<(Arc<[BlockHash]>, usize)> {
+        let (id, num_blocks) =
+            (fingerprints.iter().enumerate().rev()).find_map(|(index, fingerprint)| {
+                let &(id, block) = self.blocks.get(fingerprint)?;
+                let prompt = &self.prompts[&id];
+                let end = (index + 1) * block_size + lookahead;
+                let shared = block as usize == index
+                    && prompt.extra_keys == *extra_keys
+                    && prompt.token_ids.get(..end) == Some(&token_ids[..end]);
+                shared.then_some((id, index + 1))
+            })?;
+        self.clock += 1;
+        let prompt = self.prompts.get_mut(&id).expect("indexed prompt");
+        prompt.last_used = self.clock;
+        Some((prompt.hashes.clone(), num_blocks))
+    }
+
+    fn insert(&mut self, mut prompt: RecentPrompt, capacity: usize) {
+        let size = prompt.size();
+        if size > capacity {
+            return;
+        }
+        self.clock += 1;
+        prompt.last_used = self.clock;
+        let id = self.next_id;
+        self.next_id += 1;
+        for (block, &fingerprint) in prompt.fingerprints.iter().enumerate() {
+            self.blocks.insert(fingerprint, (id, block as u32));
+        }
+        self.size += size;
+        self.prompts.insert(id, prompt);
+        if self.size > capacity {
+            self.evict_to(capacity / 4 * 3);
+        }
+    }
+
+    fn evict_to(&mut self, size: usize) {
+        let mut by_age: Vec<_> =
+            self.prompts.iter().map(|(&id, prompt)| (prompt.last_used, id)).collect();
+        by_age.sort_unstable();
+        for (_, id) in by_age {
+            if self.size <= size {
+                break;
+            }
+            let prompt = self.prompts.remove(&id).expect("listed prompt");
+            self.size -= prompt.size();
+            for fingerprint in prompt.fingerprints {
+                if self.blocks.get(&fingerprint).is_some_and(|&(owner, _)| owner == id) {
+                    self.blocks.remove(&fingerprint);
+                }
+            }
+        }
+    }
 }
 
 impl PromptBlockHasher {
@@ -95,11 +216,12 @@ impl PromptBlockHasher {
         let none_hash = config.none_hash.0.clone();
         // Both encodings below write the parent hash with a 1-byte length.
         let supported = block_size > 0 && none_hash.len() < 256;
-        supported.then_some(Self {
+        supported.then(|| Self {
             encoding,
             block_size,
             none_hash,
             num_lookahead_tokens,
+            recent: Mutex::default(),
         })
     }
 
@@ -135,7 +257,79 @@ impl PromptBlockHasher {
             cache_salt,
         };
         let token_ids = request.prompt_token_ids.as_ref()?.to_u32_vec()?;
-        self.hash_prompt(&token_ids, &keys)
+        let extra_keys = OwnedExtraKeys {
+            lora: lora.map(|lora| (lora.lora_name.clone(), lora.lora_path.clone())),
+            cache_salt: cache_salt.map(str::to_owned),
+        };
+        self.hash_prompt_reusing_recent(token_ids, &keys, extra_keys)
+    }
+
+    /// Hash the prompt's blocks like [`Self::hash_prompt`], reusing the hashes
+    /// of the first blocks it shares with a recently hashed prompt, and keep
+    /// its hashes for the next prompts.
+    fn hash_prompt_reusing_recent(
+        &self,
+        token_ids: Vec<u32>,
+        keys: &RequestExtraKeys<'_>,
+        extra_keys: OwnedExtraKeys,
+    ) -> Option<Vec<BlockHash>> {
+        let lookahead = self.num_lookahead_tokens;
+        let num_blocks = token_ids.len().saturating_sub(lookahead) / self.block_size;
+        if num_blocks == 0 {
+            return Some(Vec::new());
+        }
+        let fingerprints = self.fingerprints(&token_ids, &extra_keys, num_blocks);
+        let shared = self.recent.lock().shared_hashes(
+            &extra_keys,
+            &token_ids,
+            &fingerprints,
+            self.block_size,
+            lookahead,
+        );
+        let hashes = match shared {
+            // A recent prompt holds every block already.
+            Some((shared, num_shared)) if num_shared == num_blocks => {
+                return Some(shared[..num_shared].to_vec());
+            }
+            Some((shared, num_shared)) => {
+                let parent = shared[num_shared - 1].0.clone();
+                let mut hashes = Vec::with_capacity(num_blocks);
+                hashes.extend_from_slice(&shared[..num_shared]);
+                hashes.extend(self.hash_blocks(&token_ids, keys, num_shared, parent)?);
+                hashes
+            }
+            None => self.hash_prompt(&token_ids, keys)?,
+        };
+        let recent = RecentPrompt {
+            extra_keys,
+            token_ids: token_ids.into(),
+            hashes: hashes.as_slice().into(),
+            fingerprints: fingerprints.into(),
+            last_used: 0,
+        };
+        self.recent.lock().insert(recent, RECENT_PROMPTS_CAPACITY_BYTES);
+        Some(hashes)
+    }
+
+    /// Each block's fingerprint: a cheap hash of the extra keys and every
+    /// token up to the block's end, lookahead included.
+    fn fingerprints(
+        &self,
+        token_ids: &[u32],
+        extra_keys: &OwnedExtraKeys,
+        num_blocks: usize,
+    ) -> Vec<u64> {
+        let mut hasher = FxHasher::default();
+        std::hash::Hash::hash(extra_keys, &mut hasher);
+        let mut hashed = 0;
+        (0..num_blocks)
+            .map(|index| {
+                let end = (index + 1) * self.block_size + self.num_lookahead_tokens;
+                hasher.write(bytemuck::cast_slice(&token_ids[hashed..end]));
+                hashed = end;
+                hasher.finish()
+            })
+            .collect()
     }
 
     /// Hash each full block of `token_ids` whose lookahead tokens are also in
@@ -146,11 +340,22 @@ impl PromptBlockHasher {
         token_ids: &[u32],
         keys: &RequestExtraKeys<'_>,
     ) -> Option<Vec<BlockHash>> {
+        self.hash_blocks(token_ids, keys, 0, self.none_hash.clone())
+    }
+
+    /// Hash the full blocks of `token_ids` from block `first`, chained from
+    /// `parent`, the hash of the block before it.
+    fn hash_blocks(
+        &self,
+        token_ids: &[u32],
+        keys: &RequestExtraKeys<'_>,
+        first: usize,
+        mut parent: Vec<u8>,
+    ) -> Option<Vec<BlockHash>> {
         let lookahead = self.num_lookahead_tokens;
         let num_blocks = token_ids.len().saturating_sub(lookahead) / self.block_size;
         let mut key = Vec::new();
-        let mut parent = self.none_hash.clone();
-        (0..num_blocks)
+        (first..num_blocks)
             .map(|index| {
                 let start = index * self.block_size;
                 let end = start + self.block_size;
@@ -449,6 +654,50 @@ mod tests {
                 "{} {}",
                 case.hash_algo, case.name
             );
+        }
+    }
+
+    /// Hashes reused from earlier prompts equal those of a fresh hasher, for
+    /// prompts that extend, diverge from, or repeat earlier ones, with
+    /// lookahead tokens, LoRA and cache salts.
+    #[test]
+    fn reused_prompt_block_hashes_equal_fresh_ones() {
+        let base: Vec<u32> = (0..700).map(|i| (i * 7919) % 262_144).collect();
+        let mut prompts: Vec<(Vec<u32>, Option<&str>, Option<&str>)> = Vec::new();
+        for len in [100, 333, 333, 512, 700] {
+            prompts.push((base[..len].to_vec(), None, None));
+        }
+        // Diverging inside a block, on a block boundary, and in the lookahead
+        // tokens after a block.
+        for diverge_at in [250, 256, 257, 258] {
+            let mut prompt = base[..600].to_vec();
+            prompt[diverge_at] += 1;
+            prompts.push((prompt, None, None));
+        }
+        prompts.push((base[..600].to_vec(), Some("salt"), None));
+        prompts.push((base[..600].to_vec(), Some("other-salt"), None));
+        prompts.push((base[..600].to_vec(), None, Some("adapter")));
+        prompts.push((base[..650].to_vec(), Some("salt"), Some("adapter")));
+
+        for (hash_algo, lookahead) in [("sha256", 0), ("sha256", 2), ("sha256_cbor", 1)] {
+            let reusing = hasher(hash_algo, 16, lookahead);
+            for _ in 0..2 {
+                for (prompt, cache_salt, lora) in &prompts {
+                    let request = EngineCoreRequest {
+                        cache_salt: cache_salt.map(str::to_string),
+                        lora_request: lora.map(|name| lora_request(name, "/adapters/a")),
+                        ..request(prompt.clone())
+                    };
+                    let fresh = hasher(hash_algo, 16, lookahead).hash_request(&request);
+                    assert!(fresh.as_ref().is_some_and(|hashes| !hashes.is_empty()));
+                    assert_eq!(
+                        reusing.hash_request(&request),
+                        fresh,
+                        "{hash_algo} {lookahead}"
+                    );
+                }
+            }
+            assert!(reusing.recent.lock().prompts.len() > 1);
         }
     }
 

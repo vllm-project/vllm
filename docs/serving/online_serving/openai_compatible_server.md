@@ -196,6 +196,25 @@ The following extra parameters are supported:
     --8<-- "vllm/entrypoints/openai/chat_completion/protocol.py:chat-completion-extra-params"
     ```
 
+#### Zero-token prefill (Mallow fork)
+
+Send a non-streaming request to `POST /v1/chat/completions` with
+`max_completion_tokens: 0` to warm the prefix cache. The legacy field
+`max_tokens: 0` also works when `max_completion_tokens` is omitted or null. Use
+the same messages, chat-template options, and cache salt as the request that
+will reuse the prefix.
+
+The server returns a chat completion with empty content and
+`usage.completion_tokens: 0` after prefill finishes. This mode requires the
+supported single-rank V2 text-only setup with prefix caching enabled.
+Streaming, multiple choices, beam search, logprobs, echo, and remote cache
+transfer are unsupported. The old `/v1/chat/prefill` route has been removed.
+
+Reply-first scheduling automatically limits cache warm-ups when replies are
+waiting. It applies when chunked prefill is enabled, at least two requests can
+be active, and the native prefill scheduling interval is 1. Other
+configurations use native scheduling.
+
 ### Responses API
 
 Our Responses API is compatible with [OpenAI's Responses API](https://platform.openai.com/docs/api-reference/responses);

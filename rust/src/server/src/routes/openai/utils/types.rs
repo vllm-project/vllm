@@ -712,6 +712,15 @@ impl Usage {
         }
         self.total_tokens = self.prompt_tokens + self.completion_tokens.unwrap_or_default();
     }
+
+    /// Fold in the usage of the next prompt of a batch. Like Python's
+    /// non-streaming completions, prompt and completion tokens add up over the
+    /// prompts, while the prompt-token details are the last prompt's.
+    pub(crate) fn add_prompt(&mut self, other: &Usage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.add_choice(other);
+        self.prompt_tokens_details.clone_from(&other.prompt_tokens_details);
+    }
 }
 
 /// Mirrors the Python vLLM `PromptTokenUsageInfo` class.

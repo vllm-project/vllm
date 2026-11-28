@@ -7,7 +7,7 @@ use thiserror_ext::AsReport as _;
 use vllm_text::{Prompt, SamplingParams, TextDecodeOptions, TextRequest, TextRequestProcessor};
 
 use super::types::CompletionRequest;
-use crate::error::{ApiError, text_submit_error};
+use crate::error::{ApiError, bail_invalid_request, text_submit_error};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::completions::validate;
 use crate::routes::openai::utils::structured_outputs::convert_from_response_format_value;
@@ -57,19 +57,73 @@ pub(super) struct ResponseOptions {
 }
 
 /// Validate and lower one OpenAI completions request into the internal
-/// text-generation format.
+/// text-generation format, one prepared request per prompt, in index order.
+///
+/// Like Python, each prompt of a batch is its own engine request, with the
+/// external request ID `{request_id}-{prompt_index}`.
 ///
 /// `lora_resolution.model_names` must be non-empty; the first entry is used as
 /// the base `model` field in responses when no LoRA adapter is selected.
 pub(super) fn prepare_completion_request(
+    mut request: CompletionRequest,
+    lora_resolution: &LoraModelResolution,
+    ctx: ResolvedRequestContext,
+    processor: &TextRequestProcessor,
+) -> Result<Vec<PreparedRequest>, ApiError> {
+    validate::validate_request_compat(&request, &lora_resolution.model_names)?;
+    let n = resolve_n(request.n)?;
+
+    let prompt = std::mem::take(&mut request.prompt);
+    if !prompt.is_batch() {
+        let prompt = prompt.into_prompts().pop().expect("a single prompt");
+        return Ok(vec![prepare_prompt(
+            request,
+            prompt,
+            None,
+            n,
+            lora_resolution,
+            ctx,
+            processor,
+        )?]);
+    }
+    // TODO: stream batched prompts, merging the final usage of their choices
+    // like Python's `completion_stream_generator`.
+    if request.stream {
+        bail_invalid_request!(
+            param = "prompt",
+            "Streaming completions of several prompts are not supported."
+        );
+    }
+    let prompts = prompt.into_prompts();
+    if prompts.is_empty() {
+        bail_invalid_request!(param = "prompt", "prompt must not be empty.");
+    }
+    (prompts.into_iter().enumerate())
+        .map(|(index, prompt)| {
+            prepare_prompt(
+                request.clone(),
+                prompt,
+                Some(index),
+                n,
+                lora_resolution,
+                ctx.clone(),
+                processor,
+            )
+        })
+        .collect()
+}
+
+/// Lower one prompt of a completions request; `prompt_index` is its index in a
+/// batch of prompts.
+fn prepare_prompt(
     request: CompletionRequest,
+    prompt: Prompt,
+    prompt_index: Option<usize>,
+    n: NonZeroU32,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
     processor: &TextRequestProcessor,
 ) -> Result<PreparedRequest, ApiError> {
-    validate::validate_request_compat(&request, &lora_resolution.model_names)?;
-    let n = resolve_n(request.n)?;
-
     let prompt_truncation = resolve_generation_prompt_truncation(
         request.truncate_prompt_tokens,
         request.truncation_side,
@@ -115,8 +169,11 @@ pub(super) fn prepare_completion_request(
     let echo = request.echo;
     let return_token_ids = request.return_token_ids.unwrap_or(false);
     let mut text_request = TextRequest {
-        request_id: request_id.clone(),
-        prompt: request.prompt,
+        request_id: match prompt_index {
+            Some(index) => format!("{request_id}-{index}"),
+            None => request_id.clone(),
+        },
+        prompt,
         mm_features: None,
         sampling_params: SamplingParams {
             temperature: request.temperature,
@@ -125,6 +182,7 @@ pub(super) fn prepare_completion_request(
             top_k: request.top_k,
             seed: request.seed,
             max_tokens,
+            prefill_only: false,
             min_tokens: request.min_tokens,
             thinking_token_budget: request.thinking_token_budget,
             logprobs,
@@ -240,12 +298,25 @@ mod tests {
     };
     use vllm_tokenizer::test_utils::TestTokenizer;
 
-    use super::prepare_completion_request;
+    use super::{PreparedRequest, prepare_completion_request};
+    use crate::error::ApiError;
     use crate::lora::LoraModelResolution;
     use crate::model_names::ServedModelNames;
-    use crate::routes::openai::completions::types::CompletionRequest;
+    use crate::routes::openai::completions::types::{CompletionPrompt, CompletionRequest};
     use crate::routes::openai::utils::types::Normalizable;
     use crate::utils::{ResolvedRequestContext, resolve_request_context};
+
+    /// Prepare a request with one prompt.
+    fn prepare_single(
+        request: CompletionRequest,
+        lora_resolution: &LoraModelResolution,
+        ctx: ResolvedRequestContext,
+        processor: &TextRequestProcessor,
+    ) -> Result<PreparedRequest, ApiError> {
+        let mut prepared = prepare_completion_request(request, lora_resolution, ctx, processor)?;
+        assert_eq!(prepared.len(), 1);
+        Ok(prepared.remove(0))
+    }
 
     fn request_context(headers: &HeaderMap, request_id: Option<&str>) -> ResolvedRequestContext {
         resolve_request_context(headers, request_id)
@@ -288,7 +359,10 @@ mod tests {
         let request: CompletionRequest =
             serde_json::from_value(base_request_json()).expect("parse request");
 
-        assert_eq!(request.prompt, Prompt::Text("hello".to_string()));
+        assert_eq!(
+            request.prompt,
+            CompletionPrompt::Single(Prompt::Text("hello".to_string()))
+        );
         assert_eq!(request.model.as_deref(), Some("Qwen/Qwen1.5-0.5B-Chat"));
     }
 
@@ -331,7 +405,10 @@ mod tests {
         }))
         .expect("parse request");
 
-        assert_eq!(request.prompt, Prompt::TokenIds(vec![11, 22, 33]));
+        assert_eq!(
+            request.prompt,
+            CompletionPrompt::Single(Prompt::TokenIds(vec![11, 22, 33]))
+        );
         assert_eq!(request.max_tokens, Some(7));
         assert!(request.ignore_eos);
     }
@@ -362,7 +439,7 @@ mod tests {
                 .expect("request object")
                 .insert("top_k".to_string(), top_k);
             let request: CompletionRequest = serde_json::from_value(value).expect("parse top_k");
-            let prepared = prepare_completion_request(
+            let prepared = prepare_single(
                 request,
                 &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
                 ResolvedRequestContext::default(),
@@ -382,7 +459,7 @@ mod tests {
             .expect("request object")
             .insert("truncate_prompt_tokens".to_string(), json!(-1));
         let request = serde_json::from_value(value).expect("parse truncation");
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -443,7 +520,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -494,7 +571,7 @@ mod tests {
                 "thinking_token_budget": budget,
             }))
             .expect("parse request");
-            prepare_completion_request(
+            prepare_single(
                 request,
                 &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
                 ResolvedRequestContext::default(),
@@ -528,7 +605,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -553,7 +630,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -576,7 +653,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -600,7 +677,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -625,7 +702,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -652,7 +729,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -677,7 +754,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -699,7 +776,7 @@ mod tests {
                 "prompt": "hello", "logprobs": 0, "logprob_token_ids": ids,
             }))
             .unwrap();
-            let prepared = prepare_completion_request(
+            let prepared = prepare_single(
                 request,
                 &served(&["test-model"]),
                 ResolvedRequestContext::default(),
@@ -725,7 +802,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -749,7 +826,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -772,7 +849,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert("X-data-parallel-rank", "3".parse().unwrap());
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             request_context(&headers, None),
@@ -795,7 +872,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert("X-Session-ID", "header-session".parse().unwrap());
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             request_context(&headers, None),
@@ -819,7 +896,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert("X-Vllm-Priority", "-5".parse().unwrap());
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             request_context(&headers, None),
@@ -839,7 +916,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -863,7 +940,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
@@ -882,7 +959,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        let prepared = prepare_completion_request(
+        let prepared = prepare_single(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),

@@ -55,7 +55,7 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.entrypoints.serve.utils.tool_calls_utils import (
     resolve_finish_reason,
 )
-from vllm.exceptions import GenerationError
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import EngineInput, MultiModalPlaceholders
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob
@@ -67,7 +67,7 @@ from vllm.renderers.chat_utils import (
     ConversationMessage,
 )
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.sampling_params import BeamSearchParams, SamplingParams
+from vllm.sampling_params import BeamSearchParams, RequestOutputKind, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
 from vllm.utils.gc_utils import untracked_list
@@ -285,6 +285,133 @@ class OpenAIServingChat(GenerateBaseServing):
 
         return await self.online_renderer.render_chat(request)
 
+    async def _create_chat_prefill(
+        self,
+        request: ChatCompletionRequest,
+        raw_request: Request | None,
+    ) -> ChatCompletionResponse | ErrorResponse:
+        if request.stream or request.n not in (None, 1):
+            return self.create_error_response(
+                "Zero-token chat completions require stream=false and n=1."
+            )
+        if (
+            request.use_beam_search
+            or request.min_tokens != 0
+            or request.logprobs
+            or request.top_logprobs not in (None, 0)
+            or request.prompt_logprobs is not None
+            or request.logprob_token_ids is not None
+            or request.echo
+        ):
+            return self.create_error_response(
+                "Zero-token chat completions do not support beam search, "
+                "positive min_tokens, logprobs, or echo."
+            )
+        if (
+            request.kv_transfer_params is not None
+            or request.ec_transfer_params is not None
+        ):
+            return self.create_error_response(
+                "Zero-token chat completions do not support KV or encoder cache "
+                "transfer."
+            )
+        try:
+            self.input_processor.validate_prefill_only_config()
+        except VLLMValidationError as exc:
+            return self.create_error_response(str(exc))
+
+        result = await self.render_chat_request(request)
+        if isinstance(result, ErrorResponse):
+            return result
+        _, engine_inputs = result
+        if len(engine_inputs) != 1:
+            return self.create_error_response("Prefill requires exactly one prompt.")
+        (engine_input,) = engine_inputs
+        request_id = (
+            f"chatprefill-{self._base_request_id(raw_request, request.request_id)}"
+        )
+        request_metadata = RequestResponseMetadata(request_id=request_id)
+        if raw_request is not None:
+            raw_request.state.request_metadata = request_metadata
+        lora_request = self._maybe_get_adapters(request, supports_default_mm_loras=True)
+        sampling_params = SamplingParams(
+            prefill_only=True,
+            max_tokens=1,
+            detokenize=False,
+            watermarking=False,
+            output_kind=RequestOutputKind.FINAL_ONLY,
+        )
+        trace_headers = (
+            await self._get_trace_headers(raw_request.headers)
+            if raw_request is not None
+            else None
+        )
+        result_generator = self.engine_client.generate(
+            engine_input,
+            sampling_params,
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=self._get_priority(request, raw_request),
+            data_parallel_rank=self._get_data_parallel_rank(raw_request),
+            session_id=self._get_session_id(request, raw_request),
+        )
+        final_res: RequestOutput | None = None
+        try:
+            async for res in result_generator:
+                final_res = res
+        finally:
+            await result_generator.aclose()
+
+        if final_res is None or not final_res.finished:
+            return self.create_error_response(
+                "No completed prefill received from the engine.",
+                err_type="InternalServerError",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+        if len(final_res.outputs) != 1 or any(
+            output.token_ids or output.text or output.finish_reason != "stop"
+            for output in final_res.outputs
+        ):
+            return self.create_error_response(
+                "The engine did not complete a zero-output prefill.",
+                err_type="InternalServerError",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+        prompt_tokens = self._extract_prompt_len(engine_input)
+        usage = UsageInfo(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            total_tokens=prompt_tokens,
+            prompt_tokens_details=_make_prompt_tokens_details(
+                True,
+                final_res.num_cached_tokens,
+                final_res.num_cache_creation_tokens,
+                None,
+            ),
+        )
+        request_metadata.final_usage_info = usage
+        return ChatCompletionResponse(
+            id=request_id,
+            model=self.models.model_name(lora_request),
+            choices=[
+                ChatCompletionResponseChoice(
+                    index=0,
+                    message=self._create_chat_message(
+                        role=self.get_chat_request_role(request), content=""
+                    ),
+                    finish_reason="length",
+                    token_ids=[] if request.return_token_ids else None,
+                )
+            ],
+            usage=usage,
+            system_fingerprint=self.system_fingerprint,
+            prompt_token_ids=(
+                final_res.prompt_token_ids if request.return_token_ids else None
+            ),
+            prompt_text=final_res.prompt if request.return_prompt_text else None,
+        )
+
     async def create_chat_completion(
         self,
         request: ChatCompletionRequest,
@@ -305,6 +432,14 @@ class OpenAIServingChat(GenerateBaseServing):
         request: ChatCompletionRequest,
         raw_request: Request | None = None,
     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
+        requested_max_tokens = (
+            request.max_completion_tokens
+            if request.max_completion_tokens is not None
+            else request.max_tokens
+        )
+        if requested_max_tokens == 0:
+            return await self._create_chat_prefill(request, raw_request)
+
         # Streaming response
         tokenizer = self.renderer.tokenizer
         assert tokenizer is not None
@@ -349,9 +484,7 @@ class OpenAIServingChat(GenerateBaseServing):
 
             max_tokens = get_max_tokens(
                 max_model_len,
-                request.max_completion_tokens
-                if request.max_completion_tokens is not None
-                else request.max_tokens,
+                requested_max_tokens,
                 self._extract_prompt_len(engine_input),
                 self.default_sampling_params,
                 self.override_max_tokens,

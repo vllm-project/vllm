@@ -29,6 +29,9 @@ Useful knobs:
   shaped frontend tests.
 - `--vocab-size` should stay within the tokenizer vocabulary of the model used
   by the frontend.
+- `--prefix-hash-block-size` is the prefix-cache hash block size the engine
+  reports, so that the frontend hashes prompt blocks as it does for an engine
+  with prefix caching; `0` reports no prefix caching.
 
 Stop it with Ctrl-C.
 

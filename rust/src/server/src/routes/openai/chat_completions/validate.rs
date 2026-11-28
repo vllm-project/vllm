@@ -102,6 +102,33 @@ pub(super) fn validate_request_compat(
     Ok(())
 }
 
+/// Enforce the contract of a zero-token chat completion, which only caches the
+/// prompt, like the Mallow Python frontend's `_create_chat_prefill`.
+pub(super) fn validate_prefill_only(request: &ChatCompletionRequest) -> Result<(), ApiError> {
+    if request.stream || request.n.is_some_and(|n| n != 1) {
+        bail_invalid_request!("Zero-token chat completions require stream=false and n=1.");
+    }
+    if request.use_beam_search
+        || request.min_tokens.is_some_and(|min_tokens| min_tokens != 0)
+        || request.logprobs
+        || request.top_logprobs.is_some_and(|n| n != 0)
+        || request.prompt_logprobs.is_some()
+        || request.logprob_token_ids.is_some()
+        || request.echo
+    {
+        bail_invalid_request!(
+            "Zero-token chat completions do not support beam search, positive min_tokens, \
+             logprobs, or echo."
+        );
+    }
+    if request.kv_transfer_params.is_some() || request.ec_transfer_params.is_some() {
+        bail_invalid_request!(
+            "Zero-token chat completions do not support KV or encoder cache transfer."
+        );
+    }
+    Ok(())
+}
+
 /// Reject one option unless it is entirely absent.
 fn reject_non_default<T>(
     value: Option<&T>,
