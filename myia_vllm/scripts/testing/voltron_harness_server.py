@@ -77,8 +77,10 @@ for _stream in (sys.stdout, sys.stderr):
         pass  # flux redirigé sans reconfigure : on garde le comportement d'avant
 
 ENGINE_URL = "http://127.0.0.1:5028"
-ENGINE_MODEL = "voltron-1-mini"
-ENGINE_CONTAINER = "voltron-harness"
+# Modèle et conteneur surchargeables par l'environnement : une bascule de
+# modèle (voltron 1.0 -> 1.1, 27/11) ne touche pas au code.
+ENGINE_MODEL = os.environ.get("VOLTRON_ENGINE_MODEL", "voltron-1-mini")
+ENGINE_CONTAINER = os.environ.get("VOLTRON_ENGINE_CONTAINER", "voltron-harness")
 # CHANGES_REQUESTED ai-01 §7-8 : aucune adresse LAN ni chemin machine versionnés
 # — tout par environnement, le lanceur local fournit les valeurs (exemple
 # documenté dans docs/voltron-harness-adoption.md §1).
@@ -158,32 +160,133 @@ def chat(url, model, messages, max_tokens=400, timeout=120, api_key=None, prefil
     return d["choices"][0]["message"]["content"] or ""
 
 
+_ALIVE_TTL_S = 10.0  # un verdict VRAI est réutilisé 10 s : les sondes de
+                     # surveillance ne facturent pas un forward chacune
+_alive_lock = threading.Lock()
+_engine_state = {"status": None, "detail": "", "at": 0.0}
+
+
+def _probe_generation(timeout):
+    """UNE génération d'un jeton : la seule preuve de vie du moteur.
+
+    Mesuré 27/11 21:08Z : `/health` rendait 200 sur un moteur au contexte
+    CUDA déjà perdu ; la première génération a rendu 500 (`EngineDeadError`).
+    Retourne (constat, détail) :
+      - "ok"     : le moteur génère ;
+      - "down"   : rien n'écoute, ou sonde sans réponse sous `timeout`
+                   (surcharge possible) -> start et attente, jamais restart ;
+      - "dead"   : l'API répond mais la sonde rend 5xx ou est coupée ->
+                   `docker restart` est le geste (`start` est un no-op) ;
+      - "config" : 4xx (nom de modèle inconnu) -> restart inutile, le
+                   détail est exposé par /health.
+    """
+    payload = {"model": ENGINE_MODEL, "max_tokens": 1, "temperature": 0.0,
+               "ignore_eos": True,
+               "messages": [{"role": "user", "content": "ok"}]}
+    req = urllib.request.Request(ENGINE_URL + "/v1/chat/completions",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            return "ok", ""
+    except urllib.error.HTTPError as exc:
+        try:
+            body = (exc.read() or b"")[:200].decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        kind = "dead" if 500 <= exc.code < 600 else "config"
+        return kind, f"génération HTTP {exc.code}: {body}"
+    except Exception as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, TimeoutError):
+            return "down", f"génération sans réponse sous {timeout} s: {exc!r}"[:200]
+        return "dead", f"génération coupée: {exc!r}"[:200]
+
+
 def engine_healthy(timeout=2):
+    """Vivacité REELLE : `/health` puis une génération d'un jeton.
+
+    Un verdict VRAI est mémorisé _ALIVE_TTL_S ; un verdict FAUX ne l'est
+    jamais — une décision de soin ou un échec de tâche ne se prennent pas
+    sur un cache. Le dernier constat reste lisible dans _engine_state."""
+    with _alive_lock:
+        if (_engine_state["status"] == "ok"
+                and time.monotonic() - _engine_state["at"] < _ALIVE_TTL_S):
+            return True
+    prev = _engine_state["status"]
+    status, detail = "down", ""
     try:
         with urllib.request.urlopen(ENGINE_URL + "/health", timeout=timeout) as r:
-            return r.status == 200
-    except Exception:
-        return False
+            if r.status == 200:
+                status, detail = _probe_generation(max(timeout, 10))
+            else:
+                detail = f"/health {r.status}"
+    except Exception as exc:
+        detail = repr(exc)[:200]
+    with _alive_lock:
+        _engine_state.update(status=status, detail=detail, at=time.monotonic())
+    if status != "ok" and status != prev:
+        print(f"[engine] vivacité {status}: {detail}", flush=True)
+    return status == "ok"
 
 
 def _docker_start():
-    """`docker start` du conteneur de l'engine, sans attendre. Retourne
-    (tentative, message) : faux seulement si la CLI est absente — plus rien à
-    tenter de ce côté. Une CLI bloquée ou un daemon injoignable (VM WSL en
-    cours de recyclage) n'est PAS une raison de renoncer : la politique de
-    restart du conteneur peut le ramener seule."""
+    """Relance le conteneur de l'engine, sans attendre. Le verbe suit le
+    dernier constat de vivacité (`_engine_state`) :
+      - rien n'écoute -> `docker start` : un conteneur arrêté ou en boot
+        n'est jamais redémarré (un restart tuerait le boot en cours) ;
+      - l'API répond mais la génération de sonde rend 5xx -> `docker restart` :
+        `start` est un no-op sur un conteneur en marche ;
+      - conteneur démarré depuis moins de ENGINE_BOOT_WAIT_S -> rien : le
+        boot n'est pas fini.
+    Retourne (tentative, message) : faux seulement si la CLI est absente —
+    plus rien à tenter de ce côté. Une CLI bloquée ou un daemon injoignable
+    (VM WSL en cours de recyclage) n'est PAS une raison de renoncer : la
+    politique de restart du conteneur peut le ramener seule."""
+    with _alive_lock:
+        dead = _engine_state["status"] == "dead"
+    verb = "start"
+    if dead:
+        try:
+            p = subprocess.run(
+                ["docker", "inspect", "--format",
+                 "{{.State.Running}} {{.State.StartedAt}}", ENGINE_CONTAINER],
+                capture_output=True, timeout=20)
+            fields = (p.stdout or b"").decode("utf-8", errors="replace").split()
+            running = p.returncode == 0 and bool(fields) and fields[0] == "true"
+            age = None
+            if running and len(fields) > 1:
+                try:
+                    started = datetime.strptime(
+                        fields[1][:19], "%Y-%m-%dT%H:%M:%S").replace(
+                        tzinfo=timezone.utc)
+                    age = (datetime.now(timezone.utc) - started).total_seconds()
+                except Exception:
+                    age = None
+            if running and (age is None or age < ENGINE_BOOT_WAIT_S):
+                return True, (f"{ENGINE_CONTAINER} démarré depuis moins de "
+                              f"{ENGINE_BOOT_WAIT_S} s ou date illisible — pas "
+                              f"de restart, boot en cours")
+            if running:
+                verb = "restart"
+        except FileNotFoundError as exc:
+            return False, f"docker inspect échoué: {exc!r}"
+        except Exception as exc:
+            # inspect illisible : on ne redémarre pas à l'aveugle
+            return True, f"docker restart non tenté ({exc!r})"
     try:
-        p = subprocess.run(["docker", "start", ENGINE_CONTAINER],
-                           capture_output=True, timeout=30)
+        p = subprocess.run(["docker", verb, ENGINE_CONTAINER],
+                           capture_output=True,
+                           timeout=120 if verb == "restart" else 30)
         if p.returncode != 0:
             # Un refus (conteneur inconnu, daemon indisponible) n'est pas un
             # succès : le diagnostic accompagne le retry, sans journal à 30 s.
             err = (p.stderr or b"").decode("utf-8", errors="replace").strip()
-            return True, f"docker start returncode={p.returncode}: {err[:400]}"
+            return True, f"docker {verb} returncode={p.returncode}: {err[:400]}"
     except FileNotFoundError as exc:
-        return False, f"docker start échoué: {exc!r}"
+        return False, f"docker {verb} échoué: {exc!r}"
     except Exception as exc:
-        return True, f"docker start sans effet ({exc!r})"
+        return True, f"docker {verb} sans effet ({exc!r})"
     return True, ""
 
 
@@ -198,7 +301,7 @@ def ensure_engine():
         return False, msg
     if _wait_engine(ENGINE_BOOT_WAIT_S):
         return True, ""
-    return False, f"engine {ENGINE_CONTAINER} muet après docker start " \
+    return False, f"engine {ENGINE_CONTAINER} muet après relance docker " \
                   f"({ENGINE_BOOT_WAIT_S} s)" + (f" ; {msg}" if msg else "")
 
 
@@ -1306,11 +1409,28 @@ FACADE_HELP = {
 }
 
 
+def _first_json_value(text, opener):
+    """Premier objet (`{`) ou tableau (`[`) JSON complet balayé dans du texte.
+    La fin de la valeur vient du parseur (raw_decode), jamais de la dernière
+    accolade : une phrase qui SUIT l'objet et contient une `}` — ou un second
+    objet — ne casse plus la lecture (revue #617). None si rien ne se parse."""
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != opener:
+            continue
+        try:
+            obj, _ = dec.raw_decode(text, i)
+        except ValueError:
+            continue
+        return obj
+    return None
+
+
 def task_from_text(text):
     """Contenu du dernier message user → (nature, tâche). 'task' : l'objet JSON
-    de POST /v1/task, seul, en bloc ```json, ou imbriqué dans du texte (première
-    `{` … dernière `}`) ; 'batch' : un tableau JSON — plusieurs tâches, un job ;
-    'invalid' : tâche annoncée mais JSON cassé, `tâche` porte l'erreur ;
+    de POST /v1/task, seul, en bloc ```json, ou imbriqué dans du texte (premier
+    objet que le parseur referme) ; 'batch' : un tableau JSON — plusieurs tâches,
+    un job ; 'invalid' : tâche annoncée mais JSON cassé, `tâche` porte l'erreur ;
     'help' : rien de reconnaissable."""
     text = (text or "").strip()
     if text.startswith(("{", "[")):
@@ -1323,18 +1443,26 @@ def task_from_text(text):
             return "task", obj
         return ("batch", None) if isinstance(obj, list) else ("help", None)
     fenced = [m.group(1).strip() for m in _FENCE_RE.finditer(text)]
-    embedded = [text[text.index("{"):text.rindex("}") + 1]] if "{" in text and "}" in text else []
-    for i, cand in enumerate(fenced + embedded):
+    for cand in fenced:
         try:
             obj = json.loads(cand)
         except Exception as exc:
-            if i == 0 and cand.startswith("{"):
+            if cand.startswith("{"):
                 return "invalid", f"JSON invalide ({exc})"
             continue
         if isinstance(obj, dict):
             return "task", obj
         if isinstance(obj, list):
             return "batch", None
+    obj = _first_json_value(text, "{")
+    if isinstance(obj, dict):
+        return "task", obj
+    if "{" in text and "}" in text:
+        # rien ne se referme : rendre l'erreur du premier objet, pas le silence
+        try:
+            json.loads(text[text.index("{"):text.rindex("}") + 1])
+        except Exception as exc:
+            return "invalid", f"JSON invalide ({exc})"
     return "help", None
 
 
@@ -1366,11 +1494,22 @@ def _reject(detail):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 sur la ligne de statut (revue #617 : la façade répondait
+    # « HTTP/1.0 ») — et la connexion est FERMÉE après chaque réponse : le flux
+    # SSE n'a pas de Content-Length (il est délimité par la fermeture) et aucune
+    # connexion ne reste ouverte côté serveur.
+    protocol_version = "HTTP/1.1"
+
+    def _close_after(self):
+        self.send_header("Connection", "close")
+        self.close_connection = True
+
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._close_after()
         self.end_headers()
         self.wfile.write(body)
 
@@ -1397,6 +1536,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         model = body["model"] if isinstance(body.get("model"), str) and body["model"] \
             else FACADE_MODEL
+        if model != FACADE_MODEL:
+            # même refus que GET /v1/models/<id> : un id inconnu n'est jamais
+            # servi en silence (la réponse l'aurait renvoyé comme servi)
+            self._send_openai_error(404, f"le service ne sert qu'un modèle: {FACADE_MODEL}",
+                                    "model", err_code="model_not_found")
+            return
         cid, created = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
         stream = bool(body.get("stream"))
         head = {"id": cid, "created": created, "model": model}
@@ -1406,6 +1551,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self._close_after()
             self.end_headers()  # pas de Content-Length : corps délimité par la fermeture
             self._sse({**head, "object": "chat.completion.chunk",
                        "choices": [{"index": 0, "logprobs": None, "finish_reason": None,
@@ -1464,7 +1610,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send(200, {"server": "up", "engine": engine_healthy(),
+            alive = engine_healthy()
+            with _alive_lock:
+                engine_detail = _engine_state["detail"]
+            self._send(200, {"server": "up", "engine": alive,
+                             "engine_detail": engine_detail,
                              "hub_key": bool(HUB_KEY), "jobs": len(_jobs),
                              "engine_url": ENGINE_URL})
         elif self.path in ("/", "/v1/capabilities"):
@@ -1572,6 +1722,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Allow", "GET, POST, OPTIONS")
         self.send_header("Content-Length", "0")
+        self._close_after()
         self.end_headers()
 
 
