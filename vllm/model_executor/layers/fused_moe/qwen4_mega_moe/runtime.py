@@ -20,7 +20,6 @@ import torch.distributed._symmetric_memory as symm_mem
 from .layout import (
     HIDDEN,
     INTER,
-    LAMPORT_ROWS,
     LOCAL_EXPERTS,
     NUM_RANKS,
     ROW_BYTES,
@@ -57,7 +56,7 @@ _SWITCH_POINTS: dict[str, int] = {
     "SMALL_DISPATCH": {2: 1536, 4: 1536, 8: 1344}[NUM_RANKS],
     "SMALL_COMBINE": 48,
     "COMBINE_DYN_MIN": 1024,
-    # Without the direct writes the flat combine up to LAMPORT_MAX is Lamport,
+    # Without the direct writes the flat combine up to LAMPORT_ROWS is Lamport,
     # which wins below these sizes; on DEP2 the direct writes never pay.
     "DIRECT_MIN": {2: _OFF, 4: 513, 8: 192}[NUM_RANKS],
     "CHUNKED_MIN": {2: 3776, 4: 3456, 8: 2560}[NUM_RANKS],
@@ -68,7 +67,6 @@ _SWITCH_POINTS: dict[str, int] = {
     "TC_MAX": _TC_MAX,
     "REDUCE_SPLIT_MAX": 512,
     "FEW_CTAS_MAX": 16,
-    "LAMPORT_MAX": LAMPORT_ROWS,
 }
 
 # TcGemm's own tables are built for up to these many tokens per source.
@@ -215,15 +213,15 @@ class Qwen4MegaMoEWorkspace:
         self.chunked_min_tokens = _switch_point("CHUNKED_MIN")
         self.num_chunks = int(os.environ.get("Q4MOE_NCH", "8"))
         self.reduce_warps = int(os.environ.get("Q4MOE_REDUCE_WARPS", "3"))
-        self.reduce_unit = int(os.environ.get("Q4MOE_REDUCE_UNIT", "2"))
+        self.reduce_unit = 2
         # Up to this many tokens, the flat combine reduces each token on two
         # warps (column halves): one round of loads instead of two.
         self.reduce_split_max_tokens = _switch_point("REDUCE_SPLIT_MAX")
         # Up to this many tokens the flat combine (TcGemm's sizes) stores the
         # rows into the home ranks' armed landing rows without completion
-        # signals. There are sl.lrows of them per source (LAMPORT_ROWS, at
-        # most cap): a larger Q4MOE_LAMPORT_MAX is clamped to that.
-        self.lamport_max_tokens = min(_switch_point("LAMPORT_MAX"), sl.lrows)
+        # signals: as many as it has landing rows per source (LAMPORT_ROWS, at
+        # most cap).
+        self.lamport_max_tokens = sl.lrows
         # From this many tokens, DispatchSort only exchanges routing and sorts
         # (and still sends the rows of the first stream_early local experts);
         # FC1's first push_ctas CTAs send the other rows (DispatchPush) and
@@ -293,9 +291,9 @@ class Qwen4MegaMoEWorkspace:
         self._num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         self._tc_fns: dict = {}
         self._tc_tmaps: dict = {}
-        self.stream_group = int(os.environ.get("Q4MOE_STREAM_GROUP", "8"))
-        self.stream_early = int(os.environ.get("Q4MOE_STREAM_EARLY", "24"))
-        self.push_ctas = int(os.environ.get("Q4MOE_PUSH_CTAS", "48"))
+        self.stream_group = 8
+        self.stream_early = 24
+        self.push_ctas = 48
         self._pushers: dict = {}
         ptrs = [int(p) for p in self.handle.buffer_ptrs]
         # Combine slot of this rank on each home rank: comb[rank][t].
