@@ -431,9 +431,6 @@ steps:
         --ignore=tests/kernels/test_bf16x3_router_gemm_rocm.py
         --ignore=tests/kernels/test_ll_bf16_gemm.py
         --ignore=tests/kernels/test_ll_fp32w_gemm.py
-        --ignore=tests/kernels/test_shuffle_rows.py
-    # BROKEN on main, pending kernel fixes (B200):
-    #   test_shuffle_rows.py (1: test_shuffle_rows_edge_cases)
   mirror:
     amd:
       label: ":amd: (MI355) Miscellaneous Kernels"
