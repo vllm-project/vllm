@@ -32,6 +32,10 @@ def test_dispatch_sizes_expand_pcp_before_tp(pcp_size, sp_size, enable_ep, expec
     metadata = DPMetadata.make(config, 5, torch.tensor([5, 7]))
     with metadata.sp_local_sizes(sp_size, pcp_size=pcp_size, use_ep=enable_ep) as sizes:
         assert sizes == expected
+    # Every MoE layer of a step asks the same object.
+    with metadata.sp_local_sizes(sp_size, pcp_size=pcp_size, use_ep=enable_ep) as again:
+        assert again is sizes
+    assert metadata.max_num_tokens == 7
     assert metadata.local_sizes is None
     assert metadata.num_tokens_across_dp_cpu.tolist() == [5, 7]
 
