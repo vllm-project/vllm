@@ -50,14 +50,15 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
     """
 
     def __init__(self, config: NvFp4LinearLayerConfig) -> None:
-        super().__init__(config)
-        # Selection skips such kernels; this also covers kernels built outside it.
+        # Selection skips such kernels; this also covers kernels built outside
+        # it, before can_implement is asserted.
         phase = config.phase if config is not None else None
         if phase is not None and phase.prefill not in self.phase_activation_keys():
             raise ValueError(
                 f"{type(self).__name__} cannot serve "
                 f"quantization_config.linear.phase ({phase})"
             )
+        super().__init__(config)
 
     def prepare_input(
         self,

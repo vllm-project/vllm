@@ -116,6 +116,17 @@ def test_w4a4_keeps_its_kernel_with_a_phase(
     assert "applies only to NVFP4 W4A16 linears; NVFP4 W4A4" in caplog_vllm.text
 
 
+def test_marlin_can_implement_rejects_a_phase():
+    """Marlin's capability check matches its constructor, so a caller that
+    picks Marlin directly can skip a projection with a phase."""
+    phase_config = NvFp4LinearLayerConfig(phase=quant_spec(phase=_PHASE).phase)
+    ok, reason = MarlinNvFp4LinearKernel.can_implement(phase_config)
+    assert not ok
+    assert "cannot serve quantization_config.linear.phase" in (reason or "")
+    unset = NvFp4LinearLayerConfig()
+    assert MarlinNvFp4LinearKernel.can_implement(unset) == (True, None)
+
+
 def test_w4a16_phase_without_b12x_fails_selection(monkeypatch):
     """Without b12x selection fails, and a kernel built outside selection
     refuses the phase instead of dropping it."""
