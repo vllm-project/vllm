@@ -38,16 +38,17 @@ from transformers.models.gemma4.image_processing_gemma4 import (
     get_aspect_ratio_preserving_size,
 )
 
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.model import get_served_model_name
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
+from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.inputs import MultiModalDataDict
+from vllm.inputs import MultiModalDataDict, PromptType, TextPrompt
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -56,6 +57,7 @@ from vllm.model_executor.models.gemma3n_mm import batch_audio_features
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.transformers.utils import recursive_replace_linear
+from vllm.model_executor.models.whisper_utils import ISO639_1_SUPPORTED_LANGS
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -83,6 +85,7 @@ from vllm.multimodal.processing.processor import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -96,6 +99,7 @@ from .interfaces import (
     SupportsMultiModal,
     SupportsPP,
     SupportsQuant,
+    SupportsTranscription,
 )
 from .utils import (
     AutoWeightsLoader,
@@ -1195,7 +1199,9 @@ class Gemma4ForConditionalGeneration(
     SupportsLoRA,
     SupportsEagle3,
     SupportsEncoderCudaGraph,
+    SupportsTranscription,
 ):
+    supported_languages = ISO639_1_SUPPORTED_LANGS
     supports_encoder_cudagraph: ClassVar[Literal[True]] = True
     supports_encoder_tp_data = True
     is_3d_moe_weight: ClassVar[bool] = True
@@ -2706,3 +2712,47 @@ class Gemma4ForConditionalGeneration(
         if modality == "video":
             return "<|video|>"
         raise ValueError(f"Unsupported modality: {modality}")
+
+    @classmethod
+    def get_generation_prompt(cls, stt_params: SpeechToTextParams) -> PromptType:
+        if stt_params.task_type != "transcribe":
+            raise ValueError(
+                f'Gemma 4 only supports "transcribe", got {stt_params.task_type}'
+            )
+        model_config = stt_params.model_config
+        if model_config.hf_config.audio_config is None:
+            raise ValueError(f"{model_config.model} does not support audio input.")
+
+        language = cls.supported_languages.get(stt_params.language or "")
+        instruction = (
+            f"Transcribe this audio into {language}: "
+            if language
+            else "Transcribe this audio: "
+        )
+        tokenizer = cached_tokenizer_from_config(model_config)
+        prompt = tokenizer.apply_chat_template(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": instruction},
+                        {"type": "audio"},
+                    ],
+                }
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        return TextPrompt(
+            prompt=prompt,
+            multi_modal_data={
+                "audio": (stt_params.audio, stt_params.stt_config.sample_rate)
+            },
+        )
+
+    @classmethod
+    def get_speech_to_text_config(
+        cls, model_config: ModelConfig, task_type: Literal["transcribe", "translate"]
+    ) -> SpeechToTextConfig:
+        # The defaults match Gemma 4: 16 kHz input, at most 30 seconds per clip.
+        return SpeechToTextConfig()
