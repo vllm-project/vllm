@@ -250,6 +250,7 @@ class AuxObjectWriter:
                 self._drop(
                     objects, "the queue is full after a write missed its deadline"
                 )
+                self._cond.notify_all()
                 return
             for key, _ in objects:
                 self._markers.pop(_drop_marker(key), None)
@@ -272,16 +273,30 @@ class AuxObjectWriter:
     def _run(self) -> None:
         try:
             while True:
+                batch: _Batch | None = None
+                markers: dict[str, bytes] = {}
+                closing = False
                 with self._cond:
                     self._expire(time.monotonic())
-                    while not self._pending and not self._closing:
+                    while not self._pending and not self._markers and not self._closing:
                         self._cond.wait()
                         self._expire(time.monotonic())
-                    if not self._pending:
+                    if self._pending:
+                        batch = self._active = self._pending.popleft()
+                        for key, _ in batch.objects:
+                            self._markers.pop(_drop_marker(key), None)
+                    else:
+                        markers, self._markers = self._markers, {}
+                        closing = self._closing
+                if batch is None:
+                    if closing:
+                        markers = self._unwritten_markers | markers
+                        self._unwritten_markers = {}
+                    if markers:
+                        self._write_markers(markers)
+                    if closing:
                         break
-                    batch = self._active = self._pending.popleft()
-                    for key, _ in batch.objects:
-                        self._markers.pop(_drop_marker(key), None)
+                    continue
                 self._clear_markers(batch.objects)
                 error: object = None
                 try:

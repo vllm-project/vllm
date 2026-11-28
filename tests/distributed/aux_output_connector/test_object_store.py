@@ -204,8 +204,8 @@ def test_store_retries_only_puts_mooncake_has_no_room_for(code, error):
         writer.put(_objects("g/0"))
         writer.close()
         writer._thread.join(10)
-        # Its drop marker is attempted once and fails as well.
-        assert client.writes == [["g/0"], ["g/0"], ["g/0.dropped"]]
+        # Its drop marker is attempted on drop and once more before closing.
+        assert client.writes == [["g/0"], ["g/0"], ["g/0.dropped"], ["g/0.dropped"]]
         assert not client.objects
 
 
@@ -725,3 +725,45 @@ def test_read_aux_rows_rechecks_key_when_it_lands_before_marker_check():
     store.get = racing_get  # type: ignore[method-assign]
     rows = read_aux_rows(store, ["job/g/0"], "routed_experts", timeout_s=1.0)
     np.testing.assert_array_equal(rows, _rows(0, 4))
+
+
+def test_writer_writes_markers_for_expired_batches_before_waiting():
+    in_marker, release = threading.Event(), threading.Event()
+
+    def put(keys):
+        if keys == ["g/0"]:
+            return -900
+        if keys == ["g/0.dropped"]:
+            in_marker.set()
+            release.wait(10)
+        return None
+
+    client, _, writer = _writer(put, 0.5)
+    writer.put(_objects("g/0"))
+    assert in_marker.wait(5)
+    writer.put(_objects("g/1"))
+    time.sleep(0.7)
+    release.set()
+    deadline = time.monotonic() + 5
+    while "g/1.dropped" not in client.objects and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "g/1.dropped" in client.objects
+    writer.close()
+    writer._thread.join(10)
+
+
+def test_writer_writes_unwritten_markers_before_closing():
+    accept = threading.Event()
+    client, _, writer = _writer(lambda keys: None if accept.is_set() else -200, 0.5)
+    writer.put(_objects("g/0"))
+    deadline = time.monotonic() + 5
+    while (
+        "g/0.dropped" not in writer._unwritten_markers and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    assert "g/0.dropped" in writer._unwritten_markers
+    assert "g/0.dropped" not in client.objects
+    accept.set()
+    writer.close()
+    writer._thread.join(10)
+    assert "g/0.dropped" in client.objects
