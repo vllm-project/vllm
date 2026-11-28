@@ -23,6 +23,7 @@ from dataclasses import replace
 from itertools import islice
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
@@ -1523,6 +1524,23 @@ class Gemma4ForCausalLM(
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def compute_allowed_argmax(
+        self,
+        hidden_states: torch.Tensor,
+        row_ids: torch.Tensor,
+        row_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = F.linear(
+            hidden_states, self.lm_head.weight.index_select(0, row_ids)
+        )
+        soft_cap = self.logits_processor.soft_cap
+        if soft_cap is not None:
+            logits = logits / soft_cap
+            logits = torch.tanh(logits)
+            logits = logits * soft_cap
+        logits.masked_fill_(~row_mask, -torch.inf)
+        return row_ids[logits.argmax(dim=-1)], logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

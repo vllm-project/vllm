@@ -32,7 +32,7 @@ from vllm.v1.worker.gpu.sample.logprob import (
     compute_topk_scores,
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
-from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
+from vllm.v1.worker.gpu.sample.penalties import PenaltiesState, use_penalty
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
 from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
@@ -53,12 +53,22 @@ class Sampler:
         enable_trace_replay: bool = False,
         return_sampling_mask: bool = False,
         custom_logits_processors: Sequence[LogitsProcessor] = (),
+        allowed_rows_lm_head: bool = False,
     ):
         self.logprobs_mode = logprobs_mode
         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
         self.use_fp64_gumbel = use_fp64_gumbel
 
         self.req_states = req_states
+        self.allowed_rows: list[list[int] | None] | None = (
+            [None] * max_num_reqs
+            if allowed_rows_lm_head
+            and not custom_logits_processors
+            and not enable_trace_replay
+            and not return_sampling_mask
+            and not self.compute_nans
+            else None
+        )
         self.sampling_states = SamplingStates(max_num_reqs, vocab_size)
 
         lp_req_state = LogitsProcRequestState.from_request_state(req_states)
@@ -97,6 +107,25 @@ class Sampler:
         )
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
+        if self.allowed_rows is not None:
+            allowed = sampling_params.allowed_token_ids
+            if (
+                allowed
+                and sampling_params.max_tokens == 1
+                and sampling_params.temperature == 0
+                and sampling_params.num_logprobs is None
+                and sampling_params.prompt_logprobs is None
+                and sampling_params.prompt_logprob_token_ids is None
+                and sampling_params.thinking_token_budget is None
+                and sampling_params.structured_outputs is None
+                and sampling_params.min_tokens == 0
+                and not sampling_params.logit_bias
+                and not sampling_params.bad_words_token_ids
+                and not use_penalty(sampling_params)
+            ):
+                self.allowed_rows[req_idx] = allowed
+            else:
+                self.allowed_rows[req_idx] = None
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
         may_mask = self.sampling_states.masks_logits(req_idx)
         may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
