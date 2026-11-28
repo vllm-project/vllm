@@ -115,7 +115,12 @@
 #   VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 -- all three are compile-cache hash factors
 #   (additional_config / envs.compile_factors), so removing them forces a cold
 #   compile (~11 min outage measured 19/10).  Drop them at the next image bump,
-#   which recompiles anyway.
+#   which recompiles anyway (the v0.34.0 bump of 19/11 did not -- still due).
+#   Same case, found 28/11: VLLM_MARLIN_USE_ATOMIC_ADD=1 is inert here
+#   (marlin_utils.should_use_atomic_add_reduce returns False for bf16 on SM8x,
+#   and the only n<2048 linears, linear_attn.in_proj_a/b, are unquantized) but
+#   it is an envs.compile_factors key.  Upstream deprecates it (vllm#65558,
+#   removal planned for v0.35.0): drop it at the same bump.
 # ---------------------------------------------------------------------------
 # ⚠ Operator traps (all live incidents): --env-file myia_vllm/.env on EVERY
 # compose command · NO '#' inside the backslash-continued command block ·
