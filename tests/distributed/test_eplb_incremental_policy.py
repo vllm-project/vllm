@@ -9,6 +9,8 @@ tests run EPLB's plan (`move_to_buffer` / `move_from_buffer`) for several EP
 ranks in one process with buffers of that many rows.
 """
 
+from contextlib import closing
+
 import numpy as np
 import pytest
 import torch
@@ -22,7 +24,13 @@ from tests.distributed.eplb_single_rank import (
     single_rank_eplb,
 )
 from vllm.config.parallel import EPLBConfig
-from vllm.distributed.eplb.policy import DefaultEplbPolicy, IncrementalEplbPolicy
+from vllm.distributed.eplb.async_worker import run_rebalance_experts
+from vllm.distributed.eplb.policy import (
+    DefaultEplbPolicy,
+    EplbStats,
+    IncrementalEplbPolicy,
+)
+from vllm.distributed.eplb.policy_process import EplbPolicyProcess
 from vllm.distributed.eplb.rebalance_execute import move_from_buffer, move_to_buffer
 
 
@@ -273,6 +281,27 @@ def test_incremental_config():
     assert a == b
     with pytest.raises(ValueError):
         EPLBConfig(policy="incremental", max_moves_per_rank=0)
+
+
+@pytest.mark.usefixtures("one_rank_ep")
+def test_async_planning_keeps_the_bound_in_the_policy_process(monkeypatch):
+    # async EPLB plans on a pickled copy of the policy in a subprocess; the
+    # copy keeps max_moves_per_rank (2 here; the class default 8 moves 4)
+    state = single_rank_eplb(
+        monkeypatch, policy="incremental", max_moves_per_rank=2, use_async=True
+    )
+    add_model(state, FakeMoEModel(num_layers=2, num_logical=16))
+    model_state = next(iter(state.model_states.values()))
+    old = model_state.physical_to_logical_map.clone()
+    load = _skewed_load(2, 16, seed=1)
+    # planned as 4 ranks of 4 slots (on one rank no move lowers a rank's load)
+    model_state.eplb_stats = EplbStats(load, 16, 1, 1, 4)
+    with closing(EplbPolicyProcess(state.policy)) as state.policy_process:
+        new = run_rebalance_experts(model_state, state, old, None)
+    assert torch.equal(new, plan(IncrementalEplbPolicy(2), load, 16, 1, 1, 4, old))
+    assert _changed_per_rank(old, new, 4) == 2
+    unbounded = plan(IncrementalEplbPolicy, load, 16, 1, 1, 4, old)
+    assert _changed_per_rank(old, unbounded, 4) == 4
 
 
 @pytest.mark.usefixtures("one_rank_ep")
