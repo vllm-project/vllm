@@ -104,9 +104,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
         self.async_init = bool(self.extra_config.get("async_init", False))
-        if self.async_init and not current_platform.is_cuda():
+        if self.async_init and not (
+            current_platform.is_cuda() or current_platform.is_xpu()
+        ):
             # Pinning would race graph capture without a capture-mode guard.
-            logger.warning("async_init needs CUDA; setting the CPU tier up now")
+            logger.warning("async_init needs CUDA or XPU; setting the CPU tier up now")
             self.async_init = False
         # Pause between background pin calls, as a multiple of each call's time.
         self.async_init_pin_pace = float(
