@@ -122,10 +122,18 @@ def make_fp32_gate(weight, correction_bias):
 @pytest.mark.usefixtures("dist_init")
 class TestMiniCPM5Gate(unittest.TestCase):
     def test_bf16_parameters_produce_fp32_logits_without_early_rounding(self):
-        weight = nn.Parameter(torch.ones(1, 2, dtype=torch.bfloat16))
-        correction_bias = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        weight = nn.Parameter(
+            torch.ones(1, 2, dtype=torch.bfloat16, device=current_platform.device_type)
+        )
+        correction_bias = nn.Parameter(
+            torch.zeros(1, dtype=torch.float32, device=current_platform.device_type)
+        )
         gate = make_fp32_gate(weight, correction_bias)
-        hidden = torch.tensor([[1.0, 1.0 / 256]], dtype=torch.bfloat16)
+        hidden = torch.tensor(
+            [[1.0, 1.0 / 256]],
+            dtype=torch.bfloat16,
+            device=current_platform.device_type,
+        )
 
         logits, bias = gate(hidden)
 
@@ -138,12 +146,26 @@ class TestMiniCPM5Gate(unittest.TestCase):
         self.assertIs(gate.e_score_correction_bias, correction_bias)
 
     def test_weight_reload_updates_fp32_routing(self):
-        weight = nn.Parameter(torch.ones(1, 2, dtype=torch.bfloat16))
-        correction_bias = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        weight = nn.Parameter(
+            torch.ones(1, 2, dtype=torch.bfloat16, device=current_platform.device_type)
+        )
+        correction_bias = nn.Parameter(
+            torch.zeros(1, dtype=torch.float32, device=current_platform.device_type)
+        )
         gate = make_fp32_gate(weight, correction_bias)
         with torch.no_grad():
-            gate.weight.copy_(torch.tensor([[2.0, 3.0]], dtype=torch.bfloat16))
-        logits, _ = gate(torch.tensor([[1.0, 0.5]], dtype=torch.bfloat16))
+            gate.weight.copy_(
+                torch.tensor(
+                    [[2.0, 3.0]],
+                    dtype=torch.bfloat16,
+                    device=current_platform.device_type,
+                )
+            )
+        logits, _ = gate(
+            torch.tensor(
+                [[1.0, 0.5]], dtype=torch.bfloat16, device=current_platform.device_type
+            )
+        )
         self.assertEqual(logits.dtype, torch.float32)
         self.assertEqual(logits.item(), 3.5)
 
@@ -199,17 +221,14 @@ def test_attention_gate_reads_interleaved_qkv_without_mutating_inputs(
         )
 
 
-@pytest.mark.parametrize(
-    "architecture", ["MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM"]
-)
-def test_minicpm5_defaults_to_bcg_without_compilation(
-    tmp_path, monkeypatch, architecture
-):
+def test_minicpm5_defaults_to_bcg_without_compilation(tmp_path, monkeypatch):
     from vllm.config import ModelConfig, VllmConfig
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
     monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
-    MiniCPM5MoEConfig(architectures=[architecture]).save_pretrained(tmp_path)
+    MiniCPM5MoEConfig(architectures=["MiniCPM5MoEForCausalLM"]).save_pretrained(
+        tmp_path
+    )
     config = VllmConfig(
         model_config=ModelConfig(
             model=str(tmp_path),
@@ -323,3 +342,48 @@ def test_router_reload_updates_captured_fp32_parameter():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("enforce_eager", [True, False])
+def test_minicpm5_public_generation(tmp_path, vllm_runner, enforce_eager):
+    """Exercise platform dispatch, gated attention and MoE through real decoding."""
+    import math
+
+    from vllm import SamplingParams
+
+    MiniCPM5MoEConfig(
+        architectures=["MiniCPM5MoEForCausalLM"],
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        max_position_embeddings=128,
+        eos_token_id=1,
+    ).save_pretrained(tmp_path)
+    with vllm_runner(
+        str(tmp_path),
+        skip_tokenizer_init=True,
+        load_format="dummy",
+        dtype="bfloat16",
+        max_model_len=128,
+        max_num_seqs=2,
+        enforce_eager=enforce_eager,
+        kv_cache_memory_bytes=64 * 1024 * 1024,
+        compilation_config={"cudagraph_capture_sizes": [1, 2]},
+    ) as model:
+        outputs = model.llm.generate(
+            [{"prompt_token_ids": [11, 12, 13]}, {"prompt_token_ids": [21, 22]}],
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=1),
+        )
+        assert len(outputs) == 2
+        for output in outputs:
+            completion = output.outputs[0]
+            assert len(completion.token_ids) == 4
+            assert all(0 <= token < 256 for token in completion.token_ids)
+            assert math.isfinite(completion.cumulative_logprob)
