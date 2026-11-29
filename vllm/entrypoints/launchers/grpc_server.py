@@ -244,7 +244,9 @@ async def serve_grpc(args: argparse.Namespace):
 
             async def _force_log():
                 while True:
-                    await asyncio.sleep(args.log_stats_interval)
+                    # engine_args carries the env-resolved value; the raw
+                    # namespace does not.
+                    await asyncio.sleep(engine_args.log_stats_interval)
                     await async_llm.do_log_stats()
 
             stats_task = asyncio.create_task(_force_log())

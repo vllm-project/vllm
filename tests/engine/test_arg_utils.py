@@ -30,6 +30,7 @@ from vllm.engine.arg_utils import (
     literal_to_kwargs,
     optional_type,
     parse_type,
+    resolve_log_stats_interval,
 )
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -165,6 +166,24 @@ def test_log_stats_interval_non_positive_falls_back_to_default(value):
     args = EngineArgs(model="dummy", log_stats_interval=value)
 
     assert args.log_stats_interval == 10.0
+
+
+def test_resolve_log_stats_interval_applies_env_to_raw_namespace_value(
+    monkeypatch,
+):
+    """Readers holding only the CLI namespace (HTTP lifespan state) resolve
+    the deprecated env var the same way EngineArgs does."""
+    monkeypatch.setenv("VLLM_LOG_STATS_INTERVAL", "30")
+
+    assert resolve_log_stats_interval(10.0) == 30.0
+    assert resolve_log_stats_interval(5.0) == 5.0
+
+
+def test_resolve_log_stats_interval_non_positive_falls_back(monkeypatch):
+    monkeypatch.delenv("VLLM_LOG_STATS_INTERVAL", raising=False)
+
+    assert resolve_log_stats_interval(0.0) == 10.0
+    assert resolve_log_stats_interval(float("nan")) == 10.0
 
 
 def test_device_memory_utilization_property():
