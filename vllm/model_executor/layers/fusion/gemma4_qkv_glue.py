@@ -13,8 +13,11 @@ one pass over the projection output:
 
 The bf16 rounding points of the compiled unfused chain are kept (the norm
 output x * rsqrt * w, the RoPE output), so the FP8 bytes agree with it up to
-rare one-step differences from the fp32 reduction order. KV-shared layers only run the q part.
+rare one-step differences from the fp32 reduction order. KV-shared layers only
+run the q part.
 """
+
+from typing import Any
 
 import torch
 
@@ -117,7 +120,7 @@ def _qkv_glue_kernel(
     if WRITE_KV:
         NP: tl.constexpr = NQP + 2 * NKP
     else:
-        NP: tl.constexpr = NQP
+        NP: tl.constexpr = NQP  # type: ignore[no-redef]
     pid = tl.program_id(0).to(tl.int64)
     t = pid // NP
     part = (pid % NP).to(tl.int32)
@@ -130,7 +133,9 @@ def _qkv_glue_kernel(
     if part < NQP:
         rbq = tl.arange(0, RQ)
         row_off = (part * RQ + rbq) * HD
-        n1, n2 = _norm_rope_rows(x_row, row_off, qw_ptr, cs_row, eps, offs, HALF, ROT, True, True)
+        n1, n2 = _norm_rope_rows(
+            x_row, row_off, qw_ptr, cs_row, eps, offs, HALF, ROT, True, True
+        )
         qs = tl.load(qs_ptr)
         o = qo_ptr + t * stride_qo + row_off[:, None] + offs[None, :]
         tl.store(o, _fp8(n1, qs, FP8_MAX, fp8_ty))
@@ -145,19 +150,49 @@ def _qkv_glue_kernel(
                 if part < NQP + NKP:
                     h = (part - NQP) * RKV + rbk
                     n1, n2 = _norm_rope_rows(
-                        x_row, NQ * HD + h * HD, kw_ptr, cs_row, eps, offs, HALF, ROT, True, True
+                        x_row,
+                        NQ * HD + h * HD,
+                        kw_ptr,
+                        cs_row,
+                        eps,
+                        offs,
+                        HALF,
+                        ROT,
+                        True,
+                        True,
                     )
                     ks = tl.load(ks_ptr)
-                    o = kc_ptr + blk * stride_kb + off * stride_ks + h[:, None] * stride_kh + offs[None, :]
+                    o = (
+                        kc_ptr
+                        + blk * stride_kb
+                        + off * stride_ks
+                        + h[:, None] * stride_kh
+                        + offs[None, :]
+                    )
                     tl.store(o, _fp8(n1, ks, FP8_MAX, fp8_ty))
                     tl.store(o + HALF, _fp8(n2, ks, FP8_MAX, fp8_ty))
                 else:
                     h = (part - NQP - NKP) * RKV + rbk
                     n1, n2 = _norm_rope_rows(
-                        x_row, (NQ + NKV) * HD + h * HD, kw_ptr, cs_row, eps, offs, HALF, ROT, False, False
+                        x_row,
+                        (NQ + NKV) * HD + h * HD,
+                        kw_ptr,
+                        cs_row,
+                        eps,
+                        offs,
+                        HALF,
+                        ROT,
+                        False,
+                        False,
                     )
                     vs = tl.load(vs_ptr)
-                    o = vc_ptr + blk * stride_vb + off * stride_vs + h[:, None] * stride_vh + offs[None, :]
+                    o = (
+                        vc_ptr
+                        + blk * stride_vb
+                        + off * stride_vs
+                        + h[:, None] * stride_vh
+                        + offs[None, :]
+                    )
                     tl.store(o, _fp8(n1, vs, FP8_MAX, fp8_ty))
                     tl.store(o + HALF, _fp8(n2, vs, FP8_MAX, fp8_ty))
 
@@ -200,6 +235,8 @@ def qkv_glue(
     nparts = num_heads // rq + (2 * (num_kv_heads // rkv) if write_kv else 0)
     grid = (num_tokens * nparts,)
     if write_kv:
+        assert key_cache is not None and value_cache is not None
+        assert slot_mapping is not None
         strides = (*key_cache.stride()[:3], *value_cache.stride()[:3])
         block_size = key_cache.shape[1]
         slots, nslots = slot_mapping, slot_mapping.shape[0]
@@ -263,7 +300,7 @@ def _gemma4_qkv_glue_impl(
     )
     key_cache = value_cache = None
     if write_kv and layer_slot_mapping is not None and kv_cache.numel() > 0:
-        impl = attn_layer.impl
+        impl: Any = attn_layer.impl
         key_cache, value_cache = impl._split_kv_cache(kv_cache)
         key_cache = key_cache.view(impl.fp8_dtype)
         value_cache = value_cache.view(impl.fp8_dtype)

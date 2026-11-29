@@ -59,15 +59,33 @@ def test_qkv_glue(head_dim: int, rot_pairs: int, write_kv: bool, num_tokens: int
     slots[::5] = -1
 
     q = qkv_glue(
-        qkv, pos, cos_sin, q_w, k_w, *scales,
-        kc if write_kv else None, vc if write_kv else None,
-        slots if write_kv else None, NQ, NKV, head_dim, rot_pairs, EPS,
-    )  # fmt: skip
+        qkv,
+        pos,
+        cos_sin,
+        q_w,
+        k_w,
+        scales[0],
+        scales[1],
+        scales[2],
+        kc if write_kv else None,
+        vc if write_kv else None,
+        slots if write_kv else None,
+        NQ,
+        NKV,
+        head_dim,
+        rot_pairs,
+        EPS,
+    )
 
     def check(out, ref):
         torch.testing.assert_close(out.float(), ref.float(), rtol=0.14, atol=1e-2)
 
-    q_ref = _rope(_rms(qkv[:, : NQ * head_dim].view(-1, NQ, head_dim), q_w), cos_sin, pos, rot_pairs)
+    q_ref = _rope(
+        _rms(qkv[:, : NQ * head_dim].view(-1, NQ, head_dim), q_w),
+        cos_sin,
+        pos,
+        rot_pairs,
+    )
     check(q, _fp8(q_ref, scales[0]).view(num_tokens, -1))
     if not write_kv:
         return
