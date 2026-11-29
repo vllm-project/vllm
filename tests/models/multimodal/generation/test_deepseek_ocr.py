@@ -214,6 +214,10 @@ class TestAbsPosEmbedCache:
             (clip_emb, 3 * 3 + 1, 3),
             (step3_emb, 3 * 3, 3),
         ]:
+            torch.nn.init.constant_(module.patch_embedding.weight, 0.01)
+            if module.patch_embedding.bias is not None:
+                torch.nn.init.zeros_(module.patch_embedding.bias)
+
             expected = interpolate_cls_abs_pos(
                 module.position_embedding(module.position_ids), tgt_grid
             )
