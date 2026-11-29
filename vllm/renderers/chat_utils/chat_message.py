@@ -617,6 +617,8 @@ def parse_chat_message_content(
     role = message["role"]
     content = message.get("content")
     reasoning = message.get("reasoning")
+    if reasoning is None:
+        reasoning = message.get("reasoning_content")
 
     if isinstance(reasoning, dict) and reasoning.get("type") == "prompt_embeds":
         reasoning = parse_chat_message_content_parts(

@@ -70,6 +70,38 @@ def test_assistant_reasoning_is_mirrored_to_reasoning_content():
     assert conv_msg.get("reasoning_content") == "2+2 equals 4"
 
 
+def test_assistant_reasoning_content_is_preserved():
+    """`reasoning_content` is preserved and mirrored to `reasoning` (e.g. for
+    `/tokenize` and offline `LLM.chat`, which do not run `ChatCompletionRequest`
+    field normalization)."""
+    conv_msg = _parse_one(
+        {
+            "role": "assistant",
+            "content": "4",
+            "reasoning_content": "2+2 equals 4",
+        }
+    )
+
+    assert conv_msg.get("reasoning") == "2+2 equals 4"
+    assert conv_msg.get("reasoning_content") == "2+2 equals 4"
+
+
+def test_assistant_reasoning_takes_precedence_over_reasoning_content():
+    """When both `reasoning` and `reasoning_content` are provided, `reasoning`
+    takes precedence."""
+    conv_msg = _parse_one(
+        {
+            "role": "assistant",
+            "content": "4",
+            "reasoning": "primary",
+            "reasoning_content": "fallback",
+        }
+    )
+
+    assert conv_msg.get("reasoning") == "primary"
+    assert conv_msg.get("reasoning_content") == "primary"
+
+
 def test_assistant_without_reasoning_sets_neither_field():
     """No reasoning in, no reasoning keys out: no empty thinking block in templates."""
     conv_msg = _parse_one({"role": "assistant", "content": "Hi"})
@@ -81,7 +113,12 @@ def test_assistant_without_reasoning_sets_neither_field():
 def test_non_assistant_reasoning_is_not_mirrored():
     """Only assistant turns carry reasoning; a user turn must not."""
     conv_msg = _parse_one(
-        {"role": "user", "content": "Hi", "reasoning": "should be ignored"}
+        {
+            "role": "user",
+            "content": "Hi",
+            "reasoning": "should be ignored",
+            "reasoning_content": "also ignored",
+        }
     )
 
     assert "reasoning" not in conv_msg
