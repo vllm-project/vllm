@@ -353,3 +353,289 @@ def test_spec_verify_block_m_grouping_and_launch_kwargs() -> None:
     assert "num_warps" not in decode_kwargs
     assert "num_stages" not in decode_kwargs
     assert decode_reduce
+
+
+@torch.inference_mode()
+def test_reduce_segments_diffkv_leaves_graph_padding_untouched() -> None:
+    """Graph-capture padding sequences (seq_len == 0) must return early without
+    dividing by zero or overwriting the padding rows of `out`."""
+    torch.set_default_device(DEVICE_TYPE)
+    num_heads, head_size_v, num_segs = 4, 64, 4
+    sentinel = 7.5
+    out = torch.full((3, num_heads, head_size_v), sentinel, dtype=torch.bfloat16)
+    segm_output = torch.zeros(
+        (3, num_heads, num_segs, head_size_v), dtype=torch.float32
+    )
+    segm_max = torch.full((3, num_heads, num_segs), float("-inf"), dtype=torch.float32)
+    segm_expsum = torch.zeros((3, num_heads, num_segs), dtype=torch.float32)
+
+    # Active rows 0 and 2 hold finite segment partials; padding row 1 holds NaN.
+    segm_output[0, :, 0, :] = 1.5
+    segm_max[0, :, 0] = 0.0
+    segm_expsum[0, :, 0] = 1.0
+    segm_output[1].fill_(float("nan"))
+    segm_max[1].fill_(float("nan"))
+    segm_expsum[1].fill_(float("nan"))
+    segm_output[2, :, 0, :] = -2.25
+    segm_max[2, :, 0] = -1.0
+    segm_expsum[2, :, 0] = 1.0
+
+    seq_lens = torch.tensor([128, 0, 64], dtype=torch.int32)
+    cu_q = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    diffkv_module.kernel_reduce_segments_diffkv[(3, num_heads)](
+        out,
+        segm_output,
+        segm_max,
+        segm_expsum,
+        seq_lens,
+        3,
+        num_heads,
+        out.stride(0),
+        out.stride(1),
+        16,
+        head_size_v,
+        head_size_v,
+        cu_q,
+        1,
+        num_segs,
+    )
+    torch.testing.assert_close(out[0], torch.full_like(out[0], 1.5))
+    assert torch.equal(out[1], torch.full_like(out[1], sentinel))
+    torch.testing.assert_close(out[2], torch.full_like(out[2], -2.25))
+
+
+@pytest.mark.parametrize(
+    "empty_state",
+    [
+        "zero_max_zero_expsum",
+        "neginf_max_one_expsum",
+        "stale_nan_output_neginf_max",
+        "stale_nan_max_zero_expsum",
+        "stale_nan_expsum",
+        "inf_expsum_neginf_max",
+        "inf_expsum_finite_max",
+        "posinf_max_finite_expsum",
+    ],
+)
+@torch.inference_mode()
+def test_reduce_segments_diffkv_ignores_empty_softmax_states(
+    empty_state: str,
+) -> None:
+    """Empty or unvisited segments must not bias overall_max or inject NaN."""
+    torch.set_default_device(DEVICE_TYPE)
+    num_heads, head_size_v, num_segs = 4, 64, 4
+    out = torch.empty((1, num_heads, head_size_v), dtype=torch.bfloat16)
+    segm_output = torch.zeros(
+        (1, num_heads, num_segs, head_size_v), dtype=torch.float32
+    )
+    segm_max = torch.full((1, num_heads, num_segs), float("-inf"), dtype=torch.float32)
+    segm_expsum = torch.zeros((1, num_heads, num_segs), dtype=torch.float32)
+
+    if empty_state == "zero_max_zero_expsum":
+        segm_max.zero_()
+    elif empty_state == "neginf_max_one_expsum":
+        segm_expsum.fill_(1.0)
+    elif empty_state == "stale_nan_output_neginf_max":
+        segm_output.fill_(float("nan"))
+    elif empty_state == "stale_nan_max_zero_expsum":
+        segm_max.fill_(float("nan"))
+        segm_output.fill_(float("nan"))
+    elif empty_state == "stale_nan_expsum":
+        segm_max.zero_()
+        segm_expsum.fill_(float("nan"))
+        segm_output.fill_(float("nan"))
+    elif empty_state == "inf_expsum_neginf_max":
+        segm_expsum.fill_(float("inf"))
+        segm_output.fill_(float("nan"))
+    elif empty_state == "inf_expsum_finite_max":
+        segm_max.zero_()
+        segm_expsum.fill_(float("inf"))
+        segm_output.fill_(float("nan"))
+    elif empty_state == "posinf_max_finite_expsum":
+        segm_max.fill_(float("inf"))
+        segm_expsum.fill_(1.0)
+        segm_output.fill_(float("nan"))
+
+    # Valid segment has strongly negative max (-120.0), so any spurious 0.0 max
+    # from an empty segment would underflow exp(-120) to 0 and wipe the output.
+    segm_output[0, :, 0, :] = 2.0
+    segm_max[0, :, 0] = -120.0
+    segm_expsum[0, :, 0] = 1.0
+
+    seq_lens = torch.tensor([128], dtype=torch.int32)
+    cu_q = torch.tensor([0, 1], dtype=torch.int32)
+    diffkv_module.kernel_reduce_segments_diffkv[(1, num_heads)](
+        out,
+        segm_output,
+        segm_max,
+        segm_expsum,
+        seq_lens,
+        1,
+        num_heads,
+        out.stride(0),
+        out.stride(1),
+        16,
+        head_size_v,
+        head_size_v,
+        cu_q,
+        1,
+        num_segs,
+    )
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, torch.full_like(out, 2.0))
+
+
+@torch.inference_mode()
+def test_reduce_segments_diffkv_all_invalid_segments_return_zero() -> None:
+    """A positive-length query whose segments are all empty/invalid must emit
+    zeros via the zero-denominator fallback rather than NaN."""
+    torch.set_default_device(DEVICE_TYPE)
+    num_heads, head_size_v, num_segs = 4, 64, 4
+    out = torch.full((1, num_heads, head_size_v), float("nan"), dtype=torch.bfloat16)
+    segm_output = torch.full(
+        (1, num_heads, num_segs, head_size_v), float("nan"), dtype=torch.float32
+    )
+    segm_max = (
+        torch.tensor(
+            [float("-inf"), 0.0, float("nan"), float("-inf")], dtype=torch.float32
+        )
+        .view(1, 1, num_segs)
+        .expand(1, num_heads, num_segs)
+        .contiguous()
+    )
+    segm_expsum = (
+        torch.tensor([1.0, 0.0, float("nan"), float("inf")], dtype=torch.float32)
+        .view(1, 1, num_segs)
+        .expand(1, num_heads, num_segs)
+        .contiguous()
+    )
+
+    seq_lens = torch.tensor([128], dtype=torch.int32)
+    cu_q = torch.tensor([0, 1], dtype=torch.int32)
+    diffkv_module.kernel_reduce_segments_diffkv[(1, num_heads)](
+        out,
+        segm_output,
+        segm_max,
+        segm_expsum,
+        seq_lens,
+        1,
+        num_heads,
+        out.stride(0),
+        out.stride(1),
+        16,
+        head_size_v,
+        head_size_v,
+        cu_q,
+        1,
+        num_segs,
+    )
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, torch.zeros_like(out))
+
+
+@torch.inference_mode()
+def test_diffkv_3d_sinks_and_sliding_window_matches_reference() -> None:
+    """End-to-end 3D decode with sinks and a sliding window where early splits
+    are fully masked must preserve single-counted sink normalization and match
+    the dense reference."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(11)
+    num_q_heads, num_kv_heads, head_qk, head_v, block_size = 4, 1, 128, 64, 16
+    kv_len, sliding_window = 256, 32
+    num_blocks = kv_len // block_size
+    dtype = torch.bfloat16
+    scale = head_qk**-0.5
+
+    q = torch.randn(1, num_q_heads, head_qk, dtype=dtype)
+    k = torch.randn(num_blocks, block_size, num_kv_heads, head_qk, dtype=dtype)
+    v = torch.randn(num_blocks, block_size, num_kv_heads, head_v, dtype=dtype)
+    sinks = torch.tensor([0.5, -1.0, 2.0, -0.25], dtype=torch.float32)
+    block_table = torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0)
+
+    segm_output, segm_max, segm_expsum = _alloc_segm_buffers(8, num_q_heads, head_v)
+    segm_output.fill_(float("nan"))
+    segm_max.fill_(float("nan"))
+    segm_expsum.fill_(float("nan"))
+
+    out = torch.empty((1, num_q_heads, head_v), dtype=dtype)
+    unified_attention_diffkv(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+        seqused_k=torch.tensor([kv_len], dtype=torch.int32),
+        softmax_scale=scale,
+        causal=True,
+        window_size=(sliding_window - 1, 0),
+        block_table=block_table,
+        softcap=0.0,
+        max_seqlen_q=1,
+        sinks=sinks,
+        seq_threshold_3D=8,
+        num_par_softmax_segments=NUM_PAR_SOFTMAX_SEGMENTS,
+        softmax_segm_output=segm_output,
+        softmax_segm_max=segm_max,
+        softmax_segm_expsum=segm_expsum,
+    )
+
+    # Dense FP32 reference over the visible sliding window + per-head sink.
+    k_win = (
+        k.reshape(kv_len, num_kv_heads, head_qk)[-sliding_window:]
+        .float()
+        .repeat_interleave(num_q_heads, dim=1)
+    )
+    v_win = (
+        v.reshape(kv_len, num_kv_heads, head_v)[-sliding_window:]
+        .float()
+        .repeat_interleave(num_q_heads, dim=1)
+    )
+    scores = torch.einsum("hd,khd->hk", q[0].float(), k_win) * scale
+    logits = torch.cat([scores, sinks[:, None]], dim=-1)
+    probs = torch.softmax(logits, dim=-1)[:, :sliding_window]
+    ref = torch.einsum("hk,khd->hd", probs, v_win).unsqueeze(0).to(dtype)
+
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@torch.inference_mode()
+def test_diffkv_2d_all_masked_query_rows_return_zero_not_nan() -> None:
+    """When graph-capture dummy seq_len < query_len leaves early causal rows
+    with no visible keys (L == 0), the 2D epilogue must emit 0 instead of NaN."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(7)
+    num_q_heads, num_kv_heads, head_qk, head_v, block_size = 4, 1, 128, 64, 16
+    dtype = torch.bfloat16
+    scale = head_qk**-0.5
+
+    q = torch.randn(4, num_q_heads, head_qk, dtype=dtype)
+    k = torch.randn(2, block_size, num_kv_heads, head_qk, dtype=dtype)
+    v = torch.randn(2, block_size, num_kv_heads, head_v, dtype=dtype)
+    out = torch.empty((4, num_q_heads, head_v), dtype=dtype)
+    unified_attention_diffkv(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=torch.tensor([0, 4], dtype=torch.int32),
+        seqused_k=torch.tensor([2], dtype=torch.int32),
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=torch.tensor([[0]], dtype=torch.int32),
+        softcap=0.0,
+        max_seqlen_q=4,
+    )
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out[:2], torch.zeros_like(out[:2]))
+    # Rows 2 and 3 correspond to abs positions 0 and 1 over keys [0..1].
+    k_ref = k[0, :2].float().repeat_interleave(num_q_heads, dim=1)
+    v_ref = v[0, :2].float().repeat_interleave(num_q_heads, dim=1)
+    scores = torch.einsum("qhd,khd->hqk", q[2:].float(), k_ref) * scale
+    causal_mask = torch.triu(torch.ones((2, 2), dtype=torch.bool), diagonal=1)
+    scores = scores.masked_fill(causal_mask[None, :, :], float("-inf"))
+    ref_valid = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v_ref).to(
+        dtype
+    )
+    torch.testing.assert_close(out[2:], ref_valid, atol=2e-2, rtol=2e-2)
