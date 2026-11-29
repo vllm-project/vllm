@@ -1,22 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
 from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.linear_attention.kernel import LinearAttnSelectorConfig
 from vllm.model_executor.layers.linear_attention.replayssm.plan import (
+    ReplaySSMDecodePlan,
     ReplaySSMRingPlanner,
     get_replayssm_align_block_size,
 )
 from vllm.platforms.interface import PlatformEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from .base import M, SSUBuffers, SSULayer
+from .base import SSUBuffers, SSUDecodeMetadata, SSULayer
 from .replayssm_base import MambaReplaySSMKernel, ReplaySSMLayer
 from .triton import triton_stochastic_rounding_reasons
 
@@ -35,6 +36,33 @@ class TritonReplaySSMBuffers(SSUBuffers):
     bc_pre: torch.Tensor
     # The ring alignment with prefix caching, else 0.
     align_block_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class TritonReplaySSMDecodeMetadata(SSUDecodeMetadata):
+    """The decode rows plus the step's ring plan, which the step lifecycle
+    fills before the forward, and the B·C scratch."""
+
+    bc_pre: torch.Tensor
+    """`(num_rows, ngroups, buffer_len)` precomputed B·C products."""
+    ring_plan: ReplaySSMDecodePlan
+
+
+@dataclass(frozen=True, slots=True)
+class TritonReplaySSMPlanner(ReplaySSMRingPlanner):
+    """Plans each group's step from its Mamba metadata, whose decode rows'
+    ring plan is in this kernel's metadata."""
+
+    def plan_group(self, layer: Any, metadata: "BaseMambaAttentionMetadata") -> None:
+        plan = None
+        if metadata.num_decodes:
+            assert isinstance(metadata.ssu_decode, TritonReplaySSMDecodeMetadata)
+            plan = metadata.ssu_decode.ring_plan
+        self.plan_rows(
+            layer,
+            metadata.state_indices_tensor_p if metadata.num_prefills else None,
+            plan,
+        )
 
 
 class TritonReplaySSMKernel(MambaReplaySSMKernel):
@@ -64,7 +92,7 @@ class TritonReplaySSMKernel(MambaReplaySSMKernel):
     def make_step_lifecycle(
         cls, layers_by_group: "Sequence[GroupLayers]"
     ) -> ReplaySSMRingPlanner:
-        return ReplaySSMRingPlanner.from_groups(layers_by_group)
+        return TritonReplaySSMPlanner.from_groups(layers_by_group)
 
     @classmethod
     def allocate_buffers(
@@ -96,22 +124,29 @@ class TritonReplaySSMKernel(MambaReplaySSMKernel):
 
     @classmethod
     def prepare_metadata(
-        cls, buffers: SSUBuffers | None, metadata: M, num_rows: int, padded: bool
-    ) -> M:
+        cls,
+        buffers: SSUBuffers | None,
+        state_indices: torch.Tensor,
+        query_start_loc: torch.Tensor | None,
+        num_accepted_tokens: torch.Tensor | None,
+        seq_lens: torch.Tensor,
+        padded: bool,
+    ) -> TritonReplaySSMDecodeMetadata:
         assert isinstance(buffers, TritonReplaySSMBuffers)
+        num_rows = state_indices.shape[0]
         # Padded rows have NULL_BLOCK_ID slots and are planned as no-ops.
-        return replace(
-            metadata,
-            write_pos_d=buffers.write_pos[:num_rows],
-            is_flush_d=buffers.is_flush[:num_rows],
-            bc_pre_scratch=buffers.bc_pre[:num_rows],
-            # All rows, so a padded full-CUDA-graph batch can reuse it.
-            replayssm_seq_lens_d=(
-                metadata.seq_lens[: metadata.num_reqs]
-                if buffers.align_block_size
-                else None
+        return TritonReplaySSMDecodeMetadata(
+            state_indices,
+            query_start_loc,
+            num_accepted_tokens,
+            bc_pre=buffers.bc_pre[:num_rows],
+            ring_plan=ReplaySSMDecodePlan(
+                state_indices,
+                buffers.write_pos[:num_rows],
+                buffers.is_flush[:num_rows],
+                seq_lens if buffers.align_block_size else None,
+                buffers.align_block_size,
             ),
-            replayssm_align_block_size=buffers.align_block_size,
         )
 
     @staticmethod
@@ -127,7 +162,7 @@ class TritonReplaySSMKernel(MambaReplaySSMKernel):
     def forward(
         cls,
         layer: SSULayer,
-        metadata: "BaseMambaAttentionMetadata",
+        metadata: SSUDecodeMetadata,
         state: torch.Tensor,
         x: torch.Tensor,
         dt: torch.Tensor,
@@ -140,8 +175,8 @@ class TritonReplaySSMKernel(MambaReplaySSMKernel):
         z: torch.Tensor | None = None,
     ) -> None:
         layer = cast(ReplaySSMLayer, layer)
-        assert metadata.state_indices_tensor_d is not None
-        assert metadata.write_pos_d is not None and metadata.is_flush_d is not None
+        assert isinstance(metadata, TritonReplaySSMDecodeMetadata)
+        plan = metadata.ring_plan
         x_cache, B_cache, dt_cache = layer.kv_cache[2:5]
         mamba_config = layer.mamba_config
         cls._fn()(
@@ -157,11 +192,11 @@ class TritonReplaySSMKernel(MambaReplaySSMKernel):
             x_cache=x_cache,
             dt_cache=dt_cache,
             B_cache=B_cache,
-            bc_pre=metadata.bc_pre_scratch,
-            write_pos=metadata.write_pos_d,
-            is_flush=metadata.is_flush_d,
+            bc_pre=metadata.bc_pre,
+            write_pos=plan.write_pos,
+            is_flush=plan.is_flush,
             max_cache_len=layer.ssu_state.buffer_len,
-            state_batch_indices=metadata.state_indices_tensor_d,
+            state_batch_indices=metadata.state_indices,
             out=out,
             enable_stochastic_rounding=mamba_config.enable_stochastic_rounding,
             cache_philox_rounds=mamba_config.stochastic_rounding_philox_rounds,

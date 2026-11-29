@@ -800,9 +800,10 @@ class MambaMixer2(MambaBase, PluggableLayer):
             preallocated_ssm_out_d = preallocated_ssm_out_d.view(
                 num_decode_tokens, -1, self.head_dim
             )
+            assert attn_metadata.ssu_decode is not None
             self.ssu_kernel.forward(
                 self,
-                attn_metadata,
+                attn_metadata.ssu_decode,
                 ssm_state,
                 hidden_states_d,
                 dt_d,

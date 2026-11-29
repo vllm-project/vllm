@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import torch
 
 from vllm.config.mamba import MambaBackendEnum
 from vllm.platforms.interface import PlatformEnum
 
-from .base import SSULayer
+from .base import SSUDecodeMetadata, SSULayer
 from .replayssm_base import ReplaySSMLayer
 from .replayssm_tracker import TrackerReplaySSMKernel
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
 
 
 class TritonReplaySSMSpecKernel(TrackerReplaySSMKernel):
@@ -48,7 +45,7 @@ class TritonReplaySSMSpecKernel(TrackerReplaySSMKernel):
     def forward(
         cls,
         layer: SSULayer,
-        metadata: "BaseMambaAttentionMetadata",
+        metadata: SSUDecodeMetadata,
         state: torch.Tensor,
         x: torch.Tensor,
         dt: torch.Tensor,
@@ -61,8 +58,7 @@ class TritonReplaySSMSpecKernel(TrackerReplaySSMKernel):
         z: torch.Tensor | None = None,
     ) -> None:
         layer = cast(ReplaySSMLayer, layer)
-        assert metadata.replayssm_state_indices_d is not None
-        assert metadata.query_start_loc_d is not None
+        assert metadata.query_start_loc is not None
         x_cache, B_cache, dt_cache, trackers = layer.kv_cache[2:]
         assert x_cache.size(2) == cls.ring_len(
             layer.ssu_state.buffer_len, layer.ssu_state.num_spec
@@ -80,9 +76,9 @@ class TritonReplaySSMSpecKernel(TrackerReplaySSMKernel):
             B,
             C,
             out,
-            cu_seqlens=metadata.query_start_loc_d,
+            cu_seqlens=metadata.query_start_loc,
             max_seqlen=1 + layer.ssu_state.num_spec,
-            state_batch_indices=metadata.replayssm_state_indices_d,
+            state_batch_indices=metadata.state_indices,
             D=D,
             dt_bias=dt_bias,
             dt_softplus=True,

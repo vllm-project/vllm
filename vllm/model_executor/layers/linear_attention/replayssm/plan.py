@@ -122,11 +122,27 @@ def plan_replayssm_decode(
 
 
 @dataclass(frozen=True, slots=True)
+class ReplaySSMDecodePlan:
+    """A step's ReplaySSM standard-decode rows, as `plan_replayssm_decode`
+    plans them into the persistent `write_pos` and `is_flush` the forward
+    reads."""
+
+    slots: torch.Tensor
+    """`(num_rows,)` or `(num_rows, 1)` state slot of each row."""
+    write_pos: torch.Tensor
+    is_flush: torch.Tensor
+    seq_lens: torch.Tensor | None
+    """Each row's sequence length when `align_block_size` > 0, else None."""
+    align_block_size: int
+
+
+@dataclass(frozen=True, slots=True)
 class ReplaySSMRingPlanner:
     """The step lifecycle of ReplaySSM decodes that read planned ring
     positions (Triton standard decode, Gated DeltaNet): before each forward,
     per cache group, it empties the rings of the step's prefill slots and
-    plans the step's decode rows."""
+    plans the step's decode rows. It reads them through the group metadata's
+    `replayssm_step()`, unless its owner overrides `plan_group`."""
 
     # One layer per group: the group's layers share its metadata, and it plans
     # in that layer's in-page ring trackers.
@@ -150,22 +166,34 @@ class ReplaySSMRingPlanner:
         for name, layer in self.groups:
             metadata = attn_metadata.get(name)
             # Memory profiling builds no Mamba metadata.
-            if metadata is None:
-                continue
-            prefill_slots, decode_slots = metadata.replayssm_step_slots()
-            ring_start = layer.kv_cache[-1][:, 0]
-            if prefill_slots is not None:
-                ring_start.index_fill_(0, prefill_slots.long(), 0)
-            if decode_slots is not None:
-                plan_replayssm_decode(
-                    ring_start,
-                    decode_slots,
-                    metadata.write_pos_d,
-                    metadata.is_flush_d,
-                    buffer_len=layer.ssu_state.buffer_len,
-                    seq_lens=metadata.replayssm_seq_lens_d,
-                    align_block_size=metadata.replayssm_align_block_size,
-                )
+            if metadata is not None:
+                self.plan_group(layer, metadata)
+
+    def plan_group(self, layer: Any, metadata: Any) -> None:
+        """Plan one cache group's step from its metadata."""
+        self.plan_rows(layer, *metadata.replayssm_step())
+
+    def plan_rows(
+        self,
+        layer: Any,
+        prefill_slots: torch.Tensor | None,
+        plan: ReplaySSMDecodePlan | None,
+    ) -> None:
+        """Empty the prefill slots' rings and plan the decode rows, in `layer`'s
+        in-page ring trackers."""
+        ring_start = layer.kv_cache[-1][:, 0]
+        if prefill_slots is not None:
+            ring_start.index_fill_(0, prefill_slots.long(), 0)
+        if plan is not None:
+            plan_replayssm_decode(
+                ring_start,
+                plan.slots,
+                plan.write_pos,
+                plan.is_flush,
+                buffer_len=layer.ssu_state.buffer_len,
+                seq_lens=plan.seq_lens,
+                align_block_size=plan.align_block_size,
+            )
 
 
 def get_replayssm_align_block_size(cache_config: CacheConfig, block_size: int) -> int:

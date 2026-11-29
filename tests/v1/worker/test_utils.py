@@ -36,9 +36,12 @@ from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_flashin
     FlashInferReplaySSMKernel,
 )
 from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_triton import (
+    TritonReplaySSMDecodeMetadata,
     TritonReplaySSMKernel,
+    TritonReplaySSMPlanner,
 )
 from vllm.model_executor.layers.linear_attention.replayssm.plan import (
+    ReplaySSMDecodePlan,
     ReplaySSMRingPlanner,
 )
 from vllm.model_executor.layers.linear_attention.replayssm.state import (
@@ -1684,6 +1687,7 @@ def test_replayssm_ring_planner_empties_prefill_rings_and_plans_decode_rows():
     )
     write_pos = torch.full((2,), -1, **ints)
     is_flush = torch.zeros(2, dtype=torch.int8, device=device)
+    decode_slots = torch.tensor([[3], [2]], **ints)
     metadata = BaseMambaAttentionMetadata(
         num_prefills=1,
         num_prefill_tokens=8,
@@ -1693,14 +1697,19 @@ def test_replayssm_ring_planner_empties_prefill_rings_and_plans_decode_rows():
         has_initial_states_p=None,
         query_start_loc_p=None,
         state_indices_tensor_p=torch.tensor([1], **ints),
-        state_indices_tensor_d=torch.tensor([[3], [2]], **ints),
+        state_indices_tensor_d=decode_slots,
         query_start_loc_d=None,
         num_accepted_tokens=None,
         seq_lens=torch.tensor([9, 9, 8], **ints),
-        write_pos_d=write_pos,
-        is_flush_d=is_flush,
+        ssu_decode=TritonReplaySSMDecodeMetadata(
+            decode_slots,
+            None,
+            None,
+            bc_pre=torch.empty(0, device=device),
+            ring_plan=ReplaySSMDecodePlan(decode_slots, write_pos, is_flush, None, 0),
+        ),
     )
-    ReplaySSMRingPlanner([("layers.0.mixer", layer)]).record_step(
+    TritonReplaySSMPlanner([("layers.0.mixer", layer)]).record_step(
         {"layers.0.mixer": metadata}
     )
     assert write_pos.tolist() == [2, 3]
