@@ -82,7 +82,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .utils import (
+    create_scheduler,
+    mamba_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -7712,3 +7717,371 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     # The prediction is exact: everything reserved was taken.
     assert pool.get_num_free_blocks() == 0
     pool.free_blocks(filler)
+
+
+def _commit_prefix_request(manager: KVCacheManager, request: Request) -> None:
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(request)
+    assert (
+        manager.allocate_slots(
+            request,
+            request.num_tokens - num_computed_tokens,
+            num_computed_tokens,
+            computed_blocks,
+        )
+        is not None
+    )
+
+
+def test_waiting_prefix_memo_repeated_lookup_zero_probes():
+    """Repeated waiting lookups reuse memoized blocks in O(1) without probing."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=40),
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    assert manager._waiting_prefix_memo_eligible
+
+    prefix = list(range(8 * block_size))
+    producer = make_request("producer", prefix + [900], block_size, sha256)
+    _commit_prefix_request(manager, producer)
+    manager.free(producer)
+
+    waiting_req = make_request("wait_0", prefix + [901], block_size, sha256)
+    probe_calls = 0
+    orig_get_cached_block = manager.block_pool.get_cached_block
+
+    def tracked_get_cached_block(block_hash, kv_cache_group_ids):
+        nonlocal probe_calls
+        probe_calls += 1
+        return orig_get_cached_block(block_hash, kv_cache_group_ids)
+
+    manager.block_pool.get_cached_block = tracked_get_cached_block  # type: ignore[method-assign]
+
+    first_blocks, first_tokens, first_boundary = manager.get_computed_blocks(
+        waiting_req
+    )
+    assert first_tokens == 8 * block_size
+    assert first_boundary == 0
+    assert probe_calls == 8
+    assert len(manager._waiting_prefix_memos) == 1
+    expected_ids = [b.block_id for b in first_blocks.blocks[0]]
+    initial_epoch = manager.block_pool.cache_invalidation_epoch
+
+    # 4 repeated waiting retries plus get_num_cached_tokens must take 0 probes.
+    for _ in range(4):
+        blocks, num_tokens, boundary = manager.get_computed_blocks(waiting_req)
+        assert num_tokens == 8 * block_size
+        assert boundary == 0
+        assert [b.block_id for b in blocks.blocks[0]] == expected_ids
+    assert manager.get_num_cached_tokens(waiting_req) == 8 * block_size
+    assert probe_calls == 8
+    assert manager._waiting_prefix_memos[waiting_req].epoch == initial_epoch
+
+
+def test_waiting_prefix_memo_eviction_aba_extension_and_bounds():
+    """Memo detects eviction, ABA hash reuse, tail growth, and max_hit bounds."""
+    block_size = 16
+    memo_mgr = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=32),
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    ref_mgr = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=32),
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    ref_mgr._waiting_prefix_memo_eligible = False
+
+    tokens_8 = list(range(8 * block_size + 1))
+    tokens_12 = list(range(12 * block_size + 1))
+
+    # Populate 8 cached prefix blocks in both managers.
+    for mgr in (memo_mgr, ref_mgr):
+        p = make_request("p1", tokens_8, block_size, sha256)
+        _commit_prefix_request(mgr, p)
+        mgr.free(p)
+
+    w_memo = make_request("w", tokens_12, block_size, sha256)
+    w_ref = make_request("w", tokens_12, block_size, sha256)
+
+    _, n_m, _ = memo_mgr.get_computed_blocks(w_memo)
+    _, n_r, _ = ref_mgr.get_computed_blocks(w_ref)
+    assert n_m == n_r == 8 * block_size
+
+    # Bounded max_cache_hit_length query must neither return extra blocks nor
+    # discard tail blocks from the internal memo; mutating caller slice is safe.
+    bounded_b, bounded_n, _ = memo_mgr.get_computed_blocks(
+        w_memo, max_cache_hit_length=4 * block_size
+    )
+    assert bounded_n == 4 * block_size
+    assert len(bounded_b.blocks[0]) == 4
+    bounded_b.blocks[0].clear()  # type: ignore[union-attr]
+    assert len(memo_mgr._waiting_prefix_memos[w_memo].blocks) == 8
+
+    # Extend prefix to 12 blocks via a second producer (no eviction).
+    for mgr in (memo_mgr, ref_mgr):
+        p2 = make_request("p2", tokens_12, block_size, sha256)
+        cb, nc, _ = mgr.get_computed_blocks(p2)
+        assert mgr.allocate_slots(p2, len(tokens_12) - nc, nc, cb) is not None
+        mgr.free(p2)
+
+    b_m2, n_m2, _ = memo_mgr.get_computed_blocks(w_memo)
+    b_r2, n_r2, _ = ref_mgr.get_computed_blocks(w_ref)
+    assert n_m2 == n_r2 == 12 * block_size
+    assert len(b_m2.blocks[0]) == len(b_r2.blocks[0]) == 12
+
+    # Middle eviction + ABA reuse of physical block 3 (`evict` then reassign hash).
+    target_blk = b_m2.blocks[0][3]
+    epoch_before = memo_mgr.block_pool.cache_invalidation_epoch
+    ver_before = target_blk._hash_lifecycle_version
+    memo_mgr.evict_blocks({target_blk.block_id})
+    ref_mgr.evict_blocks({b_r2.blocks[0][3].block_id})
+    assert memo_mgr.block_pool.cache_invalidation_epoch > epoch_before
+    assert target_blk._hash_lifecycle_version > ver_before
+
+    # Force re-insertion onto `target_blk` with the same hash (ABA).
+    saved_hash = w_memo.block_hashes[3]
+    fake_hash = make_block_hash_with_group_id(saved_hash, 0)
+    target_blk.set_block_hash(fake_hash)
+    memo_mgr.block_pool.cached_block_hash_to_block.insert(fake_hash, target_blk)
+
+    # Even with same hash restored on physical block (ABA), lifecycle version changed.
+    b_m3, n_m3, _ = memo_mgr.get_computed_blocks(w_memo)
+    assert n_m3 >= 3 * block_size
+    assert (
+        memo_mgr._waiting_prefix_memos[w_memo].versions[3]
+        == target_blk._hash_lifecycle_version
+    )
+
+    # Pure eviction parity check (without manual re-insert) matches unmemoized ref.
+    memo_mgr.evict_blocks({target_blk.block_id})
+    b_m4, n_m4, _ = memo_mgr.get_computed_blocks(w_memo)
+    b_r4, n_r4, _ = ref_mgr.get_computed_blocks(w_ref)
+    assert n_m4 == n_r4 == 3 * block_size
+    assert len(b_m4.blocks[0]) == len(b_r4.blocks[0]) == 3
+    # Dropped below _MIN_WAITING_PREFIX_MEMO_BLOCKS (4), so memo is evicted.
+    assert w_memo not in memo_mgr._waiting_prefix_memos
+
+
+def test_waiting_prefix_memo_lifecycle_reset_cow_and_gc():
+    """Verify admission/free/pop/reset/GC cleanup and CoW hash moves."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=40),
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    prefix = list(range(6 * block_size))
+    p = make_request("p", prefix + [1], block_size, sha256)
+    _commit_prefix_request(manager, p)
+    manager.free(p)
+
+    # 1. Failed allocate_slots preserves memo; successful admission removes it.
+    w_fail = make_request("w_fail", prefix + [2], block_size, sha256)
+    cb, nc, _ = manager.get_computed_blocks(w_fail)
+    assert len(manager._waiting_prefix_memos) == 1
+    assert (
+        manager.allocate_slots(
+            w_fail,
+            num_new_tokens=9999,
+            num_new_computed_tokens=nc,
+            new_computed_blocks=cb,
+        )
+        is None
+    )
+    assert len(manager._waiting_prefix_memos) == 1
+    assert (
+        manager.allocate_slots(
+            w_fail,
+            num_new_tokens=1,
+            num_new_computed_tokens=nc,
+            new_computed_blocks=cb,
+        )
+        is not None
+    )
+    assert len(manager._waiting_prefix_memos) == 0
+
+    # 2. Failed reset_prefix_cache (pinned request) preserves hits; succeeded clears.
+    w_pin = make_request("w_pin", prefix + [3], block_size, sha256)
+    _, nc_pin, _ = manager.get_computed_blocks(w_pin)
+    assert nc_pin == 6 * block_size
+    assert len(manager._waiting_prefix_memos) == 1
+    assert not manager.reset_prefix_cache()
+    assert len(manager._waiting_prefix_memos) == 1
+    _, nc_still, _ = manager.get_computed_blocks(w_pin)
+    assert nc_still == 6 * block_size
+
+    # pop_blocks_for_free clears memo on the popped request too.
+    w_pop = make_request("w_pop", prefix + [7], block_size, sha256)
+    _, nc_pop, _ = manager.get_computed_blocks(w_pop)
+    assert nc_pop == 6 * block_size
+    assert w_pop in manager._waiting_prefix_memos
+    popped = manager.pop_blocks_for_free(w_pop)
+    assert popped == []
+    assert w_pop not in manager._waiting_prefix_memos
+
+    manager.free(w_fail)
+    assert manager.reset_prefix_cache()
+    assert len(manager._waiting_prefix_memos) == 0
+    _, nc_after_reset, _ = manager.get_computed_blocks(w_pin)
+    assert nc_after_reset == 0
+
+    # 3. CoW `move_block_hashes` re-points cached hash cleanly.
+    p2 = make_request("p2", prefix + [4], block_size, sha256)
+    _commit_prefix_request(manager, p2)
+    manager.free(p2)
+    w_cow = make_request("w_cow", prefix + [5], block_size, sha256)
+    cb_cow, nc_cow, _ = manager.get_computed_blocks(w_cow)
+    assert nc_cow == 6 * block_size
+    src_blk = cb_cow.blocks[0][2]
+    dst_blk = manager.block_pool.get_new_blocks(1)[0]
+    dst_id = dst_blk.block_id
+    manager.block_pool.move_block_hashes(src_blk, dst_blk)
+    cb_after_cow, nc_after_cow, _ = manager.get_computed_blocks(w_cow)
+    assert nc_after_cow == 6 * block_size
+    assert cb_after_cow.blocks[0][2].block_id == dst_id
+
+    # 4. WeakKeyDictionary releases memo when cancelled waiting Request is GC'd.
+    w_ref = weakref.ref(w_cow)
+    del w_cow
+    gc.collect()
+    assert w_ref() is None
+    assert len(manager._waiting_prefix_memos) == 0
+
+
+def test_waiting_prefix_memo_ineligible_configs_fallback():
+    """Verify unsupported configs disable memoization cleanly without errors."""
+    block_size = 16
+    hybrid_cfg = make_kv_cache_config_hybrid_model(
+        block_size, num_blocks=40, sliding_window_blocks=2
+    )
+    hybrid_mgr = make_kv_cache_manager(
+        hybrid_cfg, max_model_len=2048, enable_caching=True, hash_block_size=block_size
+    )
+    assert not hybrid_mgr._waiting_prefix_memo_eligible
+
+    nocache_mgr = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=40),
+        max_model_len=2048,
+        enable_caching=False,
+        hash_block_size=block_size,
+    )
+    assert not nocache_mgr._waiting_prefix_memo_eligible
+
+    dcp_mgr = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=40),
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=block_size * 2,
+        scheduler_block_size=block_size * 2,
+        dcp_world_size=2,
+    )
+    assert not dcp_mgr._waiting_prefix_memo_eligible
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_waiting_prefix_memo_scheduler_trace_equivalence(async_scheduling: bool):
+    """Sync and Async schedulers produce bit-identical traces with memo on vs off."""
+    block_size = 16
+    shared_prefix = list(range(1000, 1000 + 36 * block_size))  # 576 prefix tokens
+
+    def run_trace(enable_memo: bool) -> tuple[list[tuple], int]:
+        scheduler = create_scheduler(
+            max_num_seqs=16,
+            max_num_batched_tokens=1024,
+            enable_prefix_caching=True,
+            num_blocks=52,
+            block_size=block_size,
+            max_model_len=1024,
+            async_scheduling=async_scheduling,
+        )
+        if not enable_memo:
+            scheduler.kv_cache_manager._waiting_prefix_memo_eligible = False
+
+        probe_calls = 0
+        orig_get_cached_block = scheduler.kv_cache_manager.block_pool.get_cached_block
+
+        def tracked_get_cached_block(block_hash, kv_cache_group_ids):
+            nonlocal probe_calls
+            probe_calls += 1
+            return orig_get_cached_block(block_hash, kv_cache_group_ids)
+
+        scheduler.kv_cache_manager.block_pool.get_cached_block = (  # type: ignore[method-assign]
+            tracked_get_cached_block
+        )
+
+        hasher = get_request_block_hasher(block_size, sha256)
+        reqs = []
+        target_outputs: dict[str, int] = {}
+        for i in range(28):
+            prompt = shared_prefix + [5000 + i * 100 + j for j in range(96)]
+            req = Request(
+                request_id=f"eq-{i}",
+                prompt_token_ids=prompt,
+                sampling_params=SamplingParams(max_tokens=24),
+                pooling_params=None,
+                block_hasher=hasher,
+            )
+            reqs.append(req)
+            target_outputs[req.request_id] = 16
+        # Seed requests in batches to trigger waiting contention and preemption.
+        for r in reqs[:16]:
+            scheduler.add_request(r)
+
+        trace: list[tuple] = []
+        step = 0
+        next_req_idx = 16
+        gen_counts: dict[str, int] = {}
+        while (scheduler.waiting or scheduler.running) and step < 500:
+            if step % 3 == 0 and next_req_idx < len(reqs):
+                scheduler.add_request(reqs[next_req_idx])
+                next_req_idx += 1
+            if step == 18 and scheduler.waiting:
+                # Abort one waiting request mid-flight.
+                victim = scheduler.waiting[-1]
+                scheduler.finish_requests(
+                    victim.request_id, RequestStatus.FINISHED_ABORTED
+                )
+
+            out = scheduler.schedule()
+            new_ids = tuple(r.req_id for r in out.scheduled_new_reqs)
+            cached_ids = tuple(out.scheduled_cached_reqs.req_ids)
+            preempted = tuple(sorted(out.preempted_req_ids or ()))
+            trace.append(
+                (new_ids, cached_ids, preempted, dict(out.num_scheduled_tokens))
+            )
+
+            sampled_token_ids: list[list[int]] = []
+            req_ids: list[str] = []
+            for req_id in out.num_scheduled_tokens:
+                req_ids.append(req_id)
+                req_obj = scheduler.requests[req_id]
+                is_prefill_done = (
+                    req_obj.num_computed_tokens + out.num_scheduled_tokens[req_id]
+                    >= req_obj.num_prompt_tokens
+                )
+                if is_prefill_done:
+                    gen_counts[req_id] = gen_counts.get(req_id, 0) + 1
+                    tok = 2 if gen_counts[req_id] >= target_outputs[req_id] else 100
+                    sampled_token_ids.append([tok])
+                else:
+                    sampled_token_ids.append([])
+
+            model_output = ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=sampled_token_ids,
+            )
+            scheduler.update_from_output(out, model_output)
+            step += 1
+        return trace, probe_calls
+
+    trace_off, probes_off = run_trace(enable_memo=False)
+    trace_on, probes_on = run_trace(enable_memo=True)
+    assert trace_on == trace_off
+    assert probes_on < probes_off

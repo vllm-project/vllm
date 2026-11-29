@@ -166,6 +166,9 @@ class BlockPool:
 
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
+        # Monotonically incremented whenever any cached block hash entry is
+        # removed, moved, or cleared, enabling O(1) validity checks when clean.
+        self.cache_invalidation_epoch: int = 0
 
         self.metrics_collector = metrics_collector
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
@@ -612,6 +615,7 @@ class BlockPool:
                 is not None
             ):
                 removed_hashes.append(block_hash)
+        self.cache_invalidation_epoch += 1
         block.reset_hash()
         return removed_hashes
 
@@ -893,6 +897,7 @@ class BlockPool:
             )
 
         # Remove all hashes from all blocks.
+        self.cache_invalidation_epoch += 1
         for block in self.blocks:
             block.reset_hash()
         self.free_block_queue.reset_cached_head()
