@@ -2425,31 +2425,44 @@ def test_flashinfer_nvfp4_decode_correctness(
     reason="Requires FlashInfer NVFP4 FA2 and XQA on GB10.",
 )
 @pytest.mark.usefixtures("enable_pickle")
-def test_flashinfer_nvfp4_prefill_workspace(vllm_runner):
-    """Chunked prefill uses private no-split scratch with normal XQA decode."""
+@pytest.mark.parametrize("skip_layers", [[], ["0"]], ids=["nvfp4", "mixed-bf16"])
+def test_flashinfer_nvfp4_prefill_workspace(vllm_runner, skip_layers):
+    """NVFP4 prefill keeps private no-split scratch alongside BF16 groups."""
     from vllm import SamplingParams
     from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
 
     def inspect_workspace(worker):
-        return [
-            (
-                builder._get_workspace_buffer() is None,
-                builder._prefill_wrapper._float_workspace_buffer.nbytes,
-                bool(builder._prefill_wrapper._plan_info[-1]),
-                builder.use_xqa,
-            )
+        workspaces = []
+        for builder in (
+            builder
             for groups in worker.model_runner.attn_groups
             for group in groups
             for builder in group.metadata_builders
             if isinstance(builder, FlashInferMetadataBuilder)
-            and builder._prefill_wrapper is not None
-        ]
+        ):
+            workspace = builder._get_workspace_buffer()
+            wrapper = builder._prefill_wrapper
+            assert wrapper is not None
+            scratch = wrapper._float_workspace_buffer
+            workspaces.append(
+                (
+                    builder.cache_dtype,
+                    None if workspace is None else workspace.nbytes,
+                    scratch.nbytes,
+                    bool(wrapper._plan_info[-1]),
+                    builder.use_xqa,
+                    workspace is not None
+                    and workspace.data_ptr() == scratch.data_ptr(),
+                )
+            )
+        return workspaces
 
     with vllm_runner(
         "Qwen/Qwen3-0.6B",
         attention_backend="FLASHINFER",
         dtype="bfloat16",
         kv_cache_dtype="nvfp4",
+        kv_cache_dtype_skip_layers=skip_layers,
         max_model_len=512,
         max_num_batched_tokens=64,
         enable_chunked_prefill=True,
@@ -2464,8 +2477,16 @@ def test_flashinfer_nvfp4_prefill_workspace(vllm_runner):
             use_tqdm=False,
         )
         assert [len(output.outputs[0].token_ids) for output in outputs] == [4, 4]
-        workspaces = model.collective_rpc(inspect_workspace)
-    assert workspaces == [[(True, 256, False, True)]]
+        (workspaces,) = model.collective_rpc(inspect_workspace)
+    assert len(workspaces) == (2 if skip_layers else 1)
+    assert ("nvfp4", None, 256, False, True, False) in workspaces
+    if skip_layers:
+        ((_, shared_size, scratch_size, split_kv, _, uses_shared),) = (
+            row for row in workspaces if row[0] == "auto"
+        )
+        assert shared_size == scratch_size > 256
+        assert split_kv
+        assert uses_shared
 
 
 @pytest.mark.skipif(
