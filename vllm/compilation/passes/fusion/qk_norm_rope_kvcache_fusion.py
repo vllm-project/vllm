@@ -533,7 +533,7 @@ class QkNormRopeKvCachePattern:
         """Restore literal qkv split sizes in a search pattern.
 
         Walks the PatternExpr tree and replaces the (wildcarded) size list of
-        each ``aten.split_with_sizes`` node with the concrete ``sizes`` so that
+        each `aten.split_with_sizes` node with the concrete `sizes` so that
         different attention shapes produce distinct, non-duplicate patterns.
         """
         seen: set[int] = set()
