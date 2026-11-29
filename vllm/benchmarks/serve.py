@@ -574,7 +574,7 @@ def calculate_metrics_for_embeddings(
     outputs: list[RequestFuncOutput],
     dur_s: float,
     selected_percentiles: list[float],
-    goodput_config_dict: dict[str, float] | None = None,
+    goodput_config_dict: dict[str, float],
 ) -> EmbedBenchmarkMetrics:
     """Calculate the metrics for the embedding requests.
 
@@ -582,16 +582,12 @@ def calculate_metrics_for_embeddings(
         outputs: The outputs of the requests.
         dur_s: The duration of the benchmark.
         selected_percentiles: The percentiles to select.
-        goodput_config_dict: SLO thresholds in milliseconds. Pooling only
-            supports ``e2el``.
+        goodput_config_dict: The goodput configuration.
 
     Returns:
         The calculated benchmark metrics.
 
     """
-    if goodput_config_dict is None:
-        goodput_config_dict = {}
-
     total_input = 0
     total_input_sequences = 0
     completed = 0
@@ -607,9 +603,11 @@ def calculate_metrics_for_embeddings(
         else:
             failed += 1
 
-    if goodput_config_dict and "e2el" in goodput_config_dict:
-        e2el_slo = goodput_config_dict["e2el"] / MILLISECONDS_TO_SECONDS_CONVERSION
-        good_completed = sum(latency <= e2el_slo for latency in e2els)
+    if "e2el" in goodput_config_dict:
+        e2el_slo_s = goodput_config_dict["e2el"] / MILLISECONDS_TO_SECONDS_CONVERSION
+        for latency in e2els:
+            if e2el_slo_s >= latency:
+                good_completed += 1
 
     if completed == 0:
         warnings.warn(
@@ -1602,8 +1600,7 @@ async def benchmark(
 
 
 def check_goodput_args(args, *, pooling: bool = False):
-    # Check and parse goodput arguments.
-    # Pooling requests have no TTFT or TPOT, so only e2el is meaningful.
+    # Check and parse goodput arguments
     goodput_config_dict = {}
     VALID_NAMES = ["ttft", "tpot", "e2el"]
     if args.goodput:
@@ -1618,8 +1615,7 @@ def check_goodput_args(args, *, pooling: bool = False):
             if pooling and slo_name != "e2el":
                 raise ValueError(
                     f"Invalid metric name found, {slo_name}: {slo_val}. "
-                    "Pooling benchmarks only support e2el goodput, because "
-                    "ttft and tpot are not measured for pooling requests."
+                    "Pooling benchmarks only support e2el."
                 )
             if slo_val < 0:
                 raise ValueError(
