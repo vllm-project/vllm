@@ -240,10 +240,13 @@ def validate_peer_dcp_layout(
     block_size: int,
     non_mla_layer: str | None = None,
     whole_block_layer: str | None = None,
+    tp_size: int | None = None,
+    peer_tp_size: int | None = None,
 ) -> None:
     """Refuse a peer whose DCP layout this worker cannot transfer KV with.
 
-    Equal DCP sizes transfer rank to rank. A WRITE producer without DCP can
+    Equal DCP sizes transfer rank to rank, so they also need equal TP sizes:
+    the TP mapping does not keep a rank's DCP shard. A WRITE producer without DCP can
     also write into a DCP consumer, one write per group of interleaved tokens,
     for MLA layers only (`non_mla_layer` names another DCP-sharded layer);
     `whole_block_layer` names a layer whose blocks can only be written whole,
@@ -263,6 +266,17 @@ def validate_peer_dcp_layout(
                 "MoRIIO needs the same --cp-kv-cache-interleave-size on both "
                 f"instances with decode_context_parallel_size={local_dcp_size}: "
                 f"{local_interleave_size} here, {peer_interleave_size} on the peer"
+            )
+        if (
+            local_dcp_size > 1
+            and tp_size is not None
+            and peer_tp_size is not None
+            and tp_size != peer_tp_size
+        ):
+            raise ValueError(
+                "MoRIIO needs the same tensor_parallel_size on both instances "
+                f"with decode_context_parallel_size={local_dcp_size}: {tp_size} "
+                f"here, {peer_tp_size} on the peer"
             )
         return
     if not (writes_into_peer and local_dcp_size == 1):

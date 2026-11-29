@@ -111,6 +111,8 @@ def _validate(local_dcp, local_interleave, peer_dcp, peer_interleave, **kwargs):
         ((1, 1, 1, 64), {}),
         ((8, 1, 8, 1), {"non_mla_layer": "attn0"}),
         ((8, 1, None, None), {"writes_into_peer": False}),
+        ((2, 1, 2, 1), {"tp_size": 4, "peer_tp_size": 4}),
+        ((1, 1, 1, 1), {"tp_size": 2, "peer_tp_size": 4}),
     ],
     ids=[
         "write-into-dcp",
@@ -118,6 +120,8 @@ def _validate(local_dcp, local_interleave, peer_dcp, peer_interleave, **kwargs):
         "no-dcp",
         "same-dcp-gqa",
         "older-peer",
+        "same-dcp-same-tp",
+        "no-dcp-hetero-tp",
     ],
 )
 def test_peer_dcp_layout_accepted(layout, kwargs):
@@ -137,6 +141,11 @@ def test_peer_dcp_layout_accepted(layout, kwargs):
         ((2, 1, 4, 1), {}, "between decode_context_parallel_size=2 here and 4"),
         ((1, 1, 4, 64), {"writes_into_peer": False}, "=1 here and 4 on the peer"),
         ((8, 64, 8, 1), {"writes_into_peer": False}, "64 here, 1 on the peer"),
+        (
+            (2, 1, 2, 1),
+            {"tp_size": 2, "peer_tp_size": 4},
+            "same tensor_parallel_size.*2 here, 4 on the peer",
+        ),
     ],
     ids=[
         "write-into-dcp-interleave-not-dividing-block",
@@ -145,6 +154,7 @@ def test_peer_dcp_layout_accepted(layout, kwargs):
         "dcp2-into-dcp4",
         "read-no-dcp-from-dcp",
         "same-dcp-interleave",
+        "same-dcp-hetero-tp",
     ],
 )
 def test_peer_dcp_layout_refused(layout, kwargs, match):

@@ -2586,6 +2586,8 @@ class MoRIIOConnectorWorker:
                     whole_block_layer=self._whole_block_dcp_layer(
                         metadata.cp_kv_cache_interleave_size
                     ),
+                    tp_size=self.world_size,
+                    peer_tp_size=metadata.tp_size,
                 )
             except ValueError as e:
                 raise HandshakeRefusedError(
@@ -3161,6 +3163,7 @@ class MoRIIOConnectorWorker:
             layer_base_addr_index=self.layer_base_addr_index,
             dcp_size=self.dcp_size,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+            tp_size=self.world_size,
         )
         ready_event = threading.Event()
         self._moriio_handshake_listener_t = threading.Thread(

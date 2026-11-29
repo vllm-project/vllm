@@ -166,6 +166,7 @@ class MoRIIOAgentMetadata(
     # None: a peer that does not advertise its DCP layout.
     dcp_size: int | None = None
     cp_kv_cache_interleave_size: int | None = None
+    tp_size: int | None = None
 
 
 class RoleManager:
