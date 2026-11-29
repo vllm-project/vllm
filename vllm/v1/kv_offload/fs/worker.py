@@ -44,6 +44,7 @@ class _Transfer:
     completions: list[IOCompletion]
     num_bytes: int
     start_time: float
+    failed: bool = False
 
 
 class FSOffloadingWorker(OffloadingWorker):
@@ -126,7 +127,7 @@ class FSOffloadingWorker(OffloadingWorker):
         finished_ids: list[int] = []
         for job_id, t in self._transfers.items():
             if all(c.done() for c in t.completions):
-                success = True
+                success = not t.failed
                 for c in t.completions:
                     try:
                         c.result()
@@ -148,17 +149,22 @@ class FSOffloadingWorker(OffloadingWorker):
         return results
 
     def wait(self, job_ids: set[int]) -> None:
+        """Drain I/O, keeping settled failures for completion reporting."""
         for job_id in job_ids:
             t = self._transfers.get(job_id)
             if t is not None:
                 for c in t.completions:
-                    c.result()
+                    try:
+                        c.result()
+                    except Exception:
+                        if not c.done():
+                            raise
+                        t.failed = True
+                        logger.exception("I/O failed for job %d while waiting", job_id)
 
     def shutdown(self) -> None:
         try:
-            for t in self._transfers.values():
-                for c in t.completions:
-                    c.result()
+            self.wait(set(self._transfers))
         finally:
             self._transfers.clear()
             try:

@@ -729,7 +729,10 @@ class IOCompletion(Protocol):
     backends can implement this with a CUDA event, avoiding a thread.
     """
 
-    def done(self) -> bool: ...
+    def done(self) -> bool:
+        """Whether I/O has ended and its buffers can be reused, even on failure."""
+        ...
+
     def result(self, timeout: float | None = None) -> object: ...
 
 
