@@ -52,11 +52,18 @@ class LegacyMixin(Base):
             },
         )
 
-        # roberta-like models an extra padding in positions.
-        # FIXME(Isotr0py): This is quite hacky for roberta edge case,
-        # we should find a better way to handle this.
-        self.is_roberta = "roberta" in self.text_config.model_type
-        self.padding_idx = self.text_config.pad_token_id
+        # RoBERTa-like models reserve the positions up to `padding_idx` for padding,
+        # so they index their position embeddings from `padding_idx + 1`.
+        position_embeddings = next(
+            (
+                module
+                for name, module in self.model.named_modules()
+                if name.rpartition(".")[2] == "position_embeddings"
+            ),
+            None,
+        )
+        padding_idx = getattr(position_embeddings, "padding_idx", None)
+        self.position_offset = 0 if padding_idx is None else padding_idx + 1
 
     def forward(
         self,
@@ -66,11 +73,10 @@ class LegacyMixin(Base):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors:
-        if self.is_roberta:
-            # RoBERTa positions start at padding_idx + 1.
+        if self.position_offset:
             # Non-in-place add to avoid mutating the persistent GPU buffer --
             # in-place += would accumulate on CUDA graph padding slots.
-            positions = positions + self.padding_idx + 1
+            positions = positions + self.position_offset
         return super().forward(
             input_ids=input_ids,
             positions=positions,
