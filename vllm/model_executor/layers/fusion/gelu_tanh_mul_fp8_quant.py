@@ -126,7 +126,9 @@ def _gelu_tanh_mul_fp8_per_token_quant_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     d = x.shape[-1] // 2
     return (
-        torch.empty((x.shape[0], d), dtype=current_platform.fp8_dtype(), device=x.device),
+        torch.empty(
+            (x.shape[0], d), dtype=current_platform.fp8_dtype(), device=x.device
+        ),
         torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device),
     )
 

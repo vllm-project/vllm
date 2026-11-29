@@ -141,7 +141,9 @@ def _flydsl_ptpc_gemm_impl(
             )
         except Exception as e:
             _hipb_failed.add((m, n, k))
-            logger.warning_once("hipBLASLt solution %d failed for M=%d N=%d K=%d: %s", sol, m, n, k, e)
+            logger.warning_once(
+                "hipBLASLt solution %d failed for M=%d N=%d K=%d: %s", sol, m, n, k, e
+            )
     cfg = _lookup(m, n, k)
     if cfg is None:
         return torch._scaled_mm(
@@ -191,7 +193,6 @@ _MX_DOWN = (2560, 10240)
 _MX_UNIT_SCALES: dict[tuple, torch.Tensor] = {}
 
 
-
 def _mx_unit_scale(device: torch.device, n: int, k: int) -> torch.Tensor:
     key = (device, n, k)
     t = _MX_UNIT_SCALES.get(key)
@@ -225,10 +226,16 @@ def _flydsl_gelu_mlp_mx_impl(
         from aiter.ops.flydsl.gemm_a8w8_gelu_mx import flydsl_gate_up_gelu_mx_dec
         from aiter.ops.flydsl.gemm_mxfp8_down_ws import flydsl_mx_down_ws
 
-        act = torch.empty((-(-m // 16) * 16 * inter,), dtype=x_q.dtype, device=x_q.device)
-        act_sc = torch.empty(-(-m // 256) * 256 * (inter // 32), dtype=torch.uint8, device=x_q.device)
+        act = torch.empty(
+            (-(-m // 16) * 16 * inter,), dtype=x_q.dtype, device=x_q.device
+        )
+        act_sc = torch.empty(
+            -(-m // 256) * 256 * (inter // 32), dtype=torch.uint8, device=x_q.device
+        )
         flydsl_gate_up_gelu_mx_dec(x_q, w1_il_dec, x_s, w1_s_il_dec, act, act_sc)
-        out = torch.empty((m, w2_shuffled.shape[0]), dtype=torch.bfloat16, device=x_q.device)
+        out = torch.empty(
+            (m, w2_shuffled.shape[0]), dtype=torch.bfloat16, device=x_q.device
+        )
         flydsl_mx_down_ws(act, act_sc, w2_shuffled, w2_s.reshape(-1), out)
         return out
     if m >= envs.VLLM_ROCM_FLYDSL_MX_MLP_MIN_TOKENS:
@@ -242,7 +249,9 @@ def _flydsl_gelu_mlp_mx_impl(
             -(-m // 256) * 256 * (inter // 32), dtype=torch.uint8, device=x_q.device
         )
         flydsl_gate_up_gelu_mx(x_q, w1_il, x_s, w1_s_il, act, act_sc)
-        out = torch.empty((m, w2_shuffled.shape[0]), dtype=torch.bfloat16, device=x_q.device)
+        out = torch.empty(
+            (m, w2_shuffled.shape[0]), dtype=torch.bfloat16, device=x_q.device
+        )
         flydsl_mx_down(act, act_sc, w2_shuffled, w2_unit, w2_s.reshape(-1), out)
         return out
     from vllm.model_executor.layers.fusion.gelu_tanh_mul_fp8_quant import (
@@ -354,7 +363,9 @@ class FlyDSLPerTokenFp8ScaledMMLinearKernel(RowWiseTorchFP8ScaledMMLinearKernel)
                 f"{w_name}_scale_il", torch.nn.Parameter(w_s_il, requires_grad=False)
             )
             if envs.VLLM_ROCM_FLYDSL_MX_MLP_DECODE_MIN_TOKENS:
-                from aiter.ops.flydsl.gemm_a8w8_gelu_mx import prepare_gate_up_weight_dec
+                from aiter.ops.flydsl.gemm_a8w8_gelu_mx import (
+                    prepare_gate_up_weight_dec,
+                )
 
                 w_il_dec, w_s_il_dec = prepare_gate_up_weight_dec(
                     w.t().contiguous(), getattr(layer, w_s_name).reshape(-1)
@@ -366,7 +377,8 @@ class FlyDSLPerTokenFp8ScaledMMLinearKernel(RowWiseTorchFP8ScaledMMLinearKernel)
                 f"{w_name}_il_dec", torch.nn.Parameter(w_il_dec, requires_grad=False)
             )
             layer.register_parameter(
-                f"{w_name}_scale_il_dec", torch.nn.Parameter(w_s_il_dec, requires_grad=False)
+                f"{w_name}_scale_il_dec",
+                torch.nn.Parameter(w_s_il_dec, requires_grad=False),
             )
 
     def apply_weights(
@@ -389,7 +401,9 @@ class FlyDSLPerTokenFp8ScaledMMLinearKernel(RowWiseTorchFP8ScaledMMLinearKernel)
 
         x_2d = x_data.view(-1, x_data.shape[-1])
         output_shape = [*orig_shape[:-1], w.shape[1]]
-        out_dtype = orig_dtype if self.config.out_dtype is None else self.config.out_dtype
+        out_dtype = (
+            orig_dtype if self.config.out_dtype is None else self.config.out_dtype
+        )
 
         x_2d_q = x_2d
         if qa is None:
@@ -433,7 +447,10 @@ def _gelu_mlp_mx_layers(gate_up_proj, down_proj, act_fn):
     w2_sh = getattr(down_proj, f"{w2_name}_shuffled", None)
     if w1_il is None or w2_sh is None:
         return None
-    if tuple(w2_sh.shape) != _MX_DOWN or getattr(gate_up_proj, "bias", None) is not None:
+    if (
+        tuple(w2_sh.shape) != _MX_DOWN
+        or getattr(gate_up_proj, "bias", None) is not None
+    ):
         return None
     if getattr(down_proj, "bias", None) is not None or down_proj.tp_size != 1:
         return None

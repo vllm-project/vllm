@@ -30,7 +30,7 @@ _FP8_MAX = float(torch.finfo(current_platform.fp8_dtype()).max)
 
 
 def _split(n: int) -> tuple[int, int] | None:
-    """n = T0 + T1 with T0 the largest power of two below or equal to n and T1 zero or a power of two."""
+    """N = T0 + T1 with T0 the largest power of two below or equal to n and T1 zero or a power of two."""
     t0 = 1 << (n.bit_length() - 1)
     t1 = n - t0
     if t1 and (t1 & (t1 - 1)):
@@ -66,7 +66,9 @@ def _norm_bf16(a0, a1, w_ptr, o0, o1, eps, N: tl.constexpr, T1: tl.constexpr):
     r = tl.rsqrt(_sumsq(a0, a1, T1) * (1.0 / N) + eps)
     n0 = (a0 * r * tl.load(w_ptr + o0).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
     if T1 > 0:
-        n1 = (a1 * r * tl.load(w_ptr + o1).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        n1 = (
+            (a1 * r * tl.load(w_ptr + o1).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        )
     else:
         n1 = n0
     return n0, n1
@@ -130,9 +132,13 @@ def _attn_ff_kernel(
         tl.store(ys_ptr + row, s)
         inv = 1.0 / s
         fp8_ty: tl.constexpr = y_ptr.dtype.element_ty
-        tl.store(yp + o0, tl.minimum(tl.maximum(y0 * inv, -FP8_MAX), FP8_MAX).to(fp8_ty))
+        tl.store(
+            yp + o0, tl.minimum(tl.maximum(y0 * inv, -FP8_MAX), FP8_MAX).to(fp8_ty)
+        )
         if T1 > 0:
-            tl.store(yp + o1, tl.minimum(tl.maximum(y1 * inv, -FP8_MAX), FP8_MAX).to(fp8_ty))
+            tl.store(
+                yp + o1, tl.minimum(tl.maximum(y1 * inv, -FP8_MAX), FP8_MAX).to(fp8_ty)
+            )
     else:
         _store_bf16(yp, y0, y1, o0, o1, T1)
 
@@ -286,7 +292,11 @@ def ple_norm_add_scale(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m, n = proj.shape
     out = torch.empty_like(proj)
-    nxt = torch.empty_like(proj) if w_next is not None else torch.empty((0, n), dtype=proj.dtype, device=proj.device)
+    nxt = (
+        torch.empty_like(proj)
+        if w_next is not None
+        else torch.empty((0, n), dtype=proj.dtype, device=proj.device)
+    )
     if m:
         t0, t1 = _split(n)
         _ple_kernel[(m,)](
@@ -312,14 +322,24 @@ def ple_norm_add_scale(
 
 
 def _attn_ff_impl(
-    attn: torch.Tensor, residual: torch.Tensor, w_post_attn: torch.Tensor, w_pre_ff: torch.Tensor, eps: float, quant: bool
+    attn: torch.Tensor,
+    residual: torch.Tensor,
+    w_post_attn: torch.Tensor,
+    w_pre_ff: torch.Tensor,
+    eps: float,
+    quant: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     logger.info_once("gemma4_attn_ff_norm kernel running (first call)")
     return attn_ff_norm(attn, residual, w_post_attn, w_pre_ff, eps, quant)
 
 
 def _attn_ff_fake(
-    attn: torch.Tensor, residual: torch.Tensor, w_post_attn: torch.Tensor, w_pre_ff: torch.Tensor, eps: float, quant: bool
+    attn: torch.Tensor,
+    residual: torch.Tensor,
+    w_post_attn: torch.Tensor,
+    w_pre_ff: torch.Tensor,
+    eps: float,
+    quant: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     m, n = attn.shape
     if quant:
@@ -331,27 +351,49 @@ def _attn_ff_fake(
     return torch.empty_like(attn), y, ys
 
 
-def _post_ff_impl(mlp: torch.Tensor, residual: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+def _post_ff_impl(
+    mlp: torch.Tensor, residual: torch.Tensor, w: torch.Tensor, eps: float
+) -> torch.Tensor:
     logger.info_once("gemma4_post_ff_norm_add kernel running (first call)")
     return post_ff_norm_add(mlp, residual, w, eps)
 
 
-def _post_ff_fake(mlp: torch.Tensor, residual: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+def _post_ff_fake(
+    mlp: torch.Tensor, residual: torch.Tensor, w: torch.Tensor, eps: float
+) -> torch.Tensor:
     return torch.empty_like(mlp)
 
 
 def _ple_impl(
-    proj: torch.Tensor, residual: torch.Tensor, w: torch.Tensor, scalar: torch.Tensor, w_next: torch.Tensor, eps: float, has_next: bool
+    proj: torch.Tensor,
+    residual: torch.Tensor,
+    w: torch.Tensor,
+    scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    eps: float,
+    has_next: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     logger.info_once("gemma4_ple_norm_add_scale kernel running (first call)")
-    return ple_norm_add_scale(proj, residual, w, scalar, w_next if has_next else None, eps)
+    return ple_norm_add_scale(
+        proj, residual, w, scalar, w_next if has_next else None, eps
+    )
 
 
 def _ple_fake(
-    proj: torch.Tensor, residual: torch.Tensor, w: torch.Tensor, scalar: torch.Tensor, w_next: torch.Tensor, eps: float, has_next: bool
+    proj: torch.Tensor,
+    residual: torch.Tensor,
+    w: torch.Tensor,
+    scalar: torch.Tensor,
+    w_next: torch.Tensor,
+    eps: float,
+    has_next: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m, n = proj.shape
-    nxt = torch.empty_like(proj) if has_next else torch.empty((0, n), dtype=proj.dtype, device=proj.device)
+    nxt = (
+        torch.empty_like(proj)
+        if has_next
+        else torch.empty((0, n), dtype=proj.dtype, device=proj.device)
+    )
     return torch.empty_like(proj), nxt
 
 
