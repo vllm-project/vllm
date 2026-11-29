@@ -28,10 +28,12 @@ DEVICES = [
     reason="Requires CUDA UVA.",
 )
 @pytest.mark.parametrize("length", [1, 257, 1025])
-@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.bool])
 def test_sm_metadata_copy_matches_h2d(length, dtype):
     """Masked copies preserve all offsets and leave neighboring entries intact."""
     source = np.arange(length * 2, dtype=np.int32)[::2] - 17
+    if dtype == torch.bool:
+        source = source % 3 == 0
     expected = torch.full((length + 2,), -999, dtype=dtype, device="cuda:0")
     actual = torch.full_like(expected, -999)
     async_tensor_h2d(source, out=expected[1:-1])

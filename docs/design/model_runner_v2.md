@@ -143,6 +143,7 @@ Benefits:
 MRV2 uses UVA in some paths to let GPU kernels access large CPU-resident tensors directly (for example `prefill_token_ids`) without duplicating those tensors into GPU memory.
 
 On CUDA systems with coherent UVA, MRV2 uses a GPU kernel for CPU uploads of `query_start_loc`, `idx_mapping`, and `cu_num_logits` so bulk KV transfers cannot block these metadata uploads on the H2D copy engine.
+PCP uses the same path for rank-local query offsets and request mappings, gather and restore indices, and KV-write and MoE-padding masks.
 
 ## 6. Triton-Native Sampler
 
