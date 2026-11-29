@@ -20,7 +20,7 @@ class IOFailureKind(enum.Enum):
     PERSISTENT = "persistent"
     """Any other errno: the tier rejects the operation and will keep doing so
     until something outside vLLM changes (e.g. `EIO`, `EACCES`,
-    `EROFS`)."""
+    `EROFS`, or `EBUSY` from a busy file, mount or FUSE/NFS backend)."""
 
     UNKNOWN = "unknown"
     """The tier did not report an errno."""
@@ -33,7 +33,6 @@ _TRANSIENT_ERRNOS = frozenset(
         errno.EINTR,
         errno.EAGAIN,
         errno.EWOULDBLOCK,
-        errno.EBUSY,
         errno.EMFILE,
         errno.ENFILE,
         errno.ENOMEM,

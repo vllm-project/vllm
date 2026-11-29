@@ -1204,6 +1204,14 @@ def test_thread_pool_keeps_errno_of_first_failed_task():
     assert results[7][2] == errno.EDQUOT
 
 
+def _select_io_path(monkeypatch, use_c_ext):
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    if use_c_ext and not io_mod._HAS_FSIO_C:
+        pytest.skip("fs_io_C extension not built")
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
+
+
 def _tier(tmp_path, num_blocks=2):
     tensor = _page_aligned_zero_tensor(num_blocks, _BLOCK_ELEMENTS)
     return FileSystemTierManager(
@@ -1221,13 +1229,17 @@ def _job(job_id, n, is_promotion=False):
     return make_job(job_id, keys, list(range(n)), is_promotion=is_promotion)
 
 
-def test_fs_tier_reports_store_errno(tmp_path):
+@pytest.mark.parametrize("use_c_ext", [True, False])
+def test_fs_tier_reports_store_errno(tmp_path, monkeypatch, use_c_ext):
+    _select_io_path(monkeypatch, use_c_ext)
     tier = _tier(tmp_path)
     job = _job(1, 1)
-    # A regular file where the block's directory should be makes the store fail.
+    # A regular file where a parent of the block's directory should be makes
+    # creating that directory fail with ENOTDIR.
     block_dir = os.path.dirname(tier.file_mapper.get_file_name(next(iter(job.keys))))
-    os.makedirs(os.path.dirname(block_dir), exist_ok=True)
-    open(block_dir, "w").close()
+    parent = os.path.dirname(block_dir)
+    os.makedirs(os.path.dirname(parent), exist_ok=True)
+    open(parent, "w").close()
     try:
         tier.submit_store(job)
         (result,) = drain(tier)
@@ -1238,7 +1250,11 @@ def test_fs_tier_reports_store_errno(tmp_path):
     assert result.error_errno == errno.ENOTDIR
 
 
-def test_fs_tier_reports_load_errno_and_none_on_success(tmp_path):
+@pytest.mark.parametrize("use_c_ext", [True, False])
+def test_fs_tier_reports_load_errno_and_none_on_success(
+    tmp_path, monkeypatch, use_c_ext
+):
+    _select_io_path(monkeypatch, use_c_ext)
     tier = _tier(tmp_path)
     try:
         tier.submit_store(_job(1, 1))

@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.tiering.io_errors import (
         (errno.ENFILE, IOFailureKind.TRANSIENT),
         (errno.ENOMEM, IOFailureKind.TRANSIENT),
         (errno.EIO, IOFailureKind.PERSISTENT),
+        (errno.EBUSY, IOFailureKind.PERSISTENT),
         (errno.EACCES, IOFailureKind.PERSISTENT),
         (errno.EROFS, IOFailureKind.PERSISTENT),
     ],

@@ -38,6 +38,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.manager import (
+    _TRANSIENT_STORE_FAILURES_IGNORED,
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
@@ -653,6 +654,15 @@ class TestBackpressure:
         assert bp.is_under_pressure() is False
         assert bp.stats["consecutive_store_failures"] == 0
         assert self.tier.num_store_submissions == 3 * _BP_FAILURE_THRESHOLD
+
+    def test_lasting_transient_failures_activate_pressure(self, setup):
+        """A run of transient failures longer than the tolerated burst still
+        throttles the tier, so stores stop failing one by one."""
+        n = _TRANSIENT_STORE_FAILURES_IGNORED + _BP_FAILURE_THRESHOLD
+        bp = self._fail_stores_with(errno.EMFILE, n - 1)
+        assert bp.is_under_pressure() is False
+        self._store_and_complete(to_keys([999]))
+        assert bp.is_under_pressure() is True
 
 
 class TestStoreFailures:
