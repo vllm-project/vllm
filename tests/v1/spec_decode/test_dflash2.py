@@ -15,9 +15,14 @@ from vllm.model_executor.models.qwen3_dflash2 import (
     _score_edges_reference,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import triton
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+    DFlash2Speculator,
+    _cache_draft_logits_kernel,
+    _selector_walk_kernel,
+)
 
 
 @pytest.mark.parametrize("block_size", [5, 8])
@@ -408,6 +413,140 @@ def test_selector_asks_for_fp32_proposal_logits():
 
     assert dtype is torch.float32
     assert fill == float("-inf")
+
+
+def _run_selector_walk(scores, req_state, probabilistic, use_fp64=False):
+    """Walk hand-made scores of shape [reqs, steps, top_k, top_k]."""
+    num_reqs, steps, top_k, _ = scores.shape
+    device = scores.device
+    candidates = torch.arange(
+        5, 5 + num_reqs * steps * top_k, dtype=torch.int64, device=device
+    ).view(num_reqs, steps, top_k)
+    # Sentinels, so a slot the walk leaves unwritten shows up.
+    tokens = torch.full((num_reqs, steps), 99, dtype=torch.int64, device=device)
+    realized_scores = torch.full(candidates.shape, 7.0, device=device)
+    _selector_walk_kernel[(num_reqs,)](
+        scores,
+        candidates,
+        torch.ones(num_reqs * steps, dtype=torch.int64, device=device),
+        req_state,
+        torch.ones(num_reqs, dtype=torch.float32, device=device),
+        torch.zeros(num_reqs, dtype=torch.int64, device=device),
+        tokens,
+        realized_scores,
+        num_steps=steps,
+        top_k=top_k,
+        BLOCK_K=triton.next_power_of_2(top_k),
+        SAMPLE_PROBABILISTIC=probabilistic,
+        USE_FP64=use_fp64,
+        num_warps=1,
+    )
+    return tokens, realized_scores, candidates
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize("probabilistic", [False, True])
+def test_selector_walk_rejects_steps_of_other_requests(probabilistic):
+    """A step not mapped to the row's request ends the walk.
+
+    Its draft is the -1 placeholder that verification rejects, not token id 0
+    or a candidate scored for another request, and its proposal is empty.
+    """
+    scores = torch.randn(1, 3, 3, 3, device="cuda")
+    req_state = torch.tensor([0, -1, 0], dtype=torch.int64, device="cuda")
+
+    tokens, realized_scores, candidates = _run_selector_walk(
+        scores, req_state, probabilistic
+    )
+
+    assert tokens[0, 0].item() in candidates[0, 0].tolist()
+    assert tokens[0, 1:].tolist() == [-1, -1]
+    assert torch.isneginf(realized_scores[0, 1:]).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize("use_fp64", [False, True])
+@pytest.mark.parametrize("probabilistic", [False, True])
+@pytest.mark.parametrize(
+    ("bad_scores", "expected_index"),
+    [
+        ([float("nan")] * 3, 0),
+        ([float("-inf")] * 3, 0),
+        ([0.0, float("inf"), float("inf")], 1),
+    ],
+    ids=["nan", "all-neg-inf", "pos-inf"],
+)
+def test_selector_walk_turns_nonfinite_scores_into_one_hot(
+    bad_scores, expected_index, probabilistic, use_fp64
+):
+    """Rejection reads the realized scores, so they are never NaN or empty."""
+    scores = torch.zeros(1, 1, 3, 3, device="cuda")
+    scores[0, 0, 0] = torch.tensor(bad_scores, device="cuda")
+    req_state = torch.zeros(1, dtype=torch.int64, device="cuda")
+
+    tokens, realized_scores, candidates = _run_selector_walk(
+        scores, req_state, probabilistic, use_fp64
+    )
+
+    expected = torch.full((3,), float("-inf"), device="cuda")
+    expected[expected_index] = 0.0
+    assert tokens.item() == candidates[0, 0, expected_index].item()
+    torch.testing.assert_close(realized_scores[0, 0], expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize("probabilistic", [False, True])
+def test_selector_walk_keeps_finite_scores(probabilistic):
+    """Rows with finite scores, NaN lanes aside, reach rejection unchanged."""
+    scores = torch.randn(2, 3, 4, 4, device="cuda")
+    scores[1, 0, 0, 1] = float("nan")
+    req_state = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int64, device="cuda")
+
+    tokens, realized_scores, candidates = _run_selector_walk(
+        scores, req_state, probabilistic
+    )
+
+    expected = torch.empty_like(realized_scores)
+    for req in range(2):
+        previous = 0
+        for step in range(3):
+            expected[req, step] = scores[req, step, previous]
+            previous = candidates[req, step].tolist().index(tokens[req, step].item())
+    expected[1, 0, 1] = float("-inf")
+    torch.testing.assert_close(realized_scores, expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+def test_cache_draft_logits_skips_steps_of_other_requests():
+    """A step the walk did not sample for its row's request is not cached.
+
+    Writing it would put this row's candidates into another request's
+    proposal distribution.
+    """
+    steps, top_k, vocab = 2, 3, 16
+    req_state = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+    draft_logits = torch.full((2, steps, vocab), float("-inf"), device="cuda")
+    cached_candidates = torch.zeros(2, steps, top_k, dtype=torch.int64, device="cuda")
+    candidates = torch.tensor([[[1, 2, 3], [4, 5, 6]]], device="cuda")
+    realized_scores = torch.zeros(1, steps, top_k, device="cuda")
+
+    _cache_draft_logits_kernel[(steps,)](
+        draft_logits,
+        cached_candidates,
+        candidates,
+        realized_scores,
+        req_state,
+        None,
+        draft_logits.stride(0),
+        draft_logits.stride(1),
+        num_steps=steps,
+        top_k=top_k,
+        BLOCK_K=triton.next_power_of_2(top_k),
+        num_warps=1,
+    )
+
+    assert (draft_logits[0, 0, [1, 2, 3]] == 0).all()
+    assert torch.isneginf(draft_logits[1]).all()
 
 
 def _mock_draft_configs(monkeypatch, hf_config, dtype=torch.float32):
