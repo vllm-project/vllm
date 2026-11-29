@@ -8,6 +8,9 @@ import ast
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace as NS
+from typing import NamedTuple
+
+import pytest
 
 SOURCE = Path(__file__).resolve().parents[3]
 
@@ -117,3 +120,42 @@ def test_coalesce_contiguous_external_hit_and_partial_overlap():
     assert not any(h in s._inflight_kv_load_hashes for h in keys_b)
     # Idempotent clear does not raise.
     s._clear_inflight_kv_load("a")
+
+
+def _load_reply_first_budget(gpu_name: str | None):
+    """`get_reply_first_budget` from scheduler.py on a fake platform; None is a
+    non-CUDA platform."""
+    names = {"ReplyFirstBudget", "REPLY_FIRST_BUDGETS", "get_reply_first_budget"}
+    nodes = []
+    for node in ast.parse(
+        (SOURCE / "vllm/v1/core/sched/scheduler.py").read_text()
+    ).body:
+        name = getattr(node, "name", None)
+        if isinstance(node, ast.Assign):
+            name = getattr(node.targets[0], "id", None)
+        if name in names:
+            nodes.append(node)
+    assert len(nodes) == len(names)
+    platform = NS(
+        is_cuda=lambda: gpu_name is not None, get_device_name=lambda: gpu_name
+    )
+    ns: dict[str, object] = {"NamedTuple": NamedTuple, "current_platform": platform}
+    module = ast.Module(body=nodes, type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), "scheduler.py", "exec"), ns)
+    return ns["get_reply_first_budget"]
+
+
+@pytest.mark.parametrize(
+    "gpu_name,budget",
+    [
+        ("NVIDIA B200", (4, 0.2, 1536)),
+        ("NVIDIA H200", (4, 1.0, 512)),
+        ("NVIDIA H200 NVL", (4, 1.0, 512)),
+        # Other GPUs, GB200 included, keep the defaults.
+        ("NVIDIA GB200", (16, 1.0, None)),
+        ("NVIDIA H100 80GB HBM3", (16, 1.0, None)),
+        (None, (16, 1.0, None)),
+    ],
+)
+def test_reply_first_budget_by_gpu(gpu_name, budget):
+    assert tuple(_load_reply_first_budget(gpu_name)(64)) == budget
