@@ -383,6 +383,10 @@ class XPUPlatform(Platform):
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
 
     @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.xpu.is_current_stream_capturing()
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # lazy import to avoid circular import
         from vllm.config import CUDAGraphMode
@@ -411,16 +415,6 @@ class XPUPlatform(Platform):
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
             compilation_config.compile_sizes = []
-
-        # lazy import to avoid circular import
-        from vllm.utils.torch_utils import supports_xpu_graph
-
-        if not supports_xpu_graph():
-            compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            logger.warning_once(
-                "XPU Graph is not supported in the current PyTorch version, "
-                "disabling cudagraph_mode."
-            )
 
         if (
             vllm_config.model_config is not None
