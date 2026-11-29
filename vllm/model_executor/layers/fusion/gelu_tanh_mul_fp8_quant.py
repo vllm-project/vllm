@@ -3,9 +3,9 @@
 """GeluAndMul(approximate="tanh") fused with dynamic per-token FP8 quantization.
 
 One pass over the [T, 2d] gate/up tensor: gelu_tanh(gate) * up is computed with
-the same two bf16 roundings as the ``gelu_tanh_and_mul`` kernel, the row's
+the same two bf16 roundings as the `gelu_tanh_and_mul` kernel, the row's
 absolute maximum gives the scale (amax / FP8_MAX, as AITER's
-``dynamic_per_token_scaled_quant``), and the row is written as FP8. The bf16
+`dynamic_per_token_scaled_quant`), and the row is written as FP8. The bf16
 intermediate never goes to memory.
 """
 
@@ -126,7 +126,9 @@ def _gelu_tanh_mul_fp8_per_token_quant_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     d = x.shape[-1] // 2
     return (
-        torch.empty((x.shape[0], d), dtype=current_platform.fp8_dtype(), device=x.device),
+        torch.empty(
+            (x.shape[0], d), dtype=current_platform.fp8_dtype(), device=x.device
+        ),
         torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device),
     )
 

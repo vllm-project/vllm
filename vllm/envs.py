@@ -2483,9 +2483,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_FLYDSL_MX_MLP_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_ROCM_FLYDSL_MX_MLP_MIN_TOKENS", "1024")
     ),
-    # Smallest token count (up to 256) that takes the decode-size fused MX MLP (128 x 160-hidden
-    # gate_up tiles with the GeLU*up + MX quant epilogue, MX down); 0 disables it and its extra
-    # weight copy.
+    # Smallest token count (up to 256) that takes the decode-size fused MX MLP
+    # (128 x 160-hidden gate_up tiles with the GeLU*up + MX quant epilogue, MX
+    # down); 0 disables it and its extra weight copy.
     "VLLM_ROCM_FLYDSL_MX_MLP_DECODE_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_ROCM_FLYDSL_MX_MLP_DECODE_MIN_TOKENS", "136")
     ),
