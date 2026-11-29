@@ -85,6 +85,7 @@ def has_full_vocab_on_rank(embedding: torch.nn.Module) -> bool:
 @triton.jit
 def _fused_embed_norm_kernel(
     ids_ptr,  # [T] token ids
+    ids_stride,
     table_ptr,  # [V, H] embedding table (full vocab, replicated on-rank)
     table_stride_0,
     out_ptr,  # [T, H] gathered embedding (the residual stream)
@@ -98,11 +99,11 @@ def _fused_embed_norm_kernel(
     tok = tl.program_id(0).to(tl.int64)
     off = tl.arange(0, BLOCK)
     mask = off < H
-    row = tl.load(ids_ptr + tok).to(tl.int64)
+    row = tl.load(ids_ptr + tok * ids_stride).to(tl.int64)
     x = tl.load(table_ptr + row * table_stride_0 + off, mask=mask, other=0.0)
     tl.store(out_ptr + tok * H + off, x, mask=mask)
     if HAS_NORM:
-        w = tl.load(chain_w_ptr + off, mask=mask)
+        w = tl.load(chain_w_ptr + off, mask=mask, other=0.0)
         y = _rms_norm(x, w, eps, H).to(normed_ptr.dtype.element_ty)
         tl.store(normed_ptr + tok * H + off, y, mask=mask)
 
@@ -123,17 +124,25 @@ def fused_embed_norm(
     vs a plain gather followed by an `RMSNorm`.
     """
     assert embed_table.ndim == 2, embed_table.shape
-    ids = input_ids.view(-1)
+    ids = input_ids.reshape(-1)
     (t,) = ids.shape
     h = embed_table.shape[1]
+    assert embed_table.stride(1) == 1 or h <= 1, (
+        "embed_table must be contiguous in its last dimension, "
+        f"got stride {embed_table.stride(1)}"
+    )
     if chain_weight is not None:
         assert chain_weight.shape == (h,), (chain_weight.shape, h)
+        assert chain_weight.stride(0) == 1 or h <= 1, (
+            f"chain_weight must be contiguous, got stride {chain_weight.stride(0)}"
+        )
     out = torch.empty((t, h), dtype=embed_table.dtype, device=embed_table.device)
     normed = torch.empty_like(out) if chain_weight is not None else None
-    if t > 0:
+    if t > 0 and h > 0:
         block = triton.next_power_of_2(h)
         _fused_embed_norm_kernel[(t,)](
             ids,
+            ids.stride(0),
             embed_table,
             embed_table.stride(0),
             out,
@@ -153,7 +162,9 @@ def fused_embed_norm(
 @triton.jit
 def _fused_embed_eh_norm_kernel(
     pos_ptr,
+    pos_stride,
     ids_ptr,  # [T] token ids
+    ids_stride,
     table_ptr,  # [V, H] embedding table (full vocab, replicated on-rank)
     table_stride,
     prev_ptr,  # [T, H] previous-step hidden
@@ -171,20 +182,20 @@ def _fused_embed_eh_norm_kernel(
     RMSNorm(prev_hidden) with hnorm, written side-by-side into `out` ([N, 2H])
     ready for the eh_proj GEMM. Replaces embedding lookup + where + 2x RMSNorm +
     cat. Requires the full table on-rank (replicated embedding)."""
-    tok = tl.program_id(0)
+    tok = tl.program_id(0).to(tl.int64)
     off = tl.arange(0, BLOCK)
     mask = off < H
 
-    pos = tl.load(pos_ptr + tok)
-    row = tl.load(ids_ptr + tok).to(tl.int64)
+    pos = tl.load(pos_ptr + tok * pos_stride)
+    row = tl.load(ids_ptr + tok * ids_stride).to(tl.int64)
     e = tl.load(table_ptr + row * table_stride + off, mask=mask, other=0.0)
     e = tl.where(pos == 0, 0.0, e.to(tl.float32))
-    ew = tl.load(enorm_w_ptr + off, mask=mask)
+    ew = tl.load(enorm_w_ptr + off, mask=mask, other=0.0)
     e_normed = _rms_norm(e, ew, eps, H)
     tl.store(out_ptr + tok * out_stride + off, e_normed, mask=mask)
 
     p = tl.load(prev_ptr + tok * prev_stride + off, mask=mask, other=0.0)
-    hw = tl.load(hnorm_w_ptr + off, mask=mask)
+    hw = tl.load(hnorm_w_ptr + off, mask=mask, other=0.0)
     p_normed = _rms_norm(p, hw, eps, H)
     tl.store(out_ptr + tok * out_stride + H + off, p_normed, mask=mask)
 
@@ -207,25 +218,43 @@ def fused_embed_eh_norm(
     """
     assert previous_hidden.ndim == 2 and embed_table.ndim == 2
     n, h = previous_hidden.shape
-    assert positions.shape == (n,) and input_ids.view(-1).shape == (n,)
+    ids = input_ids.reshape(-1)
+    assert positions.shape == (n,) and ids.shape == (n,)
     assert embed_table.shape[1] == h, (embed_table.shape, h)
     assert enorm_w.shape == (h,) and hnorm_w.shape == (h,)
+    assert embed_table.stride(1) == 1 or h <= 1, (
+        "embed_table must be contiguous in its last dimension, "
+        f"got stride {embed_table.stride(1)}"
+    )
+    assert previous_hidden.stride(1) == 1 or h <= 1, (
+        "previous_hidden must be contiguous in its last dimension, "
+        f"got stride {previous_hidden.stride(1)}"
+    )
+    assert enorm_w.stride(0) == 1 or h <= 1, (
+        f"enorm_w must be contiguous, got stride {enorm_w.stride(0)}"
+    )
+    assert hnorm_w.stride(0) == 1 or h <= 1, (
+        f"hnorm_w must be contiguous, got stride {hnorm_w.stride(0)}"
+    )
     out = torch.empty(
         n, 2 * h, dtype=previous_hidden.dtype, device=previous_hidden.device
     )
-    _fused_embed_eh_norm_kernel[(n,)](
-        positions,
-        input_ids,
-        embed_table,
-        embed_table.stride(0),
-        previous_hidden,
-        previous_hidden.stride(0),
-        enorm_w,
-        hnorm_w,
-        eps,
-        out,
-        out.stride(0),
-        h,
-        triton.next_power_of_2(h),
-    )
+    if n > 0 and h > 0:
+        _fused_embed_eh_norm_kernel[(n,)](
+            positions,
+            positions.stride(0),
+            ids,
+            ids.stride(0),
+            embed_table,
+            embed_table.stride(0),
+            previous_hidden,
+            previous_hidden.stride(0),
+            enorm_w,
+            hnorm_w,
+            eps,
+            out,
+            out.stride(0),
+            h,
+            triton.next_power_of_2(h),
+        )
     return out
