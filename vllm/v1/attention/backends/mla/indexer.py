@@ -63,6 +63,34 @@ logger = init_logger(__name__)
 # The DSA indexer K cache is always quantized; "auto" means fp8 (V3.2 layout)
 # and mxfp4 is the opt-in Blackwell and gfx950 path.
 DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
+# int8 keeps the fp8 page layout (128 B values + 4 B fp32 scale per token) and
+# runs the Triton MQA-logits kernels on INT8 tensor cores. Opt-in, for the
+# DeepSeek-V3.2 / GLM-5 indexer on CUDA GPUs without native FP8.
+DSA_INDEXER_INT8_ARCHITECTURES = (
+    "DeepseekV32ForCausalLM",
+    "GlmMoeDsaForCausalLM",
+    "DeepseekV32MTPModel",  # MTP draft of either (model_type "deepseek_mtp")
+)
+
+
+def dsa_indexer_uses_int8(vllm_config: VllmConfig) -> bool:
+    """Whether the DeepSeek-V3.2-style sparse indexer uses the INT8 K cache."""
+    kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype("fp8")
+    if kv_dtype != "int8":
+        return False
+    model_config = vllm_config.model_config
+    archs = [] if model_config is None else model_config.hf_config.architectures or []
+    if not any(a in DSA_INDEXER_INT8_ARCHITECTURES for a in archs):
+        raise ValueError(
+            "indexer_kv_dtype='int8' is only supported for the DeepSeek-V3.2 "
+            f"style indexer {DSA_INDEXER_INT8_ARCHITECTURES}, got {archs!r}."
+        )
+    if not current_platform.is_cuda() or not current_platform.has_device_capability(80):
+        raise ValueError(
+            "indexer_kv_dtype='int8' requires an NVIDIA GPU with compute "
+            "capability 8.0 or newer (INT8 tensor cores in Triton)."
+        )
+    return True
 
 
 def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
@@ -71,7 +99,8 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     if kv_dtype not in DSA_INDEXER_KV_DTYPES:
         raise ValueError(
             f"indexer_kv_dtype={kv_dtype!r} is not supported by the DeepSeek "
-            f"sparse indexer (expected one of {DSA_INDEXER_KV_DTYPES})."
+            f"sparse indexer (expected one of {DSA_INDEXER_KV_DTYPES}; 'int8' "
+            f"is only supported for {DSA_INDEXER_INT8_ARCHITECTURES})."
         )
     use_fp4 = kv_dtype == "mxfp4"
     if use_fp4 and current_platform.is_rocm():
