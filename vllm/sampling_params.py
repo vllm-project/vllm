@@ -5,6 +5,7 @@
 import copy
 import json as json_mod
 import math
+from collections.abc import Mapping
 from dataclasses import field
 from enum import Enum, IntEnum
 from functools import cached_property
@@ -97,6 +98,18 @@ class SamplingType(IntEnum):
     RANDOM_SEED = 2
 
 
+def _redacted_structured_output_repr(value: Any) -> str:
+    if value is None:
+        return "None"
+    if isinstance(value, str):
+        return f"'<redacted len={len(value)}>'"
+    if isinstance(value, (list, tuple)):
+        return f"'<redacted n={len(value)}>'"
+    if isinstance(value, Mapping):
+        return f"'<redacted {type(value).__name__} len={len(value)}>'"
+    return f"'<redacted {type(value).__name__}>'"
+
+
 # maybe make msgspec?
 @dataclass
 class StructuredOutputsParams:
@@ -116,6 +129,25 @@ class StructuredOutputsParams:
     """CAUTION: Should only be set by Processor._validate_structured_output"""
     _backend_was_auto: bool = field(default=False, init=False)
     """CAUTION: Should only be set by Processor._validate_structured_output"""
+
+    def anon_repr(self) -> str:
+        """Return a repr with sensitive structured output constraints redacted."""
+        return (
+            f"{type(self).__name__}("
+            f"json={_redacted_structured_output_repr(self.json)}, "
+            f"regex={_redacted_structured_output_repr(self.regex)}, "
+            f"choice={_redacted_structured_output_repr(self.choice)}, "
+            f"grammar={_redacted_structured_output_repr(self.grammar)}, "
+            f"json_object={self.json_object!r}, "
+            f"disable_any_whitespace={self.disable_any_whitespace!r}, "
+            "disable_additional_properties="
+            f"{self.disable_additional_properties!r}, "
+            "whitespace_pattern="
+            f"{_redacted_structured_output_repr(self.whitespace_pattern)}, "
+            f"structural_tag={_redacted_structured_output_repr(self.structural_tag)}, "
+            f"_backend={self._backend!r}, "
+            f"_backend_was_auto={self._backend_was_auto!r})"
+        )
 
     def __post_init__(self):
         """Validate that some fields are mutually exclusive."""
@@ -1442,7 +1474,7 @@ class SamplingParams(
         # roundtrip serialization/deserialization won't fail.
         self.structured_outputs.__post_init__()
 
-    def __repr__(self) -> str:
+    def _format_repr(self, structured_outputs_repr: str) -> str:
         return (
             f"SamplingParams(n={self.n}, "
             f"presence_penalty={self.presence_penalty}, "
@@ -1467,9 +1499,21 @@ class SamplingParams(
             f"skip_special_tokens={self.skip_special_tokens}, "
             "spaces_between_special_tokens="
             f"{self.spaces_between_special_tokens}, "
-            f"structured_outputs={self.structured_outputs}, "
+            f"structured_outputs={structured_outputs_repr}, "
             f"extra_args={self.extra_args})"
         )
+
+    def __repr__(self) -> str:
+        return self._format_repr(repr(self.structured_outputs))
+
+    def anon_repr(self) -> str:
+        """Return a repr with sensitive structured output constraints redacted."""
+        structured_outputs_repr = (
+            self.structured_outputs.anon_repr()
+            if self.structured_outputs is not None
+            else repr(None)
+        )
+        return self._format_repr(structured_outputs_repr)
 
     @staticmethod
     def for_sampler_warmup() -> "SamplingParams":

@@ -3,6 +3,7 @@
 import copy
 import gc
 
+import pytest
 import torch
 
 from vllm.multimodal.inputs import (
@@ -13,6 +14,7 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.multimodal.utils import strip_covered_mm_data
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import NewRequestData
 
 
@@ -161,3 +163,53 @@ def test_unpickled_long_lists_are_untracked() -> None:
     new = copy.deepcopy(new)
     assert not gc.is_tracked(new.block_ids[0]) and gc.is_tracked(new.block_ids[1])
     assert new.block_ids[0] == long
+
+
+@pytest.mark.parametrize(
+    "so_kwargs, secret",
+    [
+        (
+            {"json": {"properties": {"secret_field": {"type": "string"}}}},
+            "secret_field",
+        ),
+        (
+            {"json": '{"properties": {"secret_str": {"type": "string"}}}'},
+            "secret_str",
+        ),
+        ({"regex": r"SECRET-[0-9]+"}, "SECRET-"),
+        ({"choice": ["secret_alpha", "secret_beta"]}, "secret_alpha"),
+        ({"grammar": 'start: "secret_grammar_rule"'}, "secret_grammar_rule"),
+        ({"json_object": True, "whitespace_pattern": r"[ \t]+SECRET_WS"}, "SECRET_WS"),
+        (
+            {"structural_tag": '{"type": "structural_tag", "secret_tag": 1}'},
+            "secret_tag",
+        ),
+    ],
+)
+def test_new_request_data_anon_repr_redacts_structured_outputs(
+    so_kwargs: dict, secret: str
+) -> None:
+    """NewRequestData.anon_repr must not leak structured output constraints."""
+    so = StructuredOutputsParams(**so_kwargs)
+    so._backend = "xgrammar"
+    sampling_params = SamplingParams(temperature=0.5, structured_outputs=so)
+    new_req = NewRequestData(
+        req_id="test_req",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=[],
+        sampling_params=sampling_params,
+        pooling_params=None,
+        block_ids=([0],),
+        num_computed_tokens=0,
+        lora_request=None,
+        prefill_token_ids=[1, 2, 3],
+    )
+
+    anon = new_req.anon_repr()
+    assert secret not in anon
+    assert "<redacted " in anon
+    assert "temperature=0.5" in anon
+    assert "_backend='xgrammar'" in anon
+    # Normal SamplingParams repr stays intact outside anonymized crash dumps.
+    assert secret in repr(sampling_params)
+    assert secret not in sampling_params.anon_repr()
