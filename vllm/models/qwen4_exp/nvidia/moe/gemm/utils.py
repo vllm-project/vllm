@@ -47,8 +47,8 @@
 # Vendored from FlashInfer 0.7.2.post1:
 # flashinfer/fused_moe/cute_dsl/blackwell/utils.py (blk_reduce_bf16),
 # flashinfer/fused_moe/cute_dsl/common/kernel_utils.py (pointer helpers, fmin,
-# griddepcontrol_*, is_power_of_2) and the DEFAULT_SWIGLU_* constants of
-# flashinfer/tllm_enums.py. Only the symbols used by fc1_kernel/fc2_kernel/api.
+# griddepcontrol_*, is_power_of_2). Only the symbols used by
+# fc1_kernel/fc2_kernel/api.
 
 """CuTeDSL kernel utilities for the vendored Blackwell (SM100) MoE GEMM kernels."""
 
@@ -64,11 +64,6 @@ from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .. import ptx
-
-# flashinfer.tllm_enums: plain SwiGLU (no OAI alpha/beta, no clamp).
-DEFAULT_SWIGLU_ALPHA = 1.0
-DEFAULT_SWIGLU_BETA = 0.0
-DEFAULT_SWIGLU_LIMIT = 3.4028234663852886e38  # torch.finfo(torch.float32).max
 
 
 class _Pointer(Pointer):

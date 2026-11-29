@@ -272,7 +272,9 @@ class DispatchSort:
                 row = Int64(rank * cap + t) * SLOTS + lane
                 for d in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.st_b32(pb[d] + ids_o + row * 4, my_id)
-                    ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
+                    # only the ranks of the token's experts read its weights
+                    if ((mask >> d) & 1) != 0:
+                        ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
             ptx.fence_proxy_async_shared()
             cute.arch.sync_warp()
             if lane == 0:
@@ -1026,6 +1028,9 @@ class DispatchPush:
                         s_ustart,
                     )
                     k += 1
+        # FC1's TMA loads reuse this smem after the barrier: order the generic
+        # table stores of every thread before them
+        ptx.fence_proxy_async_shared()
         cute.arch.barrier()
         if tidx == 0:
             arrive = lws + ll.push_arrive

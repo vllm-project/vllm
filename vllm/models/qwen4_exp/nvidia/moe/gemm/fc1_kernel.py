@@ -48,9 +48,6 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from .. import ptx, umma
 from .custom_pipeline import PipelineCpAsyncUmma
 from .utils import (
-    DEFAULT_SWIGLU_ALPHA,
-    DEFAULT_SWIGLU_BETA,
-    DEFAULT_SWIGLU_LIMIT,
     fmin,
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
@@ -2253,52 +2250,27 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     acc_vec_gate = tTR_rAcc_gate.load()
 
                     #
-                    # SwiGLU, with the OAI variant parameters specializing the
-                    # same formula:
-                    # gate * sigmoid(swiglu_alpha * gate) * (up + swiglu_beta).
+                    # SwiGLU: gate * sigmoid(gate) * up
                     #
                     tCompute = cute.make_rmem_tensor(acc_vec_gate.shape, self.acc_dtype)
-                    swiglu_alpha = cutlass.Float32(DEFAULT_SWIGLU_ALPHA)
-                    swiglu_beta = cutlass.Float32(DEFAULT_SWIGLU_BETA)
-                    swiglu_limit = cutlass.Float32(DEFAULT_SWIGLU_LIMIT)
-                    LOG2_E = cutlass.Float32(1.4426950408889634)
+                    NEG_LOG2_E = cutlass.Float32(-1.4426950408889634)
                     for i in cutlass.range_constexpr(0, cute.size(tTR_rAcc_up), 2):
-                        acc_vec_up_alpha = cute.arch.mul_packed_f32x2(
+                        up = cute.arch.mul_packed_f32x2(
                             (acc_vec_up[i], acc_vec_up[i + 1]),
                             (
                                 cutlass.Float32(alpha_val),
                                 cutlass.Float32(alpha_val),
                             ),
                         )
-                        acc_vec_gate_alpha = cute.arch.mul_packed_f32x2(
+                        gate = cute.arch.mul_packed_f32x2(
                             (acc_vec_gate[i], acc_vec_gate[i + 1]),
                             (
                                 cutlass.Float32(alpha_val),
                                 cutlass.Float32(alpha_val),
                             ),
                         )
-                        gate_clamped = (
-                            fmin(acc_vec_gate_alpha[0], swiglu_limit, nan=True),
-                            fmin(acc_vec_gate_alpha[1], swiglu_limit, nan=True),
-                        )
-                        up_clamped = (
-                            -fmin(
-                                -fmin(acc_vec_up_alpha[0], swiglu_limit, nan=True),
-                                swiglu_limit,
-                                nan=True,
-                            ),
-                            -fmin(
-                                -fmin(acc_vec_up_alpha[1], swiglu_limit, nan=True),
-                                swiglu_limit,
-                                nan=True,
-                            ),
-                        )
                         gate_sigmoid_log2e = cute.arch.mul_packed_f32x2(
-                            gate_clamped,
-                            (
-                                -(swiglu_alpha * LOG2_E),
-                                -(swiglu_alpha * LOG2_E),
-                            ),
+                            gate, (NEG_LOG2_E, NEG_LOG2_E)
                         )
                         (
                             tCompute[i],
@@ -2317,24 +2289,14 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             tCompute[i + 1],
                         ) = cute.arch.mul_packed_f32x2(
                             (tCompute[i], tCompute[i + 1]),
-                            gate_clamped,
-                        )
-                        up_biased = cute.arch.add_packed_f32x2(
-                            up_clamped,
-                            (
-                                swiglu_beta,
-                                swiglu_beta,
-                            ),
+                            gate,
                         )
                         (
                             tCompute[i],
                             tCompute[i + 1],
                         ) = cute.arch.mul_packed_f32x2(
                             (tCompute[i], tCompute[i + 1]),
-                            (
-                                up_biased[0],
-                                up_biased[1],
-                            ),
+                            up,
                         )
 
                     #

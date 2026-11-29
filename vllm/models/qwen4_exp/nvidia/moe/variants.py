@@ -219,7 +219,7 @@ def select_variants(tuning: Tuning, hint: int) -> Variants:
         stream=stream,
         tc=tc,
         direct=direct,
-        pair=not stream and hint >= t.fc1_pair_min,
+        pair=not stream and not tc and hint >= t.fc1_pair_min,
         # The early trigger pays only for FC1: launched before the exchange,
         # its guessed prefetch overlaps it (waiting for the tile tables would
         # not). TcGemm has no guessed prefetch.
