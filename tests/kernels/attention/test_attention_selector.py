@@ -687,16 +687,14 @@ def test_sm120_selects_flashinfer_sparse_mla(sm120):
 
 
 @blackwell_only
-def test_sm120_sparse_mla_has_no_hisparse_backend(sm120):
-    """SM120's only sparse MLA backend has no validated HiSparse path, so
-    HiSparse must fail selection rather than run on it."""
+def test_sm120_sparse_mla_selects_hisparse_backend(sm120):
     vllm_config = VllmConfig()
     vllm_config.attention_config.hisparse_config = HiSparseConfig()
-    with (
-        set_current_vllm_config(vllm_config),
-        pytest.raises(ValueError, match="HiSparse not supported"),
-    ):
-        get_attn_backend(512, torch.bfloat16, None, use_mla=True, use_sparse=True)
+    with set_current_vllm_config(vllm_config):
+        backend = get_attn_backend(
+            512, torch.bfloat16, None, use_mla=True, use_sparse=True
+        )
+    assert backend.get_name() == "FLASHINFER_MLA_SPARSE_SM120"
 
 
 @blackwell_only
