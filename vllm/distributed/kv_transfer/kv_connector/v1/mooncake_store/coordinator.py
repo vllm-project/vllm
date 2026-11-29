@@ -37,11 +37,13 @@ class ExternalCachedBlockPool:
         self,
         hash_block_size: int,
         exists: set[tuple[int, bytes]] | None = None,
+        num_hash_lookahead_tokens: int = 0,
     ) -> None:
         # ``exists=None`` is used on the recv side where hit_length is already
         # determined and we just want each spec's manager to apply its own mask.
         self._exists = exists
         self.hash_block_size = hash_block_size
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.null_block = KVCacheBlock(block_id=0)
         # Dummy ID 1 for present block for duck-typing.
         self._present_block = KVCacheBlock(block_id=1)
@@ -209,7 +211,10 @@ class MooncakeStoreCoordinator:
         masks, _ = self.find_longest_cache_hit(
             block_hashes,
             token_len,
-            ExternalCachedBlockPool(self.hash_block_size),
+            ExternalCachedBlockPool(
+                self.hash_block_size,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+            ),
         )
         return masks
 

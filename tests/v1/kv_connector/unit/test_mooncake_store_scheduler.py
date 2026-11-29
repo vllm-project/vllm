@@ -1699,11 +1699,23 @@ def test_partial_tail_skips_drafter_blocks_a_hit_left_partly_unwritten(
     )
 
 
-@pytest.mark.parametrize("num_admitted_tokens", [64, 70])
-def test_partial_tail_publishes_the_drafter_prompt_tail(num_admitted_tokens):
+@pytest.mark.parametrize(
+    ("num_admitted_tokens", "prefill_end_tokens", "published"),
+    [
+        (64, 75, True),
+        (70, 75, True),
+        # Resumed past its prompt: the tail block also holds hit tokens.
+        (70, 80, False),
+        (64, 80, True),
+    ],
+)
+def test_partial_tail_publishes_the_drafter_prompt_tail(
+    num_admitted_tokens, prefill_end_tokens, published
+):
     """The drafter's prompt tail, keyed at the checkpoint inside its block, is
-    published even in the block its hit backed fresh: a request extending the
-    prompt reads only past the hit there."""
+    published even in the block its hit backed fresh: a request longer than the
+    prompt reads only past the hit there. A request resumed past its prompt
+    publishes it only from a block it wrote in full."""
     spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
     groups = [
         make_kv_cache_group(["attention"], spec),
@@ -1738,11 +1750,14 @@ def test_partial_tail_publishes_the_drafter_prompt_tail(num_admitted_tokens):
         num_prompt_tokens=75,
         completed_token_len=75,
         publish_partial_tail=True,
+        prefill_end_tokens=prefill_end_tokens,
         first_storable_blocks=scheduler._first_storable_blocks(num_admitted_tokens),
     )
 
     puts = _partial_tail_non_mamba_puts(coord, req_meta, [4, 16, 16])
-    assert [put for put in puts if put.group_id == 2] == [BoundaryPut(2, 104, 72)]
+    assert [put for put in puts if put.group_id == 2] == (
+        [BoundaryPut(2, 104, 72)] if published else []
+    )
 
 
 def test_decode_boundary_state_offload_dropped_unclaimed():

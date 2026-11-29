@@ -97,6 +97,9 @@ def _partial_tail_non_mamba_puts(
     if not 0 < boundary <= completed or boundary // hash_block_size > num_hashes:
         return []
     start = boundary // coord.lcm_block_size * coord.lcm_block_size
+    # A request resumed past its prompt was hit against a longer length, so
+    # its prompt tail may hold tokens a later request reads.
+    resumed = (req_meta.prefill_end_tokens or prompt_tokens) > prompt_tokens
     puts: list[BoundaryPut] = []
     for group_id, block_size in enumerate(block_sizes):
         if group_id in coord.mamba_group_ids:
@@ -111,8 +114,11 @@ def _partial_tail_non_mamba_puts(
                 continue
             num_tokens = min((block_idx + 1) * block_size, boundary)
             # A whole block keyed at its end must be written in full; the
-            # prompt tail keyed at `boundary` is read only past its window.
-            if block_idx < first_storable_block and num_tokens % block_size == 0:
+            # prompt tail keyed at `boundary` is read only by longer requests,
+            # past its window.
+            if block_idx < first_storable_block and (
+                num_tokens % block_size == 0 or resumed
+            ):
                 continue
             puts.append(BoundaryPut(group_id, block_id, num_tokens))
     return puts

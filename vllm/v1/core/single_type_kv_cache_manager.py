@@ -688,6 +688,39 @@ class SingleTypeKVCacheManager(ABC):
         another state."""
         return block_mask
 
+    def _cache_prompt_tail_block(self, request: Request, num_tokens: int) -> None:
+        """Cache the prompt tail when it ends inside a cache block.
+
+        Only the final prompt hash boundary is registered as a partial
+        prefix-cache entry; intermediate hash boundaries inside the same cache
+        block are intentionally skipped.
+        """
+        hash_block_size = self.block_pool.hash_block_size
+        boundary_tokens = min(
+            get_reusable_prefix_length(
+                request.num_prompt_tokens,
+                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+                alignment_tokens=hash_block_size,
+            ),
+            len(request.block_hashes) * hash_block_size,
+        )
+        if boundary_tokens <= 0 or boundary_tokens > num_tokens:
+            return
+        if boundary_tokens % self.block_size == 0:
+            return
+
+        blocks = self.req_to_blocks[request.request_id]
+        block_idx = boundary_tokens // self.block_size
+        if block_idx >= len(blocks):
+            return
+        self.block_pool.cache_partial_block(
+            request=request,
+            block=blocks[block_idx],
+            num_tokens=boundary_tokens,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_size=self.block_size,
+        )
+
     @classmethod
     def reachable_block_mask(
         cls,
@@ -984,50 +1017,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         hash_block_size = self.block_pool.hash_block_size
         if self.block_size == hash_block_size:
             return
-        self._cache_partial_tail_block(request, num_tokens)
-
-    def _cache_partial_tail_block(
-        self,
-        request: Request,
-        num_tokens: int,
-    ) -> None:
-        cache_prompt_tail_block(self, request, num_tokens)
-
-
-def cache_prompt_tail_block(
-    manager: SingleTypeKVCacheManager, request: Request, num_tokens: int
-) -> None:
-    """Cache the prompt tail when it ends inside a cache block.
-
-    Only the final prompt hash boundary is registered as a partial
-    prefix-cache entry; intermediate hash boundaries inside the same cache
-    block are intentionally skipped.
-    """
-    hash_block_size = manager.block_pool.hash_block_size
-    boundary_tokens = min(
-        get_reusable_prefix_length(
-            request.num_prompt_tokens,
-            num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
-            alignment_tokens=hash_block_size,
-        ),
-        len(request.block_hashes) * hash_block_size,
-    )
-    if boundary_tokens <= 0 or boundary_tokens > num_tokens:
-        return
-    if boundary_tokens % manager.block_size == 0:
-        return
-
-    blocks = manager.req_to_blocks[request.request_id]
-    block_idx = boundary_tokens // manager.block_size
-    if block_idx >= len(blocks) or blocks[block_idx].is_null:
-        return
-    manager.block_pool.cache_partial_block(
-        request=request,
-        block=blocks[block_idx],
-        num_tokens=boundary_tokens,
-        kv_cache_group_id=manager.kv_cache_group_id,
-        block_size=manager.block_size,
-    )
+        self._cache_prompt_tail_block(request, num_tokens)
 
 
 class RSWAManager(FullAttentionManager):
@@ -1511,12 +1501,17 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
-        if self.block_size != self.block_pool.hash_block_size:
-            # The next turn hits this prompt's end even when it adds fewer
-            # tokens than the window. Tokens below its writer's hit are
-            # unwritten, but they lie below the window of a request extending
-            # the prompt.
-            cache_prompt_tail_block(self, request, num_tokens)
+        # The next turn hits this prompt's end even when it adds fewer tokens
+        # than the window. Tokens below this request's hit may be unwritten,
+        # but its hit lies at or below `num_prompt_tokens - sliding_window + 1`,
+        # and `find_longest_cache_hit` takes the entry only for requests longer
+        # than the prompt. A request resumed past its prompt was hit against a
+        # longer length, so it registers no tail.
+        if (
+            self.block_size != self.block_pool.hash_block_size
+            and request.num_output_tokens == 0
+        ):
+            self._cache_prompt_tail_block(request, num_tokens)
 
     def add_local_computed_blocks(
         self,
@@ -1639,7 +1634,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             # A prompt-tail entry in the block after the run extends the run
             # into that block, which the hit copies (as full attention does).
             # Probe high-to-low; only an entry past `hit_length` helps.
-            assert isinstance(unit_block_hashes, Sequence)
+            assert isinstance(unit_block_hashes, Sequence), (
+                "fine-grained lookup needs the hash-unit block hashes"
+            )
             scale_factor = block_size // alignment_tokens
             first_unit = num_blocks * scale_factor
             end_unit = min(
@@ -1647,9 +1644,19 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
                 max_length // alignment_tokens,
                 len(unit_block_hashes),
             )
+            # An entry at `b` belongs to a prompt of at most `b` plus this many
+            # tokens. Its writer's hit lies below that prompt's window, so a
+            # request at least as long never reads tokens the writer left
+            # unwritten.
+            min_reader_tokens = (
+                alignment_tokens - 1 + max(1, block_pool.num_hash_lookahead_tokens)
+            )
             for unit in range(end_unit - 1, first_unit - 1, -1):
-                if (unit + 1) * alignment_tokens <= hit_length:
+                tail_tokens = (unit + 1) * alignment_tokens
+                if tail_tokens <= hit_length:
                     break
+                if num_request_tokens < tail_tokens + min_reader_tokens:
+                    continue
                 cached_tail = block_pool.get_cached_block(
                     unit_block_hashes[unit], kv_cache_group_ids
                 )

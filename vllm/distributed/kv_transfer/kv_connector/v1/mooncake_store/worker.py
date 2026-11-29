@@ -2653,6 +2653,7 @@ class MooncakeStoreWorker:
         cached_block_pool = ExternalCachedBlockPool(
             self.hash_block_size,
             exists_set,
+            num_hash_lookahead_tokens=self.coord.num_hash_lookahead_tokens,
         )
         load_masks, hit_length = self.coord.find_longest_cache_hit(
             block_hashes,

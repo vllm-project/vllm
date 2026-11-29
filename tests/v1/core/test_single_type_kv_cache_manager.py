@@ -570,6 +570,11 @@ def test_dflash_window_sub_block_hit_ends_at_most_at_the_first_read(
         (41, set(), {18}, 34, []),
         # An entry at or below the hit below the window adds nothing.
         (41, set(), {16}, 34, []),
+        # The entry at 30 belongs to a prompt of 31 or 32 tokens. A 31-token
+        # request may be shorter than it and read tokens its writer left
+        # unwritten, so only a request of 32 tokens or more takes it.
+        (31, {6}, {14}, 28, [16]),
+        (32, {6}, {14}, 30, [16, 34]),
     ],
 )
 def test_dflash_window_hit_on_a_prompt_tail_entry(
@@ -665,6 +670,58 @@ def test_dflash_window_copies_a_prompt_tail_hit_and_registers_its_own():
     assert block_pool.get_cached_block(second.block_hashes[16], [0]) == [
         manager.req_to_blocks["b"][8]
     ]
+
+
+@pytest.mark.parametrize(
+    ("max_length", "hit_length", "num_blocks", "hit_block_ids"),
+    [(35, 30, 8, [34]), (29, 28, 7, [])],
+)
+def test_dflash_window_tail_hit_follows_a_lowered_max_length(
+    max_length, hit_length, num_blocks, hit_block_ids
+):
+    """When another group lowers the hit below a prompt-tail entry, a lookup at
+    the lowered length returns no tail block, as the hybrid fixed point needs."""
+    block_pool = BlockPool(num_gpu_blocks=48, enable_caching=True, hash_block_size=2)
+    block_hashes = [BlockHash(str(i).encode()) for i in range(20)]
+    block_pool.cached_block_hash_to_block.insert(
+        make_block_hash_with_group_id(block_hashes[14], 0), block_pool.blocks[34]
+    )
+
+    (blocks,), hit = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=block_hashes,
+        max_length=max_length,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=4,
+        manager_config=new_dflash_window_layer().manager_config,
+        alignment_tokens=2,
+        num_request_tokens=36,
+    )
+
+    assert hit == hit_length
+    assert len(blocks) == num_blocks
+    assert [b.block_id for b in blocks if not b.is_null] == hit_block_ids
+
+
+def test_dflash_window_resumed_request_registers_no_prompt_tail():
+    """A request resumed past its prompt was hit against a longer length, so
+    its prompt tail may hold tokens a request extending the prompt reads."""
+    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=2)
+    manager = get_sliding_window_manager(new_dflash_window_layer(), block_pool)
+    manager.cache_hit_alignment_tokens = 2
+    init_none_hash(sha256)
+    request = Request(
+        request_id="r",
+        prompt_token_ids=list(range(31)),
+        sampling_params=SamplingParams(max_tokens=4),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(2, sha256),
+    )
+    request.append_output_token_ids([31, 32])
+    manager.allocate_new_blocks("r", 33, 33)
+    manager.cache_blocks(request, 33, replay_boundaries=[])
+
+    assert not block_pool.get_cached_block(request.block_hashes[14], [0])
 
 
 def test_dflash_window_sub_block_hit_backs_its_block_fresh_and_uncached():
