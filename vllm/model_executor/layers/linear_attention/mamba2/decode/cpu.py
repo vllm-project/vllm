@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from functools import cache
-from typing import TYPE_CHECKING
 
 import torch
 
@@ -9,10 +8,7 @@ from vllm.config.mamba import MambaBackendEnum
 from vllm.platforms.interface import PlatformEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from .base import MambaSSUKernel, SSULayer
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
+from .base import MambaSSUKernel, SSUDecodeMetadata, SSULayer
 
 
 class CPUSSUKernel(MambaSSUKernel):
@@ -41,7 +37,7 @@ class CPUSSUKernel(MambaSSUKernel):
     def forward(
         cls,
         layer: SSULayer,
-        metadata: "BaseMambaAttentionMetadata",
+        metadata: SSUDecodeMetadata,
         state: torch.Tensor,
         x: torch.Tensor,
         dt: torch.Tensor,
@@ -64,10 +60,10 @@ class CPUSSUKernel(MambaSSUKernel):
             z,
             dt_bias,
             True,
-            metadata.state_indices_tensor_d,
-            metadata.state_indices_tensor_d,
+            metadata.state_indices,
+            metadata.state_indices,
             NULL_BLOCK_ID,
             out,
             metadata.num_accepted_tokens,
-            metadata.query_start_loc_d,
+            metadata.query_start_loc,
         )

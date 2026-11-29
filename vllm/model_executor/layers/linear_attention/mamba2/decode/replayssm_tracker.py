@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from .base import M, SSUBuffers
+from .base import SSUBuffers, SSUDecodeMetadata
 from .replayssm_base import MambaReplaySSMKernel
 
 if TYPE_CHECKING:
@@ -40,14 +40,21 @@ class TrackerReplaySSMKernel(MambaReplaySSMKernel):
 
     @classmethod
     def prepare_metadata(
-        cls, buffers: SSUBuffers | None, metadata: M, num_rows: int, padded: bool
-    ) -> M:
+        cls,
+        buffers: SSUBuffers | None,
+        state_indices: torch.Tensor,
+        query_start_loc: torch.Tensor | None,
+        num_accepted_tokens: torch.Tensor | None,
+        seq_lens: torch.Tensor,
+        padded: bool,
+    ) -> SSUDecodeMetadata:
+        # The trackers' kernels read one contiguous slot per row.
         assert isinstance(buffers, TrackerBuffers)
-        assert metadata.state_indices_tensor_d is not None
-        slots = metadata.state_indices_tensor_d[:, 0]
+        slots = state_indices[:, 0]
         if padded:
+            num_rows = slots.shape[0]
             buffers.state_indices_d[:num_rows].copy_(slots, non_blocking=True)
-            indices = buffers.state_indices_d[:num_rows]
+            slots = buffers.state_indices_d[:num_rows]
         else:
-            indices = slots.contiguous()
-        return replace(metadata, replayssm_state_indices_d=indices)
+            slots = slots.contiguous()
+        return SSUDecodeMetadata(slots, query_start_loc, num_accepted_tokens)

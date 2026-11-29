@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, cast
 
@@ -12,13 +12,12 @@ from vllm.platforms.interface import PlatformEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from .base import M, SSUBuffers, SSULayer
+from .base import SSUBuffers, SSUDecodeMetadata, SSULayer
 from .replayssm_base import ReplaySSMLayer
 from .replayssm_tracker import TrackerBuffers, TrackerReplaySSMKernel
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
 
 # FlashInfer's checkpointing_ssu replays at most this many cached tokens.
 MAX_BUFFER_LEN = 16
@@ -39,6 +38,15 @@ def flashinfer_replayssm_autotune_supported() -> bool:
 @dataclass(frozen=True, slots=True)
 class FlashInferReplaySSMBuffers(TrackerBuffers):
     # checkpointing_ssu's two-kernel scratch, for up to max_num_seqs rows.
+    cb_scaled: torch.Tensor
+    cumAdt_vec: torch.Tensor
+    cb_old: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class FlashInferReplaySSMDecodeMetadata(SSUDecodeMetadata):
+    """The decode rows plus `checkpointing_ssu`'s two-kernel scratch."""
+
     cb_scaled: torch.Tensor
     cumAdt_vec: torch.Tensor
     cb_old: torch.Tensor
@@ -137,17 +145,31 @@ class FlashInferReplaySSMKernel(TrackerReplaySSMKernel):
 
     @classmethod
     def prepare_metadata(
-        cls, buffers: SSUBuffers | None, metadata: M, num_rows: int, padded: bool
-    ) -> M:
+        cls,
+        buffers: SSUBuffers | None,
+        state_indices: torch.Tensor,
+        query_start_loc: torch.Tensor | None,
+        num_accepted_tokens: torch.Tensor | None,
+        seq_lens: torch.Tensor,
+        padded: bool,
+    ) -> FlashInferReplaySSMDecodeMetadata:
         assert isinstance(buffers, FlashInferReplaySSMBuffers)
-        metadata = super().prepare_metadata(buffers, metadata, num_rows, padded)
-        return replace(
-            metadata,
-            replayssm_scratch=(
-                buffers.cb_scaled[:num_rows],
-                buffers.cumAdt_vec[:num_rows],
-                buffers.cb_old[:num_rows],
-            ),
+        rows = super().prepare_metadata(
+            buffers,
+            state_indices,
+            query_start_loc,
+            num_accepted_tokens,
+            seq_lens,
+            padded,
+        )
+        num_rows = state_indices.shape[0]
+        return FlashInferReplaySSMDecodeMetadata(
+            rows.state_indices,
+            rows.query_start_loc,
+            rows.num_accepted_tokens,
+            cb_scaled=buffers.cb_scaled[:num_rows],
+            cumAdt_vec=buffers.cumAdt_vec[:num_rows],
+            cb_old=buffers.cb_old[:num_rows],
         )
 
     @staticmethod
@@ -161,7 +183,7 @@ class FlashInferReplaySSMKernel(TrackerReplaySSMKernel):
     def forward(
         cls,
         layer: SSULayer,
-        metadata: "BaseMambaAttentionMetadata",
+        metadata: SSUDecodeMetadata,
         state: torch.Tensor,
         x: torch.Tensor,
         dt: torch.Tensor,
@@ -174,9 +196,9 @@ class FlashInferReplaySSMKernel(TrackerReplaySSMKernel):
         z: torch.Tensor | None = None,
     ) -> None:
         layer = cast(ReplaySSMLayer, layer)
-        indices = metadata.replayssm_state_indices_d
-        assert indices is not None and metadata.replayssm_scratch is not None
-        cu_seqlens = metadata.query_start_loc_d
+        assert isinstance(metadata, FlashInferReplaySSMDecodeMetadata)
+        indices = metadata.state_indices
+        cu_seqlens = metadata.query_start_loc
         max_seqlen = None
         if layer.ssu_state.num_spec > 0:
             query_len = 1 + layer.ssu_state.num_spec
@@ -205,7 +227,6 @@ class FlashInferReplaySSMKernel(TrackerReplaySSMKernel):
                     0, 2**32, (1,), device=state.device, dtype=torch.int64
                 )
         x_cache, B_cache, dt_cache, trackers = layer.kv_cache[2:]
-        cb_scaled, cumAdt_vec, cb_old = metadata.replayssm_scratch
         cls._fn()(
             state,
             x_cache,
@@ -229,7 +250,7 @@ class FlashInferReplaySSMKernel(TrackerReplaySSMKernel):
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             enable_pdl=False,
-            cb_scaled=cb_scaled,
-            cumAdt_vec=cumAdt_vec,
-            cb_old=cb_old,
+            cb_scaled=metadata.cb_scaled,
+            cumAdt_vec=metadata.cumAdt_vec,
+            cb_old=metadata.cb_old,
         )

@@ -3,7 +3,7 @@
 """The Mamba2 selective state update (decode) kernel interface."""
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Protocol, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import torch
 
@@ -16,9 +16,6 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
-
-M = TypeVar("M", bound="BaseMambaAttentionMetadata")
 
 
 class SSULayer(Protocol):
@@ -30,6 +27,21 @@ class SSULayer(Protocol):
 class SSULayerState(Protocol):
     """A decode kernel's per-layer runtime state (`make_layer_state`), held by
     the layer as `ssu_state`; the model runner may bind buffers into it."""
+
+
+@dataclass(frozen=True, slots=True)
+class SSUDecodeMetadata:
+    """A step's decode rows, as an SSU kernel reads them."""
+
+    state_indices: torch.Tensor
+    """`(num_rows, 1 + num_speculative_tokens)` state slots of each row: its
+    running state's, then its draft tokens'. Kernels may keep one column."""
+    query_start_loc: torch.Tensor | None
+    """`(num_rows + 1,)` token offsets of the rows with speculative decoding,
+    else None."""
+    num_accepted_tokens: torch.Tensor | None
+    """`(num_rows,)` tokens each row accepted last step with speculative
+    decoding, else None."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,18 +147,44 @@ class MambaSSUKernel(LinearAttnKernel):
 
     @classmethod
     def prepare_metadata(
-        cls, buffers: SSUBuffers | None, metadata: M, num_rows: int, padded: bool
-    ) -> M:
-        """Add the decode tensors this kernel reads, for `num_rows` decode rows:
-        the step's decodes, or the padded batch of a full CUDA graph when
-        `padded`."""
-        return metadata
+        cls,
+        buffers: SSUBuffers | None,
+        state_indices: torch.Tensor,
+        query_start_loc: torch.Tensor | None,
+        num_accepted_tokens: torch.Tensor | None,
+        seq_lens: torch.Tensor,
+        padded: bool,
+    ) -> SSUDecodeMetadata:
+        """The step's decode metadata this kernel reads: the decodes, or the
+        padded batch of a full CUDA graph when `padded`, whose graph keeps
+        reading `buffers`; `seq_lens` are the rows' sequence lengths."""
+        return SSUDecodeMetadata(state_indices, query_start_loc, num_accepted_tokens)
+
+    @classmethod
+    def with_state_indices(
+        cls,
+        metadata: SSUDecodeMetadata,
+        buffers: SSUBuffers | None,
+        state_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        padded: bool,
+    ) -> SSUDecodeMetadata:
+        """`metadata` with other state slots (another KV cache group's), written
+        into this builder's `buffers` as `prepare_metadata` writes them."""
+        return cls.prepare_metadata(
+            buffers,
+            state_indices,
+            metadata.query_start_loc,
+            metadata.num_accepted_tokens,
+            seq_lens,
+            padded,
+        )
 
     @classmethod
     def forward(
         cls,
         layer: SSULayer,
-        metadata: "BaseMambaAttentionMetadata",
+        metadata: SSUDecodeMetadata,
         state: torch.Tensor,
         x: torch.Tensor,
         dt: torch.Tensor,
@@ -159,6 +197,6 @@ class MambaSSUKernel(LinearAttnKernel):
         z: torch.Tensor | None = None,
     ) -> None:
         """Update each decode request's cached state (read from and written to
-        its slots in `metadata.state_indices_tensor_d`) and write the output
-        into `out`."""
+        its slots in `metadata.state_indices`) and write the output into
+        `out`."""
         raise NotImplementedError

@@ -9,7 +9,10 @@ import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.linear_attention.kernel import group_kernel
-from vllm.model_executor.layers.linear_attention.mamba2.decode.base import SSUBuffers
+from vllm.model_executor.layers.linear_attention.mamba2.decode.base import (
+    SSUBuffers,
+    SSUDecodeMetadata,
+)
 from vllm.model_executor.layers.mamba.abstract import (
     MambaBase,
     get_kv_cache_checkpoint_alignment,
@@ -64,34 +67,8 @@ class BaseMambaAttentionMetadata:
     nums_dict: dict | None = None
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
-    # ReplaySSM standard decode — Triton: per-row ring cursor and flush flag,
-    # plus (decode_rows, ngroups, replayssm_buffer_len) fp32 scratch for
-    # precomputed B·C products. The model runner fills the cursor and flag on
-    # the GPU from per-slot ring counters before the forward (see
-    # plan_replayssm_decode); prefix caching also reads the rows' sequence lengths.
-    # All None when use_replayssm is disabled or ReplaySSM trackers are used.
-    write_pos_d: torch.Tensor | None = None
-    is_flush_d: torch.Tensor | None = None
-    bc_pre_scratch: torch.Tensor | None = None
-    replayssm_seq_lens_d: torch.Tensor | None = None
-    replayssm_align_block_size: int = 0
-    # ReplaySSM — FlashInfer checkpointing_ssu two-kernel scratch.
-    replayssm_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    # Contiguous cache-slot indices shared by all ReplaySSM tracker layers.
-    replayssm_state_indices_d: torch.Tensor | None = None
-
-    def replayssm_step_slots(
-        self,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """The slots whose rings the step's prefills empty, and the decode
-        rows' slots that Triton ReplaySSM plans."""
-        prefill_slots = self.state_indices_tensor_p if self.num_prefills else None
-        decode_slots = (
-            self.state_indices_tensor_d
-            if self.num_decodes and self.write_pos_d is not None
-            else None
-        )
-        return prefill_slots, decode_slots
+    # The decode rows as the layers' SSU kernel reads them.
+    ssu_decode: SSUDecodeMetadata | None = None
 
 
 class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
@@ -571,16 +548,36 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                     1  # pad with 1st slot index
                 )
 
+        ssu_decode = metadata.ssu_decode
+        if self.ssu_kernel is not None and num_decode_rows > 0:
+            assert state_indices_tensor_d is not None
+            seq_lens = metadata.seq_lens[:num_decode_rows]
+            # From update_block_table: the source group's rows, this group's slots.
+            ssu_decode = (
+                self.ssu_kernel.prepare_metadata(
+                    self.ssu_buffers,
+                    state_indices_tensor_d,
+                    query_start_loc_d,
+                    num_accepted_tokens,
+                    seq_lens,
+                    padded,
+                )
+                if ssu_decode is None
+                else self.ssu_kernel.with_state_indices(
+                    ssu_decode,
+                    self.ssu_buffers,
+                    state_indices_tensor_d,
+                    seq_lens,
+                    padded,
+                )
+            )
         metadata = replace(
             metadata,
             state_indices_tensor_d=state_indices_tensor_d,
             query_start_loc_d=query_start_loc_d,
             num_accepted_tokens=num_accepted_tokens,
+            ssu_decode=ssu_decode,
         )
-        if self.ssu_kernel is not None and num_decode_rows > 0:
-            metadata = self.ssu_kernel.prepare_metadata(
-                self.ssu_buffers, metadata, num_decode_rows, padded
-            )
         return metadata
 
     def update_block_table(

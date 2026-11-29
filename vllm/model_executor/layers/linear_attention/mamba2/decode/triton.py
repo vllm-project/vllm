@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from functools import cache
-from typing import TYPE_CHECKING
 
 import torch
 
@@ -12,10 +11,7 @@ from vllm.platforms.interface import PlatformEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from .base import MambaSSUKernel, SSULayer
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
+from .base import MambaSSUKernel, SSUDecodeMetadata, SSULayer
 
 
 def triton_stochastic_rounding_reasons(cfg: LinearAttnSelectorConfig) -> list[str]:
@@ -86,7 +82,7 @@ class TritonSSUKernel(MambaSSUKernel):
     def forward(
         cls,
         layer: SSULayer,
-        metadata: "BaseMambaAttentionMetadata",
+        metadata: SSUDecodeMetadata,
         state: torch.Tensor,
         x: torch.Tensor,
         dt: torch.Tensor,
@@ -109,12 +105,12 @@ class TritonSSUKernel(MambaSSUKernel):
             z=z,
             dt_bias=dt_bias,
             dt_softplus=True,
-            state_batch_indices=metadata.state_indices_tensor_d,
-            dst_state_batch_indices=metadata.state_indices_tensor_d,
+            state_batch_indices=metadata.state_indices,
+            dst_state_batch_indices=metadata.state_indices,
             null_block_id=NULL_BLOCK_ID,
             out=out,
             num_accepted_tokens=metadata.num_accepted_tokens,
-            cu_seqlens=metadata.query_start_loc_d,
+            cu_seqlens=metadata.query_start_loc,
             is_blackwell=cls._is_blackwell(),
             enable_stochastic_rounding=layer.mamba_config.enable_stochastic_rounding,
             cache_philox_rounds=layer.mamba_config.stochastic_rounding_philox_rounds,

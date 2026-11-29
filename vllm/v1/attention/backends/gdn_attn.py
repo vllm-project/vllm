@@ -11,6 +11,7 @@ import torch
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.linear_attention.replayssm.plan import (
+    ReplaySSMDecodePlan,
     get_replayssm_align_block_size,
 )
 from vllm.model_executor.layers.mamba.abstract import (
@@ -200,19 +201,26 @@ class GDNAttentionMetadata:
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
 
-    def replayssm_step_slots(
+    def replayssm_step(
         self,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor | None, ReplaySSMDecodePlan | None]:
         """The slots whose rings the step's prefills empty, and the decode
-        rows' slots that ReplaySSM plans: every row of a decode-only batch,
-        full-CUDA-graph padding included, else the leading decode rows."""
+        rows' ring plan: every row of a decode-only batch, full-CUDA-graph
+        padding included, else the leading decode rows."""
         prefill_slots = self.prefill_state_indices if self.num_prefills else None
-        decode_slots = None
+        plan = None
         if self.write_pos_d is not None:
             assert self.non_spec_state_indices_tensor is not None
+            assert self.is_flush_d is not None
             rows = self.num_decodes if self.num_prefills else self.num_actual_tokens
-            decode_slots = self.non_spec_state_indices_tensor[:rows]
-        return prefill_slots, decode_slots
+            plan = ReplaySSMDecodePlan(
+                self.non_spec_state_indices_tensor[:rows],
+                self.write_pos_d,
+                self.is_flush_d,
+                self.replayssm_seq_lens_d,
+                self.replayssm_align_block_size,
+            )
+        return prefill_slots, plan
 
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):

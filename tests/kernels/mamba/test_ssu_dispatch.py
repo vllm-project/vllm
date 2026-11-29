@@ -26,6 +26,7 @@ from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_base im
     MambaReplaySSMLayerState,
 )
 from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_flashinfer import (  # noqa: E501
+    FlashInferReplaySSMDecodeMetadata,
     FlashInferReplaySSMKernel,
 )
 from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_triton import (
@@ -46,7 +47,6 @@ from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability, PlatformEnum
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -479,7 +479,7 @@ FP16 = dict(state_dtype=torch.float16)
 # Decode metadata for a state tensor indexed by batch row, without speculative
 # decoding.
 _NO_INDICES = SimpleNamespace(
-    state_indices_tensor_d=None, num_accepted_tokens=None, query_start_loc_d=None
+    state_indices=None, query_start_loc=None, num_accepted_tokens=None
 )
 
 
@@ -936,21 +936,13 @@ def test_flashinfer_replayssm_selects_mtp_layout(
     )
     num_decode_tokens = query_start_loc[-1]
     query_start_loc_d = torch.tensor(query_start_loc, dtype=torch.int32)
-    metadata = Mamba2AttentionMetadata(
-        num_prefills=0,
-        num_prefill_tokens=0,
-        num_decodes=2,
-        num_decode_tokens=num_decode_tokens,
-        num_reqs=2,
-        has_initial_states_p=None,
-        query_start_loc_p=None,
-        state_indices_tensor_p=None,
-        state_indices_tensor_d=torch.tensor([[1], [2]], dtype=torch.int32),
-        query_start_loc_d=query_start_loc_d,
+    metadata = FlashInferReplaySSMDecodeMetadata(
+        state_indices=torch.tensor([1, 2], dtype=torch.int32),
+        query_start_loc=query_start_loc_d,
         num_accepted_tokens=torch.tensor([4, 2], dtype=torch.int32),
-        seq_lens=torch.tensor([104, 102], dtype=torch.int32),
-        replayssm_scratch=(torch.empty(0), torch.empty(0), torch.empty(0)),
-        replayssm_state_indices_d=torch.tensor([1, 2], dtype=torch.int32),
+        cb_scaled=torch.empty(0),
+        cumAdt_vec=torch.empty(0),
+        cb_old=torch.empty(0),
     )
     kernel = Mock()
     monkeypatch.setattr(FlashInferReplaySSMKernel, "_fn", staticmethod(lambda: kernel))
