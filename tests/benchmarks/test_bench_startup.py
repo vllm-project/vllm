@@ -57,36 +57,30 @@ def test_bench_startup_times_first_token_after_restart(tmp_path):
         socket.create_connection(("127.0.0.1", port), timeout=1).close()
 
 
-@pytest.mark.parametrize(
-    "launch_args", [(), ("--async-serve",)], ids=["wait", "concurrent"]
-)
-def test_bench_startup_reuses_one_preload_daemon(tmp_path, monkeypatch, launch_args):
+def test_bench_startup_reuses_one_preload_daemon(tmp_path, monkeypatch):
     monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
     model = "Qwen/Qwen3-0.6B"
     options = "--enforce-eager --max-model-len 128 --max-num-seqs 4"
     port = get_open_port()
     results = _run_startup(
         tmp_path,
-        *launch_args,
-        "--pre-serve-cmd",
+        "--preload-cmd",
         f"vllm preload --model {model} {options}",
         "--serve-cmd",
         f"vllm serve {model} {options} --port {port} --kv-cache-memory-bytes 32M",
         warm=2,
     )
-    (daemon_ready,) = results["sidecar_ready_times"]
+    (daemon_ready,) = results["preload_ready_times"]
     assert daemon_ready > 0
-    concurrent = results.get("concurrent_iterations", [])
-    if launch_args:
-        (pair,) = concurrent
-        assert 0 <= pair["serve_launch_offset"] < daemon_ready
-    else:
-        assert not concurrent
+    assert "cold_iterations" not in results
+    assert "warmup_iterations" not in results
     warm = results["warm_iterations"]
     assert len(warm) == 2
-    for row in [*concurrent, *warm]:
+    for row in warm:
         assert 0 < row["ready_time"] < row["first_token_time"]
         assert (
             "from the weight cache daemon via zero-copy sharing"
             in Path(row["server_log"]).read_text()
         )
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()

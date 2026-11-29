@@ -82,7 +82,7 @@ def _report(args: argparse.Namespace, iterations: dict[str, list[dict[str, Any]]
     for phase, rows in iterations.items():
         if args.serve_cmd:
             results[f"{phase}_iterations"] = rows
-        if not rows or phase in ("warmup", "sidecar_setup"):
+        if not rows or phase == "warmup":
             continue
         print(f"\n{phase.upper()} STARTUP ({len(rows)} runs)")
         for field in rows[0]:
@@ -146,28 +146,16 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "the quoted command.",
     )
     parser.add_argument(
-        "--pre-serve-cmd",
-        help="Long-running command to start in each cold iteration. By default, "
-        "time its readiness, then reuse the last process for warm server starts.",
-    )
-    parser.add_argument(
-        "--pre-serve-ready-url",
-        help="HTTP endpoint that returns 200 when the sidecar is ready. With this "
-        "option both commands run as supplied. For vllm preload, omit it to "
-        "configure a private IPC socket and health endpoint automatically.",
-    )
-    parser.add_argument(
-        "--async-serve",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Also launch the server in each cold iteration, immediately after "
-        "--pre-serve-cmd. Probe both processes independently.",
+        "--preload-cmd",
+        help="vllm preload command started once in the caller's environment, "
+        "waited until ready, and kept resident across warm server starts "
+        "(skips cold and warmup server phases).",
     )
     parser.add_argument(
         "--server-ready-timeout",
         type=int,
         default=1800,
-        help="Seconds to wait for each server or sidecar to become ready. "
+        help="Seconds to wait for each server or preload daemon to become ready. "
         "A server that exits is reported at once.",
     )
     parser = EngineArgs.add_cli_args(parser)
@@ -177,12 +165,8 @@ def add_cli_args(parser: FlexibleArgumentParser):
 def main(args: argparse.Namespace):
     if min(args.num_iters_cold, args.num_iters_warmup, args.num_iters_warm) < 0:
         raise ValueError("Iteration counts must be nonnegative")
-    if args.pre_serve_cmd and not args.serve_cmd:
-        raise ValueError("--pre-serve-cmd requires --serve-cmd")
-    if (args.pre_serve_ready_url or args.async_serve) and not args.pre_serve_cmd:
-        raise ValueError(
-            "--pre-serve-ready-url and --async-serve require --pre-serve-cmd"
-        )
+    if args.preload_cmd and not args.serve_cmd:
+        raise ValueError("--preload-cmd requires --serve-cmd")
     if args.serve_cmd:
         # Sweep also uses this CLI. An engine override outside --serve-cmd would
         # label a sweep point with a configuration that the server never ran.

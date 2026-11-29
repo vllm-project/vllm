@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Measure server startup, optionally alongside a long-running sidecar."""
+"""Measure server startup, optionally alongside a preload daemon."""
 
 import argparse
 import json
@@ -8,7 +8,6 @@ import shlex
 import tempfile
 import time
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -41,12 +40,10 @@ def _processes(
     args: argparse.Namespace, stack: ExitStack, http: httpx.Client
 ) -> tuple[ServerProcess, ServerProcess | None]:
     serve = shlex.split(args.serve_cmd)
-    sidecar = shlex.split(args.pre_serve_cmd) if args.pre_serve_cmd else None
-    ready_url = args.pre_serve_ready_url
+    preload = shlex.split(args.preload_cmd) if args.preload_cmd else None
+    ready_url = None
     address = None
-    if sidecar and not ready_url:
-        if "preload" not in sidecar:
-            raise ValueError("Specify --pre-serve-ready-url for this sidecar command")
+    if preload:
         from vllm.entrypoints.common.cli_args import make_arg_parser
 
         parser = FlexibleArgumentParser()
@@ -55,7 +52,7 @@ def _processes(
         address = "http://" + join_host_port(options.host or "localhost", options.port)
         port = next(p for p in get_open_ports_list(2) if p != options.port)
         socket_dir = stack.enter_context(tempfile.TemporaryDirectory())
-        sidecar += [
+        preload += [
             "--weight-cache-health-host",
             "127.0.0.1",
             "--weight-cache-health-port",
@@ -81,8 +78,8 @@ def _processes(
         return server
 
     server = process(serve, server_address=address)
-    companion = process(sidecar, ready_url=ready_url) if sidecar else None
-    return server, companion
+    daemon = process(preload, ready_url=ready_url) if preload else None
+    return server, daemon
 
 
 @contextmanager
@@ -136,7 +133,6 @@ def _measure(
 def measure_server_startup(args: argparse.Namespace) -> dict[str, list[Iteration]]:
     rows: dict[str, list[Iteration]] = {}
     timeout = args.server_ready_timeout
-    cold = args.num_iters_cold
     log_dir = None
     if args.output_json:
         output = Path(args.output_json)
@@ -146,7 +142,7 @@ def measure_server_startup(args: argparse.Namespace) -> dict[str, list[Iteration
 
     with ExitStack() as stack:
         http = stack.enter_context(httpx.Client(trust_env=False))
-        server, sidecar = _processes(args, stack, http)
+        server, preload = _processes(args, stack, http)
         client = OpenAI(
             base_url=server.server_address + "/v1",
             api_key="benchmark",
@@ -154,37 +150,23 @@ def measure_server_startup(args: argparse.Namespace) -> dict[str, list[Iteration
             max_retries=0,
             timeout=300,
         )
-        # On a failed probe, stop both processes before joining their probe threads.
-        pool = stack.enter_context(ThreadPoolExecutor(max_workers=2))
-        resident = stack.enter_context(ExitStack())
-        if sidecar and (cold or args.num_iters_warmup or args.num_iters_warm):
-            for _ in range(max(1, cold)):
-                resident.close()
-                if cold:
-                    resident.enter_context(cold_startup())
-                phase = "sidecar" if cold else "sidecar_setup"
-                daemon = resident.enter_context(_launch(sidecar, rows, phase, log_dir))
-                origin = sidecar.launch_time
-                if cold and args.async_serve:
-                    with _launch(server, rows, "concurrent", log_dir) as serve:
-                        serve["serve_launch_offset"] = server.launch_time - origin
-                        probes = (
-                            pool.submit(_measure, sidecar, daemon, origin, timeout),
-                            pool.submit(
-                                _measure, server, serve, origin, timeout, client
-                            ),
-                        )
-                        for probe in as_completed(probes):
-                            probe.result()
-                else:
-                    _measure(sidecar, daemon, origin, timeout)
+        if preload and args.num_iters_warm:
+            daemon = stack.enter_context(_launch(preload, rows, "preload", log_dir))
+            _measure(preload, daemon, preload.launch_time, timeout)
 
-        for phase, count in (
-            ("cold", 0 if sidecar else cold),
-            ("warmup", args.num_iters_warmup),
-            ("warm", args.num_iters_warm),
-        ):
+        phases: tuple[tuple[str, int], ...] = (
+            (("warm", args.num_iters_warm),)
+            if preload
+            else (
+                ("cold", args.num_iters_cold),
+                ("warmup", args.num_iters_warmup),
+                ("warm", args.num_iters_warm),
+            )
+        )
+        for phase, count in phases:
             for _ in range(count):
+                if preload:
+                    preload.check_alive()
                 with (
                     cold_startup() if phase == "cold" else nullcontext(),
                     _launch(server, rows, phase, log_dir) as row,
