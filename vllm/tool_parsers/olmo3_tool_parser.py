@@ -158,10 +158,11 @@ class Olmo3PythonicToolParser(ToolParser):
                 current_text = current_text[: current_text.find("</function_calls>")]
 
             if closed:
-                # Validate the shape non-streaming parses: the newline
-                # separated calls joined into one list literal. A closed block
-                # is not completed, so a malformed call is rejected instead of
-                # being repaired into a valid one.
+                # Validate the closed block without completion, joined into
+                # the same list literal the streaming path parses below, so a
+                # malformed call is rejected instead of being repaired.
+                # (Non-streaming also requires TOOL_CALL_REGEX, which admits
+                # only kwarg-only calls; that divergence predates this.)
                 valid_text = ", ".join(
                     line.strip() for line in current_text.splitlines() if line.strip()
                 )
