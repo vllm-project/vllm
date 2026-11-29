@@ -62,7 +62,7 @@ storage:
       size: 8GB
 ```
 
-## Alert on unavailable service and sustained pressure
+## Alert on unavailable service and stalled work
 
 Save this as `/etc/prometheus/vllm-alerts.yml`. The queue and latency thresholds are examples. Use values from representative staging traffic and your latency objective before paging on them.
 
@@ -102,6 +102,19 @@ groups:
         annotations:
           summary: At least two requests are waiting and p95 queue time exceeds one second
 
+      - alert: VllmQueueStalled
+        expr: |
+          sum by (instance) (vllm:num_requests_waiting{job="vllm"}) > 0
+          and on (instance)
+          sum by (instance) (
+            increase(vllm:request_success_total{job="vllm",finished_reason=~"stop|length"}[2m])
+          ) == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Requests are waiting without successful completions on {{ $labels.instance }}
+
       - alert: VllmKvCachePressure
         expr: |
           max(vllm:kv_cache_usage_perc{job="vllm"}) > 0.90
@@ -112,6 +125,11 @@ groups:
         annotations:
           summary: KV cache exceeds 90 percent and requests are waiting
 ```
+
+Queue-time histograms get new observations when requests finish. The stall alert
+also covers a backend with waiting requests and no successful completions. Set
+the completion window above the time a normal request can spend waiting and
+generating in your deployment.
 
 Check the serving impact with a p95 time-to-first-token query during normal chat traffic. Histogram queries need traffic in the selected window. Compare sustained changes with the gateway's quota decisions and host memory, GPU memory, and worker restarts before changing capacity. On a systemd host use `free -h`, `journalctl -k --since "-15 minutes"`, and `systemctl show vllm.service -p NRestarts`. For NVIDIA GPUs, use `nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv`. See [Production Metrics](../../usage/metrics.md).
 
@@ -167,6 +185,29 @@ promtool query instant http://127.0.0.1:9090 'probe_success{job="vllm-health"}'
 curl -fsS http://127.0.0.1:9090/api/v1/rules | jq -r '.data.groups[].rules[].name'
 curl -fsS http://127.0.0.1:9093/-/ready
 ```
+
+### Probe authenticated inference through the gateway
+
+Run this check from an independent monitoring host using the same HTTPS
+hostname as clients. Enroll a dedicated monitoring certificate and tenant,
+protect the private key, and keep the probe within that tenant's rate budget.
+Run checks no more often than needed to detect an outage because each one
+schedules inference. Have your monitor alert on consecutive failures and
+record the outcome without retaining response bodies.
+
+```bash
+probe_response=$(
+  curl --fail --silent --show-error --max-time 10 \
+    --cacert gateway-ca.pem --cert monitor.pem --key monitor-key.pem \
+    --header 'Content-Type: application/json' \
+    --data '{"model":"chat","messages":[{"role":"user","content":"Say hello."}],"max_completion_tokens":4}' \
+    https://inference.example.com/v1/chat/completions
+) && jq -e 'any(.choices[]?; .finish_reason == "stop" or .finish_reason == "length")' \
+  >/dev/null <<<"$probe_response"
+```
+
+Test that the monitor receives a success with the enrolled certificate and a
+failure when the gateway is unavailable or the certificate is no longer enrolled.
 
 ## Inspect and retain gateway logs
 
@@ -233,11 +274,10 @@ curl -fsS --max-time 5 http://127.0.0.1:8000/metrics |
   awk '/^vllm:num_requests_(running|waiting)(\{| )/ {print}'
 ```
 
-Send an ordinary streaming chat request through the local gateway. Replace the example hostname and credential paths with the ones from your gateway setup. First use a timeout large enough to observe several server-sent events and a completed response. Then set `--max-time` so curl reports exit code `28` after some events and before generation finishes. Adjust the timeout for your staging model's speed. Use the [gateway smoke request](gateway.md#verify-in-staging) for comparison.
+Send an ordinary streaming chat request through the public ingress from a staging client. Replace the example hostname and credential paths with the ones from your gateway setup. First use a timeout large enough to observe several server-sent events and a completed response. Then set `--max-time` so curl reports exit code `28` after some events and before generation finishes. Adjust the timeout for your staging model's speed. Use the [gateway smoke request](gateway.md#verify-in-staging) for comparison.
 
 ```bash
 curl --no-buffer --include --fail-with-body --max-time 2 \
-  --resolve inference.example.com:443:127.0.0.1 \
   --cacert gateway-ca.pem --cert client.pem --key client-key.pem \
   --header 'Content-Type: application/json' \
   --data '{"model":"chat","messages":[{"role":"user","content":"List twenty names for a fictional town and give each a one-sentence description."}],"max_completion_tokens":256,"stream":true}' \

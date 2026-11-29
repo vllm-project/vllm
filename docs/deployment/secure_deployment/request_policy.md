@@ -118,7 +118,16 @@ limit_req_zone $server_name zone=vllm_pool_rate:1m rate=30r/m;
 limit_req zone=vllm_pool_rate burst=4 nodelay;
 ```
 
-One NGINX instance shares its zones across workers. With two active gateways and independent counters, set each pool zone to `rate=15r/m`, each pool rate limiter to `burst=2`, and each `limit_conn vllm_pool` to `3`. Set each `limit_conn vllm_active_per_tenant` to `2` for four active requests across both gateways. Independent leaky buckets each allow an initial request. If you need an exact shared burst policy, apply it in one quota authority. See [NGINX request rate limits](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html).
+One NGINX instance shares its zones across workers. With two active gateways and independent counters, divide both the tenant budget and the pool budget. Each gateway can admit an initial request plus its configured burst and the requests allowed by its sustained rate.
+
+| Limit | Set on each gateway | Combined bound |
+| --- | --- | --- |
+| Tenant rate and burst | `rate=6r/m` and `burst=1 nodelay` | `2 × (6 + 1 + 1) = 16` requests per minute, reserving at most 65,536 tokens per tenant |
+| Pool rate and burst | `rate=15r/m` and `burst=1 nodelay` | `2 × (15 + 1 + 1) = 34` requests per minute, within the single-gateway bound of 35 |
+| Active requests per tenant | `limit_conn vllm_active_per_tenant 2;` | 4 active requests per tenant |
+| Active requests across the pool | `limit_conn vllm_pool 3;` | 6 active requests across the pool |
+
+Use a shared quota authority if either gateway needs to spend unused quota from the other. In staging, lower the rates on both gateways and check the combined request count using the same enrolled tenant on both. See [NGINX request rate limits](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html).
 
 Run `sudo nginx -t && sudo systemctl reload nginx` after changing the zones or gates.
 
@@ -148,7 +157,48 @@ From the serving host in staging, measure a small representative backend workloa
 
 ## Bound the total time spent serving a request
 
-The NGINX read and send timeouts bound inactivity between operations. For a server-enforced deadline that also expires while a response keeps sending tokens, add an Envoy hop on loopback between NGINX and vLLM. The example allows 60 seconds from forwarding the buffered request, including time waiting in vLLM's queue. NGINX still handles upload limits and authentication. See [Envoy stream timeouts](https://www.envoyproxy.io/docs/envoy/latest/faq/configuration/timeouts).
+### Bound client upload time at ingress
+
+NGINX starts counting an active request after reading its headers, before buffering the body. Its `client_body_timeout` measures inactivity between reads. Require a server-enforced wall-clock upload limit at the first public ingress before admitting untrusted traffic. Check that it applies while bytes are arriving, that expiration closes the stream and releases the NGINX admission slot, and that clients can reach NGINX only through that ingress. Apply the same requirement to container and cluster deployments. See [NGINX client body timeout](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_body_timeout).
+
+For the same-host deployment, place an Envoy TCP proxy on the public HTTPS port. This example closes each client connection after 120 seconds from TCP acceptance, bounding the time spent in TLS, upload, queueing, generation, and response delivery together. NGINX still terminates mTLS and applies the certificate map, request policy, and quotas. Use one request per HTTP/1.1 connection so each request starts on a fresh connection. Choose a limit that accommodates your approved staging workloads. If you need a separate, shorter upload budget or HTTP connection reuse, use an ingress that enforces a per-request upload deadline.
+
+Keep `listen 127.0.0.1:8443 ssl;` and `keepalive_timeout 0;` in the [NGINX server block](gateway.md#apply-the-gateway-configuration). Leave HTTP/2 and HTTP/3 disabled on this listener. Configure network access rules on the public side of the TCP proxy, where the client address is available. NGINX sees the proxy's loopback address and still authenticates the client's certificate inside TLS.
+
+Save the following as `/etc/envoy/vllm-ingress.yaml`, replacing `192.0.2.10` with the ingress address assigned to the host. Publish only the Envoy listener and keep the NGINX and vLLM listeners on loopback. See [Envoy TCP connection duration](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/network/tcp_proxy/v3/tcp_proxy.proto#envoy-v3-api-field-extensions-filters-network-tcp-proxy-v3-tcpproxy-max-downstream-connection-duration).
+
+```yaml
+static_resources:
+  listeners:
+    - name: public_tls
+      address:
+        socket_address: { address: 192.0.2.10, port_value: 443 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: vllm_ingress
+                cluster: nginx_tls
+                max_downstream_connection_duration: 120s
+  clusters:
+    - name: nginx_tls
+      type: STATIC
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: nginx_tls
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 8443 }
+```
+
+Validate with `envoy --mode validate -c /etc/envoy/vllm-ingress.yaml` and `sudo nginx -t`. Run `envoy --disable-hot-restart -c /etc/envoy/vllm-ingress.yaml` through your service manager under a dedicated unprivileged account. On Linux, grant that service `CAP_NET_BIND_SERVICE` if its account needs it to bind port `443`. Start or reload NGINX and verify that its TLS listener is on loopback before publishing Envoy. Repeat the [gateway staging checks](gateway.md#verify-in-staging) through the public listener. Verify that an ordinary upload that takes longer than a temporarily shortened ingress deadline is disconnected, that NGINX releases the admission slot without forwarding the incomplete body, and that a fresh request succeeds. Restore the production deadline after the check.
+
+### Optionally bound backend queueing and generation separately
+
+To give backend work its own deadline that expires even while a response keeps sending tokens, add a separate Envoy HTTP listener on loopback between NGINX and vLLM. The example allows 60 seconds from forwarding the buffered request, including time waiting in vLLM's queue. See [Envoy stream timeouts](https://www.envoyproxy.io/docs/envoy/latest/faq/configuration/timeouts).
 
 Save this as `/etc/envoy/vllm-deadline.yaml` for an installed Envoy binary. Run Envoy under a dedicated unprivileged service account and keep port `8001` on loopback.
 
@@ -200,7 +250,7 @@ static_resources:
 
 ```bash
 envoy --mode validate -c /etc/envoy/vllm-deadline.yaml
-envoy -c /etc/envoy/vllm-deadline.yaml
+envoy --disable-hot-restart -c /etc/envoy/vllm-deadline.yaml
 ```
 
 Run the second command under the service manager for persistent use. Change only the chat route's `proxy_pass` target to `http://127.0.0.1:8001/v1/chat/completions`, then run `sudo nginx -t && sudo systemctl reload nginx`. Keep upstream retries disabled in NGINX and omit Envoy retry policy. For your own clients, use `curl --max-time 75` or the equivalent SDK deadline to bound the entire client operation, including upload and TLS.
@@ -243,7 +293,11 @@ Run `sudo nginx -t && sudo systemctl reload nginx` before switching the server's
 
 ## Allow remote images on a separate deployment
 
-Use a reviewed vision model and a separate gateway host name with a tighter media policy. For example, run its backend on loopback port `8002` and set its chat location's target to `proxy_pass http://127.0.0.1:8002/v1/chat/completions;`. Retain the text-only validator on the original host name. In the vision gateway's copy of `chat-policy.js`, replace `validContent()` with the following predicate to allow a message with text and an image from a controlled HTTPS image service. Use your own controlled asset origin and path.
+Use a reviewed vision model and a separate gateway host name. For example, run its backend on loopback port `8002` and set its chat location's target to `proxy_pass http://127.0.0.1:8002/v1/chat/completions;`. Retain the text-only validator on the original host name.
+
+Serve the example's `/shared-inference-images/` path from a dedicated HTTPS origin. Every asset reachable under that path must be approved for every tenant enrolled on the vision gateway. Enforce this by publishing only approved shared assets to the origin. For private media, use a tenant-aware service that verifies the gateway's authenticated tenant and its authorization for the object before vLLM can fetch it.
+
+In the vision gateway's copy of `chat-policy.js`, replace `validContent()` with the following predicate to allow a message with text and an image from the shared asset path. Use your own approved origin and path.
 
 ```javascript
 function validContent(content) {
@@ -253,13 +307,14 @@ function validContent(content) {
     if (!Array.isArray(content) || content.length !== 2) {
         return false;
     }
-    const [textPart, imagePart] = content;
+    const textPart = content[0];
+    const imagePart = content[1];
     return hasOnly(textPart, ["type", "text"]) && textPart.type === "text"
         && typeof textPart.text === "string" && textPart.text.length <= 2048
         && hasOnly(imagePart, ["type", "image_url"]) && imagePart.type === "image_url"
         && hasOnly(imagePart.image_url, ["url"])
         && typeof imagePart.image_url.url === "string"
-        && /^https:\/\/media\.example\.com\/images\/[a-zA-Z0-9_-]{1,128}\.png$/.test(imagePart.image_url.url);
+        && /^https:\/\/media\.example\.com\/shared-inference-images\/[a-zA-Z0-9_-]{1,128}\.png$/.test(imagePart.image_url.url);
 }
 ```
 
@@ -272,7 +327,7 @@ if (request.messages.filter(message => Array.isArray(message.content)).length > 
 }
 ```
 
-Use a dedicated vision model unit. Add these settings and flags to that unit, replacing the origin with the same one used by the gateway. Keep `--allowed-local-media-path` unset and omit the switches that enable prompt or multimodal embeddings and per-request processor overrides. The separate network egress policy should only allow the approved media destination. See [Isolate vLLM network traffic](networking.md), [Media domain restrictions](../../usage/security.md#4-restrict-domains-access-for-media-urls), and [Media download and decode limits](../../usage/security.md#5-restrict-media-download-and-decode-sizes).
+Use a dedicated vision model unit with the [baseline server settings](README.md#run-vllm-with-least-privilege). Use an approved patched vLLM release that supports the limits below, which are available in 0.34.0. Start the unit with `--fail-on-environ-validation` so an unknown `VLLM_*` variable fails startup. Keep `--allowed-local-media-path` unset and omit the switches that enable prompt or multimodal embeddings and per-request processor overrides. Restrict outbound network access to the approved media service. See [Isolate vLLM network traffic](networking.md), [Media domain restrictions](../../usage/security.md#4-restrict-domains-access-for-media-urls), and [Media download and decode limits](../../usage/security.md#5-restrict-media-download-and-decode-sizes).
 
 ```systemd
 Environment=VLLM_MEDIA_URL_ALLOW_REDIRECTS=0
@@ -284,20 +339,28 @@ Environment=VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=16777216
 ```
 
 ```text
+--fail-on-environ-validation --disable-prefix-caching \
 --allowed-media-domains media.example.com --limit-mm-per-prompt '{"image":1,"video":0,"audio":0}'
 ```
 
-### Accept direct audio uploads on a separate route
+In staging, verify that an approved shared image works and that a reference outside the shared path is rejected before forwarding. Temporarily lower the download and pixel limits and confirm that ordinary test images over those limits are rejected. Check the origin's publishing policy so tenant-private assets cannot enter the shared path.
 
-Use a dedicated speech server, for example a separate vLLM unit with `--host 127.0.0.1 --port 8003 --served-model-name speech`. Add these lines to its service unit and reload it. The first cap applies to the uploaded audio file. The others bound decoding.
+## Accept audio uploads from trusted services
+
+Use a dedicated speech server and a private gateway listener reachable only by trusted services. Enroll those services under a dedicated client CA and use their client certificates only in service processes. Issue separate credentials for customer and browser traffic. This recipe relies on the enrolled services to submit a single file and the fixed `speech` model alias.
+
+For customer uploads, put a validator between the authenticated gateway and the speech server. Use a maintained multipart parser with limits on body size, part count, field size, and file size. Require exactly one file, fix the model alias and response format, and bound the output tokens and total work based on the model's audio chunking. Forward a new multipart request containing only the validated fields and server-selected options. Reject client-controlled beam search and extension fields before forwarding. For browser clients, also enforce an approved origin and require an anti-CSRF token or a non-safelisted request header. Keep the speech server reachable only from the validator on that path.
+
+Run the speech server on a separate vLLM unit with `--host 127.0.0.1 --port 8003 --served-model-name speech`. Use an approved patched vLLM release that supports the limits below, which are available in 0.34.0, and start it with `--fail-on-environ-validation`. Set these values and restart the unit. The first cap applies to the uploaded audio file. The next two bound decoding. Set `--max-logprobs 0` for this profile's plain JSON responses.
 
 ```systemd
 Environment=VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=4
 Environment=VLLM_MAX_AUDIO_DECODE_DURATION_S=30
 Environment=VLLM_MAX_AUDIO_DECODE_BYTES=8388608
+Environment=VLLM_MAX_N_SEQUENCES=1
 ```
 
-For that server only, copy the gateway's exact chat location as an exact `POST /v1/audio/transcriptions` location. Change both the `$request_uri` comparison and the upstream path to `/v1/audio/transcriptions`. Keep mTLS, the allowlist, admission limits, and request buffering. Omit the chat JSON media check, `js_access`, and `proxy_set_body` in the speech location. The following directives accept multipart form uploads and preserve the boundary parameter required to parse them.
+Adapt the [mTLS gateway](gateway.md) for the private speech listener. Bind it to the private address, use the dedicated speech CA and a map of enrolled speech service certificates, and budget its rate and active request limits separately from chat. Copy the exact chat location as `location = /v1/audio/transcriptions`, and change its `$request_uri` comparison to `/v1/audio/transcriptions`. Preserve request buffering, the limit on content encoding, and the request ID header. If you added `js_access` and `proxy_set_body` to the chat configuration, omit them from this trusted-service location. The directives below preserve the multipart boundary and require a service header that browsers cannot send cross-origin without an approved preflight. Keep the `POST` method check and leave browser CORS disabled on this listener.
 
 ```nginx
 # In http
@@ -307,16 +370,20 @@ map $http_content_type $vllm_multipart {
 }
 
 # In the transcription location, replacing the JSON content check and header
+if ($http_origin != "") { return 403; }
+if ($http_x_vllm_speech_client != "service") { return 403; }
 if ($vllm_multipart = 0) { return 415; }
 client_max_body_size 5m;
 proxy_set_header Content-Type $http_content_type;
 proxy_pass http://127.0.0.1:8003/v1/audio/transcriptions;
 ```
 
-Validate and reload NGINX with `sudo nginx -t && sudo systemctl reload nginx`. Use an enrolled test client, an approved short audio file, and the speech model alias to check the route. Lower the staging size or duration limit so you can verify rejections with small files. See [Speech to text](../../serving/online_serving/speech_to_text.md).
+Validate and reload NGINX with `sudo nginx -t && sudo systemctl reload nginx`. Use an enrolled test service certificate and an approved short audio file to check the route. Verify that a customer certificate, a request with an `Origin` header, or a request missing the service header is rejected before reaching vLLM. Lower the staging size or duration limit so you can verify rejections with small files. See [Speech to text](../../serving/online_serving/speech_to_text.md).
 
 ```bash
-curl --fail-with-body --cacert gateway-ca.pem --cert client.pem --key client-key.pem \
+curl --fail-with-body --cacert speech-gateway-ca.pem \
+  --cert speech-client.pem --key speech-client-key.pem \
+  --header 'X-VLLM-Speech-Client: service' \
   --form 'file=@short.wav' --form 'model=speech' \
   https://speech.example.com/v1/audio/transcriptions
 ```

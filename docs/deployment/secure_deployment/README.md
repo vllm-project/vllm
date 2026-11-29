@@ -2,11 +2,12 @@
 
 Put vLLM behind an authenticated HTTPS gateway. Let the gateway authorize requests and limit how much work each caller can submit. Keep the HTTP backend, metrics, and worker transports on private interfaces. vLLM's built-in API key protects selected routes on the HTTP server. The gateway and network policy protect the rest of the deployment. See [API Key Authentication Limitations](../../usage/security.md#api-key-authentication-limitations).
 
-This walkthrough uses a Linux host, the Python HTTP server, a local text-only chat model, and NGINX with mutual TLS (mTLS). The limits are starting values to test in staging. Replace the example hostnames, certificates, artifact revisions, and capacity settings with values for your deployment.
+This walkthrough uses a Linux host, the Python HTTP server, a local text-only chat model, and NGINX with mutual TLS (mTLS). An Envoy TCP listener bounds how long clients can hold connections to NGINX. The limits are starting values to test in staging. Replace the example hostnames, certificates, artifact revisions, and capacity settings with values for your deployment.
 
 ```mermaid
 flowchart TB
-    Client[Inference clients] -->|HTTPS with client certificates| Gateway[NGINX gateway]
+    Client[Inference clients] -->|HTTPS with client certificates| Ingress[Envoy TCP ingress]
+    Ingress -->|TLS passthrough on loopback| Gateway[NGINX gateway]
     Gateway -->|Loopback HTTP| API[vLLM HTTP server]
     Prometheus[Private Prometheus] -->|Loopback metrics| API
     API <-->|Isolated network when distributed| Workers[Workers and KV cache peers]
@@ -14,11 +15,11 @@ flowchart TB
 
 ## Deployment steps
 
-1. **Set up the network.** Keep ports `8000` (vLLM) and `9090` (Prometheus) on loopback for the same-host example. Apply the network policy for your topology before starting vLLM. See [Isolate the serving network](networking.md) for Linux, Docker, Kubernetes, and distributed workers.
+1. **Set up the network.** Keep ports `8443` (NGINX), `8000` (vLLM), and `9090` (Prometheus) on loopback for the same-host example. Apply the network policy for your topology before starting vLLM. See [Isolate the serving network](networking.md) for Linux, Docker, Kubernetes, and distributed workers.
 2. **Start vLLM.** Stage approved artifacts and use the service configuration below.
-3. **Deploy the gateway.** Install the NGINX configuration, register client certificates, and test that the gateway forwards only the chat route. See [Configure the HTTPS gateway](gateway.md).
-4. **Set request limits.** Add the JSON policy and, if you require a server-enforced wall-clock limit, the deadline configuration. See [Validate and budget inference requests](request_policy.md).
-5. **Set up monitoring.** Run the Prometheus and gateway log checks before admitting traffic. See [Monitor and respond to abuse](monitoring.md).
+3. **Configure the gateway.** Install the private NGINX listener and register client certificates. See [Configure the HTTPS gateway](gateway.md).
+4. **Set request limits.** Apply the JSON policy and tune admission before publishing the deadline-enforcing ingress. Add a separate serving deadline if you need a shorter limit on queueing and generation. See [Validate and budget inference requests](request_policy.md).
+5. **Verify in staging.** Check that the gateway forwards only the chat route. Run the authenticated inference probe and check the Prometheus alerts and gateway logs before admitting customer traffic. See [Monitor and respond to abuse](monitoring.md).
 
 ## Install and stage approved artifacts
 

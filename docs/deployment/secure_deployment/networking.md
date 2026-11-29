@@ -1,30 +1,31 @@
 # Isolate vLLM network traffic
 
-Give inference clients a single HTTPS entry point at your gateway. Restrict access to the backend listener, monitoring routes, and worker ports independently. Use these examples with the authentication, route allowlist, and request limits in [Deploy vLLM securely](README.md).
+Give inference clients a single HTTPS entry point through an ingress that enforces a wall-clock deadline. Restrict access to the gateway, backend listener, monitoring routes, and worker ports independently. Use these examples with the authentication, route allowlist, and request limits in [Deploy vLLM securely](README.md).
 
 ## Linux with a gateway on the same host
 
-Run the gateway and vLLM in the same trusted network namespace. Bind vLLM to `127.0.0.1:8000`, as in the deployment guide, and bind the HTTPS gateway to the client-facing address on port `443`. Give the vLLM process a dedicated local user. Stage model artifacts and runtime assets before restricting egress.
+Run Envoy, NGINX, and vLLM in the same trusted network namespace. Bind vLLM to `127.0.0.1:8000` and NGINX to `127.0.0.1:8443`. Put the [deadline-enforcing Envoy listener](request_policy.md#bound-client-upload-time-at-ingress) on the client-facing address on port `443`. Give the vLLM process a dedicated local user. Stage model artifacts and runtime assets before restricting egress.
 
 Check the HTTP bind and inspect all the other sockets after vLLM has loaded the model. Look for listeners owned by vLLM, its workers, and its dependencies. Some worker listeners bind separately even on a single host.
 
 ```bash
 sudo ss -lntp 'sport = :8000'
+sudo ss -lntp 'sport = :8443'
 sudo ss -lntup
 curl --fail --max-time 5 http://127.0.0.1:8000/health
 ```
 
-Expect the vLLM HTTP listener to show `127.0.0.1:8000`. Other local processes in that network namespace can also reach it. Keep untrusted users and workloads off the host or give them separate network and process isolation.
+Expect vLLM and NGINX to listen only on loopback and Envoy to own the public listener. Local processes in the same network namespace can reach the loopback listeners. Keep untrusted users and workloads off the host or give them separate network and process isolation.
 
 ### Add host firewall rules
 
-On a dedicated staging host managed with `nftables`, save the following as `vllm-guard.nft`. This example assumes a dedicated service user named `vllm` and a local model with no required external runtime traffic. The input rule drops packets to the backend port from interfaces other than loopback. Extend the same rule to cover any local-only worker ports you identified. The output rules allow replies to established connections and local loopback traffic for the vLLM user, then drop the user's other outbound traffic. The `inet` table covers both IPv4 and IPv6. [nftables documentation](https://wiki.nftables.org/wiki-nftables/index.php/Matching_connection_tracking_stateful_metainformation)
+On a dedicated staging host managed with `nftables`, save the following as `vllm-guard.nft`. This example assumes a dedicated service user named `vllm` and a local model with no required external runtime traffic. The input rule drops packets to the backend and NGINX ports from interfaces other than loopback. Extend the same rule to cover any local-only worker ports you identified. The output rules allow replies to established connections and local loopback traffic for the vLLM user, then drop the user's other outbound traffic. The `inet` table covers both IPv4 and IPv6. [nftables documentation](https://wiki.nftables.org/wiki-nftables/index.php/Matching_connection_tracking_stateful_metainformation)
 
 ```nftables
 table inet vllm_guard {
     chain backend_ingress {
         type filter hook input priority filter; policy accept;
-        iifname != "lo" tcp dport 8000 counter drop
+        iifname != "lo" tcp dport { 8000, 8443 } counter drop
     }
 
     chain service_egress {
@@ -36,7 +37,7 @@ table inet vllm_guard {
 }
 ```
 
-These rules leave unrelated ports, including SSH, to your existing host firewall. Keep console access available while testing. Use the host's existing firewall manager for persistent policy so the rules take effect before vLLM starts, and restrict inbound connections to the gateway, approved administration sources, and explicitly configured peers. The output example allows local services to be reached over loopback. Keep local forwarding and proxy services access-controlled. Apply separate policies to container or VM traffic, which may traverse forwarding chains instead of these host input and output chains.
+These rules leave other ports, including public ingress and SSH, to your existing host firewall. Keep console access available while testing. Use the host's existing firewall manager for persistent policy so the rules take effect before vLLM starts. Allow client traffic only to Envoy on TCP `443` and restrict administration and peer traffic to approved sources. The output example allows local services to be reached over loopback. Keep local forwarding and proxy services access-controlled. Apply separate policies to container or VM traffic, which may traverse forwarding chains instead of these host input and output chains.
 
 Validate and inspect the staging rules.
 
@@ -46,20 +47,24 @@ sudo nft -f vllm-guard.nft
 sudo nft list table inet vllm_guard
 ```
 
-To roll back, run `sudo nft delete table inet vllm_guard` after confirming the backend is still bound to loopback and that existing firewall rules restrict all worker listeners. Restart vLLM after applying egress restrictions if the process already has outbound connections.
+To roll back, run `sudo nft delete table inet vllm_guard` after confirming that vLLM and NGINX are still bound to loopback and that existing firewall rules restrict all worker listeners. Restart vLLM after applying egress restrictions if the process already has outbound connections.
 
-From an authorized test machine on the client network, try the backend port on the gateway host's real address. Expect both attempts to fail where the respective address families are enabled. Check that the authenticated HTTPS route still works.
+From an authorized test machine on the client network, check the backend and private gateway ports on the serving host's real address. Expect a refusal or timeout before the TCP connection is established in every enabled address family. Check that the authenticated HTTPS route through Envoy still works and [enforces the deadline](request_policy.md#bound-client-upload-time-at-ingress).
 
 ```bash
 curl -4 --noproxy '*' --connect-timeout 3 --max-time 5 \
   http://inference.example.com:8000/health
 curl -6 --noproxy '*' --connect-timeout 3 --max-time 5 \
   http://inference.example.com:8000/health
+curl -4 --noproxy '*' --connect-timeout 3 --max-time 5 \
+  https://inference.example.com:8443/
+curl -6 --noproxy '*' --connect-timeout 3 --max-time 5 \
+  https://inference.example.com:8443/
 ```
 
 ## Docker with an internal backend network
 
-Run the NGINX gateway on two networks and vLLM only on an internal bridge. Set `VLLM_IMAGE` and `NGINX_IMAGE` to approved images pinned by digest. This example assumes Docker Engine on Linux with the NVIDIA container runtime, support for repeated `--network` options and the `isolated` bridge gateway mode, a readable local model at `/srv/models/approved-chat-model`, and `/srv/vllm-cache` writable by the vLLM user in the container. [Docker networking](https://docs.docker.com/engine/network/), [port publishing and gateway modes](https://docs.docker.com/engine/network/port-publishing/), [running vLLM as a non-root user](../docker.md#run-as-a-non-root-user)
+Run Envoy and NGINX in a shared network namespace connected to two networks. Run vLLM only on an internal bridge. Set `VLLM_IMAGE`, `NGINX_IMAGE`, and `ENVOY_IMAGE` to approved images pinned by digest. This example assumes Docker Engine on Linux with the NVIDIA container runtime, support for multiple networks with `gw-priority` and the `isolated` bridge gateway mode, a readable local model at `/srv/models/approved-chat-model`, and `/srv/vllm-cache` writable by the vLLM user in the container. [Docker networking](https://docs.docker.com/engine/network/), [port publishing and gateway modes](https://docs.docker.com/engine/network/port-publishing/), [running vLLM as a non-root user](../docker.md#run-as-a-non-root-user)
 
 ```bash
 docker network create vllm-edge
@@ -75,29 +80,41 @@ docker run -d --name vllm-backend --network vllm-backend \
   "$VLLM_IMAGE" /model \
     --served-model-name chat --host 0.0.0.0 --port 8000 \
     --disable-fastapi-docs --load-format safetensors --max-model-len 4096 \
-    --override-generation-config '{"max_new_tokens":512}'
+    --disable-prefix-caching --override-generation-config '{"max_new_tokens":512}'
 ```
 
-Use the [NGINX gateway configuration](gateway.md), changing its backend address from `127.0.0.1:8000` to `vllm-backend:8000` while preserving the chat route. Save its `http`-context directives in an absolute path set in `NGINX_CONFIG`. Set `TLS_DIR` to the absolute path containing the gateway's certificate, key, and client CA. Point the config's TLS directives to the matching mounted files under `/etc/nginx/tls`. Set `GATEWAY_BIND_IP` to the intended IPv4 address of the Docker host.
+Use the [NGINX gateway configuration](gateway.md) with its loopback listener on port `8443`. Change its vLLM upstream address from `127.0.0.1:8000` to `vllm-backend:8000` while preserving the chat route. Save the `http`-context directives in an absolute path set in `NGINX_CONFIG`. Set `TLS_DIR` to the absolute path containing the gateway's certificate, key, and client CA. Point the config's TLS directives to the matching mounted files under `/etc/nginx/tls`.
 
-When adding the [JSON request policy](request_policy.md#validate-json-before-forwarding), use an NGINX image with a compatible njs module already loaded. Also mount the policy directory with `--mount type=bind,src=/srv/nginx/vllm,dst=/etc/nginx/vllm,readonly`.
+Install the [JSON request policy](request_policy.md#validate-json-before-forwarding) before publishing the gateway. Use an NGINX image with a compatible njs module already loaded. Save the policy in `/srv/nginx/vllm` on the Docker host. Keep prefix caching disabled for shared backends until you [scope cached inputs by tenant](request_policy.md#scope-cached-inputs-by-tenant).
+
+Save the [Envoy ingress configuration](request_policy.md#bound-client-upload-time-at-ingress) in the absolute path `ENVOY_CONFIG`, setting the listener to `0.0.0.0:10443` in the container and keeping the upstream at `127.0.0.1:8443`. Ensure the Envoy container user can read the file. Set `GATEWAY_BIND_IP` to the intended IPv4 address of the Docker host. Publish only host TCP `443` to Envoy's port on the shared network namespace.
 
 ```bash
 docker run -d --name vllm-gateway \
-  --network vllm-edge --network vllm-backend \
-  --publish "${GATEWAY_BIND_IP}:443:443" \
+  --network name=vllm-edge,gw-priority=1 --network vllm-backend \
+  --publish "${GATEWAY_BIND_IP}:443:10443" \
   --mount "type=bind,src=${NGINX_CONFIG},dst=/etc/nginx/conf.d/default.conf,readonly" \
   --mount "type=bind,src=${TLS_DIR},dst=/etc/nginx/tls,readonly" \
+  --mount type=bind,src=/srv/nginx/vllm,dst=/etc/nginx/vllm,readonly \
   "$NGINX_IMAGE"
 
 docker exec vllm-gateway nginx -t
+
+docker run --rm --network none \
+  --mount "type=bind,src=${ENVOY_CONFIG},dst=/etc/envoy/vllm-ingress.yaml,readonly" \
+  "$ENVOY_IMAGE" --mode validate -c /etc/envoy/vllm-ingress.yaml
+docker run -d --name vllm-ingress --network container:vllm-gateway \
+  --mount "type=bind,src=${ENVOY_CONFIG},dst=/etc/envoy/vllm-ingress.yaml,readonly" \
+  "$ENVOY_IMAGE" --disable-hot-restart -c /etc/envoy/vllm-ingress.yaml
+
+docker port vllm-gateway
 docker network inspect vllm-backend
 docker inspect vllm-backend --format '{{json .HostConfig.PortBindings}}'
 ```
 
-The backend should have no port bindings and should belong only to `vllm-backend`. Keep the host and Docker daemon trusted. Add only the gateway and explicitly trusted operational workloads to the backend network. For the pre-staged local model shown here, keep the backend on this internal network to restrict outbound connections. If the deployment needs egress, attach an approved forward proxy to both a restricted outbound network and the backend network, and verify the enabled vLLM features use it. Keep the backend off the edge network. Restrict proxy destinations and block access to the host, private services outside the allowlist, and cloud metadata endpoints.
+The backend should have no port bindings and should belong only to `vllm-backend`. Recreate the Envoy container when replacing the NGINX container that owns their shared network namespace. Keep the host and Docker daemon trusted. Add only the gateway and explicitly trusted operational workloads to the backend network. For the pre-staged local model shown here, keep the backend on this internal network to restrict outbound connections. If the deployment needs egress, attach an approved forward proxy to both a restricted outbound network and the backend network, and verify the enabled vLLM features use it. Keep the backend off the edge network. Restrict proxy destinations and block access to the host, private services outside the allowlist, and cloud metadata endpoints.
 
-For dual-stack ingress, publish on a specific IPv6 address as well and configure NGINX to listen on IPv6. If enabling IPv6 on the backend bridge, apply the same internal restriction and `com.docker.network.bridge.gateway_mode_ipv6=isolated`, then check that the backend listens on the intended address families. Review the Docker daemon's firewall and direct-routing settings. From a client host outside Docker, verify that the authenticated HTTPS request succeeds and that direct connections to port `8000` fail in both address families. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+For dual-stack ingress, publish port `443` on a specific IPv6 address to container port `10443` and add an IPv6 Envoy listener with the same TCP proxy and deadline settings. If enabling IPv6 on the backend bridge, apply the same internal restriction and `com.docker.network.bridge.gateway_mode_ipv6=isolated`, then check that the backend listens on the intended address families. Review the Docker daemon's firewall and direct-routing settings. From outside Docker, verify that the authenticated HTTPS route enforces the ingress deadline and that TCP connections to ports `8000` and `8443` fail in each enabled address family. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 ## Kubernetes with an internal Service
 
@@ -105,11 +122,15 @@ Use a CNI plugin that enforces `NetworkPolicy`. The example assumes the followin
 
 | Namespace | Pod label | Purpose |
 | --- | --- | --- |
-| `inference` | `app: llm-backend` | vLLM on pod port `8000`, using pre-staged artifacts |
-| `edge` | `app: inference-gateway` | HTTPS gateway that applies the inference route policy |
+| `inference` | `app: llm-backend` | vLLM on pod port `8000`, with a metrics proxy sidecar on port `9443` |
+| `edge` | `app: inference-gateway` | Envoy on pod port `10443` and NGINX on loopback port `8443` |
 | `observability` | `app: prometheus` | Approved metrics scraper |
 
-Save the following as `inference-network.yaml` and apply it after creating the namespaces and before publishing the gateway. Use TLS between gateway and backend when traffic crosses nodes. Route the public listener to the gateway only. If the gateway or scraper already has an egress policy, add a matching allow rule there for the labeled backend pods on TCP `8000`.
+Run Envoy and NGINX in the same gateway pod. In the [Envoy ingress configuration](request_policy.md#bound-client-upload-time-at-ingress), bind Envoy to `0.0.0.0:10443` for IPv4. Keep NGINX on `127.0.0.1:8443` and map the public Service port `443` to Envoy's `targetPort: 10443`. If using a managed ingress instead, require the equivalent deadline and verify that client traffic always passes through it.
+
+Run vLLM with pre-staged artifacts and bind it to the pod's wildcard address so it can serve traffic on the pod interface and on loopback. Add an NGINX sidecar to the backend pod using the [authenticated metrics listener](#give-remote-collectors-access-to-metrics-only). Set it to `listen 9443 ssl;` and use `llm-metrics.inference.svc` as the server name and a DNS name on the certificate. Mount the metrics server certificate and key and the collector CA in the sidecar. If vLLM serves HTTPS, use `https://127.0.0.1:8000/metrics` as the upstream and apply the [upstream TLS settings](#encrypt-a-cross-host-gateway-connection), including a client certificate when vLLM requires one. Configure Prometheus to scrape `https://llm-metrics.inference.svc:9443/metrics` with the metrics server CA and its collector certificate and key.
+
+Save the following as `inference-network.yaml` and apply it after creating the namespaces and before publishing the gateway. Use TLS between gateway and backend when traffic crosses nodes. Publish only the gateway's inference listener. If the gateway or scraper has an egress policy, allow the gateway to reach the labeled backend pods on TCP `8000` and the scraper to reach them on TCP `9443`.
 
 ```yaml
 apiVersion: v1
@@ -125,6 +146,20 @@ spec:
     - name: api
       port: 8000
       targetPort: 8000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-metrics
+  namespace: inference
+spec:
+  type: ClusterIP
+  selector:
+    app: llm-backend
+  ports:
+    - name: metrics
+      port: 9443
+      targetPort: 9443
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -144,6 +179,10 @@ spec:
           podSelector:
             matchLabels:
               app: inference-gateway
+      ports:
+        - protocol: TCP
+          port: 8000
+    - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: observability
@@ -152,11 +191,11 @@ spec:
               app: prometheus
       ports:
         - protocol: TCP
-          port: 8000
+          port: 9443
   egress: []
 ```
 
-Each ingress peer combines a namespace selector with a pod selector. Reply traffic to allowed connections is permitted, so serving requests and returning metrics work with backend egress denied. A rule from any other `NetworkPolicy` selecting these pods can add access. Check the effective policy, including per-node access, `hostNetwork` workloads, and any service mesh. Use a separate authenticated private proxy if the collector should reach `/metrics` only, since Kubernetes `NetworkPolicy` filters at the network and transport layers. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+Each ingress peer combines a namespace selector with a pod selector. The network policy grants the scraper access to the sidecar port, where NGINX requires a collector certificate and allows only `GET /metrics`. Reply traffic to allowed connections is permitted with `egress: []`. Other policies selecting these pods can add access, and the node hosting a pod can reach it. Keep untrusted `hostNetwork` workloads off the serving nodes and verify the effective policy with your CNI and service mesh. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
 
 If the backend needs outbound HTTPS to a controlled service at fixed addresses outside the pod network, save the following as `inference-egress.yaml`. Replace both documentation addresses with your service's actual addresses and omit unused families. Apply the file with `kubectl apply -f inference-egress.yaml`.
 
@@ -188,7 +227,7 @@ Apply the policies in staging and inspect the Service and its selected endpoints
 
 ```bash
 kubectl apply -f inference-network.yaml
-kubectl -n inference get service llm-backend
+kubectl -n inference get service llm-backend llm-metrics
 kubectl -n inference get endpointslice -l kubernetes.io/service-name=llm-backend
 kubectl -n inference describe networkpolicy llm-backend-isolation
 ```
@@ -205,11 +244,11 @@ kubectl -n test-clients run vllm-deny-check --image="$CHECK_IMAGE" \
     http://llm-backend.inference.svc:8000/health
 ```
 
-Verify that approved metrics scrapes and kubelet readiness probes still pass. Exercise the Service and direct Pod IPs in each enabled IP family, including from another node. Use an approved diagnostic in the backend pod's network namespace to confirm that egress reaches only the allowed destinations. [Kubernetes Services](https://kubernetes.io/docs/concepts/services-networking/service/), [Kubernetes probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
+From the scraper pod, verify that the metrics Service returns `200` for `GET /metrics` with the approved certificate and `404` for `GET /health` with the same certificate. Verify that the metrics scrape fails without the certificate and that direct connections from the scraper to `llm-backend` on port `8000` fail. Confirm kubelet readiness probes still pass. Exercise the Services and direct Pod IPs in each enabled IP family, including from another node. Use an approved diagnostic in the backend pod's network namespace to confirm egress policy, including node-local destinations. [Kubernetes Services](https://kubernetes.io/docs/concepts/services-networking/service/), [Kubernetes probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
 
 ## Protect a public gateway from network floods
 
-For example, on Google Cloud, use a regional external passthrough Network Load Balancer with a `TCP` forwarding rule for port `443`. Target the NGINX gateway instances and keep those instances off direct public addresses. Limit the VPC firewall to the gateway instances, the client traffic you intend to serve on port `443`, and the documented health check sources. The load balancer passes TCP through, so NGINX can authenticate the original client certificate. Google Cloud Armor Standard provides automatic basic network DDoS protection for this type of load balancer. [Load balancer setup](https://docs.cloud.google.com/load-balancing/docs/network/setting-up-network-backend-service), [Cloud Armor network DDoS protection](https://docs.cloud.google.com/armor/docs/advanced-network-ddos)
+For example, on Google Cloud, use a regional external passthrough Network Load Balancer with a `TCP` forwarding rule for port `443`. Target the instances that run the [deadline-enforcing Envoy listener](request_policy.md#bound-client-upload-time-at-ingress) and keep those instances off direct public addresses. Bind Envoy to `0.0.0.0:443` in this IPv4 example so it can receive packets addressed to the forwarding rule's IP. Limit the VPC firewall to the gateway instances, the client traffic you intend to serve on port `443`, and the documented health check sources. Keep NGINX on loopback behind Envoy so NGINX can authenticate the original client certificate inside the forwarded TLS connection. Google Cloud Armor Standard provides automatic basic network DDoS protection for this type of load balancer. [Load balancer address and port requirements](https://docs.cloud.google.com/load-balancing/docs/network/networklb-backend-service#tcp-udp-request-return), [load balancer setup](https://docs.cloud.google.com/load-balancing/docs/network/setting-up-network-backend-service), [Cloud Armor network DDoS protection](https://docs.cloud.google.com/armor/docs/advanced-network-ddos)
 
 Once the regional TCP backend service and firewall are ready, use the Cloud CLI in the staging project to reserve an external IPv4 address, attach the forwarding rule, and check backend health. Replace the variables with your resource names and region.
 
@@ -223,7 +262,7 @@ gcloud compute forwarding-rules describe "$FORWARDING_RULE" --region "$REGION" \
 gcloud compute backend-services get-health "$BACKEND_SERVICE" --region "$REGION"
 ```
 
-Expect TCP port `443`, the intended gateway backend service, and healthy gateway instances. Point the public inference hostname at the load balancer address. Repeat the [gateway's TLS checks](gateway.md#verify-in-staging) through that hostname and verify that only enrolled certificates reach the inference route. Keep the per-tenant and aggregate admission controls at the gateway.
+Expect TCP port `443`, the intended gateway backend service, and healthy gateway instances. Point the public inference hostname at the load balancer address. Repeat the [gateway's TLS checks](gateway.md#verify-in-staging) and the [ingress deadline check](request_policy.md#bound-client-upload-time-at-ingress) through that hostname. Keep the per-tenant and aggregate admission controls at the gateway.
 
 ## Encrypt a cross-host gateway connection
 
@@ -271,6 +310,8 @@ server {
         if ($request_uri != "/metrics") { return 404; }
         if ($request_method != GET) { return 405; }
         proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
         proxy_pass http://127.0.0.1:8000/metrics;
     }
 
@@ -301,10 +342,12 @@ Configure the cluster's rendezvous address and connector endpoints on that netwo
 
 Run `sudo ss -lntup` on each worker after startup and verify expected peer reachability from the worker network. From a client network, confirm that those configured listeners cannot be reached. Some backends allocate additional ports dynamically. If a deployment needs a port range, allow it only between the known peers and retest after changing the backend or cluster size.
 
-Keep administrator access on a private network or behind a bastion. Restrict access to the host, container daemon, Kubernetes exec and port-forward permissions, and any administrative HTTP proxy. In Kubernetes, the following check can help verify an application identity cannot forward directly to pods. It requires permission to impersonate that service account.
+Keep administrator access on a private network or behind a bastion. Restrict access to the host, container daemon, Kubernetes exec and port-forward permissions, and any administrative HTTP proxy. In Kubernetes, check both `create` and `get` on the port-forward subresource. On clusters without `AuthorizePodWebsocketUpgradeCreatePermission`, the WebSocket API can authorize forwarding with `get` alone. Replace the example service account with the application identity and expect `no` from both commands. These checks require permission to impersonate that service account. [Kubernetes feature gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/#AuthorizePodWebsocketUpgradeCreatePermission)
 
 ```bash
 kubectl auth can-i create pods --subresource=portforward -n inference \
+  --as=system:serviceaccount:test-clients:default
+kubectl auth can-i get pods --subresource=portforward -n inference \
   --as=system:serviceaccount:test-clients:default
 ```
 

@@ -7,7 +7,8 @@ tenant, and forwards admitted requests to the Python vLLM server at
 settings in [Run vLLM with least privilege](README.md#run-vllm-with-least-privilege).
 
 Run NGINX and vLLM in the same trusted network namespace. Publish only the
-NGINX HTTPS port. Keep `/health` and `/metrics` on the private backend for
+HTTPS ingress that enforces the [total upload deadline](request_policy.md#bound-client-upload-time-at-ingress).
+Keep `/health` and `/metrics` on the private backend for
 trusted, network-local probes and collectors. For a route-scoped private
 listener, see [Give remote collectors access to metrics only](networking.md#give-remote-collectors-access-to-metrics-only).
 
@@ -75,7 +76,7 @@ log_format vllm escape=json
     '"limit_conn_status":"$limit_conn_status"}';
 
 server {
-    listen 443 ssl;
+    listen 127.0.0.1:8443 ssl;
     server_name inference.example.com;
 
     ssl_certificate /etc/nginx/tls/gateway-chain.pem;
@@ -93,7 +94,7 @@ server {
     client_max_body_size 64k;
     client_body_buffer_size 64k;
     client_body_timeout 10s;
-    keepalive_timeout 15s;
+    keepalive_timeout 0;
     send_timeout 30s;
 
     access_log /var/log/nginx/vllm_access.log vllm;
@@ -156,8 +157,10 @@ server {
   caching are disabled for server-sent events. Keep any request-body
   temporary storage private. The header read has a 10-second limit. The
   client body, upstream read/write, and downstream write settings limit the
-  time between operations. Enforce a separate wall-clock deadline with
-  cancellation to bound total time across upload, queue, and generation.
+  time between operations. Before admitting untrusted traffic, enforce a
+  wall-clock upload deadline at public ingress so an upload cannot hold an
+  admission slot indefinitely. Apply the deadline to every exposed inference
+  route, including separate media routes.
   See the [NGINX HTTP core reference](https://nginx.org/en/docs/http/ngx_http_core_module.html)
   and [Bound the total time spent serving a request](request_policy.md#bound-the-total-time-spent-serving-a-request).
 - **Admission.** The sustained rate is two requests per second per tenant,
@@ -258,6 +261,9 @@ preflight. Keep the origin exact and allow only the headers the browser app
 needs. See the [Fetch Standard CORS protocol](https://fetch.spec.whatwg.org/#http-cors-protocol).
 
 ## Verify in staging
+
+Start the [deadline-enforcing HTTPS ingress](request_policy.md#bound-client-upload-time-at-ingress)
+before checking the gateway at its external hostname.
 
 Use an enrolled staging client certificate and short, ordinary requests.
 Replace the example hostname and file paths. `--cacert` selects the CA
