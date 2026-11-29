@@ -8,7 +8,7 @@ path runs; every rank then overwrites them in place at sensible scales,
 distinct per layer and per TP shard, the experts generated in the checkpoint's
 MXFP4 format and converted by that same path.
 
-- layer: each sparse ``MiniMaxM3DecoderLayer``'s FFN half (seam all-reduce and
+- layer: each sparse `MiniMaxM3DecoderLayer`'s FFN half (seam all-reduce and
   residual, post-attention norm, MoE) on captured decode-step inputs, native
   vs the fused launch;
 - model: teacher-forced decode (trace replay) with full-vocabulary logprobs,
@@ -16,6 +16,7 @@ MXFP4 format and converted by that same path.
   native eager;
 - fail-stop: a late rank fault under FULL graphs returns no token."""
 
+import tempfile
 import zlib
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_random_seed
 
 LAYERS = 5
 SPARSE = (3, 4)
@@ -60,7 +62,7 @@ pytestmark = [
 
 @pytest.fixture(scope="module")
 def model_dir(tmp_path_factory):
-    from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3Config
+    from transformers import MiniMaxM3VLConfig
 
     layers = [0] * 3 + [1] * (LAYERS - 3)
     mx = dict(
@@ -74,7 +76,7 @@ def model_dir(tmp_path_factory):
         round_method="half_even",
     )
     path = tmp_path_factory.mktemp("minimax_m3_mini")
-    MiniMaxM3Config(
+    MiniMaxM3VLConfig(
         text_config=dict(
             num_hidden_layers=LAYERS,
             vocab_size=VOCAB,
@@ -188,25 +190,21 @@ def _randomize(worker):
 
 
 def _requests():
-    g = torch.Generator().manual_seed(SEED)
+    set_random_seed(SEED)
+    requests = []
     for n in BATCHES:
         prompts = [
-            {
-                "prompt_token_ids": torch.randint(
-                    VOCAB, (int(size),), generator=g
-                ).tolist()
-            }
-            for size in torch.randint(16, 48, (n,), generator=g)
+            {"prompt_token_ids": torch.randint(VOCAB, (int(size),)).tolist()}
+            for size in torch.randint(16, 48, (n,))
         ]
-        traces = [
-            torch.randint(VOCAB, (STEPS,), generator=g).tolist() for _ in range(n)
-        ]
-        yield n, prompts, traces
+        traces = [torch.randint(VOCAB, (STEPS,)).tolist() for _ in range(n)]
+        requests.append((n, prompts, traces))
+    return requests
 
 
 def _decode(llm, capture=False):
     """Full-vocabulary logprobs of every decode step (the first output token
-    comes from prefill, which runs stock), every token forced; ``capture``:
+    comes from prefill, which runs stock), every token forced; `capture`:
     also each sparse layer's inputs at the first decode step of each batch."""
     from vllm import SamplingParams
 
@@ -323,7 +321,9 @@ def _replay(worker):
     return results, failed
 
 
-def _engine(vllm_runner, model_dir, mono, graphs=False, **extra):
+def _engine(
+    vllm_runner, model_dir, mono, graphs=False, enable_prefix_caching=False, **extra
+):
     return vllm_runner(
         model_dir,
         load_format="dummy",
@@ -341,7 +341,7 @@ def _engine(vllm_runner, model_dir, mono, graphs=False, **extra):
         },
         enforce_eager=not graphs,
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY" if graphs else "NONE"},
-        enable_prefix_caching=False,
+        enable_prefix_caching=enable_prefix_caching,
         enable_trace_replay=True,
         max_logprobs=-1,
         gpu_memory_utilization=0.1,
@@ -354,6 +354,16 @@ def _env():
     with pytest.MonkeyPatch.context() as mp:
         for name, value in ENV.items():
             mp.setenv(name, value)
+        yield
+
+
+@pytest.fixture
+def no_gpu_coredump():
+    """For the tests that inject a fault on purpose. Writing the HSA coredump
+    keeps the worker alive long enough that the executor waits out
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS instead of seeing it die."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("HSA_DISABLE_COREDUMP_ON_EXCEPTION", "1")
         yield
 
 
@@ -393,6 +403,217 @@ def _reset_state(worker):
     return executor.resets, executor.health().failed
 
 
+@pytest.mark.parametrize(
+    "connector, children, accepted",
+    [
+        ("UMBPStoreConnector", None, True),
+        ("ExampleConnector", None, False),
+        ("MultiConnector", ["UMBPStoreConnector"], True),
+        ("MultiConnector", ["UMBPStoreConnector", "ExampleConnector"], False),
+        ("MultiConnector", [], False),
+    ],
+)
+def test_monokernel_accepts_only_canonical_kv_connectors(
+    model_dir, connector, children, accepted
+):
+    from vllm.config import KVTransferConfig
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.models.minimax_m3.amd.specialized_decode.runtime.spec import (
+        specialized_decode_config,
+    )
+
+    extra = {}
+    if children is not None:
+        extra["connectors"] = [
+            {"kv_connector": child, "kv_role": "kv_both"} for child in children
+        ]
+    config = EngineArgs(
+        model=model_dir,
+        skip_tokenizer_init=True,
+        tensor_parallel_size=4,
+        kv_cache_dtype="fp8",
+        block_size=128,
+        attention_config={"indexer_kv_dtype": "fp8"},
+        monokernel=True,
+        moe_backend="aiter",
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector,
+            kv_role="kv_both",
+            kv_connector_extra_config=extra,
+        ),
+    ).create_engine_config()
+    if accepted:
+        decode = specialized_decode_config(config)
+        assert decode is not None and decode.last_layer == LAYERS - 1
+    else:
+        with pytest.raises(ValueError, match="KV connector with noncanonical KV"):
+            specialized_decode_config(config)
+
+
+def _mono_coverage(worker):
+    decode = worker.model_runner.model_state.backbone.specialized_decode
+    return decode.mono_steps, decode.health().failed
+
+
+def _whole_layer_decode_active(worker):
+    from vllm.models.minimax_m3.amd.model import MiniMaxM3Model
+
+    backbone = next(
+        m for m in worker.get_model().modules() if isinstance(m, MiniMaxM3Model)
+    )
+    mono = backbone._mono
+    return (
+        mono is not None
+        and mono._enabled
+        and mono._runner is not None
+        and mono._slots_verified
+    )
+
+
+@pytest.fixture
+def umbp_lookup_dir():
+    """Keep AF_UNIX paths short regardless of CI's TMPDIR or pytest basetemp."""
+    with tempfile.TemporaryDirectory(prefix="umbp-", dir="/tmp") as directory:
+        yield directory
+
+
+def test_m31_umbp_restore_keeps_whole_layer_decode(
+    vllm_runner, monkeypatch, umbp_lookup_dir
+):
+    """M3.1 keeps its whole-layer runner after an external prefix restore."""
+    from tests.models.utils import check_logprobs_close
+    from tests.v1.kv_connector.umbp_integration.test_mori_token_e2e import (
+        _external_tokens,
+        _reset_gpu_prefix_cache,
+    )
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "0")
+    with vllm_runner(
+        "MiniMaxAI/MiniMax-M3.1-Flash",
+        skip_tokenizer_init=True,
+        tensor_parallel_size=4,
+        quantization_config={"moe": "mxfp4"},
+        kernel_config={"moe_backend": "aiter", "monokernel": True},
+        kv_cache_dtype="fp8",
+        block_size=128,
+        attention_backend="ROCM_AITER_FA",
+        attention_config={"indexer_kv_dtype": "fp8"},
+        enforce_eager=True,
+        disable_hybrid_kv_cache_manager=True,
+        enable_prefix_caching=True,
+        disable_log_stats=False,
+        language_model_only=True,
+        max_model_len=4096,
+        max_num_seqs=1,
+        kv_transfer_config={
+            "kv_connector": "UMBPStoreConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "mode": "embedded",
+                "capacity_bytes": 1 << 30,
+                "lookup_dir": umbp_lookup_dir,
+                "dram_prefault": False,
+                "load_async": True,
+            },
+        },
+    ) as runner:
+        llm = runner.llm
+        prompt = {"prompt_token_ids": [1 + (i * 37) % (VOCAB - 1) for i in range(2307)]}
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=STEPS,
+            logprobs=5,
+            detokenize=False,
+            ignore_eos=True,
+        )
+        expected = llm.generate(prompt, params, use_tqdm=False)
+        assert all(llm.collective_rpc(_whole_layer_decode_active))
+        _reset_gpu_prefix_cache(llm)
+        before = _external_tokens(llm)
+        restored = llm.generate(prompt, params, use_tqdm=False)
+        assert _external_tokens(llm) - before == 2304
+        assert restored[0].num_cached_tokens == 2304
+        assert all(llm.collective_rpc(_whole_layer_decode_active))
+        check_logprobs_close(
+            outputs_0_lst=[
+                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in expected
+            ],
+            outputs_1_lst=[
+                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in restored
+            ],
+            name_0="M3.1 recompute",
+            name_1="M3.1 UMBP restore",
+            always_check_logprobs=True,
+        )
+
+
+@pytest.mark.parametrize("graphs", [False, True], ids=["eager", "full_graphs"])
+def test_umbp_restore_keeps_monokernel(vllm_runner, model_dir, umbp_lookup_dir, graphs):
+    """Restore attention and indexer KV, then decode through the fused FFN."""
+    from tests.models.utils import check_logprobs_close
+    from tests.v1.kv_connector.umbp_integration.test_mori_token_e2e import (
+        _external_tokens,
+        _reset_gpu_prefix_cache,
+    )
+    from vllm import SamplingParams
+    from vllm.config import KVTransferConfig
+
+    with _engine(
+        vllm_runner,
+        model_dir,
+        mono=True,
+        graphs=graphs,
+        enable_prefix_caching=True,
+        disable_log_stats=False,
+        max_model_len=4096,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "mode": "embedded",
+                "capacity_bytes": 1 << 30,
+                "lookup_dir": umbp_lookup_dir,
+                "dram_prefault": False,
+                "load_async": True,
+            },
+        ),
+    ) as runner:
+        llm = runner.llm
+        llm.collective_rpc(_randomize)
+        prompt = {"prompt_token_ids": [1 + (i * 37) % (VOCAB - 1) for i in range(2307)]}
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=STEPS,
+            logprobs=5,
+            detokenize=False,
+            ignore_eos=True,
+        )
+        llm.generate(prompt, params, use_tqdm=False)
+        expected = llm.generate(prompt, params, use_tqdm=False)
+        assert expected[0].num_cached_tokens == 2304
+        _reset_gpu_prefix_cache(llm)
+        before = _external_tokens(llm)
+        restored = llm.generate(prompt, params, use_tqdm=False)
+        assert _external_tokens(llm) - before == 2304
+        assert restored[0].num_cached_tokens == 2304
+        assert all(
+            steps > 0 and not failed
+            for steps, failed in llm.collective_rpc(_mono_coverage)
+        )
+        check_logprobs_close(
+            outputs_0_lst=[
+                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in expected
+            ],
+            outputs_1_lst=[
+                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in restored
+            ],
+            name_0="GPU prefix hit",
+            name_1="UMBP restore",
+            always_check_logprobs=True,
+        )
+
+
 @pytest.mark.parametrize("graphs", [False, True], ids=["eager", "full_graphs"])
 def test_model_matches_native(vllm_runner, model_dir, native, graphs):
     """Teacher-forced decode with --monokernel against native eager. Under
@@ -430,7 +651,7 @@ def _arm_late_fault(worker, rank, ticks):
 
 
 def test_late_rank_fault_returns_no_tokens_from_full_graphs(
-    vllm_runner, model_dir, capfd
+    vllm_runner, model_dir, capfd, no_gpu_coredump
 ):
     """During a replayed step, rank 2 fails 5 ms after the rest of the step's
     last launch, so the output rank is ahead of it; that step returns no
@@ -452,3 +673,129 @@ def test_late_rank_fault_returns_no_tokens_from_full_graphs(
     logs = "".join(capfd.readouterr())
     # the error-word assert trapped the queue ahead of the step's sampling
     assert "hipErrorLaunchFailure" in logs or "HSA_STATUS_ERROR_EXCEPTION" in logs
+
+
+# EAGLE3 verify steps: 1 + SPEC_TOKENS rows a request, up to 4 requests (16
+# rows) fused
+SPEC_TOKENS = 3
+SPEC_BATCHES = (1, 2, 3, 4)
+
+
+@pytest.fixture(scope="module")
+def draft_dir(tmp_path_factory):
+    """A random one-layer EAGLE3 draft at the checkpoint draft's attention
+    shapes and the mini model's vocabulary, its auxiliary states taken after
+    layer 1 (stock) and layers 3 and 4 (fused)."""
+    import json
+
+    path = tmp_path_factory.mktemp("minimax_m3_eagle3_mini")
+    config = dict(
+        architectures=["LlamaForCausalLMEagle3"],
+        model_type="llama",
+        hidden_size=6144,
+        intermediate_size=4096,
+        num_hidden_layers=1,
+        num_attention_heads=64,
+        num_key_value_heads=64,
+        head_dim=128,
+        hidden_act="silu",
+        rms_norm_eps=1e-6,
+        rope_theta=5000000,
+        max_position_embeddings=4096,
+        vocab_size=VOCAB,
+        draft_vocab_size=VOCAB,
+        tie_word_embeddings=False,
+        torch_dtype="bfloat16",
+        fc_norm=True,
+        norm_output=True,
+        eagle_aux_hidden_state_layer_ids=[2, 4, 5],
+    )
+    (path / "config.json").write_text(json.dumps(config))
+    return str(path)
+
+
+def _epoch(worker):
+    return int(_executor(worker).runner.epoch[0])
+
+
+def _spec_requests():
+    set_random_seed(SEED + 1)
+    return [
+        [
+            {"prompt_token_ids": torch.randint(VOCAB, (int(k),)).tolist()}
+            for k in torch.randint(16, 48, (n,))
+        ]
+        for n in SPEC_BATCHES
+    ]
+
+
+def test_eagle3_verify_steps_match_native(
+    vllm_runner, model_dir, draft_dir, capfd, no_gpu_coredump
+):
+    """EAGLE3 (random draft) with --monokernel under FULL graphs: the verify
+    steps of 1-4 requests (4, 8, 12 padded to 16, and 16 rows) run the fused
+    launches (the device epoch moves on); the target's full-vocabulary
+    logprobs along the generated tokens match native eager teacher-forced on
+    them. A late rank fault during a verify step then returns no token."""
+    from vllm import SamplingParams
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    greedy = SamplingParams(
+        max_tokens=STEPS, temperature=0, logprobs=-1, detokenize=False, ignore_eos=True
+    )
+    tokens, mono_rows = [], []
+    with _engine(
+        vllm_runner,
+        model_dir,
+        mono=True,
+        graphs=True,
+        speculative_config={
+            "method": "eagle3",
+            "model": draft_dir,
+            "num_speculative_tokens": SPEC_TOKENS,
+        },
+    ) as runner:
+        llm = runner.llm
+        llm.collective_rpc(_randomize)
+        for prompts in _spec_requests():
+            before = llm.collective_rpc(_epoch)
+            outputs = llm.generate(prompts, greedy, use_tqdm=False)
+            moved = {a - b for a, b in zip(llm.collective_rpc(_epoch), before)}
+            assert len(moved) == 1
+            assert moved.pop() > 0
+            tokens.append([list(out.outputs[0].token_ids) for out in outputs])
+            for out in outputs:
+                for step in out.outputs[0].logprobs[1:]:
+                    mono_rows.append([step[v].logprob for v in range(VOCAB)])
+        capfd.readouterr()
+        llm.collective_rpc(_arm_late_fault, args=(2, 500_000))
+        outputs = None
+        with pytest.raises(EngineDeadError):
+            outputs = llm.generate(_spec_requests()[0], greedy)
+        assert outputs is None
+
+    native_rows = []
+    with _engine(vllm_runner, model_dir, mono=False) as runner:
+        llm = runner.llm
+        llm.collective_rpc(_randomize)
+        for prompts, traces in zip(_spec_requests(), tokens):
+            params = [
+                SamplingParams(
+                    max_tokens=STEPS,
+                    temperature=0,
+                    logprobs=-1,
+                    trace_decode_token_ids=trace,
+                    detokenize=False,
+                    ignore_eos=True,
+                )
+                for trace in traces
+            ]
+            for out in llm.generate(prompts, params, use_tqdm=False):
+                for step in out.outputs[0].logprobs[1:]:
+                    native_rows.append([step[v].logprob for v in range(VOCAB)])
+    cos, rows = _logit_errors(torch.tensor(mono_rows), torch.tensor(native_rows))
+    close = (rows < 3e-2).float().mean().item()
+    print(
+        f"EAGLE3 cos {cos:.5f}, median row {rows.median():.2e}, within 3e-2 {close:.3f}"
+    )
+    assert cos > 0.99 and close > 0.8
