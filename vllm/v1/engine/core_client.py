@@ -11,6 +11,7 @@ from array import array
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
+from concurrent.futures import InvalidStateError as FutureInvalidStateError
 from dataclasses import dataclass
 from multiprocessing.queues import Queue
 from threading import Thread
@@ -559,6 +560,9 @@ class BackgroundResources:
     engine_dead: bool = False
     # Set when shutdown() was requested, rather than following an engine death.
     stop_requested: bool = False
+    # Set when the output-processing loop exits so pending/subsequent utility
+    # calls fail immediately instead of hanging.
+    output_loop_error: Exception | None = None
 
     def __call__(self):
         """Clean up background resources."""
@@ -847,6 +851,8 @@ class MPClient(EngineCoreClient):
     def ensure_alive(self):
         if self.resources.engine_dead:
             raise EngineDeadError()
+        if self.resources.output_loop_error is not None:
+            raise self.resources.output_loop_error
 
     def dp_engines_running(self) -> bool:
         return self.engines_running
@@ -974,7 +980,9 @@ def _process_utility_output(
     output: UtilityOutput, utility_results: dict[int, AnyFuture]
 ):
     """Set the result from a utility method in the waiting future."""
-    future = utility_results.pop(output.call_id)
+    future = utility_results.pop(output.call_id, None)
+    if future is None:
+        return
     failure_message = output.failure_message
     try:
         if failure_message is not None:
@@ -982,7 +990,7 @@ def _process_utility_output(
         else:
             assert output.result is not None
             future.set_result(output.result.result)
-    except asyncio.InvalidStateError:
+    except (asyncio.InvalidStateError, FutureInvalidStateError):
         # This can happen if the future is cancelled due to the
         # original calling task being cancelled.
         if failure_message is not None:
@@ -990,6 +998,30 @@ def _process_utility_output(
                 "Cancelled call to utility method failed with error: %s",
                 failure_message,
             )
+
+
+def _fail_utility_results(
+    utility_results: dict[int, AnyFuture],
+    resources: BackgroundResources,
+    exc: Exception | None,
+) -> None:
+    """Fail all pending utility futures when the output loop stops."""
+    use_dead_error = resources.engine_dead or exc is None
+    # Record the terminal error before draining utility_results so any
+    # concurrent caller inserting a future either gets drained here or
+    # observes output_loop_error in ensure_alive().
+    resources.output_loop_error = (
+        EngineDeadError(suppress_context=True) if use_dead_error else exc
+    )
+    while utility_results:
+        _, future = utility_results.popitem()
+        if not future.done():
+            err = EngineDeadError(suppress_context=True) if use_dead_error else exc
+            assert err is not None
+            with contextlib.suppress(
+                asyncio.InvalidStateError, FutureInvalidStateError
+            ):
+                future.set_exception(err)
 
 
 class SyncMPClient(MPClient):
@@ -1029,6 +1061,7 @@ class SyncMPClient(MPClient):
         def process_outputs_socket():
             assert isinstance(out_socket, zmq.Socket)
             shutdown_socket = ctx.socket(zmq.PAIR)
+            exit_exc: Exception | None = None
             try:
                 shutdown_socket.bind(shutdown_path)
                 poller = zmq.Poller()
@@ -1050,8 +1083,12 @@ class SyncMPClient(MPClient):
                     else:
                         outputs_queue.put_nowait(outputs)
             except Exception as e:
+                exit_exc = e
                 outputs_queue.put_nowait(e)
             finally:
+                if exit_exc is None:
+                    outputs_queue.put_nowait(EngineDeadError())
+                _fail_utility_results(utility_results, resources, exit_exc)
                 # Close sockets.
                 shutdown_socket.close(linger=0)
                 out_socket.close(linger=0)
@@ -1092,7 +1129,11 @@ class SyncMPClient(MPClient):
         call_id = uuid.uuid1().int >> 64
         future: Future[Any] = Future()
         self.utility_results[call_id] = future
-        self._send_input(EngineCoreRequestType.UTILITY, (0, call_id, method, args))
+        try:
+            self._send_input(EngineCoreRequestType.UTILITY, (0, call_id, method, args))
+        except BaseException:
+            self.utility_results.pop(call_id, None)
+            raise
 
         return future.result()
 
@@ -1254,6 +1295,7 @@ class AsyncMPClient(MPClient):
         ) = getattr(self.__class__, "eep_process_engine_core_notification", None)
 
         async def process_outputs_socket():
+            exit_exc: Exception | None = None
             try:
                 while True:
                     frames = await output_socket.recv_multipart(copy=False)
@@ -1301,9 +1343,13 @@ class AsyncMPClient(MPClient):
                     if outputs.outputs or outputs.scheduler_stats:
                         outputs_queue.put_nowait(outputs)
             except Exception as e:
+                exit_exc = e
                 outputs_queue.put_nowait(e)
             except asyncio.CancelledError:
-                outputs_queue.put_nowait(EngineDeadError())
+                exit_exc = EngineDeadError()
+                outputs_queue.put_nowait(exit_exc)
+            finally:
+                _fail_utility_results(utility_results, resources, exit_exc)
 
         resources.output_queue_task = asyncio.create_task(
             process_outputs_socket(), name="EngineCoreOutputQueueTask"
@@ -1367,12 +1413,16 @@ class AsyncMPClient(MPClient):
         call_id = uuid.uuid1().int >> 64
         future = asyncio.get_running_loop().create_future()
         self.utility_results[call_id] = future
-        message = (
-            EngineCoreRequestType.UTILITY.value,
-            *self.encoder.encode((self.client_index, call_id, method, args)),
-        )
-        await self._send_input_message(message, engine)
-        self._ensure_output_queue_task()
+        try:
+            message = (
+                EngineCoreRequestType.UTILITY.value,
+                *self.encoder.encode((self.client_index, call_id, method, args)),
+            )
+            await self._send_input_message(message, engine)
+            self._ensure_output_queue_task()
+        except BaseException:
+            self.utility_results.pop(call_id, None)
+            raise
         return await future
 
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
@@ -2068,6 +2118,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         notification is received from engine 0. We create a future with
         that call_id and wait for it to be resolved.
         """
+        self.ensure_alive()
         future = asyncio.get_running_loop().create_future()
         self.utility_results[EEP_NOTIFICATION_CALL_ID] = future
         self._ensure_output_queue_task()
