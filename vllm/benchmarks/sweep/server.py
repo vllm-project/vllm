@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from vllm import envs
 from vllm.benchmarks.lib.utils import parse_request_headers
 from vllm.utils.network_utils import join_host_port
 
@@ -176,7 +177,12 @@ class ServerProcess:
         parser.add_argument("--host", default="127.0.0.1")
         parser.add_argument("--port", type=int, default=8000)
         parser.add_argument("--endpoint", default="/v1/completions")
-        parser.add_argument("--header", nargs="*")
+        # Rust appends repeated --header options; Python keeps the last group.
+        parser.add_argument(
+            "--header",
+            nargs="*",
+            action="extend" if envs.VLLM_USE_RUST_BENCH else "store",
+        )
         try:
             args, _ = parser.parse_known_args(bench_cmd[3:])
             headers = parse_request_headers(args.header)
@@ -217,6 +223,8 @@ class ServerProcess:
             for endpoint in self.VLLM_RESET_CACHE_ENDPOINTS:
                 res = self.http.post(server_address + endpoint, headers=headers)
                 res.raise_for_status()
+                if not 200 <= res.status_code < 300:
+                    raise RuntimeError(f"Cache reset failed: HTTP {res.status_code}")
                 if endpoint == "/reset_prefix_cache":
                     body = res.json()
                     if not isinstance(body, dict) or body.get("success") is not True:

@@ -21,6 +21,7 @@ pytestmark = pytest.mark.skip_global_cleanup
         (None, 200, '{"success": true}', True),
         ("test-key", 200, '{"success": true}', True),
         (None, 401, '{"detail": "Unauthorized"}', False),
+        (None, 300, '{"success": true}', False),
         (None, 200, '{"success": false}', False),
         (None, 200, "{}", False),
         (None, 200, "not json", False),
