@@ -1153,6 +1153,15 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             return self.get_image_processor().size
         return video_processor.size
 
+    def _get_video_do_resize(self) -> bool:
+        video_processor = getattr(
+            self.get_hf_processor(), "video_processor", self.get_image_processor()
+        )
+        videos_kwargs = self._merge_and_resolve_mm_processor_kwargs({}).get(
+            "videos_kwargs", {}
+        )
+        return bool(videos_kwargs.get("do_resize", video_processor.do_resize))
+
     def get_max_image_tokens(self) -> int:
         image_processor = self.get_image_processor()
         target_width, target_height = self.get_image_size_with_most_features()
@@ -1174,6 +1183,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         size: ImageSize,
         max_tokens: int,
         start_num_frames: int = 1,
+        do_resize: bool = True,
     ) -> int:
         image_processor = self.get_image_processor()
         target_width, target_height = size
@@ -1182,12 +1192,14 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
 
         while True:
             next_num_frames = num_frames + 1
-            next_max_tokens = self.get_num_video_tokens(
+            _, next_max_tokens = self._get_vision_info(
                 image_width=target_width,
                 image_height=target_height,
                 num_frames=next_num_frames,
+                do_resize=do_resize,
                 image_processor=image_processor,
                 mm_kwargs={},
+                modality="video",
             )
 
             if next_max_tokens > max_tokens:
@@ -1237,29 +1249,46 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             image_processor.size
         )
 
-        def frames_on_smaller_canvas() -> tuple[ImageSize, int]:
-            frame_size = min(
-                self.get_image_size_with_most_features(),
-                self._get_video_size_with_most_features(),
-                key=lambda size: (size.width // unit) * (size.height // unit),
+        def frames_on_canvas(
+            frame_size: ImageSize, do_resize: bool = True
+        ) -> tuple[ImageSize, int]:
+            num_frames = self._get_max_video_frames_for_size(
+                frame_size, seq_len, do_resize=do_resize
             )
-            num_frames = self._get_max_video_frames_for_size(frame_size, seq_len)
             num_frames //= max(mm_counts.get("video", 0), 1)
             return frame_size, max(min(num_frames, _MAX_FRAMES_PER_VIDEO), 1)
+
+        def frames_on_smaller_canvas() -> tuple[ImageSize, int]:
+            return frames_on_canvas(
+                min(
+                    self.get_image_size_with_most_features(),
+                    self._get_video_size_with_most_features(),
+                    key=lambda size: (size.width // unit) * (size.height // unit),
+                )
+            )
 
         if (
             use_hints
             and video_options
             and (video_options.width or video_options.height)
         ):
-            _, num_frames = frames_on_smaller_canvas()
-            return self.get_image_size_with_most_features(), num_frames
+            image_size = self.get_image_size_with_most_features()
+            if self._get_video_do_resize():
+                _, num_frames = frames_on_smaller_canvas()
+            else:
+                _, num_frames = frames_on_canvas(image_size, do_resize=False)
+            return image_size, num_frames
 
         max_size = self._get_video_size_with_most_features()
         max_size_frames = self.get_num_frames_with_most_features(
             seq_len, mm_counts.get("video", 0)
         )
-        if mm_config.is_multimodal_pruning_enabled() and not split_defaults:
+        video_tokens = seq_len // max(mm_counts.get("video", 0), 1)
+        if (
+            mm_config.is_multimodal_pruning_enabled()
+            and not split_defaults
+            and num_tokens(max_size, max_size_frames) <= video_tokens
+        ):
             return max_size, max_size_frames
 
         max_frames = _MAX_FRAMES_PER_VIDEO
@@ -1288,7 +1317,6 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             if use_hints and video_options and video_options.num_frames:
                 max_frames = min(max_frames, video_options.num_frames)
 
-        video_tokens = seq_len // max(mm_counts.get("video", 0), 1)
         best = (max_size, max_size_frames)
         if num_tokens(*best) > video_tokens:
             best = frames_on_smaller_canvas()
@@ -1341,7 +1369,16 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
                 height=min(size.height, video_options.height or size.height),
             )
             dummy_frames = min(num_frames, video_options.num_frames or num_frames)
-            max_tokens = max(max_tokens, num_tokens(dummy_size, dummy_frames))
+            _, dummy_tokens = self._get_vision_info(
+                image_width=dummy_size.width,
+                image_height=dummy_size.height,
+                num_frames=dummy_frames,
+                do_resize=self._get_video_do_resize(),
+                image_processor=image_processor,
+                mm_kwargs={},
+                modality="video",
+            )
+            max_tokens = max(max_tokens, dummy_tokens)
         return max_tokens
 
 

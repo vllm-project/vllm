@@ -205,13 +205,37 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
             "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
             "video": int(video_kwargs["max_video_frame_tokens"]),
         }
-        num_groups, tokens_per_group = self._get_video_groups(
+        budget, max_groups, text_tokens = self._get_video_limits(
             seq_len, num_videos, video_kwargs
         )
+        max_video_tokens = max_groups * group_tokens["video"]
         return group_tokens, {
             **group_tokens,
-            "video": num_groups * tokens_per_group,
+            "video": max(
+                min(
+                    tokens * self._get_fitting_groups(budget, text_tokens, tokens),
+                    max_video_tokens,
+                )
+                for tokens in range(group_tokens["video"], 0, -1)
+            ),
         }
+
+    def _is_video_admitted(
+        self,
+        video_kwargs: Mapping[str, Any],
+        num_groups: int,
+        group_tokens: int,
+    ) -> bool:
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        budget, max_groups, text_tokens = self._get_video_limits(
+            self.ctx.model_config.max_model_len, 1, video_kwargs
+        )
+        return (
+            group_tokens <= max_group_tokens
+            and num_groups * group_tokens <= max_groups * max_group_tokens
+            and num_groups
+            <= self._get_fitting_groups(budget, text_tokens, group_tokens)
+        )
 
     def get_image_size_with_most_features(self) -> ImageSize:
         image_kwargs = self._get_effective_mm_processor_kwargs({})["images_kwargs"]
@@ -229,13 +253,12 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
     def _video_text_tokens(self) -> list[int]:
         return [1]
 
-    def _get_video_groups(
+    def _get_video_limits(
         self,
         seq_len: int,
         num_videos: int,
         video_kwargs: Mapping[str, Any],
-        max_frames: int | None = None,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, list[int]]:
         video_processor = self.get_hf_processor().video_processor
         temporal_patch_size = int(video_kwargs["temporal_patch_size"])
         max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
@@ -246,12 +269,10 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         if loader_frames >= 0:
             frames = max(int(video_processor.num_frames), loader_frames)
             max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size
-        if max_frames is not None:
-            max_groups = min(max_groups, -(-max_frames // temporal_patch_size))
         tokenizer = self.get_tokenizer()
         fps = float(video_processor.fps)
         text_tokens = self._video_text_tokens
-        while len(text_tokens) <= max_groups and (
+        while len(text_tokens) <= max_groups * max_group_tokens and (
             text_tokens[-1] + len(text_tokens) <= budget
         ):
             timestamp = _video_timestamp_text(
@@ -262,18 +283,40 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
                 + len(tokenizer.encode(timestamp, add_special_tokens=False))
                 + 1
             )
+        return budget, max_groups, text_tokens
 
-        def fitting_groups(tokens: int) -> int:
-            fits = bisect.bisect_right(
-                range(len(text_tokens)),
-                budget,
-                key=lambda groups: text_tokens[groups] + groups * tokens,
-            )
-            return max(1, min(max_groups, fits - 1))
+    @staticmethod
+    def _get_fitting_groups(budget: int, text_tokens: list[int], tokens: int) -> int:
+        fits = bisect.bisect_right(
+            range(len(text_tokens)),
+            budget,
+            key=lambda groups: text_tokens[groups] + groups * tokens,
+        )
+        return max(1, fits - 1)
 
+    def _get_video_groups(
+        self,
+        seq_len: int,
+        num_videos: int,
+        video_kwargs: Mapping[str, Any],
+        max_frames: int | None = None,
+    ) -> tuple[int, int]:
+        temporal_patch_size = int(video_kwargs["temporal_patch_size"])
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        budget, max_groups, text_tokens = self._get_video_limits(
+            seq_len, num_videos, video_kwargs
+        )
+        if max_frames is not None:
+            max_groups = min(max_groups, -(-max_frames // temporal_patch_size))
         return max(
             (
-                (fitting_groups(tokens), tokens)
+                (
+                    min(
+                        max_groups,
+                        self._get_fitting_groups(budget, text_tokens, tokens),
+                    ),
+                    tokens,
+                )
                 for tokens in range(max_group_tokens, 0, -1)
             ),
             key=lambda groups_and_tokens: groups_and_tokens[0] * groups_and_tokens[1],
@@ -340,10 +383,9 @@ class MuseGlimmerMultiModalProcessor(
         # vLLM samples video frames before processing
         hf_kwargs = {**hf_kwargs, "do_sample_frames": False}
         processed = super()._call_hf_processor(hf_data, hf_kwargs)
+        mm_kwargs = self.info._get_effective_mm_processor_kwargs({})
         max_group_tokens, max_tokens = self.info._get_max_tokens(
-            self.info._get_effective_mm_processor_kwargs({}),
-            self.info.ctx.model_config.max_model_len,
-            1,
+            mm_kwargs, self.info.ctx.model_config.max_model_len, 1
         )
         merge_length = self.info.get_hf_config().vision_config.merge_size ** 2
         for modality in ("image", "video"):
@@ -353,8 +395,11 @@ class MuseGlimmerMultiModalProcessor(
             for num_groups, grid_height, grid_width in grid_thw.tolist():
                 group_tokens = grid_height * grid_width // merge_length
                 if (
-                    group_tokens > max_group_tokens[modality]
-                    or num_groups * group_tokens > max_tokens[modality]
+                    not self.info._is_video_admitted(
+                        mm_kwargs["videos_kwargs"], num_groups, group_tokens
+                    )
+                    if modality == "video"
+                    else group_tokens > max_group_tokens[modality]
                 ):
                     raise ValueError(
                         f"The {modality} has {num_groups * group_tokens} tokens "

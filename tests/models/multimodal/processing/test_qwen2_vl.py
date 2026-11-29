@@ -761,6 +761,25 @@ def test_size_hints_keep_dummy_video_within_context_with_smaller_video_limit(
     assert dummy_tokens <= max_video_tokens <= 1500
 
 
+@pytest.mark.parametrize(
+    ("max_model_len", "expected_dummy_tokens"), [(32768, 32768), (1500, 16384)]
+)
+def test_unresized_hinted_dummy_video_stays_within_budget_with_smaller_video_limit(
+    tmp_path: Path, max_model_len: int, expected_dummy_tokens: int
+) -> None:
+    processor, max_video_tokens = _build_qwen2_vl_with_video_size(
+        tmp_path,
+        768 * 28 * 28,
+        max_model_len=max_model_len,
+        video_options={"width": 3584, "height": 3584},
+        mm_processor_kwargs={"videos_kwargs": {"do_resize": False}},
+    )
+    dummy_tokens = _count_video_tokens(processor.get_dummy_mm_inputs({"video": 1}))
+
+    assert dummy_tokens == expected_dummy_tokens
+    assert dummy_tokens <= max_video_tokens
+
+
 @pytest.mark.parametrize("max_model_len", [20000, 1500])
 def test_video_budget_fits_context_with_larger_video_limit(
     tmp_path: Path, max_model_len: int
@@ -792,26 +811,37 @@ def test_hinted_dummy_video_stays_within_budget_with_larger_video_limit(
 
 
 @pytest.mark.parametrize("max_model_len", [20000, 1500])
+@pytest.mark.parametrize(
+    ("model_id", "pruning_kwargs"),
+    [
+        ("Qwen/Qwen2-VL-2B-Instruct", {}),
+        ("Qwen/Qwen2.5-VL-3B-Instruct", {"video_pruning_rate": 0.25}),
+    ],
+)
 def test_video_budget_fits_context_with_larger_scoped_video_size(
     max_model_len: int,
+    model_id: str,
+    pruning_kwargs: dict[str, float],
 ) -> None:
     ctx = build_model_context(
-        "Qwen/Qwen2-VL-2B-Instruct",
+        model_id,
         mm_processor_kwargs={
             "videos_kwargs": {
                 "size": {"shortest_edge": 3136, "longest_edge": 32768 * 28 * 28}
             }
         },
-        model_config_kwargs={"max_model_len": max_model_len},
+        model_config_kwargs={"max_model_len": max_model_len, **pruning_kwargs},
         limit_mm_per_prompt={"image": 0, "video": 1},
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     max_tokens = processor.info.get_mm_max_tokens_per_item(
         seq_len=max_model_len, mm_counts={"video": 1}
     )
+    dummy = processor.get_dummy_mm_inputs({"video": 1})
 
     assert max_tokens is not None
     assert max_tokens["video"] == max_model_len
+    assert _count_video_tokens(dummy) <= max_model_len
 
 
 def test_pruned_video_budget_covers_frames_with_smaller_video_limit(

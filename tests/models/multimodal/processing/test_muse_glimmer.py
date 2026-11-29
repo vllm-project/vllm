@@ -218,6 +218,41 @@ def test_short_context_video_limit(num_frames: int | None, dummy_tokens: int):
     assert len(processed["prompt_token_ids"]) <= 2048
 
 
+@pytest.mark.parametrize(("num_frames", "rejected"), [(102, False), (104, True)])
+def test_short_context_admits_low_resolution_videos_that_fit(
+    num_frames: int, rejected: bool
+):
+    ctx = build_model_context(
+        MODEL_ID,
+        model_config_kwargs={"max_model_len": 7043},
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+    def process():
+        return processor(
+            processor.dummy_inputs.get_dummy_text({"video": 1}),
+            mm_items=processor.info.parse_mm_data(
+                {"video": [_video(num_frames, 28, 130 * 28)]}
+            ),
+            hf_processor_mm_kwargs={},
+        )
+
+    if rejected:
+        with pytest.raises(ValueError, match="Muse-Glimmer accepts at most"):
+            process()
+        return
+    tokens = processor.info.get_mm_max_tokens_per_item(
+        seq_len=7043, mm_counts={"video": 1}
+    )
+    processed = process()
+
+    assert tokens is not None
+    assert processed["mm_placeholders"]["video"][0].get_num_embeds() == 6630
+    assert tokens["video"] >= 6630
+    assert len(processed["prompt_token_ids"]) <= 7043
+
+
 def test_unlimited_loader_frames_keep_dummy_prompt_within_context():
     ctx = build_model_context(
         MODEL_ID,
