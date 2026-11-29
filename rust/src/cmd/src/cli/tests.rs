@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
+use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::time::Duration;
 
 use expect_test::expect;
@@ -20,7 +22,8 @@ use vllm_tracing::{LogFormatter, LogLevel};
 
 use super::{
     BenchCommand, Cli, Command, DtypeArg, FrontendConfig, LogStatsInterval, ServeArgs,
-    SharedRuntimeArgs, parse_int_flag, parse_runtime_args_json,
+    SharedRuntimeArgs, frontend_ipc_addresses_with_base, frontend_ipc_handshake_address_with_base,
+    parse_int_flag, parse_runtime_args_json,
 };
 
 use super::MmProcessorCacheType;
@@ -65,6 +68,36 @@ fn remote_generation_requires_the_worker_context_limit() {
         clap::error::ErrorKind::MissingRequiredArgument
     );
     assert!(error.to_string().contains("--max-model-len"));
+}
+
+#[test]
+fn frontend_ipc_endpoints_fall_back_to_bindable_short_paths() {
+    let long_base_path = Path::new("/tmp").join("x".repeat(108));
+    let handshake = frontend_ipc_handshake_address_with_base(&long_base_path);
+    let (input, output) = frontend_ipc_addresses_with_base(&long_base_path);
+
+    for address in [handshake, input, output] {
+        let path = address.strip_prefix("ipc://").unwrap();
+        assert_eq!(Path::new(path).parent(), Some(Path::new("/tmp")));
+        let listener = UnixListener::bind(path).expect("IPC endpoint should be bindable");
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn frontend_ipc_endpoints_keep_bindable_preferred_path() {
+    let preferred_base_path = tempfile::tempdir().unwrap();
+    let handshake = frontend_ipc_handshake_address_with_base(preferred_base_path.path());
+    let (input, output) = frontend_ipc_addresses_with_base(preferred_base_path.path());
+
+    for address in [handshake, input, output] {
+        let path = address.strip_prefix("ipc://").unwrap();
+        assert_eq!(Path::new(path).parent(), Some(preferred_base_path.path()));
+        let listener = UnixListener::bind(path).expect("IPC endpoint should be bindable");
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]
