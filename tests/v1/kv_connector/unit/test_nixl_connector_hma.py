@@ -476,10 +476,13 @@ def test_needs_split_local_xfer_handles(use_mla, source_ranks, tp_ratio, expecte
 def test_update_state_after_alloc_tracks_cached_blocks_per_group(
     null_count, num_external_tokens
 ):
-    """Hybrid SWA+FA requests can have different prefix-cache-hit counts per
-    KV cache group. Each group's count must be tracked independently rather
-    than collapsed to a single scalar, or DCP read-phase alignment
-    (local_num_computed_blocks) would misalign one of the groups."""
+    """Per KV cache group, update_state_after_alloc records the local
+    prefix-cache hit count and the uncached block IDs to pull, skipping leading
+    and interior null blocks. Hybrid SWA+FA groups can hit different counts, so
+    each must be tracked independently or DCP read-phase alignment
+    (local_num_computed_blocks) would misalign one of the groups. A full local
+    hit (num_external_tokens == 0) still records the counts but pulls nothing
+    (`()`) and is not awaited."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
         NixlPullConnectorScheduler,
     )
@@ -512,10 +515,7 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group(
 
     request = create_request(do_remote_prefill=True)
 
-    try:
-        scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
-    finally:
-        scheduler.shutdown()
+    scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
 
     _, local_ids, local_num_computed_blocks, awaiting_kvs = scheduler._reqs_need_recv[
         request.request_id

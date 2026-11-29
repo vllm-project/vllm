@@ -151,9 +151,11 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                     # send_notif in _read_blocks to free the memory on the remote node.
 
                     awaiting_kvs = num_external_tokens > 0
-                    # Blocks covered by the local prefix cache, per KV cache group.
-                    # Each count fixes where that group's DCP slice starts, which the
-                    # worker needs to line up with the remote's slice.
+                    # One pass per KV cache group over its non-null blocks. Cached
+                    # blocks count toward the local prefix-cache hit, which fixes
+                    # where that group's DCP slice starts so the worker can line it
+                    # up with the remote's slice. Uncached blocks are pulled from
+                    # remote; a full local hit pulls nothing and is recorded as `()`.
                     local_num_computed_blocks: list[int] = []
                     unhashed_local_block_ids: list[list[int]] = []
                     for group in blocks.blocks:
@@ -175,8 +177,6 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                         else ()
                     )
 
-                    # Get unhashed blocks to pull from remote. Mind that a full prefix
-                    # cache hit is indicated with an empty list.
                     self._reqs_need_recv[request.request_id] = (
                         request,
                         local_block_ids,
