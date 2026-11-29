@@ -1289,14 +1289,8 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
                 max_frames = min(max_frames, video_options.num_frames)
 
         video_tokens = seq_len // max(mm_counts.get("video", 0), 1)
-        if pruning_spec := mm_config.get_video_pruning_spec():
-            _, pruning_rate = pruning_spec
-            num_frames = self._get_max_video_frames_for_size(
-                max_size, int(video_tokens / (1 - pruning_rate))
-            )
-            return max_size, min(num_frames, max_frames)
         best = (max_size, max_size_frames)
-        if split_defaults and num_tokens(*best) > video_tokens:
+        if num_tokens(*best) > video_tokens:
             best = frames_on_smaller_canvas()
         best_tokens = num_tokens(*best)
         for num_steps in range(1, cdiv(max_frames, temporal_patch_size) + 1):

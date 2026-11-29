@@ -31,8 +31,10 @@ block attention, 2-D RoPE, pixel-shuffle downsampling, and the two-layer
 adapter/projection stack.
 """
 
+import bisect
 import math
 from collections.abc import Iterable, Mapping, Sequence
+from functools import cached_property
 from itertools import islice
 from typing import Annotated, Any, Literal
 
@@ -141,6 +143,10 @@ IMAGE_TOKEN = "<|patch|>"
 VIDEO_TOKEN = "<|video|>"
 
 
+def _video_timestamp_text(group_idx: int, temporal_patch_size: int, fps: float) -> str:
+    return f"Time: {group_idx * temporal_patch_size / fps:.1f}s"
+
+
 class MuseGlimmerImagePixelInputs(TensorSchema):
     """Dimensions:
     - np: Total number of patches over all images
@@ -219,6 +225,10 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         num_groups, _ = self._get_video_groups(seq_len, num_videos, video_kwargs)
         return num_groups * int(video_kwargs["temporal_patch_size"])
 
+    @cached_property
+    def _video_text_tokens(self) -> list[int]:
+        return [1]
+
     def _get_video_groups(
         self,
         seq_len: int,
@@ -238,16 +248,32 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
             max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size
         if max_frames is not None:
             max_groups = min(max_groups, -(-max_frames // temporal_patch_size))
-        separator_and_timestamp_tokens = 2
+        tokenizer = self.get_tokenizer()
+        fps = float(video_processor.fps)
+        text_tokens = self._video_text_tokens
+        while len(text_tokens) <= max_groups and (
+            text_tokens[-1] + len(text_tokens) <= budget
+        ):
+            timestamp = _video_timestamp_text(
+                len(text_tokens) - 1, temporal_patch_size, fps
+            )
+            text_tokens.append(
+                text_tokens[-1]
+                + len(tokenizer.encode(timestamp, add_special_tokens=False))
+                + 1
+            )
+
+        def fitting_groups(tokens: int) -> int:
+            fits = bisect.bisect_right(
+                range(len(text_tokens)),
+                budget,
+                key=lambda groups: text_tokens[groups] + groups * tokens,
+            )
+            return max(1, min(max_groups, fits - 1))
+
         return max(
             (
-                (
-                    min(
-                        max_groups,
-                        max(1, budget // (tokens + separator_and_timestamp_tokens)),
-                    ),
-                    tokens,
-                )
+                (fitting_groups(tokens), tokens)
                 for tokens in range(max_group_tokens, 0, -1)
             ),
             key=lambda groups_and_tokens: groups_and_tokens[0] * groups_and_tokens[1],
@@ -405,11 +431,11 @@ class MuseGlimmerMultiModalProcessor(
 
             replacement = [video_start_id]
             for group_idx in range(num_groups):
-                timestamp = group_idx * temporal_patch_size / sampling_fps
+                timestamp = _video_timestamp_text(
+                    group_idx, temporal_patch_size, sampling_fps
+                )
                 replacement.extend(
-                    tokenizer.encode(
-                        f"Time: {timestamp:.1f}s", add_special_tokens=False
-                    )
+                    tokenizer.encode(timestamp, add_special_tokens=False)
                 )
                 replacement.extend([config.video_token_id] * tokens_per_group)
                 replacement.append(

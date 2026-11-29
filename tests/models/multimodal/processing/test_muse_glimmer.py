@@ -3,7 +3,6 @@
 
 import numpy as np
 import pytest
-import torch
 from PIL import Image
 
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -190,7 +189,7 @@ def test_frame_hint_shrinks_dummy_but_not_limit():
     assert processed["mm_placeholders"]["video"][0].get_num_embeds() == 6912
 
 
-@pytest.mark.parametrize(("num_frames", "dummy_tokens"), [(None, 2040), (6, 1728)])
+@pytest.mark.parametrize(("num_frames", "dummy_tokens"), [(None, 2012), (6, 1728)])
 def test_short_context_video_limit(num_frames: int | None, dummy_tokens: int):
     ctx = build_model_context(
         MODEL_ID,
@@ -213,13 +212,13 @@ def test_short_context_video_limit(num_frames: int | None, dummy_tokens: int):
     )
 
     assert tokens is not None
-    assert tokens["video"] == 2040
+    assert tokens["video"] == 2012
     assert dummy["mm_placeholders"]["video"][0].get_num_embeds() == dummy_tokens
     assert processed["mm_placeholders"]["video"][0].get_num_embeds() == 1792
     assert len(processed["prompt_token_ids"]) <= 2048
 
 
-def test_unlimited_loader_frames_keep_group_text_within_context():
+def test_unlimited_loader_frames_keep_dummy_prompt_within_context():
     ctx = build_model_context(
         MODEL_ID,
         model_config_kwargs={
@@ -230,9 +229,5 @@ def test_unlimited_loader_frames_keep_group_text_within_context():
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     dummy = processor.get_dummy_mm_inputs({"video": 1})
-    grid_thw = dummy["mm_kwargs"].get_data()["video_grid_thw"]
-    assert isinstance(grid_thw, torch.Tensor)
-    num_groups, grid_height, grid_width = grid_thw[0].tolist()
-    tokens_per_group = grid_height * grid_width // 4
 
-    assert num_groups * (tokens_per_group + 2) <= 8191
+    assert len(dummy["prompt_token_ids"]) <= 8191
