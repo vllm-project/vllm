@@ -754,8 +754,6 @@ class MoERunner(MoERunnerInterface):
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
-        *,
-        shard_output: bool = False,
     ) -> torch.Tensor:
         """Invoke the fused moe layer.
 
@@ -776,6 +774,24 @@ class MoERunner(MoERunnerInterface):
         1. pytorch cannot handle union types in custom op signatures so
            _moe_forward and _moe_forward_shared must be split.
         """
+        return self.forward_with_output_layout(
+            hidden_states,
+            router_logits,
+            input_ids,
+            shared_experts_input,
+            shard_output=False,
+        )
+
+    def forward_with_output_layout(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+        *,
+        shard_output: bool,
+    ) -> torch.Tensor:
+        """Run the experts and optionally retain only the local token rows."""
         # Apply transform for routed experts (e.g., latent projection for
         # latent MoE). When the caller pre-applies the routed input transform
         # outside the runner (e.g. to overlap it on a separate stream), it

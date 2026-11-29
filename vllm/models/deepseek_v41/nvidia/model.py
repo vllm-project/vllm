@@ -212,7 +212,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             and type(self.experts) is MoERunner
             and input_ids is not None
         ):
-            return self.experts(
+            return self.experts.forward_with_output_layout(
                 hidden_states=hidden_states,
                 router_logits=hidden_states,
                 input_ids=input_ids,
