@@ -17,7 +17,9 @@ blocks of w2 with one B operand) are claimed from a global counter, all FC1
 jobs first. An FC1 job writes its tokens' NVFP4 intermediates (by `perm`
 position), then releases a tagged flag; an FC2 job's staging acquires the 10
 flags of its virtual expert. FC2 reduces the router-weighted bf16 rows into
-`acc` (kept zero by Combine).
+`acc` (kept zero by Combine). After the Lamport dispatch the received routing,
+rows and router weights are read from the landing rows, every word polled
+until it landed.
 
 Warps: 0-3 epilogues (TMEM lane quarters), 4 issues the UMMAs, 5 and 6 stage
 the B operands of alternate stages, 7 claims the jobs and issues the weight
@@ -37,6 +39,7 @@ from vllm.utils.math_utils import round_up
 from . import ptx, umma
 from .comm import pick
 from .layout import (
+    DISPATCH_SENTINEL,
     HIDDEN,
     INTER,
     RECV_M_SET,
@@ -308,6 +311,11 @@ def _atom_inc(addr):
     return cute.arch.atomic_add(_gptr(addr), Int32(1), sem="relaxed", scope="gpu")
 
 
+def _landed(addr, n=1, stride=4, vec=1, mask=None):
+    """Words of the Lamport dispatch's landing rows (`ptx.ld_landed`)."""
+    return ptx.ld_landed(addr, mask, n, stride, vec, DISPATCH_SENTINEL)
+
+
 class TcGemm:
     """FC1 + FC2 of up to `max_recv` received rows in one launch."""
 
@@ -319,13 +327,17 @@ class TcGemm:
         max_recv: int,
         own_hint: int = 0,
         evict_first: bool = True,
+        lamport: bool = False,
     ):
         """`own_hint` > 0: the tables come from the received routing of up
         to that many tokens per source instead of DispatchSort's tile tables
         (which may then be empty), and the kernel is launched at
         DispatchSort's start: it waits for the exchange flags itself instead
         of for DispatchSort; `evict_first`: the weight copies are L2
-        evict-first."""
+        evict-first; `lamport` (with `own_hint`): the rows came by the Lamport
+        dispatch, `own_hint` slots per source: every word is read from the
+        landing rows, polled until it landed, instead of after the
+        exchange."""
         self.G = num_ctas
         self.cap = cap
         self.geo = geo
@@ -333,6 +345,8 @@ class TcGemm:
         self.own_hint = own_hint
         self.early = own_hint > 0
         self.evict_first = evict_first
+        self.lamport = lamport
+        assert not lamport or own_hint
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)
         self.L = _Layout(geo, max_recv, NB, own_hint)
@@ -419,9 +433,15 @@ class TcGemm:
     @cute.jit
     def _pair(self, lws, base, pos):
         """(received row, expanded index row * SLOTS + slot) of list position
-        `pos`."""
+        `pos`; with the Lamport dispatch the second is the landing rows' pair
+        index instead."""
         res = (Int32(0), Int32(0))
-        if cutlass.const_expr(self.own_hint):
+        if cutlass.const_expr(self.lamport):
+            p = Int32(_smem(base + self.L.list, self.L.pairs, Uint16, 2)[pos])
+            r = p // SLOTS
+            q = r // self.own_hint
+            res = (q * self.cap + r - q * self.own_hint, p)
+        elif cutlass.const_expr(self.own_hint):
             p = Int32(_smem(base + self.L.list, self.L.pairs, Uint16, 2)[pos])
             r = p // SLOTS
             q = r // self.own_hint
@@ -503,9 +523,13 @@ class TcGemm:
         cute.arch.barrier()
         _fence_after()
         if cutlass.const_expr(self.early):
-            self._wait_exchange(local, lws)
+            if cutlass.const_expr(not self.lamport):
+                self._wait_exchange(local, lws)
         else:
             cute.arch.griddepcontrol_wait()
+        land = local
+        if cutlass.const_expr(self.lamport):
+            land = local + Int64(par) * self.sl.lset
 
         alpha = _smem(base + L.alpha, 2 * self.geo.local_experts, Float32)
         for k in cutlass.range_constexpr(len(alphas)):
@@ -513,16 +537,16 @@ class TcGemm:
             if i < 2 * self.geo.local_experts:
                 alpha[i] = alphas[k]
         if cutlass.const_expr(self.own_hint):
-            self._tables_own(local, par, rank, base)
+            self._tables_own(local, land, par, rank, base)
         else:
             self._tables(lws, base)
         nu = misc[_M_NV]
         if warp < EPI_WARPS:
-            self._epilogue(local, lws, gs2_ptr, acc, rq, rs, wfl, base, nu)
+            self._epilogue(local, land, lws, gs2_ptr, acc, rq, rs, wfl, base, nu)
         if warp == MMA_WARP:
             self._mma(base, nu)
         if warp == STG_WARP or warp == STG_WARP + 1:
-            self._stage(local, lws, rq, rs, wfl, flags, base, nu)
+            self._stage(local, land, lws, rq, rs, wfl, flags, base, nu)
         if warp == PROD_WARP:
             self._produce(tmap13, w13_sf, tmap2, w2_sf, flags, base, nu)
         _fence_before()
@@ -612,11 +636,12 @@ class TcGemm:
         cute.arch.barrier()
 
     @cute.jit
-    def _tables_own(self, local, par, rank, base):
+    def _tables_own(self, local, land, par, rank, base):
         """All threads: like `_tables`, but from the received routing (rows
         `source * own_hint + token`): a row mask per local expert, then
         chunks of up to `nb` of each expert's pairs by row, the experts in
-        order, and the pair list (`list`)."""
+        order, and the pair list (`list`). The Lamport dispatch sends every
+        row (-1 ids past a source's tokens) into the landing set `land`."""
         L, sl = self.L, self.sl
         nb = self.nb
         hm = self.own_hint
@@ -631,26 +656,35 @@ class TcGemm:
         pbase = _smem(base + L.pbase, self.geo.local_experts)
         plist = _smem(base + L.list, L.pairs, Uint16, 2)
         lo_e = rank * self.geo.local_experts
-        rm = local + sl.recv_m + par * RECV_M_SET
-        ms = [
-            _ldg(rm + q * 4, sem="relaxed", scope="sys")
-            for q in range(self.geo.num_ranks)
-        ]
-        lids = local + sl.ids + Int64(par) * sl.ids_set
+        ms = []
         ids = []
-        for k in cutlass.range_constexpr(L.npt):
-            p = cutlass.min(tidx + THREADS * k, L.pairs - 1)
-            r = p // SLOTS
-            q = r // hm
-            row = Int64(q * self.cap + r - q * hm)
-            ids.append(_ldg(lids + (row * SLOTS + p - r * SLOTS) * 4))
+        if cutlass.const_expr(self.lamport):
+            on = Int32(0)
+            for k in cutlass.range_constexpr(L.npt):
+                on = on | (Int32(tidx + THREADS * k < L.pairs) << k)
+            ids = _landed(land + sl.lids + tidx * 4, L.npt, THREADS * 4, 1, on)
+        else:
+            rm = local + sl.recv_m + par * RECV_M_SET
+            ms = [
+                _ldg(rm + q * 4, sem="relaxed", scope="sys")
+                for q in range(self.geo.num_ranks)
+            ]
+            lids = local + sl.ids + Int64(par) * sl.ids_set
+            for k in cutlass.range_constexpr(L.npt):
+                p = cutlass.min(tidx + THREADS * k, L.pairs - 1)
+                r = p // SLOTS
+                q = r // hm
+                row = Int64(q * self.cap + r - q * hm)
+                ids.append(_ldg(lids + (row * SLOTS + p - r * SLOTS) * 4))
         les = []
         for k in cutlass.range_constexpr(L.npt):
             p = tidx + THREADS * k
             r = cutlass.min(p, L.pairs - 1) // SLOTS
             q = r // hm
             le = ids[k] - lo_e
-            ok = Int32(p < L.pairs) * Int32(r - q * hm < pick(ms, q))
+            ok = Int32(p < L.pairs)
+            if cutlass.const_expr(not self.lamport):
+                ok = ok * Int32(r - q * hm < pick(ms, q))
             ok = ok * Int32(le >= 0) * Int32(le < self.geo.local_experts)
             le = le * ok - (1 - ok)
             les.append(le)
@@ -894,11 +928,16 @@ class TcGemm:
             cute.arch.mbarrier_arrive(self._bar(base, slot))
 
     @cute.jit
-    def _stage(self, local, lws, rq, rs, wfl, flags, base, nu):
+    def _stage(self, local, land, lws, rq, rs, wfl, flags, base, nu):
         """Staging warp `k`: B operands of stages `k, k + 2, ...`: the FC1
         stages' K slices of the job's received rows, the FC2 stages' FC1
         intermediates (once the job's FC1 flags carry this call's tag)."""
         sl = self.sl
+        xs = local + sl.x
+        sfs = local + sl.sf
+        if cutlass.const_expr(self.lamport):
+            xs = land + sl.lx
+            sfs = land + sl.lsf
         warp = cute.arch.thread_idx()[0] // 32
         lane = cute.arch.lane_idx()
         kw = warp - STG_WARP
@@ -914,14 +953,17 @@ class TcGemm:
                 done = Int32(1)
             elif c < nu * FC1_JOBS:
                 _, start, cnt = self._info(base, c // FC1_JOBS)
-                row, _ = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
+                row, ex = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
+                if cutlass.const_expr(self.lamport):
+                    row = ex // SLOTS
                 row = Int64(row)
                 q = kw
                 while q < FC1_STAGES:
                     sq = s + q
                     b = self._load_b(
-                        local + sl.x + row * X_BYTES + q * SLICE,
-                        local + sl.sf + row * SF_BYTES + q * SLICE_SF,
+                        xs + row * X_BYTES + q * SLICE,
+                        sfs + row * SF_BYTES + q * SLICE_SF,
+                        self.lamport,
                     )
                     if sq >= ns:
                         self._wait(self._bar(base, ns + sq % ns), ((sq // ns) + 1) & 1)
@@ -938,13 +980,24 @@ class TcGemm:
             k += 1
 
     @cute.jit
-    def _load_b(self, src, ssrc):
+    def _load_b(self, src, ssrc, landed: bool = False):
         """This lane's token's K slice (320 B at `src`) and its scales (40 B
-        at `ssrc`)."""
+        at `ssrc`); `landed`: from Lamport landing rows, polled."""
         d = cute.make_rmem_tensor((4, SLICE // 16), Int32)
-        cute.autovec_copy(_gmem(src, (4, SLICE // 16), align=16), d)
+        if cutlass.const_expr(landed):
+            v = _landed(src, SLICE // 16, 16, 4)
+            for j in cutlass.range_constexpr(SLICE // 16):
+                for i in cutlass.range_constexpr(4):
+                    d[i, j] = v[4 * j + i]
+        else:
+            cute.autovec_copy(_gmem(src, (4, SLICE // 16), align=16), d)
         sf = cute.make_rmem_tensor(SLICE_SF // 4, Int32)
-        cute.autovec_copy(_gmem(ssrc, SLICE_SF // 4, align=8), sf)
+        if cutlass.const_expr(landed):
+            v = _landed(ssrc, SLICE_SF // 8, 8, 2)
+            for i in cutlass.range_constexpr(SLICE_SF // 4):
+                sf[i] = v[i]
+        else:
+            cute.autovec_copy(_gmem(ssrc, SLICE_SF // 4, align=8), sf)
         return d, sf
 
     @cute.jit
@@ -1001,7 +1054,7 @@ class TcGemm:
                 cute.arch.store(_gptr(flags), tag)
 
     @cute.jit
-    def _epilogue(self, local, lws, gs2_ptr, acc, rq, rs, wfl, base, nu):
+    def _epilogue(self, local, land, lws, gs2_ptr, acc, rq, rs, wfl, base, nu):
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         warp = tidx // 32
@@ -1060,7 +1113,10 @@ class TcGemm:
                 e, start, cnt = self._info(base, g // FC2_JOBS)
                 al = alpha[self.geo.local_experts + e]
                 n, p = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
-                twl = _ldg(local + self.sl.w + Int64(p) * 4, Float32)
+                if cutlass.const_expr(self.lamport):
+                    twl = ptx.as_f32(_landed(land + self.sl.lw + Int64(p) * 4)[0])
+                else:
+                    twl = _ldg(local + self.sl.w + Int64(p) * 4, Float32)
                 cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
                 for h in cutlass.range_constexpr(FP):
                     ta = self._acc_wait(base, tl, ka)

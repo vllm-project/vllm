@@ -8,6 +8,8 @@ each rank that owns at least one of its top-k experts, into the receiver's
 have signalled, each rank sorts its local (token, expert) pairs into 128-row
 expert tiles for the grouped GEMMs. With the streaming dispatch it exchanges
 only the routing and `DispatchPush`, run by FC1's first CTAs, sends the rows.
+The Lamport dispatch stores the rows into the receivers' armed landing rows
+and does not wait: TcGemm polls them.
 """
 
 import copy
@@ -20,6 +22,8 @@ from cutlass import Float32, Int32, Int64
 from . import ptx
 from .comm import NO_EXPERT, local_of, signal_peers_once, src_of, wait_flags
 from .layout import (
+    DISPATCH_SENTINEL,
+    LAMPORT_DISPATCH_ROWS,
     LINE,
     MAX_GROUPS,
     NUM_EXPERTS,
@@ -38,6 +42,8 @@ from .layout import (
 
 SLOT_BYTES = X_BYTES + SF_BYTES  # 1440
 BLOCKS_PER_LANE = SF_BYTES // 32  # 5 blocks of 16 elements per lane
+X_VECS = X_BYTES // 16
+SLOT_VECS = SLOT_BYTES // 16
 
 
 class DispatchSort:
@@ -57,6 +63,7 @@ class DispatchSort:
         early_trigger: bool = False,
         pair_order: bool = False,
         sort: bool = True,
+        lamport_rows: int = 0,
     ):
         self.cap = cap
         self.geo = geo
@@ -64,6 +71,15 @@ class DispatchSort:
         self.warps = warps
         self.slots = slots
         self.pdl = pdl
+        # > 0: the Lamport dispatch of this many token slots per source
+        # (TcGemm's own-table rows), see `_lamport`.
+        self.lamport_rows = lamport_rows
+        assert not lamport_rows or (
+            pdl
+            and early_trigger
+            and not (sort or stream_group)
+            and geo.num_ranks * lamport_rows <= LAMPORT_DISPATCH_ROWS
+        )
         # To sort, an extra warp per CTA counts its share of this rank's pairs
         # per expert while the others push (into send_hist); the last one
         # forwards each rank its slice (rhist) before the signal. The tile
@@ -129,6 +145,23 @@ class DispatchSort:
 
     @cute.kernel
     def kernel(
+        self,
+        hs: Int64,
+        ids: Int64,
+        w: Int64,
+        m: Int32,
+        gs_ptr: Int64,
+        peers: Int64,
+        rank: Int32,
+        lws: Int64,
+    ):
+        if cutlass.const_expr(self.lamport_rows > 0):
+            self._lamport(hs, ids, w, m, gs_ptr, peers, rank, lws)
+        else:
+            self._exchange(hs, ids, w, m, gs_ptr, peers, rank, lws)
+
+    @cute.jit
+    def _exchange(
         self,
         hs: Int64,
         ids: Int64,
@@ -231,26 +264,7 @@ class DispatchSort:
                 ptx.bulk_wait_read(self.slots - 1)
             cute.arch.sync_warp()
             s_row = s_slots + (warp * self.slots + slot) * SLOT_BYTES
-            for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
-                b = lane + 32 * j
-                q = raw[2 * j]
-                r = raw[2 * j + 1]
-                v = []
-                for x in (q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3]):
-                    v.append(ptx.bf16x2_lo(x))
-                    v.append(ptx.bf16x2_hi(x))
-                amax = Float32(0.0)
-                for e in v:
-                    amax = ptx.absmax(e, amax)
-                sf = ptx.f32_to_e4m3(gs * (amax * Float32(1.0 / 6.0)))
-                sff = ptx.e4m3_to_f32(sf)
-                scale = Float32(0.0)
-                if sff != Float32(0.0):
-                    scale = ptx.rcp(sff * inv_gs)
-                p0 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[:8]])
-                p1 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[8:]])
-                ptx.sts_v2(s_row + b * 8, p0, p1)
-                ptx.sts_u8(s_row + X_BYTES + b, sf)
+            _quantize(raw, gs, inv_gs, s_row, lane, False)
             pgs = [Int32(255)] * (self.geo.num_ranks - 1)
             if cutlass.const_expr(self.stream_group > 0):
                 pgs = self._push_keys(lws, t, rank, dst_rank, my_id, lane, s_seg)
@@ -411,21 +425,7 @@ class DispatchSort:
                     ptx.st_b32(lws + ll.tile_expert + (ts + k) * 4, tidx)
                     ptx.st_b32(lws + ll.tile_limit + (ts + k) * 4, lim)
                     k += 1
-            if tidx < self.geo.sort_experts:
-                # counts of the other parity are free: clear for the next call
-                ptx.st_b32(
-                    lws + ll.counts + (1 - par) * self.geo.sort_experts * 4 + tidx * 4,
-                    0,
-                )
-            i = tidx
-            while i < self.geo.max_segs:
-                ptx.st_b32(
-                    lws + ll.seg_cnt + ((1 - par) * self.geo.max_segs + i) * 4, 0
-                )
-                ptx.st_b32(
-                    lws + ll.seg_cur + ((1 - par) * self.geo.max_segs + i) * 4, 0
-                )
-                i += self.threads
+            self._clear_other_parity(lws, par)
             if cutlass.const_expr(self.sort):
                 cute.arch.barrier()
                 if tidx == 0:
@@ -469,6 +469,137 @@ class DispatchSort:
             i += 4 * T
         if cutlass.const_expr(self.stream_group > 0):
             self._scatter_push_list(lws, m, par, s_sstart)
+
+    @cute.jit
+    def _clear_other_parity(self, lws, par):
+        """CTA 0: the counts and push segments of the other parity are free:
+        clear them for the next call."""
+        ll = self.ll
+        tidx, _, _ = cute.arch.thread_idx()
+        if tidx < self.geo.sort_experts:
+            ptx.st_b32(
+                lws + ll.counts + (1 - par) * self.geo.sort_experts * 4 + tidx * 4,
+                0,
+            )
+        i = tidx
+        while i < self.geo.max_segs:
+            ptx.st_b32(lws + ll.seg_cnt + ((1 - par) * self.geo.max_segs + i) * 4, 0)
+            ptx.st_b32(lws + ll.seg_cur + ((1 - par) * self.geo.max_segs + i) * 4, 0)
+            i += self.threads
+
+    @cute.jit
+    def _lamport(
+        self,
+        hs: Int64,
+        ids: Int64,
+        w: Int64,
+        m: Int32,
+        gs_ptr: Int64,
+        peers: Int64,
+        rank: Int32,
+        lws: Int64,
+    ):
+        """Token slot t < lamport_rows goes into landing row (rank, t) of the
+        parity set on every rank: its routing ids (-1 from m on) to all ranks,
+        its NVFP4 row and the router weights of their experts to the ranks of
+        its experts. Nothing waits: TcGemm polls the words, the combine
+        re-arms them. The epoch-paced counters still advance."""
+        sl, ll = self.sl, self.ll
+        nr = self.geo.num_ranks
+        L = self.lamport_rows
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = tidx // 32
+        lane = tidx % 32
+        alloc = cutlass.utils.SmemAllocator()
+        s_rows = alloc.allocate_array(
+            cutlass.Uint8, self.warps * SLOT_BYTES, byte_alignment=128
+        )
+        s_row = s_rows.toint() + warp * SLOT_BYTES
+
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
+        par = ptx.ld_volatile_b32(lws + ll.epoch) & 1
+        lset = Int64(par) * sl.lset
+        local = ptx.ld_b64(peers + Int64(rank) * 8)
+        gs = ptx.as_f32(ptx.ld_b32(gs_ptr))
+        inv_gs = ptx.rcp(gs)
+        pb = [ptx.ld_b64(peers + d * 8) for d in range(nr)]
+        t = bidx * self.warps + warp
+        while t < L:
+            on = Int32(t < m)
+            my_id = Int32(NO_EXPERT)
+            my_w = Int32(0)
+            if on != 0:
+                if lane < TOPK:
+                    my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
+                    my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
+            src = hs + Int64(t) * ROW_BYTES
+            raw = []
+            for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
+                b = lane + 32 * j
+                raw.append(ptx.ld_v4_pred(src + b * 32, on))
+                raw.append(ptx.ld_v4_pred(src + b * 32 + 16, on))
+            if my_id == DISPATCH_SENTINEL:
+                my_id = Int32(NO_EXPERT)
+            row = Int64(rank * L + t)
+            if lane < SLOTS:
+                for d in cutlass.range_constexpr(nr):
+                    ptx.st_relaxed_sys(
+                        pb[d] + sl.lids + lset + (row * SLOTS + lane) * 4, my_id
+                    )
+            if on != 0:
+                dst_rank = Int32(nr)
+                if my_id >= 0:
+                    dst_rank = my_id // self.geo.local_experts
+                mask = Int32(0)
+                for d in cutlass.range_constexpr(nr):
+                    if cute.arch.vote_any_sync(dst_rank == d):
+                        mask = mask | (1 << d)
+                _quantize(raw, gs, inv_gs, s_row, lane, True)
+                cute.arch.sync_warp()
+                vs = [
+                    ptx.lds_v4(s_row + cutlass.min(lane + 32 * c, SLOT_VECS - 1) * 16)
+                    for c in range((SLOT_VECS + 31) // 32)
+                ]
+                for d in cutlass.range_constexpr(nr):
+                    if ((mask >> d) & 1) != 0:
+                        self._push_landing(pb[d] + lset, row, lane, vs)
+                if lane < SLOTS:
+                    wv = my_w + Int32(my_w == DISPATCH_SENTINEL)
+                    for d in cutlass.range_constexpr(nr):
+                        if dst_rank == d:
+                            ptx.st_relaxed_sys(
+                                pb[d] + sl.lw + lset + (row * SLOTS + lane) * 4, wv
+                            )
+                cute.arch.sync_warp()
+            t += self.num_ctas * self.warps
+
+        if bidx == 0:
+            for d in cutlass.range_constexpr(nr):
+                if tidx == d:
+                    ptx.red_relaxed_sys_add(pb[d] + sl.disp_cnt + rank * 4, 1)
+            if tidx == 0:
+                for q in cutlass.range_constexpr(nr):
+                    ptx.st_b32(local + sl.call_m + q * 4, L)
+                ptx.st_b32(local + sl.call_m + nr * 4, par)
+            self._clear_other_parity(lws, par)
+
+    @cute.jit
+    def _push_landing(self, base, row, lane, vs):
+        """Store a staged row (`vs`: this lane's 16 B vectors `lane + 32 c` of
+        x, then scales) into landing row `row` of a rank's parity set at
+        `base`."""
+        sl = self.sl
+        for c in cutlass.range_constexpr(len(vs)):
+            k = lane + 32 * c
+            v = vs[c]
+            if k < X_VECS:
+                xdst = base + sl.lx + row * X_BYTES + k * 16
+                ptx.st_volatile_v4(xdst, v[0], v[1], v[2], v[3])
+            elif k < SLOT_VECS:
+                sdst = base + sl.lsf + row * SF_BYTES + (k - X_VECS) * 16
+                ptx.st_volatile_v4(sdst, v[0], v[1], v[2], v[3])
 
     @cute.jit
     def _send_counts(self, ids, m, lws, pb, rank, s_send, rh_o):
@@ -905,6 +1036,45 @@ class DispatchPush:
                 ptx.fence_acq_rel_sys()
                 for d in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.red_relaxed_sys_add(pb[d] + sl.disp_cnt + rank * 4, 1)
+
+
+@cute.jit
+def _quantize(raw, gs, inv_gs, s_row, lane, canonical: bool):
+    """NVFP4 of a bf16 row (one warp; `raw`: the two 16 B halves of each of
+    this lane's blocks `lane + 32 j`) into the staged slot `s_row`: x, then
+    the block scales. `canonical`: -0 elements as +0, so no x word is
+    DISPATCH_SENTINEL."""
+    for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
+        b = lane + 32 * j
+        q = raw[2 * j]
+        r = raw[2 * j + 1]
+        v = []
+        for x in (q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3]):
+            v.append(ptx.bf16x2_lo(x))
+            v.append(ptx.bf16x2_hi(x))
+        amax = Float32(0.0)
+        for e in v:
+            amax = ptx.absmax(e, amax)
+        sf = ptx.f32_to_e4m3(gs * (amax * Float32(1.0 / 6.0)))
+        sff = ptx.e4m3_to_f32(sf)
+        scale = Float32(0.0)
+        if sff != Float32(0.0):
+            scale = ptx.rcp(sff * inv_gs)
+        p0 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[:8]])
+        p1 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[8:]])
+        if cutlass.const_expr(canonical):
+            p0 = _plus_zero(p0)
+            p1 = _plus_zero(p1)
+        ptx.sts_v2(s_row + b * 8, p0, p1)
+        ptx.sts_u8(s_row + X_BYTES + b, sf)
+
+
+@cute.jit
+def _plus_zero(x):
+    """An E2M1x8 word with its -0 elements as +0."""
+    mag = x & Int32(0x77777777)
+    nonzero = (mag | (mag >> 1) | (mag >> 2)) & Int32(0x11111111)
+    return x & (Int32(0x77777777) | (nonzero << 3))
 
 
 @cute.jit

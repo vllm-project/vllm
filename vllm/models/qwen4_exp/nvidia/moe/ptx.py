@@ -224,6 +224,51 @@ def _wait_landed(addr, mask, *, text, loc=None, ip=None):
     _asm(None, args, text, "l,r,~{memory}", loc, ip)
 
 
+def ld_landed(addr, mask, n: int, stride: int, vec: int, sentinel: int):
+    """The `n` vectors of `vec` (1, 2 or 4) words at `addr + i * stride`,
+    loaded volatile until no word is `sentinel`; vectors whose bit in `mask`
+    is clear (`mask` None: none) are zeros without a memory access. Every
+    load of a round is in flight before any check."""
+    text = _ld_landed_ptx(n, stride, vec, sentinel & 0xFFFFFFFF, mask is not None)
+    return _ld_landed(addr, Int32(-1) if mask is None else mask, n * vec, text=text)
+
+
+def _ld_landed_ptx(n, stride, vec, sentinel, masked):
+    nw = n * vec
+    sfx = {1: "", 2: ".v2", 4: ".v4"}[vec]
+    t = ["{ .reg .pred p;"]
+    if masked:
+        t.append(f".reg .pred e<{n}>; .reg .b32 m;")
+        for i in range(n):
+            t.append(f"and.b32 m, ${nw + 1}, {1 << i}; setp.ne.b32 e{i}, m, 0;")
+        t.extend(f"mov.b32 ${k}, 0;" for k in range(nw))
+    t.append("LAB_LANDED:")
+    for i in range(n):
+        regs = ", ".join(f"${i * vec + j}" for j in range(vec))
+        if vec > 1:
+            regs = f"{{{regs}}}"
+        guard = f"@e{i} " if masked else ""
+        t.append(f"{guard}ld.volatile.global{sfx}.b32 {regs}, [${nw}+{i * stride}];")
+    t.append(f"setp.eq.b32 p, $0, {sentinel};")
+    for k in range(1, nw):
+        t.append(f"setp.eq.or.b32 p, ${k}, {sentinel}, p;")
+    t.append("@p bra LAB_LANDED; }")
+    return " ".join(t)
+
+
+@dsl_user_op
+def _ld_landed(addr, mask, nw, *, text, loc=None, ip=None):
+    res = _asm(
+        llvm.StructType.get_literal([T.i32()] * nw) if nw > 1 else T.i32(),
+        [_i64(addr, loc, ip), _i32(mask, loc, ip)],
+        text,
+        ",".join(["=&r"] * nw) + ",l,r,~{memory}",
+        loc,
+        ip,
+    )
+    return _unpack(res, nw, loc, ip) if nw > 1 else [Int32(res)]
+
+
 @dsl_user_op
 def atom_add_gpu(addr, v, *, loc=None, ip=None):
     """Relaxed gpu-scope atomic add, returns the old value."""
@@ -402,6 +447,19 @@ def sts_u8(addr, v, *, loc=None, ip=None):
         loc,
         ip,
     )
+
+
+@dsl_user_op
+def lds_v4(addr, *, loc=None, ip=None):
+    res = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [_i32(addr, loc, ip)],
+        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r,~{memory}",
+        loc,
+        ip,
+    )
+    return _unpack(res, 4, loc, ip)
 
 
 @dsl_user_op

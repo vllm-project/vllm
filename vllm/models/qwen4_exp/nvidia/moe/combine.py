@@ -15,11 +15,14 @@ from cutlass import Float32, Int32, Int64
 from . import ptx
 from .comm import NO_EXPERT, local_of, pick, signal_peers_once, src_of, wait_flags
 from .layout import (
+    DISPATCH_SENTINEL,
     LINE,
     MAX_CHUNKS,
     ROW_BYTES,
+    SF_BYTES,
     SLOTS,
     TOPK,
+    X_BYTES,
     EpGeometry,
     LocalLayout,
     SymmLayout,
@@ -54,6 +57,7 @@ class Combine:
         reduce_warps: int = 3,
         reduce_split: bool = False,
         lamport: bool = False,
+        lamport_rows: int = 0,
     ):
         self.cap = cap
         self.geo = geo
@@ -64,9 +68,14 @@ class Combine:
         # into the home rank's armed landing rows (`lcomb`), which the home
         # rank polls, reads and re-arms. A row is rewritten only in the next
         # call, after the home rank's DispatchSort (which follows this
-        # kernel) signalled its peers.
+        # kernel) signalled its peers or sent them its routing rows.
         self.lamport = lamport
         assert not lamport or not (chunked or direct_write_home_rank or dyn)
+        # > 0: the call's rows came by the Lamport dispatch, this many slots
+        # per source; their routing is read from the landing rows and every
+        # word the dispatch wrote there is re-armed (TcGemm polled them all).
+        self.lamport_rows = lamport_rows
+        assert not lamport_rows or lamport
         # The flat combine reduces each token's two column halves on two
         # warps (one round of loads instead of two).
         self.reduce_split = reduce_split
@@ -195,6 +204,8 @@ class Combine:
         cm = local + sl.call_m
         cpar = ptx.ld_volatile_b32(cm + self.geo.num_ranks * 4)
         lids = local + sl.ids + Int64(cpar) * sl.ids_set
+        if cutlass.const_expr(self.lamport_rows):
+            lids = local + Int64(cpar) * sl.lset
 
         # ------------------------------------------------------------------
         # Phase 0: push received tokens' partial sums home
@@ -341,7 +352,8 @@ class Combine:
         self, out, ids, m, acc, rank, G, local, lids, pb, es, total, lo_e
     ):
         """Store every row with a local expert into its home rank's landing
-        row, then reduce this rank's tokens as their rows land."""
+        row, then reduce this rank's tokens as their rows land. With
+        `lamport_rows`, `lids` is the Lamport dispatch's landing set."""
         sl, cap = self.sl, self.cap
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -353,12 +365,16 @@ class Combine:
             si, t = src_of(j, es)
             s = (rank + 1 + si) % self.geo.num_ranks
             tok = Int64(s * cap + t)
+            row = tok
+            ids_row = lids
+            if cutlass.const_expr(self.lamport_rows):
+                row = Int64(s * self.lamport_rows + t)
+                ids_row = lids + sl.lids
             raw = Int32(NO_EXPERT)
             if lane < SLOTS:
-                raw = ptx.ld_b32(lids + (tok * SLOTS + lane) * 4)
-            if cute.arch.vote_any_sync(
-                local_of(raw, lo_e, self.geo.local_experts) >= 0
-            ):
+                raw = ptx.ld_b32(ids_row + (row * SLOTS + lane) * 4)
+            hit = local_of(raw, lo_e, self.geo.local_experts) >= 0
+            if cute.arch.vote_any_sync(hit):
                 src = acc + tok * ROW_BYTES
                 vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
                 for c in cutlass.range_constexpr(nchunk):
@@ -375,6 +391,13 @@ class Combine:
                     ptx.st_volatile_v4(
                         dst + (lane + 32 * c) * 16, v[0], v[1], v[2], v[3]
                     )
+                if cutlass.const_expr(self.lamport_rows):
+                    self._rearm_landing(lids, row, lane, hit)
+            if cutlass.const_expr(self.lamport_rows):
+                if lane < SLOTS:
+                    ptx.st_relaxed_sys(
+                        ids_row + (row * SLOTS + lane) * 4, DISPATCH_SENTINEL
+                    )
             j += G * self.warps
         # keep the signalled combines' monotonic counters in step
         if bidx == 0:
@@ -390,6 +413,28 @@ class Combine:
             while t < m:
                 self._reduce_lamport(out, ids, local, t, lane)
                 t += G * self.warps
+
+    @cute.jit
+    def _rearm_landing(self, base, row, lane, hit):
+        """Re-arm what the Lamport dispatch stored for this rank's experts
+        into landing row `row` of the set at `base`: the NVFP4 row, its scales
+        and the router weights of the slots that `hit` them."""
+        sl = self.sl
+        x = base + sl.lx + row * X_BYTES
+        for c in cutlass.range_constexpr((X_BYTES // 16 + 31) // 32):
+            k = lane + 32 * c
+            ptx.st_volatile_v4_pred(
+                x + k * 16, Int32(k < X_BYTES // 16), DISPATCH_SENTINEL
+            )
+        ptx.st_volatile_v4_pred(
+            base + sl.lsf + row * SF_BYTES + lane * 16,
+            Int32(lane < SF_BYTES // 16),
+            DISPATCH_SENTINEL,
+        )
+        if hit:
+            ptx.st_relaxed_sys(
+                base + sl.lw + (row * SLOTS + lane) * 4, DISPATCH_SENTINEL
+            )
 
     @cute.jit
     def _reduce_lamport(self, out, ids, local, t, lane, hh0=0, npass: int = 2):

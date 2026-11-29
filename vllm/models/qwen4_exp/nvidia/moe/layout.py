@@ -25,6 +25,13 @@ MAX_CHUNKS = 16
 # Landing rows per source of the Lamport combine: it runs up to this many
 # tokens per rank.
 LAMPORT_ROWS = 512
+# Landing rows (all sources) of the Lamport dispatch per epoch parity: it runs
+# while num_ranks x its token slots per source fit.
+LAMPORT_DISPATCH_ROWS = 512
+# Words of the Lamport dispatch landing rows are armed with 0x88888888: no
+# NVFP4 word with -0 elements written as +0 takes it, nor a scale word (E4M3
+# scales are non-negative), an expert id or -1.
+DISPATCH_SENTINEL = -0x77777778
 # Bytes between the two epoch-parity sets of `recv_m` and `rhist`.
 RECV_M_SET = 64
 RHIST_SET = NUM_EXPERTS * 4
@@ -101,6 +108,12 @@ class SymmLayout:
     those it does not wait for in the Lamport combine: these have two sets
     indexed by epoch parity. A set is rewritten two calls later, after the
     exchange that follows the reader's combine.
+
+    The Lamport dispatch writes the same rows into armed landing rows
+    `l*` instead, by epoch parity, and sends no signal: its readers poll
+    every word and the combine re-arms them. A set is rewritten two calls
+    later, by a source that has read the reader's routing rows of the call
+    in between (sent after the reader's combine).
     """
 
     cap: int
@@ -117,6 +130,11 @@ class SymmLayout:
             ("meta", self.meta, self._meta["nbytes"]),
             ("lcomb", self.lcomb, self.geo.num_ranks * self.lrows * ROW_BYTES),
             ("ids set 1", self.ids + self.ids_set, rows * SLOTS * 4),
+            ("lx", self.lx, LAMPORT_DISPATCH_ROWS * X_BYTES),
+            ("lsf", self.lsf, LAMPORT_DISPATCH_ROWS * SF_BYTES),
+            ("lids", self.lids, LAMPORT_DISPATCH_ROWS * SLOTS * 4),
+            ("lw", self.lw, LAMPORT_DISPATCH_ROWS * SLOTS * 4),
+            ("l* set 1", self.lx + self.lset, self.lset),
             ("end", self.nbytes, 0),
         ]
         for (a, off_a, size_a), (b, off_b, _) in zip(regions, regions[1:]):
@@ -224,8 +242,33 @@ class SymmLayout:
         return round_up(self.meta + self._meta["nbytes"], 4096)
 
     @property
+    def lx(self) -> int:
+        # [2][LAMPORT_DISPATCH_ROWS] Lamport dispatch landing rows by epoch
+        # parity, `lset` apart, row `src * slots + token`: NVFP4 x here, its
+        # scales, routing ids and router weights in `lsf`, `lids` and `lw`
+        return round_up(
+            self.ids + self.ids_set + self.geo.num_ranks * self.cap * SLOTS * 4, 4096
+        )
+
+    @property
+    def lsf(self) -> int:
+        return self.lx + LAMPORT_DISPATCH_ROWS * X_BYTES
+
+    @property
+    def lids(self) -> int:
+        return self.lsf + LAMPORT_DISPATCH_ROWS * SF_BYTES
+
+    @property
+    def lw(self) -> int:
+        return self.lids + LAMPORT_DISPATCH_ROWS * SLOTS * 4
+
+    @property
+    def lset(self) -> int:
+        return LAMPORT_DISPATCH_ROWS * (X_BYTES + SF_BYTES + 2 * SLOTS * 4)
+
+    @property
     def nbytes(self) -> int:
-        return self.ids + self.ids_set + self.geo.num_ranks * self.cap * SLOTS * 4
+        return self.lx + 2 * self.lset
 
 
 @dataclass(frozen=True)

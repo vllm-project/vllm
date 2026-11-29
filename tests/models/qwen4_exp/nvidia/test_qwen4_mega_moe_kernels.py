@@ -5,8 +5,8 @@
 - `test_width_sweep`: a step at every kernel-variant boundary of the runtime
   (each `warmup_hints()` size and its neighbours, 1, 2, 3 and the capacity),
   eager through the layer and as a CUDA graph replayed on new inputs, with
-  uniform, skewed and one-rank routing, against a float64 reference and the
-  stock FlashInfer CuTeDSL MoE.
+  uniform, skewed and one-rank routing and with idle ranks, against a float64
+  reference and the stock FlashInfer CuTeDSL MoE.
 - `test_float64_two_sided`: against the exact float64 layer the megakernel is
   not less accurate than the stock MoE.
 - `test_no_compile_after_warmup`: after the layer's warmup a step at every
@@ -312,6 +312,12 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
         stock = make_flashinfer_reference(layer)
         workspace = mega_moe.workspace
         one_rank_hints = {1, workspace.tc_max_tokens + 1, workspace.cap}
+        # the Lamport dispatch sends an idle rank's routing rows all the same
+        idle_hints = {
+            1,
+            workspace.lamport_dispatch_max_tokens,
+            workspace.tiny_sort_tokens + 1,
+        }
         pool = torch.cuda.graph_pool_handle()
         failures: list[str] = []
         for hint in _sweep_hints(workspace):
@@ -358,6 +364,19 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
                 failures += _compare(
                     case, out, x, topk_ids, topk_weights, reference, stock
                 )
+
+            if hint in idle_hints:
+                active = m if rank % 2 == 0 else 0
+                inputs = _inputs("uniform", m, seed + 5, device)
+                x, topk_ids, topk_weights = (t[:active] for t in inputs)
+                out = torch.empty_like(x)
+                mega_moe(x, topk_ids, topk_weights, out, num_tokens_hint=hint)
+                torch.accelerator.synchronize()
+                if active:
+                    case = f"rank {rank} hint {hint} odd ranks idle"
+                    failures += _compare(
+                        case, out, x, topk_ids, topk_weights, reference, stock
+                    )
         _assert_on_every_rank(failures)
 
 
