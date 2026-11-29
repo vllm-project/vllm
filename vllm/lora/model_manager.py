@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TypeVar
 
 import torch
@@ -29,6 +29,7 @@ from vllm.lora.lora_weights import (
     PackedLoRALayerWeights,
 )
 from vllm.lora.punica_wrapper import PunicaWrapperBase, get_punica_wrapper
+from vllm.lora.slot_copy import LoRASlotCopyPlan, copy_lora_slot_weights
 from vllm.lora.utils import (
     from_layer,
     from_layer_classification,
@@ -52,7 +53,6 @@ from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.utils.cache import LRUCache
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
 logger = init_logger(__name__)
@@ -62,17 +62,37 @@ DEFAULT_LANGUAGE_WRAPPER_KEY = "language_model"
 
 
 def _as_slices(
-    weights: torch.Tensor | Sequence[torch.Tensor | None],
+    weights: torch.Tensor | Sequence[torch.Tensor | None] | None,
+    count: int = 1,
 ) -> tuple[torch.Tensor | None, ...]:
-    """One entry per LoRA slice: a bare tensor is a single-slice module."""
+    """One entry per physical factor; None leaves every slice unchanged."""
+    if weights is None:
+        return (None,) * count
     return (weights,) if isinstance(weights, torch.Tensor) else tuple(weights)
 
 
-def _unslice(
-    slices: tuple[torch.Tensor | None, ...],
-) -> torch.Tensor | list[torch.Tensor | None]:
-    """The form `set_lora` takes: a tensor for one slice, a list for packed."""
-    return slices[0] if len(slices) == 1 else list(slices)  # type: ignore[return-value]
+LoRAWeightMapping = Mapping[
+    str,
+    tuple[
+        torch.Tensor | Sequence[torch.Tensor | None] | None,
+        torch.Tensor | Sequence[torch.Tensor | None] | None,
+    ],
+]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedLoRAWeightUpdate:
+    """Worker-local fixed tensor bindings returned by prepare_adapter_weight_update.
+
+    Source values may change in place. Their storage, shape, strides and dtype
+    must stay fixed. The binding expires when the adapter leaves its GPU slot.
+    """
+
+    _manager: "LoRAModelManager"
+    _adapter_id: int
+    _slot: int
+    _generation: int
+    _plan: LoRASlotCopyPlan
 
 
 class SupportsLoRAModel(nn.Module, SupportsLoRA): ...
@@ -135,6 +155,14 @@ class LoRAModelManager:
         )
         self.max_num_batched_tokens = math.ceil(max_num_batched_tokens / 8) * 8
         self.lora_index_to_id: list[int | None] = [None] * self.lora_slots
+        self._slot_generations = [0] * self.lora_slots
+        self._slot_update_targets: dict[
+            int,
+            dict[
+                str,
+                tuple[tuple[torch.Tensor | None, ...], tuple[torch.Tensor | None, ...]],
+            ],
+        ] = {}
         self.vocab_size = vocab_size
 
         self.is_pooling_model = is_pooling_model(self.model)
@@ -425,231 +453,223 @@ class LoRAModelManager:
             )
         self._active_adapters[lora_id] = None
         self.lora_index_to_id[index] = lora_model.id
+        self._slot_generations[index] += 1
         return True
 
     def _deactivate_adapter(self, lora_id: int):
+        self._slot_update_targets.pop(lora_id, None)
         try:
             index = self.lora_index_to_id.index(lora_id)
             self.lora_index_to_id[index] = None
         except ValueError:
             pass
 
-    def get_adapter_slot(self, adapter_id: int) -> int | None:
-        """GPU slot index holding `adapter_id`, or None if it is not active."""
+    def _get_adapter_slot(self, adapter_id: int) -> int | None:
         try:
             return self.lora_index_to_id.index(adapter_id)
         except ValueError:
             return None
 
-    def get_adapter_slot_weights(
-        self, adapter_id: int, module_names: Iterable[str] | None = None
-    ) -> dict[str, tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]]:
-        """Views of the GPU slot buffers of an active adapter, per module.
+    def _adapter_update_targets(
+        self, module: BaseLayerWithLoRA, index: int, cached: LoRALayerWeights
+    ) -> tuple[tuple[torch.Tensor | None, ...], tuple[torch.Tensor | None, ...]]:
+        """Locate loaded factor regions, using metadata without copying tensors."""
+        views = module.slot_weights(index)
+        max_rank = (
+            module.w2_lora_a_stacked[0].shape[-2]
+            if isinstance(module, FusedMoEWithLoRA)
+            else self.lora_config.max_lora_rank
+        )
+        old_a, old_b = _as_slices(cached.lora_a), _as_slices(cached.lora_b)
+        if (
+            len(old_a) != len(views[0])
+            and isinstance(cached.lora_a, list)
+            and hasattr(module, "expand_packed_lora")
+        ):
+            old_a, old_b = module.expand_packed_lora(list(old_a), list(old_b))
+        targets: list[tuple[torch.Tensor | None, ...]] = []
+        for side, old in enumerate((old_a, old_b)):
+            if len(old) == 1 and len(views[side]) > 1:
+                old = old * len(views[side])
+            regions: list[torch.Tensor | None] = []
+            for i, view in enumerate(views[side]):
+                factor = old[i]
+                if factor is None:
+                    regions.append(None)
+                    continue
+                shape = [min(n, m) for n, m in zip(view.shape, factor.shape)]
+                # Fully sharded column A uses a max-rank-sized partition, so
+                # a loaded rank smaller than max_lora_rank can leave one empty.
+                if (
+                    side == 0
+                    and (
+                        module.fully_sharded
+                        if isinstance(module, FusedMoEWithLoRA)
+                        else getattr(
+                            module, "lora_config", self.lora_config
+                        ).fully_sharded_loras
+                    )
+                    and view.shape[-2] < max_rank
+                ):
+                    shape[-2] = max(
+                        0,
+                        min(
+                            view.shape[-2],
+                            factor.shape[-2] - module.tp_rank * view.shape[-2],
+                        ),
+                    )
+                if isinstance(module, FusedMoEWithLoRA):
+                    if side == 0 and i == 1:
+                        shape[-1] = min(shape[-1], module._tp_shard_size)
+                    elif side == 1 and i != 1:
+                        if isinstance(module, FusedMoE3DWithLoRA):
+                            # Preserve a padding gap between gate and up. A 4D
+                            # view represents both halves without stack/cat.
+                            if (
+                                module.tp_size > 1
+                                and module._base_model != "GptOssForCausalLM"
+                            ):
+                                half = module.intermediate_size_per_partition
+                                view = view.unflatten(1, (2, half))
+                                shape = [shape[0], 2, module._tp_shard_size, shape[-1]]
+                            else:
+                                shape[-2] = min(shape[-2], 2 * module._tp_shard_size)
+                        else:
+                            shape[-2] = min(shape[-2], module._tp_shard_size)
+                regions.append(view[tuple(slice(0, n) for n in shape)])
+            targets.append(tuple(regions))
+        return targets[0], targets[1]
 
-        Each entry is `(lora_a_slices, lora_b_slices)` as returned by
-        `BaseLayerWithLoRA.slot_weights`: local to this rank, padded to
-        `max_lora_rank`, with the adapter's scaling already folded into B.
-        Writing through a view changes what the next forward computes but not
-        the CPU copy of the adapter, so the change is lost if the adapter is
-        evicted and reloaded; use `update_adapter_weights` to keep both in sync.
-        In a running engine the buffers are inference tensors: modify them
-        inside `torch.inference_mode()`.
+    def prepare_adapter_weight_update(
+        self, adapter_id: int, weights: LoRAWeightMapping
+    ) -> PreparedLoRAWeightUpdate:
+        """Validate and bind fixed GPU sources without changing the adapter.
 
-        For repeated GPU-resident writes, pin the adapter before retaining
-        these views, and keep all writes ordered with forwards on the worker
-        stream. Removing the adapter or unpinning and evicting it invalidates
-        the association between a retained view and this adapter. Keep unused
-        padding zero and write only layers enabled for this adapter; direct
-        views do not update MoE activation. GPU-only replacement preserves
-        these regions rather than clearing them on every update.
+        Prepare outside CUDA graph capture. Only source values may change after
+        preparation; storage, shape, strides and dtype must remain fixed. Keep
+        the result on this worker and prepare again after deactivation/reload.
         """
-        index = self.get_adapter_slot(adapter_id)
-        if index is None:
-            raise ValueError(f"LoRA {adapter_id} is not active in a GPU slot")
-        names = self.modules if module_names is None else module_names
-        return {name: self._lookup_module(name).slot_weights(index) for name in names}
+        index, destinations, sources = self._resolve_adapter_weight_update(
+            adapter_id, weights
+        )
+        with torch.inference_mode():
+            plan = LoRASlotCopyPlan(destinations, sources)
+        return PreparedLoRAWeightUpdate(
+            self, adapter_id, index, self._slot_generations[index], plan
+        )
 
     def update_adapter_weights(
         self,
         adapter_id: int,
-        weights: Mapping[
-            str,
-            tuple[
-                torch.Tensor | Sequence[torch.Tensor | None],
-                torch.Tensor | Sequence[torch.Tensor | None],
-            ],
-        ],
-        *,
-        update_cpu_cache: bool = True,
+        weights: LoRAWeightMapping | PreparedLoRAWeightUpdate,
     ) -> None:
-        """Replace the LoRA weights of registered adapter `adapter_id`.
+        """Overwrite selected GPU factors of an active, pinned adapter.
 
-        `weights` maps module names (keys of `self.modules`, e.g. a packed
-        `qkv_proj`) to `(lora_a, lora_b)` in the form `set_lora` takes: full
-        (unsharded) tensors, scaling folded into `lora_b`, and one entry per
-        slice for packed modules. The GPU slot is rewritten if the adapter is
-        active. Modules held by another pipeline-parallel rank are skipped, so
-        the same mapping can be sent to every worker.
+        A mapping is validated before one batched GPU copy. A prepared update
+        reuses its fixed bindings, checking only ownership and the slot lifetime.
+        Unselected factors, padding, activation masks and loader-cache tensors
+        remain unchanged. Call between forwards on the worker stream and
+        invalidate prefix-cache entries computed with previous weights separately.
 
-        MoE uses stacked `(experts, rank, in)` A and `(experts, out, rank)` B
-        factors: w1/w2/w3 for gated layers, w1/w2 for non-gated layers, and
-        w13/w2 for 3D layers. EP slices global-expert inputs to this worker;
-        shared factors retain their size-one expert axis. Rank is unchanged.
+        Args:
+            adapter_id: Registered adapter pinned in a GPU slot.
+            weights: A prepared update, or module names to (A, B) tensors in
+                this worker's TP/EP layout, with the loaded rank and all scaling
+                folded in. Packed modules take one entry per physical slice.
+                None leaves a factor or a whole side unchanged. Sources must
+                be GPU tensors on the slot's device and must not overlap writes.
 
-        With `update_cpu_cache=True` the cached copy is updated as well, so the
-        new weights survive eviction; a slice given as None keeps its cached
-        value. With `update_cpu_cache=False` only the GPU slot is written,
-        which avoids the device-to-host copy for frequent updates; the adapter
-        must then be pinned (`pin_adapter`) so it cannot be evicted and
-        silently reloaded with the old weights, and every slice must be given.
-        Only the effective factor regions are copied, retaining the zero
-        padding from activation and the existing MoE enable state.
-
-        Input metadata is validated before anything is written; inputs that
-        alias a destination are snapshotted before any copies or resets.
-        Prefix-cache entries computed with previous weights are not invalidated.
-        Call only between forwards: this API does not coordinate concurrent
-        requests. For high-frequency ZO probes, use pinned slot views to write
-        directions directly, or use `update_cpu_cache=False` to validate and
-        replace GPU factors without cache copies or resetting the slot.
         """
+        if isinstance(weights, PreparedLoRAWeightUpdate):
+            if weights._manager is not self or weights._adapter_id != adapter_id:
+                raise ValueError(
+                    "Prepared LoRA update belongs to a different manager or adapter"
+                )
+            if (
+                adapter_id not in self._active_adapters
+                or adapter_id not in self._active_adapters.pinned_items
+            ):
+                raise ValueError(
+                    f"LoRA {adapter_id} must be active and pinned in a GPU slot"
+                )
+            if (
+                self.lora_index_to_id[weights._slot] != adapter_id
+                or self._slot_generations[weights._slot] != weights._generation
+            ):
+                raise ValueError(
+                    "Prepared LoRA update is stale; prepare again after reactivation"
+                )
+            weights._plan.copy()
+            return
+        _, destinations, sources = self._resolve_adapter_weight_update(
+            adapter_id, weights
+        )
+        with torch.inference_mode():
+            copy_lora_slot_weights(destinations, sources)
+
+    def _resolve_adapter_weight_update(
+        self, adapter_id: int, weights: LoRAWeightMapping
+    ) -> tuple[int, list[torch.Tensor], list[torch.Tensor]]:
+        """Resolve and validate one complete mapping before any slot write."""
         lora_model = self.get_adapter(adapter_id)
         if lora_model is None:
             raise ValueError(f"LoRA {adapter_id} is not registered")
-        index = self.get_adapter_slot(adapter_id)
-        if not update_cpu_cache and not (
-            index is not None and adapter_id in self._active_adapters.pinned_items
-        ):
+        index = self._get_adapter_slot(adapter_id)
+        if index is None or adapter_id not in self._active_adapters.pinned_items:
             raise ValueError(
-                f"update_cpu_cache=False requires LoRA {adapter_id} to be pinned "
-                "in a GPU slot; otherwise eviction would reload its old weights"
+                f"LoRA {adapter_id} must be active and pinned in a GPU slot"
             )
-        # (module, (lora_a, lora_b) for set_lora, [(cached, new)] copies)
-        plan: list[tuple[BaseLayerWithLoRA, tuple, list[tuple]]] = []
+        destinations: list[torch.Tensor] = []
+        sources: list[torch.Tensor] = []
+        # These views describe the loaded layout, which stays fixed until the
+        # adapter leaves its slot. Only caller-supplied factors change per probe.
+        target_cache = self._slot_update_targets.setdefault(adapter_id, {})
         for module_name, (lora_a, lora_b) in weights.items():
-            if self._on_another_pp_rank(module_name):
-                continue
-            module = self._lookup_module(module_name)
-            new_a, new_b = _as_slices(lora_a), _as_slices(lora_b)
-            cached = self._get_lora_layer_weights(lora_model, module_name)
-            if cached is None:
-                raise ValueError(f"LoRA {adapter_id} has no weights for {module_name}")
-            old_a, old_b = _as_slices(cached.lora_a), _as_slices(cached.lora_b)
-            non_gated = (
-                isinstance(module, FusedMoEWithLoRA)
-                and not isinstance(module, FusedMoE3DWithLoRA)
-                and module._w13_slices == 1
-            )
-            # pack_moe aliases w3 to w1 for non-gated models; only two
-            # physical slices can be updated independently.
-            if non_gated:
-                old_a, old_b = old_a[:2], old_b[:2]
-            n_slices = len(old_a)
-            if len(new_a) != n_slices or len(new_b) != n_slices:
-                raise ValueError(
-                    f"{module_name} has {n_slices} LoRA slices, got "
-                    f"{len(new_a)} A and {len(new_b)} B tensors"
-                )
-            copies = []
-            for new, old, kind in (
-                (new_a, old_a, "A"),
-                (new_b, old_b, "B"),
-            ):
-                for i, (n, o) in enumerate(zip(new, old)):
-                    if n is None:
-                        if not update_cpu_cache:
-                            raise ValueError(
-                                f"{module_name}: update_cpu_cache=False "
-                                "needs every slice"
-                            )
+            targets = target_cache.get(module_name)
+            if targets is None:
+                if self._on_another_pp_rank(module_name):
+                    continue
+                module = self._lookup_module(module_name)
+                cached = self._get_lora_layer_weights(lora_model, module_name)
+                if cached is None:
+                    raise ValueError(
+                        f"LoRA {adapter_id} has no weights for {module_name}"
+                    )
+                targets = self._adapter_update_targets(module, index, cached)
+                target_cache[module_name] = targets
+            for kind, factors, regions in zip("AB", (lora_a, lora_b), targets):
+                new = _as_slices(factors, len(regions))
+                if len(new) != len(regions):
+                    raise ValueError(
+                        f"{module_name}: expected {len(regions)} {kind} LoRA slices, "
+                        f"got {len(new)}"
+                    )
+                for i, (source, target) in enumerate(zip(new, regions)):
+                    if source is None:
                         continue
-                    if (
-                        not isinstance(n, torch.Tensor)
-                        or n.layout != torch.strided
-                        or not n.is_floating_point()
-                        or n.device.type == "meta"
-                    ):
+                    if target is None:
                         raise ValueError(
-                            f"{module_name} slice {i} {kind}: expected a real "
-                            "floating-point strided tensor"
+                            f"{module_name} slice {i} {kind}: no loaded factor"
                         )
-                    if (
-                        isinstance(module, FusedMoEWithLoRA)
-                        and o is not None
-                        and n.ndim == 3
-                        and n.shape[0] == module.global_num_experts
-                        and o.shape[0] == module.local_num_experts
-                        and module.use_ep
-                    ):
-                        n = n.narrow(
-                            0,
-                            module.ep_rank * module.local_num_experts,
-                            module.local_num_experts,
-                        )
-                    if o is None or n.shape != o.shape:
+                    if not isinstance(source, torch.Tensor):
                         raise ValueError(
-                            f"{module_name} slice {i} {kind}: expected shape "
-                            f"{None if o is None else tuple(o.shape)}, got "
-                            f"{tuple(n.shape)}"
+                            f"{module_name} slice {i} {kind}: "
+                            "expected a GPU tensor or None"
                         )
-                    copies.append((o, n))
-            plan.append((module, (cached.lora_a, cached.lora_b), copies))
-
-        # Snapshot inputs aliasing any destination before the first write,
-        # including when one module reads another module's slot in this call.
-        destinations = {
-            (t.device, t.untyped_storage().data_ptr())
-            for module, _, copies in plan
-            for t in (
-                ([old for old, _ in copies] if update_cpu_cache else [])
-                + (
-                    [t for views in module.slot_weights(index) for t in views]
-                    if index is not None
-                    else []
-                )
-            )
-        }
-        for i, (module, source, copies) in enumerate(plan):
-            safe_copies = [
-                (
-                    old,
-                    new.clone()
-                    if (new.device, new.untyped_storage().data_ptr()) in destinations
-                    else new,
-                )
-                for old, new in copies
-            ]
-            if not update_cpu_cache:
-                n_slices = len(safe_copies) // 2
-                safe_a, safe_b = (
-                    tuple(new for (_, new) in safe_copies[:n_slices]),
-                    tuple(new for (_, new) in safe_copies[n_slices:]),
-                )
-                # Preserve the non-gated w3 placeholder expected by the layer.
-                if (
-                    isinstance(module, FusedMoEWithLoRA)
-                    and not isinstance(module, FusedMoE3DWithLoRA)
-                    and module._w13_slices == 1
-                ):
-                    safe_a, safe_b = safe_a + (safe_a[0],), safe_b + (safe_b[0],)
-                source = (_unslice(safe_a), _unslice(safe_b))
-            plan[i] = (module, source, safe_copies)
-
-        # Adapters are loaded, and slot buffers written, under inference mode;
-        # their tensors only accept in-place writes inside it.
-        with torch.inference_mode():
-            for module, (source_a, source_b), copies in plan:
-                # Persistence deliberately copies to the cache and may copy
-                # unpinned CPU factors back to the slot (e.g. packed MoE).
-                with gpu_sync_allowed() if update_cpu_cache else nullcontext():
-                    if update_cpu_cache:
-                        for cached_tensor, new_tensor in copies:
-                            cached_tensor.copy_(new_tensor)
-                    if index is not None:
-                        if update_cpu_cache:
-                            module.set_lora(index, source_a, source_b)
-                        else:
-                            module._copy_lora(index, source_a, source_b)
+                    expected: tuple[int, ...] = target.shape
+                    if target.ndim == 4:
+                        expected = (expected[0], expected[1] * expected[2], expected[3])
+                    if source.shape != expected:
+                        raise ValueError(
+                            f"{module_name} slice {i} {kind}: "
+                            f"expected rank-local shape {tuple(expected)}, "
+                            f"got {tuple(source.shape)}"
+                        )
+                    if target.ndim == 4:
+                        source = source.unflatten(1, (2, target.shape[2]))
+                    destinations.append(target)
+                    sources.append(source)
+        return index, destinations, sources
 
     def _on_another_pp_rank(self, module_name: str) -> bool:
         """Whether `module_name` is under a layer this pipeline rank lacks.

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -14,7 +13,9 @@ from vllm.logger import init_logger
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.model_manager import (
     LoRAModelManager,
+    LoRAWeightMapping,
     LRUCacheLoRAModelManager,
+    PreparedLoRAWeightUpdate,
     create_lora_manager,
 )
 from vllm.lora.peft_helper import PEFTHelper
@@ -242,24 +243,19 @@ class WorkerLoRAManager:
     def list_adapters(self) -> set[int]:
         return set(self._adapter_manager.list_adapters())
 
-    def get_adapter_slot(self, adapter_id: int) -> int | None:
-        return self._adapter_manager.get_adapter_slot(adapter_id)
-
-    def get_adapter_slot_weights(
-        self, adapter_id: int, module_names: Iterable[str] | None = None
-    ) -> dict[str, tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]]:
-        return self._adapter_manager.get_adapter_slot_weights(adapter_id, module_names)
+    def prepare_adapter_weight_update(
+        self, adapter_id: int, weights: LoRAWeightMapping
+    ) -> PreparedLoRAWeightUpdate:
+        """Bind fixed GPU source tensors for repeated worker-local updates."""
+        return self._adapter_manager.prepare_adapter_weight_update(adapter_id, weights)
 
     def update_adapter_weights(
         self,
         adapter_id: int,
-        weights: Mapping[str, tuple[Any, Any]],
-        *,
-        update_cpu_cache: bool = True,
+        weights: LoRAWeightMapping | PreparedLoRAWeightUpdate,
     ) -> None:
-        self._adapter_manager.update_adapter_weights(
-            adapter_id, weights, update_cpu_cache=update_cpu_cache
-        )
+        """Update resident factors from a mapping or previously prepared bindings."""
+        self._adapter_manager.update_adapter_weights(adapter_id, weights)
 
 
 class LRUCacheWorkerLoRAManager(WorkerLoRAManager):

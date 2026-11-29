@@ -263,32 +263,95 @@ class LoRARegistrar:  # in an importable module, passed as worker_extension_cls
 
 Requests then reference the adapter as `LoRARequest(name, lora_id, lora_path)` with any non-empty placeholder path: an adapter already registered under that ID is used as is, and the path is only read if the adapter has to be loaded again. Pin it, as above, so it is never evicted, and do not set `load_inplace` on its requests.
 
-### Updating LoRA Weights from Tensors
+### Updating GPU-Resident LoRA Weights
 
-The LoRA manager of each worker can also replace an adapter's weights from tensors, without writing a checkpoint, or expose the GPU slot that holds them. These calls run inside the worker, typically from a worker extension (the `worker_extension_cls` engine argument) that obtains the tensors itself, e.g. generates them from a seed or receives them through a weight-transfer channel; `collective_rpc` then only carries small arguments:
+`update_adapter_weights(lora_id, weights)` updates selected factors of an active,
+pinned adapter inside each worker. Load the adapter through the normal LoRA
+loader and pin it with `llm.llm_engine.pin_lora(lora_id)` first. The update preserves the
+adapter's rank, registered modules, GPU buffer addresses, and activation state.
+
+This API is intended for repeated updates in zeroth-order optimization (ZO) and
+evolution strategies (ES). Each probe can supply new GPU-resident factors
+without saving a checkpoint, transferring weights to the CPU, clearing a slot,
+or calling a copy kernel for every factor. The manager validates the entire
+mapping, resolves the existing slot regions, then copies all selected tensors
+in one batched GPU operation. Factors omitted from the mapping are not written.
+
+A worker extension can generate the factors or receive them through an existing
+weight-transfer channel. `collective_rpc` then carries only the arguments that
+the producer needs:
 
 ```python
 import torch
 
 
-class LoRAWriter:  # in an importable module, passed as worker_extension_cls
-    def set_down_proj(self, lora_id: int, layer: int, seed: int) -> None:
-        g = torch.Generator().manual_seed(seed)
-        lora_a = torch.randn(8, 3072, generator=g)  # (rank, in_features)
-        lora_b = torch.zeros(1024, 8)  # (out_features, rank), scaling folded in
+class LoRAWriter:  # importable module selected by worker_extension_cls
+    def replace_b(
+        self, lora_id: int, module_name: str, local_shape: tuple[int, int], seed: int
+    ) -> None:
+        generator = torch.Generator(device=self.device).manual_seed(seed)
+        lora_b = torch.randn(local_shape, device=self.device, generator=generator)
+        # The producer supplies the final, scaled B values for this worker.
         self.model_runner.lora_manager.update_adapter_weights(
-            lora_id, {f"model.layers.{layer}.mlp.down_proj": (lora_a, lora_b)}
+            lora_id, {module_name: (None, lora_b)}
         )
-
-
-llm = LLM(model, enable_lora=True, worker_extension_cls="my_module.LoRAWriter")
-llm.collective_rpc("set_down_proj", args=(lora_id, 0, 1234))
 ```
 
-- `update_adapter_weights(lora_id, weights)` takes a mapping from module name to `(lora_a, lora_b)`, with one entry per slice for packed modules such as `qkv_proj` (`None` keeps a slice). Modules held by another pipeline-parallel rank are skipped, so every worker can receive the same mapping. The cached copy of the adapter is updated too, so the weights survive GPU-slot eviction for as long as the adapter stays registered; an adapter removed from the CPU cache is reloaded from its `lora_path`. Passing `update_cpu_cache=False` writes only the GPU slot and requires an active, pinned adapter (`pin_lora`). It overwrites the effective factor regions at the loaded rank without resetting the slot or copying to the CPU cache. Every slice must be supplied; adapters with missing packed slices use the cache-persistent path.
-- `get_adapter_slot(lora_id)` returns the slot index, and `get_adapter_slot_weights(lora_id)` returns per-module views of the slot's A and B buffers (local to the rank, padded to `max_lora_rank`) for reading or in-place updates under `torch.inference_mode()`. These are views, not checkpoint-format weights: on TP workers, do not pass them as full unsharded inputs to `update_adapter_weights`.
+For ZO probes that reuse the same source tensors, call
+`prepare_adapter_weight_update(lora_id, weights)` once, outside CUDA graph
+capture. Preparation validates the complete mapping and binds its source and
+destination views, uploads the copy descriptors, and compiles the kernel when
+needed, without writing the adapter slot. Pass the returned object to
+`update_adapter_weights` after producing each probe's factors:
 
-Both APIs support dense and MoE LoRA layers. MoE updates use stacked A `(experts, rank, in_features)` and B `(experts, out_features, rank)` factors, with scaling folded into B:
+```python
+# Inside the worker, with an active, pinned adapter and GPU-resident lora_b.
+manager = self.model_runner.lora_manager
+prepared = manager.prepare_adapter_weight_update(
+    lora_id, {module_name: (None, lora_b)}
+)
+for _ in range(num_probes):
+    lora_b.normal_(generator=generator).mul_(epsilon)
+    manager.update_adapter_weights(lora_id, prepared)
+    # Score this probe before producing the next factors.
+```
+
+Reuse updates the values of the original source tensors in place. Their
+storage, shape, stride, and dtype must stay fixed: do not resize them, call
+`set_`, or replace them with new tensors. The prepared update is valid only for
+the same manager, adapter, and slot generation while the adapter remains active
+and pinned. Prepare again after deactivation, removal, or reloading.
+
+This keeps mapping validation, slot-region lookup, and copy-descriptor
+construction out of each ZO probe update; each update reuses the prepared plan
+for one batched GPU copy. The mapping form remains available when the producer
+supplies new source tensors on each call.
+
+The `weights` mapping uses runtime module names, such as
+`model.layers.0.mlp.down_proj` or a packed `qkv_proj`, with `(lora_a, lora_b)`
+values:
+
+- Supply tensors on the same GPU as the adapter slot. FP16, BF16, and FP32
+  sources may be strided; the copy converts to the slot's dtype.
+- Supply **this worker's TP/EP layout**, at the loaded rank, excluding unused
+  rank, vocabulary, and expert-intermediate padding. The producer owns TP/EP
+  partitioning; the update does not shard, concatenate, or pad source tensors.
+- Fold LoRA scaling into B before calling. For a scaled embedding, B must also
+  include the base embedding's `embed_scale`. A keeps the usual `(rank, vocab)`
+  orientation; the manager locates its transposed storage.
+- A or B may independently be `None` to leave that side unchanged. Packed
+  modules take a sequence with one entry per physical factor; `None` entries
+  leave individual slices unchanged. An adapter's previously absent slices
+  remain absent and cannot be added through an update.
+- Source tensors must not overlap destination storage. The API rejects aliasing
+  before writing and does not allocate cloned sources. It also rejects invalid
+  shapes, devices, or unsupported dtypes before writing any factor.
+
+Modules under a missing pipeline-parallel layer are skipped, so all workers
+may receive the same module-name mapping. Each participating worker must prepare
+its own local tensors. MoE factors retain their local expert axis (size one for
+shared factors): A is `(experts, local_rank, local_input)` and B is
+`(experts, local_output, rank)`.
 
 | MoE layer | Slice order |
 | --- | --- |
@@ -296,32 +359,21 @@ Both APIs support dense and MoE LoRA layers. MoE updates use stacked A `(experts
 | Non-gated | `w1`, `w2` |
 | 3D fused format | `w13`, `w2` |
 
-`update_adapter_weights` preserves the loaded rank and expects full TP dimensions. For EP, it accepts global-expert tensors and selects this worker's contiguous expert range, or accepts already local-expert tensors. Shared factors keep an expert axis of size one. Slot views expose the actual local buffers, including TP sharding and rank padding. Metadata errors are rejected before any writes; sources aliasing any destination in the update are cloned before the first write. GPU-only updates reuse the loading path's TP/EP and packed slicing, preserving the existing MoE activation mask.
+For fused `w13`, preserve the model's gate/up order, including interleaving when
+used. A non-interleaved `w13` B contains the local gate rows followed by the
+local up rows, with no padding gap between them; the manager maps them into the
+existing padded slot using a strided view.
 
-### Frequent GPU-Resident Updates (ZO / ES)
+Updates affect only the active GPU slot. Loader-cache tensors remain unchanged;
+removing or deactivating the adapter and loading it again restores its registered
+weights. Use the normal loading/replacement API when replacing persistent
+adapter state. Keep the adapter pinned throughout online updates.
 
-Zeroth-order optimization and evolution strategies can write new perturbations before every probe forward. Repeated checkpoint loading, CPU-cache updates, and clearing a slot before replacing all of its factors add work to every probe. Pin an active adapter and use `update_adapter_weights(..., update_cpu_cache=False)` to validate and copy prepared factors directly into its existing buffers. The first activation has already cleared unused storage, and the fixed shapes make another reset unnecessary. For directions generated in place, obtain the slot views once and write their effective factor regions directly. This avoids checkpoint I/O, device-to-host copies, intermediate adapter allocation, repeated slot lookup, and reset-then-copy work. The buffers and their addresses stay the same, including when CUDA graphs read them.
-
-For example, the following worker-extension methods prepare a rank-local write plan and overwrite B directly. The adapter must already be loaded and active; its A buffers must contain the intended factors.
-
-```python
-class ProbeWriter:
-    def prepare_probe(self, lora_id: int, module_names: list[str]) -> None:
-        manager = self.model_runner.lora_manager
-        manager.pin_adapter(lora_id)
-        weights = manager.get_adapter_slot_weights(lora_id, module_names)
-        self.probe_b = [b for _, bs in weights.values() for b in bs]
-
-    def zero_probe_b(self) -> None:
-        with torch.inference_mode():
-            torch._foreach_zero_(self.probe_b)
-```
-
-Direct writes affect only the GPU copy. Keep the adapter pinned while retaining views; removal, or eviction after unpinning, allows another adapter to reuse the slot. Overwrite the whole effective factor region, and keep unused rank, vocab, and TP padding zero. Direct-view callers own this invariant: GPU-only updates preserve padding and do not repair nonzero padding written through a view. For scaled embeddings, the B view includes the embedding scale; replacement inputs use the unscaled B expected by `set_lora`. Direct writes also leave MoE activation unchanged, so write only layers already enabled for the adapter. The adapter's CPU copy stays unchanged; use `update_adapter_weights` when weights must survive eviction. Cache persistence can synchronize CPU/GPU transfers. Both `update_cpu_cache=False` and retained-view writes avoid resetting the slot; retained views also avoid repeated validation and lookup. Use GPU-resident inputs to avoid host transfers on these paths.
-
-Perform writes between forwards on the worker stream. A worker extension must join any separate producer stream before writing and must not modify buffers while a forward is using them. These methods do not quiesce in-flight requests or implement a concurrent weight-transfer protocol.
-
-Prefix-cache entries computed with an adapter's previous weights are not invalidated by these calls. Call `llm.reset_prefix_cache()` after an update if requests for that adapter may share cached prefixes.
+Call between forwards on the worker stream. Join a separate producer stream
+before updating, and prevent concurrent forwards from reading the slot while
+it is being written. This API does not quiesce in-flight requests. Prefix-cache
+entries computed with previous weights must be invalidated separately, for
+example with `llm.reset_prefix_cache()` before the next affected request.
 
 ## New format for `--lora-modules`
 

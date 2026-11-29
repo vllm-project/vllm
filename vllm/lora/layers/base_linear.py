@@ -167,7 +167,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             tuple(lora_b[index, 0] for lora_b in self.lora_b_stacked),
         )
 
-    def _copy_lora(
+    def set_lora(
         self,
         index: int,
         lora_a: torch.Tensor | list[torch.Tensor],
@@ -183,6 +183,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             len(self.lora_a_stacked) == len(self.lora_b_stacked) == self.n_slices == 1
         )
 
+        self.reset_lora(index)
         if self.tp_size > 1:
             lora_a = self.slice_lora_a(lora_a)
             lora_b = self.slice_lora_b(lora_b)
