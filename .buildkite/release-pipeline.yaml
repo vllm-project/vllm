@@ -776,10 +776,7 @@ steps:
 
   - label: "Publish release Rust frontend to Docker Hub"
     key: publish-release-rust-frontend
-    depends_on:
-      - block-publish-release-images
-      - build-release-image-x86
-      - build-release-image-arm64
+    depends_on: block-publish-release-images
     agents: {queue: small_cpu_queue_release}
     concurrency: 1
     concurrency_group: rust-frontend-release-publish

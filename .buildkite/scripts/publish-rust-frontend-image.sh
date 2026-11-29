@@ -7,20 +7,30 @@ manifest_digest() {
     docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}' | jq -er .
 }
 
+case "${1:-}" in
+    nightly)
+        tag="nightly-$BUILDKITE_COMMIT"
+        moving=nightly
+        aliases=(-t "$hub:nightly" -t "vllm/vllm:nightly-rust-frontend")
+        ;;
+    release)
+        version=$(buildkite-agent meta-data get release-version)
+        tag="v${version#v}"
+        moving=latest
+        aliases=(-t "vllm/vllm:$tag-rust-frontend")
+        if [[ $tag =~ ^v[0-9]+(\.[0-9]+){2,}(\.post[0-9]+)?$ ]]; then
+            aliases+=(-t "$hub:latest" -t "vllm/vllm:latest-rust-frontend")
+        fi
+        ;;
+    *) echo "Usage: $0 {nightly|release}" >&2; exit 2 ;;
+esac
+
 sources=()
 for arch in x86_64 aarch64; do
     image_digest=$(buildkite-agent meta-data get "rust-frontend-$arch")
     [[ $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid staged digest for $arch" >&2; exit 1; }
     sources+=("$staging@$image_digest")
 done
-case "${1:-}" in
-    nightly) tag="nightly-$BUILDKITE_COMMIT"; moving=nightly ;;
-    release)
-        version=$(buildkite-agent meta-data get release-version)
-        tag="v${version#v}"
-        moving=latest ;;
-    *) echo "Usage: $0 {nightly|release}" >&2; exit 2 ;;
-esac
 
 aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "${staging%/*}"
 index="$staging:$BUILDKITE_BUILD_ID-$moving-rust-frontend"
@@ -45,9 +55,4 @@ else
     exit 1
 fi
 test "$(manifest_digest "$hub:$tag")" = "$index_digest"
-if [[ $moving == latest ]]; then
-    docker buildx imagetools create -t "vllm/vllm:$tag-rust-frontend" "$hub@$index_digest"
-    # Release candidates get a versioned tag only.
-    [[ $tag =~ ^v[0-9]+(\.[0-9]+){2,}(\.post[0-9]+)?$ ]] || exit 0
-fi
-docker buildx imagetools create -t "$hub:$moving" -t "vllm/vllm:$moving-rust-frontend" "$hub@$index_digest"
+docker buildx imagetools create "${aliases[@]}" "$hub@$index_digest"
