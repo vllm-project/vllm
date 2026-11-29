@@ -35,16 +35,14 @@ from . import ptx, umma
 from .layout import (
     HIDDEN,
     INTER,
-    LOCAL_EXPERTS,
-    NUM_RANKS,
     RECV_M_SET,
     SF_BYTES,
     SLOTS,
     TILE_M,
     X_BYTES,
+    EpGeometry,
     LocalLayout,
     SymmLayout,
-    max_num_tiles,
 )
 
 ROWS = 128
@@ -107,27 +105,27 @@ def _align(x: int, a: int) -> int:
     return (x + a - 1) // a * a
 
 
-def max_vexperts(max_recv: int, nb: int, own_hint: int = 0) -> int:
+def max_vexperts(geo: EpGeometry, max_recv: int, nb: int, own_hint: int = 0) -> int:
     """Virtual experts of up to `max_recv` received rows, or with `own_hint`
     of the own tables of up to that many tokens per source."""
     if own_hint:
-        return LOCAL_EXPERTS + (NUM_RANKS * own_hint * SLOTS + nb - 1) // nb
-    return max_num_tiles(max_recv) + (max_recv * SLOTS + nb - 1) // nb
+        return geo.local_experts + (geo.num_ranks * own_hint * SLOTS + nb - 1) // nb
+    return geo.max_num_tiles(max_recv) + (max_recv * SLOTS + nb - 1) // nb
 
 
-def job_flag_words(max_recv: int, own_hint: int) -> int:
+def job_flag_words(geo: EpGeometry, max_recv: int, own_hint: int) -> int:
     """Job flags of the TcGemms of up to `max_recv` received rows and of own
     tables of up to `own_hint` tokens per source."""
     return JOB_FLAGS * max(
-        max_vexperts(max_recv, NB), max_vexperts(max_recv, NB, own_hint)
+        max_vexperts(geo, max_recv, NB), max_vexperts(geo, max_recv, NB, own_hint)
     )
 
 
-def max_tokens() -> int:
+def max_tokens(geo: EpGeometry) -> int:
     """The most tokens per rank whose received rows' list positions fit
     `POS_LIMIT` (DispatchSort's tables)."""
     t = 0
-    while max_num_tiles(NUM_RANKS * (t + 1)) * TILE_M < POS_LIMIT:
+    while geo.max_num_tiles(geo.num_ranks * (t + 1)) * TILE_M < POS_LIMIT:
         t += 1
     return t
 
@@ -139,20 +137,21 @@ class _Layout:
     has as many stages (`nstages`) as fit in smem and their scales in
     TMEM."""
 
-    def __init__(self, max_recv: int, nb: int, own_hint: int):
+    def __init__(self, geo: EpGeometry, max_recv: int, nb: int, own_hint: int):
         assert nb % 8 == 0 and nb <= 32
-        self.max_tiles = max_num_tiles(max_recv)
+        self.local_experts = geo.local_experts
+        self.max_tiles = geo.max_num_tiles(max_recv)
         self.tpt = (self.max_tiles + THREADS - 1) // THREADS
         self.pairs = 0
         if own_hint:
-            self.rows = NUM_RANKS * own_hint
+            self.rows = geo.num_ranks * own_hint
             self.pairs = self.rows * SLOTS
             self.mw = (self.rows + 31) // 32
             self.npt = (self.pairs + THREADS - 1) // THREADS
-            assert self.pairs < POS_LIMIT and LOCAL_EXPERTS <= THREADS
+            assert self.pairs < POS_LIMIT and geo.local_experts <= THREADS
         else:
-            assert self.max_tiles * TILE_M < POS_LIMIT and LOCAL_EXPERTS <= 512
-        self.nvmax = max_vexperts(max_recv, nb, own_hint)
+            assert self.max_tiles * TILE_M < POS_LIMIT and geo.local_experts <= 512
+        self.nvmax = max_vexperts(geo, max_recv, nb, own_hint)
         self.sfb_off = B_OFF + nb * SLICE
         # scale atoms of the B operand 16 * nb B apart: their rows nb.. (not
         # read by the UMMA) alias the next K chunk's
@@ -180,7 +179,7 @@ class _Layout:
         # tables are built
         self.mask = 0
         if own_hint:
-            assert LOCAL_EXPERTS * self.mw * 4 <= n * self.stage
+            assert geo.local_experts * self.mw * 4 <= n * self.stage
 
     def _place(self, nstages: int) -> int:
         """The offsets past a ring of `nstages` stages; returns the smem
@@ -188,13 +187,13 @@ class _Layout:
         self.gbuf = nstages * self.stage
         self.alpha = self.gbuf + 2 * self.gsz
         # per virtual expert: expert | first list position << 9 | tokens << 25
-        self.vinfo = self.alpha + 2 * LOCAL_EXPERTS * 4
+        self.vinfo = self.alpha + 2 * self.local_experts * 4
         self.wsum = self.vinfo + self.nvmax * 4
         # own tables: list position of each expert's first pair, then the
         # pairs (row * SLOTS + slot, rows enumerated as source * own_hint +
         # token) by expert, then row
         self.pbase = self.wsum + WARPS * 4
-        self.list = self.pbase + (LOCAL_EXPERTS * 4 if self.own_hint else 0)
+        self.list = self.pbase + (self.local_experts * 4 if self.own_hint else 0)
         self.queue = _align(self.list + self.pairs * 2, 16)
         self.bar = _align(self.queue + QUEUE * 4, 8)
         self.nbar = 2 * nstages + 2 * NACC
@@ -325,6 +324,7 @@ class TcGemm:
         self,
         num_ctas: int,
         cap: int,
+        geo: EpGeometry,
         max_recv: int,
         own_hint: int = 0,
         early: bool = False,
@@ -338,14 +338,15 @@ class TcGemm:
         evict-first."""
         self.G = num_ctas
         self.cap = cap
+        self.geo = geo
         self.nb = NB
         self.own_hint = own_hint
         self.early = early
         assert own_hint or not early
         self.evict_first = evict_first
-        self.sl = SymmLayout(cap)
-        self.ll = LocalLayout(cap)
-        self.L = _Layout(max_recv, NB, own_hint)
+        self.sl = SymmLayout(cap, geo)
+        self.ll = LocalLayout(cap, geo)
+        self.L = _Layout(geo, max_recv, NB, own_hint)
         assert self.L.max_tiles <= self.ll.max_tiles and own_hint <= cap
         self.text = _stage_ptx(NB, self.L.sfb_off, self.L.sfb_pitch)
 
@@ -485,11 +486,13 @@ class TcGemm:
             cute.arch.alloc_tmem(umma.TMEM_COLS, misc.iterator + _M_TMEM)
             cute.arch.relinquish_tmem_alloc_permit()
         alphas = []
-        for k in cutlass.range_constexpr((2 * LOCAL_EXPERTS + THREADS - 1) // THREADS):
-            i = cutlass.min(tidx + THREADS * k, 2 * LOCAL_EXPERTS - 1)
+        for k in cutlass.range_constexpr(
+            (2 * self.geo.local_experts + THREADS - 1) // THREADS
+        ):
+            i = cutlass.min(tidx + THREADS * k, 2 * self.geo.local_experts - 1)
             src = alpha1 + Int64(i) * 4
-            if i >= LOCAL_EXPERTS:
-                src = alpha2 + Int64(i - LOCAL_EXPERTS) * 4
+            if i >= self.geo.local_experts:
+                src = alpha2 + Int64(i - self.geo.local_experts) * 4
             alphas.append(_ldg(src, Float32))
         # the previous call's TcGemm set them; claim before the exchange lands
         if tidx == 0:
@@ -502,9 +505,9 @@ class TcGemm:
         if cutlass.const_expr(self.own_hint):
             # the previous Combine set the epoch; read before the exchange lands
             par = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") & 1
-            mask = _smem(base + L.mask, LOCAL_EXPERTS * L.mw)
+            mask = _smem(base + L.mask, self.geo.local_experts * L.mw)
             i = tidx
-            while i < LOCAL_EXPERTS * L.mw:
+            while i < self.geo.local_experts * L.mw:
                 mask[i] = Int32(0)
                 i += THREADS
         _fence_before()
@@ -515,10 +518,10 @@ class TcGemm:
         else:
             cute.arch.griddepcontrol_wait()
 
-        alpha = _smem(base + L.alpha, 2 * LOCAL_EXPERTS, Float32)
+        alpha = _smem(base + L.alpha, 2 * self.geo.local_experts, Float32)
         for k in cutlass.range_constexpr(len(alphas)):
             i = tidx + THREADS * k
-            if i < 2 * LOCAL_EXPERTS:
+            if i < 2 * self.geo.local_experts:
                 alpha[i] = alphas[k]
         if cutlass.const_expr(self.own_hint):
             self._tables_own(local, par, rank, base)
@@ -547,10 +550,10 @@ class TcGemm:
 
     @cute.jit
     def _wait_exchange(self, local, lws):
-        """Threads 0..NUM_RANKS-1 wait for one source's rows and routing each
+        """Thread q < num_ranks waits for source q's rows and routing
         (as DispatchSort does), then the CTA syncs."""
         tidx, _, _ = cute.arch.thread_idx()
-        if tidx < NUM_RANKS:
+        if tidx < self.geo.num_ranks:
             target = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") + 1
             cnt = _gptr(local + self.sl.disp_cnt + tidx * 4)
             while cute.arch.load(cnt, Int32, sem="relaxed", scope="sys") - target < 0:
@@ -633,14 +636,17 @@ class TcGemm:
         warp = tidx // 32
         lane = tidx % 32
         misc = self._misc(base)
-        mask = _smem(base + L.mask, LOCAL_EXPERTS * mw)
+        mask = _smem(base + L.mask, self.geo.local_experts * mw)
         wsum = _smem(base + L.wsum, WARPS)
         vinfo = _smem(base + L.vinfo, L.nvmax)
-        pbase = _smem(base + L.pbase, LOCAL_EXPERTS)
+        pbase = _smem(base + L.pbase, self.geo.local_experts)
         plist = _smem(base + L.list, L.pairs, Uint16, 2)
-        lo_e = rank * LOCAL_EXPERTS
+        lo_e = rank * self.geo.local_experts
         rm = local + sl.recv_m + par * RECV_M_SET
-        ms = [_ldg(rm + q * 4, sem="relaxed", scope="sys") for q in range(NUM_RANKS)]
+        ms = [
+            _ldg(rm + q * 4, sem="relaxed", scope="sys")
+            for q in range(self.geo.num_ranks)
+        ]
         lids = local + sl.ids + Int64(par) * sl.ids_set
         ids = []
         for k in cutlass.range_constexpr(L.npt):
@@ -656,7 +662,7 @@ class TcGemm:
             q = r // hm
             le = ids[k] - lo_e
             ok = Int32(p < L.pairs) * Int32(r - q * hm < _pick(ms, q))
-            ok = ok * Int32(le >= 0) * Int32(le < LOCAL_EXPERTS)
+            ok = ok * Int32(le >= 0) * Int32(le < self.geo.local_experts)
             le = le * ok - (1 - ok)
             les.append(le)
             if ok != 0:
@@ -670,7 +676,7 @@ class TcGemm:
                 )
         cute.arch.barrier()
         c = Int32(0)
-        if tidx < LOCAL_EXPERTS:
+        if tidx < self.geo.local_experts:
             for w in cutlass.range_constexpr(mw):
                 c = c + cute.arch.popc(mask[tidx * mw + w])
         nv = (c + nb - 1) // nb
@@ -693,7 +699,7 @@ class TcGemm:
         ex = x - own + pre
         pb = ex >> 16
         vb = ex & 0xFFFF
-        if tidx < LOCAL_EXPERTS:
+        if tidx < self.geo.local_experts:
             pbase[tidx] = pb
             j = Int32(0)
             while j < nv:
@@ -1012,7 +1018,7 @@ class TcGemm:
         warp = tidx // 32
         lane = tidx % 32
         misc = self._misc(base)
-        alpha = _smem(base + L.alpha, 2 * LOCAL_EXPERTS, Float32)
+        alpha = _smem(base + L.alpha, 2 * self.geo.local_experts, Float32)
         gs2 = _ldg(gs2_ptr, Float32)
         tag = misc[_M_TAG]
         tl = misc[_M_TMEM] + ((warp * 32) << 16) + L.acc_col
@@ -1063,7 +1069,7 @@ class TcGemm:
             else:
                 g = c - nu * FC1_JOBS
                 e, start, cnt = self._info(base, g // FC2_JOBS)
-                al = alpha[LOCAL_EXPERTS + e]
+                al = alpha[self.geo.local_experts + e]
                 n, p = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
                 twl = _ldg(local + self.sl.w + Int64(p) * 4, Float32)
                 cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)

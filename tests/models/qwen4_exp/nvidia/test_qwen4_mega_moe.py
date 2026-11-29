@@ -4,13 +4,14 @@
 
 The single-process tests pin the backend's wiring: it is an explicitly
 requested, self-dispatching NVFP4 backend that refuses deployments outside the
-Qwen3.8-Flash-Next routed-expert geometry on four EP ranks.
+Qwen3.8-Flash-Next routed-expert geometry on 2, 4 or 8 EP ranks.
 
-The 4-GPU test builds two ModelOpt NVFP4 MoE layers on DEP4, loads random
-experts through the layer's weight loader and the NVFP4 oracle, and compares
+The 4-GPU tests build two ModelOpt NVFP4 MoE layers on DEP4, load random
+experts through the layer's weight loader and the NVFP4 oracle, and compare
 their outputs with the single-GPU FlashInfer CuTeDSL MoE (the
 `FLASHINFER_CUTEDSL` backend's kernel) over the same kernel-format weights of
-all 512 experts, gathered from the ranks.
+all 512 experts, gathered from the ranks. Their bodies take the EP size from
+the process group.
 """
 
 import pytest
@@ -75,11 +76,10 @@ from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.workspace import init_workspace_manager
 
 HIDDEN, INTER, NUM_EXPERTS, TOP_K, EP_SIZE = 2560, 640, 512, 10, 4
-LOCAL_EXPERTS = NUM_EXPERTS // EP_SIZE
 CAPACITY = 512
-# Tokens per rank of two steps: the first runs the large-batch tactics, the
-# second the small-batch ones. Ranks differ, as DP ranks do.
-STEPS = ((300, 1, 37, 128), (1, 3, 2, 1))
+# Tokens per rank of two steps (ranks 0-7): the first runs the large-batch
+# tactics, the second the small-batch ones. Ranks differ, as DP ranks do.
+STEPS = ((300, 1, 37, 128, 5, 64, 1, 200), (1, 3, 2, 1, 1, 2, 4, 2))
 # The megakernel and the reference share weights and activation quantization;
 # they differ in accumulation order and bf16 rounding of partial sums (~5e-3).
 MAX_REL_L2 = 1e-2
@@ -173,7 +173,7 @@ def test_explicit_backend_refuses_a_swiglu_clamp():
         ({"intermediate_size": 512}, "intermediate size 512 (needs 640)"),
         ({"num_experts": 256}, "256 experts (needs 512)"),
         ({"experts_per_token": 8}, "top-8 routing (needs top-10)"),
-        ({"ep_size": 8}, "expert parallel size 8 (needs 4)"),
+        ({"ep_size": 3}, "expert parallel size 3 (needs 2, 4 or 8)"),
         (
             {"all2all_backend": "allgather_reducescatter"},
             "all2all backend allgather_reducescatter",
@@ -234,6 +234,7 @@ def _load_random_experts(layer: MoERunner, seed: int) -> None:
     experts = layer.routed_experts
     device = experts.w13_weight.device
     ep_rank = experts.moe_config.moe_parallel_config.ep_rank
+    local_experts = experts.moe_config.num_local_experts
     # The scales differ per expert, so the ranks agree on the activation
     # quantization only if each one reduces over the scales of all experts.
     ramp = 2.0 - torch.arange(NUM_EXPERTS, device=device) / NUM_EXPERTS
@@ -248,7 +249,7 @@ def _load_random_experts(layer: MoERunner, seed: int) -> None:
         for shard in ("w1", "w3"):
             load("w13_input_scale", a13_scales[expert], shard)
         load("w2_input_scale", a2_scales[expert], "w2")
-        if expert // LOCAL_EXPERTS != ep_rank:
+        if expert // local_experts != ep_rank:
             continue
 
         generator = torch.Generator(device=device).manual_seed(seed + expert)
@@ -291,9 +292,10 @@ def _make_layer(index: int, device: torch.device) -> MoERunner:
 
 def _gather_experts(tensor: torch.Tensor) -> torch.Tensor:
     raw = tensor.view(torch.uint8) if tensor.element_size() == 1 else tensor
-    gathered = raw.new_empty((EP_SIZE * raw.shape[0], *raw.shape[1:]))
+    ep_group = get_ep_group()
+    gathered = raw.new_empty((ep_group.world_size * raw.shape[0], *raw.shape[1:]))
     torch.distributed.all_gather_into_tensor(
-        gathered, raw.contiguous(), group=get_ep_group().device_group
+        gathered, raw.contiguous(), group=ep_group.device_group
     )
     return gathered.view(tensor.dtype)
 
@@ -359,7 +361,7 @@ def _route(hidden_states, router_logits):
     return topk_ids, topk_weights
 
 
-def _dep4_layers_match_reference(env: dict[str, str], world_size: int, port: int):
+def _layers_match_reference(env: dict[str, str], world_size: int, port: int):
     set_env_vars_and_device({**env, "MASTER_PORT": str(port)})
     vllm_config = VllmConfig()
     vllm_config.parallel_config.data_parallel_size = world_size
@@ -374,7 +376,7 @@ def _dep4_layers_match_reference(env: dict[str, str], world_size: int, port: int
         )
         rank = torch.distributed.get_rank()
         vllm_config.parallel_config.data_parallel_rank = rank
-        device = torch.device(f"cuda:{rank}")
+        device = torch.device("cuda", torch.accelerator.current_device_index())
         init_workspace_manager(device)
         layers = [_make_layer(index, device) for index in range(2)]
         references = [_make_reference(layer) for layer in layers]
@@ -390,7 +392,7 @@ def _dep4_layers_match_reference(env: dict[str, str], world_size: int, port: int
 
         generator = torch.Generator(device=device).manual_seed(rank)
         inputs = []
-        for step in STEPS:
+        for step in (step[:world_size] for step in STEPS):
             hidden_states = 0.5 * torch.randn(
                 step[rank], HIDDEN, generator=generator, device=device
             )
@@ -443,9 +445,10 @@ def _dep4_layers_match_reference(env: dict[str, str], world_size: int, port: int
             weight[0].copy_(weight[1])
             weight[1].copy_(first)
         torch.distributed.barrier()
+        local_experts = NUM_EXPERTS // world_size
         physical_to_logical = torch.arange(NUM_EXPERTS, device=device)
-        physical_to_logical[0::LOCAL_EXPERTS] += 1
-        physical_to_logical[1::LOCAL_EXPERTS] -= 1
+        physical_to_logical[0::local_experts] += 1
+        physical_to_logical[1::local_experts] -= 1
         step, hidden_states, router_logits = inputs[0]
         with set_forward_context(
             None,
@@ -459,7 +462,7 @@ def _dep4_layers_match_reference(env: dict[str, str], world_size: int, port: int
         assert rel_l2 < MAX_REL_L2, f"rank {rank}, after EPLB swap: rel-L2 {rel_l2}"
 
 
-def _dep4_streaming_dispatch_matches_reference(
+def _streaming_dispatch_matches_reference(
     env: dict[str, str], world_size: int, port: int
 ):
     streaming = {
@@ -467,7 +470,7 @@ def _dep4_streaming_dispatch_matches_reference(
         "Q4MOE_SMALL_DISPATCH": "0",
         "Q4MOE_TINY_SORT": "0",
     }
-    _dep4_layers_match_reference({**env, **streaming}, world_size, port)
+    _layers_match_reference({**env, **streaming}, world_size, port)
 
 
 @requires_sm100
@@ -477,7 +480,7 @@ def test_dep4_layers_match_flashinfer_cutedsl_reference():
     single-GPU reference."""
     if torch.accelerator.device_count() < EP_SIZE:
         pytest.skip(f"Need at least {EP_SIZE} GPUs")
-    distributed_run(_dep4_layers_match_reference, EP_SIZE, get_open_port())
+    distributed_run(_layers_match_reference, EP_SIZE, get_open_port())
 
 
 @requires_sm100
@@ -487,6 +490,4 @@ def test_dep4_streaming_dispatch_matches_flashinfer_cutedsl_reference():
     a row before it has landed."""
     if torch.accelerator.device_count() < EP_SIZE:
         pytest.skip(f"Need at least {EP_SIZE} GPUs")
-    distributed_run(
-        _dep4_streaming_dispatch_matches_reference, EP_SIZE, get_open_port()
-    )
+    distributed_run(_streaming_dispatch_matches_reference, EP_SIZE, get_open_port())

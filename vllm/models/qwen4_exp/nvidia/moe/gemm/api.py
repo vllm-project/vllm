@@ -21,7 +21,6 @@ import torch
 
 from vllm.logger import init_logger
 
-from ..layout import NUM_RANKS
 from .fc1_kernel import BlockScaledContiguousGatherGroupedGemmKernel
 from .fc2_kernel import Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel
 from .utils import make_ptr
@@ -91,6 +90,7 @@ def fc1(
     mma_tiler_mn: tuple[int, int],
     cluster_shape_mn: tuple[int, int],
     stream_group: int = 0,
+    stream_sources: int = 0,
     stream_wait: tuple[int, int, int] = (0, 0, 0),
     pusher=None,
     push_args: tuple[int, int, int] = (0, 0, 0),
@@ -128,6 +128,8 @@ def fc1(
         cluster_shape_mn: Cluster shape (M, N).
         stream_group: A rows arrive while FC1 runs: a tile of expert `e`
             waits for groups `<= e // stream_group` (0 = rows are ready).
+        stream_sources: Ranks that send A rows with `stream_group` (the EP
+            size).
         stream_wait: `(flags, counters, epoch)` addresses: int32 flags
             `[group][source]`, per-source counters and the epoch word; a
             source is ready once its flag or counter reaches epoch + 1.
@@ -189,6 +191,7 @@ def fc1(
         topk,
         mac,
         stream_group,
+        stream_sources,
         None if pusher is None else pusher.key(),
         evict_first_b,
         prefetch_first_tiles,
@@ -257,7 +260,7 @@ def fc1(
                 cluster_shape_mn=cluster_shape_mn,
                 topk=topk,
                 stream_group=stream_group,
-                stream_sources=NUM_RANKS,
+                stream_sources=stream_sources,
                 pusher=pusher,
                 evict_first_b=evict_first_b,
                 prefetch_first_tiles=prefetch_first_tiles,

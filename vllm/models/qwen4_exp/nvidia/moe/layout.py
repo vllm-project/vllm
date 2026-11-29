@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Geometry and buffer layout of the Qwen4 MoE megakernel workspace."""
 
-import os
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -12,19 +11,13 @@ TOPK = 10
 # Routing slots per token in the exchanged tables.
 SLOTS = TOPK
 NUM_EXPERTS = 512
-# EP size the kernels are built for; FC2 direct-write bases hold 8 sources.
-NUM_RANKS = int(os.environ.get("Q4MOE_NUM_RANKS", "4"))
-assert NUM_RANKS in (2, 4, 8), NUM_RANKS
-LOCAL_EXPERTS = NUM_EXPERTS // NUM_RANKS
-GEMM_EXPERTS = LOCAL_EXPERTS
+# EP sizes the kernels are built for; FC2 direct-write bases hold 8 sources.
+EP_SIZES = (2, 4, 8)
 SF_VEC = 16
 X_BYTES = HIDDEN // 2
 SF_BYTES = HIDDEN // SF_VEC
 ROW_BYTES = HIDDEN * 2
 TILE_M = 128
-# Sort tables are sized for 32 lanes x (SORT_EXPERTS // 32) experts >=
-# GEMM_EXPERTS; DispatchSort needs at least SORT_EXPERTS threads.
-SORT_EXPERTS = (GEMM_EXPERTS + 31) // 32 * 32
 # Token chunks of the chunked combine (push and reduce overlap per chunk).
 MAX_CHUNKS = 16
 # Landing rows per source of the Lamport combine: it runs up to this many
@@ -33,11 +26,8 @@ LAMPORT_ROWS = 512
 # Bytes between the two epoch-parity sets of `recv_m` and `rhist`.
 RECV_M_SET = 64
 RHIST_SET = NUM_EXPERTS * 4
-assert RECV_M_SET >= NUM_RANKS * 4 and RHIST_SET >= NUM_RANKS * LOCAL_EXPERTS * 4
-# Streaming dispatch: local-expert groups with their own arrival flag; push
-# segments are (group, remote destination) pairs.
+# Streaming dispatch: local-expert groups with their own arrival flag.
 MAX_GROUPS = 64
-MAX_SEGS = MAX_GROUPS * (NUM_RANKS - 1)
 # Counters and flags get a line of their own: they take atomics or polls,
 # often from every CTA or rank at once.
 LINE = 128
@@ -60,24 +50,44 @@ def _pack(*regions: tuple[str, int, int]) -> tuple[dict[str, int], int]:
     return offs, end
 
 
-def max_num_tiles(num_tokens: int, tile: int = TILE_M) -> int:
-    pairs = num_tokens * SLOTS
-    if pairs <= GEMM_EXPERTS:
-        return pairs
-    return (pairs + (tile - 1) * GEMM_EXPERTS) // tile
+@dataclass(frozen=True)
+class EpGeometry:
+    """The EP size the kernels are compiled for: every rank owns
+    `local_experts` consecutive experts."""
 
+    num_ranks: int
 
-# SymmLayout's signal block, offsets from `SymmLayout.meta`.
-_META, _META_BYTES = _pack(
-    ("recv_m", 2 * RECV_M_SET, LINE),
-    ("disp_cnt", NUM_RANKS * 4, LINE),
-    ("comb_cnt", NUM_RANKS * 4, LINE),
-    ("rout_flag", NUM_RANKS * 4, LINE),
-    ("chunk_flag", MAX_CHUNKS * NUM_RANKS * 4, LINE),
-    ("grp_flag", MAX_GROUPS * NUM_RANKS * 4, LINE),
-    ("call_m", (NUM_RANKS + 1) * 4, LINE),
-    ("rhist", 2 * RHIST_SET, LINE),
-)
+    def __post_init__(self):
+        if self.num_ranks not in EP_SIZES:
+            raise ValueError(
+                f"qwen4_mega_moe runs on {', '.join(map(str, EP_SIZES))} EP "
+                f"ranks, got {self.num_ranks}"
+            )
+        assert self.num_ranks * 4 <= RECV_M_SET
+        assert self.num_ranks * self.local_experts * 4 <= RHIST_SET
+
+    @property
+    def local_experts(self) -> int:
+        return NUM_EXPERTS // self.num_ranks
+
+    @property
+    def sort_experts(self) -> int:
+        """Sort tables are sized for 32 lanes x (`sort_experts` // 32) experts
+        >= `local_experts`; DispatchSort needs at least `sort_experts`
+        threads."""
+        return (self.local_experts + 31) // 32 * 32
+
+    @property
+    def max_segs(self) -> int:
+        """Streaming dispatch push segments: (group, remote destination)
+        pairs."""
+        return MAX_GROUPS * (self.num_ranks - 1)
+
+    def max_num_tiles(self, num_tokens: int, tile: int = TILE_M) -> int:
+        pairs = num_tokens * SLOTS
+        if pairs <= self.local_experts:
+            return pairs
+        return (pairs + (tile - 1) * self.local_experts) // tile
 
 
 @dataclass(frozen=True)
@@ -97,22 +107,39 @@ class SymmLayout:
     """
 
     cap: int
+    geo: EpGeometry
 
     def __post_init__(self):
-        rows = NUM_RANKS * self.cap
+        rows = self.geo.num_ranks * self.cap
         regions = [
             ("x", self.x, rows * X_BYTES),
             ("sf", self.sf, rows * SF_BYTES),
             ("ids", self.ids, rows * SLOTS * 4),
             ("w", self.w, rows * SLOTS * 4),
             ("comb", self.comb, rows * ROW_BYTES),
-            ("meta", self.meta, _META_BYTES),
-            ("lcomb", self.lcomb, NUM_RANKS * self.lrows * ROW_BYTES),
+            ("meta", self.meta, self._meta["nbytes"]),
+            ("lcomb", self.lcomb, self.geo.num_ranks * self.lrows * ROW_BYTES),
             ("ids set 1", self.ids + self.ids_set, rows * SLOTS * 4),
             ("end", self.nbytes, 0),
         ]
         for (a, off_a, size_a), (b, off_b, _) in zip(regions, regions[1:]):
             assert off_a + size_a <= off_b, (a, off_a, size_a, b, off_b)
+
+    @cached_property
+    def _meta(self) -> dict[str, int]:
+        """The signal block's offsets from `meta`, and its size."""
+        n = self.geo.num_ranks
+        offs, end = _pack(
+            ("recv_m", 2 * RECV_M_SET, LINE),
+            ("disp_cnt", n * 4, LINE),
+            ("comb_cnt", n * 4, LINE),
+            ("rout_flag", n * 4, LINE),
+            ("chunk_flag", MAX_CHUNKS * n * 4, LINE),
+            ("grp_flag", MAX_GROUPS * n * 4, LINE),
+            ("call_m", (n + 1) * 4, LINE),
+            ("rhist", 2 * RHIST_SET, LINE),
+        )
+        return {**offs, "nbytes": end}
 
     @property
     def x(self) -> int:
@@ -120,73 +147,74 @@ class SymmLayout:
 
     @property
     def sf(self) -> int:
-        return self.x + NUM_RANKS * self.cap * X_BYTES
+        return self.x + self.geo.num_ranks * self.cap * X_BYTES
 
     @property
     def ids(self) -> int:
-        return self.sf + NUM_RANKS * self.cap * SF_BYTES
+        return self.sf + self.geo.num_ranks * self.cap * SF_BYTES
 
     @property
     def ids_set(self) -> int:
         # the second set follows the Lamport landing rows
-        return _align(self.lcomb + NUM_RANKS * self.lrows * ROW_BYTES, 4096) - self.ids
+        lcomb_end = self.lcomb + self.geo.num_ranks * self.lrows * ROW_BYTES
+        return _align(lcomb_end, 4096) - self.ids
 
     @property
     def w(self) -> int:
-        return self.ids + NUM_RANKS * self.cap * SLOTS * 4
+        return self.ids + self.geo.num_ranks * self.cap * SLOTS * 4
 
     @property
     def comb(self) -> int:
-        return _align(self.w + NUM_RANKS * self.cap * SLOTS * 4, 4096)
+        return _align(self.w + self.geo.num_ranks * self.cap * SLOTS * 4, 4096)
 
     @property
     def meta(self) -> int:
-        return self.comb + NUM_RANKS * self.cap * ROW_BYTES
+        return self.comb + self.geo.num_ranks * self.cap * ROW_BYTES
 
     @property
     def recv_m(self) -> int:
-        # [2][NUM_RANKS], RECV_M_SET bytes apart
-        return self.meta + _META["recv_m"]
+        # [2][num_ranks], RECV_M_SET bytes apart
+        return self.meta + self._meta["recv_m"]
 
     @property
     def disp_cnt(self) -> int:
-        return self.meta + _META["disp_cnt"]
+        return self.meta + self._meta["disp_cnt"]
 
     @property
     def comb_cnt(self) -> int:
-        return self.meta + _META["comb_cnt"]
+        return self.meta + self._meta["comb_cnt"]
 
     @property
     def rout_flag(self) -> int:
-        # [NUM_RANKS]: epoch + 1 once the source rank's routing rows landed
+        # [num_ranks]: epoch + 1 once the source rank's routing rows landed
         # (streaming dispatch; token rows follow per expert group)
-        return self.meta + _META["rout_flag"]
+        return self.meta + self._meta["rout_flag"]
 
     @property
     def chunk_flag(self) -> int:
-        # [MAX_CHUNKS][NUM_RANKS]: epoch + 1 once the source rank's combine
+        # [MAX_CHUNKS][num_ranks]: epoch + 1 once the source rank's combine
         # rows of a token chunk have landed
-        return self.meta + _META["chunk_flag"]
+        return self.meta + self._meta["chunk_flag"]
 
     @property
     def grp_flag(self) -> int:
-        # [MAX_GROUPS][NUM_RANKS]: epoch + 1 once the source rank's token rows
+        # [MAX_GROUPS][num_ranks]: epoch + 1 once the source rank's token rows
         # whose lowest local expert here is in the group have landed
-        return self.meta + _META["grp_flag"]
+        return self.meta + self._meta["grp_flag"]
 
     @property
     def call_m(self) -> int:
-        # [NUM_RANKS] tokens per source of the running call, then its epoch
+        # [num_ranks] tokens per source of the running call, then its epoch
         # parity: this rank's DispatchSort's copies for its Combine (the
         # Lamport combine advances the epoch at its start); Combine's first
         # loads are slower from the private workspace
-        return self.meta + _META["call_m"]
+        return self.meta + self._meta["call_m"]
 
     @property
     def rhist(self) -> int:
-        # [2][NUM_RANKS][LOCAL_EXPERTS]: the source rank's pairs per local
+        # [2][num_ranks][local_experts]: the source rank's pairs per local
         # expert here (sent by DispatchSort's counting warp)
-        return self.meta + _META["rhist"]
+        return self.meta + self._meta["rhist"]
 
     @property
     def lrows(self) -> int:
@@ -196,11 +224,11 @@ class SymmLayout:
     def lcomb(self) -> int:
         # [expert_rank][lrows] Lamport combine landing rows, each 16 B armed
         # with -1 words until the expert rank's partial lands
-        return _align(self.meta + _META_BYTES, 4096)
+        return _align(self.meta + self._meta["nbytes"], 4096)
 
     @property
     def nbytes(self) -> int:
-        return self.ids + self.ids_set + NUM_RANKS * self.cap * SLOTS * 4
+        return self.ids + self.ids_set + self.geo.num_ranks * self.cap * SLOTS * 4
 
 
 @dataclass(frozen=True)
@@ -208,11 +236,12 @@ class LocalLayout:
     """Byte offsets inside one rank's private int32 workspace."""
 
     cap: int
+    geo: EpGeometry
 
     @property
     def max_tiles(self) -> int:
         # even: FC1's tile pairs write a row-less tile past an odd last one
-        return _align(max_num_tiles(NUM_RANKS * self.cap), 2)
+        return _align(self.geo.max_num_tiles(self.geo.num_ranks * self.cap), 2)
 
     @property
     def max_perm(self) -> int:
@@ -221,6 +250,7 @@ class LocalLayout:
     @cached_property
     def _off(self) -> dict[str, int]:
         cap = self.cap
+        n, max_segs = self.geo.num_ranks, self.geo.max_segs
         offs, end = _pack(
             ("epoch", 4, LINE),
             # Combine CTA arrivals
@@ -228,8 +258,8 @@ class LocalLayout:
             ("ntiles", 4, LINE),
             # epoch + 1 once DispatchSort wrote the tile tables
             ("tables_ready", 4, LINE),
-            # [2][SORT_EXPERTS], indexed by epoch parity
-            ("counts", 2 * SORT_EXPERTS * 4, LINE),
+            # [2][sort_experts], indexed by epoch parity
+            ("counts", 2 * self.geo.sort_experts * 4, LINE),
             # DispatchSort / Combine CTA arrivals
             ("arrive0", 4, LINE),
             ("arrive1", 4, LINE),
@@ -243,8 +273,8 @@ class LocalLayout:
             ("tile_expert", self.max_tiles * 4, LINE),
             ("tile_limit", self.max_tiles * 4, LINE),
             ("perm", self.max_perm * 4, LINE),
-            # [NUM_RANKS * cap] local expert count of each received token row
-            ("rlocal", NUM_RANKS * cap * 4, LINE),
+            # [num_ranks * cap] local expert count of each received token row
+            ("rlocal", n * cap * 4, LINE),
             # [2 kernels][TRACE_CTAS][8] int64 phase timestamps (debug only)
             ("trace", 2 * TRACE_CTAS * 8 * 8, LINE),
             # Streaming dispatch (sender side): push cursor, push CTA arrivals
@@ -255,14 +285,14 @@ class LocalLayout:
             # [cap] int64: lowest-local-expert group per remote destination, 8
             # bits each
             ("tkey", cap * 8, LINE),
-            # [2][MAX_SEGS] rows per push segment and scatter cursors, indexed
+            # [2][max_segs] rows per push segment and scatter cursors, indexed
             # by epoch parity
-            ("seg_cnt", 2 * MAX_SEGS * 4, LINE),
-            ("seg_cur", 2 * MAX_SEGS * 4, LINE),
-            # [MAX_SEGS] pushed units per segment, LINE apart
-            ("seg_done", MAX_SEGS * LINE, LINE),
+            ("seg_cnt", 2 * max_segs * 4, LINE),
+            ("seg_cur", 2 * max_segs * 4, LINE),
+            # [max_segs] pushed units per segment, LINE apart
+            ("seg_done", max_segs * LINE, LINE),
             # (token << 9 | segment) per pushed row, segments padded to 4 rows
-            ("push_list", ((NUM_RANKS - 1) * cap + 4 * MAX_SEGS) * 4, LINE),
+            ("push_list", ((n - 1) * cap + 4 * max_segs) * 4, LINE),
             # [cap] this rank's quantized rows (x then scales), DispatchPush
             # source
             ("stage", cap * (X_BYTES + SF_BYTES), LINE),

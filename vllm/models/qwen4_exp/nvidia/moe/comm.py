@@ -9,8 +9,8 @@ have signalled, each rank sorts its local (token, expert) pairs into
 128-row expert tiles for the grouped GEMMs.
 
 Combine pushes the expert rank's pre-summed row of every received token back
-to the token's home rank, then each rank sums at most `NUM_RANKS` partial
-rows per token in fp32.
+to the token's home rank, then each rank sums at most one partial row per EP
+rank for each token in fp32.
 """
 
 import copy
@@ -22,24 +22,20 @@ from cutlass import Float32, Int32, Int64
 
 from . import ptx
 from .layout import (
-    GEMM_EXPERTS,
     LINE,
-    LOCAL_EXPERTS,
     MAX_CHUNKS,
     MAX_GROUPS,
-    MAX_SEGS,
     NUM_EXPERTS,
-    NUM_RANKS,
     RECV_M_SET,
     RHIST_SET,
     ROW_BYTES,
     SF_BYTES,
     SLOTS,
-    SORT_EXPERTS,
     TILE_M,
     TOPK,
     TRACE_CTAS,
     X_BYTES,
+    EpGeometry,
     LocalLayout,
     SymmLayout,
 )
@@ -49,11 +45,6 @@ BLOCKS_PER_LANE = SF_BYTES // 32  # 5 blocks of 16 elements per lane
 NO_EXPERT = -1
 # -1 + this = 0x7FC07FC0 (two bf16 NaNs other than the landing-row sentinel)
 _NOT_SENTINEL = 0x7FC07FC1
-EPL = SORT_EXPERTS // 32  # experts per lane in the warp-0 offset scan
-
-
-def _rank_of(expert_id):
-    return expert_id // LOCAL_EXPERTS
 
 
 class DispatchSort:
@@ -62,6 +53,7 @@ class DispatchSort:
     def __init__(
         self,
         cap: int,
+        geo: EpGeometry,
         num_ctas: int,
         warps: int = 8,
         slots: int = 4,
@@ -75,6 +67,7 @@ class DispatchSort:
         sort: bool = True,
     ):
         self.cap = cap
+        self.geo = geo
         self.num_ctas = num_ctas
         self.warps = warps
         self.slots = slots
@@ -112,16 +105,15 @@ class DispatchSort:
         # Rows whose group is below this go out here as when not streaming:
         # FC1's first tiles need them at once.
         self.early_groups = early_groups
-        self.num_segs = (
-            (LOCAL_EXPERTS // stream_group) * (NUM_RANKS - 1) if stream_group else 0
-        )
-        assert not stream_group or (
-            LOCAL_EXPERTS // stream_group <= MAX_GROUPS and sort
-        )
-        self.sl = SymmLayout(cap)
-        self.ll = LocalLayout(cap)
+        num_groups = geo.local_experts // stream_group if stream_group else 0
+        self.num_segs = num_groups * (geo.num_ranks - 1)
+        assert not stream_group or (num_groups <= MAX_GROUPS and sort)
+        # experts per lane in the warp-0 offset scan
+        self.epl = geo.sort_experts // 32
+        self.sl = SymmLayout(cap, geo)
+        self.ll = LocalLayout(cap, geo)
         self.threads = (warps + int(sort)) * 32
-        assert self.threads >= SORT_EXPERTS
+        assert self.threads >= geo.sort_experts
 
     @cute.jit
     def _stamp(self, lws, kernel_id: int, slot: int):
@@ -181,18 +173,22 @@ class DispatchSort:
         slots_ptr = alloc.allocate_array(
             cutlass.Uint8, self.warps * self.slots * SLOT_BYTES, byte_alignment=128
         )
-        sort_ptr = alloc.allocate_array(Int32, 8 * SORT_EXPERTS + 64, byte_alignment=16)
+        sort_ptr = alloc.allocate_array(
+            Int32, 8 * self.geo.sort_experts + 64, byte_alignment=16
+        )
         s_slots = slots_ptr.toint()
         s_sort = sort_ptr.toint()
         s_hist = s_sort
-        s_base = s_sort + SORT_EXPERTS * 4
-        s_cur = s_sort + 2 * SORT_EXPERTS * 4
-        s_start = s_sort + 3 * SORT_EXPERTS * 4
-        s_cnt = s_sort + 4 * SORT_EXPERTS * 4
-        s_tstart = s_sort + 5 * SORT_EXPERTS * 4
-        s_misc = s_sort + 8 * SORT_EXPERTS * 4
-        s_seg = alloc.allocate_array(Int32, 2 * MAX_SEGS, byte_alignment=16).toint()
-        s_sstart = s_seg + MAX_SEGS * 4
+        s_base = s_sort + self.geo.sort_experts * 4
+        s_cur = s_sort + 2 * self.geo.sort_experts * 4
+        s_start = s_sort + 3 * self.geo.sort_experts * 4
+        s_cnt = s_sort + 4 * self.geo.sort_experts * 4
+        s_tstart = s_sort + 5 * self.geo.sort_experts * 4
+        s_misc = s_sort + 8 * self.geo.sort_experts * 4
+        s_seg = alloc.allocate_array(
+            Int32, 2 * self.geo.max_segs, byte_alignment=16
+        ).toint()
+        s_sstart = s_seg + self.geo.max_segs * 4
         s_send = s_seg
         if cutlass.const_expr(self.sort):
             s_send = alloc.allocate_array(Int32, NUM_EXPERTS, byte_alignment=16).toint()
@@ -211,11 +207,11 @@ class DispatchSort:
 
         # zero sort scratch
         i = tidx
-        while i < 3 * SORT_EXPERTS:
+        while i < 3 * self.geo.sort_experts:
             ptx.sts_b32(s_sort + i * 4, 0)
             i += self.threads
         i = tidx
-        while i < MAX_SEGS:
+        while i < self.geo.max_segs:
             ptx.sts_b32(s_seg + i * 4, 0)
             i += self.threads
 
@@ -224,7 +220,7 @@ class DispatchSort:
         # ------------------------------------------------------------------
         gs = ptx.as_f32(ptx.ld_b32(gs_ptr))
         inv_gs = ptx.rcp(gs)
-        pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
+        pb = [ptx.ld_b64(peers + d * 8) for d in range(self.geo.num_ranks)]
         slot = Int32(0)
         t = bidx * self.warps + warp
         if cutlass.const_expr(self.sort):
@@ -243,11 +239,11 @@ class DispatchSort:
                 b = lane + 32 * j
                 raw.append(ptx.ld_v4(src + b * 32))
                 raw.append(ptx.ld_v4(src + b * 32 + 16))
-            dst_rank = Int32(NUM_RANKS)
+            dst_rank = Int32(self.geo.num_ranks)
             if lane < TOPK:
-                dst_rank = _rank_of(my_id)
+                dst_rank = my_id // self.geo.local_experts
             mask = Int32(0)
-            for d in cutlass.range_constexpr(NUM_RANKS):
+            for d in cutlass.range_constexpr(self.geo.num_ranks):
                 if cute.arch.vote_any_sync(dst_rank == d):
                     mask = mask | (1 << d)
 
@@ -275,12 +271,12 @@ class DispatchSort:
                 p1 = ptx.f32x8_to_e2m1x8(*[e * scale for e in v[8:]])
                 ptx.sts_v2(s_row + b * 8, p0, p1)
                 ptx.sts_u8(s_row + X_BYTES + b, sf)
-            pgs = [Int32(255)] * (NUM_RANKS - 1)
+            pgs = [Int32(255)] * (self.geo.num_ranks - 1)
             if cutlass.const_expr(self.stream_group > 0):
                 pgs = self._push_keys(lws, t, rank, dst_rank, my_id, lane, s_seg)
             if lane < SLOTS:
                 row = Int64(rank * cap + t) * SLOTS + lane
-                for d in cutlass.range_constexpr(NUM_RANKS):
+                for d in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.st_b32(pb[d] + ids_o + row * 4, my_id)
                     ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
             ptx.fence_proxy_async_shared()
@@ -293,16 +289,18 @@ class DispatchSort:
                         lws + ll.stage + Int64(t) * SLOT_BYTES, s_row, SLOT_BYTES
                     )
                     if cutlass.const_expr(self.early_groups > 0):
-                        for di in cutlass.range_constexpr(NUM_RANKS - 1):
+                        for di in cutlass.range_constexpr(self.geo.num_ranks - 1):
                             if pgs[di] < self.early_groups:
-                                dd = (rank + 1 + di) % NUM_RANKS
+                                dd = (rank + 1 + di) % self.geo.num_ranks
                                 pdst = pb[0]
-                                for rq in cutlass.range_constexpr(1, NUM_RANKS):
+                                for rq in cutlass.range_constexpr(
+                                    1, self.geo.num_ranks
+                                ):
                                     if dd == rq:
                                         pdst = pb[rq]
                                 _push_token(pdst, sl, tok, s_row)
                 else:
-                    for d in cutlass.range_constexpr(NUM_RANKS):
+                    for d in cutlass.range_constexpr(self.geo.num_ranks):
                         if ((mask >> d) & 1) != 0:
                             _push_token(pb[d], sl, tok, s_row)
                 ptx.bulk_commit()
@@ -315,7 +313,7 @@ class DispatchSort:
             ptx.fence_proxy_async()
         if bidx == 0:
             if tidx == 0:
-                for d in cutlass.range_constexpr(NUM_RANKS):
+                for d in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.st_b32(pb[d] + rm_o + rank * 4, m)
         cute.arch.barrier()
         self._stamp(lws, 0, 2)
@@ -324,7 +322,9 @@ class DispatchSort:
             while i < self.num_segs:
                 h = ptx.lds_b32(s_seg + i * 4)
                 if h > 0:
-                    ptx.atom_add_gpu(lws + ll.seg_cnt + (par * MAX_SEGS + i) * 4, h)
+                    ptx.atom_add_gpu(
+                        lws + ll.seg_cnt + (par * self.geo.max_segs + i) * 4, h
+                    )
                 i += self.threads
             if bidx == 0:
                 if tidx == 0:
@@ -337,9 +337,11 @@ class DispatchSort:
         # Phase 1: wait for every source
         # ------------------------------------------------------------------
         if cutlass.const_expr(self.stream_group > 0):
-            _wait_flags_or(local + sl.rout_flag, local + sl.disp_cnt, ep + 1)
+            _wait_flags_or(
+                local + sl.rout_flag, local + sl.disp_cnt, ep + 1, self.geo.num_ranks
+            )
         else:
-            _wait_flags(local + sl.disp_cnt, ep + 1)
+            _wait_flags(local + sl.disp_cnt, ep + 1, self.geo.num_ranks)
         if cutlass.const_expr(self.pdl and not self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()
         self._stamp(lws, 0, 3)
@@ -347,9 +349,11 @@ class DispatchSort:
         # ------------------------------------------------------------------
         # Phase 2: sort local pairs by expert
         # ------------------------------------------------------------------
-        ms = [ptx.ld_volatile_b32(local + rm_o + q * 4) for q in range(NUM_RANKS)]
+        ms = [
+            ptx.ld_volatile_b32(local + rm_o + q * 4) for q in range(self.geo.num_ranks)
+        ]
         es = [ms[0] * SLOTS]
-        for q in cutlass.range_constexpr(1, NUM_RANKS):
+        for q in cutlass.range_constexpr(1, self.geo.num_ranks):
             es.append(es[-1] + ms[q] * SLOTS)
         total = es.pop()
         chunk = (total + G - 1) // G * Int32(self.sort)
@@ -357,30 +361,32 @@ class DispatchSort:
         hi = lo + chunk
         if hi > total:
             hi = total
-        lo_e = rank * LOCAL_EXPERTS
+        lo_e = rank * self.geo.local_experts
 
         T = self.threads
-        counts = lws + ll.counts + par * SORT_EXPERTS * 4
+        counts = lws + ll.counts + par * self.geo.sort_experts * 4
         self._stamp(lws, 0, 5)
 
-        # per-expert padded starts (warp 0, EPL experts per lane)
+        # per-expert padded starts (warp 0, epl experts per lane)
         if warp == 0:
             c = []
             nt = []
-            for k in cutlass.range_constexpr(EPL):
+            for k in cutlass.range_constexpr(self.epl):
                 ck = Int32(0)
                 if cutlass.const_expr(self.sort):
-                    if lane * EPL + k < LOCAL_EXPERTS:
-                        for q in cutlass.range_constexpr(NUM_RANKS):
+                    if lane * self.epl + k < self.geo.local_experts:
+                        for q in cutlass.range_constexpr(self.geo.num_ranks):
                             ck = ck + ptx.ld_volatile_b32(
-                                local + rh_o + (q * LOCAL_EXPERTS + lane * EPL + k) * 4
+                                local
+                                + rh_o
+                                + (q * self.geo.local_experts + lane * self.epl + k) * 4
                             )
                 c.append(ck)
                 nt.append((ck + TILE_M - 1) // TILE_M)
             if cutlass.const_expr(self.pair_order):
                 tot_e = Int32(0)
                 tot_o = Int32(0)
-                for k in cutlass.range_constexpr(EPL):
+                for k in cutlass.range_constexpr(self.epl):
                     odd = nt[k] % 2
                     tot_o = tot_o + nt[k] * odd
                     tot_e = tot_e + nt[k] * (1 - odd)
@@ -388,8 +394,8 @@ class DispatchSort:
                 incl_o = _warp_incl_scan(lane, tot_o)
                 run_e = incl_e - tot_e
                 run_o = cute.arch.shuffle_sync(incl_e, 31) + incl_o - tot_o
-                for k in cutlass.range_constexpr(EPL):
-                    e = lane * EPL + k
+                for k in cutlass.range_constexpr(self.epl):
+                    e = lane * self.epl + k
                     odd = nt[k] % 2
                     run = run_e + odd * (run_o - run_e)
                     ptx.sts_b32(s_cnt + e * 4, c[k])
@@ -401,12 +407,12 @@ class DispatchSort:
                     ptx.sts_b32(s_misc, incl_e + incl_o)
             else:
                 s = nt[0]
-                for k in cutlass.range_constexpr(1, EPL):
+                for k in cutlass.range_constexpr(1, self.epl):
                     s = s + nt[k]
                 incl = _warp_incl_scan(lane, s)
                 run = incl - s
-                for k in cutlass.range_constexpr(EPL):
-                    e = lane * EPL + k
+                for k in cutlass.range_constexpr(self.epl):
+                    e = lane * self.epl + k
                     ptx.sts_b32(s_cnt + e * 4, c[k])
                     ptx.sts_b32(s_tstart + e * 4, run)
                     ptx.sts_b32(s_start + e * 4, run * TILE_M)
@@ -418,10 +424,10 @@ class DispatchSort:
         if bidx == 0:
             if tidx == 0:
                 ptx.st_b32(lws + ll.ntiles, ptx.lds_b32(s_misc))
-                for q in cutlass.range_constexpr(NUM_RANKS):
+                for q in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.st_b32(local + sl.call_m + q * 4, ms[q])
-                ptx.st_b32(local + sl.call_m + NUM_RANKS * 4, par)
-            if tidx < GEMM_EXPERTS:
+                ptx.st_b32(local + sl.call_m + self.geo.num_ranks * 4, par)
+            if tidx < self.geo.local_experts:
                 ce = ptx.lds_b32(s_cnt + tidx * 4)
                 ts = ptx.lds_b32(s_tstart + tidx * 4)
                 st0 = ptx.lds_b32(s_start + tidx * 4)
@@ -431,13 +437,20 @@ class DispatchSort:
                     ptx.st_b32(lws + ll.tile_expert + (ts + k) * 4, tidx)
                     ptx.st_b32(lws + ll.tile_limit + (ts + k) * 4, lim)
                     k += 1
-            if tidx < SORT_EXPERTS:
+            if tidx < self.geo.sort_experts:
                 # counts of the other parity are free: clear for the next call
-                ptx.st_b32(lws + ll.counts + (1 - par) * SORT_EXPERTS * 4 + tidx * 4, 0)
+                ptx.st_b32(
+                    lws + ll.counts + (1 - par) * self.geo.sort_experts * 4 + tidx * 4,
+                    0,
+                )
             i = tidx
-            while i < MAX_SEGS:
-                ptx.st_b32(lws + ll.seg_cnt + ((1 - par) * MAX_SEGS + i) * 4, 0)
-                ptx.st_b32(lws + ll.seg_cur + ((1 - par) * MAX_SEGS + i) * 4, 0)
+            while i < self.geo.max_segs:
+                ptx.st_b32(
+                    lws + ll.seg_cnt + ((1 - par) * self.geo.max_segs + i) * 4, 0
+                )
+                ptx.st_b32(
+                    lws + ll.seg_cur + ((1 - par) * self.geo.max_segs + i) * 4, 0
+                )
                 i += self.threads
             if cutlass.const_expr(self.sort):
                 cute.arch.barrier()
@@ -454,7 +467,7 @@ class DispatchSort:
             # in place (own token 0) so no line of a row still in flight is
             # cached early.
             pe = bidx
-            while pe < GEMM_EXPERTS:
+            while pe < self.geo.local_experts:
                 pc = ptx.lds_b32(s_cnt + pe * 4)
                 ps = ptx.lds_b32(s_start + pe * 4)
                 pad_end = ps + (pc + TILE_M - 1) // TILE_M * TILE_M
@@ -467,7 +480,7 @@ class DispatchSort:
         i = lo + tidx
         while i < hi:
             raw = [self._raw_id(i + u * T, hi, es, local + ids_o) for u in range(4)]
-            les = [_local_of(x, lo_e) for x in raw]
+            les = [_local_of(x, lo_e, self.geo.local_experts) for x in raw]
             for u in cutlass.range_constexpr(4):
                 le = les[u]
                 if le >= 0:
@@ -531,10 +544,12 @@ class DispatchSort:
                 for j in range(NUM_EXPERTS // 32)
             ]
             for j in cutlass.range_constexpr(NUM_EXPERTS // 32):
-                d = j * 32 // LOCAL_EXPERTS
-                e = j * 32 - d * LOCAL_EXPERTS + lane
+                d = j * 32 // self.geo.local_experts
+                e = j * 32 - d * self.geo.local_experts + lane
                 ptx.st_b32(lws + ll.send_hist + (j * 32 + lane) * 4, 0)
-                ptx.st_b32(pb[d] + rh_o + (rank * LOCAL_EXPERTS + e) * 4, vals[j])
+                ptx.st_b32(
+                    pb[d] + rh_o + (rank * self.geo.local_experts + e) * 4, vals[j]
+                )
             cute.arch.sync_warp()
             if lane == 0:
                 ptx.st_b32(lws + ll.hist_arrive, 0)
@@ -555,14 +570,14 @@ class DispatchSort:
         i = lo + tidx
         while i < hi:
             raw = [self._raw_id(i + u * T, hi, es, lids) for u in range(4)]
-            les = [_local_of(x, lo_e) for x in raw]
+            les = [_local_of(x, lo_e, self.geo.local_experts) for x in raw]
             for u in cutlass.range_constexpr(4):
                 if les[u] >= 0:
                     ptx.atom_add_shared(s_hist + les[u] * 4, 1)
             i += 4 * T
         cute.arch.barrier()
         self._stamp(lws, 0, 4)
-        if tidx < SORT_EXPERTS:
+        if tidx < self.geo.sort_experts:
             h = ptx.lds_b32(s_hist + tidx * 4)
             b0 = Int32(0)
             if h > 0:
@@ -576,14 +591,14 @@ class DispatchSort:
         none); tkey[t] keeps only the groups left for DispatchPush."""
         key = Int64(0)
         gs = []
-        for di in cutlass.range_constexpr(NUM_RANKS - 1):
-            d = (rank + 1 + di) % NUM_RANKS
-            cand = Int32(LOCAL_EXPERTS)
+        for di in cutlass.range_constexpr(self.geo.num_ranks - 1):
+            d = (rank + 1 + di) % self.geo.num_ranks
+            cand = Int32(self.geo.local_experts)
             if dst_rank == d:
-                cand = my_id - d * LOCAL_EXPERTS
+                cand = my_id - d * self.geo.local_experts
             lo = cute.arch.warp_redux_sync(cand, "min")
             g = Int32(255)
-            if lo < LOCAL_EXPERTS:
+            if lo < self.geo.local_experts:
                 g = lo // self.stream_group
             gs.append(g)
             gk = g
@@ -592,11 +607,13 @@ class DispatchSort:
             key = key | (Int64(gk) << (8 * di))
         if lane == 0:
             ptx.st_b64(lws + self.ll.tkey + Int64(t) * 8, key)
-            for di in cutlass.range_constexpr(NUM_RANKS - 1):
+            for di in cutlass.range_constexpr(self.geo.num_ranks - 1):
                 g = gs[di]
                 if g != 255:
                     if g >= self.early_groups:
-                        ptx.atom_add_shared(s_seg + (g * (NUM_RANKS - 1) + di) * 4, 1)
+                        ptx.atom_add_shared(
+                            s_seg + (g * (self.geo.num_ranks - 1) + di) * 4, 1
+                        )
         return gs
 
     @cute.jit
@@ -616,7 +633,7 @@ class DispatchSort:
                 c = Int32(0)
                 if sg < self.num_segs:
                     c = ptx.ld_volatile_b32(
-                        lws + ll.seg_cnt + (par * MAX_SEGS + sg) * 4
+                        lws + ll.seg_cnt + (par * self.geo.max_segs + sg) * 4
                     )
                 u.append((c + 3) // 4)
             tot = u[0]
@@ -638,12 +655,12 @@ class DispatchSort:
         t = bidx * self.threads + tidx
         while t < m:
             key = ptx.ld_volatile_b64(lws + ll.tkey + Int64(t) * 8)
-            for di in cutlass.range_constexpr(NUM_RANKS - 1):
+            for di in cutlass.range_constexpr(self.geo.num_ranks - 1):
                 g = Int32((key >> (8 * di)) & 255)
                 if g != 255:
-                    sg = g * (NUM_RANKS - 1) + di
+                    sg = g * (self.geo.num_ranks - 1) + di
                     pos = ptx.lds_b32(s_sstart + sg * 4) + ptx.atom_add_gpu(
-                        lws + ll.seg_cur + (par * MAX_SEGS + sg) * 4, 1
+                        lws + ll.seg_cur + (par * self.geo.max_segs + sg) * 4, 1
                     )
                     ptx.st_b32(lws + ll.push_list + Int64(pos) * 4, (t << 9) | sg)
             t += self.num_ctas * self.threads
@@ -682,36 +699,39 @@ class DispatchPush:
     def __init__(
         self,
         cap: int,
+        geo: EpGeometry,
         num_ctas: int,
         stream_group: int,
         ring: int = 2,
     ):
         self.cap = cap
+        self.geo = geo
         self.num_ctas = num_ctas
         # pushing warps, set by `fit` from the host kernel's smem (the CTA may
         # have more; they only join the barriers)
         self.warps = 0
         # 4-row units per warp being loaded / sent (>= 2)
         self.ring = ring
-        self.num_groups = LOCAL_EXPERTS // stream_group
-        self.num_segs = self.num_groups * (NUM_RANKS - 1)
+        self.num_groups = geo.local_experts // stream_group
+        self.num_segs = self.num_groups * (geo.num_ranks - 1)
         assert self.num_groups <= MAX_GROUPS
-        self.sl = SymmLayout(cap)
-        self.ll = LocalLayout(cap)
-
-    # segment unit starts, counts, per-warp lag queues
-    TABLE_BYTES = (
-        max(2048, (2 * MAX_SEGS + 32 + MAX_WARPS * LAG) * 4 + 127) // 128 * 128
-    )
+        self.sl = SymmLayout(cap, geo)
+        self.ll = LocalLayout(cap, geo)
+        # segment unit starts, counts, per-warp lag queues
+        self.table_bytes = (
+            max(2048, (2 * geo.max_segs + 32 + self.MAX_WARPS * self.LAG) * 4 + 127)
+            // 128
+            * 128
+        )
 
     def key(self):
-        return (self.cap, self.num_ctas, self.num_groups, self.ring)
+        return (self.cap, self.geo, self.num_ctas, self.num_groups, self.ring)
 
     def fit(self, smem_bytes: int, cta_warps: int) -> "DispatchPush":
         """Copy pushing on as many of the CTA's `cta_warps` warps as
         `smem_bytes` of staging hold."""
         unit = self.ring * 4 * SLOT_BYTES
-        warps = min(cta_warps, self.MAX_WARPS, (smem_bytes - self.TABLE_BYTES) // unit)
+        warps = min(cta_warps, self.MAX_WARPS, (smem_bytes - self.table_bytes) // unit)
         assert warps > 0, (smem_bytes, unit)
         p = copy.copy(self)
         p.warps = warps
@@ -719,14 +739,14 @@ class DispatchPush:
 
     def smem_bytes(self) -> int:
         """Shared memory of `run` besides its mbarriers (128 B aligned)."""
-        return self.TABLE_BYTES + self.warps * self.ring * 4 * SLOT_BYTES
+        return self.table_bytes + self.warps * self.ring * 4 * SLOT_BYTES
 
     @cute.jit
     def _dest_base(self, pb, rank, sg):
-        di = sg % (NUM_RANKS - 1)
-        d = (rank + 1 + di) % NUM_RANKS
+        di = sg % (self.geo.num_ranks - 1)
+        d = (rank + 1 + di) % self.geo.num_ranks
         base = pb[0]
-        for q in cutlass.range_constexpr(1, NUM_RANKS):
+        for q in cutlass.range_constexpr(1, self.geo.num_ranks):
             if d == q:
                 base = pb[q]
         return base
@@ -748,11 +768,11 @@ class DispatchPush:
         if old + 1 == units:
             ptx.st_b32(ctr, 0)
             ptx.fence_acq_rel_sys()
-            g = sg // (NUM_RANKS - 1)
+            g = sg // (self.geo.num_ranks - 1)
             ptx.st_relaxed_sys(
                 self._dest_base(pb, rank, sg)
                 + self.sl.grp_flag
-                + (g * NUM_RANKS + rank) * 4,
+                + (g * self.geo.num_ranks + rank) * 4,
                 ep + 1,
             )
 
@@ -770,14 +790,14 @@ class DispatchPush:
         warp = tidx // 32
         lane = tidx % 32
         s_ustart = s_base
-        s_cnt = s_base + (MAX_SEGS + 32) * 4
-        s_lag = s_cnt + MAX_SEGS * 4
-        s_rows = s_base + self.TABLE_BYTES
+        s_cnt = s_base + (self.geo.max_segs + 32) * 4
+        s_lag = s_cnt + self.geo.max_segs * 4
+        s_rows = s_base + self.table_bytes
 
         ep = ptx.ld_volatile_b32(lws + ll.epoch)
         par = ep & 1
         local = ptx.ld_b64(peers + Int64(rank) * 8)
-        pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
+        pb = [ptx.ld_b64(peers + d * 8) for d in range(self.geo.num_ranks)]
 
         if tidx < self.warps * R:
             ptx.mbar_init(s_mbar + tidx * 8, 1)
@@ -790,7 +810,7 @@ class DispatchPush:
                 c = Int32(0)
                 if sg < self.num_segs:
                     c = ptx.ld_volatile_b32(
-                        lws + ll.seg_cnt + (par * MAX_SEGS + sg) * 4
+                        lws + ll.seg_cnt + (par * self.geo.max_segs + sg) * 4
                     )
                     ptx.sts_b32(s_cnt + sg * 4, c)
                 u.append((c + 3) // 4)
@@ -820,18 +840,19 @@ class DispatchPush:
                 i = lane
                 while i < self.num_segs:
                     if ptx.lds_b32(s_cnt + i * 4) == 0:
-                        g = i // (NUM_RANKS - 1)
+                        g = i // (self.geo.num_ranks - 1)
                         ptx.st_relaxed_sys(
                             self._dest_base(pb, rank, i)
                             + sl.grp_flag
-                            + (g * NUM_RANKS + rank) * 4,
+                            + (g * self.geo.num_ranks + rank) * 4,
                             ep + 1,
                         )
                     i += 32
                 i = lane
                 while i < self.num_groups:
                     ptx.st_relaxed_sys(
-                        local + sl.grp_flag + (i * NUM_RANKS + rank) * 4, ep + 1
+                        local + sl.grp_flag + (i * self.geo.num_ranks + rank) * 4,
+                        ep + 1,
                     )
                     i += 32
 
@@ -922,14 +943,14 @@ class DispatchPush:
                 ptx.st_b32(arrive, 0)
                 ptx.st_b32(lws + ll.push_ctl, 0)
                 ptx.fence_acq_rel_sys()
-                for d in cutlass.range_constexpr(NUM_RANKS):
+                for d in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.red_relaxed_sys_add(pb[d] + sl.disp_cnt + rank * 4, 1)
 
 
 class Combine:
     """One launch: push pre-summed rows home, signal, wait, reduce, bump epoch.
 
-    `acc` is the expert rank's `[NUM_RANKS * cap, HIDDEN]` bf16 buffer that
+    `acc` is the expert rank's `[num_ranks * cap, HIDDEN]` bf16 buffer that
     the FC2 epilogue accumulates the routed outputs into; pushed rows are
     cleared for the next call.
     """
@@ -939,6 +960,7 @@ class Combine:
     def __init__(
         self,
         cap: int,
+        geo: EpGeometry,
         num_ctas: int,
         warps: int = 8,
         slots: int = 4,
@@ -953,6 +975,7 @@ class Combine:
         lamport: bool = False,
     ):
         self.cap = cap
+        self.geo = geo
         self.num_ctas = num_ctas
         self.warps = warps
         self.slots = slots
@@ -985,8 +1008,8 @@ class Combine:
         self.reduce_warps = reduce_warps
         self.reduce_unit = reduce_unit
         assert not chunked or (dyn and num_chunks <= MAX_CHUNKS)
-        self.sl = SymmLayout(cap)
-        self.ll = LocalLayout(cap)
+        self.sl = SymmLayout(cap, geo)
+        self.ll = LocalLayout(cap, geo)
         self.threads = warps * 32
 
     @cute.jit
@@ -1034,7 +1057,7 @@ class Combine:
         if lane == 0:
             dst = Int64(rank * self.cap + t) * ROW_BYTES + self.sl.comb
             base = pb[0]
-            for d in cutlass.range_constexpr(1, NUM_RANKS):
+            for d in cutlass.range_constexpr(1, self.geo.num_ranks):
                 if s == d:
                     base = pb[d]
             ptx.bulk_s2g(base + dst, s_row, ROW_BYTES)
@@ -1104,24 +1127,24 @@ class Combine:
                     ptx.st_b32(lws + ll.epoch, ep + 1)
         self._stamp(lws, 1, 0)
         local = ptx.ld_b64(peers + Int64(rank) * 8)
-        lo_e = rank * LOCAL_EXPERTS
+        lo_e = rank * self.geo.local_experts
         cm = local + sl.call_m
-        cpar = ptx.ld_volatile_b32(cm + NUM_RANKS * 4)
+        cpar = ptx.ld_volatile_b32(cm + self.geo.num_ranks * 4)
         lids = local + sl.ids + Int64(cpar) * sl.ids_set
 
         # ------------------------------------------------------------------
         # Phase 0: push received tokens' partial sums home
         # ------------------------------------------------------------------
-        mr = [ptx.ld_volatile_b32(cm + q * 4) for q in range(NUM_RANKS)]
+        mr = [ptx.ld_volatile_b32(cm + q * 4) for q in range(self.geo.num_ranks)]
         # Visit sources in the order rank+1, rank+2, ..., rank so that the
         # ranks push to distinct destinations at any time (no incast).
-        sel = [(rank + 1 + i) % NUM_RANKS for i in range(NUM_RANKS)]
-        rot = [_pick(mr, sel[i]) for i in range(NUM_RANKS)]
+        sel = [(rank + 1 + i) % self.geo.num_ranks for i in range(self.geo.num_ranks)]
+        rot = [_pick(mr, sel[i]) for i in range(self.geo.num_ranks)]
         es = [rot[0]]
-        for q in cutlass.range_constexpr(1, NUM_RANKS):
+        for q in cutlass.range_constexpr(1, self.geo.num_ranks):
             es.append(es[-1] + rot[q])
         total = es.pop()
-        pb = [ptx.ld_b64(peers + d * 8) for d in range(NUM_RANKS)]
+        pb = [ptx.ld_b64(peers + d * 8) for d in range(self.geo.num_ranks)]
         if cutlass.const_expr(self.chunked):
             self._combine_chunked(
                 out, ids, m, acc, rank, lws, s_slots, local, lids, ep, pb, mr, lo_e
@@ -1209,14 +1232,14 @@ class Combine:
             j = base
             while j < j_end:
                 si, t = _src_of(j, es)
-                s = (rank + 1 + si) % NUM_RANKS
+                s = (rank + 1 + si) % self.geo.num_ranks
                 tok = Int64(s * cap + t)
                 raw = Int32(NO_EXPERT)
                 if lane < SLOTS:
                     raw = ptx.ld_b32(lids + (tok * SLOTS + lane) * 4)
                 src = acc + tok * ROW_BYTES
                 vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
-                hit = _local_of(raw, lo_e) >= 0
+                hit = _local_of(raw, lo_e, self.geo.local_experts) >= 0
                 push = cute.arch.vote_any_sync(hit)
                 if cutlass.const_expr(self.direct_write_home_rank):
                     nloc = cute.arch.popc(Int32(cute.arch.vote_ballot_sync(hit)))
@@ -1238,7 +1261,7 @@ class Combine:
         cute.arch.barrier()
         self._stamp(lws, 1, 2)
         _signal_peers_once(lws + ll.arrive1, G, pb, sl.comb_cnt, rank)
-        _wait_flags(local + sl.comb_cnt, ep + 1)
+        _wait_flags(local + sl.comb_cnt, ep + 1, self.geo.num_ranks)
         self._stamp(lws, 1, 3)
 
         # ------------------------------------------------------------------
@@ -1269,18 +1292,20 @@ class Combine:
         j = bidx * self.warps + warp
         while j < total:
             si, t = _src_of(j, es)
-            s = (rank + 1 + si) % NUM_RANKS
+            s = (rank + 1 + si) % self.geo.num_ranks
             tok = Int64(s * cap + t)
             raw = Int32(NO_EXPERT)
             if lane < SLOTS:
                 raw = ptx.ld_b32(lids + (tok * SLOTS + lane) * 4)
-            if cute.arch.vote_any_sync(_local_of(raw, lo_e) >= 0):
+            if cute.arch.vote_any_sync(
+                _local_of(raw, lo_e, self.geo.local_experts) >= 0
+            ):
                 src = acc + tok * ROW_BYTES
                 vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
                 for c in cutlass.range_constexpr(nchunk):
                     ptx.st_v4(src + (lane + 32 * c) * 16, 0, 0, 0, 0)
                 base = pb[0]
-                for d in cutlass.range_constexpr(1, NUM_RANKS):
+                for d in cutlass.range_constexpr(1, self.geo.num_ranks):
                     if s == d:
                         base = pb[d]
                 dst = base + sl.lcomb + Int64(rank * sl.lrows + t) * ROW_BYTES
@@ -1294,7 +1319,7 @@ class Combine:
             j += G * self.warps
         # keep the signalled combines' monotonic counters in step
         if bidx == 0:
-            for d in cutlass.range_constexpr(NUM_RANKS):
+            for d in cutlass.range_constexpr(self.geo.num_ranks):
                 if tidx == d:
                     ptx.red_relaxed_sys_add(pb[d] + sl.comb_cnt + rank * 4, 1)
         t = bidx * self.warps + warp
@@ -1314,13 +1339,13 @@ class Combine:
         sl = self.sl
         nchunk = self.CHUNKS // 32
         per_pass = nchunk // 2
-        r_of = Int32(NUM_RANKS)
+        r_of = Int32(self.geo.num_ranks)
         if lane < TOPK:
             e = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
             if e >= 0:
-                r_of = _rank_of(e)
+                r_of = e // self.geo.local_experts
         mask = Int32(0)
-        for q in cutlass.range_constexpr(NUM_RANKS):
+        for q in cutlass.range_constexpr(self.geo.num_ranks):
             if cute.arch.vote_any_sync(r_of == q):
                 mask = mask | (1 << q)
         qstride = sl.lrows * ROW_BYTES
@@ -1328,9 +1353,9 @@ class Combine:
             c0 = (hh0 + hh) * per_pass
             cs = [c0 + ci for ci in range(per_pass)]
             row0 = local + sl.lcomb + Int64(t) * ROW_BYTES + (lane + 32 * c0) * 16
-            ptx.wait_landed(row0, mask, NUM_RANKS, qstride, per_pass, 512)
+            ptx.wait_landed(row0, mask, self.geo.num_ranks, qstride, per_pass, 512)
             loaded = []
-            for q in cutlass.range_constexpr(NUM_RANKS):
+            for q in cutlass.range_constexpr(self.geo.num_ranks):
                 on = (mask >> q) & 1
                 loaded.append(
                     [
@@ -1338,14 +1363,14 @@ class Combine:
                         for ci in range(per_pass)
                     ]
                 )
-            for q in cutlass.range_constexpr(NUM_RANKS):
+            for q in cutlass.range_constexpr(self.geo.num_ranks):
                 for ci in cutlass.range_constexpr(per_pass):
                     ptx.st_volatile_v4_pred(
                         row0 + q * qstride + ci * 512, (mask >> q) & 1, -1
                     )
             for ci, c in enumerate(cs):
                 acc8 = [Float32(0.0)] * 8
-                for q in cutlass.range_constexpr(NUM_RANKS):
+                for q in cutlass.range_constexpr(self.geo.num_ranks):
                     v = loaded[q][ci]
                     for h in cutlass.range_constexpr(4):
                         acc8[2 * h] = acc8[2 * h] + ptx.bf16x2_lo(v[h])
@@ -1366,24 +1391,26 @@ class Combine:
         nchunk = self.CHUNKS // 32
         passes = npass
         per_pass = nchunk // 2
-        r_of = Int32(NUM_RANKS)
+        r_of = Int32(self.geo.num_ranks)
         if lane < TOPK:
-            r_of = _rank_of(ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4))
+            r_of = (
+                ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4) // self.geo.local_experts
+            )
         mask = Int32(0)
-        for q in cutlass.range_constexpr(NUM_RANKS):
+        for q in cutlass.range_constexpr(self.geo.num_ranks):
             if cute.arch.vote_any_sync(r_of == q):
                 mask = mask | (1 << q)
         for hh in cutlass.range_constexpr(passes):
             c0 = (hh0 + hh) * per_pass
             cs = [c0 + ci for ci in range(per_pass)]
             loaded = []
-            for q in cutlass.range_constexpr(NUM_RANKS):
+            for q in cutlass.range_constexpr(self.geo.num_ranks):
                 row = local + sl.comb + Int64(q * cap + t) * ROW_BYTES
                 loaded.append([ptx.ld_v4(row + (lane + 32 * c) * 16) for c in cs])
-            keep = [Int32(0) - ((mask >> q) & 1) for q in range(NUM_RANKS)]
+            keep = [Int32(0) - ((mask >> q) & 1) for q in range(self.geo.num_ranks)]
             for ci, c in enumerate(cs):
                 acc8 = [Float32(0.0)] * 8
-                for q in cutlass.range_constexpr(NUM_RANKS):
+                for q in cutlass.range_constexpr(self.geo.num_ranks):
                     v = [x & keep[q] for x in loaded[q][ci]]
                     for h in cutlass.range_constexpr(4):
                         acc8[2 * h] = acc8[2 * h] + ptx.bf16x2_lo(v[h])
@@ -1407,7 +1434,7 @@ class Combine:
         raw = Int32(NO_EXPERT)
         if lane < SLOTS:
             raw = ptx.ld_b32(lids + (tok * SLOTS + lane) * 4)
-        hit = _local_of(raw, lo_e) >= 0
+        hit = _local_of(raw, lo_e, self.geo.local_experts) >= 0
         push = cute.arch.vote_any_sync(hit)
         if cutlass.const_expr(self.direct_write_home_rank):
             nloc = cute.arch.popc(Int32(cute.arch.vote_ballot_sync(hit)))
@@ -1439,27 +1466,28 @@ class Combine:
             if old + nu == units:
                 ptx.st_b32(ctr, 0)
                 ptx.fence_acq_rel_sys()
-                for d in cutlass.range_constexpr(NUM_RANKS):
+                for d in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.st_relaxed_sys(
-                        pb[d] + sl.chunk_flag + (cw * NUM_RANKS + rank) * 4, ep + 1
+                        pb[d] + sl.chunk_flag + (cw * self.geo.num_ranks + rank) * 4,
+                        ep + 1,
                     )
                 old = ptx.atom_add_acq_rel_gpu(lws + ll.chunks_done, 1)
                 if old == self.num_chunks - 1:
                     ptx.st_b32(lws + ll.chunks_done, 0)
                     ptx.fence_acq_rel_sys()
-                    for d in cutlass.range_constexpr(NUM_RANKS):
+                    for d in cutlass.range_constexpr(self.geo.num_ranks):
                         ptx.red_relaxed_sys_add(pb[d] + sl.comb_cnt + rank * 4, 1)
         cute.arch.sync_warp()
 
     @cute.jit
     def _wait_chunk(self, local, c, target, lane):
-        """Lanes 0..NUM_RANKS-1 wait for chunk c from one source each.
+        """Lane q < num_ranks waits for chunk c from source q.
 
         A source running the flat combine only bumps `comb_cnt` after all
         its rows, which also releases every chunk.
         """
-        if lane < NUM_RANKS:
-            flag = local + self.sl.chunk_flag + (c * NUM_RANKS + lane) * 4
+        if lane < self.geo.num_ranks:
+            flag = local + self.sl.chunk_flag + (c * self.geo.num_ranks + lane) * 4
             cnt = local + self.sl.comb_cnt + lane * 4
             pend = Int32(1)
             while pend != 0:
@@ -1480,7 +1508,7 @@ class Combine:
         lane = tidx % 32
         nch = self.num_chunks
         mx = mr[0]
-        for q in cutlass.range_constexpr(1, NUM_RANKS):
+        for q in cutlass.range_constexpr(1, self.geo.num_ranks):
             if mr[q] > mx:
                 mx = mr[q]
         # Tokens per chunk (same on every rank: all see the same m per source),
@@ -1489,7 +1517,7 @@ class Combine:
         if csz < 4:
             csz = Int32(4)
         quads = csz // 4
-        units = NUM_RANKS * quads
+        units = self.geo.num_ranks * quads
         slot = Int32(0)
         lag = 2
         if warp < self.warps - self.reduce_warps:
@@ -1516,7 +1544,7 @@ class Combine:
                     nu = Int32(0)
                 r = u - c * units
                 si = r // quads
-                s = (rank + 1 + si) % NUM_RANKS
+                s = (rank + 1 + si) % self.geo.num_ranks
                 ms = _pick(mr, s)
                 t0 = c * csz + (r - si * quads) * 4
                 t_end = cutlass.min(t0 + 4, ms)
@@ -1597,7 +1625,7 @@ def _signal_peers_once(ctr, G, pb, flag_off, rank):
             # One release fence, then independent relaxed signals: chained
             # red.release ops would each wait for the previous one's ack.
             ptx.fence_acq_rel_sys()
-            for d in cutlass.range_constexpr(NUM_RANKS):
+            for d in cutlass.range_constexpr(len(pb)):
                 ptx.red_relaxed_sys_add(pb[d] + flag_off + rank * 4, 1)
 
 
@@ -1610,17 +1638,17 @@ def _signal_flag_once(ctr, G, pb, flag_off, rank, val):
         if old == G - 1:
             ptx.st_b32(ctr, 0)
             ptx.fence_acq_rel_sys()
-            for d in cutlass.range_constexpr(NUM_RANKS):
+            for d in cutlass.range_constexpr(len(pb)):
                 ptx.st_relaxed_sys(pb[d] + flag_off + rank * 4, val)
 
 
 @cute.jit
-def _wait_flags_or(flags, cnts, target):
+def _wait_flags_or(flags, cnts, target, num_ranks: int):
     """Like `_wait_flags`; a source counts as arrived once either its flag
     or its counter reaches `target` (the counter is bumped by sources that
     send everything before signalling)."""
     tidx, _, _ = cute.arch.thread_idx()
-    if tidx < NUM_RANKS:
+    if tidx < num_ranks:
         flag = flags + tidx * 4
         cnt = cnts + tidx * 4
         pend = Int32(1)
@@ -1634,10 +1662,10 @@ def _wait_flags_or(flags, cnts, target):
 
 
 @cute.jit
-def _wait_flags(flags, target):
-    """Threads 0..NUM_RANKS-1 wait for one source each, then the CTA syncs."""
+def _wait_flags(flags, target, num_ranks: int):
+    """Thread q < num_ranks waits for source q, then the CTA syncs."""
     tidx, _, _ = cute.arch.thread_idx()
-    if tidx < NUM_RANKS:
+    if tidx < num_ranks:
         addr = flags + tidx * 4
         while ptx.ld_relaxed_sys(addr) - target < 0:
             pass
@@ -1657,13 +1685,13 @@ def _warp_incl_scan(lane, v):
 
 
 @cute.jit
-def _local_of(expert_id, lo_e):
+def _local_of(expert_id, lo_e, local_experts: int):
     """Local GEMM expert index of a routing slot, or -1."""
     res = Int32(-1)
     le = expert_id - lo_e
     if expert_id >= 0:
         if le >= 0:
-            if le < LOCAL_EXPERTS:
+            if le < local_experts:
                 res = le
     return res
 
@@ -1680,10 +1708,10 @@ def _pick(vals, q):
 @cute.jit
 def _src_of(i, es):
     """Split a flat index over the source slabs (starts `es` of sources
-    1..NUM_RANKS-1) into (src, rem)."""
+    1, 2, ...) into (src, rem)."""
     s = Int32(0)
     base = Int32(0)
-    for q in cutlass.range_constexpr(NUM_RANKS - 1):
+    for q in cutlass.range_constexpr(len(es)):
         if i >= es[q]:
             s = Int32(q + 1)
             base = es[q]

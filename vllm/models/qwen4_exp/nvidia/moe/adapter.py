@@ -21,7 +21,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
-from .layout import HIDDEN, INTER, NUM_EXPERTS, NUM_RANKS, TOPK
+from .layout import EP_SIZES, HIDDEN, INTER, NUM_EXPERTS, TOPK
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import (
@@ -58,7 +58,7 @@ def qwen4_mega_moe_unsupported_reasons(moe: FusedMoEConfig) -> tuple[str, ...]:
     """Deployment constraints of the megakernel beyond the framework's checks.
 
     The kernel is specialized for the routed experts of Qwen3.8-Flash-Next
-    NVFP4 on four expert-parallel ranks.
+    NVFP4 on 2, 4 or 8 expert-parallel ranks.
     """
     parallel = moe.moe_parallel_config
     unsupported: list[str] = []
@@ -72,10 +72,8 @@ def qwen4_mega_moe_unsupported_reasons(moe: FusedMoEConfig) -> tuple[str, ...]:
         unsupported.append(f"{moe.num_experts} experts (needs {NUM_EXPERTS})")
     if moe.experts_per_token != TOPK:
         unsupported.append(f"top-{moe.experts_per_token} routing (needs top-{TOPK})")
-    if parallel.ep_size != NUM_RANKS:
-        unsupported.append(
-            f"expert parallel size {parallel.ep_size} (needs {NUM_RANKS})"
-        )
+    if parallel.ep_size not in EP_SIZES:
+        unsupported.append(f"expert parallel size {parallel.ep_size} (needs 2, 4 or 8)")
     if not parallel.use_passthrough_all2all:
         unsupported.append(f"all2all backend {parallel.all2all_backend}")
     if moe.in_dtype != torch.bfloat16:
@@ -98,7 +96,7 @@ def qwen4_mega_moe_unsupported_reasons(moe: FusedMoEConfig) -> tuple[str, ...]:
 
 
 def validate_qwen4_mega_moe_layer(layer: RoutedExperts) -> None:
-    """The kernel routes global expert `e` to EP rank `e // 128`."""
+    """The kernel routes global expert `e` to EP rank `e // local experts`."""
     if layer.expert_map_manager.placement_strategy != "linear":
         raise ValueError(
             f"{layer.moe_config.moe_backend} requires contiguous linear "
