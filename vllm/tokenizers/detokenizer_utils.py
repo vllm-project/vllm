@@ -64,12 +64,13 @@ _NOT_CACHED = "__not_computed__"
 
 
 def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
-    """Read the space marker from the tokenizer's pre_tokenizer config.
+    """Read the space marker from the tokenizer's config.
 
-    Only Metaspace pre_tokenizers (used by SentencePiece-based models like
-    Llama, Mistral, T5) have a replacement character whose leading instance
-    gets stripped by decode(). ByteLevel (GPT-2), BertPreTokenizer (BERT),
-    and others do not have this issue.
+    SentencePiece-based tokenizers (Llama, Mistral, T5) have a replacement
+    character whose leading instance gets stripped by decode(). Newer
+    tokenizer.json files declare it in a Metaspace pre_tokenizer; older
+    Llama-style ones in a Prepend normalizer. ByteLevel (GPT-2),
+    BertPreTokenizer (BERT), and others do not have this issue.
 
     Returns the marker character, or None if decode() is safe for single
     tokens.
@@ -96,6 +97,12 @@ def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
                 for sub in pre.get("pretokenizers", []):
                     if sub.get("type") == "Metaspace":
                         result = sub.get("replacement", "▁")
+                        break
+            if result is None:
+                norm = config.get("normalizer") or {}
+                for sub in norm.get("normalizers", [norm]):
+                    if sub.get("type") == "Prepend":
+                        result = sub.get("prepend") or None
                         break
 
     setattr(tokenizer, _CACHED_MARKER_KEY, result)
