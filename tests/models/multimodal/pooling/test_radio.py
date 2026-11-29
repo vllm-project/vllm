@@ -11,7 +11,9 @@ import torch.nn as nn
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModel, CLIPImageProcessor
 
+from vllm.config.load import LoadConfig
 from vllm.distributed import cleanup_dist_env_and_memory
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.models.radio import RadioModel, radio_config_from_args
 from vllm.platforms import current_platform
 from vllm.transformers_utils.repo_utils import hf_api
@@ -231,6 +233,37 @@ def test_native_format_weight_loading(default_vllm_config, dist_init):
         assert torch.equal(params[name], original), (
             f"parameter mismatch after native load: {name}"
         )
+
+
+@pytest.mark.parametrize(
+    "explicit_layerscale", [False, True], ids=["folded", "explicit"]
+)
+def test_layerscale_after_dummy_load(
+    default_vllm_config, dist_init, explicit_layerscale
+):
+    config = radio_config_from_args({"model": "vit_small_patch16_224"})
+    model = RadioModel(config, num_hidden_layers_override=1)
+    checkpoint = _native_state_dict_from_model(model)
+    scale_names = (
+        "encoder.layer.0.layer_scale1.lambda1",
+        "encoder.layer.0.layer_scale2.lambda1",
+    )
+    expected_scales = {name: checkpoint.pop(name) for name in scale_names}
+
+    dummy_loader = DummyModelLoader(LoadConfig(load_format="dummy"))
+    dummy_loader.load_weights(model, default_vllm_config.model_config)
+    if explicit_layerscale:
+        expected_scales = {
+            name: torch.full_like(expected_scales[name], scale)
+            for name, scale in zip(scale_names, (0.25, 0.75))
+        }
+        # Refit can load these tensors in a batch before the other weights.
+        model.load_weights(expected_scales)
+    loaded = model.load_weights(checkpoint)
+    assert "encoder.layer.0.norm1.weight" in loaded
+
+    for name, expected in expected_scales.items():
+        torch.testing.assert_close(model.get_parameter(name), expected, rtol=0, atol=0)
 
 
 def test_native_format_from_transformers(default_vllm_config, dist_init):

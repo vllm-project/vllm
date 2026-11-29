@@ -50,6 +50,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.intern_vit import InternMLP
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import async_tensor_h2d
 
 logger = init_logger(__name__)
@@ -491,6 +492,8 @@ class RadioLayerScale(nn.Module):
         self.lambda1 = nn.Parameter(
             config.layerscale_value * torch.ones(config.hidden_size)
         )
+        # Folded checkpoints can omit this parameter after a dummy load.
+        set_weight_attrs(self.lambda1, {"dummy_weight_value": config.layerscale_value})
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states * self.lambda1
