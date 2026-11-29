@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import PreTrainedConfig
 
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
@@ -115,7 +116,7 @@ def test_mamba2_config_state_shape_includes_speculative_tokens(model_cls):
         (
             BailingMoELinearAttention,
             dict(
-                config=SimpleNamespace(
+                config=PreTrainedConfig(
                     hidden_size=256,
                     num_attention_heads=8,
                     head_dim=32,
