@@ -3305,9 +3305,21 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pin_host_buffer_allocates_and_releases_pinned_buffers(dist_init):
+@pytest.mark.parametrize("pinning_fails", [False, True])
+def test_pin_host_buffer_allocates_and_releases_pinned_buffers(
+    dist_init, monkeypatch, pinning_fails
+):
     """pin_host_buffer gives each layer a page-locked host buffer with a device
-    view for the block copies, and shutdown releases them."""
+    view for the block copies, and shutdown releases them. If the buffer cannot
+    be page-locked, the worker falls back to the default host buffer."""
+    if pinning_fails:
+
+        def fail_to_pin(tensor: torch.Tensor) -> None:
+            raise RuntimeError("cudaHostRegister failed")
+
+        monkeypatch.setattr(
+            "vllm.distributed.kv_transfer.kv_connector.utils.pin_tensor", fail_to_pin
+        )
     block_size = maybe_update_block_size(16)
     vllm_config = create_vllm_config(block_size=block_size)
     vllm_config.cache_config.kv_cache_layout = "BLHNC"
@@ -3333,6 +3345,11 @@ def test_pin_host_buffer_allocates_and_releases_pinned_buffers(dist_init):
     worker = connector.connector_worker
     assert worker is not None
     host = worker.host_xfer_buffers["layer0"]
+    if pinning_fails:
+        assert not host.is_pinned()
+        assert not worker._pin_host_buffer and not worker._pinned_host_buffers
+        connector.shutdown()
+        return
     view = worker._host_xfer_device_views["layer0"]
     assert host.is_pinned() and view.is_cuda
     assert view.shape == host.shape and view.data_ptr() == host.data_ptr()

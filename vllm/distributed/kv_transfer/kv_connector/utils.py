@@ -3,7 +3,6 @@
 """KV cache helper for store."""
 
 import math
-import mmap
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -22,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
+from vllm.utils.host_memory import pin_tensor, unpin_tensor
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
     get_accelerator_view_from_cpu_tensor,
@@ -341,35 +341,25 @@ def copy_kv_blocks(
         copy_fn(src_tensor, dst_tensor, src_indices, dst_indices)
 
 
-_HUGE_PAGE_BYTES = 2 << 20
-_CUDA_HOST_REGISTER_MAPPED = 2
-
-
 class PinnedHostBuffer:
     """Page-locked host tensor for KV transfers, with a device (UVA) view.
 
     GPU kernels read and write the buffer through `device_view`, so block copies
     to and from it can be issued on the compute stream without a host sync. The
-    memory is an anonymous mapping advised for transparent huge pages, which keeps
-    GPU access to a buffer as large as the KV cache within TLB reach, and it has
-    exactly the requested size (`pin_memory=True` rounds large requests up).
+    memory comes from `alloc_host_buffer` (populated up front and kept out of
+    fork children and core dumps; transparent huge pages with
+    `THP_MEM_ALLOC_ENABLE=1`) and is registered at its exact size, which
+    `pin_memory=True` would round up. Raises `RuntimeError` if it cannot be
+    allocated or registered.
     """
 
     def __init__(self, shape: tuple[int, ...], dtype: torch.dtype):
+        from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
+
         nbytes = math.prod(shape) * dtype.itemsize
-        size = max(1, -(-nbytes // _HUGE_PAGE_BYTES)) * _HUGE_PAGE_BYTES
-        self._mmap = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-        if hasattr(mmap, "MADV_HUGEPAGE"):
-            self._mmap.madvise(mmap.MADV_HUGEPAGE)
-        raw = torch.frombuffer(self._mmap, dtype=torch.uint8)
-        # Fault the pages in (as huge pages where possible) before pinning them.
-        raw.zero_()
-        self._ptr: int | None = raw.data_ptr()
-        torch.cuda.check_error(
-            torch.cuda.cudart().cudaHostRegister(
-                self._ptr, size, _CUDA_HOST_REGISTER_MAPPED
-            )
-        )
+        raw = alloc_host_buffer(nbytes)
+        pin_tensor(raw)
+        self._raw: torch.Tensor | None = raw
         self.host: torch.Tensor | None = raw[:nbytes].view(dtype).view(shape)
         self.device_view: torch.Tensor | None = get_accelerator_view_from_cpu_tensor(
             self.host
@@ -377,11 +367,11 @@ class PinnedHostBuffer:
 
     def release(self) -> None:
         """Unpin the memory. Callers must drop their references to it first."""
-        if self._ptr is None:
+        if self._raw is None:
             return
         self.host = self.device_view = None
-        torch.cuda.check_error(torch.cuda.cudart().cudaHostUnregister(self._ptr))
-        self._ptr = None
+        unpin_tensor(self._raw)
+        self._raw = None
 
 
 def copy_kv_blocks_on_device(

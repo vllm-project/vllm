@@ -1508,12 +1508,12 @@ class NixlBaseConnectorWorker:
         NOT directly supported by NIXL (e.g., tpu)
         """
         xfer_buffers: dict[str, torch.Tensor] = {}
+        inv_order = (0, 2, 1, 3)
         try:
+            layouts: list[tuple[str, tuple[int, ...], torch.dtype, bool]] = []
             for layer_name, kv_cache in kv_caches.items():
                 kv_shape = kv_cache.shape
-                kv_dtype = kv_cache.dtype
                 permute_shape = False
-                inv_order = (0, 2, 1, 3)
                 if not self.use_mla:
                     assert kv_cache.ndim == 4
 
@@ -1533,30 +1533,53 @@ class NixlBaseConnectorWorker:
                             # so raw NIXL transfers see NHD physical strides.
                             kv_shape = tuple(kv_shape[i] for i in inv_order)
                             permute_shape = True
+                layouts.append((layer_name, kv_shape, kv_cache.dtype, permute_shape))
 
-                if self._pin_host_buffer:
-                    pinned = PinnedHostBuffer(kv_shape, kv_dtype)
-                    self._pinned_host_buffers.append(pinned)
-                    assert pinned.host is not None and pinned.device_view is not None
-                    xfer_buffers[layer_name] = pinned.host
-                    self._host_xfer_device_views[layer_name] = pinned.device_view
-                else:
-                    xfer_buffers[layer_name] = torch.empty(
-                        kv_shape, dtype=kv_dtype, device="cpu"
-                    )
-                if permute_shape:
-                    xfer_buffers[layer_name] = xfer_buffers[layer_name].permute(
-                        inv_order
-                    )
-                    if layer_name in self._host_xfer_device_views:
-                        self._host_xfer_device_views[layer_name] = (
-                            self._host_xfer_device_views[layer_name].permute(inv_order)
+            if self._pin_host_buffer:
+                try:
+                    for _, kv_shape, kv_dtype, _ in layouts:
+                        self._pinned_host_buffers.append(
+                            PinnedHostBuffer(kv_shape, kv_dtype)
                         )
+                except RuntimeError as e:
+                    logger.warning(
+                        "pin_host_buffer: cannot page-lock the host buffer (%s); "
+                        "using the default host buffer.",
+                        e,
+                    )
+                    self._release_pinned_host_buffers()
+                    self._pin_host_buffer = False
+
+            for i, (layer_name, kv_shape, kv_dtype, permute_shape) in enumerate(
+                layouts
+            ):
+                view = None
+                if self._pin_host_buffer:
+                    pinned = self._pinned_host_buffers[i]
+                    assert pinned.host is not None and pinned.device_view is not None
+                    host, view = pinned.host, pinned.device_view
+                else:
+                    host = torch.empty(kv_shape, dtype=kv_dtype, device="cpu")
+                if permute_shape:
+                    host = host.permute(inv_order)
+                    view = None if view is None else view.permute(inv_order)
+                xfer_buffers[layer_name] = host
+                if view is not None:
+                    self._host_xfer_device_views[layer_name] = view
         except MemoryError as e:
             logger.error("NIXLConnectorWorker gets %s.", e)
             raise
 
         self.host_xfer_buffers = xfer_buffers
+
+    def _release_pinned_host_buffers(self) -> None:
+        self._host_xfer_device_views = {}
+        for pinned in self._pinned_host_buffers:
+            try:
+                pinned.release()
+            except RuntimeError as e:
+                logger.warning("Failed to unpin a host transfer buffer: %s", e)
+        self._pinned_host_buffers.clear()
 
     def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp):
         """Assign copy (d2h, h2d) operations when host buffer is used."""
@@ -3313,8 +3336,10 @@ class NixlBaseConnectorWorker:
         local_block_ids = meta.local_physical_block_ids
         if self._pin_host_buffer:
             # Stream-ordered: the copies run before the forward that reads these
-            # blocks, and the host buffer slots of a request are only rewritten
-            # after its blocks are freed and reallocated, i.e. after it is done.
+            # blocks. NIXL only writes the host buffer, into slots whose blocks
+            # were freed and reallocated; a copy still queued for an aborted or
+            # preempted request then writes only blocks that their new owner
+            # overwrites later on this stream.
             for group, block_ids in zip(
                 self.kv_cache_config.transfer_groups, local_block_ids
             ):
@@ -4598,10 +4623,7 @@ class NixlBaseConnectorWorker:
             # host memory; handshake futures may outlive model-runner shutdown.
             self.device_kv_caches = {}
             self.host_xfer_buffers = {}
-            self._host_xfer_device_views = {}
-            for pinned in self._pinned_host_buffers:
-                pinned.release()
-            self._pinned_host_buffers.clear()
+            self._release_pinned_host_buffers()
 
     def shutdown(self) -> None:
         """Shutdown the connector worker."""

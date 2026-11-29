@@ -457,7 +457,10 @@ stream, so the decoder no longer stalls the running batch when KV arrives:
 ```
 
 This locks as much host memory as the KV cache takes, so make sure the memlock limit
-allows it (for example `--ulimit memlock=-1` for containers).
+allows it (for example `--ulimit memlock=-1` for containers). If the buffer cannot be
+page-locked, vLLM logs a warning and falls back to the default buffer. Set
+`THP_MEM_ALLOC_ENABLE=1` to back it with transparent huge pages, which makes startup
+faster.
 
 ## Experimental Feature
 
