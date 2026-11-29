@@ -27,8 +27,6 @@ MODEL_FACTORS_OUTSIDE_KV = frozenset(
         "revision",
         "allow_deprecated_quantization",
         "max_logprobs",
-        "generation_config",
-        "override_generation_config",
         "enable_prompt_embeds",
         "enable_sleep_mode",
         "sleep_preserve_parameter_names",
@@ -51,6 +49,33 @@ CACHE_FACTORS_OUTSIDE_KV = frozenset(
         "kv_offloading_backend",
     }
 )
+# Kernel selection, tuning and work partitioning change only rounding order, and
+# HiSparse only where the KV lives.
+ATTENTION_FACTORS_OUTSIDE_KV = frozenset(
+    {
+        "backend",
+        "backend_per_kind",
+        "minimax_m3_msa_decode_backend",
+        "flash_attn_version",
+        "flash_attn_max_num_splits_for_cuda_graph",
+        "tokenspeed_mla_min_split_kv",
+        "tq_max_kv_splits_for_cuda_graph",
+        "use_trtllm_attention",
+        "mla_prefill_backend",
+        "trtllm_ragged_backend",
+        "indexer_decode_cp",
+        "minimax_m3_indexer_cp",
+        "sparse_mla_shard_q",
+        "sparse_mla_shard_q_min_tokens",
+        "sparse_mla_force_mqa",
+        "sparse_mla_prefill_workspace_factor",
+        "hisparse_config",
+        "flex_attn_block_m",
+        "flex_attn_block_n",
+        "flex_attn_q_block_size",
+        "flex_attn_kv_block_size",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -62,12 +87,18 @@ class KVIdentity:
 def kv_config_factors(vllm_config: VllmConfig) -> dict[str, object]:
     model_factors = vllm_config.model_config.compile_factors()
     cache_factors = vllm_config.cache_config.compile_factors()
+    attention_factors = vllm_config.attention_config.compile_factors()
     return {
         "model": {
             k: v for k, v in model_factors.items() if k not in MODEL_FACTORS_OUTSIDE_KV
         },
         "cache": {
             k: v for k, v in cache_factors.items() if k not in CACHE_FACTORS_OUTSIDE_KV
+        },
+        "attention": {
+            k: v
+            for k, v in attention_factors.items()
+            if k not in ATTENTION_FACTORS_OUTSIDE_KV
         },
     }
 

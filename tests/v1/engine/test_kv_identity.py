@@ -8,8 +8,9 @@ import dataclasses
 import pytest
 from huggingface_hub import ResolvedRevision
 
-from vllm.config import CacheConfig, ModelConfig, VllmConfig
+from vllm.config import AttentionConfig, CacheConfig, ModelConfig, VllmConfig
 from vllm.v1.kv_identity import (
+    ATTENTION_FACTORS_OUTSIDE_KV,
     CACHE_FACTORS_OUTSIDE_KV,
     MODEL_FACTORS_OUTSIDE_KV,
     compute_kv_identity,
@@ -21,9 +22,11 @@ MODEL = "facebook/opt-125m"
 
 def _identity(model: str = MODEL, **cache_kwargs) -> str:
     model_kwargs = cache_kwargs.pop("model_kwargs", {})
+    attention_kwargs = cache_kwargs.pop("attention_kwargs", {})
     config = VllmConfig(
         model_config=ModelConfig(model, **model_kwargs),
         cache_config=CacheConfig(**cache_kwargs),
+        attention_config=AttentionConfig(**attention_kwargs),
     )
     return compute_kv_identity(config, kv_config_digest(config)).digest
 
@@ -32,6 +35,9 @@ def test_factors_outside_kv_name_config_fields():
     """A renamed field would silently rejoin the identity."""
     assert {f.name for f in dataclasses.fields(ModelConfig)} >= MODEL_FACTORS_OUTSIDE_KV
     assert {f.name for f in dataclasses.fields(CacheConfig)} >= CACHE_FACTORS_OUTSIDE_KV
+    assert {
+        f.name for f in dataclasses.fields(AttentionConfig)
+    } >= ATTENTION_FACTORS_OUTSIDE_KV
 
 
 @pytest.mark.parametrize(
@@ -42,6 +48,7 @@ def test_factors_outside_kv_name_config_fields():
         {"enable_prefix_caching": False},
         {"model_kwargs": {"enforce_eager": True}},
         {"model_kwargs": {"max_logprobs": 5}},
+        {"attention_kwargs": {"backend": "FLASH_ATTN"}},
     ],
 )
 def test_settings_outside_kv_keep_identity(kwargs):
@@ -57,6 +64,18 @@ def test_settings_outside_kv_keep_identity(kwargs):
         {"model_kwargs": {"max_model_len": 1024}},
         {"model_kwargs": {"quantization": "fp8_per_tensor"}},
         {"model_kwargs": {"hf_overrides": {"num_hidden_layers": 6}}},
+        pytest.param(
+            {
+                "model_kwargs": {
+                    "override_generation_config": {"attn_temperature_tuning": True}
+                }
+            },
+            id="llama4-attn-temperature-tuning",
+        ),
+        pytest.param(
+            {"attention_kwargs": {"indexer_kv_dtype": "fp8"}}, id="indexer-kv-dtype"
+        ),
+        {"attention_kwargs": {"use_non_causal": True}},
     ],
 )
 def test_settings_that_change_kv_change_identity(kwargs):

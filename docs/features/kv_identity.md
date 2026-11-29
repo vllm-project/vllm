@@ -7,11 +7,11 @@ The identity covers the target model:
 | Component | Content |
 | - | - |
 | `weights` | Digest of the checkpoint the model was loaded from: its path, resolved commit and load format |
-| `config` | Digest of the model and KV cache configuration that changes the KV: the model's Hugging Face config after `hf_overrides`, dtype, quantization, `max_model_len`, `cache_dtype`, `kv_cache_dtype_skip_layers` and the Mamba cache dtypes, among others. It is taken at startup, before memory auto-fit lowers `max_model_len` |
+| `config` | Digest of the model, attention and KV cache configuration that changes the KV: the model's Hugging Face config after `hf_overrides`, the generation config, dtype, quantization, `max_model_len`, `cache_dtype`, `kv_cache_dtype_skip_layers`, the Mamba cache dtypes and the sparse-attention indexer dtypes, among others. It is taken at startup, before memory auto-fit lowers `max_model_len` |
 | `code` | The vLLM version |
 | `libraries` | The Transformers version |
 
-Settings that change only placement or rounding order are not part of it, so engines may still differ in them: tensor parallel size, block size, KV cache layout, compilation and CUDA graph settings, memory limits, the scheduler, and the speculative decoding configuration. The connectors check layout, block size and draft model compatibility themselves.
+Settings that change only placement or rounding order are not part of it, so engines may still differ in them: tensor parallel size, block size, KV cache layout, the attention backend and its kernel settings, compilation and CUDA graph settings, memory limits, the scheduler, and the speculative decoding configuration. The connectors check layout, block size and draft model compatibility themselves. Settings left on `auto`, such as `indexer_kv_dtype`, count as `auto`, even though engines on different hardware can resolve them to different values.
 
 ## Weights
 
