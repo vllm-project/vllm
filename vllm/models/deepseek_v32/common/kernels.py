@@ -4,6 +4,7 @@ from collections.abc import Callable
 
 import torch
 
+from vllm.model_executor.layers.quantization.utils.int8_utils import round_int8
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
@@ -66,23 +67,31 @@ def _fp8_ue8m0_quantize(
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
     EMULATE_FP8: tl.constexpr = False,
+    INT8: tl.constexpr = False,
 ):
     """Quantize float32 values to FP8 E4M3 with a ue8m0 (power-of-2) scale.
 
     Returns (fp8_vals, scale) so the caller can store them or reuse the scale.
     When `EMULATE_FP8` is True (CUDA SM < 8.9), returns `uint8` E4M3FN bytes
     without emitting `tl.float8e4nv` instructions.
+    When `INT8` is True (`indexer_kv_dtype="int8"`), returns symmetric int8
+    values with an fp32 scale amax / 127 instead (same 1 + 4 bytes per value
+    and scale, so the cache layout is unchanged).
     """
     vals = vals.to(tl.float32)
     amax = tl.max(tl.abs(vals))
-    scale = tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)
-    scale = tl.math.exp2(tl.math.ceil(tl.math.log2(scale)))
-    scaled = tl.div_rn(vals, scale)
-    if EMULATE_FP8:
-        fp8_vals = f32_to_e4m3_uint8(scaled)
+    if INT8:
+        scale = tl.div_rn(tl.maximum(amax, 1e-4), 127.0)
+        fp8_vals = round_int8(tl.clamp(tl.div_rn(vals, scale), -127.0, 127.0))
     else:
-        fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-        fp8_vals = scaled.to(fp8_dtype)
+        scale = tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)
+        scale = tl.math.exp2(tl.math.ceil(tl.math.log2(scale)))
+        scaled = tl.div_rn(vals, scale)
+        if EMULATE_FP8:
+            fp8_vals = f32_to_e4m3_uint8(scaled)
+        else:
+            fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+            fp8_vals = scaled.to(fp8_dtype)
     return fp8_vals, scale
 
 
@@ -104,8 +113,9 @@ def _fp8_quant_and_cache_write(
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
     EMULATE_FP8: tl.constexpr = False,
+    INT8: tl.constexpr = False,
 ):
-    k_fp8, scale = _fp8_ue8m0_quantize(vals, FP8_MAX, USE_FNUZ, EMULATE_FP8)
+    k_fp8, scale = _fp8_ue8m0_quantize(vals, FP8_MAX, USE_FNUZ, EMULATE_FP8, INT8)
 
     block_idx = slot_idx // cache_block_size
     block_offset = slot_idx % cache_block_size
@@ -214,6 +224,7 @@ def _fused_norm_rope_kernel(
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
     EMULATE_FP8: tl.constexpr = False,
+    INDEXER_INT8: tl.constexpr = False,
 ):
     tok_idx = tl.program_id(0).to(tl.int64)
     pid = tl.program_id(1)
@@ -532,6 +543,7 @@ def _fused_norm_rope_kernel(
                 FP8_MAX,
                 USE_FNUZ,
                 EMULATE_FP8,
+                INDEXER_INT8,
             )
 
 
@@ -566,6 +578,7 @@ def fused_norm_rope(
     k_pe_out: torch.Tensor | None = None,
     index_k_out: torch.Tensor | None = None,
     skip_scale: bool = False,
+    indexer_int8: bool = False,
 ) -> torch.Tensor:
     assert positions.ndim == 1
     assert q_c.ndim == 2
@@ -604,7 +617,7 @@ def fused_norm_rope(
         assert slot_mapping is not None
         if indexer_slot_mapping is None:
             indexer_slot_mapping = slot_mapping
-        idx_cache_mx_scale = mqa_logits_use_mx_scales()
+        idx_cache_mx_scale = mqa_logits_use_mx_scales() and not indexer_int8
         idx_cache_scale_view = indexer_k_cache.view(torch.uint8).view(
             torch.int32 if idx_cache_mx_scale else torch.float32
         )
@@ -619,7 +632,10 @@ def fused_norm_rope(
                 f"multiple of {_INDEXER_CACHE_BLOCK_TILE} for the shuffled layout"
             )
         idx_cache_stride = indexer_k_cache.stride(0)
-        if indexer_k_cache.dtype == torch.uint8 and not emulate_fp8:
+        if indexer_int8:
+            assert not idx_cache_shuffle, "int8 indexer cache: no shuffled layout"
+            indexer_k_cache = indexer_k_cache.view(torch.int8)
+        elif indexer_k_cache.dtype == torch.uint8 and not emulate_fp8:
             indexer_k_cache = indexer_k_cache.view(_FP8_DTYPE)
         # The head tile is a byte count; the kernel indexes the cache in elements.
         idx_cache_head_tile = (
@@ -766,6 +782,7 @@ def fused_norm_rope(
         FP8_MAX=_FP8_MAX,
         USE_FNUZ=_USE_FNUZ,
         EMULATE_FP8=emulate_fp8,
+        INDEXER_INT8=indexer_int8,
         **pdl_kwargs,
     )
     return q_c_out
@@ -824,6 +841,7 @@ def _fused_q_kernel(
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
     EMULATE_FP8: tl.constexpr = False,
+    INDEX_Q_INT8: tl.constexpr = False,
 ):
     tok_idx = tl.program_id(0).to(tl.int64)
     pid = tl.program_id(1)
@@ -974,7 +992,7 @@ def _fused_q_kernel(
 
         # Index Q Quantize (from registers)
         index_q_fp8, index_q_scale = _fp8_ue8m0_quantize(
-            index_q, FP8_MAX, USE_FNUZ, EMULATE_FP8
+            index_q, FP8_MAX, USE_FNUZ, EMULATE_FP8, INDEX_Q_INT8
         )
         tl.store(
             index_q_fp8_ptr
@@ -1013,6 +1031,7 @@ def fused_q(
     has_indexer: bool = True,
     index_rope_interleave: bool = False,
     quantize_mqa: bool = True,
+    indexer_int8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse the MQA-query and indexer-query RoPE/quantization.
 
@@ -1078,7 +1097,7 @@ def fused_q(
     # fused_q is shared with the ROCm path, and the CuTeDSL module imports
     # cutlass at module scope, so only reach for it on CUDA.
     cutedsl_kernel: Callable[..., None] | None = None
-    if current_platform.is_cuda():
+    if current_platform.is_cuda() and not indexer_int8:
         from vllm.models.deepseek_v32.nvidia.ops.fused_q_cutedsl import (
             fused_q_cutedsl,
             is_fused_q_cutedsl_supported,
@@ -1111,7 +1130,10 @@ def fused_q(
         mqa_q_fp8 = q_pe_out  # unused placeholder for the fp8 pack pointer
         mqa_q = q_pe_out
 
-    index_q_fp8 = torch.empty_like(index_q, dtype=_FP8_DTYPE)
+    # int8 indexer cache: int8 queries (scale folded into the weights as for fp8).
+    index_q_fp8 = torch.empty_like(
+        index_q, dtype=torch.int8 if indexer_int8 else _FP8_DTYPE
+    )
     index_weights_out = torch.empty_like(index_weights, dtype=torch.float32)
     if cutedsl_kernel is not None:
         cutedsl_kernel(
@@ -1141,7 +1163,11 @@ def fused_q(
     emulate_fp8 = current_platform.is_cuda() and not (
         current_platform.has_device_capability(89)
     )
-    index_q_fp8_arg = index_q_fp8.view(torch.uint8) if emulate_fp8 else index_q_fp8
+    index_q_fp8_arg = (
+        index_q_fp8.view(torch.uint8)
+        if emulate_fp8 and not indexer_int8
+        else index_q_fp8
+    )
     _fused_q_kernel[(num_tokens, 3, grid_heads)](
         positions,
         q_pe,
@@ -1186,6 +1212,7 @@ def fused_q(
         FP8_MAX=_FP8_MAX,
         USE_FNUZ=_USE_FNUZ,
         EMULATE_FP8=emulate_fp8,
+        INDEX_Q_INT8=indexer_int8,
         **pdl_kwargs,
         # num_warps=1 is optimal here: each program is a single 128-element
         # rope+quant, so the kernel is program-count/occupancy bound, not

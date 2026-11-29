@@ -9,6 +9,11 @@ Provides CUDA fallback implementations of `fp8_mqa_logits` (prefill) and
 On compute capability < 8.9 (where Triton cannot emit native `fp8e4nv` PTX),
 FP8 E4M3FN bytes are decoded via integer bit manipulation to BF16 and reduced
 with BF16 tensor cores (`tl.dot(..., out_dtype=tl.float32)`).
+
+With an INT8 indexer cache (`indexer_kv_dtype="int8"`, selected by
+`q.dtype == torch.int8`), keys and queries are int8 with the same scale
+layout, and the dot runs on INT8 tensor cores (`out_dtype=tl.int32`, exact)
+with no decode step.
 """
 
 import torch
@@ -61,6 +66,7 @@ def _fp8_mqa_logits_kernel(
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EMULATE_FP8: tl.constexpr,
+    KV_INT8: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
@@ -80,7 +86,11 @@ def _fp8_mqa_logits_kernel(
     q_offs = (
         row * stride_qm + offs_h[:, None].to(tl.int64) * stride_qh + offs_d[None, :]
     )
-    if EMULATE_FP8:
+    if KV_INT8:
+        q_bf16 = tl.load(
+            q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0
+        )
+    elif EMULATE_FP8:
         q_raw = tl.load(q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0)
         q_bf16 = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
     else:
@@ -103,7 +113,11 @@ def _fp8_mqa_logits_kernel(
         valid_k = valid_col & (k_idx >= 0) & (k_idx < num_keys)
 
         k_offs = k_idx[:, None].to(tl.int64) * stride_kn + offs_d[None, :]
-        if EMULATE_FP8:
+        if KV_INT8:
+            k_bf16 = tl.load(
+                k_ptr + k_offs, mask=valid_k[:, None] & mask_d[None, :], other=0
+            )
+        elif EMULATE_FP8:
             k_raw = tl.load(
                 k_ptr + k_offs, mask=valid_k[:, None] & mask_d[None, :], other=0
             )
@@ -121,7 +135,10 @@ def _fp8_mqa_logits_kernel(
         ).to(tl.float32)
 
         # [BLOCK_H, BLOCK_D] @ [BLOCK_D, BLOCK_N] -> [BLOCK_H, BLOCK_N]
-        dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32)
+        if KV_INT8:
+            dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.int32).to(tl.float32)
+        else:
+            dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32)
         weighted = tl.sum(tl.maximum(dot, 0.0) * w[:, None], axis=0)
         scores = tl.where(valid_col, weighted * k_scale, float("-inf"))
         tl.store(
@@ -168,12 +185,15 @@ def fp8_mqa_logits_triton(
 
     q_contig = q if q.stride(-1) == 1 else q.contiguous()
     k_contig = k_quant if k_quant.stride(-1) == 1 else k_quant.contiguous()
-    emulate_fp8 = _should_emulate_fp8()
+    kv_int8 = q.dtype == torch.int8
+    if kv_int8:
+        k_contig = k_contig.view(torch.int8)  # gathered cache bytes, any 1-byte dtype
+    emulate_fp8 = _should_emulate_fp8() and not kv_int8
     q_arg = q_contig.view(torch.uint8) if emulate_fp8 else q_contig
     k_arg = k_contig.view(torch.uint8) if emulate_fp8 else k_contig
 
     block_h = max(16, triton.next_power_of_2(num_heads))
-    block_d = max(16, triton.next_power_of_2(head_dim))
+    block_d = max(32 if kv_int8 else 16, triton.next_power_of_2(head_dim))
     block_n = 64
     num_tiles = triton.cdiv(max_seqlen_k, block_n)
     num_splits = _compute_mqa_splits(num_rows, num_tiles, q.device.index)
@@ -202,6 +222,7 @@ def fp8_mqa_logits_triton(
         BLOCK_D=block_d,
         BLOCK_N=block_n,
         EMULATE_FP8=emulate_fp8,
+        KV_INT8=kv_int8,
         num_warps=4,
     )
     return out
@@ -242,6 +263,7 @@ def _fp8_paged_mqa_logits_kernel(
     CTX_2D: tl.constexpr,
     HAS_INDICES: tl.constexpr,
     EMULATE_FP8: tl.constexpr,
+    KV_INT8: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
@@ -274,7 +296,11 @@ def _fp8_paged_mqa_logits_kernel(
     q_offs = (
         row * stride_qm + offs_h[:, None].to(tl.int64) * stride_qh + offs_d[None, :]
     )
-    if EMULATE_FP8:
+    if KV_INT8:
+        q_bf16 = tl.load(
+            q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0
+        )
+    elif EMULATE_FP8:
         q_raw = tl.load(q_ptr + q_offs, mask=mask_h[:, None] & mask_d[None, :], other=0)
         q_bf16 = e4m3_uint8_to_f32(q_raw).to(tl.bfloat16)
     else:
@@ -316,7 +342,13 @@ def _fp8_paged_mqa_logits_kernel(
             + offset_in_block[:, None].to(tl.int64) * HEAD_DIM
             + offs_d[None, :]
         )
-        if EMULATE_FP8:
+        if KV_INT8:
+            k_bf16 = tl.load(
+                kv_u8_ptr.to(tl.pointer_type(tl.int8)) + k_byte_offs,
+                mask=valid_k[:, None] & mask_d[None, :],
+                other=0,
+            )
+        elif EMULATE_FP8:
             k_raw = tl.load(
                 kv_u8_ptr + k_byte_offs,
                 mask=valid_k[:, None] & mask_d[None, :],
@@ -338,7 +370,10 @@ def _fp8_paged_mqa_logits_kernel(
         scale_ptrs = (kv_u8_ptr + scale_byte_offs).to(tl.pointer_type(tl.float32))
         k_scale = tl.load(scale_ptrs, mask=valid_k, other=0.0)
 
-        dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32)
+        if KV_INT8:
+            dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.int32).to(tl.float32)
+        else:
+            dot = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32)
         weighted = tl.sum(tl.maximum(dot, 0.0) * w[:, None], axis=0)
         scores = tl.where(valid_pos, weighted * k_scale, float("-inf"))
         tl.store(
@@ -430,11 +465,13 @@ def fp8_paged_mqa_logits_triton(
     if q_flat.stride(-1) != 1:
         q_flat = q_flat.contiguous()
 
-    emulate_fp8 = _should_emulate_fp8()
+    # The cache is uint8 for every format; q's dtype selects int8 vs fp8.
+    kv_int8 = q.dtype == torch.int8
+    emulate_fp8 = _should_emulate_fp8() and not kv_int8
     q_arg = q_flat.view(torch.uint8) if emulate_fp8 else q_flat
 
     block_h = max(16, triton.next_power_of_2(num_heads))
-    block_d = max(16, triton.next_power_of_2(head_dim))
+    block_d = max(32 if kv_int8 else 16, triton.next_power_of_2(head_dim))
     block_n = 64
     num_tiles = triton.cdiv(max_model_len, block_n)
     num_splits = _compute_mqa_splits(num_rows, num_tiles, q.device.index)
@@ -471,6 +508,7 @@ def fp8_paged_mqa_logits_triton(
         CTX_2D=ctx_2d,
         HAS_INDICES=indices is not None,
         EMULATE_FP8=emulate_fp8,
+        KV_INT8=kv_int8,
         num_warps=4,
     )
     return out

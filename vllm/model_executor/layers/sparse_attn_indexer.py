@@ -676,6 +676,9 @@ def sparse_attn_indexer(
     fp8_dtype = current_platform.fp8_dtype()
     fp4_dtype = torch.uint8 if current_platform.is_xpu() else torch.int8
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
+    # indexer_kv_dtype="int8": int8 queries select the int8 K cache, which is
+    # scored only by the Triton MQA-logits kernels (no DeepGEMM int8 path).
+    use_int8_cache = q_quant.dtype == torch.int8 and not use_fp4_cache
 
     if candidate_blocks is not None:
         # Candidate blocks are request-local; the DCP-sharded logits layout
@@ -693,7 +696,7 @@ def sparse_attn_indexer(
         and xpu_ops.has_deepklox_sparse_mqa_logits()
     )
 
-    fused_mqa_topk = use_fused_mqa_topk(
+    fused_mqa_topk = not use_int8_cache and use_fused_mqa_topk(
         query_shape=q_quant.shape[1:],
         topk=topk_tokens,
         fp4_cache=use_fp4_cache,
@@ -707,7 +710,8 @@ def sparse_attn_indexer(
 
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
     chunk_decode = (
-        decode_budget > 0
+        not use_int8_cache
+        and decode_budget > 0
         and current_platform.is_device_capability_family(100)
         and not use_pcp
         and dcp_world_size == 1
@@ -1098,11 +1102,11 @@ def sparse_attn_indexer(
                             )
                         row_starts = cu_seqlen_ks[rows]
                         row_ends = cu_seqlen_ke[rows]
-                    elif _use_triton_mqa_logits():
+                    elif use_int8_cache or _use_triton_mqa_logits():
                         if (
                             use_fp4_cache
                             or q_scale_slice is not None
-                            or mqa_logits_use_mx_scales()
+                            or (mqa_logits_use_mx_scales() and not use_int8_cache)
                         ):
                             raise RuntimeError(
                                 "Triton fp8_mqa_logits fallback does not support "
@@ -1244,12 +1248,13 @@ def sparse_attn_indexer(
                 padded_q_scale = pack_seq_triton(
                     q_scale[:num_decode_tokens], decode_lens, pad_value=0
                 )
-            elif (
+            elif use_int8_cache or (
                 current_platform.is_cuda()
                 and not current_platform.has_device_capability(89)
             ):
                 # SM < 8.9 cannot compile Triton float8e4nv stores; pack raw
-                # uint8 bytes with 0x00 (+0.0 in E4M3FN).
+                # uint8 bytes with 0x00 (+0.0 in E4M3FN, 0 in int8; an int8 Q
+                # has no -inf to pad with).
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens].view(torch.uint8),
                     decode_lens,
@@ -1387,11 +1392,11 @@ def sparse_attn_indexer(
                     decode_metadata.schedule_metadata,
                     decode_width,
                 )
-        elif _use_triton_mqa_logits():
+        elif use_int8_cache or _use_triton_mqa_logits():
             if (
                 use_fp4_cache
                 or padded_q_scale is not None
-                or mqa_logits_use_mx_scales()
+                or (mqa_logits_use_mx_scales() and not use_int8_cache)
             ):
                 raise RuntimeError(
                     "Triton fp8_paged_mqa_logits fallback does not support "
