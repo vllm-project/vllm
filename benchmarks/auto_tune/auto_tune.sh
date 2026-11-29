@@ -203,11 +203,16 @@ run_benchmark() {
             if [[ -n "${OPENAI_API_KEY:-}" ]]; then
                 reset_headers=(-H "Authorization: Bearer $OPENAI_API_KEY")
             fi
-            if ! reset_response=$(curl --fail --silent --show-error -X POST \
+            if ! reset_response=$(curl --fail --silent --show-error -X POST --write-out $'\n%{http_code}' \
                 "${reset_headers[@]}" "http://${HOSTNAME}:8004/reset_prefix_cache"); then
                 echo "Prefix cache reset failed; stopping auto-tune." >&2
                 return 1
             fi
+            if [[ "${reset_response##*$'\n'}" != 2?? ]]; then
+                echo "Prefix cache reset returned a non-success HTTP status; stopping auto-tune." >&2
+                return 1
+            fi
+            reset_response=${reset_response%$'\n'*}
             if ! echo "$reset_response" | python -c \
                 'import json, sys; sys.exit(json.load(sys.stdin).get("success") is not True)'; then
                 echo "Prefix cache reset did not succeed; stopping auto-tune." >&2

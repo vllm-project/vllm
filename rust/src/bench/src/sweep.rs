@@ -438,6 +438,7 @@ mod tests {
             (200, r#"{"success": "true"}"#, false),
             (200, "not json", false),
             (401, r#"{"success": true}"#, false),
+            (300, r#"{"success": true}"#, false),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -452,7 +453,14 @@ mod tests {
                 }
                 let request = String::from_utf8(request).unwrap();
                 assert!(request.starts_with("POST /proxy/reset_prefix_cache "));
-                assert!(request.to_ascii_lowercase().contains("authorization: bearer test\r\n"));
+                let authorization: Vec<_> = request
+                    .lines()
+                    .filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("authorization").then(|| value.trim())
+                    })
+                    .collect();
+                assert_eq!(authorization, ["Bearer test"]);
                 let response = format!(
                     "HTTP/1.1 {status} test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -467,7 +475,9 @@ mod tests {
                 "--base-url",
                 &base_url,
                 "--header",
-                "Authorization=Bearer test",
+                "Authorization=Bearer replaced",
+                "--header",
+                "aUtHoRiZaTiOn=Bearer test",
             ])
             .args;
             let config = BenchConfig::from_args(&args).unwrap();

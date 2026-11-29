@@ -870,6 +870,11 @@ The Rust implementation matches Python `vllm bench serve` in:
 | `HF_HOME` | Overrides the HuggingFace cache location (default `~/.cache/huggingface`) used for tokenizers and dataset parquet shards |
 | `TOKIO_WORKER_THREADS` | Override tokio worker thread count (default: physical cores) |
 
+An explicit `--header Authorization=Bearer ...` overrides `OPENAI_API_KEY` for
+inference and cache-reset requests. The Authorization header name is
+case-insensitive; if supplied more than once, its last value wins.
+Repeated `--header` options are combined before applying that precedence.
+
 ## License
 
 Apache-2.0

@@ -109,7 +109,10 @@ cleanup scope.
     When `vllm bench serve` targets the server started by the sweep, cache resets use its explicit
     `Authorization` header if provided. Otherwise, cache resets use `OPENAI_API_KEY` when set.
     This also applies when `VLLM_USE_RUST_BENCH=1` delegates the benchmark to Rust.
-    Prefix-cache resets must report `success: true`. A failed reset prevents
+    Python uses the last `--header` group, while Rust combines repeated groups.
+    Use a single `--header` followed by all header values for portable commands.
+    Cache resets must return HTTP 2xx, and prefix-cache resets must report
+    literal JSON `success: true`. A failed reset prevents
     further measurements on that server unless cleanup succeeds, including with
     `--continue-on-error`.
     In case you are using a custom `--serve-cmd`, you can override the commands used for resetting the state by setting `--after-bench-cmd`.
@@ -121,7 +124,7 @@ reset response, rather than measuring the next benchmark point.
 The [auto-tune script](https://github.com/vllm-project/vllm/tree/main/benchmarks/auto_tune)
 also uses `OPENAI_API_KEY` for prefix cache resets. For an authenticated server,
 set it to a key accepted by `VLLM_API_KEY`. Auto-tune stops if the reset returns
-an HTTP error or does not report `success: true`, so the next measurement does
+a non-2xx HTTP status or does not report `success: true`, so the next measurement does
 not reuse the previous prefix cache.
 
 !!! note

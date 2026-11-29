@@ -21,31 +21,38 @@ pytestmark = [
 ]
 
 
+@pytest.mark.parametrize("rust_bench", [False, True])
 @pytest.mark.parametrize(
-    "reset_body,succeeds",
+    "reset_body,status,succeeds",
     [
-        ('{"success": true}', True),
-        ('{"success": false}', False),
-        ("{}", False),
-        ("null", False),
-        ('{"success": "true"}', False),
-        ("not json", False),
+        ('{"success": true}', 200, True),
+        ('{"success": false}', 200, False),
+        ("{}", 200, False),
+        ("null", 200, False),
+        ('{"success": "true"}', 200, False),
+        ("not json", 200, False),
+        ('{"success": true}', 300, False),
     ],
 )
-def test_rust_benchmark_reset_preserves_explicit_authorization(
-    monkeypatch, reset_body, succeeds
+def test_benchmark_reset_preserves_effective_authorization(
+    monkeypatch, reset_body, status, succeeds, rust_bench
 ):
-    """Rust-only options must not discard the inference credential at reset."""
+    """Reset credentials must follow each backend's repeated-header semantics."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("VLLM_USE_RUST_BENCH", "1")
+    monkeypatch.setenv("VLLM_USE_RUST_BENCH", str(int(rust_bench)))
+    if not rust_bench:
+        monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    authorization = "Bearer cli=key" if rust_bench else "Bearer env-key"
     reset_calls = []
 
     async def reset(request):
-        if request.headers.get("Authorization") != "Bearer cli=key":
+        if request.headers.get("Authorization") != authorization:
             return web.Response(status=401)
         reset_calls.append(request.path)
         if request.path == "/reset_prefix_cache":
-            return web.Response(text=reset_body, content_type="application/json")
+            return web.Response(
+                status=status, text=reset_body, content_type="application/json"
+            )
         return web.Response()
 
     async def run():
@@ -64,13 +71,17 @@ def test_rust_benchmark_reset_preserves_explicit_authorization(
                     "vllm",
                     "bench",
                     "serve",
-                    "--multi-turn",
+                    *(["--multi-turn"] if rust_bench else []),
+                    "--backend",
+                    "openai-chat",
                     "--model",
                     "stub",
                     "--base-url",
                     str(target.make_url("")).rstrip("/"),
                     "--header",
                     "authorization=Bearer cli=key",
+                    "--header",
+                    "X-Trace=trace",
                 ],
             )
 
