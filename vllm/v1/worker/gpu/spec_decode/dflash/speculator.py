@@ -410,6 +410,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.sample_col[:num_sample],
             self.draft_logits,
             num_steps=self.num_speculative_steps,
+            dp_uniform_batch=cudagraph_runtime_mode == CUDAGraphMode.FULL,
         )
         self.draft_tokens[:num_reqs] = draft_tokens.view(
             num_reqs, self.num_speculative_steps
