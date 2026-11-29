@@ -16,6 +16,7 @@ the process group.
 """
 
 import copy
+import dataclasses
 import json
 
 import pytest
@@ -81,6 +82,15 @@ from vllm.models.qwen4_exp.nvidia.moe.deployment import (
     validate_qwen4_mega_moe_deployment,
 )
 from vllm.models.qwen4_exp.nvidia.moe.experts import Qwen4MegaMoEExperts
+from vllm.models.qwen4_exp.nvidia.moe.layout import (
+    LAMPORT_DISPATCH_ROWS,
+    LAMPORT_ROWS,
+)
+from vllm.models.qwen4_exp.nvidia.moe.variants import (
+    check_landing_rows,
+    default_tuning,
+    select_variants,
+)
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.network_utils import get_open_port
@@ -467,6 +477,58 @@ def test_auto_keeps_the_default_on_unsupported_deployments(qwen4_model_config):
     assert vllm_config.parallel_config.all2all_backend != PASSTHROUGH_ALL2ALL_BACKEND
     with pytest.raises(ValueError, match=re.escape("data parallel size 3")):
         _resolved(qwen4_model_config, QWEN4_MEGA_MOE, data_parallel_size=3)
+
+
+@pytest.mark.parametrize("ep", [2, 4, 8])
+def test_select_variants_keeps_the_kernel_invariants(ep):
+    """Every hint picks kernels that work together: TcGemm's own tables only
+    with TcGemm, no direct writes or streaming with TcGemm, the Lamport
+    combine only without the cursor and the direct writes, the Lamport
+    dispatch only into TcGemm's own tables, re-armed by the Lamport combine
+    and within its landing rows, the early trigger only for FC1 behind the
+    small DispatchSort."""
+    tuning = default_tuning(ep, {}, LAMPORT_ROWS)
+    assert select_variants(tuning, 1).lamport_rows
+    for hint in range(1, 16385):
+        v = select_variants(tuning, hint)
+        assert not v.own_tables or (v.tc and v.tc_own_hint >= hint), hint
+        assert not (v.tc and (v.direct or v.stream)), hint
+        assert not v.lamport or not (v.dyn or v.direct), hint
+        assert not v.lamport_rows or (
+            v.lamport
+            and v.lamport_rows == v.tc_own_hint
+            and ep * v.lamport_rows <= LAMPORT_DISPATCH_ROWS
+        ), hint
+        assert not v.early_trigger or (v.small_dispatch and not v.tc), hint
+        assert not v.chunked or (v.dyn and not v.small_combine), hint
+        assert not v.stream or not (v.small_dispatch or v.pair), hint
+
+
+def test_tuning_refuses_unsorted_tables_without_tcgemm():
+    """Up to TINY_SORT DispatchSort leaves the tile tables to TcGemm: a
+    tuning that sends those sizes to FC1, whose output would then be zero, is
+    rejected."""
+    tuning = default_tuning(4, {}, LAMPORT_ROWS)
+    with pytest.raises(ValueError, match="TINY_SORT must not exceed TC_MAX"):
+        dataclasses.replace(tuning, tc_max=tuning.tiny_sort - 1)
+    no_tc = dataclasses.replace(tuning, tc_max=0, tiny_sort=0)
+    assert not select_variants(no_tc, 1).tc
+    with pytest.raises(ValueError, match="unknown switch points"):
+        default_tuning(4, {"TC_MAXX": 0}, LAMPORT_ROWS)
+
+
+def test_tuning_refuses_a_lamport_dispatch_past_its_landing_rows():
+    """The Lamport dispatch stores the own-table rows of every source into
+    one set of landing rows; a tuning that overflows it is rejected."""
+    wide = {"TINY_SORT": 96, "LAMPORT_DISPATCH_MAX": 96}
+    assert default_tuning(4, wide, LAMPORT_ROWS).lamport_dispatch_max == 96
+    with pytest.raises(ValueError, match="needs 8 x 128 landing rows"):
+        default_tuning(8, wide, LAMPORT_ROWS)
+    tuning = default_tuning(8, {}, LAMPORT_ROWS)
+    with pytest.raises(ValueError, match="needs 8 x 128 landing rows"):
+        check_landing_rows(
+            dataclasses.replace(tuning, tiny_sort=96, lamport_dispatch_max=96), 8
+        )
 
 
 def _rel_l2(output: torch.Tensor, expected: torch.Tensor) -> float:

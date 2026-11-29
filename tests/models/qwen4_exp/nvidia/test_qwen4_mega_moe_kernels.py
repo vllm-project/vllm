@@ -311,13 +311,10 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
         reference = Float64Reference(experts, layer)
         stock = make_flashinfer_reference(layer)
         workspace = mega_moe.workspace
-        one_rank_hints = {1, workspace.tc_max_tokens + 1, workspace.cap}
+        tuning = workspace.tuning
+        one_rank_hints = {1, tuning.tc_max + 1, workspace.cap}
         # the Lamport dispatch sends an idle rank's routing rows all the same
-        idle_hints = {
-            1,
-            workspace.lamport_dispatch_max_tokens,
-            workspace.tiny_sort_tokens + 1,
-        }
+        idle_hints = {1, tuning.lamport_dispatch_max, tuning.tiny_sort + 1}
         pool = torch.cuda.graph_pool_handle()
         failures: list[str] = []
         for hint in _sweep_hints(workspace):
@@ -390,7 +387,7 @@ def _float64_two_sided(env: dict[str, str], world_size: int, port: int | None):
         reference = Float64Reference(experts, layer)
         stock = make_flashinfer_reference(layer)
         workspace = mega_moe.workspace
-        tc = workspace.tc_max_tokens
+        tc = workspace.tuning.tc_max
         failures: list[str] = []
         for hint in sorted({1, 7, 64, tc, tc + 1, 600, 2000, workspace.cap}):
             m = _tokens_per_rank(hint, world_size)[rank]
@@ -479,13 +476,14 @@ def _no_compile_after_warmup(env: dict[str, str], world_size: int, port: int | N
 
 
 def _stress_hints(workspace) -> list[int]:
-    tc = workspace.tc_max_tokens
+    tuning = workspace.tuning
+    tc = tuning.tc_max
     hints = {
         *(1, 8, 16, 17, 64, 65, 128, tc, tc + 1, 300, 513, 700, 1100),
-        workspace.small_dispatch_tokens + 1,
+        tuning.small_dispatch + 1,
         2600,
-        workspace.chunked_min_tokens + 7,
-        workspace.stream_min_tokens + 3,
+        tuning.chunked_min + 7,
+        tuning.stream_min + 3,
     }
     return sorted(h for h in hints if h <= min(workspace.cap, 7000))
 

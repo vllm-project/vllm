@@ -9,9 +9,9 @@ buffer and compiled kernel and is shared by all MoE layers; each layer only
 brings its weights. Launches never synchronize with the host and are
 CUDA-graph capturable.
 
-The kernel variants switch at token counts per rank (`_SWITCH_POINTS`). Tests
-and benchmarks tune a workspace through its `overrides` at creation or by
-setting its tuning attributes, never through the environment.
+Which kernels a call runs is decided in `variants.py`. Tests and benchmarks
+tune a workspace through its `overrides` at creation or its `tuning`, never
+through the environment.
 """
 
 from collections.abc import Mapping
@@ -34,7 +34,6 @@ from .layout import (
     EP_SIZES,
     HIDDEN,
     INTER,
-    LAMPORT_DISPATCH_ROWS,
     ROW_BYTES,
     SF_BYTES,
     SLOTS,
@@ -47,70 +46,17 @@ from .layout import (
 from .tc_gemm import FLAG_WORDS as TC_FLAG_WORDS
 from .tc_gemm import TcGemm, job_flag_words, tensor_maps
 from .tc_gemm import max_tokens as tc_limit
-
-_OFF = 1 << 30
+from .variants import (
+    TC_OWN_HINTS,
+    Tuning,
+    Variants,
+    check_landing_rows,
+    default_tuning,
+    select_variants,
+)
 
 # Above TcGemm the N-tile 256 wins on every EP: FC1 reads A half as often.
 _TILE_N = 256
-
-# Kernel variant switch points in tokens per rank, per EP size where they
-# differ. A workspace's `overrides` replace them by name; a `*_MIN` of `_OFF`
-# or a `*_MAX`, `SMALL_*` or TINY_SORT of 0 turns its variant off.
-_SWITCH_POINTS: dict[str, int | dict[int, int]] = {
-    # Up to 256 received tokens DispatchSort does not sort and TcGemm builds
-    # its expert tables from the received routing; on DEP8 up to 512, which
-    # pays only with the Lamport dispatch.
-    "TINY_SORT": {2: 128, 4: 64, 8: 64},
-    # Up to these sizes (and TINY_SORT) the Lamport dispatch: no exchange
-    # signals, TcGemm polls the landing rows.
-    "LAMPORT_DISPATCH_MAX": {2: 112, 4: 64, 8: 64},
-    "SMALL_DISPATCH": {2: 2048, 4: 1920, 8: 1664},
-    "SMALL_COMBINE": 112,
-    # DEP8: with the direct writes
-    "COMBINE_DYN_MIN": {2: 1280, 4: 1024, 8: 192},
-    # Without the direct writes the flat combine up to LAMPORT_ROWS is Lamport,
-    # which wins below these sizes; on DEP2 the direct writes never pay.
-    "DIRECT_MIN": {2: _OFF, 4: 513, 8: 192},
-    "CHUNKED_MIN": {2: 3584, 4: 3456, 8: 3072},
-    # The streaming dispatch does not pay off with a single peer; below these
-    # sizes the non-streaming path (tile pairs, exact FC1 prefetch) wins, also
-    # with skewed routing.
-    "STREAM_MIN": {2: _OFF, 4: 6400, 8: 5120},
-    "EVICT_FIRST_MAX": 6144,
-    # only with the small DispatchSort (up to SMALL_DISPATCH)
-    "EARLY_TRIGGER_MAX": {2: 768, 4: 1920, 8: 768},
-    "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736},
-    # One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) replaces FC1
-    # and FC2 up to this many tokens per rank: past about 20 rows per local
-    # expert its jobs of up to 32 tokens start reading the weights twice, hot
-    # experts much earlier. The bounds must hold with skewed routing (max /
-    # mean expert load 19); uniform routing alone would allow DEP2 448 and
-    # DEP4 192.
-    "TC_MAX": {2: 432, 4: 176, 8: 104},
-    # DEP8: the whole flat combine (below CHUNKED_MIN)
-    "REDUCE_SPLIT_MAX": {2: 640, 4: 512, 8: 3071},
-    "FEW_CTAS_MAX": 16,
-    # FC1's A-scale warp pays once the experts get about 140 rows each (7168
-    # received tokens).
-    "FC1_SFA_WARP_MIN": {n: 7168 // n for n in EP_SIZES},
-}
-
-# TcGemm's own tables are built for up to these many tokens per source.
-_TC_OWN_HINTS = (8, 16, 32, 64, 128)
-
-
-def _own_rows(hint: int) -> int:
-    """Rows per source of TcGemm's own tables for `hint` tokens per rank."""
-    return next(b for b in _TC_OWN_HINTS if hint <= b)
-
-
-_NO_TINY_SORT = (
-    "qwen4_mega_moe: up to TINY_SORT tokens per rank DispatchSort does not "
-    "sort and TcGemm builds its own expert tables, so TINY_SORT must not "
-    f"exceed TC_MAX nor the {_TC_OWN_HINTS[-1]} tokens TcGemm's own tables are "
-    "built for; a one-CTA sort for these sizes is not implemented. Override "
-    "TINY_SORT with 0 to sort them with all DispatchSort CTAs instead."
-)
 
 # Streaming dispatch: DispatchSort only exchanges the routing and sends the
 # rows of the first _STREAM_EARLY local experts; FC1's first _PUSH_CTAS CTAs
@@ -128,21 +74,6 @@ _PUSH_CTAS = 48
 # rows per expert; the DEP4 and DEP8 windows reach past that).
 _FC1_PREFETCH_TILES = 1
 _FC1_GUESSED_PREFETCH_TILES = 2
-
-
-def _switch_points(num_ranks: int, overrides: Mapping[str, int]) -> dict[str, int]:
-    unknown = overrides.keys() - _SWITCH_POINTS.keys()
-    if unknown:
-        raise ValueError(
-            f"qwen4_mega_moe: unknown switch points {sorted(unknown)}; "
-            f"known: {sorted(_SWITCH_POINTS)}"
-        )
-    points = {}
-    for name, default in _SWITCH_POINTS.items():
-        if isinstance(default, dict):
-            default = default[num_ranks]
-        points[name] = int(overrides.get(name, default))
-    return points
 
 
 @dataclass
@@ -173,12 +104,11 @@ class Qwen4MegaMoEWorkspace:
     """Symmetric buffer, scratch and compiled kernels of one EP group; the
     group's size is the EP size the kernels are compiled for.
 
-    `overrides` replace switch points of `_SWITCH_POINTS` by name. The
-    `*_tokens` attributes, `small_ctas`, `few_ctas`, `num_chunks` and
-    `reduce_warps` are tuning attributes: every call picks its kernel variants
-    from them (compiled on first use), so tests and benchmarks may set them
-    between calls. TcGemm's tables are sized at creation for `tc_max_tokens`
-    and `tiny_sort_tokens`: raise those only through `overrides`.
+    `overrides` replace switch points of `SWITCH_POINTS` by name. Every call
+    picks its kernel variants (compiled on first use) from `tuning`, which
+    tests and benchmarks may replace between calls; an assigned `Tuning` is
+    checked against what the workspace was sized for (TcGemm's tables for
+    TC_MAX at creation, the Lamport landing rows).
     """
 
     def __init__(
@@ -239,87 +169,22 @@ class Qwen4MegaMoEWorkspace:
         dist.barrier(group=group)
 
         self.overrides = dict(overrides or {})
-        points = _switch_points(geo.num_ranks, self.overrides)
-        # Up to this many tokens (256 received, num_ranks x hint; DEP8 512)
-        # TcGemm builds its expert tables from the received routing and
-        # DispatchSort does not sort.
-        self.tiny_sort_tokens = points["TINY_SORT"]
-        # Up to these many tokens DispatchSort and Combine run on small_ctas
-        # CTAs instead of one per SM; up to few_ctas_max_tokens on few_ctas
-        # CTAs: fewer arrivals to count, more SMs free for TcGemm.
-        self.small_dispatch_tokens = points["SMALL_DISPATCH"]
-        self.small_combine_tokens = points["SMALL_COMBINE"]
-        self.small_ctas = 48
-        self.few_ctas = 8
-        self.few_ctas_max_tokens = points["FEW_CTAS_MAX"]
-        # From this many tokens, Combine claims rows from an atomic cursor
-        # instead of a fixed stride (the chunked combine always does).
-        self.combine_dyn_min_tokens = points["COMBINE_DYN_MIN"]
-        # From this many tokens, rows with a single local expert go from the
-        # FC2 epilogue straight to the home rank's combine slot (skip acc and
-        # the Combine push).
-        self.direct_min_tokens = points["DIRECT_MIN"]
-        # From this many tokens, the combine reduces num_chunks token chunks
-        # on reduce_warps warps per CTA while later chunks are still being
-        # pushed.
-        self.chunked_min_tokens = points["CHUNKED_MIN"]
-        self.num_chunks = 8
-        self.reduce_warps = 3
-        # Up to this many tokens, the flat combine reduces each token on two
-        # warps (column halves): one round of loads instead of two.
-        self.reduce_split_max_tokens = points["REDUCE_SPLIT_MAX"]
-        # Up to this many tokens the flat combine (TcGemm's sizes) stores the
+        # Up to LAMPORT_ROWS (at most cap) tokens the flat combine stores the
         # rows into the home ranks' armed landing rows without completion
-        # signals: as many as it has landing rows per source (LAMPORT_ROWS, at
-        # most cap).
-        self.lamport_max_tokens = sl.lrows
-        # From this many tokens, the streaming dispatch (see _STREAM_GROUP).
-        self.stream_min_tokens = points["STREAM_MIN"]
-        # Up to this many tokens, the GEMMs load their weights L2 evict-first
-        # so the weight stream does not push FC1's output out of L2.
-        self.evict_first_max_tokens = points["EVICT_FIRST_MAX"]
-        # Up to this many tokens (above TcGemm, with the small DispatchSort),
-        # DispatchSort (with PDL) launches FC1 right after its own grid
-        # dependency wait instead of after the exchange.
-        self.early_trigger_max_tokens = points["EARLY_TRIGGER_MAX"]
-        # From this many tokens (without the streaming dispatch), FC1 runs on
-        # (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
-        # weight stages of same-expert pairs by TMA multicast; DispatchSort
-        # then lists the experts with an even tile count first.
-        self.fc1_pair_min_tokens = points["FC1_PAIR_MIN"]
-        # From this many tokens, one FC1 warp loads the A scales with 16 B
-        # loads instead of 4 B LDGSTS per scale atom.
-        self.fc1_sfa_warp_min_tokens = points["FC1_SFA_WARP_MIN"]
-        # Up to this many tokens one TcGemm launch replaces FC1 and FC2 (no
-        # direct writes); up to tiny_sort_tokens (where DispatchSort does not
-        # sort) it builds its tables from the received routing. Its tables are
-        # sized for tc_max_tokens here.
-        self.tc_max_tokens = points["TC_MAX"]
-        if self.tc_max_tokens > tc_limit(geo):
+        # signals.
+        tuning = default_tuning(geo.num_ranks, self.overrides, sl.lrows)
+        if tuning.tc_max > tc_limit(geo):
             raise ValueError(
-                f"qwen4_mega_moe: TC_MAX={self.tc_max_tokens} is above "
+                f"qwen4_mega_moe: TC_MAX={tuning.tc_max} is above "
                 f"{tc_limit(geo)} tokens per rank, the most TcGemm's tables can "
                 f"address ({geo.num_ranks} x that many received rows, 16-bit "
                 "list positions)."
             )
-        if self.tiny_sort_tokens > min(self.tc_max_tokens, _TC_OWN_HINTS[-1]):
-            raise ValueError(_NO_TINY_SORT)
-        # Up to this many tokens (and tiny_sort_tokens, with the Lamport
-        # combine) the Lamport dispatch: every token slot of TcGemm's own
-        # tables goes into the receivers' landing rows, no exchange signals.
-        self.lamport_dispatch_max_tokens = points["LAMPORT_DISPATCH_MAX"]
-        top = min(self.lamport_dispatch_max_tokens, self.tiny_sort_tokens)
-        if top > 0 and geo.num_ranks * _own_rows(top) > LAMPORT_DISPATCH_ROWS:
-            raise ValueError(
-                f"qwen4_mega_moe: the Lamport dispatch up to {top} tokens per "
-                f"rank needs {geo.num_ranks} x {_own_rows(top)} landing rows, "
-                f"more than the {LAMPORT_DISPATCH_ROWS} of the workspace; lower "
-                "LAMPORT_DISPATCH_MAX."
-            )
-        self._tc_tokens = min(self.cap, self.tc_max_tokens)
+        self._tc_tokens = min(self.cap, tuning.tc_max)
+        self.tuning = tuning
         self.tc_flags = torch.zeros(TC_FLAG_WORDS, dtype=torch.int32, device=device)
         self.tc_job_flags = torch.zeros(
-            job_flag_words(geo, geo.num_ranks * self._tc_tokens, _TC_OWN_HINTS[-1]),
+            job_flag_words(geo, geo.num_ranks * self._tc_tokens, TC_OWN_HINTS[-1]),
             dtype=torch.int32,
             device=device,
         )
@@ -341,40 +206,47 @@ class Qwen4MegaMoEWorkspace:
         self.handle = None
         self.buf = None
 
+    @property
+    def tuning(self) -> Tuning:
+        return self._tuning
+
+    @tuning.setter
+    def tuning(self, tuning: Tuning) -> None:
+        if min(tuning.tc_max, self.cap) > self._tc_tokens:
+            raise ValueError(
+                f"qwen4_mega_moe: TcGemm's tables hold {self._tc_tokens} tokens "
+                f"per rank (TC_MAX at workspace creation), got tc_max "
+                f"{tuning.tc_max}"
+            )
+        if tuning.lamport_max > self.sl.lrows:
+            raise ValueError(
+                f"qwen4_mega_moe: the Lamport combine has {self.sl.lrows} landing "
+                f"rows per source, got lamport_max {tuning.lamport_max}"
+            )
+        check_landing_rows(tuning, self.geo.num_ranks)
+        self._tuning = tuning
+        self._variants: dict[int, Variants] = {}
+
+    def variants(self, hint: int) -> Variants:
+        """`select_variants` of the workspace's tuning, cached per hint."""
+        v = self._variants.get(hint)
+        if v is None:
+            v = self._variants[hint] = select_variants(self._tuning, hint)
+        return v
+
     def warmup_hints(self) -> list[int]:
-        """One token-count hint per distinct kernel variant."""
-        bounds = {
-            self.cap,
-            self.tiny_sort_tokens,
-            self.small_combine_tokens,
-            self.combine_dyn_min_tokens,
-            self.small_dispatch_tokens,
-            self.small_dispatch_tokens + 1,
-            self.direct_min_tokens,
-            self.chunked_min_tokens,
-            self.stream_min_tokens,
-        }
-        if self.evict_first_max_tokens:
-            bounds |= {self.evict_first_max_tokens, self.evict_first_max_tokens + 1}
-        b = self.early_trigger_max_tokens
-        bounds |= {max(b - 1, 1), b, b + 1}
-        b = self.tiny_sort_tokens
-        bounds |= {max(b - 1, 1), b, b + 1}
-        b = self.lamport_dispatch_max_tokens
-        bounds |= {max(b, 1), b + 1}
-        bounds |= {self.fc1_pair_min_tokens, self.fc1_sfa_warp_min_tokens}
-        bounds |= {self.tc_max_tokens, self.tc_max_tokens + 1}
-        bounds |= {self.reduce_split_max_tokens, self.reduce_split_max_tokens + 1}
-        bounds |= {self.few_ctas_max_tokens, self.few_ctas_max_tokens + 1}
-        bounds |= {self.lamport_max_tokens, self.lamport_max_tokens + 1}
-        bounds |= {b + d for b in _TC_OWN_HINTS for d in (0, 1)}
-        return sorted({min(b, self.cap) for b in bounds})
+        """The first token-count hint of each distinct set of kernel
+        variants up to the capacity."""
+        first: dict[Variants, int] = {}
+        for hint in range(1, self.cap + 1):
+            first.setdefault(self.variants(hint), hint)
+        return sorted(first.values())
 
     def _ctas(self, small: bool, few: bool) -> int:
         """CTAs of DispatchSort or Combine: one per SM unless `small`."""
         if not small:
             return self._num_sms
-        return self.few_ctas if few else self.small_ctas
+        return self._tuning.few_ctas if few else self._tuning.small_ctas
 
     def _dispatch_kernel(self, num_ctas: int, **variant):
         key = (num_ctas, *sorted(variant.items()))
@@ -487,18 +359,13 @@ class Qwen4MegaMoEWorkspace:
         self,
         w: Qwen4MegaMoEWeights,
         evict_first: bool,
-        hint: int,
-        own: bool,
+        own_hint: int,
         lamport: bool,
     ):
-        """`own`: TcGemm builds its tables from the received routing; then
-        DispatchSort launches it at its start and it waits for the exchange
-        itself (`lamport`: polls the Lamport dispatch's landing rows)."""
-        if hint > self._tc_tokens:
-            raise RuntimeError(
-                f"qwen4_mega_moe: TcGemm's tables hold {self._tc_tokens} tokens "
-                f"per rank (TC_MAX at workspace creation), got {hint}"
-            )
+        """`own_hint` > 0: TcGemm builds its tables from the received routing
+        of up to that many tokens per source; then DispatchSort launches it at
+        its start and it waits for the exchange itself (`lamport`: polls the
+        Lamport dispatch's landing rows)."""
         tmap13, tmap2 = self.tc_tensor_maps(w)
         args = [
             Int64(self.buf.data_ptr()),
@@ -517,7 +384,6 @@ class Qwen4MegaMoEWorkspace:
             Int64(self.tc_job_flags.data_ptr()),
             Int64(self.tc_flags.data_ptr()),
         ]
-        own_hint = _own_rows(hint) if own else 0
         key = (evict_first, own_hint, lamport)
         fn = self._tc_fns.get(key)
         if fn is None:
@@ -551,50 +417,28 @@ class Qwen4MegaMoEWorkspace:
         topk_weights = topk_weights.float().contiguous()
         hs = hidden_states.contiguous()
         hint = num_tokens_hint if num_tokens_hint is not None else m
-        # DispatchSort does not sort: TcGemm (tc holds, tiny_sort_tokens <=
-        # tc_max_tokens) builds its own tables
-        own = hint <= self.tiny_sort_tokens
-        small = own or hint <= self.small_dispatch_tokens
-        stream = not small and hint >= self.stream_min_tokens
-        # TcGemm does not push the streaming dispatch's rows.
-        tc = not stream and hint <= self.tc_max_tokens
-        direct = not tc and hint >= self.direct_min_tokens
-        pair = not stream and hint >= self.fc1_pair_min_tokens
-        # The early trigger pays only for FC1: launched before the exchange, its
-        # guessed prefetch overlaps it (waiting for the tile tables would not).
-        # TcGemm has no guessed prefetch.
-        early = not tc and small and hint <= self.early_trigger_max_tokens
-        few = hint <= self.few_ctas_max_tokens
-        small_c = hint <= self.small_combine_tokens
-        chunked = not small_c and hint >= self.chunked_min_tokens
-        dyn = chunked or hint >= self.combine_dyn_min_tokens
-        lamport = not (dyn or direct) and hint <= self.lamport_max_tokens
-        # The Lamport combine re-arms the Lamport dispatch's landing rows.
-        lamport_rows = 0
-        if own and lamport and 0 < hint <= self.lamport_dispatch_max_tokens:
-            lamport_rows = _own_rows(hint)
-
+        v = self.variants(hint)
         disp = self._dispatch_kernel(
-            self._ctas(small, few),
-            pdl=not stream,
-            direct_write_home_rank=direct,
-            stream_group=_STREAM_GROUP if stream else 0,
-            early_groups=_STREAM_EARLY // _STREAM_GROUP if stream else 0,
-            early_trigger=early or own,
-            pair_order=pair,
-            sort=not own,
-            lamport_rows=lamport_rows,
+            self._ctas(v.small_dispatch, v.few_ctas),
+            pdl=not v.stream,
+            direct_write_home_rank=v.direct,
+            stream_group=_STREAM_GROUP if v.stream else 0,
+            early_groups=_STREAM_EARLY // _STREAM_GROUP if v.stream else 0,
+            early_trigger=v.early_trigger or v.own_tables,
+            pair_order=v.pair,
+            sort=not v.own_tables,
+            lamport_rows=v.lamport_rows,
         )
         comb = self._combine_kernel(
-            self._ctas(small_c, few),
-            dyn=dyn,
-            direct_write_home_rank=direct,
-            chunked=chunked,
-            num_chunks=self.num_chunks,
-            reduce_warps=self.reduce_warps,
-            reduce_split=not chunked and hint <= self.reduce_split_max_tokens,
-            lamport=lamport,
-            lamport_rows=lamport_rows,
+            self._ctas(v.small_combine, v.few_ctas),
+            dyn=v.dyn,
+            direct_write_home_rank=v.direct,
+            chunked=v.chunked,
+            num_chunks=self._tuning.num_chunks,
+            reduce_warps=self._tuning.reduce_warps,
+            reduce_split=v.reduce_split,
+            lamport=v.lamport,
+            lamport_rows=v.lamport_rows,
         )
         disp(
             Int64(hs.data_ptr()),
@@ -607,13 +451,11 @@ class Qwen4MegaMoEWorkspace:
             Int64(self.lws.data_ptr()),
             _stream(),
         )
-        evict_first = hint <= self.evict_first_max_tokens
-        if tc:
-            self._tc(w, evict_first, hint, own, lamport_rows > 0)
+        if v.tc:
+            self._tc(w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0)
         else:
-            sfa_warp = hint >= self.fc1_sfa_warp_min_tokens
-            self._fc1(w, stream, evict_first, pair, sfa_warp, early)
-            self._fc2(w, direct, evict_first)
+            self._fc1(w, v.stream, v.evict_first, v.pair, v.sfa_warp, v.early_trigger)
+            self._fc2(w, v.direct, v.evict_first)
         return self._combine_into(comb, output, topk_ids, m)
 
     def _combine_into(self, comb, output, topk_ids, m: int) -> torch.Tensor:
