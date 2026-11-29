@@ -356,3 +356,85 @@ def test_collective_rpc_poll_discards_stale_without_blocking():
     assert fut.poll() is True
     assert fut.done()
     assert fut.result() == ["ok-0-retry", "ok-1-retry"]
+
+
+def test_collective_rpc_poll_preserves_pending_overflow_read():
+    """Verify real MessageQueue preserves a pending overflow socket read across
+    non-blocking poll() calls when dequeue(timeout=0.0) consumes the SHM
+    overflow marker before the socket payload arrives.
+    """
+    import threading
+    import time
+
+    from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+
+    writer = MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=4)
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+
+    ready_err: list[Exception] = []
+
+    def _wait_reader():
+        try:
+            reader.wait_until_ready()
+        except Exception as e:
+            ready_err.append(e)
+
+    t = threading.Thread(target=_wait_reader, daemon=True)
+    t.start()
+    writer.wait_until_ready()
+    t.join(timeout=5.0)
+    assert not ready_err
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda req: None)
+    executor.response_mqs = [reader]
+
+    # Issue a non-blocking RPC (call_id=1).
+    fut = executor.collective_rpc("big_payload", non_block=True)
+    call_id = executor._next_rpc_id
+    payload = b"A" * 4096  # > max_chunk_bytes (1024), triggers overflow path
+
+    # Intercept local_socket.send_multipart so writer.enqueue() writes the SHM
+    # overflow marker (buf[0] = 1) first while deferring the ZMQ socket send.
+    real_send = writer.local_socket.send_multipart
+    deferred_sends: list[tuple[Any, dict[str, Any]]] = []
+    writer.local_socket.send_multipart = lambda *a, **kw: deferred_sends.append((a, kw))
+    try:
+        writer.enqueue((call_id, WorkerProc.ResponseStatus.SUCCESS, payload))
+    finally:
+        writer.local_socket.send_multipart = real_send
+    assert len(deferred_sends) == 1
+
+    # First poll() consumes the SHM overflow marker via dequeue(timeout=0.0),
+    # hits TimeoutError on local_socket, and must preserve _pending_overflow
+    # so it returns False without losing the pending socket read.
+    assert fut.poll() is False
+    assert reader._pending_overflow is True
+    assert reader.readable() is False
+
+    # Now deliver the deferred overflow payload on local_socket.
+    send_args, send_kwargs = deferred_sends.pop()
+    real_send(*send_args, **send_kwargs)
+
+    deadline = time.monotonic() + 2.0
+    while not fut.poll():
+        assert time.monotonic() < deadline, "Timed out waiting for overflow reply"
+        time.sleep(0.005)
+
+    assert reader._pending_overflow is False
+    assert fut.result() == [payload]
+
+    # Subsequent regular overflow enqueue() also succeeds cleanly.
+    fut2 = executor.collective_rpc("big_payload_2", non_block=True)
+    payload2 = b"B" * 4096
+    writer.enqueue((executor._next_rpc_id, WorkerProc.ResponseStatus.SUCCESS, payload2))
+    deadline = time.monotonic() + 2.0
+    while not fut2.poll():
+        assert time.monotonic() < deadline, "Timed out waiting for second overflow"
+        time.sleep(0.005)
+    assert fut2.result() == [payload2]

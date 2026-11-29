@@ -216,7 +216,7 @@ def test_custom_executor_async(distributed_executor_backend, tmp_path):
 class _FakeResponseMQ:
     """Stands in for a worker response MessageQueue."""
 
-    def __init__(self, responses: list[tuple[Any, Any]]):
+    def __init__(self, responses: list[tuple[int, Any, Any]]):
         self._responses = list(responses)
 
     def dequeue(self, timeout: float | None = None):
