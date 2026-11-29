@@ -4,9 +4,10 @@
 
   out[r, :] = table[ids[rows[r]], col_start : col_start + ncols] * scale
 
-replaces the gather over all 42 layers' columns, the scale multiply and the copy into the static
-per-layer-embedding buffer (three passes over [T, 10752] in the eager path) with one pass over the
-columns that are needed. Ids outside [0, vocab) map to row 0, as in ``get_per_layer_inputs``.
+replaces the gather over all 42 layers' columns, the scale multiply and the copy
+into the static per-layer-embedding buffer (three passes over [T, 10752] in the
+eager path) with one pass over the columns that are needed. Ids outside [0, vocab)
+map to row 0, as in `get_per_layer_inputs`.
 """
 
 import torch
@@ -30,7 +31,8 @@ def _ple_embed_gather_kernel(
     HAS_ROWS: tl.constexpr,
 ):
     r = tl.program_id(0)
-    if HAS_ROWS:
+    # HAS_ROWS is a Triton constexpr; keep this as a compile-time branch.
+    if HAS_ROWS:  # noqa: SIM108
         src = tl.load(rows_ptr + r)
     else:
         src = r
@@ -54,9 +56,10 @@ def gemma4_ple_embed_gather(
     ncols: int,
     num_rows: int,
 ) -> None:
-    """Write ``num_rows`` rows of the scaled embedding columns into ``out`` ([>=num_rows, ncols]).
+    """Write `num_rows` rows of the scaled embedding columns into `out`
+    ([>=num_rows, ncols]).
 
-    ``rows`` (int tensor, optional) selects which entries of ``ids`` are looked up.
+    `rows` (int tensor, optional) selects which entries of `ids` are looked up.
     """
     assert table.stride(1) == 1 and out.stride(1) == 1
     BLOCK = 512

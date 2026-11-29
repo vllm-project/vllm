@@ -2460,8 +2460,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
-    # With --kv-sharing-fast-prefill: per-layer inputs of the self-decoder layers over all tokens,
-    # those of the KV-shared cross-decoder layers only on the sampled positions it runs on
+    # With --kv-sharing-fast-prefill: per-layer inputs of the self-decoder layers over
+    # all tokens, those of the KV-shared cross-decoder layers only on the sampled
+    # positions it runs on
     "VLLM_ROCM_GEMMA4_PLE_SPLIT": lambda: bool(
         int(os.getenv("VLLM_ROCM_GEMMA4_PLE_SPLIT", "1"))
     ),

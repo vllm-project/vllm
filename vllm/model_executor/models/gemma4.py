@@ -39,7 +39,6 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.fusion.gemma4_ple_embed import gemma4_ple_embed_gather
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
@@ -48,6 +47,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
+from vllm.model_executor.layers.fusion.gemma4_ple_embed import gemma4_ple_embed_gather
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -841,9 +841,12 @@ class Gemma4DecoderLayer(nn.Module):
 def _ple_model_projection(
     proj: ColumnParallelLinear, x: torch.Tensor, row_start: int, num_rows: int
 ) -> torch.Tensor:
-    """x @ W[row_start : row_start + num_rows]^T for a slice of per_layer_model_projection."""
+    """X @ W[row_start : row_start + num_rows]^T for a slice of
+    per_layer_model_projection."""
     weight = proj.weight[row_start : row_start + num_rows]
-    return proj.quant_method._gemm_impl(proj, x, weight, None)
+    return proj.quant_method._gemm_impl(  # type: ignore[attr-defined]
+        proj, x, weight, None
+    )
 
 
 def _run_decoder_layers(
@@ -1079,8 +1082,9 @@ class Gemma4CrossDecoderLayers(nn.Module):
     def project_per_layer_inputs(
         self, inputs_embeds: torch.Tensor, per_layer_embeds: torch.Tensor
     ) -> torch.Tensor:
-        """Same ops as Gemma4SelfDecoderLayers.project_per_layer_inputs, for this module's
-        layers only: per_layer_embeds is (num_tokens, num_layers_here, per_layer_dim)."""
+        """Same ops as Gemma4SelfDecoderLayers.project_per_layer_inputs, for this
+        module's layers only: per_layer_embeds is (num_tokens, num_layers_here,
+        per_layer_dim)."""
         assert self.per_layer_model_projection is not None
         assert self.per_layer_projection_norm is not None
         num_layers = len(self.decoder_layers)
@@ -1353,10 +1357,11 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         return self.self_decoder.embed_input_ids(input_ids)
 
     def enable_ple_split(self) -> bool:
-        """Fast prefill with split per-layer inputs: the caller (Gemma4ForConditionalGeneration)
-        stores the raw per-layer embeddings of the self-decoder layers only
-        (``gemma4_ple_embed_gather``) and passes the token ids; the cross-decoder layers' inputs are
-        computed on the sampled positions inside the cross-decoder graph."""
+        """Fast prefill with split per-layer inputs: the caller
+        (Gemma4ForConditionalGeneration) stores the raw per-layer embeddings of the
+        self-decoder layers only (`gemma4_ple_embed_gather`) and passes the token ids;
+        the cross-decoder layers' inputs are computed on the sampled positions inside
+        the cross-decoder graph."""
         if (
             not self.fast_prefill_enabled
             or self.embed_tokens_per_layer is None
@@ -1375,8 +1380,9 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         self.self_decoder.ple_split = True
         self.cross_decoder.ple_split = True
         self.num_ple_self_layers = len(self.self_decoder.decoder_layers)
-        # raw (embedding-table) per-layer inputs of the cross-decoder layers on the sampled
-        # positions, and the token embeddings of those positions (inputs of the projection)
+        # raw (embedding-table) per-layer inputs of the cross-decoder layers on the
+        # sampled positions, and the token embeddings of those positions (inputs of
+        # the projection)
         self.per_layer_inputs = torch.zeros(
             (
                 self.positions.shape[0],
@@ -1443,10 +1449,10 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         if self.ple_split:
             assert inputs_embeds is not None and ple_token_ids is not None
             assert per_layer_inputs is not None
-            # Cross-decoder inputs of the layers it owns, only for the positions it runs on.
-            # Read before the self-decoder runs.
+            # Cross-decoder inputs of the layers it owns, only for the positions
+            # it runs on. Read before the self-decoder runs.
             num_cross_rows = (
-                logits_indices_padded.size(0)
+                logits_indices_padded.size(0)  # type: ignore[union-attr]
                 if has_fast_prefill_indices
                 else batch_size
             )
@@ -1463,7 +1469,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             gemma4_ple_embed_gather(
                 ple_token_ids,
                 logits_indices_padded if has_fast_prefill_indices else None,
-                self.embed_tokens_per_layer.weight,
+                self.embed_tokens_per_layer.weight,  # type: ignore[union-attr]
                 self.embed_scale_per_layer,
                 self.per_layer_inputs[:num_cross_rows].view(num_cross_rows, -1),
                 self.num_ple_self_layers * dim,

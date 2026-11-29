@@ -40,7 +40,6 @@ from transformers.models.gemma4.image_processing_gemma4 import (
 
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.fusion.gemma4_ple_embed import gemma4_ple_embed_gather
 from vllm.config.model import get_served_model_name
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.distributed import (
@@ -51,6 +50,7 @@ from vllm.distributed import (
 )
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.gemma4_ple_embed import gemma4_ple_embed_gather
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -1264,8 +1264,9 @@ class Gemma4ForConditionalGeneration(
             if ple_dim is not None and ple_dim > 0:
                 embed = self.language_model.model.embed_tokens
                 max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-                # With split per-layer inputs only the self-decoder layers' raw embeddings
-                # are cached here for all tokens (Gemma4Model.enable_ple_split).
+                # With split per-layer inputs only the self-decoder layers' raw
+                # embeddings are cached here for all tokens
+                # (Gemma4Model.enable_ple_split).
                 self.ple_split = (
                     envs.VLLM_ROCM_GEMMA4_PLE_SPLIT
                     and vllm_config.cache_config.kv_sharing_fast_prefill
@@ -2433,7 +2434,7 @@ class Gemma4ForConditionalGeneration(
                 gemma4_ple_embed_gather(
                     self.ple_token_ids,
                     None,
-                    lm.embed_tokens_per_layer.weight,
+                    lm.embed_tokens_per_layer.weight,  # type: ignore[union-attr]
                     lm.embed_scale_per_layer,
                     self.per_layer_embeddings.view(
                         self.per_layer_embeddings.shape[0], -1
