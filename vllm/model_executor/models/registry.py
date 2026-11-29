@@ -153,6 +153,10 @@ _TEXT_GENERATION_MODELS = {
         "LongcatFlashNgramForCausalLM",
     ),
     "Mamba2ForCausalLM": ("mamba2", "Mamba2ForCausalLM"),
+    "MiniCPM5MoEForCausalLM": (
+        "vllm.models.minicpm5_moe",
+        "MiniCPM5MoEForCausalLM",
+    ),
     "MiniCPMForCausalLM": ("minicpm", "MiniCPMForCausalLM"),
     "MiniCPM3ForCausalLM": ("minicpm3", "MiniCPM3ForCausalLM"),
     "MiniMaxM2ForCausalLM": ("minimax_m2", "MiniMaxM2ForCausalLM"),
@@ -1650,14 +1654,6 @@ class _ModelRegistry:
         """Check support for HC SP without changing MoE parallelism."""
         model_info, _ = self.inspect_model_cls(architectures, model_config)
         return model_info.supports_hc_sp
-
-    def is_transcription_only_model(
-        self,
-        architectures: str | list[str],
-        model_config: ModelConfig,
-    ) -> bool:
-        model_info, _ = self.inspect_model_cls(architectures, model_config)
-        return model_info.supports_transcription_only
 
 
 def _resolve_module_name(mod_relname: str) -> str:
