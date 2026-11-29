@@ -247,23 +247,15 @@ pub(crate) async fn render_completion<S: RenderContext>(
     body: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Result<Json<Vec<GenerateRequest>>, ApiError> {
     let Json(body) = body?;
-    let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
-    let lora_resolution = state.resolve_model(requested_model).await;
-    let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
     let n = body.n;
     let stream = body.stream;
     let stream_options = body.stream_options.clone();
     let return_token_ids = body.return_token_ids;
-    let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
-    let text_requests =
-        lower_completion_request(body, &lora_resolution, request_context, state.as_ref())?;
-    for text_request in &text_requests {
-        validate_max_output_tokens(
-            "max_tokens",
-            text_request.sampling_params.max_tokens,
-            state.text_processor().max_model_len(),
-        )?;
-    }
+    let LoweredCompletionRender {
+        text_requests,
+        model,
+        ..
+    } = lower_completion_render_request(state.as_ref(), body, &headers).await?;
     // Like Python, one generate request per prompt.
     let generate_requests = text_requests
         .into_iter()
@@ -281,4 +273,35 @@ pub(crate) async fn render_completion<S: RenderContext>(
         })
         .collect::<Result<_, _>>()?;
     Ok(Json(generate_requests))
+}
+
+pub(crate) struct LoweredCompletionRender {
+    pub(crate) text_requests: Vec<TextRequest>,
+    pub(crate) model: String,
+    pub(crate) lora_name: Option<String>,
+}
+
+pub(crate) async fn lower_completion_render_request(
+    state: &impl RenderContext,
+    body: CompletionRequest,
+    headers: &HeaderMap,
+) -> Result<LoweredCompletionRender, ApiError> {
+    let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
+    let lora_resolution = state.resolve_model(requested_model).await;
+    let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
+    let lora_name = lora_resolution.model_names.is_adapter(&model).then(|| model.clone());
+    let request_context = resolve_request_context(headers, "cmpl-", body.request_id.as_deref())?;
+    let text_requests = lower_completion_request(body, &lora_resolution, request_context, state)?;
+    for text_request in &text_requests {
+        validate_max_output_tokens(
+            "max_tokens",
+            text_request.sampling_params.max_tokens,
+            state.text_processor().max_model_len(),
+        )?;
+    }
+    Ok(LoweredCompletionRender {
+        text_requests,
+        model,
+        lora_name,
+    })
 }

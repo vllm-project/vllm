@@ -28,15 +28,15 @@ vllm serve <model> --enable-scale-out
 
 ## Rust raw-JSON gRPC rendering
 
-The experimental Rust frontend can render a raw OpenAI Chat Completions JSON
-request without running inference. Start the Rust render server with
+The experimental Rust frontend can render raw OpenAI Chat Completions and
+Completions JSON requests without running inference. Start the Rust render server with
 `vllm-rs render <model> --grpc-port 50051` to enable the `vllm.Render` gRPC
 service alongside its HTTP render endpoints. The gRPC service is disabled
 unless `--grpc-port` is set.
 
-Call `Render.Render` with `api = API_CHAT` and the UTF-8 JSON request in the
-`body` bytes field. Only Chat Completions are supported by this raw RPC;
-Completions, Anthropic Messages, Responses, and an unspecified API are rejected.
+Call `Render.Render` with `api = API_CHAT` or `api = API_COMPLETIONS` and the
+UTF-8 JSON request in the `body` bytes field. Anthropic Messages and Responses
+return `UNIMPLEMENTED`; an unspecified or unknown API returns `INVALID_ARGUMENT`.
 For example, this protobuf text-format request supplies the raw body:
 
 ```protobuf
@@ -44,6 +44,20 @@ api: API_CHAT
 body: "{\"model\":\"<model>\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}"
 mm_payload: MM_PAYLOAD_TENSORS
 ```
+
+For plain text Completions, use a single string `prompt`:
+
+```protobuf
+api: API_COMPLETIONS
+body: "{\"model\":\"<model>\",\"prompt\":\"The capital of France is\",\"max_tokens\":16}"
+```
+
+Completions tokenize the prompt without a chat template. `add_special_tokens`
+defaults to `true`; `truncate_prompt_tokens` and `truncation_side` follow the
+HTTP `/v1/completions/render` route. Batched strings and token-array prompts
+return `INVALID_ARGUMENT` on this RPC. The HTTP render route still accepts them.
+An omitted or null `max_tokens` returns `stopping.max_new_tokens = 16`, the
+Completions API default. Completions rendering returns no media or reasoning gate.
 
 Choose returned multimodal data with the **proto `mm_payload` field**:
 
@@ -70,8 +84,9 @@ the sampling, decoding and stopping settings of the JSON body:
   (`response.output_text`, `response.output_token_ids`). The body's fields
   that only shape the client response, such as `stream`, `stream_options`,
   `echo` and `return_token_ids`, are not carried.
-- A setting the body omits stays unset, and the worker resolves it from its
-  model defaults.
+- An omitted generation setting stays unset for the worker to resolve from its
+  model defaults, except for defaults imposed by the API, such as the
+  Completions `max_tokens` default above.
 - `lora_name` is the LoRA adapter that the body's `model` names, and `model` is
   left empty.
 - `bad_words` are returned as `decoding.bad_words_token_ids`.

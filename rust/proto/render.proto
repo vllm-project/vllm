@@ -31,7 +31,8 @@ enum Api {
   API_UNSPECIFIED = 0;
   // OpenAI-compatible Chat Completions (/v1/chat/completions).
   API_CHAT = 1;
-  // Plain prompt Completions (/v1/completions).
+  // Plain prompt Completions (/v1/completions), with a single string prompt.
+  // Batched and token-array prompts are not supported by this RPC.
   API_COMPLETIONS = 2;
   // Anthropic Messages (/v1/messages).
   API_ANTHROPIC_MESSAGES = 3;
@@ -79,7 +80,8 @@ message RenderResponse {
   //   lowered as the HTTP route of the API lowers them, with `bad_words` as
   //   `decoding.bad_words_token_ids` and `n` as `sampling.num_sequences`. A
   //   setting the body omits stays unset, so Inference.Generate resolves it
-  //   from the model defaults. A body that sets such a setting with no
+  //   from the model defaults, except for API-specific defaults such as
+  //   Completions max_tokens = 16. A body that sets such a setting with no
   //   GenerateRequest field fails with INVALID_ARGUMENT.
   // - `kv.kv_transfer_params` and `kv.ec_transfer_params` are the body's own,
   //   unchanged. A caller that sets the transfer parameters of each stage
