@@ -58,6 +58,13 @@ class TensorDecodeBudget:
                 )
             self._reserved_bytes = total_bytes
 
+    def release(self, bytes_to_release: int) -> None:
+        if bytes_to_release <= 0:
+            return
+        with self._lock:
+            self._reserved_bytes -= bytes_to_release
+            assert self._reserved_bytes >= 0
+
 # How much of torch's own reason is repeated back to the caller. The reason is
 # built from bytes the caller sent, so it is bounded rather than echoed whole.
 _MAX_EMBED_ERROR_REASON_CHARS: Final = 200
@@ -84,7 +91,7 @@ def check_sparse_tensor_invariants_threadsafe():
 _ZIP_LOCAL_FILE_HEADER = b"PK\x03\x04"
 
 
-def check_torch_archive_size(payload: bytes, *, parameter: str) -> None:
+def check_torch_archive_size(payload: bytes, *, parameter: str) -> int:
     """Bound the bytes `torch.load` inflates from a client-supplied payload.
 
     `torch.save` writes a zip archive, and `torch.load` reads each tensor
@@ -97,7 +104,7 @@ def check_torch_archive_size(payload: bytes, *, parameter: str) -> None:
     """
     max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
     if max_bytes <= 0 or payload[:4] != _ZIP_LOCAL_FILE_HEADER:
-        return
+        return 0
 
     try:
         with zipfile.ZipFile(BytesIO(payload)) as archive:
@@ -117,6 +124,7 @@ def check_torch_archive_size(payload: bytes, *, parameter: str) -> None:
             parameter=parameter,
             value=inflated_bytes,
         )
+    return inflated_bytes
 
 
 def load_torch_payload(
@@ -135,6 +143,7 @@ def load_torch_payload(
     Args:
         payload: Bytes supplied by the client.
         parameter: Request parameter used in validation errors.
+        budget: Optional request-level decoded-byte budget.
 
     Returns:
         The deserialized dense tensor.
@@ -145,25 +154,31 @@ def load_torch_payload(
         torch.OutOfMemoryError: If deserialization exhausts device memory.
 
     """
-    check_torch_archive_size(payload, parameter=parameter)
+    archive_bytes = check_torch_archive_size(payload, parameter=parameter)
+    if budget is not None:
+        budget.reserve(archive_bytes, parameter=parameter)
 
-    with check_sparse_tensor_invariants_threadsafe():
-        try:
-            tensor = torch.load(
-                BytesIO(payload),
-                weights_only=True,
-                map_location=torch.device("cpu"),
-            )
-        except (torch.OutOfMemoryError, MemoryError):
-            raise
-        except Exception as exc:
-            raise VLLMValidationError(
-                f"`{parameter}` could not be deserialized as a torch tensor: "
-                f"{_truncated_reason(exc)}",
-                parameter=parameter,
-            ) from exc
+    try:
+        with check_sparse_tensor_invariants_threadsafe():
+            try:
+                tensor = torch.load(
+                    BytesIO(payload),
+                    weights_only=True,
+                    map_location=torch.device("cpu"),
+                )
+            except (torch.OutOfMemoryError, MemoryError):
+                raise
+            except Exception as exc:
+                raise VLLMValidationError(
+                    f"`{parameter}` could not be deserialized as a torch tensor: "
+                    f"{_truncated_reason(exc)}",
+                    parameter=parameter,
+                ) from exc
 
-        return safe_to_dense(tensor, parameter=parameter, budget=budget)
+            return safe_to_dense(tensor, parameter=parameter, budget=budget)
+    finally:
+        if budget is not None:
+            budget.release(archive_bytes)
 
 
 def safe_to_dense(

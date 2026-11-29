@@ -71,7 +71,20 @@ def safe_load_prompt_embeds(
                 f"type, cannot safely cast to the model's dtype {expected_dtype}.",
                 parameter="prompt_embeds",
             )
-        tensor = tensor.to(expected_dtype)
+        cast_bytes = tensor.numel() * torch.empty(
+            (), dtype=expected_dtype
+        ).element_size()
+        if budget is not None:
+            budget.reserve(cast_bytes, parameter="prompt_embeds")
+        try:
+            cast_tensor = tensor.to(expected_dtype)
+        except BaseException:
+            if budget is not None:
+                budget.release(cast_bytes)
+            raise
+        if budget is not None:
+            budget.release(tensor.numel() * tensor.element_size())
+        tensor = cast_tensor
 
     return tensor
 
