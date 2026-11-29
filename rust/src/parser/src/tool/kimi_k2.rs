@@ -573,13 +573,13 @@ mod tests {
 
     #[test]
     fn kimi_k2_tool_header_strips_only_the_functions_prefix() {
-        let mut input = "api.tools.search:42";
+        let mut input = "functions.functions.search:0";
         let header = tool_header(&mut input).unwrap();
 
         expect![[r#"
             KimiK2ToolHeader {
-                function_name: "api.tools.search",
-                function_index: 42,
+                function_name: "functions.search",
+                function_index: 0,
             }
         "#]]
         .assert_debug_eq(&header);
