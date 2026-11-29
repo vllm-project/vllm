@@ -111,8 +111,8 @@ target "rust-frontend" {
   tags     = ["local/vllm-rust-frontend:dev"]
   output   = ["type=docker"]
   args = {
-    BUILD_BASE_IMAGE = split("/", BAKE_LOCAL_PLATFORM)[1] == "arm64" ? "pytorch/manylinuxaarch64-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e" : null
-    VLLM_IMAGE_TAG   = "local/vllm-rust-frontend:dev"
+    BUILD_BASE_IMAGE_REPO = split("/", BAKE_LOCAL_PLATFORM)[1] == "arm64" ? "pytorch/manylinuxaarch64-builder" : null
+    VLLM_IMAGE_TAG        = "local/vllm-rust-frontend:dev"
   }
 }
 

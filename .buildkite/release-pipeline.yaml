@@ -190,7 +190,7 @@ steps:
         agents:
           queue: cpu_queue_release
         env:
-          BUILD_BASE_IMAGE: pytorch/manylinux2_28-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e
+          BUILD_BASE_IMAGE_REPO: pytorch/manylinux2_28-builder
           TORCH_CUDA_ARCH_LIST: "${CUDA_ARCH_X86}"
         commands:
           - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
@@ -201,7 +201,7 @@ steps:
             BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker buildx bake -f docker/docker-bake.hcl \
               $(bash .buildkite/scripts/docker-build-metadata-args.sh "" release-openai) \
               $(bash .buildkite/scripts/docker-build-metadata-args.sh rust-frontend rust-frontend) \
-              --set "*.args.BUILD_BASE_IMAGE=$$BUILD_BASE_IMAGE" \
+              --set "*.args.BUILD_BASE_IMAGE_REPO=$$BUILD_BASE_IMAGE_REPO" \
               --set '*.args.USE_SCCACHE=1' --set '*.args.CUDA_VERSION=13.2.1' \
               --set 'release-openai.args.GIT_REPO_CHECK=1' --set 'release-openai.args.INSTALL_KV_CONNECTORS=true' \
               --set 'rust-frontend.output=type=registry' --metadata-file "$$metadata_file" --progress plain \
@@ -226,7 +226,7 @@ steps:
         agents:
           queue: arm64_cpu_queue_release
         env:
-          BUILD_BASE_IMAGE: pytorch/manylinuxaarch64-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e
+          BUILD_BASE_IMAGE_REPO: pytorch/manylinuxaarch64-builder
           TORCH_CUDA_ARCH_LIST: "${CUDA_ARCH_AARCH64}"
         commands:
           - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
