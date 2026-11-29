@@ -32,6 +32,10 @@ class VerifyAndUpdateConfig:
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         return
 
+    @staticmethod
+    def get_min_last_pp_stage_layers(model_config: "ModelConfig") -> int:
+        return 0
+
 
 class AliceAIForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -568,7 +572,33 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
         )
 
 
+def gemma4_kv_source_layer(
+    layer_types: list[str], first_shared_layer: int, layer_type: str
+) -> int:
+    """Find the last KV-producing layer of the requested attention type."""
+    source_types = layer_types[:first_shared_layer]
+    return len(source_types) - 1 - source_types[::-1].index(layer_type)
+
+
 class Gemma4Config(VerifyAndUpdateConfig):
+    @staticmethod
+    def get_min_last_pp_stage_layers(model_config: "ModelConfig") -> int:
+        config = model_config.hf_text_config
+        num_shared_layers = getattr(config, "num_kv_shared_layers", 0)
+        if not num_shared_layers:
+            return 0
+
+        num_layers = config.num_hidden_layers
+        first_shared_layer = num_layers - num_shared_layers
+        shared_types = set(config.layer_types[first_shared_layer:num_layers])
+        # All KV-sharing consumers form a suffix, so no split can separate
+        # the earliest source from the last layer without cutting a KV group.
+        first_source = min(
+            gemma4_kv_source_layer(config.layer_types, first_shared_layer, layer_type)
+            for layer_type in shared_types
+        )
+        return num_layers - first_source
+
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         """Configure attention for heterogeneous head dimensions.

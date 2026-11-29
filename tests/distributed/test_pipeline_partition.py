@@ -70,3 +70,14 @@ def test_uneven_auto_partition(
     indices: tuple[int, int],
 ):
     assert indices == get_pp_indices(num_hidden_layers, pp_rank, pp_size)
+
+
+def test_auto_partition_reserves_layers_for_last_stage(monkeypatch):
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    indices = [
+        get_pp_indices(35, rank, 4, min_last_stage_layers=22) for rank in range(4)
+    ]
+    assert indices == [(0, 4), (4, 9), (9, 13), (13, 35)]
+
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "3,4,5,23")
+    assert get_pp_indices(35, 3, 4, min_last_stage_layers=22) == (12, 35)
