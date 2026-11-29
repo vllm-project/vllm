@@ -263,12 +263,6 @@ def get_pp_indices(
         if reserve_last_stage:
             layers_to_balance -= min_last_stage_layers
             stages_to_balance -= 1
-            if layers_to_balance < stages_to_balance:
-                raise ValueError(
-                    f"Cannot partition {num_hidden_layers} layers across {pp_size} "
-                    f"nonempty pipeline stages with {min_last_stage_layers} layers "
-                    "required on the last stage. Use a smaller pipeline size."
-                )
 
         partitions = get_default_pp_partition(layers_to_balance, stages_to_balance)
         if reserve_last_stage:
