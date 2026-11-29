@@ -85,8 +85,11 @@ impl SchedulerStatsRecorder {
     }
 
     /// Export each engine's cache config as `vllm:cache_config_info`, which
-    /// Python also creates with its stat logger.
+    /// Python also creates with its stat logger. As in Python, every series
+    /// carries `num_gpu_blocks` summed over the engines: the API server's total.
     fn record_cache_config_info(metrics: &SchedulerMetrics, engines: &[ConnectedEngine]) {
+        let num_gpu_blocks: u64 =
+            engines.iter().map(|engine| engine.ready_response.num_gpu_blocks).sum();
         for engine in engines {
             let (Some(index), Some(info)) = (
                 engine.engine_id.engine_index(),
@@ -94,7 +97,9 @@ impl SchedulerStatsRecorder {
             ) else {
                 continue;
             };
-            metrics.engine_state.record_cache_config_info(index, info);
+            let mut info = info.clone();
+            info.insert("num_gpu_blocks".to_string(), num_gpu_blocks.to_string());
+            metrics.engine_state.record_cache_config_info(index, &info);
         }
     }
 
