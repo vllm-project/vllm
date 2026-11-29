@@ -26,3 +26,28 @@ steps:
       'cd tests &&
       pytest -v -s distributed/test_eplb_algo.py &&
       pytest -v -s distributed/test_eplb_utils.py'
+
+- label: ":intel: (BMG) [Nightly] OLMoE EP + EPLB Accuracy (torch_xccl, 4 GPUs)"
+  key: olmoe-eplb-accuracy-xccl-4-gpus
+  optional: true
+  timeout_in_minutes: 45
+  num_devices: 4
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 4+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/distributed/eplb
+  - vllm/model_executor/layers/fused_moe/experts/xpu_moe.py
+  - .buildkite/scripts/scheduled_integration_test/olmoe_ep_eplb_xpu.sh
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'bash .buildkite/scripts/scheduled_integration_test/olmoe_ep_eplb_xpu.sh 0.5 200 8060'

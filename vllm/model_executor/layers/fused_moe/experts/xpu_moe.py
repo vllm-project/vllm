@@ -176,6 +176,20 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         )
         self._weight_bindings = weight_bindings
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Prepare layout before reload restores the captured parameter storage."""
+        self._layer = cast("RoutedExperts", layer)
+        self.initialize_weights(
+            self._layer.w13_weight,
+            self._layer.w2_weight,
+            self.moe_config.experts_per_token,
+            self._layer.activation,
+            self._layer.expert_map,
+        )
+        # Relayout runs here, not lazily on first use, so EPLB captures the
+        # final weight storage. Reload can restore different Parameters; first
+        # use rebinds only when those objects differ from this preparation.
+
     def apply(
         self,
         output: torch.Tensor,
@@ -349,19 +363,6 @@ class XPUExpertsFp8(XPUExperts):
             (kFp8StaticTensorSym, kFp8DynamicTensorSym),
         ]
         return (weight_key, activation_key) in SUPPORTED_W_A
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Prepare layout before reload restores the captured parameter storage."""
-        self._layer = cast("RoutedExperts", layer)
-        self.initialize_weights(
-            self._layer.w13_weight,
-            self._layer.w2_weight,
-            self.moe_config.experts_per_token,
-            self._layer.activation,
-            self._layer.expert_map,
-        )
-        # Reload can restore different Parameters; post-load or first use
-        # rebinds only when those final objects differ from this preparation.
 
 
 class XPUExpertsMxFp8(XPUExpertsFp8):
