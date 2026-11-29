@@ -267,8 +267,7 @@ def run_comb(
             print(f"[FAILED BENCHMARK] run={run_number}: {type(exc).__name__}: {exc}")
             print(f"Failure details: {failure_path}")
             if server is not None:
-                with contextlib.suppress(Exception):
-                    server.after_bench(bench_overrides.apply_to_cmd(bench_cmd))
+                server.after_bench(bench_overrides.apply_to_cmd(bench_cmd))
             return None
 
     if warmup_num_prompts > 0:

@@ -653,6 +653,10 @@ Computed only when `--max-concurrency` is set and `--request-rate` is `inf`.
 
 Runs the benchmark once per value, then prints a summary table comparing throughput and latency across all sweep points and identifies the best-throughput configuration. Works in multi-turn mode too. `--sweep-summary-percentiles` appends extra TTFT/TPOT/E2EL columns to the summary, auto-adding any missing percentiles to the computed set so they also appear in result JSON.
 
+With `--reset-prefix-cache`, every reset must return a successful HTTP status and
+JSON `success: true`. A failed or malformed reset response stops the sweep before
+the next benchmark point.
+
 </details>
 
 <details>
