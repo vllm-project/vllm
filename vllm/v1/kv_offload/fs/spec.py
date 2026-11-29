@@ -22,6 +22,15 @@ class FSOffloadingSpec(OffloadingSpec):
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
+        # FS workers write each rank's local pages, but a canonical namespace
+        # maps every TP rank to the same file, so ranks would overwrite or
+        # skip each other's KV and later load the wrong heads.
+        if config.canonical_layout:
+            raise ValueError(
+                "canonical_layout is not supported by FSOffloadingSpec. Use "
+                "TieringOffloadingSpec with an fs secondary tier, or remove "
+                "canonical_layout from kv_connector_extra_config."
+            )
         # Fail at startup, on the scheduler too, if the backend is unknown.
         FSWorkerFactory.get_worker_cls(self.extra_config)
         root_dir = self.extra_config.get("root_dir")
