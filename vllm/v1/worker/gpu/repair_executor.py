@@ -2,9 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side execution seam for scheduler-admitted KV repairs.
 
+Full-depth attention-only repairs share one ordinary compiled forward, with
+all row fences checked before execution and a separate verdict per request.
+Partial-depth work retains the exclusive layer-replay path described below.
+
 Ported from the reference 0003-vllm-worker-repair-seam patch (originally
 based on the db9527a4 stack) onto the current PR-#68140 scheduler
-lifecycle. The scheduler admits RepairWork descriptors on exclusive
+lifecycle. Partial-depth RepairWork descriptors use exclusive
 repair-only steps; this module executes them: a native layer replay over
 each work item's span for layers [0, layer_end) only, guarded by a pre-write
 ownership fence against the scheduler-authorized physical write set, a
@@ -885,6 +889,37 @@ def repair_capability(model: Any) -> dict[str, Any]:
     return verdict
 
 
+def _validate_full_forward_write_sets(
+    works: dict[str, RepairWork],
+    meta: Any,
+    batch_req_ids: list[str],
+    block_size: int,
+) -> None:
+    """Refuse writes to any other row's live prefix, hole or suffix blocks.
+
+    Raises:
+        ValueError: A repair destination aliases another batch row's KV.
+
+    """
+    destinations: dict[int, str] = {}
+    for req_id, work in works.items():
+        for block_id in work.expected_write_block_ids:
+            if block_id in destinations:
+                raise ValueError("Repair write sets overlap across requests")
+            destinations[block_id] = req_id
+    # Include the retained suffix, not just seq_lens (which deliberately
+    # stops at the hole), and ignore ordinary table padding beyond seq_lens.
+    seq_lens = meta.seq_lens.tolist()
+    tables = _repair_block_table(meta)[: len(batch_req_ids)].tolist()
+    for row, req_id in enumerate(batch_req_ids):
+        extent = seq_lens[row]
+        if req_id in works:
+            extent = max(extent, works[req_id].restored_extent)
+        for block_id in tables[row][: -(-extent // block_size)]:
+            if block_id in destinations and destinations[block_id] != req_id:
+                raise ValueError("Repair destination aliases another request's KV")
+
+
 def execute_repair_only(
     model: Any,
     scheduler_output: "SchedulerOutput",
@@ -895,9 +930,9 @@ def execute_repair_only(
     view_binding: "RepairViewBinding | None" = None,
     full_forward: Callable[[], Any] | None = None,
 ) -> list[RepairResultReport]:
-    """Validate and execute one scheduler-admitted repair.
+    """Validate and execute scheduler-admitted repairs.
 
-    With full_forward, validate the repair row in the complete batch and
+    With full_forward, validate the repair rows in the complete batch and
     invoke the caller's normal model forward once. Other batch rows retain
     their normal attention metadata and outputs. Without it, execute the
     original exclusive partial-layer replay described below.
@@ -907,15 +942,12 @@ def execute_repair_only(
     sampling), and returns one verdict per work for the caller to attach
     to the step's connector output. Must be called inside the live
     forward context (the caller's execute_model) with the runner's own
-    preprocessed inputs; every scheduled request in the step is a repair
-    work (the step is exclusive by construction).
+    preprocessed inputs. Without full_forward, every scheduled request
+    must be a repair work.
 
-    A v1 repair-only step carries exactly ONE work (the scheduler
-    admits one repair per step; the step-level validation refuses
-    more -- per-work attention-metadata slicing is unsupported). The
-    work's rows are its own window of the step's batch (batch_req_ids is
-    the row order), and the validation battery (positions, slot
-    ownership, write coverage, layer coverage) applies per work item.
+    Full-depth repairs share one normal forward after every row passes
+    preflight. Partial-layer replay remains exclusive and single-work;
+    its metadata cannot be sliced into independent layer replays.
 
     The write geometry comes from the caller's RepairViewBinding -- the
     binding contract of the KV views the model runner bound -- and is
@@ -928,7 +960,7 @@ def execute_repair_only(
     global _REPAIR_SYNC_PROFILE
     _REPAIR_SYNC_PROFILE = {} if _repair_sync_profile_enabled() else None
     try:
-        # Repair steps are exclusive: no ordinary request rides the batch.
+        # Only partial-layer replay requires an exclusive single-work batch.
         # The works and the scheduling counts are broadcast data (identical
         # on every rank); only batch_req_ids is worker-local. A step-level
         # violation fails identically on every rank for the broadcast
@@ -937,7 +969,7 @@ def execute_repair_only(
         # pre-execution consensus on every rank BEFORE any native layer
         # collective is entered -- no rank is stranded inside a layer's
         # MLP/o-proj all-reduce waiting for a peer that skipped it.
-        assert len(works) == 1, (
+        assert full_forward is not None or len(works) == 1, (
             "hole repair: a v1 repair-only step carries exactly one work "
             "(the scheduler admits one repair per step); per-work "
             "attention-metadata slicing is unsupported, so a multi-work "
@@ -1044,6 +1076,62 @@ def execute_repair_only(
         # normally.
         row += scheduler_output.num_scheduled_tokens.get(req_id, 0)
 
+    batch_preflights: dict[str, _RepairPreflight] = {}
+    batch_agreement: dict[str, bool] = {}
+    batch_error: str | None = None
+    full_forward_completed = False
+    if full_forward is not None:
+        # A shared forward writes every row, so all fences must pass before
+        # any work executes. Never replay the entire batch once per repair.
+        for work_row, req_id in enumerate(batch_req_ids):
+            if req_id not in works:
+                continue
+            lo = row_starts[req_id]
+            batch_preflights[req_id] = _execute_preflight(
+                model,
+                scheduler_output,
+                input_ids,
+                positions,
+                req_id,
+                works[req_id],
+                lo,
+                lo + scheduler_output.num_scheduled_tokens[req_id],
+                work_row,
+                view_binding=view_binding,
+                full_forward=True,
+            )
+        try:
+            if all(pf.authorized for pf in batch_preflights.values()):
+                meta = next(iter(get_forward_context().attn_metadata.values()))
+                assert view_binding is not None
+                _validate_full_forward_write_sets(
+                    works, meta, batch_req_ids, view_binding.block_size
+                )
+        except Exception as exc:
+            batch_error = _format_repair_exception(exc)
+            for pf in batch_preflights.values():
+                pf.authorized = False
+                pf.reason = _REPAIR_PF_FENCE
+                pf.error_detail = batch_error
+        for req_id, pf in batch_preflights.items():
+            try:
+                batch_agreement[req_id] = _ranks_repair_preflight_agree(pf)
+            except Exception as exc:
+                batch_agreement[req_id] = False
+                batch_error = _format_repair_exception(exc)
+        if all(
+            pf.authorized and batch_agreement[req_id]
+            for req_id, pf in batch_preflights.items()
+        ):
+            try:
+                full_forward()
+                full_forward_completed = True
+            except Exception as exc:
+                batch_error = _format_repair_exception(exc)
+                logger.exception("Batched repair forward failed -> abort every repair")
+        else:
+            batch_error = batch_error or "Shared forward refused by a repair preflight"
+
     results: list[RepairResultReport] = []
     for work_row, req_id in enumerate(batch_req_ids):
         if full_forward is not None and req_id not in works:
@@ -1091,7 +1179,10 @@ def execute_repair_only(
                 req_id,
             )
 
-        if work is None:
+        if full_forward is not None:
+            pf = batch_preflights[req_id]
+            error_detail = batch_error or pf.error_detail
+        elif work is None:
             # No geometry, no identity: a placeholder-identity preflight
             # still enters the collective -- the peers carry the real
             # identity, the summaries diverge, and the step aborts on
@@ -1136,7 +1227,11 @@ def execute_repair_only(
             error_detail = pf.error_detail
 
         try:
-            preflight_agree = _ranks_repair_preflight_agree(pf)
+            preflight_agree = (
+                batch_agreement[req_id]
+                if full_forward is not None
+                else _ranks_repair_preflight_agree(pf)
+            )
         except Exception as exc:
             # The collective itself failed (process-group error or a
             # backend timeout): authorization is unachievable -- fail
@@ -1188,8 +1283,8 @@ def execute_repair_only(
                 if full_forward is not None:
                     if work.layer_end != len(layers):
                         raise ValueError("Mixed repair requires all model layers")
-                    full_forward()
-                    executed_layers = work.layer_end
+                    executed_layers = work.layer_end if full_forward_completed else 0
+                    backend_ok = full_forward_completed
                     replay_layers = ()
                     hidden_states = residual = None
                 else:
@@ -2035,8 +2130,8 @@ def _repair_block_size(layer) -> int:
     raise ValueError(f"unrecognized repair KV cache geometry: {tuple(cache.shape)}")
 
 
-def _repair_block_table_row(meta, row: int) -> torch.Tensor:
-    """The `row`-th request's block-table row from attention metadata.
+def _repair_block_table(meta: Any) -> torch.Tensor:
+    """The backend's batched block table for repair ownership checks.
 
     Backends name the batched block table differently: the CUDA backends
     expose `block_table` (FlashAttention), the Ascend metadata
@@ -2058,7 +2153,12 @@ def _repair_block_table_row(meta, row: int) -> torch.Tensor:
             + type(meta).__name__
             + "); its repair plan cannot be fenced"
         )
-    return table[row]
+    return table
+
+
+def _repair_block_table_row(meta: Any, row: int) -> torch.Tensor:
+    """Return one request's block-table row from attention metadata."""
+    return _repair_block_table(meta)[row]
 
 
 def _rezero_repair_span(
