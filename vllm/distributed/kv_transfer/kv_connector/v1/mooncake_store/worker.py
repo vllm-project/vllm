@@ -2320,6 +2320,31 @@ class MooncakeStoreWorker:
                 for g_idx in range(len(self.token_dbs))
             )
 
+    def _register_kv_buffer(
+        self,
+        cache: torch.Tensor,
+        regions: dict[int, bool],
+        *,
+        host_resident: bool,
+    ) -> None:
+        """Register each backing storage once, preserving PD ownership."""
+        assert self.store is not None
+        storage = cache.untyped_storage()
+        addr = storage.data_ptr()
+        if addr in regions:
+            return
+        if not self._reuse_pd_transfer_engine:
+            length = storage.nbytes()
+            if (ret := self.store.register_buffer(addr, length)) != 0:
+                kind = "host" if host_resident else "device"
+                raise RuntimeError(
+                    f"Mooncake register_buffer failed for {addr:#x} "
+                    f"len {length} ({kind}): {ret}"
+                )
+            if not host_resident:
+                self._device_regions[addr] = length
+        regions[addr] = host_resident
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -2331,34 +2356,21 @@ class MooncakeStoreWorker:
             logger.warning("No KV caches to offload.")
             return
 
-        register_kv = not self._reuse_pd_transfer_engine
-        if not register_kv:
+        if self._reuse_pd_transfer_engine:
             logger.info(
                 "Mooncake store skipping KV registration; "
                 "MooncakeConnector already registered the device buffers."
             )
 
-        assert self.store is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
             layer_names = group.layer_names
             group_tensors = [kv_caches[name] for name in layer_names]
             for cache in group_tensors:
-                storage = cache.untyped_storage()
-                addr, length = storage.data_ptr(), storage.nbytes()
-                if addr in regions:
-                    continue
-                regions[addr] = group.host_resident
-                if not register_kv:
-                    continue
-                if (ret := self.store.register_buffer(addr, length)) != 0:
-                    raise RuntimeError(
-                        f"Mooncake register_buffer failed for {addr:#x} "
-                        f"len {length}: {ret}"
-                    )
-                if not group.host_resident:
-                    self._device_regions[addr] = length
+                self._register_kv_buffer(
+                    cache, regions, host_resident=group.host_resident
+                )
             num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
