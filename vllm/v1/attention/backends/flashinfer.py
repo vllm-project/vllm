@@ -1278,6 +1278,20 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 "FlashInfer mm-prefix does not support logits_soft_cap"
             )
         capability = current_platform.get_device_capability()
+        # Limit private scratch to the validated SM121 prefill path.
+        self._use_small_prefill_workspace = (
+            self.nvfp4_fa2
+            and self.use_xqa
+            and capability == (12, 1)
+            and self.head_dim in (128, 256)
+            and self.window_left == -1
+            and not self.logits_soft_cap
+            and not self.attention_config.use_non_causal
+            and vllm_config.speculative_config is None
+            and vllm_config.diffusion_config is None
+            and self.mm_prefix_query_ranges is None
+            and not envs.VLLM_BATCH_INVARIANT
+        )
         arch = f"sm{capability.major}{capability.minor}" if capability else "unknown"
         decode_backend = (
             self.flashinfer_trtllm_api_decode_kernel.value
@@ -1467,7 +1481,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # Longer requests are split off as prefills.
         return max_decode_query_len(vllm_config)
 
-    def _get_workspace_buffer(self):
+    def _get_workspace_buffer(self) -> torch.Tensor | None:
+        if self._use_small_prefill_workspace:
+            # The no-split prefill wrapper owns its own buffer. Other groups
+            # sharing a workspace can still need the full-sized allocation.
+            return None
+        return self._get_full_workspace_buffer()
+
+    def _get_full_workspace_buffer(self) -> torch.Tensor:
         if self._workspace_buffer is None:
             buffer_size = envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE
             if envs.VLLM_BATCH_INVARIANT:
@@ -1610,7 +1631,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 ):
                     self._noncausal_prefill_wrapper = (
                         BatchAttentionWithAttentionSinkWrapper(
-                            self._get_workspace_buffer(),
+                            self._get_full_workspace_buffer(),
                             get_flashinfer_layout_string(self.kv_cache_layout),
                             backend="auto",
                             q_data_type=self.q_data_type_prefill,
@@ -1623,7 +1644,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 else:
                     self._noncausal_prefill_wrapper = (
                         BatchPrefillWithPagedKVCacheWrapper(
-                            self._get_workspace_buffer(),
+                            self._get_full_workspace_buffer(),
                             get_flashinfer_layout_string(self.kv_cache_layout),
                             backend="auto",
                         )
@@ -1631,38 +1652,43 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             return self._noncausal_prefill_wrapper
 
         if self._prefill_wrapper is None:
+            layout = get_flashinfer_layout_string(self.kv_cache_layout)
             if self.use_dcp:
                 self._prefill_wrapper = BatchDCPPrefillWrapper(
-                    kv_layout=get_flashinfer_layout_string(self.kv_cache_layout),
-                    workspace_buffer=self._get_workspace_buffer(),
+                    kv_layout=layout,
+                    workspace_buffer=self._get_full_workspace_buffer(),
                     dcp_a2a=self.dcp_a2a,
                     use_trtllm_context=self.use_trtllm_dcp_prefill,
                 )
+            elif self.has_sinks and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(120)
+            ):
+                assert not self.is_kvcache_nvfp4
+                self._prefill_wrapper = BatchAttentionWithAttentionSinkWrapper(
+                    self._get_full_workspace_buffer(),
+                    layout,
+                    backend="auto",
+                    q_data_type=self.q_data_type_prefill,
+                    kv_data_type=self.kv_cache_dtype,
+                    head_dim_qk=self.head_dim,
+                    head_dim_vo=self.head_dim,
+                    window_left=self.window_left,
+                )
             else:
-                if self.has_sinks and (
-                    current_platform.is_device_capability(90)
-                    or current_platform.is_device_capability_family(120)
-                ):
-                    assert not self.is_kvcache_nvfp4
-                    self._prefill_wrapper = BatchAttentionWithAttentionSinkWrapper(
-                        self._get_workspace_buffer(),
-                        get_flashinfer_layout_string(self.kv_cache_layout),
-                        backend="auto",
-                        q_data_type=self.q_data_type_prefill,
-                        kv_data_type=self.kv_cache_dtype,
-                        head_dim_qk=self.head_dim,
-                        head_dim_vo=self.head_dim,
-                        window_left=self.window_left,
-                    )
+                if self._use_small_prefill_workspace:
+                    # FA2 uses float scratch only when KV is split. The
+                    # wrapper still requires an aligned device tensor.
+                    workspace = torch.empty(256, dtype=torch.uint8, device=self.device)
+                    backend = "fa2"
                 else:
                     # NVFP4 KV cache requires the trtllm-gen backend inside
                     # the wrapper on SM100; SM8x, SM90 and SM12x read it with fa2.
+                    workspace = self._get_full_workspace_buffer()
                     backend = "trtllm-gen" if self.nvfp4_trtllm else "auto"
-                    self._prefill_wrapper = BatchPrefillWithPagedKVCacheWrapper(
-                        self._get_workspace_buffer(),
-                        get_flashinfer_layout_string(self.kv_cache_layout),
-                        backend=backend,
-                    )
+                self._prefill_wrapper = BatchPrefillWithPagedKVCacheWrapper(
+                    workspace, layout, backend=backend
+                )
         assert self._prefill_wrapper is not None
         return self._prefill_wrapper
 
@@ -1673,7 +1699,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             assert not self.use_dcp
             dtype = self.model_config.dtype
             self._mm_prefill_wrapper = BatchPrefillWithCausalBidirectionalRangesWrapper(
-                self._get_workspace_buffer(),
+                self._get_full_workspace_buffer(),
                 get_flashinfer_layout_string(self.kv_cache_layout),
                 q_data_type=dtype,
                 kv_data_type=torch.uint8
@@ -1715,7 +1741,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 else "auto"
             )
             decode_wrapper = BatchDecodeWithPagedKVCacheWrapper(
-                self._get_workspace_buffer(),
+                self._get_full_workspace_buffer(),
                 get_flashinfer_layout_string(self.kv_cache_layout),
                 use_cuda_graph=use_cudagraph,
                 paged_kv_indptr_buffer=paged_kv_indptr,
@@ -2188,7 +2214,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         kv_data_type=self.kv_cache_dtype,
                         o_data_type=o_dtype,
                         fixed_split_size=self.prefill_fixed_split_size,
-                        disable_split_kv=self.disable_split_kv,
+                        disable_split_kv=(
+                            self.disable_split_kv or self._use_small_prefill_workspace
+                        ),
                     )
                 attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)
 

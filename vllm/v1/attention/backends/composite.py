@@ -346,6 +346,8 @@ def create_composite_attention_backend(
             for builder in self._builders:
                 if hasattr(builder, "_get_workspace_buffer"):
                     workspace = builder._get_workspace_buffer()
+                    if workspace is None:
+                        continue
                     # The runner only calls the getter for the group that
                     # provides the buffer, so hand it to the sibling here.
                     self.set_workspace_buffer(workspace)

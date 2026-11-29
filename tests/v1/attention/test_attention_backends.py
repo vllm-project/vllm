@@ -2421,6 +2421,55 @@ def test_flashinfer_nvfp4_decode_correctness(
 
 @pytest.mark.skipif(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not current_platform.is_device_capability(121),
+    reason="Requires FlashInfer NVFP4 FA2 and XQA on GB10.",
+)
+@pytest.mark.usefixtures("enable_pickle")
+def test_flashinfer_nvfp4_prefill_workspace(vllm_runner):
+    """Chunked prefill uses private no-split scratch with normal XQA decode."""
+    from vllm import SamplingParams
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+
+    def inspect_workspace(worker):
+        return [
+            (
+                builder._get_workspace_buffer() is None,
+                builder._prefill_wrapper._float_workspace_buffer.nbytes,
+                bool(builder._prefill_wrapper._plan_info[-1]),
+                builder.use_xqa,
+            )
+            for groups in worker.model_runner.attn_groups
+            for group in groups
+            for builder in group.metadata_builders
+            if isinstance(builder, FlashInferMetadataBuilder)
+            and builder._prefill_wrapper is not None
+        ]
+
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        attention_backend="FLASHINFER",
+        dtype="bfloat16",
+        kv_cache_dtype="nvfp4",
+        max_model_len=512,
+        max_num_batched_tokens=64,
+        enable_chunked_prefill=True,
+        max_num_seqs=4,
+        kv_cache_memory_bytes=256 << 20,
+        gpu_memory_utilization=0.5,
+        enable_prefix_caching=False,
+    ) as model:
+        outputs = model.llm.generate(
+            [{"prompt_token_ids": [100] * 24}, {"prompt_token_ids": [101] * 160}],
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True),
+            use_tqdm=False,
+        )
+        assert [len(output.outputs[0].token_ids) for output in outputs] == [4, 4]
+        workspaces = model.collective_rpc(inspect_workspace)
+    assert workspaces == [[(True, 256, False, True)]]
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
     or current_platform.has_device_capability(90),
     reason="FlashInfer fa2 spec decode runs before SM90.",
 )
