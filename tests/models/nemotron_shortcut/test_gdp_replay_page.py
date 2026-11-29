@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
 from vllm.models.nemotron_shortcut.nvidia import gdp as gdp_module
@@ -175,7 +175,10 @@ def _vllm_config(
             mamba_cache_dtype=conv_cache_dtype,
         ),
         model_config=SimpleNamespace(
-            hf_text_config=text_config, architecture="X", dtype=dtype
+            hf_text_config=text_config,
+            architecture="X",
+            dtype=dtype,
+            is_gated_delta_product=heads is not None,
         ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size,
@@ -248,6 +251,12 @@ def test_replayssm_selects_gdp_replay_only_on_gdp_models(
     config = _vllm_config(heads=heads)
     config.cache_config.use_replayssm = use_replayssm
     assert VllmConfig.use_gdp_replayssm.fget(config) is expected
+
+
+@pytest.mark.parametrize("heads,expected", [(16, True), (None, False)])
+def test_a_model_with_gdp_heads_is_a_gated_delta_product_model(heads, expected):
+    model_config = SimpleNamespace(hf_text_config=SimpleNamespace(gdp_num_heads=heads))
+    assert ModelConfig.is_gated_delta_product.fget(model_config) is expected
 
 
 @pytest.mark.parametrize("heads,expected", [(16, False), (None, True)])

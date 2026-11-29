@@ -696,8 +696,7 @@ class VllmConfig:
         return (
             self.cache_config.use_replayssm
             and self.model_config is not None
-            and getattr(self.model_config.hf_text_config, "gdp_num_heads", None)
-            is not None
+            and self.model_config.is_gated_delta_product
         )
 
     @property

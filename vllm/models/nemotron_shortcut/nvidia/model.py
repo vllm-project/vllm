@@ -50,6 +50,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MambaStateShapes,
     SupportsPP,
+    SupportsReplaySSM,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -753,7 +754,9 @@ class NemotronShortcutTextModel(nn.Module):
         return self.norm(hidden_states)
 
 
-class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping):
+class NemotronShortcutForCausalLM(
+    nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping, SupportsReplaySSM
+):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
