@@ -25,7 +25,12 @@ Cache layout is read from the tensor strides: works on the default
 at +head_size) and any layout with a stride-1 content dimension.
 """
 
+from typing import TYPE_CHECKING
+
 import torch
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.ops.hd512_mfma_chunk import HD512ChunkStepPlan
 
 _KERNEL = None
 
@@ -716,6 +721,17 @@ class HD512MixedSplit:
     unified kernel over a packed subset.
     """
 
+    num_dec: int
+    dec_tok: torch.Tensor
+    bt_dec: torch.Tensor
+    sl_dec: torch.Tensor
+    num_chunk: int
+    chunk_tok: torch.Tensor | None
+    chunk_cu: torch.Tensor | None
+    bt_chunk: torch.Tensor | None
+    sl_chunk: torch.Tensor | None
+    chunk_max_q: int
+
     __slots__ = (
         "num_dec",
         "dec_tok",
@@ -766,8 +782,8 @@ def hd512_build_split(
         split.chunk_max_q = 1
         return split
     chunk_dev = chunk.to(device, non_blocking=True)
-    clens = lens[chunk]
-    cu = clens.cumsum(0)
+    chunk_lens = lens[chunk]
+    cu = chunk_lens.cumsum(0)
     # Global token rows of every chunk request in original order: the
     # decode rows are sparse singletons, so the chunk rows are the
     # complement of the decode rows within [0, total_tokens).
@@ -784,7 +800,7 @@ def hd512_build_split(
     )
     split.bt_chunk = block_table.index_select(0, chunk_dev).contiguous()
     split.sl_chunk = seq_lens.index_select(0, chunk_dev).contiguous()
-    split.chunk_max_q = int(clens.max())
+    split.chunk_max_q = int(chunk_lens.max())
     return split
 
 
@@ -792,7 +808,7 @@ def hd512_decode_rows(
     query: torch.Tensor,
     output: torch.Tensor,
     kv_cache: torch.Tensor,
-    split: HD512MixedSplit,
+    split: "HD512MixedSplit | HD512ChunkStepPlan",
     part_o: torch.Tensor,
     part_ml: torch.Tensor,
     softmax_scale: float,
@@ -800,6 +816,9 @@ def hd512_decode_rows(
     """Run this batch's decode rows through the split-KV kernel: gather the
     decode q rows into a packed batch (the kernel indexes rows by request),
     run the per-row-independent kernel, scatter back into the output."""
+    assert split.dec_tok is not None
+    assert split.bt_dec is not None
+    assert split.sl_dec is not None
     q_dec = query.index_select(0, split.dec_tok)
     out_dec = torch.empty_like(q_dec)
     hd512_decode_attention(
