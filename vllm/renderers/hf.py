@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     )
 
     from .inputs import DictPrompt
+    from .inputs import SingletonTokPrompt
     from .params import ChatParams, TokenizeParams
 
 logger = init_logger(__name__)
@@ -1365,13 +1366,20 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             if params.mm_processor_kwargs:
                 cast(dict, prompt)["mm_processor_kwargs"] = params.mm_processor_kwargs
         elif prompt_embeds_tensors:
-            # Pure mode: no other MM data, mutate prompt to EmbedsPrompt shape.
+            # Defer expansion until after request-level token truncation. This
+            # prevents discarded placeholder spans from being materialized.
             assert prompt_embeds_placeholder_token_id is not None
-            self._apply_prompt_embeds_to_prompt(
-                prompt,
-                prompt_embeds_tensors,
-                prompt_embeds_placeholder_token_id,
-            )
+            if params.truncate_prompt_tokens is not None:
+                cast(dict, prompt)["_prompt_embeds"] = (
+                    prompt_embeds_tensors,
+                    prompt_embeds_placeholder_token_id,
+                )
+            else:
+                self._apply_prompt_embeds_to_prompt(
+                    prompt,
+                    prompt_embeds_tensors,
+                    prompt_embeds_placeholder_token_id,
+                )
 
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
@@ -1480,11 +1488,17 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 cast(dict, prompt)["mm_processor_kwargs"] = params.mm_processor_kwargs
         elif prompt_embeds_tensors:
             assert prompt_embeds_placeholder_token_id is not None
-            self._apply_prompt_embeds_to_prompt(
-                prompt,
-                prompt_embeds_tensors,
-                prompt_embeds_placeholder_token_id,
-            )
+            if params.truncate_prompt_tokens is not None:
+                cast(dict, prompt)["_prompt_embeds"] = (
+                    prompt_embeds_tensors,
+                    prompt_embeds_placeholder_token_id,
+                )
+            else:
+                self._apply_prompt_embeds_to_prompt(
+                    prompt,
+                    prompt_embeds_tensors,
+                    prompt_embeds_placeholder_token_id,
+                )
 
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
@@ -1557,6 +1571,65 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         )
 
         return engine_input
+
+    def _process_singleton(
+        self,
+        prompt: SingletonTokPrompt,
+        *,
+        skip_mm_cache: bool = False,
+        tok_params: TokenizeParams | None = None,
+    ) -> Any:
+        self._expand_deferred_prompt_embeds(prompt, tok_params)
+        return super()._process_singleton(
+            prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
+
+    async def _process_singleton_async(
+        self,
+        prompt: SingletonTokPrompt,
+        *,
+        skip_mm_cache: bool = False,
+        tok_params: TokenizeParams | None = None,
+    ) -> Any:
+        self._expand_deferred_prompt_embeds(prompt, tok_params)
+        return await super()._process_singleton_async(
+            prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
+
+    def _expand_deferred_prompt_embeds(
+        self,
+        prompt: SingletonTokPrompt,
+        tok_params: TokenizeParams | None,
+    ) -> None:
+        prompt_embeds_info = cast(dict, prompt).pop("_prompt_embeds", None)
+        if prompt_embeds_info is None:
+            return
+
+        tensors, placeholder_token_id = prompt_embeds_info
+        token_ids = cast(list[int] | None, prompt.get("prompt_token_ids"))
+        if token_ids is None:
+            raise RuntimeError(_MISSING_PROMPT_TOKEN_IDS_ERROR)
+
+        num_placeholders = token_ids.count(placeholder_token_id)
+        if num_placeholders == 0:
+            return
+        if num_placeholders > len(tensors):
+            raise ValueError(
+                f"Expected at most {len(tensors)} prompt_embeds placeholder "
+                f"tokens in the rendered prompt, found {num_placeholders}."
+            )
+
+        if num_placeholders < len(tensors):
+            side = (tok_params.truncation_side if tok_params else None) or (
+                self.tokenizer.truncation_side
+            )
+            tensors = tensors[-num_placeholders:] if side == "left" else tensors[
+                :num_placeholders
+            ]
+
+        self._apply_prompt_embeds_to_prompt(
+            prompt, list(tensors), placeholder_token_id
+        )
 
     @staticmethod
     def _apply_prompt_embeds_to_prompt(

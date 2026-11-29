@@ -128,14 +128,21 @@ def test_prompt_embeds_decode_budget_is_shared(monkeypatch):
     tensor = torch.randn(64, _MOCK_HIDDEN_SIZE, dtype=_MOCK_DTYPE)
     payload = _encode_tensor(tensor)
     archive_bytes = len(base64.b64decode(payload))
+    tensor_bytes = tensor.numel() * tensor.element_size()
     monkeypatch.setattr(
-        "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES", archive_bytes
+        "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
+        archive_bytes + 2 * tensor_bytes - 1,
     )
     budget = TensorDecodeBudget()
 
     safe_load_prompt_embeds(_make_mock_model_config(), payload, budget)
     with pytest.raises(VLLMValidationError, match="request limit"):
         safe_load_prompt_embeds(_make_mock_model_config(), payload, budget)
+
+    # The budget belongs to one request and must not leak into the next one.
+    safe_load_prompt_embeds(
+        _make_mock_model_config(), payload, TensorDecodeBudget()
+    )
 
 
 def test_prompt_embeds_decode_budget_includes_combined_buffer(monkeypatch):
