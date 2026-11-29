@@ -15,8 +15,9 @@ MODEL_ID = "vllm-project/Qwen3.5-0.8B-text-only"
 @pytest.mark.skipif(
     not current_platform.is_xpu(), reason="Dense Qwen3.5 SP is XPU-only."
 )
+@pytest.mark.parametrize("quantization", [None, "fp8_per_block"])
 @create_new_process_for_each_test()
-def test_tp_sp_generation(vllm_runner, monkeypatch, num_gpus_available):
+def test_tp_sp_generation(vllm_runner, monkeypatch, num_gpus_available, quantization):
     """SP generation matches the plain TP baseline, on token counts that
     don't divide by TP and on a prefill long enough for the fused kernels."""
     if num_gpus_available < 2:
@@ -35,6 +36,7 @@ def test_tp_sp_generation(vllm_runner, monkeypatch, num_gpus_available):
         with vllm_runner(
             MODEL_ID,
             dtype="bfloat16",
+            quantization=quantization,
             max_model_len=4096,
             max_num_batched_tokens=4096,
             max_num_seqs=8,
