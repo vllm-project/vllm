@@ -116,8 +116,6 @@ def _partial_tail_non_mamba_puts(
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
 
-    boundary_state_offload_stride: int = 0
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -131,22 +129,6 @@ class MooncakeStoreScheduler:
         # Skips lookup CPU cost on instances that never load KV from the store.
         self.enable_lookup = kvc_extra_config.get("enable_lookup", True)
         self.save_decode_cache = kvc_extra_config.get("save_decode_cache", False)
-        raw_stride = kvc_extra_config.get("boundary_state_offload_stride", 0)
-        if (
-            isinstance(raw_stride, bool)
-            or not isinstance(raw_stride, int)
-            or raw_stride < 0
-        ):
-            raise ValueError(
-                "boundary_state_offload_stride must be a non-negative integer, "
-                f"got {raw_stride!r}"
-            )
-        self.boundary_state_offload_stride = raw_stride
-        if self.boundary_state_offload_stride > 0:
-            logger.info(
-                "MooncakeStoreScheduler boundary_state_offload_stride=%d",
-                self.boundary_state_offload_stride,
-            )
         kv_event_config = vllm_config.kv_events_config
         self.enable_kv_events = bool(
             kv_event_config and kv_event_config.enable_kv_cache_events
@@ -172,6 +154,23 @@ class MooncakeStoreScheduler:
             if is_mamba_group(group)
         }
         self._boundary_state_group_ids = frozenset(mamba_groups)
+        stride = kvc_extra_config.get("boundary_state_offload_stride", 0)
+        if isinstance(stride, bool) or not isinstance(stride, int) or stride < 0:
+            raise ValueError(
+                "boundary_state_offload_stride must be a non-negative integer, "
+                f"got {stride!r}"
+            )
+        mamba_block_size = max((g.block_size for g in mamba_groups.values()), default=0)
+        if 0 < stride < mamba_block_size:
+            raise ValueError(
+                f"boundary_state_offload_stride ({stride}) must be 0 or at least "
+                f"the Mamba block size ({mamba_block_size})"
+            )
+        self.boundary_state_offload_stride = stride
+        if stride:
+            logger.info(
+                "MooncakeStoreScheduler boundary_state_offload_stride=%d", stride
+            )
         if (
             self.save_decode_cache
             and mamba_groups
@@ -196,6 +195,11 @@ class MooncakeStoreScheduler:
                 kv_cache_config, vllm_config, self._block_size, self._hash_block_size
             )
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
+        # With stride throttling a Mamba tail state may be skipped, so only an
+        # accepted Mamba tail publishes the non-Mamba tail; none is orphaned.
+        self._save_partial_tail = self.enable_partial_hash_hits and not (
+            stride and self._boundary_state_group_ids
+        )
 
         self._gpu_block_pool: BlockPool | None = None
         self._num_workers = vllm_config.parallel_config.world_size
@@ -223,31 +227,30 @@ class MooncakeStoreScheduler:
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
 
-    def _should_offload_boundary_state(
-        self,
-        last_boundary_tokens: int,
-        boundary_tokens: int,
-    ) -> bool:
-        """Return whether a boundary-state offload crosses a new stride bucket.
+    def _throttle_boundary_puts(
+        self, tracker: RequestTracker, puts: list[BoundaryPut]
+    ) -> list[BoundaryPut]:
+        """Keep the boundary states that enter a new `stride`-token bucket.
 
-        Using `(boundary // stride) > (last // stride)` is stateless across
-        requests and instances: a multi-turn conversation writes at most one
-        external recurrent-state checkpoint per `stride`-token interval while
-        keeping worst-case external-reload recompute bounded by `< stride`
-        tokens once the first stride boundary is crossed.
+        Buckets are fixed token ranges, so instances serving different turns
+        of a conversation agree on them; each request starts from its Store
+        lookup hit. A skipped state adds less than one stride of recompute on
+        an external reload compared with no throttling, and a prefix shorter
+        than `stride` never gets an external state. Puts sharing a boundary
+        are kept or dropped together, so a checkpoint covers every Mamba group.
         """
         stride = self.boundary_state_offload_stride
-        if stride <= 0:
-            return True
-        return (boundary_tokens // stride) > (last_boundary_tokens // stride)
-
-    def _save_partial_tail(self) -> bool:
-        # When stride throttling is active on a hybrid model, let accepted
-        # Mamba boundary puts drive _partial_tail_non_mamba_puts so skipped
-        # boundary states never emit orphaned non-Mamba partial-tail blocks.
-        return self.enable_partial_hash_hits and not (
-            self.boundary_state_offload_stride > 0 and self._boundary_state_group_ids
-        )
+        if not stride:
+            return puts
+        by_boundary: dict[int, list[BoundaryPut]] = {}
+        for put in puts:
+            by_boundary.setdefault(put.num_tokens, []).append(put)
+        kept: list[BoundaryPut] = []
+        for boundary in sorted(by_boundary):
+            if boundary // stride > tracker.last_boundary_state_tokens // stride:
+                kept.extend(by_boundary[boundary])
+                tracker.last_boundary_state_tokens = boundary
+        return kept
 
     def _lookup_align(self) -> int:
         # Fine-grained hits may land on a hash boundary inside a block; without
@@ -412,13 +415,6 @@ class MooncakeStoreScheduler:
             )
 
             prefill_tokens = request.prefill_token_ids
-            store_hit_tokens = self._store_hit_tokens.pop(request.req_id, None)
-            if store_hit_tokens is not None:
-                resume_tokens = store_hit_tokens
-            else:
-                resume_tokens = request.num_computed_tokens
-                if load_spec is not None and load_spec.can_load:
-                    resume_tokens = max(resume_tokens, load_spec.kvpool_cached_tokens)
             request_tracker = RequestTracker(
                 req_id=request.req_id,
                 token_len=num_tokens_to_compute,
@@ -433,7 +429,9 @@ class MooncakeStoreScheduler:
                 max_offload_tokens=get_max_offload_tokens(
                     request_real.kv_transfer_params
                 ),
-                last_boundary_state_tokens=resume_tokens,
+                last_boundary_state_tokens=self._store_hit_tokens.pop(
+                    request.req_id, request.num_computed_tokens
+                ),
             )
             self._request_trackers[request.req_id] = request_tracker
 
@@ -447,7 +445,7 @@ class MooncakeStoreScheduler:
                 skip_save=is_consumer,
                 block_hashes=request_real.block_hashes,
                 num_prompt_tokens=request_real.num_prompt_tokens,
-                save_partial_tail=self._save_partial_tail(),
+                save_partial_tail=self._save_partial_tail,
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
@@ -501,7 +499,7 @@ class MooncakeStoreScheduler:
                     skip_save=False,
                     block_hashes=unfinished_req.block_hashes,
                     num_prompt_tokens=unfinished_req.num_prompt_tokens,
-                    save_partial_tail=self._save_partial_tail(),
+                    save_partial_tail=self._save_partial_tail,
                 )
 
                 if req_meta is not None:
@@ -719,10 +717,6 @@ class MooncakeStoreScheduler:
             and boundary_tokens > tracker.max_offload_tokens
         ):
             return False
-        if not self._should_offload_boundary_state(
-            tracker.last_boundary_state_tokens, boundary_tokens
-        ):
-            return False
 
         mamba_puts: list[BoundaryPut] = []
         for group_id, block_id, boundary in partial_tail_offloads:
@@ -732,9 +726,8 @@ class MooncakeStoreScheduler:
             if block_id == NULL_BLOCK_ID:
                 return False
             mamba_puts.append(BoundaryPut(store_group_id, block_id, boundary))
-        tracker.last_boundary_state_tokens = max(
-            tracker.last_boundary_state_tokens, boundary_tokens
-        )
+        if not self._throttle_boundary_puts(tracker, mamba_puts):
+            return False
         req_meta = ReqMeta(
             req_id=request.request_id,
             token_len_chunk=0,
@@ -801,7 +794,7 @@ class MooncakeStoreScheduler:
                 # going away, so the offload is conservatively dropped.
                 logger.debug("Dropping boundary-state offload for request %s", req_id)
                 continue
-            eligible: list[BoundaryPut] = []
+            accepted: list[BoundaryPut] = []
             for group_id, block_id, boundary_tokens in entries:
                 if (
                     tracker.max_offload_tokens is not None
@@ -818,27 +811,8 @@ class MooncakeStoreScheduler:
                 store_group_id = self._store_group_id_by_kv_cache_group_id.get(group_id)
                 if store_group_id not in self._boundary_state_group_ids:
                     continue
-                eligible.append(BoundaryPut(store_group_id, block_id, boundary_tokens))
-            if not eligible:
-                continue
-            if self.boundary_state_offload_stride > 0:
-                accepted: list[BoundaryPut] = []
-                # Group by ascending boundary so every boundary-state group
-                # sharing a checkpoint position is accepted or skipped together.
-                by_boundary: dict[int, list[BoundaryPut]] = {}
-                for put in eligible:
-                    by_boundary.setdefault(put.num_tokens, []).append(put)
-                for boundary_tokens in sorted(by_boundary):
-                    if not self._should_offload_boundary_state(
-                        tracker.last_boundary_state_tokens, boundary_tokens
-                    ):
-                        continue
-                    accepted.extend(by_boundary[boundary_tokens])
-                    tracker.last_boundary_state_tokens = max(
-                        tracker.last_boundary_state_tokens, boundary_tokens
-                    )
-            else:
-                accepted = eligible
+                accepted.append(BoundaryPut(store_group_id, block_id, boundary_tokens))
+            accepted = self._throttle_boundary_puts(tracker, accepted)
             if not accepted:
                 continue
             tracker.has_pending_offload = True
