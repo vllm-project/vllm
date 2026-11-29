@@ -537,42 +537,84 @@ class TestPushWriterRegSend:
         assert w.nixl_wrapper.send_notif.call_count == 1
 
 
-def test_push_backlog_tracks_matching_and_lease_cleanup():
+def _poll_push_backlog(w: _StubWriterWorker, *registrations: str):
+    def get_notifs():
+        # Run exactly one production writer pass, without a timer or a race.
+        w._push_writer_stop.set()
+        return {
+            "remote": [
+                PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(_registration_data(r))
+                for r in registrations
+            ]
+        }
+
+    w.nixl_wrapper.get_new_notifs.side_effect = get_notifs
+    w._push_writer_stop.clear()
+    w._push_writer_wake.set()
+    w._push_writer_loop()
+    stats = w.get_kv_connector_stats()
+    if stats is not None and "push_backlog" in stats.data:
+        return stats.data["push_backlog"]["0"]
+    return None
+
+
+@pytest.fixture
+def backlog_worker():
     w = _StubWriterWorker.fresh()
     w.nixl_wrapper = MagicMock()
+    w.transfer_topo = MagicMock()
+    w._replicated_pcp_done_sending = set()
+    w.expected_consumer_notifications_by_req = {}
+    w.use_host_buffer = False
+    return w
 
-    def poll(*registrations: str):
-        def get_notifs():
-            # Run exactly one production writer pass, without a timer or a race.
-            w._push_writer_stop.set()
-            return {
-                "remote": [
-                    PUSH_REG_NOTIF_PREFIX
-                    + msgspec.msgpack.encode(_registration_data(r))
-                    for r in registrations
-                ]
-            }
 
-        w.nixl_wrapper.get_new_notifs.side_effect = get_notifs
-        w._push_writer_stop.clear()
-        w._push_writer_wake.set()
-        w._push_writer_loop()
-        stats = w.get_kv_connector_stats()
-        assert stats is not None and not stats.is_empty()
-        assert w.get_kv_connector_stats() is None
-        return stats.data["push_backlog"]["0"]
+def test_push_backlog_tracks_matching(backlog_worker):
+    w = backlog_worker
+    assert _poll_push_backlog(w) == (0, 0)
+    w._finished_blocks_inbox.put(("P-first-aaaaaaaa", ([1, 2, 3],)))
+    assert _poll_push_backlog(w, "D-first-bbbbbbbb", "D-first-bbbbbbbb") == (1, 1)
+    assert _poll_push_backlog(w, "P-first-bbbbbbbb") == (1, 0)
+    w._finished_blocks_inbox.put(("D-first-aaaaaaaa", ([4],)))
+    assert _poll_push_backlog(w) == (0, 0)
+    assert w.get_kv_connector_stats() is None
 
-    assert poll() == (0, 0)
-    w._finished_blocks_inbox.put(("P-first", ([1, 2, 3],)))
-    assert poll("D-first", "D-first") == (1, 1)
-    assert poll("P-first") == (1, 0)
-    w._finished_blocks_inbox.put(("D-first", ([4],)))
-    assert poll() == (0, 0)
-    w._finished_blocks_inbox.put(("expired-P", ([5],)))
-    assert poll("expired-D") == (1, 1)
-    w._evict_finished_inbox.put("expired-P")
-    w._evict_finished_inbox.put("expired-D")
-    assert poll() == (0, 0)
+
+def test_push_backlog_registration_after_lease_expiry(backlog_worker):
+    w = backlog_worker
+    p_id, d_id = "cmpl-1-aaaaaaaa", "cmpl-1-bbbbbbbb"
+    metadata = NixlConnectorMetadata()
+    metadata.reqs_in_batch.add(p_id)
+    metadata.push_finished_blocks[p_id] = ([5],)
+    metadata.reqs_to_send[p_id] = time.perf_counter() - 1
+    w.start_load_kv(metadata)
+    assert _poll_push_backlog(w) == (0, 1)
+    assert w.get_transfer_results().finished_sending == {p_id}
+    assert _poll_push_backlog(w) == (0, 0)
+    assert _poll_push_backlog(w, d_id) == (1, 0)
+    assert w.get_transfer_results().finished_sending == set()
+    assert _poll_push_backlog(w) is None
+    assert set(w._pending_d_registrations) == {d_id}
+
+
+def test_push_backlog_registration_before_prefill_abort(backlog_worker):
+    from vllm.v1.request import RequestStatus
+
+    w = backlog_worker
+    p_id, d_id = "cmpl-1-aaaaaaaa", "cmpl-1-bbbbbbbb"
+    metadata = NixlConnectorMetadata()
+    metadata.reqs_in_batch.add(p_id)
+    w.start_load_kv(metadata)
+    assert _poll_push_backlog(w, d_id) == (1, 0)
+
+    sched = make_nixl_push_scheduler()
+    req = _make_request(request_id=p_id, is_d_side=False)
+    req.status = RequestStatus.FINISHED_ABORTED
+    assert sched.request_finished(req, ([5],)) == (False, None)
+    w.start_load_kv(sched.build_connector_meta(MagicMock()))
+    assert w.get_transfer_results().finished_sending == set()
+    assert _poll_push_backlog(w) is None  # No change to the last reported (1, 0).
+    assert set(w._pending_d_registrations) == {d_id}
 
 
 def test_push_backlog_exports_latest_pair_per_engine_and_rank(default_vllm_config):

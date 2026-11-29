@@ -25,10 +25,10 @@ event-driven: the engine main thread sets `_push_writer_wake` from
 (so each engine step gives the writer a chance to drain NIXL notifs);
 the handshake-completion callback sets the same event after a deferred
 PUSH_REG send or a deferred push WRITE has been queued. When a request's
-lease expires (the base worker reports it via `done_sending`) or the WRITE completes,
-`get_finished` enqueues an eviction onto `_evict_finished_inbox` so
-the writer drops any leftover `_push_finished_blocks` /
-`_pending_d_registrations` and stops self-polling.
+lease expires or its WRITE completes, `get_transfer_results` enqueues the
+producer request ID so the writer can drop its leftover finished blocks.
+An unmatched registration keyed by a different decode request ID has no
+independent expiry.
 """
 
 import queue
@@ -324,8 +324,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
                 # 3b. Evict finished blocks for requests that have either
                 # completed (WRITE acknowledged) or whose lease expired
-                # without a D registration.  Drop pending registrations
-                # for the same reason so we don't leak state.
+                # without a D registration. This uses the exact P-side ID.
                 while True:
                     try:
                         rid = self._evict_finished_inbox.get_nowait()
