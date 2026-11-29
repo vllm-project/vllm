@@ -768,6 +768,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
             # 3. State Space Model sequence transformation; reads each
             # sequence's cached state and writes back its final one.
+            ssd_prefill = attn_metadata.ssd_prefill
+            assert ssd_prefill is not None
             checkpoint_states = self.ssd_kernel.forward(
                 self,
                 hidden_states_p.view(
@@ -778,7 +780,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 C_p.view(num_prefill_tokens, self.n_groups // self.tp_size, -1),
                 preallocated_ssm_out_p.view(num_prefill_tokens, -1, self.head_dim),
                 ssm_state,
-                attn_metadata,
+                ssd_prefill,
             )
 
             if checkpoint_states is not None:
@@ -791,7 +793,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     recurrent_checkpoint=checkpoint_states,
                     recurrent_state=ssm_state,
                     cu_seqlens=query_start_loc_p,
-                    recurrent_rows=attn_metadata.checkpoint_chunk_idx,
+                    recurrent_rows=ssd_prefill.checkpoint_rows,
                 )
             if (
                 ring_start is not None

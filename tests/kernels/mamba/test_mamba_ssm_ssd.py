@@ -17,7 +17,6 @@ from vllm.model_executor.layers.linear_attention.mamba2.prefill.flashinfer impor
 from vllm.model_executor.layers.linear_attention.mamba2.prefill.triton import (
     TritonSSDKernel,
 )
-from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.model_executor.layers.mamba.ops import (
     ssd_bmm,
     ssd_chunk_scan,
@@ -36,10 +35,7 @@ from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backends.mamba2_attn import (
-    Mamba2AttentionMetadata,
-    compute_varlen_chunk_metadata,
-)
+from vllm.v1.attention.backends.mamba2_attn import compute_varlen_chunk_metadata
 from vllm.v1.kv_cache_interface import MambaSpec
 
 # All kernels exercised here are pure Triton, so they run on any backend
@@ -1065,22 +1061,30 @@ def test_flashinfer_ssd_exports_a_checkpoint_mid_prefill(initial_flags):
     if initial_flags is not None:
         flags = torch.tensor(initial_flags, device=DEVICE)
         initial[flags] = ssm_state[slots][flags]
-    cu_seqlens = torch.tensor([0, lengths[0], tokens], dtype=torch.int32, device=DEVICE)
+    cu_seqlens_cpu = torch.tensor([0, lengths[0], tokens], dtype=torch.int32)
+    cu_seqlens = cu_seqlens_cpu.to(DEVICE)
     out = torch.empty_like(x)
-    metadata = SimpleNamespace(
-        query_start_loc_p=cu_seqlens,
-        state_indices_tensor_p=slots,
-        has_initial_states_p=flags,
-        prep_initial_states=flags is not None,
-        checkpoint_token_indices_p=torch.tensor(
-            [checkpoint_offset, -1], dtype=torch.int32, device=DEVICE
+    checkpoint_offsets = [checkpoint_offset, 0]
+    metadata = FlashInferSSDKernel.prepare_metadata(
+        MambaSpec(
+            block_size=128,
+            shapes=((1, 1), (heads, dim, dstate)),
+            dtypes=(torch.bfloat16, torch.float32),
         ),
-        checkpoint_chunk_idx=torch.arange(2, dtype=torch.int32, device=DEVICE),
-        checkpoint_states_p=torch.empty(2, heads, dim, dstate, device=DEVICE),
+        128,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        torch.full((2,), int(flags is not None), dtype=torch.int32),
+        slots,
+        flags,
+        torch.tensor(checkpoint_offsets, dtype=torch.int32, device=DEVICE),
+        checkpoint_offsets,
     )
     layer = SimpleNamespace(A=A, D=D, dt_bias=dt_bias)
 
-    FlashInferSSDKernel.forward(layer, x, dt, B, C, out, ssm_state, metadata)
+    checkpoint_states = FlashInferSSDKernel.forward(
+        layer, x, dt, B, C, out, ssm_state, metadata
+    )
 
     # FP64 recurrence, token by token.
     state = initial.double()
@@ -1108,8 +1112,9 @@ def test_flashinfer_ssd_exports_a_checkpoint_mid_prefill(initial_flags):
     torch.testing.assert_close(out.double(), expected_out, atol=0.1, rtol=0.06)
     torch.testing.assert_close(ssm_state[slots].double(), state, atol=0.05, rtol=0.05)
     torch.testing.assert_close(ssm_state[[0, 2, 4]], untouched, atol=0, rtol=0)
+    assert checkpoint_states is not None
     torch.testing.assert_close(
-        metadata.checkpoint_states_p[0].double(),
+        checkpoint_states[0].double(),
         expected_checkpoint,
         atol=0.05,
         rtol=0.05,
@@ -1184,32 +1189,23 @@ def test_registered_ssd_warmup_leaves_nothing_to_compile_at_first_prefill():
         dtypes=(dtype, state_dtype),
     )
 
-    def prefill(lengths, slots, has_states, computed, checkpoint=None):
+    def prefill(lengths, slots, has_states, computed, checkpoint_offsets=None):
         tokens = sum(lengths)
         starts = torch.tensor((0, *lengths), dtype=torch.int32).cumsum(0).int()
         metadata = TritonSSDKernel.prepare_metadata(
-            Mamba2AttentionMetadata(
-                num_prefills=len(lengths),
-                num_prefill_tokens=tokens,
-                num_decodes=0,
-                num_decode_tokens=0,
-                num_reqs=len(lengths),
-                has_initial_states_p=torch.tensor(has_states, device=DEVICE),
-                query_start_loc_p=starts.to(DEVICE),
-                state_indices_tensor_p=torch.tensor(
-                    [[slot, 0] for slot in slots], dtype=torch.int32, device=DEVICE
-                )[:, 0],
-                state_indices_tensor_d=None,
-                query_start_loc_d=None,
-                num_accepted_tokens=None,
-                seq_lens=torch.tensor(lengths, dtype=torch.int32, device=DEVICE),
-                prep_initial_states=any(computed),
-                chunk_size=chunk_size,
-                checkpoint_meta=checkpoint,
-            ),
             spec,
-            torch.tensor(computed),
+            chunk_size,
+            starts.to(DEVICE),
             starts,
+            torch.tensor(computed),
+            torch.tensor(
+                [[slot, 0] for slot in slots], dtype=torch.int32, device=DEVICE
+            )[:, 0],
+            torch.tensor(has_states, device=DEVICE) if any(computed) else None,
+            None
+            if checkpoint_offsets is None
+            else torch.tensor(checkpoint_offsets, dtype=torch.int32, device=DEVICE),
+            checkpoint_offsets,
         )
         # A decode token precedes the prefills in the projection and output.
         projected = torch.randn(1 + tokens, proj_dim, device=DEVICE, dtype=dtype)
@@ -1238,11 +1234,7 @@ def test_registered_ssd_warmup_leaves_nothing_to_compile_at_first_prefill():
             [0, 1, 2],
             [False, True, False],
             [0, 5, 0],
-            MambaPrefillCheckpointMetadata(
-                torch.tensor([96, 0, 0], dtype=torch.int32, device=DEVICE),
-                torch.tensor([1, 0, 0], dtype=torch.int32, device=DEVICE),
-                offsets=[96, 0, 0],
-            ),
+            [96, 0, 0],
         )
         torch.accelerator.synchronize()
 

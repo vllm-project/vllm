@@ -4,7 +4,7 @@
 
 import itertools
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 import torch
 
@@ -17,9 +17,6 @@ from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import MambaSpec
 
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
-
 # Max length of the SSD autotune warmup, in chunks.
 _WARMUP_MAX_CHUNKS = 32
 
@@ -30,6 +27,22 @@ class SSDLayerParams(Protocol):
     A: torch.Tensor
     D: torch.Tensor
     dt_bias: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class SSDPrefillMetadata:
+    """A step's prefills, as an SSD kernel reads them."""
+
+    query_start_loc: torch.Tensor
+    """`(num_seqs + 1,)` token offsets of the prefills in `x`."""
+    state_indices: torch.Tensor
+    """`(num_seqs,)` SSM state slot of each prefill."""
+    has_initial_state: torch.Tensor | None
+    """`(num_seqs,)` whether each prefill starts from its cached state, or None
+    when none does."""
+    checkpoint_rows: torch.Tensor | None
+    """`(num_seqs,)` each prefill's row in the checkpoint states `forward`
+    returns, or None when the step exports no checkpoints."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,48 +115,40 @@ class MambaSSDKernel(LinearAttnKernel):
     @classmethod
     def prepare_metadata(
         cls,
-        metadata: "Mamba2AttentionMetadata",
         kv_cache_spec: MambaSpec,
-        num_computed_tokens_p_cpu: torch.Tensor,
-        query_start_loc_p_cpu: torch.Tensor,
-    ) -> "Mamba2AttentionMetadata":
-        """Add the prefill tensors this kernel reads. The default is the chunk
-        layout the Triton and CPU kernels read."""
-        from vllm.v1.attention.backends.mamba_attn import (
-            BaseMambaAttentionMetadataBuilder,
-        )
+        chunk_size: int,
+        query_start_loc: torch.Tensor,
+        query_start_loc_cpu: torch.Tensor,
+        num_computed_tokens_cpu: torch.Tensor,
+        state_indices: torch.Tensor,
+        has_initial_state: torch.Tensor | None,
+        checkpoint_offsets: torch.Tensor | None,
+        checkpoint_offsets_cpu: list[int] | None,
+    ) -> SSDPrefillMetadata:
+        """The step's prefill metadata this kernel reads. `query_start_loc_cpu`
+        and `checkpoint_offsets_cpu` are host copies; `checkpoint_offsets`, how
+        far into each prefill its checkpoint lies (0 for none), is None when
+        the step exports no checkpoints."""
+        raise NotImplementedError
 
-        assert metadata.query_start_loc_p is not None
-        checkpoint = metadata.checkpoint_meta
-        # The host offsets place a chunk boundary on each checkpoint.
-        cu_chunk_seqlen_p, seq_idx_p, last_chunk_indices_p, checkpoint_chunk_idx = (
-            BaseMambaAttentionMetadataBuilder._build_chunk_metadata_tensors(
-                metadata.chunk_size,
-                num_computed_tokens_p_cpu,
-                query_start_loc_p_cpu,
-                metadata.query_start_loc_p.device,
-                checkpoint.offsets if checkpoint is not None else None,
-            )
-        )
-        return replace(
-            metadata,
-            cu_chunk_seqlen_p=cu_chunk_seqlen_p,
-            seq_idx_p=seq_idx_p,
-            last_chunk_indices_p=last_chunk_indices_p,
-            checkpoint_chunk_idx=checkpoint_chunk_idx,
-        )
+    @classmethod
+    def with_state_indices(
+        cls, metadata: SSDPrefillMetadata, state_indices: torch.Tensor
+    ) -> SSDPrefillMetadata:
+        """`metadata` for another KV cache group, whose prefills use these
+        slots."""
+        return replace(metadata, state_indices=state_indices)
 
     @classmethod
     def read_initial_states(
-        cls, ssm_state: torch.Tensor, metadata: "Mamba2AttentionMetadata"
+        cls, ssm_state: torch.Tensor, metadata: SSDPrefillMetadata
     ) -> torch.Tensor | None:
         """Each prefill's cached state, zeros where it has none, or None when
         no prefill has one."""
-        if metadata.has_initial_states_p is None or not metadata.prep_initial_states:
+        if metadata.has_initial_state is None:
             return None
-        assert metadata.state_indices_tensor_p is not None
         return cls.gather_states(
-            ssm_state, metadata.state_indices_tensor_p, metadata.has_initial_states_p
+            ssm_state, metadata.state_indices, metadata.has_initial_state
         )
 
     @classmethod
@@ -174,17 +179,16 @@ class MambaSSDKernel(LinearAttnKernel):
         C: torch.Tensor,
         out: torch.Tensor,
         ssm_state: torch.Tensor,
-        metadata: "Mamba2AttentionMetadata",
+        metadata: SSDPrefillMetadata,
     ) -> torch.Tensor | None:
         """Scan the prefills from their cached states into `out`, and cache
         their final states.
 
         Returns:
-            The checkpoint states, indexed by `metadata.checkpoint_chunk_idx`,
-            or None when no checkpoints are exported.
+            The checkpoint states, indexed by `metadata.checkpoint_rows`, or
+            None when no checkpoints are exported.
 
         """
-        assert metadata.state_indices_tensor_p is not None
         final_states, checkpoint_states = cls._scan(
             layer,
             x,
@@ -197,9 +201,7 @@ class MambaSSDKernel(LinearAttnKernel):
             cls.read_initial_states(ssm_state, metadata),
         )
         if final_states is not None:
-            cls.write_final_states(
-                ssm_state, final_states, metadata.state_indices_tensor_p
-            )
+            cls.write_final_states(ssm_state, final_states, metadata.state_indices)
         return checkpoint_states
 
     @classmethod
@@ -212,7 +214,7 @@ class MambaSSDKernel(LinearAttnKernel):
         C: torch.Tensor,
         out: torch.Tensor,
         ssm_state: torch.Tensor,
-        metadata: "Mamba2AttentionMetadata",
+        metadata: SSDPrefillMetadata,
         initial_states: torch.Tensor | None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Return the final states, or None if already written into
@@ -267,11 +269,6 @@ class SSDScanWarmup(VllmJitKernel[SSDWarmupKey]):
 
     @torch.inference_mode()
     def compile(self, compile_key: SSDWarmupKey) -> None:
-        from vllm.model_executor.layers.mamba.checkpoint import (
-            MambaPrefillCheckpointMetadata,
-        )
-        from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
-
         device = current_platform.device_type
         dtype, state_dtype = compile_key.dtype, compile_key.state_dtype
         heads, dim = compile_key.num_heads, compile_key.head_dim
@@ -301,41 +298,27 @@ class SSDScanWarmup(VllmJitKernel[SSDWarmupKey]):
             shapes=((1, 1), (heads, dim, dstate)),
             dtypes=(dtype, state_dtype),
         )
-        checkpoint = MambaPrefillCheckpointMetadata(
-            torch.tensor([tokens // 2], dtype=torch.int32, device=device),
-            torch.zeros(1, dtype=torch.int32, device=device),
-            offsets=[tokens // 2],
-        )
+        query_start_loc_cpu = torch.tensor([0, tokens], dtype=torch.int32)
+        checkpoint_offsets = [tokens // 2]
         # Initial states and checkpoint export each select compiled variants.
         for has_initial_state, exports_checkpoint in itertools.product(
             (False, True),
             (False, True) if compile_key.exports_checkpoints else (False,),
         ):
             metadata = self.kernel.prepare_metadata(
-                Mamba2AttentionMetadata(
-                    num_prefills=1,
-                    num_prefill_tokens=tokens,
-                    num_decodes=0,
-                    num_decode_tokens=0,
-                    num_reqs=1,
-                    has_initial_states_p=torch.ones(1, dtype=torch.bool, device=device)
-                    if has_initial_state
-                    else None,
-                    query_start_loc_p=torch.tensor(
-                        [0, tokens], device=device, dtype=torch.int32
-                    ),
-                    state_indices_tensor_p=slots,
-                    state_indices_tensor_d=None,
-                    query_start_loc_d=None,
-                    num_accepted_tokens=None,
-                    seq_lens=torch.tensor([tokens], device=device, dtype=torch.int32),
-                    prep_initial_states=has_initial_state,
-                    chunk_size=chunk_size,
-                    checkpoint_meta=checkpoint if exports_checkpoint else None,
-                ),
                 spec,
+                chunk_size,
+                query_start_loc_cpu.to(device),
+                query_start_loc_cpu,
                 torch.zeros(1, dtype=torch.int32),
-                torch.tensor([0, tokens], dtype=torch.int32),
+                slots,
+                torch.ones(1, dtype=torch.bool, device=device)
+                if has_initial_state
+                else None,
+                torch.tensor(checkpoint_offsets, dtype=torch.int32, device=device)
+                if exports_checkpoint
+                else None,
+                checkpoint_offsets if exports_checkpoint else None,
             )
             self.kernel._scan(
                 params,

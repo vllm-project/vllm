@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
 
 import torch
 
 from vllm.config.mamba import MambaBackendEnum
 from vllm.platforms.interface import PlatformEnum
+from vllm.v1.kv_cache_interface import MambaSpec
 
-from .base import MambaSSDKernel, SSDLayerParams, SSDWarmupKey
+from .base import MambaSSDKernel, SSDLayerParams, SSDPrefillMetadata, SSDWarmupKey
 
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
+
+@dataclass(frozen=True, slots=True)
+class CPUSSDPrefillMetadata(SSDPrefillMetadata):
+    """The prefills plus the chunk size the CPU scan splits them by."""
+
+    chunk_size: int
 
 
 class CPUSSDKernel(MambaSSDKernel):
@@ -33,6 +38,26 @@ class CPUSSDKernel(MambaSSDKernel):
         )
 
         return _mamba_chunk_scan_combined_fwd_cpu
+
+    @classmethod
+    def prepare_metadata(
+        cls,
+        kv_cache_spec: MambaSpec,
+        chunk_size: int,
+        query_start_loc: torch.Tensor,
+        query_start_loc_cpu: torch.Tensor,
+        num_computed_tokens_cpu: torch.Tensor,
+        state_indices: torch.Tensor,
+        has_initial_state: torch.Tensor | None,
+        checkpoint_offsets: torch.Tensor | None,
+        checkpoint_offsets_cpu: list[int] | None,
+    ) -> CPUSSDPrefillMetadata:
+        assert checkpoint_offsets is None, (
+            "The CPU SSD kernel cannot export prefill checkpoints."
+        )
+        return CPUSSDPrefillMetadata(
+            query_start_loc, state_indices, has_initial_state, None, chunk_size
+        )
 
     @classmethod
     def gather_states(
@@ -64,12 +89,10 @@ class CPUSSDKernel(MambaSSDKernel):
         C: torch.Tensor,
         out: torch.Tensor,
         ssm_state: torch.Tensor,
-        metadata: "Mamba2AttentionMetadata",
+        metadata: SSDPrefillMetadata,
         initial_states: torch.Tensor | None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        assert metadata.checkpoint_chunk_idx is None, (
-            "The CPU SSD kernel cannot export prefill checkpoints."
-        )
+        assert isinstance(metadata, CPUSSDPrefillMetadata)
         final_states = cls._fn()(
             x,
             dt,
@@ -81,7 +104,7 @@ class CPUSSDKernel(MambaSSDKernel):
             D=layer.D,
             dt_bias=layer.dt_bias,
             initial_states=initial_states,
-            cu_seqlens=metadata.query_start_loc_p,
+            cu_seqlens=metadata.query_start_loc,
             dt_softplus=True,
             state_dtype=ssm_state.dtype,
         )
