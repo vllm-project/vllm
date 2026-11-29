@@ -457,8 +457,8 @@ def hd512_build_split(
         split.chunk_max_q = 1
         return split
     chunk_dev = chunk.to(device, non_blocking=True)
-    clens = lens[chunk]
-    cu = clens.cumsum(0)
+    chunk_lens = lens[chunk]
+    cu = chunk_lens.cumsum(0)
     # Global token rows of every chunk request in original order: the
     # decode rows are sparse singletons, so the chunk rows are the
     # complement of the decode rows within [0, total_tokens).
@@ -475,7 +475,7 @@ def hd512_build_split(
     )
     split.bt_chunk = block_table.index_select(0, chunk_dev).contiguous()
     split.sl_chunk = seq_lens.index_select(0, chunk_dev).contiguous()
-    split.chunk_max_q = int(clens.max())
+    split.chunk_max_q = int(chunk_lens.max())
     return split
 
 
