@@ -1246,17 +1246,9 @@ class Scheduler(SchedulerInterface):
             if input_budget <= draft_slots:
                 break
             if repair_admitted and (
-                repair_exclusive
-                or (
-                    (next_plan := self.recovery_plans.get(request.request_id))
-                    is not None
-                    and (
-                        self.parallel_config.world_size > 1
-                        or not self._is_full_forward_repair(next_plan)
-                    )
-                )
+                repair_exclusive or request.request_id in self.recovery_plans
             ):
-                # Full-depth repairs share the ordinary batch and token budget.
+                # One repair per step; only partial replay blocks healthy rows.
                 num_new_tokens = 0
                 req_index += 1
                 continue
@@ -1645,17 +1637,9 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 if repair_admitted and (
-                    repair_exclusive
-                    or (
-                        (next_plan := self.recovery_plans.get(request.request_id))
-                        is not None
-                        and (
-                            self.parallel_config.world_size > 1
-                            or not self._is_full_forward_repair(next_plan)
-                        )
-                    )
+                    repair_exclusive or request.request_id in self.recovery_plans
                 ):
-                    # Partial-layer replay still requires an exclusive step.
+                    # One repair per step.
                     skip_request(request_queue)
                     continue
                 if repair_pending and request.request_id not in self.recovery_plans:
