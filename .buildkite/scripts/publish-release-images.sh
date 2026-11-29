@@ -10,9 +10,9 @@ set -euo pipefail
 
 TARGET="${1:-all}"
 case "${TARGET}" in
-  cuda-13-0 | cuda-13-0-efa | rocm | xpu | cpu | all) ;;
+  cuda-13-0 | cuda-13-0-efa | rocm | xpu | cpu | rust-frontend | rust-frontend-nightly | all) ;;
   *)
-    echo "Usage: $0 {cuda-13-0|cuda-13-0-efa|rocm|xpu|cpu|all}"
+    echo "Usage: $0 {cuda-13-0|cuda-13-0-efa|rocm|xpu|cpu|rust-frontend|rust-frontend-nightly|all}"
     exit 2
     ;;
 esac
@@ -88,6 +88,60 @@ publish_optional_family() {
   fi
 }
 
+manifest_digest() {
+  docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}' | jq -er .
+}
+
+publish_rust_frontend() {
+  local tag="$1" hub=vllm/vllm-rust-frontend
+  local staging=${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
+  local arch image_digest index index_digest existing
+  local -a sources=() aliases
+  if [[ $tag == nightly-* ]]; then
+    aliases=(-t "$hub:nightly" -t "vllm/vllm:nightly-rust-frontend")
+  else
+    aliases=(-t "vllm/vllm:$tag-rust-frontend")
+    if [[ $tag =~ ^v[0-9]+(\.[0-9]+){2,}(\.post[0-9]+)?$ ]]; then
+      aliases+=(-t "$hub:latest" -t "vllm/vllm:latest-rust-frontend")
+    fi
+  fi
+  for arch in x86_64 aarch64; do
+    image_digest=$(buildkite-agent meta-data get "rust-frontend-$arch")
+    [[ $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid staged digest for $arch" >&2; return 1; }
+    sources+=("$staging@$image_digest")
+  done
+
+  aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "${staging%/*}"
+  index="$staging:$BUILDKITE_BUILD_ID-rust-frontend"
+  docker buildx imagetools create -t "$index" "${sources[@]}"
+  index_digest=$(manifest_digest "$index")
+  index="$staging@$index_digest"
+  docker buildx imagetools inspect "$index" --raw | jq -e \
+    --arg amd "${sources[0]##*@}" --arg arm "${sources[1]##*@}" \
+    '([.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort)
+     == [["linux","amd64",$amd],["linux","arm64",$arm]]'
+
+  # A retry may repair an alias, but must never replace a published version.
+  if existing=$(manifest_digest "$hub:$tag" 2>&1); then
+    if [[ $existing != "$index_digest" ]]; then
+      echo "$hub:$tag already points to $existing, refusing to replace it" >&2
+      return 1
+    fi
+  elif [[ $existing == *"not found"* || $existing == *"manifest unknown"* ]]; then
+    docker buildx imagetools create -t "$hub:$tag" "$index"
+  else
+    echo "$existing" >&2
+    return 1
+  fi
+  test "$(manifest_digest "$hub:$tag")" = "$index_digest"
+  docker buildx imagetools create "${aliases[@]}" "$hub@$index_digest"
+}
+
+if [[ $TARGET == rust-frontend-nightly ]]; then
+  publish_rust_frontend "nightly-$BUILDKITE_COMMIT"
+  exit 0
+fi
+
 RELEASE_VERSION=$(buildkite-agent meta-data get release-version --default "" | sed 's/^v//')
 if [ -z "${RELEASE_VERSION}" ]; then
   echo "ERROR: release-version metadata not set"
@@ -102,8 +156,10 @@ echo "  Commit: ${COMMIT}"
 echo "========================================"
 
 # Login to ECR to pull staging images
-aws ecr-public get-login-password --region us-east-1 | \
-  docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7
+if [[ $TARGET != rust-frontend ]]; then
+  aws ecr-public get-login-password --region us-east-1 | \
+    docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7
+fi
 
 # ---- CUDA (default: 13.0) ----
 
@@ -236,6 +292,10 @@ if target_enabled cpu; then
     echo "       Re-run the missing CPU build and retry, or manually publish if a single-arch release is intended."
     exit 1
   fi
+fi
+
+if target_enabled rust-frontend; then
+  publish_rust_frontend "v${RELEASE_VERSION}"
 fi
 
 echo ""

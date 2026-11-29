@@ -546,7 +546,7 @@ steps:
         concurrency: 1
         concurrency_group: rust-frontend-nightly-publish
         commands:
-          - bash .buildkite/scripts/publish-rust-frontend-image.sh nightly
+          - bash .buildkite/scripts/publish-release-images.sh rust-frontend-nightly
           - bash .buildkite/scripts/cleanup-nightly-builds.sh nightly- vllm/vllm-rust-frontend
         secrets: {RELEASE_DOCKERHUB_TOKEN: VLLM_DOCKERHUB_TOKEN}
         plugins:
@@ -786,6 +786,10 @@ steps:
       # the others; the cuda-13-0-efa publish job fails on a partial build.
       - step: create-multi-arch-manifest-efa
         allow_failure: true
+      - step: package-rust-frontend-x86
+        allow_failure: true
+      - step: package-rust-frontend-arm64
+        allow_failure: true
 
   - label: "Publish {{matrix}} release images to DockerHub"
     depends_on:
@@ -802,6 +806,7 @@ steps:
       - "rocm"
       - "xpu"
       - "cpu"
+      - "rust-frontend"
     secrets:
       RELEASE_DOCKERHUB_TOKEN: VLLM_DOCKERHUB_TOKEN
     plugins:
@@ -811,22 +816,6 @@ steps:
     env:
       DOCKER_BUILDKIT: "1"
       DOCKERHUB_USERNAME: "vllm"
-
-  - label: "Publish release Rust frontend to Docker Hub"
-    key: publish-release-rust-frontend
-    depends_on:
-      - block-publish-release-images
-      - package-rust-frontend-x86
-      - package-rust-frontend-arm64
-    agents: {queue: small_cpu_queue_release}
-    concurrency: 1
-    concurrency_group: rust-frontend-release-publish
-    command: bash .buildkite/scripts/publish-rust-frontend-image.sh release
-    secrets: {RELEASE_DOCKERHUB_TOKEN: VLLM_DOCKERHUB_TOKEN}
-    plugins:
-      - docker-login#v3.0.0:
-          username: vllm
-          password-env: RELEASE_DOCKERHUB_TOKEN
 
   - group: "Publish wheels"
     key: "publish-wheels"
