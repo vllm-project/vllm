@@ -2016,8 +2016,7 @@ class Glm4vForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "visual"),
             )
 
-        # Only GLM-4.5V (glm4v_moe) still uses this native implementation.
-        # GLM-4.1V, GLM-OCR and glmga are served by the Transformers backend.
+        # Only GLM-4.5V still uses this native class. 
         if config.model_type == "glm4v_moe":
             architectures = ["Glm4MoeForCausalLM"]
         else:
