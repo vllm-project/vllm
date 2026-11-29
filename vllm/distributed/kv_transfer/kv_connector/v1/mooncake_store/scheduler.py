@@ -102,6 +102,7 @@ def _partial_tail_non_mamba_puts(
         if group_id in coord.mamba_group_ids:
             continue
         group_blocks = req_meta.block_ids[group_id]
+        first_storable_block = req_meta.first_storable_block(group_id)
         for block_idx in range(start // block_size, cdiv(boundary, block_size)):
             if block_idx >= len(group_blocks):
                 break
@@ -109,6 +110,10 @@ def _partial_tail_non_mamba_puts(
             if block_id == NULL_BLOCK_ID:
                 continue
             num_tokens = min((block_idx + 1) * block_size, boundary)
+            # A whole block keyed at its end must be written in full; the
+            # prompt tail keyed at `boundary` is read only past its window.
+            if block_idx < first_storable_block and num_tokens % block_size == 0:
+                continue
             puts.append(BoundaryPut(group_id, block_id, num_tokens))
     return puts
 
@@ -315,6 +320,17 @@ class MooncakeStoreScheduler:
 
         self.load_specs[request.request_id].can_load = True
 
+    def _first_storable_blocks(self, num_admitted_tokens: int) -> tuple[int, ...]:
+        """Per store group, the first block a request admitted with
+        `num_admitted_tokens` computed may store."""
+        coord = self._store_coord
+        if coord is None:
+            return ()
+        return tuple(
+            coord.first_storable_block(group_id, num_admitted_tokens)
+            for group_id in range(len(coord.kv_cache_groups))
+        )
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> MooncakeStoreConnectorMetadata:
@@ -373,6 +389,9 @@ class MooncakeStoreScheduler:
                 prefill_end_tokens=len(prefill_tokens),
                 max_offload_tokens=get_max_offload_tokens(
                     request_real.kv_transfer_params
+                ),
+                first_storable_blocks=self._first_storable_blocks(
+                    request.num_computed_tokens
                 ),
             )
             self._request_trackers[request.req_id] = request_tracker

@@ -144,6 +144,20 @@ class MooncakeStoreCoordinator:
             ),
         )
 
+    def first_storable_block(self, group_id: int, num_admitted_tokens: int) -> int:
+        """First block of `group_id` a request may store, given the tokens it
+        had computed when admitted (its prefix hit).
+
+        A group whose sub-block hit backs the block it ends in fresh leaves
+        that block's tokens below the hit unwritten, and blocks below the hit
+        come from the hit itself or are null. Only blocks the request wrote in
+        full, from the hit's block end on, are stored.
+        """
+        group = self.kv_cache_groups[group_id]
+        if not group.manager_cls.leaves_partial_hit_head_unwritten:
+            return 0
+        return cdiv(num_admitted_tokens, group.block_size)
+
     def align_lookup_length(self, length: int) -> int:
         alignment = (
             self.hash_block_size

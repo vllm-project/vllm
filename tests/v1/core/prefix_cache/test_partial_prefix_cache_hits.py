@@ -20,6 +20,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import (
+    BlockHashListWithBlockSize,
     KVCacheBlockCopy,
     get_block_hash,
     get_group_id,
@@ -29,6 +30,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     MambaManager,
     SlidingWindowManager,
 )
@@ -2245,6 +2247,137 @@ def test_hybrid_sliding_window_group_disables_partial_hash_hits():
 
     assert num_computed == mamba_block_size
     assert len(computed_blocks.blocks[0]) * hash_block_size == num_computed
+
+
+def test_hybrid_dflash_drafter_group_keeps_partial_hash_hits():
+    """A DFlash/DSpark drafter window keeps hybrid hits fine-grained. A hit
+    below the drafter's window needs no drafter KV: the block it ends in is
+    allocated, not copied, and stays out of the prefix cache."""
+    hash_block_size = 2
+    block_size = 2 * hash_block_size
+    drafter_group = 2
+
+    def attention_spec():
+        return AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["full"], attention_spec()),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size, shapes=(1, 1), dtypes=(torch.float32,)
+                ),
+                MambaManager.config(enable_prefix_caching=True),
+            ),
+            new_kv_cache_group(
+                ["drafter"],
+                DFlashSlidingWindowManager.layer_config(
+                    attention_spec(), sliding_window=2, num_speculative_tokens=1
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+    )
+    assert manager.coordinator.enable_partial_hash_hits
+
+    req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
+    assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    manager.free(req0)
+    manager.new_step_starts()
+
+    # The first draft of the 8-token request reads only token 7.
+    req1 = make_request("1", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
+    assert num_computed == 6
+    assert [b.is_null for b in computed_blocks.blocks[drafter_group]] == [True]
+
+    new_blocks = manager.allocate_slots(req1, 2, num_computed, computed_blocks)
+    assert new_blocks is not None
+    drafter_block_id = manager.get_blocks("1").get_block_ids()[drafter_group][1]
+    assert drafter_block_id != 0
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert all(copy.dst_block_id != drafter_block_id for copy in copies)
+    manager.block_pool.free_blocks(retained)
+
+    # Token 7 fills block 1: full attention caches it, the drafter does not.
+    full_block_hash = BlockHashListWithBlockSize(
+        req1.block_hashes, hash_block_size, block_size
+    )[1]
+    assert manager.block_pool.get_cached_block(full_block_hash, [0]) is not None
+    assert manager.block_pool.get_cached_block(full_block_hash, [drafter_group]) is None
+
+
+def test_hybrid_dflash_next_turn_shorter_than_the_window_hits_the_prompt_tail():
+    """A next turn that adds fewer tokens than the drafter window still hits
+    the previous prompt's end, where Mamba keeps its state: the drafter copies
+    the block holding its prompt-tail entry."""
+    hash_block_size = 2
+    block_size = 2 * hash_block_size
+    drafter_group = 2
+
+    def attention_spec():
+        return AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["full"], attention_spec()),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size, shapes=(1, 1), dtypes=(torch.float32,)
+                ),
+                MambaManager.config(enable_prefix_caching=True),
+            ),
+            new_kv_cache_group(
+                ["drafter"],
+                DFlashSlidingWindowManager.layer_config(
+                    attention_spec(), sliding_window=6, num_speculative_tokens=1
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+    )
+
+    req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
+    assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    drafter_tail_id = manager.get_blocks("0").get_block_ids()[drafter_group][1]
+    manager.free(req0)
+    manager.new_step_starts()
+
+    # The first draft of the 8-token request reads tokens 3..7, below 6.
+    req1 = make_request("1", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
+    assert num_computed == 6
+    assert computed_blocks.blocks[drafter_group][-1].block_id == drafter_tail_id
+
+    assert manager.allocate_slots(req1, 2, num_computed, computed_blocks) is not None
+    copy_id = manager.get_blocks("1").get_block_ids()[drafter_group][1]
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert (
+        KVCacheBlockCopy(src_block_id=drafter_tail_id, dst_block_id=copy_id) in copies
+    )
+    manager.block_pool.free_blocks(retained)
 
 
 @pytest.mark.parametrize("with_sliding_window", [False, True])

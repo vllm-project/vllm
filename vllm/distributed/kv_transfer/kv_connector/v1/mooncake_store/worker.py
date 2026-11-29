@@ -963,6 +963,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 put_step_rank = (self.tp_rank + g_idx) % put_step
                 store_mask = store_masks[g_idx]
                 group_blocks = block_ids_per_group[g_idx]
+                first_block = req_meta.first_storable_block(g_idx)
                 for start, end, block_hash in db.process_tokens(
                     checkpoint_len,
                     req_meta.block_hashes,
@@ -971,6 +972,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     put_step_rank=put_step_rank,
                 ):
                     block_idx = start // db.store_layout.block_size
+                    if block_idx < first_block:
+                        continue
                     if store_mask is not None:
                         mask_idx = block_idx - cdiv(
                             save_start, db.store_layout.block_size

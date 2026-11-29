@@ -64,6 +64,12 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
+    # Whether a prefix hit ending inside a block leaves that block's tokens
+    # below the hit unwritten (the block is backed fresh, not copied). Such a
+    # block holds no valid content under its hash, so KV connectors must not
+    # store it for later hits.
+    leaves_partial_hit_head_unwritten: ClassVar[bool] = False
+
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
@@ -985,37 +991,43 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         request: Request,
         num_tokens: int,
     ) -> None:
-        """Cache the prompt tail when it ends inside a cache block.
+        cache_prompt_tail_block(self, request, num_tokens)
 
-        Only the final prompt hash boundary is registered as a partial
-        prefix-cache entry; intermediate hash boundaries inside the same cache
-        block are intentionally skipped.
-        """
-        hash_block_size = self.block_pool.hash_block_size
-        boundary_tokens = min(
-            get_reusable_prefix_length(
-                request.num_prompt_tokens,
-                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
-                alignment_tokens=hash_block_size,
-            ),
-            len(request.block_hashes) * hash_block_size,
-        )
-        if boundary_tokens <= 0 or boundary_tokens > num_tokens:
-            return
-        if boundary_tokens % self.block_size == 0:
-            return
 
-        blocks = self.req_to_blocks[request.request_id]
-        block_idx = boundary_tokens // self.block_size
-        if block_idx >= len(blocks):
-            return
-        self.block_pool.cache_partial_block(
-            request=request,
-            block=blocks[block_idx],
-            num_tokens=boundary_tokens,
-            kv_cache_group_id=self.kv_cache_group_id,
-            block_size=self.block_size,
-        )
+def cache_prompt_tail_block(
+    manager: SingleTypeKVCacheManager, request: Request, num_tokens: int
+) -> None:
+    """Cache the prompt tail when it ends inside a cache block.
+
+    Only the final prompt hash boundary is registered as a partial
+    prefix-cache entry; intermediate hash boundaries inside the same cache
+    block are intentionally skipped.
+    """
+    hash_block_size = manager.block_pool.hash_block_size
+    boundary_tokens = min(
+        get_reusable_prefix_length(
+            request.num_prompt_tokens,
+            num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+            alignment_tokens=hash_block_size,
+        ),
+        len(request.block_hashes) * hash_block_size,
+    )
+    if boundary_tokens <= 0 or boundary_tokens > num_tokens:
+        return
+    if boundary_tokens % manager.block_size == 0:
+        return
+
+    blocks = manager.req_to_blocks[request.request_id]
+    block_idx = boundary_tokens // manager.block_size
+    if block_idx >= len(blocks) or blocks[block_idx].is_null:
+        return
+    manager.block_pool.cache_partial_block(
+        request=request,
+        block=blocks[block_idx],
+        num_tokens=boundary_tokens,
+        kv_cache_group_id=manager.kv_cache_group_id,
+        block_size=manager.block_size,
+    )
 
 
 class RSWAManager(FullAttentionManager):
@@ -1365,7 +1377,22 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     cached blocks only in `[L - sliding_window + 1, h)`: the drafter reads
     only past the last target token, and everything from `h` on is
     recomputed.
+
+    With a prefix-match unit finer than the block, a hit may end inside a
+    block in two ways:
+
+    - At or below `L - sliding_window + 1` it needs no drafter KV. The block
+      it ends in is backed fresh rather than copied: its tokens below `h` are
+      never written, and no draft reads them. It is left out of the prefix
+      cache, since its block hash would claim them, as are blocks a
+      KV-connector load allocated but may not have filled.
+    - At a cached prompt-tail entry, which the hit copies, as full attention
+      does. Each request registers its prompt's tail, so the next turn hits
+      there even when it adds fewer tokens than the window.
     """
+
+    supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    leaves_partial_hit_head_unwritten: ClassVar[bool] = True
 
     @dataclass(frozen=True, slots=True)
     class Params(SlidingWindowManager.Params):
@@ -1422,6 +1449,10 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         self.tail_tokens = params.tail_tokens
         # req_id -> length of the block-table prefix known to be all null.
         self._num_null_prefix_blocks: dict[str, int] = {}
+        # req_id -> end of the blocks holding the request's prefix hit, local
+        # and external, until `cache_blocks` passes it. Blocks the hit did not
+        # take from this cache may hold tokens the request never wrote.
+        self._hit_end_block: dict[str, int] = {}
 
     def _remove_blocks_in_range(
         self,
@@ -1448,7 +1479,87 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._num_null_prefix_blocks.pop(request_id, None)
+        self._hit_end_block.pop(request_id, None)
         return super().pop_blocks_for_free(request_id)
+
+    def _has_partial_local_hit(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        # A hit on a prompt-tail entry copies that block. A hit below the
+        # window omits the block it ends in, which the next allocation backs
+        # fresh instead.
+        return (
+            super()._has_partial_local_hit(
+                new_computed_blocks, num_local_computed_tokens
+            )
+            and not new_computed_blocks[-1].is_null
+        )
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        super().cache_blocks(
+            request,
+            num_tokens,
+            retention_interval=retention_interval,
+            replay_boundaries=replay_boundaries,
+        )
+        if self.block_size != self.block_pool.hash_block_size:
+            # The next turn hits this prompt's end even when it adds fewer
+            # tokens than the window. Tokens below its writer's hit are
+            # unwritten, but they lie below the window of a request extending
+            # the prompt.
+            cache_prompt_tail_block(self, request, num_tokens)
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        hit_end_block = cdiv(
+            num_local_computed_tokens + num_external_computed_tokens, self.block_size
+        )
+        if hit_end_block > self.num_cached_block[request_id]:
+            self._hit_end_block[request_id] = hit_end_block
+
+    def _refine_block_mask(
+        self,
+        request: Request,
+        start_block: int,
+        end_block: int,
+        block_mask: list[bool] | None,
+    ) -> list[bool] | None:
+        # Cache only blocks the request wrote in full: the block a sub-block
+        # hit ends in is backed fresh, and a KV-connector load fills only the
+        # blocks a draft reads.
+        hit_end_block = self._hit_end_block.get(request.request_id)
+        if hit_end_block is None:
+            return block_mask
+        if hit_end_block <= end_block:
+            del self._hit_end_block[request.request_id]
+        if hit_end_block <= start_block:
+            return block_mask
+        block_mask = (
+            [True] * (end_block - start_block) if block_mask is None else block_mask
+        )
+        for i in range(min(hit_end_block, end_block) - start_block):
+            block_mask[i] = False
+        return block_mask
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
@@ -1483,22 +1594,24 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         `num_request_tokens` (`L`) defaults to `max_length`, which asks
         for the tail before the hit itself, like plain sliding window.
         Underestimating `L` only asks for more blocks than needed.
+
+        With `alignment_tokens` below `block_size`, a hit may end inside a
+        block: below the window, where the returned blocks stop before that
+        block, or at a cached prompt-tail entry, the last block returned.
         """
         assert isinstance(manager_config.params, DFlashSlidingWindowManager.Params)
         assert dcp_world_size == 1
-        assert alignment_tokens % block_size == 0
+        # Prompt-tail entries are keyed at hash units; the run at whole blocks.
+        unit_block_hashes = block_hashes
         block_hashes = resolve_block_hashes(
-            block_hashes,
-            block_pool.hash_block_size,
-            block_size,
-            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
-            alignment_tokens=alignment_tokens,
+            block_hashes, block_pool.hash_block_size, block_size
         )
         if num_request_tokens is None:
             num_request_tokens = max_length
         max_num_blocks = max_length // block_size
         num_retained_tokens = cls.sliding_window_reach(manager_config)
-        first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
+        first_read = max(num_request_tokens - num_retained_tokens, 0)
+        first_block = first_read // block_size
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
         )
@@ -1511,6 +1624,43 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             for computed, cached in zip(computed_blocks, cached_block):
                 computed[num_blocks] = cached
             num_blocks += 1
+        if alignment_tokens < block_size:
+            assert block_size % alignment_tokens == 0
+            assert alignment_tokens == block_pool.hash_block_size
+            for computed in computed_blocks:
+                del computed[num_blocks:]
+            # A hit up to the window's first read needs no drafter KV. When it
+            # is longer than the cached run, the run had no blocks: the run
+            # starts at `first_block`, which holds `first_read`.
+            hit_length = max(
+                num_blocks * block_size,
+                min(max_length, first_read) // alignment_tokens * alignment_tokens,
+            )
+            # A prompt-tail entry in the block after the run extends the run
+            # into that block, which the hit copies (as full attention does).
+            # Probe high-to-low; only an entry past `hit_length` helps.
+            assert isinstance(unit_block_hashes, Sequence)
+            scale_factor = block_size // alignment_tokens
+            first_unit = num_blocks * scale_factor
+            end_unit = min(
+                first_unit + scale_factor - 1,
+                max_length // alignment_tokens,
+                len(unit_block_hashes),
+            )
+            for unit in range(end_unit - 1, first_unit - 1, -1):
+                if (unit + 1) * alignment_tokens <= hit_length:
+                    break
+                cached_tail = block_pool.get_cached_block(
+                    unit_block_hashes[unit], kv_cache_group_ids
+                )
+                if cached_tail:
+                    for computed, cached in zip(computed_blocks, cached_tail):
+                        computed.append(cached)
+                    return computed_blocks, (unit + 1) * alignment_tokens
+            for computed in computed_blocks:
+                del computed[hit_length // block_size :]
+            return computed_blocks, hit_length
+        assert alignment_tokens % block_size == 0
         num_blocks = (
             num_blocks
             * block_size

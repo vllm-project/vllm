@@ -57,6 +57,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -1639,6 +1640,109 @@ def test_shared_prefix_junction_handoff_adds_no_attention_tail(
     )
 
     assert _partial_tail_non_mamba_puts(coord, req_meta, [4, 16]) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_admitted_tokens", "drafter_puts"),
+    [
+        (0, [BoundaryPut(2, 116, 68), BoundaryPut(2, 117, 72)]),
+        (64, [BoundaryPut(2, 116, 68), BoundaryPut(2, 117, 72)]),
+        # A drafter hit ending inside block 16 backed it fresh.
+        (66, [BoundaryPut(2, 117, 72)]),
+        (70, []),
+    ],
+)
+def test_partial_tail_skips_drafter_blocks_a_hit_left_partly_unwritten(
+    num_admitted_tokens, drafter_puts
+):
+    """The prompt tail publishes only the DFlash/DSpark drafter blocks the
+    request wrote in full; full attention copies its partial hit block."""
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    groups = [
+        make_kv_cache_group(["attention"], spec),
+        make_kv_cache_group(
+            ["mamba"],
+            mamba_layer(
+                block_size=16,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                enable_prefix_caching=True,
+            ),
+        ),
+        make_kv_cache_group(
+            ["drafter"],
+            DFlashSlidingWindowManager.layer_config(
+                spec, sliding_window=8, num_speculative_tokens=2
+            ),
+        ),
+    ]
+    coord = MooncakeStoreCoordinator(groups, 16, 4, enable_partial_hash_hits=True)
+    scheduler = object.__new__(MooncakeStoreScheduler)
+    scheduler._store_coord = coord
+    first_storable_blocks = scheduler._first_storable_blocks(num_admitted_tokens)
+    assert first_storable_blocks[:2] == (0, 0)
+    # 75-token prompt: the final reusable checkpoint is at 72.
+    req_meta = ReqMeta(
+        req_id="req-0",
+        token_len_chunk=0,
+        block_ids=(list(range(1, 20)), [50, 51, 52, 53, 54], list(range(100, 119))),
+        block_hashes=[BlockHash(bytes([i])) for i in range(18)],
+        num_prompt_tokens=75,
+        completed_token_len=75,
+        publish_partial_tail=True,
+        first_storable_blocks=first_storable_blocks,
+    )
+
+    assert (
+        _partial_tail_non_mamba_puts(coord, req_meta, [4, 16, 4])
+        == [BoundaryPut(0, 17, 68), BoundaryPut(0, 18, 72)] + drafter_puts
+    )
+
+
+@pytest.mark.parametrize("num_admitted_tokens", [64, 70])
+def test_partial_tail_publishes_the_drafter_prompt_tail(num_admitted_tokens):
+    """The drafter's prompt tail, keyed at the checkpoint inside its block, is
+    published even in the block its hit backed fresh: a request extending the
+    prompt reads only past the hit there."""
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    groups = [
+        make_kv_cache_group(["attention"], spec),
+        make_kv_cache_group(
+            ["mamba"],
+            mamba_layer(
+                block_size=16,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                enable_prefix_caching=True,
+            ),
+        ),
+        make_kv_cache_group(
+            ["drafter"],
+            DFlashSlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+                sliding_window=8,
+                num_speculative_tokens=2,
+            ),
+        ),
+    ]
+    coord = MooncakeStoreCoordinator(groups, 16, 4, enable_partial_hash_hits=True)
+    scheduler = object.__new__(MooncakeStoreScheduler)
+    scheduler._store_coord = coord
+    req_meta = ReqMeta(
+        req_id="req-0",
+        token_len_chunk=0,
+        block_ids=(list(range(1, 20)), [50, 51, 52, 53, 54], [0, 0, 0, 0, 104]),
+        block_hashes=[BlockHash(bytes([i])) for i in range(18)],
+        num_prompt_tokens=75,
+        completed_token_len=75,
+        publish_partial_tail=True,
+        first_storable_blocks=scheduler._first_storable_blocks(num_admitted_tokens),
+    )
+
+    puts = _partial_tail_non_mamba_puts(coord, req_meta, [4, 16, 16])
+    assert [put for put in puts if put.group_id == 2] == [BoundaryPut(2, 104, 72)]
 
 
 def test_decode_boundary_state_offload_dropped_unclaimed():

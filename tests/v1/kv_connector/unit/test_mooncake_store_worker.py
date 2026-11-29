@@ -2556,6 +2556,60 @@ def test_store_sending_thread_group_ids_share_across_kv_cache_groups():
     assert config.group_ids[1] == config.group_ids[3]
 
 
+@pytest.mark.parametrize(
+    ("num_admitted_tokens", "drafter_keys"),
+    [(0, ["6130", "6131"]), (16, ["6131"]), (20, [])],
+)
+def test_store_skips_drafter_blocks_a_sub_block_hit_left_partly_unwritten(
+    num_admitted_tokens, drafter_keys
+):
+    """A DFlash/DSpark drafter hit inside a block backs that block fresh, so
+    the store keeps only the drafter blocks the request wrote in full."""
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *_: [256] * len(keys)
+    spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
+    coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        [
+            make_kv_cache_group(["layer0"], spec),
+            make_kv_cache_group(
+                ["drafter"],
+                DFlashSlidingWindowManager.layer_config(
+                    spec, sliding_window=8, num_speculative_tokens=2
+                ),
+            ),
+        ],
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    token_databases = []
+    for group_id, base_addr in enumerate([0x1000, 0x3000]):
+        db = ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, 0, group_id=group_id),
+            chunk_size=16,
+        )
+        db.set_kv_caches_base_addr([base_addr])
+        db.set_block_len([256])
+        token_databases.append(db)
+    thread = _make_store_sending_thread(
+        store, coord=coord, token_databases=token_databases
+    )
+    req_meta = _make_multi_group_store_req("req-a", [b"a0", b"a1"])
+    req_meta.first_storable_blocks = tuple(
+        coord.first_storable_block(group_id, num_admitted_tokens)
+        for group_id in range(2)
+    )
+
+    _run_store_req(thread, req_meta)
+
+    keys = store.batch_put_from_multi_buffers.call_args.args[0]
+    assert [k[-4:] for k in keys if "@group:0@" in k] == ["6130", "6131"]
+    assert [k[-4:] for k in keys if "@group:1@" in k] == drafter_keys
+
+
 def test_store_sending_thread_group_ids_follow_missing_key_filter():
     store = MagicMock()
     store.batch_is_exist.return_value = [1, 0]

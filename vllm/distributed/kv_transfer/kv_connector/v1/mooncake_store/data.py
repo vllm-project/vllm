@@ -245,6 +245,9 @@ class RequestTracker:
     prefill_end_tokens: int = 0
     partial_tail_sent: bool = False
     max_offload_tokens: int | None = None
+    # Per store group, the first block the request may store; see
+    # `MooncakeStoreCoordinator.first_storable_block`.
+    first_storable_blocks: tuple[int, ...] = ()
 
     def update(
         self,
@@ -309,6 +312,15 @@ class ReqMeta:
     # Set on the save that first covers the whole prompt, so the scheduler
     # publishes the prompt's partial tail once rather than on every save.
     publish_partial_tail: bool = False
+    # Per store group, the first block the request may store; see
+    # `MooncakeStoreCoordinator.first_storable_block`. Empty: 0 for every group.
+    first_storable_blocks: tuple[int, ...] = ()
+
+    def first_storable_block(self, group_id: int) -> int:
+        """First block of store group `group_id` this request may store."""
+        if not self.first_storable_blocks:
+            return 0
+        return self.first_storable_blocks[group_id]
 
     @staticmethod
     def from_request_tracker(
@@ -397,6 +409,7 @@ class ReqMeta:
             completed_token_len=input_token_len,
             publish_partial_tail=publish_tail and not skip_save,
             max_offload_tokens=tracker.max_offload_tokens,
+            first_storable_blocks=tracker.first_storable_blocks,
         )
 
 
