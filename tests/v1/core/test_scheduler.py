@@ -3064,7 +3064,9 @@ def test_scheduler_reset_prefix_cache():
 
 
 @pytest.mark.parametrize("reset_connector", [False, True])
-def test_reset_prefix_cache_preserves_inflight_remote_kv(reset_connector: bool):
+def test_reset_prefix_cache_preserves_inflight_remote_kv(
+    reset_connector: bool, monkeypatch: pytest.MonkeyPatch
+):
     """An in-flight KV load makes reset retryable without releasing its blocks."""
     scheduler = create_scheduler(
         enable_prefix_caching=True,
@@ -3081,7 +3083,8 @@ def test_reset_prefix_cache_preserves_inflight_remote_kv(reset_connector: bool):
     assert block_ids[0]
 
     assert scheduler.connector is not None
-    scheduler.connector.reset_cache = Mock(return_value=True)
+    reset_cache = Mock(return_value=True)
+    monkeypatch.setattr(scheduler.connector, "reset_cache", reset_cache)
     assert scheduler.reset_prefix_cache() is False
     assert (
         scheduler.reset_prefix_cache(
@@ -3092,7 +3095,7 @@ def test_reset_prefix_cache_preserves_inflight_remote_kv(reset_connector: bool):
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert manager.get_block_ids(request.request_id) == block_ids
     assert manager.block_pool.get_num_free_blocks() == free_blocks
-    scheduler.connector.reset_cache.assert_not_called()
+    reset_cache.assert_not_called()
 
     scheduler.update_from_output(
         output,
@@ -3122,11 +3125,13 @@ def test_reset_prefix_cache_preserves_inflight_remote_kv(reset_connector: bool):
     assert request.status == RequestStatus.PREEMPTED
     assert list(request.output_token_ids) == [1000]
     assert not manager.get_block_ids(request.request_id)[0]
-    assert scheduler.connector.reset_cache.call_count == int(reset_connector)
+    assert reset_cache.call_count == int(reset_connector)
 
 
 @pytest.mark.parametrize("sleep", [False, True], ids=["pause", "sleep"])
-def test_cache_clearing_pause_rejects_inflight_remote_kv(sleep: bool):
+def test_cache_clearing_pause_rejects_inflight_remote_kv(
+    sleep: bool, monkeypatch: pytest.MonkeyPatch
+):
     """A failed reset must still stop cache-clearing pause and device sleep."""
     scheduler = create_scheduler(
         enable_prefix_caching=True,
@@ -3138,7 +3143,8 @@ def test_cache_clearing_pause_rejects_inflight_remote_kv(sleep: bool):
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
     assert scheduler.connector is not None
-    scheduler.connector.reset_cache = Mock(return_value=True)
+    reset_cache = Mock(return_value=True)
+    monkeypatch.setattr(scheduler.connector, "reset_cache", reset_cache)
     core = object.__new__(EngineCore)
     core._checkpoint_state = CheckpointState.RUNNING
     core.scheduler = scheduler
@@ -3151,7 +3157,7 @@ def test_cache_clearing_pause_rejects_inflight_remote_kv(sleep: bool):
         else:
             core.pause_scheduler(mode="keep", clear_cache=True)
 
-    scheduler.connector.reset_cache.assert_not_called()
+    reset_cache.assert_not_called()
     core.model_executor.sleep.assert_not_called()
 
 
