@@ -4,12 +4,12 @@ This example uses NGINX Open Source to expose one text chat endpoint over
 HTTPS. NGINX authenticates clients with mutual TLS (mTLS), limits requests per
 tenant, and forwards admitted requests to the Python vLLM server at
 `127.0.0.1:8000`. Start vLLM with the `chat` model alias and the text-only model
-settings in [Run vLLM with least privilege](secure_deployment.md#run-vllm-with-least-privilege).
+settings in [Run vLLM with least privilege](README.md#run-vllm-with-least-privilege).
 
 Run NGINX and vLLM in the same trusted network namespace. Publish only the
 NGINX HTTPS port. Keep `/health` and `/metrics` on the private backend for
 trusted, network-local probes and collectors. For a route-scoped private
-listener, see [Give remote collectors access to metrics only](secure_deployment_network.md#give-remote-collectors-access-to-metrics-only).
+listener, see [Give remote collectors access to metrics only](networking.md#give-remote-collectors-access-to-metrics-only).
 
 ## Configure TLS and tenant identity
 
@@ -159,7 +159,7 @@ server {
   time between operations. Enforce a separate wall-clock deadline with
   cancellation to bound total time across upload, queue, and generation.
   See the [NGINX HTTP core reference](https://nginx.org/en/docs/http/ngx_http_core_module.html)
-  and [Bound the total time spent serving a request](secure_deployment_request_policy.md#bound-the-total-time-spent-serving-a-request).
+  and [Bound the total time spent serving a request](request_policy.md#bound-the-total-time-spent-serving-a-request).
 - **Admission.** The sustained rate is two requests per second per tenant,
   with up to four excess requests admitted immediately. NGINX returns
   `429` for a rate-limit rejection and `503` when either active limit is
@@ -173,17 +173,17 @@ server {
   See [NGINX request rate limits](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)
   and [connection limits](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.html).
   Apply network controls to protect the listener before it reads request
-  headers. See [Protect a public gateway from network floods](secure_deployment_network.md#protect-a-public-gateway-from-network-floods).
+  headers. See [Protect a public gateway from network floods](networking.md#protect-a-public-gateway-from-network-floods).
 - **JSON policy.** Checking `Content-Type` selects the body format.
   Enforce allowed model and request fields, content types within messages,
   and token budgets with JSON-aware validation before you expose the service
-  to untrusted clients. See [Validate JSON before forwarding](secure_deployment_request_policy.md#validate-json-before-forwarding).
+  to untrusted clients. See [Validate JSON before forwarding](request_policy.md#validate-json-before-forwarding).
 - **Logs.** The access log uses the gateway-generated ID and a static route
   label without recording request targets, headers, or bodies. Protect the
   access and error logs and set retention limits. NGINX diagnostic error
   messages can include request lines. Keep credentials and prompts out
   of URLs. See the [NGINX logging reference](https://nginx.org/en/docs/http/ngx_http_log_module.html)
-  and [Inspect and retain gateway logs](secure_deployment_monitoring.md#inspect-and-retain-gateway-logs).
+  and [Inspect and retain gateway logs](monitoring.md#inspect-and-retain-gateway-logs).
 
 Run `nginx -t` before reloading NGINX. For incident response, removing a serial
 blocks inference on new connections once the new configuration is active. Account for

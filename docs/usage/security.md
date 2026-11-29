@@ -1,6 +1,6 @@
 # Security
 
-For setup steps and a staging checklist, see [Deploy vLLM securely](../deployment/secure_deployment.md).
+For setup steps and a staging checklist, see [Deploy vLLM securely](../deployment/secure_deployment/README.md).
 
 ## Inter-Node Communication
 

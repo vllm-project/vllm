@@ -1,6 +1,6 @@
 # Isolate vLLM network traffic
 
-Give inference clients a single HTTPS entry point at your gateway. Restrict access to the backend listener, monitoring routes, and worker ports independently. Use these examples with the authentication, route allowlist, and request limits in [Deploy vLLM securely](secure_deployment.md).
+Give inference clients a single HTTPS entry point at your gateway. Restrict access to the backend listener, monitoring routes, and worker ports independently. Use these examples with the authentication, route allowlist, and request limits in [Deploy vLLM securely](README.md).
 
 ## Linux with a gateway on the same host
 
@@ -59,7 +59,7 @@ curl -6 --noproxy '*' --connect-timeout 3 --max-time 5 \
 
 ## Docker with an internal backend network
 
-Run the NGINX gateway on two networks and vLLM only on an internal bridge. Set `VLLM_IMAGE` and `NGINX_IMAGE` to approved images pinned by digest. This example assumes Docker Engine on Linux with the NVIDIA container runtime, support for repeated `--network` options and the `isolated` bridge gateway mode, a readable local model at `/srv/models/approved-chat-model`, and `/srv/vllm-cache` writable by the vLLM user in the container. [Docker networking](https://docs.docker.com/engine/network/), [port publishing and gateway modes](https://docs.docker.com/engine/network/port-publishing/), [running vLLM as a non-root user](docker.md#run-as-a-non-root-user)
+Run the NGINX gateway on two networks and vLLM only on an internal bridge. Set `VLLM_IMAGE` and `NGINX_IMAGE` to approved images pinned by digest. This example assumes Docker Engine on Linux with the NVIDIA container runtime, support for repeated `--network` options and the `isolated` bridge gateway mode, a readable local model at `/srv/models/approved-chat-model`, and `/srv/vllm-cache` writable by the vLLM user in the container. [Docker networking](https://docs.docker.com/engine/network/), [port publishing and gateway modes](https://docs.docker.com/engine/network/port-publishing/), [running vLLM as a non-root user](../docker.md#run-as-a-non-root-user)
 
 ```bash
 docker network create vllm-edge
@@ -78,9 +78,9 @@ docker run -d --name vllm-backend --network vllm-backend \
     --override-generation-config '{"max_new_tokens":512}'
 ```
 
-Use the [NGINX gateway configuration](secure_deployment_gateway.md), changing its backend address from `127.0.0.1:8000` to `vllm-backend:8000` while preserving the chat route. Save its `http`-context directives in an absolute path set in `NGINX_CONFIG`. Set `TLS_DIR` to the absolute path containing the gateway's certificate, key, and client CA. Point the config's TLS directives to the matching mounted files under `/etc/nginx/tls`. Set `GATEWAY_BIND_IP` to the intended IPv4 address of the Docker host.
+Use the [NGINX gateway configuration](gateway.md), changing its backend address from `127.0.0.1:8000` to `vllm-backend:8000` while preserving the chat route. Save its `http`-context directives in an absolute path set in `NGINX_CONFIG`. Set `TLS_DIR` to the absolute path containing the gateway's certificate, key, and client CA. Point the config's TLS directives to the matching mounted files under `/etc/nginx/tls`. Set `GATEWAY_BIND_IP` to the intended IPv4 address of the Docker host.
 
-When adding the [JSON request policy](secure_deployment_request_policy.md#validate-json-before-forwarding), use an NGINX image with a compatible njs module already loaded. Also mount the policy directory with `--mount type=bind,src=/srv/nginx/vllm,dst=/etc/nginx/vllm,readonly`.
+When adding the [JSON request policy](request_policy.md#validate-json-before-forwarding), use an NGINX image with a compatible njs module already loaded. Also mount the policy directory with `--mount type=bind,src=/srv/nginx/vllm,dst=/etc/nginx/vllm,readonly`.
 
 ```bash
 docker run -d --name vllm-gateway \
@@ -223,7 +223,7 @@ gcloud compute forwarding-rules describe "$FORWARDING_RULE" --region "$REGION" \
 gcloud compute backend-services get-health "$BACKEND_SERVICE" --region "$REGION"
 ```
 
-Expect TCP port `443`, the intended gateway backend service, and healthy gateway instances. Point the public inference hostname at the load balancer address. Repeat the [gateway's TLS checks](secure_deployment_gateway.md#verify-in-staging) through that hostname and verify that only enrolled certificates reach the inference route. Keep the per-tenant and aggregate admission controls at the gateway.
+Expect TCP port `443`, the intended gateway backend service, and healthy gateway instances. Point the public inference hostname at the load balancer address. Repeat the [gateway's TLS checks](gateway.md#verify-in-staging) through that hostname and verify that only enrolled certificates reach the inference route. Keep the per-tenant and aggregate admission controls at the gateway.
 
 ## Encrypt a cross-host gateway connection
 
@@ -251,7 +251,7 @@ proxy_ssl_certificate /etc/nginx/tls/gateway-client.crt;
 proxy_ssl_certificate_key /etc/nginx/tls/gateway-client.key;
 ```
 
-Verify that NGINX reaches the backend with the intended certificates. For mutual TLS, verify that a connection without an approved client certificate fails. Configure the collector to use its own approved identity or a private proxy that exposes the permitted operational paths. See the [`vllm serve` options](../cli/serve.md) and [NGINX upstream TLS directives](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ssl_verify).
+Verify that NGINX reaches the backend with the intended certificates. For mutual TLS, verify that a connection without an approved client certificate fails. Configure the collector to use its own approved identity or a private proxy that exposes the permitted operational paths. See the [`vllm serve` options](../../cli/serve.md) and [NGINX upstream TLS directives](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ssl_verify).
 
 ### Give remote collectors access to metrics only
 
@@ -297,7 +297,7 @@ export GLOO_SOCKET_IFNAME=ens7
 export NCCL_SOCKET_IFNAME='=ens7'
 ```
 
-Configure the cluster's rendezvous address and connector endpoints on that network. For example, set `--master-addr` to the head node's private address for multiprocessing, or set `--data-parallel-address` and `--data-parallel-rpc-port` for the topology in the data parallel guide. Configure switch, fabric, or cloud network controls separately for transports such as RDMA. HTTP TLS and the vLLM HTTP API key apply to the HTTP connection. Protect PyTorch Distributed, Ray, optional gRPC, and KV cache traffic through the private network and peer policies. [vLLM security guide](../usage/security.md#inter-node-communication), [parallelism and scaling](../serving/parallelism_scaling.md), [data parallel deployment](../serving/data_parallel_deployment.md), [PyTorch distributed backends](https://docs.pytorch.org/docs/stable/distributed.html#choosing-the-network-interface-to-use), [NCCL interface selection](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-socket-ifname)
+Configure the cluster's rendezvous address and connector endpoints on that network. For example, set `--master-addr` to the head node's private address for multiprocessing, or set `--data-parallel-address` and `--data-parallel-rpc-port` for the topology in the data parallel guide. Configure switch, fabric, or cloud network controls separately for transports such as RDMA. HTTP TLS and the vLLM HTTP API key apply to the HTTP connection. Protect PyTorch Distributed, Ray, optional gRPC, and KV cache traffic through the private network and peer policies. [vLLM security guide](../../usage/security.md#inter-node-communication), [parallelism and scaling](../../serving/parallelism_scaling.md), [data parallel deployment](../../serving/data_parallel_deployment.md), [PyTorch distributed backends](https://docs.pytorch.org/docs/stable/distributed.html#choosing-the-network-interface-to-use), [NCCL interface selection](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-socket-ifname)
 
 Run `sudo ss -lntup` on each worker after startup and verify expected peer reachability from the worker network. From a client network, confirm that those configured listeners cannot be reached. Some backends allocate additional ports dynamically. If a deployment needs a port range, allow it only between the known peers and retest after changing the backend or cluster size.
 
@@ -336,4 +336,4 @@ map $vllm_tenant $vllm_backend {
 }
 ```
 
-In the exact chat location, add `if ($vllm_backend = "") { return 403; }` before the request limits and replace the original upstream with `proxy_pass http://$vllm_backend/v1/chat/completions;`. Run `docker exec vllm-gateway nginx -t` before reloading. Use each tenant's test certificate and verify that only its backend records the resulting request. For Kubernetes, use separate namespaces and scope each network policy to the authorized gateway pods. See [Multi-Tenant Deployments](../usage/security.md#multi-tenant-deployments).
+In the exact chat location, add `if ($vllm_backend = "") { return 403; }` before the request limits and replace the original upstream with `proxy_pass http://$vllm_backend/v1/chat/completions;`. Run `docker exec vllm-gateway nginx -t` before reloading. Use each tenant's test certificate and verify that only its backend records the resulting request. For Kubernetes, use separate namespaces and scope each network policy to the authorized gateway pods. See [Multi-Tenant Deployments](../../usage/security.md#multi-tenant-deployments).

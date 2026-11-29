@@ -1,6 +1,6 @@
 # Deploy vLLM securely
 
-Put vLLM behind an authenticated HTTPS gateway. Let the gateway authorize requests and limit how much work each caller can submit. Keep the HTTP backend, metrics, and worker transports on private interfaces. vLLM's built-in API key protects selected routes on the HTTP server. The gateway and network policy protect the rest of the deployment. See [API Key Authentication Limitations](../usage/security.md#api-key-authentication-limitations).
+Put vLLM behind an authenticated HTTPS gateway. Let the gateway authorize requests and limit how much work each caller can submit. Keep the HTTP backend, metrics, and worker transports on private interfaces. vLLM's built-in API key protects selected routes on the HTTP server. The gateway and network policy protect the rest of the deployment. See [API Key Authentication Limitations](../../usage/security.md#api-key-authentication-limitations).
 
 This walkthrough uses a Linux host, the Python HTTP server, a local text-only chat model, and NGINX with mutual TLS (mTLS). The limits are starting values to test in staging. Replace the example hostnames, certificates, artifact revisions, and capacity settings with values for your deployment.
 
@@ -14,15 +14,15 @@ flowchart TB
 
 ## Deployment steps
 
-1. **Set up the network.** Keep ports `8000` (vLLM) and `9090` (Prometheus) on loopback for the same-host example. Apply the network policy for your topology before starting vLLM. See [Isolate the serving network](secure_deployment_network.md) for Linux, Docker, Kubernetes, and distributed workers.
+1. **Set up the network.** Keep ports `8000` (vLLM) and `9090` (Prometheus) on loopback for the same-host example. Apply the network policy for your topology before starting vLLM. See [Isolate the serving network](networking.md) for Linux, Docker, Kubernetes, and distributed workers.
 2. **Start vLLM.** Stage approved artifacts and use the service configuration below.
-3. **Deploy the gateway.** Install the NGINX configuration, register client certificates, and test that the gateway forwards only the chat route. See [Configure the HTTPS gateway](secure_deployment_gateway.md).
-4. **Set request limits.** Add the JSON policy and, if you require a server-enforced wall-clock limit, the deadline configuration. See [Validate and budget inference requests](secure_deployment_request_policy.md).
-5. **Set up monitoring.** Run the Prometheus and gateway log checks before admitting traffic. See [Monitor and respond to abuse](secure_deployment_monitoring.md).
+3. **Deploy the gateway.** Install the NGINX configuration, register client certificates, and test that the gateway forwards only the chat route. See [Configure the HTTPS gateway](gateway.md).
+4. **Set request limits.** Add the JSON policy and, if you require a server-enforced wall-clock limit, the deadline configuration. See [Validate and budget inference requests](request_policy.md).
+5. **Set up monitoring.** Run the Prometheus and gateway log checks before admitting traffic. See [Monitor and respond to abuse](monitoring.md).
 
 ## Install and stage approved artifacts
 
-Install an approved patched version in a root-owned runtime directory. This example uses the Python wheel installation with CUDA and a system-wide Python 3.12 interpreter that the service account can execute. Set your reviewed vLLM version and the path to your system's trusted uv binary. Follow the matching package instructions for other hardware. See [GPU installation](../getting_started/installation/gpu.md).
+Install an approved patched version in a root-owned runtime directory. This example uses the Python wheel installation with CUDA and a system-wide Python 3.12 interpreter that the service account can execute. Set your reviewed vLLM version and the path to your system's trusted uv binary. Follow the matching package instructions for other hardware. See [GPU installation](../../getting_started/installation/gpu.md).
 
 ```bash
 VLLM_VERSION='<approved-vllm-version>'
@@ -47,7 +47,7 @@ sudo rsync -a --safe-links --chown=root:root --chmod=D755,F644 \
   --exclude '/.cache/' "$model_stage/" /srv/models/approved-chat-model/
 ```
 
-Use a fresh destination for each new model release if you will retain the previous snapshot for rollback. Only stage trusted models. The service below uses `safetensors` and leaves `--trust-remote-code` disabled. If you approve a model that needs custom code, review the code as executable software and pin `--revision`, `--tokenizer-revision`, and `--code-revision` to the reviewed commits before enabling `--trust-remote-code` in that deployment. See [Model Resolution](../configuration/model_resolution.md).
+Use a fresh destination for each new model release if you will retain the previous snapshot for rollback. Only stage trusted models. The service below uses `safetensors` and leaves `--trust-remote-code` disabled. If you approve a model that needs custom code, review the code as executable software and pin `--revision`, `--tokenizer-revision`, and `--code-revision` to the reviewed commits before enabling `--trust-remote-code` in that deployment. See [Model Resolution](../../configuration/model_resolution.md).
 
 ## Run vLLM with least privilege
 
@@ -105,7 +105,7 @@ WantedBy=multi-user.target
 | `--host 127.0.0.1 --port 8000` | Allows the local gateway and approved local operators to connect. Protect worker ports separately. |
 | `VLLM_MAX_N_SEQUENCES=1`, `--max-model-len 4096`, `max_new_tokens=512` | Caps sequence fan-out, total context, and requested output for the worked chat route. |
 | `--max-logprobs 0` | Caps requests for alternative-token log probabilities. The gateway schema rejects log probability requests and structured-output fields. |
-| `--disable-prefix-caching` | Switches off cross-request prefix reuse for the baseline. To enable reuse for callers sharing an instance, set a gateway-owned salt per tenant. See [scope cached inputs](secure_deployment_request_policy.md#scope-cached-inputs-by-tenant). |
+| `--disable-prefix-caching` | Switches off cross-request prefix reuse for the baseline. To enable reuse for callers sharing an instance, set a gateway-owned salt per tenant. See [scope cached inputs](request_policy.md#scope-cached-inputs-by-tenant). |
 | `VLLM_PLUGINS=` | Starts without optional plugins. Set it to an explicit list of reviewed plugin names if your hardware or integration requires them. |
 | Debug and optional capabilities | The unit leaves profiling, request and output logging, scale-out, tokenizer introspection, client-supplied templates, server-side tools, and raw embeddings disabled by omitting their enable flags. It also disables runtime LoRA updates. |
 
@@ -120,4 +120,4 @@ sudo ss -lntp '( sport = :8000 )'
 curl --fail --silent --show-error http://127.0.0.1:8000/health
 ```
 
-For workspace and API flags, see the [vLLM CLI reference](../cli/serve.md) and [environment variables](../configuration/env_vars.md). For the underlying threat model, see the [security guide](../usage/security.md).
+For workspace and API flags, see the [vLLM CLI reference](../../cli/serve.md) and [environment variables](../../configuration/env_vars.md). For the underlying threat model, see the [security guide](../../usage/security.md).

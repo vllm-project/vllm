@@ -1,6 +1,6 @@
 # Monitor and respond to a secure vLLM deployment
 
-This example uses the [secure NGINX gateway](secure_deployment_gateway.md) and a Python vLLM server listening at `127.0.0.1:8000` on the same Linux host. Run Prometheus, Blackbox Exporter, and Alertmanager under dedicated service accounts. Keep their HTTP listeners on loopback and restrict host access. For remote operators, use an authenticated management path.
+This example uses the [secure NGINX gateway](gateway.md) and a Python vLLM server listening at `127.0.0.1:8000` on the same Linux host. Run Prometheus, Blackbox Exporter, and Alertmanager under dedicated service accounts. Keep their HTTP listeners on loopback and restrict host access. For remote operators, use an authenticated management path.
 
 ## Scrape metrics and probe health
 
@@ -113,7 +113,7 @@ groups:
           summary: KV cache exceeds 90 percent and requests are waiting
 ```
 
-Check the serving impact with a p95 time-to-first-token query during normal chat traffic. Histogram queries need traffic in the selected window. Compare sustained changes with the gateway's quota decisions and host memory, GPU memory, and worker restarts before changing capacity. On a systemd host use `free -h`, `journalctl -k --since "-15 minutes"`, and `systemctl show vllm.service -p NRestarts`. For NVIDIA GPUs, use `nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv`. See [Production Metrics](../usage/metrics.md).
+Check the serving impact with a p95 time-to-first-token query during normal chat traffic. Histogram queries need traffic in the selected window. Compare sustained changes with the gateway's quota decisions and host memory, GPU memory, and worker restarts before changing capacity. On a systemd host use `free -h`, `journalctl -k --since "-15 minutes"`, and `systemctl show vllm.service -p NRestarts`. For NVIDIA GPUs, use `nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv`. See [Production Metrics](../../usage/metrics.md).
 
 ```promql
 histogram_quantile(0.95, sum by (le) (
@@ -233,7 +233,7 @@ curl -fsS --max-time 5 http://127.0.0.1:8000/metrics |
   awk '/^vllm:num_requests_(running|waiting)(\{| )/ {print}'
 ```
 
-Send an ordinary streaming chat request through the local gateway. Replace the example hostname and credential paths with the ones from your gateway setup. First use a timeout large enough to observe several server-sent events and a completed response. Then set `--max-time` so curl reports exit code `28` after some events and before generation finishes. Adjust the timeout for your staging model's speed. Use the [gateway smoke request](secure_deployment_gateway.md#verify-in-staging) for comparison.
+Send an ordinary streaming chat request through the local gateway. Replace the example hostname and credential paths with the ones from your gateway setup. First use a timeout large enough to observe several server-sent events and a completed response. Then set `--max-time` so curl reports exit code `28` after some events and before generation finishes. Adjust the timeout for your staging model's speed. Use the [gateway smoke request](gateway.md#verify-in-staging) for comparison.
 
 ```bash
 curl --no-buffer --include --fail-with-body --max-time 2 \
@@ -281,7 +281,7 @@ limit_req zone=vllm_reduced;
 
 1. Check whether the deployment is affected by published security advisories. Record the running vLLM version, approved image digest or package version, model snapshot, and gateway configuration. Install the fixed version into a separate environment or stage the pinned image and validate it before switching. See [vLLM security advisories](https://github.com/vllm-project/vllm/security/advisories).
 2. For maintenance on a single backend, add `return 503;` to the chat location after the authorization checks, then validate and reload the gateway. Verify new authenticated requests get `503`. Allow existing streams to finish and check that the old gateway workers have exited and the two gauges below are both zero before stopping vLLM. In a replicated deployment, remove only the affected backend from routing and apply these checks to that replica.
-3. Switch the service to the staged build. For the systemd example, update `ExecStart` to use the staged release's `vllm` executable and keep the approved launch flags. Run `sudo systemctl daemon-reload && sudo systemctl restart vllm.service`. From the host, verify `/health`, generation readiness, and the installed version. A readiness check can run the model, so use it during deployment or at a controlled interval. If your version lacks `/health_generate`, send a small authorized chat request on the staged deployment to check generation. See [Run vLLM with least privilege](secure_deployment.md#run-vllm-with-least-privilege) and [Generation readiness check](../serving/online_serving/README.md#generation-readiness-check).
+3. Switch the service to the staged build. For the systemd example, update `ExecStart` to use the staged release's `vllm` executable and keep the approved launch flags. Run `sudo systemctl daemon-reload && sudo systemctl restart vllm.service`. From the host, verify `/health`, generation readiness, and the installed version. A readiness check can run the model, so use it during deployment or at a controlled interval. If your version lacks `/health_generate`, send a small authorized chat request on the staged deployment to check generation. See [Run vLLM with least privilege](README.md#run-vllm-with-least-privilege) and [Generation readiness check](../../serving/online_serving/README.md#generation-readiness-check).
 4. Remove the maintenance response and reload the gateway. Repeat the authorized request, streaming and cancellation checks, quota rejections, and route denial checks in the secure deployment checklist. Monitor for errors and queue growth. If the new build fails, drain again and restore a previously verified build and configuration that are safe for the deployment. If the available rollback is affected by the advisory, leave the replica out of service until you have a safe replacement.
 
 ```bash
@@ -296,4 +296,4 @@ curl -fsS --max-time 25 'http://127.0.0.1:8000/health_generate?timeout_s=20'
 curl -fsS --max-time 5 http://127.0.0.1:8000/version | jq -r '.version'
 ```
 
-Report suspected vLLM vulnerabilities through the [private reporting process](../usage/security.md#reporting-security-vulnerabilities).
+Report suspected vLLM vulnerabilities through the [private reporting process](../../usage/security.md#reporting-security-vulnerabilities).

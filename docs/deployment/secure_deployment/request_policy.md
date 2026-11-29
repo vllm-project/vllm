@@ -1,6 +1,6 @@
 # Validate and budget inference requests
 
-The [NGINX gateway](secure_deployment_gateway.md) limits connection and upload costs and authenticates the caller. Add the checks on this page to constrain the work an accepted request can ask vLLM to do. Apply the limits to the same route and model as the [worked server configuration](secure_deployment.md#run-vllm-with-least-privilege).
+The [NGINX gateway](gateway.md) limits connection and upload costs and authenticates the caller. Add the checks on this page to constrain the work an accepted request can ask vLLM to do. Apply the limits to the same route and model as the [worked server configuration](README.md#run-vllm-with-least-privilege).
 
 ## Validate JSON before forwarding
 
@@ -134,7 +134,7 @@ sudo systemctl daemon-reload
 sudo systemctl restart vllm
 ```
 
-If your installed release lacks these two arguments, keep the gateway's active request cap and consult that release's CLI reference. See [vLLM serve options](../cli/serve.md).
+If your installed release lacks these two arguments, keep the gateway's active request cap and consult that release's CLI reference. See [vLLM serve options](../../cli/serve.md).
 
 From the serving host in staging, measure a small representative backend workload before adjusting admission. Start below expected capacity and increase one limit at a time while watching queue time and throughput. The example uses the private listener for a backend measurement. Exercise the mTLS entry point separately to verify gateway limits.
 
@@ -205,11 +205,11 @@ envoy -c /etc/envoy/vllm-deadline.yaml
 
 Run the second command under the service manager for persistent use. Change only the chat route's `proxy_pass` target to `http://127.0.0.1:8001/v1/chat/completions`, then run `sudo nginx -t && sudo systemctl reload nginx`. Keep upstream retries disabled in NGINX and omit Envoy retry policy. For your own clients, use `curl --max-time 75` or the equivalent SDK deadline to bound the entire client operation, including upload and TLS.
 
-In staging, lower Envoy's `max_stream_duration` and use a normal streaming request. Confirm that events stop when the deadline expires even as tokens arrive, and that running and waiting request counts return to their pre-test baseline. If Envoy already forwarded response headers, expiration terminates the stream. Connection teardown can take slightly longer. Treat an incomplete stream as a failed request. See [Verify streaming and cancellation](secure_deployment_monitoring.md#verify-streaming-and-cancellation).
+In staging, lower Envoy's `max_stream_duration` and use a normal streaming request. Confirm that events stop when the deadline expires even as tokens arrive, and that running and waiting request counts return to their pre-test baseline. If Envoy already forwarded response headers, expiration terminates the stream. Connection teardown can take slightly longer. Treat an incomplete stream as a failed request. See [Verify streaming and cancellation](monitoring.md#verify-streaming-and-cancellation).
 
 ## Scope cached inputs by tenant
 
-Use [dedicated pools](secure_deployment_network.md) for tenants that require isolation. The baseline disables prefix caching. To enable it on a shared instance, create one secret per authenticated tenant and supply it at the gateway. The JSON allowlist above rejects client-supplied `cache_salt`.
+Use [dedicated pools](networking.md) for tenants that require isolation. The baseline disables prefix caching. To enable it on a shared instance, create one secret per authenticated tenant and supply it at the gateway. The JSON allowlist above rejects client-supplied `cache_salt`.
 
 Make a root-readable NGINX map include for the `tenant-a` tenant. Use `sudoedit` to add other entries and preserve existing salts during reloads.
 
@@ -239,7 +239,7 @@ if (!salt) {
 request.cache_salt = salt;
 ```
 
-Run `sudo nginx -t && sudo systemctl reload nginx` before switching the server's `--disable-prefix-caching` to `--enable-prefix-caching`. Run `sudo systemctl daemon-reload && sudo systemctl restart vllm`. Keep salts out of logs. This only scopes the prefix cache. For a multimodal deployment, the worked validation below prevents callers from providing UUIDs by allowing only known content fields. See [Prefix Cache Salting](../usage/security.md#prefix-cache-timing-side-channel-mitigation-cache-salting) and [Multimodal Media UUID Security](../usage/security.md#multimodal-media-uuid-security).
+Run `sudo nginx -t && sudo systemctl reload nginx` before switching the server's `--disable-prefix-caching` to `--enable-prefix-caching`. Run `sudo systemctl daemon-reload && sudo systemctl restart vllm`. Keep salts out of logs. This only scopes the prefix cache. For a multimodal deployment, the worked validation below prevents callers from providing UUIDs by allowing only known content fields. See [Prefix Cache Salting](../../usage/security.md#prefix-cache-timing-side-channel-mitigation-cache-salting) and [Multimodal Media UUID Security](../../usage/security.md#multimodal-media-uuid-security).
 
 ## Allow remote images on a separate deployment
 
@@ -272,7 +272,7 @@ if (request.messages.filter(message => Array.isArray(message.content)).length > 
 }
 ```
 
-Use a dedicated vision model unit. Add these settings and flags to that unit, replacing the origin with the same one used by the gateway. Keep `--allowed-local-media-path` unset and omit the switches that enable prompt or multimodal embeddings and per-request processor overrides. The separate network egress policy should only allow the approved media destination. See [Isolate vLLM network traffic](secure_deployment_network.md), [Media domain restrictions](../usage/security.md#4-restrict-domains-access-for-media-urls), and [Media download and decode limits](../usage/security.md#5-restrict-media-download-and-decode-sizes).
+Use a dedicated vision model unit. Add these settings and flags to that unit, replacing the origin with the same one used by the gateway. Keep `--allowed-local-media-path` unset and omit the switches that enable prompt or multimodal embeddings and per-request processor overrides. The separate network egress policy should only allow the approved media destination. See [Isolate vLLM network traffic](networking.md), [Media domain restrictions](../../usage/security.md#4-restrict-domains-access-for-media-urls), and [Media download and decode limits](../../usage/security.md#5-restrict-media-download-and-decode-sizes).
 
 ```systemd
 Environment=VLLM_MEDIA_URL_ALLOW_REDIRECTS=0
@@ -313,7 +313,7 @@ proxy_set_header Content-Type $http_content_type;
 proxy_pass http://127.0.0.1:8003/v1/audio/transcriptions;
 ```
 
-Validate and reload NGINX with `sudo nginx -t && sudo systemctl reload nginx`. Use an enrolled test client, an approved short audio file, and the speech model alias to check the route. Lower the staging size or duration limit so you can verify rejections with small files. See [Speech to text](../serving/online_serving/speech_to_text.md).
+Validate and reload NGINX with `sudo nginx -t && sudo systemctl reload nginx`. Use an enrolled test client, an approved short audio file, and the speech model alias to check the route. Lower the staging size or duration limit so you can verify rejections with small files. See [Speech to text](../../serving/online_serving/speech_to_text.md).
 
 ```bash
 curl --fail-with-body --cacert gateway-ca.pem --cert client.pem --key client-key.pem \
