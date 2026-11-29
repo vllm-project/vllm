@@ -23,14 +23,20 @@ class AuthenticationMiddleware:
         There are two cases in which authentication is skipped:
 
         1. The HTTP method is OPTIONS.
-        2. The request path is neither in GUARDED_PATHS nor under
+        2. The request path is neither in guarded_paths nor under
            GUARDED_PREFIX (e.g. /health).
 
     """
 
-    def __init__(self, app: ASGIApp, tokens: list[str]) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        tokens: list[str],
+        guarded_paths: frozenset[str] = GUARDED_PATHS,
+    ) -> None:
         self.app = app
         self.api_tokens = [hashlib.sha256(t.encode("utf-8")).digest() for t in tokens]
+        self.guarded_paths = guarded_paths
 
     def verify_token(self, headers: Headers) -> bool:
         authorization_header_value = headers.get("Authorization")
@@ -63,7 +69,7 @@ class AuthenticationMiddleware:
         headers = Headers(scope=scope)
         # Type narrow to satisfy mypy.
         if (
-            url_path.startswith(GUARDED_PREFIX) or url_path in GUARDED_PATHS
+            url_path.startswith(GUARDED_PREFIX) or url_path in self.guarded_paths
         ) and not self.verify_token(headers):
             response = JSONResponse(content={"error": "Unauthorized"}, status_code=401)
             return response(scope, receive, send)
