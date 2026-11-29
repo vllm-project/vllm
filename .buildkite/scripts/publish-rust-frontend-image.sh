@@ -9,9 +9,9 @@ manifest_digest() {
 
 sources=()
 for arch in x86_64 aarch64; do
-    digest=$(buildkite-agent meta-data get "rust-frontend-$arch")
-    [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid staged digest for $arch" >&2; exit 1; }
-    sources+=("$staging@$digest")
+    image_digest=$(buildkite-agent meta-data get "rust-frontend-$arch")
+    [[ $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid staged digest for $arch" >&2; exit 1; }
+    sources+=("$staging@$image_digest")
 done
 case "${1:-}" in
     nightly) tag="nightly-$BUILDKITE_COMMIT"; moving=nightly ;;
@@ -25,8 +25,8 @@ esac
 aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "${staging%/*}"
 index="$staging:$BUILDKITE_BUILD_ID-$moving-rust-frontend"
 docker buildx imagetools create -t "$index" "${sources[@]}"
-digest=$(manifest_digest "$index")
-index="$staging@$digest"
+index_digest=$(manifest_digest "$index")
+index="$staging@$index_digest"
 docker buildx imagetools inspect "$index" --raw | jq -e \
     --arg amd "${sources[0]##*@}" --arg arm "${sources[1]##*@}" \
     '([.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort)
@@ -34,7 +34,7 @@ docker buildx imagetools inspect "$index" --raw | jq -e \
 
 # A retry may repair an alias, but must never replace a published version.
 if existing=$(manifest_digest "$hub:$tag" 2>&1); then
-    if [[ $existing != "$digest" ]]; then
+    if [[ $existing != "$index_digest" ]]; then
         echo "$hub:$tag already points to $existing, refusing to replace it" >&2
         exit 1
     fi
@@ -44,10 +44,10 @@ else
     echo "$existing" >&2
     exit 1
 fi
-test "$(manifest_digest "$hub:$tag")" = "$digest"
+test "$(manifest_digest "$hub:$tag")" = "$index_digest"
 if [[ $moving == latest ]]; then
-    docker buildx imagetools create -t "vllm/vllm:$tag-rust-frontend" "$hub@$digest"
+    docker buildx imagetools create -t "vllm/vllm:$tag-rust-frontend" "$hub@$index_digest"
     # Release candidates get a versioned tag only.
     [[ $tag =~ ^v[0-9]+(\.[0-9]+){2,}(\.post[0-9]+)?$ ]] || exit 0
 fi
-docker buildx imagetools create -t "$hub:$moving" -t "vllm/vllm:$moving-rust-frontend" "$hub@$digest"
+docker buildx imagetools create -t "$hub:$moving" -t "vllm/vllm:$moving-rust-frontend" "$hub@$index_digest"
