@@ -17,7 +17,10 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS “AS IS” 
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/macros.h>
 
+#include <algorithm>
 #include <stdint.h>
+#include <utility>
+#include <vector>
 #include <cuda_runtime.h>
 #include <mma.h>
 #include <cuda/annotated_ptr>
@@ -109,7 +112,7 @@ __device__ __forceinline__ void matrix_transpose_m8_n8_b16_inplace(b32& a0) {
 template<int64_t num_chunks, int64_t warps_per_block, int64_t log_had_size, int64_t blocks_per_sm, bool enable_mask, torch::headeronly::ScalarType dtype>
 __global__ void __launch_bounds__(32 * warps_per_block, blocks_per_sm)
 // a is column major, b is row major
-hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
+hadamard_transform_kernel(const b16* a, b16* out, int total_num_chunks, int64_t in_row_stride, int64_t out_row_stride, int64_t num_rows) {
     static_assert(dtype == torch::headeronly::ScalarType::Half || dtype == torch::headeronly::ScalarType::BFloat16, "Only fp16 and bf16 supported currently");
 
     b32 b_frag_all[num_chunks][4]; // for all chunks, holds matrix fragment (which takes 4 regs of b16x2 * 32 threads)
@@ -120,9 +123,9 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
     int64_t real_num_chunks = ((blockid + 1) * num_chunks) > total_num_chunks ? (total_num_chunks - (blockid * num_chunks)) : num_chunks;
     int64_t diff_num_chunks = num_chunks - real_num_chunks;
 
-    b32* a_start_ptr = (b32*) (a + blockid * num_chunks * 256); // offset a to where this warp starts
+    const b32* a_start_ptr = (const b32*) (a + blockid * num_chunks * 256); // offset a to where this warp starts
     b32* out_start_ptr = (b32*) (out + blockid * num_chunks * 256);
-    b32* a_ptr = a_start_ptr + threadid * 4;
+    const b32* a_ptr = a_start_ptr + threadid * 4;
     b32* b_frag_ptr = bfrag_arr + (blockid % warps_per_block) * num_chunks * 128 + threadid * 4;
 
     #if (__CUDA_ARCH__ < 900) // SM80, SM89
@@ -142,20 +145,45 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
             if (k >= real_num_chunks)
                 break;
         }
-        size_t shared_ptr = __cvta_generic_to_shared(b_frag_ptr);
-        #if (__CUDA_ARCH__ >= 900) // SM90
-            asm volatile(
-                "cp.async.cg.shared.global [%0], [%1], 16;\n"
-                "cp.async.commit_group;\n"
-                :: "l"(shared_ptr), "l"(a_ptr)
-            );
-        #else // SM80, SM89
-            asm volatile(
-                "cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;\n"
-                "cp.async.commit_group;\n"
-                :: "l"(shared_ptr), "l"(a_ptr), "l"(cache_policy)
-            );
-        #endif
+        if constexpr (log_had_size >= 3) {
+            constexpr int64_t had_mask = (int64_t(1) << log_had_size) - 1;
+            const int64_t flat_b16 = (blockid * num_chunks + k) * 256 + threadid * 8;
+            const int64_t row = flat_b16 >> log_had_size;
+            const int64_t col = flat_b16 & had_mask;
+            if (row < num_rows) {
+                const b32* row_a_ptr = reinterpret_cast<const b32*>(a + row * in_row_stride + col);
+                size_t shared_ptr = __cvta_generic_to_shared(b_frag_ptr);
+                #if (__CUDA_ARCH__ >= 900) // SM90
+                    asm volatile(
+                        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+                        :: "l"(shared_ptr), "l"(row_a_ptr)
+                    );
+                #else // SM80, SM89
+                    asm volatile(
+                        "cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;\n"
+                        :: "l"(shared_ptr), "l"(row_a_ptr), "l"(cache_policy)
+                    );
+                #endif
+            } else {
+                *reinterpret_cast<int4*>(b_frag_ptr) = make_int4(0, 0, 0, 0);
+            }
+            asm volatile("cp.async.commit_group;\n");
+        } else {
+            size_t shared_ptr = __cvta_generic_to_shared(b_frag_ptr);
+            #if (__CUDA_ARCH__ >= 900) // SM90
+                asm volatile(
+                    "cp.async.cg.shared.global [%0], [%1], 16;\n"
+                    "cp.async.commit_group;\n"
+                    :: "l"(shared_ptr), "l"(a_ptr)
+                );
+            #else // SM80, SM89
+                asm volatile(
+                    "cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;\n"
+                    "cp.async.commit_group;\n"
+                    :: "l"(shared_ptr), "l"(a_ptr), "l"(cache_policy)
+                );
+            #endif
+        }
 
         a_ptr += 128;
         b_frag_ptr += 128;
@@ -272,7 +300,7 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
     // log had size above 8, only used for above 2^8 = 256 size
     constexpr int64_t part8_log_had_size = log_had_size - 8;
 
-    b32* a_chunk_ptr = a_start_ptr; // first chunk starts at this warp's data starts
+    const b32* a_chunk_ptr = a_start_ptr; // first chunk starts at this warp's data starts
     b32* out_chunk_ptr = out_start_ptr;
 
     #pragma unroll
@@ -432,6 +460,7 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
                             break;
                     }
                 }
+                __syncwarp();
             }
 
             if (l == 0) {
@@ -574,15 +603,32 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
 
                 // if only going up to 256 size, store directly back to global memory,
                 // otherwise store back to shared memory for next iteration
-                b32* store = (log_had_size <= 8) ? out_chunk_ptr : b_frag_ptr;
-
                 #pragma unroll
                 for (int64_t j = 0; j < 4; j++) {
                     int64_t reg = ((threadid & 16) == 0) ? j : (j / 2 * 2 + (1 - j % 2));
                     int64_t real_thread_id = (reg == 0 || reg == 2) ? threadid : (threadid ^ 16);
                     int64_t real_row = real_thread_id % 4;
                     int64_t real_col = real_thread_id / 4;
-                    store[(real_row + (reg % 2) * 4) + (real_col + (reg / 2) * 8) * 8] = b_frag_all[k][j];
+                    int64_t elem_b32 = (real_row + (reg % 2) * 4) + (real_col + (reg / 2) * 8) * 8;
+                    if constexpr (log_had_size < 3) {
+                        out_chunk_ptr[elem_b32] = b_frag_all[k][j];
+                    } else if constexpr (log_had_size <= 8) {
+                        constexpr int64_t had_mask = (int64_t(1) << log_had_size) - 1;
+                        const int64_t flat_b16 = (blockid * num_chunks + k) * 256 + elem_b32 * 2;
+                        const int64_t row = flat_b16 >> log_had_size;
+                        const int64_t col = flat_b16 & had_mask;
+                        if (row < num_rows) {
+                            b16* dst_ptr = out + row * out_row_stride + col;
+                            if ((reinterpret_cast<uintptr_t>(dst_ptr) & 3) == 0) {
+                                *reinterpret_cast<b32*>(dst_ptr) = b_frag_all[k][j];
+                            } else {
+                                dst_ptr[0] = static_cast<b16>(b_frag_all[k][j] & 0xFFFF);
+                                dst_ptr[1] = static_cast<b16>(b_frag_all[k][j] >> 16);
+                            }
+                        }
+                    } else {
+                        b_frag_ptr[elem_b32] = b_frag_all[k][j];
+                    }
                 }
             } else if constexpr(log_had_size > 8) { // condition is redundant to help compiler warnings
                 if (log_had_size < 12) {
@@ -603,7 +649,8 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
                         b_frag_all[k][3] = temp;
                     }
 
-                    b32* store = (b32*)(out + (blockid / warps_per_block) * (num_chunks * warps_per_block) * 256 + (256 >> part8_log_had_size) * (num_chunks * (blockid % warps_per_block) + k));
+                    constexpr int64_t had_mask = (int64_t(1) << log_had_size) - 1;
+                    const int64_t base_b16 = (blockid / warps_per_block) * (num_chunks * warps_per_block) * 256 + (256 >> part8_log_had_size) * (num_chunks * (blockid % warps_per_block) + k);
                     #pragma unroll
                     for (int64_t j = 0; j < 4; j++) {
                         int64_t reg = ((threadid & xor_val) == 0) ? j : (j + 2) % 4;
@@ -612,7 +659,18 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
                         int64_t idx = (real_thread_id / 4 * 16) + (real_thread_id % 4 * 2) + (reg / 2 * 8) + (reg % 2);
                         int64_t rowidx = idx % (1 << part8_log_had_size);
                         int64_t colidx = idx >> part8_log_had_size;
-                        store[rowidx * 128 + colidx] = data;
+                        const int64_t flat_b16 = base_b16 + (rowidx * 128 + colidx) * 2;
+                        const int64_t row = flat_b16 >> log_had_size;
+                        const int64_t col = flat_b16 & had_mask;
+                        if (row < num_rows) {
+                            b16* dst_ptr = out + row * out_row_stride + col;
+                            if ((reinterpret_cast<uintptr_t>(dst_ptr) & 3) == 0) {
+                                *reinterpret_cast<b32*>(dst_ptr) = data;
+                            } else {
+                                dst_ptr[0] = static_cast<b16>(data & 0xFFFF);
+                                dst_ptr[1] = static_cast<b16>(data >> 16);
+                            }
+                        }
                     }
                 }
                 // for size 4k and above, wait to process all chunks so a final store can be performed coalesced
@@ -677,15 +735,30 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
         }
 
         __syncthreads();
-        store = ((b32*) out) + (blockid / warps_per_block) * (num_chunks * warps_per_block) * 128;
-        int4* store4 = (int4*) store;
+        constexpr int64_t had_mask = (int64_t(1) << log_had_size) - 1;
+        const int64_t base_b16 = (blockid / warps_per_block) * (num_chunks * warps_per_block) * 256;
         int4* bfrag_arr4 = (int4*) bfrag_arr;
         // flush smem, simply linearly write to store
         // always divisible by 128*32b, so (32*4)*32b is ok
         #pragma unroll
         for (int64_t warp_off = 0; warp_off < (num_chunks * warps_per_block * 128 / 4); warp_off += 32 * warps_per_block) {
             int64_t total_off = warp_off + threadid + (blockid % warps_per_block) * 32;
-            store4[total_off] = bfrag_arr4[total_off];
+            const int64_t flat_b16 = base_b16 + total_off * 8;
+            const int64_t row = flat_b16 >> log_had_size;
+            const int64_t col = flat_b16 & had_mask;
+            if (row < num_rows) {
+                b16* dst_ptr = out + row * out_row_stride + col;
+                int4 val4 = bfrag_arr4[total_off];
+                if ((reinterpret_cast<uintptr_t>(dst_ptr) & 15) == 0) {
+                    *reinterpret_cast<int4*>(dst_ptr) = val4;
+                } else {
+                    const b16* src_b16 = reinterpret_cast<const b16*>(&val4);
+                    #pragma unroll
+                    for (int idx_b16 = 0; idx_b16 < 8; ++idx_b16) {
+                        dst_ptr[idx_b16] = src_b16[idx_b16];
+                    }
+                }
+            }
         }
     }
 
@@ -696,7 +769,7 @@ constexpr int64_t ceil_div(int64_t a, int64_t b) {
 }
 
 template <torch::headeronly::ScalarType dtype, int64_t chunks_per_warp, int64_t warps_per_block, int64_t log_had_size, int64_t blocks_per_sm, bool check_masking = false>
-void __forceinline__ run_kernel(b16* a_mat, b16* out, int64_t num_chunks, cudaStream_t stream) {
+void __forceinline__ run_kernel(const b16* a_mat, b16* out, int64_t num_chunks, int64_t in_row_stride, int64_t out_row_stride, int64_t num_rows, cudaStream_t stream) {
     int64_t shared_size = chunks_per_warp * warps_per_block * 128 * 4;
     dim3 block_size = 32 * warps_per_block;
 
@@ -711,26 +784,29 @@ void __forceinline__ run_kernel(b16* a_mat, b16* out, int64_t num_chunks, cudaSt
             dim3 grid_size = ceil_div(ceil_div(num_chunks, chunks_per_warp), warps_per_block);
             auto kernel = hadamard_transform_kernel<chunks_per_warp, warps_per_block, log_had_size, blocks_per_sm, true, dtype>;
             CHECK_SHARED_LIM();
-            kernel<<<dim3(grid_size), dim3(block_size), shared_size, stream>>>(a_mat, out, num_chunks);
+            kernel<<<dim3(grid_size), dim3(block_size), shared_size, stream>>>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows);
         } else {
             dim3 grid_size = num_chunks / chunks_per_warp / warps_per_block;
             auto kernel = hadamard_transform_kernel<chunks_per_warp, warps_per_block, log_had_size, blocks_per_sm, false, dtype>;
             CHECK_SHARED_LIM();
-            kernel<<<dim3(grid_size), dim3(block_size), shared_size, stream>>>(a_mat, out, num_chunks);
+            kernel<<<dim3(grid_size), dim3(block_size), shared_size, stream>>>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows);
         }
     } else {
         dim3 grid_size = num_chunks / chunks_per_warp / warps_per_block;
         auto kernel = hadamard_transform_kernel<chunks_per_warp, warps_per_block, log_had_size, blocks_per_sm, false, dtype>;
         CHECK_SHARED_LIM();
-        kernel<<<dim3(grid_size), dim3(block_size), shared_size, stream>>>(a_mat, out, num_chunks);
+        kernel<<<dim3(grid_size), dim3(block_size), shared_size, stream>>>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows);
     }
     
     STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <torch::headeronly::ScalarType dtype>
-void run_fht(void* a_mat_ptr, void* out_ptr, int64_t numel, int64_t had_size, cudaStream_t stream) {
+void run_fht(const void* a_mat_ptr, void* out_ptr, int64_t numel, int64_t had_size, int64_t in_row_stride, int64_t out_row_stride, int64_t num_rows, cudaStream_t stream) {
     int64_t num_chunks = numel / 256; // caller required to ensure divisible by 256
+    if (num_chunks == 0) {
+        return;
+    }
     // for size 256, use (2, 1)
     // for size 32k use (8, 16)
     constexpr int64_t chunks_per_warp_small = 1;// 8;
@@ -740,87 +816,188 @@ void run_fht(void* a_mat_ptr, void* out_ptr, int64_t numel, int64_t had_size, cu
     constexpr int64_t warps_per_block_large = 1;
     constexpr int64_t blocks_per_sm_large = 24;
 
-    b16* a_mat = (b16*) a_mat_ptr;
+    const b16* a_mat = (const b16*) a_mat_ptr;
     b16* out = (b16*) out_ptr;
 
     if (numel <= 256) {
         switch (had_size) {
-            case (1<<1): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 1, blocks_per_sm_small>(a_mat, out, num_chunks, stream); break;
-            case (1<<2): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 2, blocks_per_sm_small>(a_mat, out, num_chunks, stream); break;
-            case (1<<3): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 3, blocks_per_sm_small>(a_mat, out, num_chunks, stream); break;
-            case (1<<4): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 4, blocks_per_sm_small>(a_mat, out, num_chunks, stream); break;
-            case (1<<5): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 5, blocks_per_sm_small>(a_mat, out, num_chunks, stream); break;
-            case (1<<6): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 6, blocks_per_sm_small>(a_mat, out, num_chunks, stream); break;
-            case (1<<7): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 7, blocks_per_sm_small>(a_mat, out, num_chunks, stream); break;
-            case (1<<8): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 8, blocks_per_sm_small>(a_mat, out, num_chunks, stream); break;
+            case (1<<1): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 1, blocks_per_sm_small>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<2): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 2, blocks_per_sm_small>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<3): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 3, blocks_per_sm_small>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<4): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 4, blocks_per_sm_small>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<5): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 5, blocks_per_sm_small>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<6): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 6, blocks_per_sm_small>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<7): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 7, blocks_per_sm_small>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<8): run_kernel<dtype, chunks_per_warp_small, warps_per_block_small, 8, blocks_per_sm_small>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
         }
     } else {
         switch (had_size) {
-            case (1<<1):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 1, blocks_per_sm_large, true>(a_mat, out, num_chunks, stream); break;
-            case (1<<2):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 2, blocks_per_sm_large, true>(a_mat, out, num_chunks, stream); break;
-            case (1<<3):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 3, blocks_per_sm_large, true>(a_mat, out, num_chunks, stream); break;
-            case (1<<4):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 4, blocks_per_sm_large, true>(a_mat, out, num_chunks, stream); break;
-            case (1<<5):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 5, blocks_per_sm_large, true>(a_mat, out, num_chunks, stream); break;
-            case (1<<6):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 6, blocks_per_sm_large, true>(a_mat, out, num_chunks, stream); break;
-            case (1<<7):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 7, blocks_per_sm_large, true>(a_mat, out, num_chunks, stream); break;
-            case (1<<8):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 8, blocks_per_sm_large, true>(a_mat, out, num_chunks, stream); break;
-            case (1<<9):  run_kernel<dtype, launch_configs_big[0][0], launch_configs_big[0][1], 9 , launch_configs_big[0][2]>(a_mat, out, num_chunks, stream); break;
-            case (1<<10): run_kernel<dtype, launch_configs_big[1][0], launch_configs_big[1][1], 10, launch_configs_big[1][2]>(a_mat, out, num_chunks, stream); break;
-            case (1<<11): run_kernel<dtype, launch_configs_big[2][0], launch_configs_big[2][1], 11, launch_configs_big[2][2]>(a_mat, out, num_chunks, stream); break;
-            case (1<<12): run_kernel<dtype, launch_configs_big[3][0], launch_configs_big[3][1], 12, launch_configs_big[3][2]>(a_mat, out, num_chunks, stream); break;
-            case (1<<13): run_kernel<dtype, launch_configs_big[4][0], launch_configs_big[4][1], 13, launch_configs_big[4][2]>(a_mat, out, num_chunks, stream); break;
-            case (1<<14): run_kernel<dtype, launch_configs_big[5][0], launch_configs_big[5][1], 14, launch_configs_big[5][2]>(a_mat, out, num_chunks, stream); break;
-            case (1<<15): run_kernel<dtype, launch_configs_big[6][0], launch_configs_big[6][1], 15, launch_configs_big[6][2]>(a_mat, out, num_chunks, stream); break;
+            case (1<<1):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 1, blocks_per_sm_large, true>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<2):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 2, blocks_per_sm_large, true>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<3):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 3, blocks_per_sm_large, true>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<4):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 4, blocks_per_sm_large, true>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<5):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 5, blocks_per_sm_large, true>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<6):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 6, blocks_per_sm_large, true>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<7):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 7, blocks_per_sm_large, true>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<8):  run_kernel<dtype, chunks_per_warp_large, warps_per_block_large, 8, blocks_per_sm_large, true>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<9):  run_kernel<dtype, launch_configs_big[0][0], launch_configs_big[0][1], 9 , launch_configs_big[0][2]>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<10): run_kernel<dtype, launch_configs_big[1][0], launch_configs_big[1][1], 10, launch_configs_big[1][2]>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<11): run_kernel<dtype, launch_configs_big[2][0], launch_configs_big[2][1], 11, launch_configs_big[2][2]>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<12): run_kernel<dtype, launch_configs_big[3][0], launch_configs_big[3][1], 12, launch_configs_big[3][2]>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<13): run_kernel<dtype, launch_configs_big[4][0], launch_configs_big[4][1], 13, launch_configs_big[4][2]>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<14): run_kernel<dtype, launch_configs_big[5][0], launch_configs_big[5][1], 14, launch_configs_big[5][2]>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
+            case (1<<15): run_kernel<dtype, launch_configs_big[6][0], launch_configs_big[6][1], 15, launch_configs_big[6][2]>(a_mat, out, num_chunks, in_row_stride, out_row_stride, num_rows, stream); break;
         }
     }
 }
 
-template void run_fht<torch::headeronly::ScalarType::Half>(void* a_mat_ptr, void* out_ptr, int64_t numel, int64_t had_size, cudaStream_t stream);
-template void run_fht<torch::headeronly::ScalarType::BFloat16>(void* a_mat_ptr, void* out_ptr, int64_t numel, int64_t had_size, cudaStream_t stream);
+template void run_fht<torch::headeronly::ScalarType::Half>(const void* a_mat_ptr, void* out_ptr, int64_t numel, int64_t had_size, int64_t in_row_stride, int64_t out_row_stride, int64_t num_rows, cudaStream_t stream);
+template void run_fht<torch::headeronly::ScalarType::BFloat16>(const void* a_mat_ptr, void* out_ptr, int64_t numel, int64_t had_size, int64_t in_row_stride, int64_t out_row_stride, int64_t num_rows, cudaStream_t stream);
 
 }  // namespace hadacore
 
-constexpr bool is_power_of_two(int x) { return x && !(x & (x - 1)); }
+constexpr bool is_power_of_two(int x) { return x > 0 && !(x & (x - 1)); }
+
+namespace {
+
+void check_non_overlapping_inplace(const torch::stable::Tensor& t) {
+    if (t.numel() <= 1 || t.is_contiguous()) {
+        return;
+    }
+    const int ndim = t.dim();
+    std::vector<std::pair<int64_t, int64_t>> stride_sizes;
+    stride_sizes.reserve(ndim);
+    for (int d = 0; d < ndim; ++d) {
+        const int64_t sz = t.size(d);
+        if (sz > 1) {
+            STD_TORCH_CHECK(t.stride(d) > 0,
+                "inplace hadacore_transform requires positive strides for non-singleton dimensions");
+            stride_sizes.emplace_back(t.stride(d), sz);
+        }
+    }
+    std::sort(stride_sizes.begin(), stride_sizes.end());
+    for (size_t i = 0; i + 1 < stride_sizes.size(); ++i) {
+        STD_TORCH_CHECK(
+            stride_sizes[i + 1].first >= stride_sizes[i].first * stride_sizes[i].second,
+            "inplace hadacore_transform requires non-overlapping strides");
+    }
+}
+
+bool try_resolve_2d_row_stride(const torch::stable::Tensor& x, int64_t had_size, int64_t& row_stride) {
+    const int ndim = x.dim();
+    if (had_size > 1 && x.stride(ndim - 1) != 1) {
+        return false;
+    }
+    bool found_outer = false;
+    int64_t inner_rows = 1;
+    int64_t base_stride = had_size;
+    for (int d = ndim - 2; d >= 0; --d) {
+        const int64_t sz = x.size(d);
+        if (sz == 1) {
+            continue;
+        }
+        const int64_t st = x.stride(d);
+        if (st < 0) {
+            return false;
+        }
+        if (!found_outer) {
+            found_outer = true;
+            base_stride = st;
+            inner_rows = sz;
+        } else {
+            if (st != base_stride * inner_rows) {
+                return false;
+            }
+            inner_rows *= sz;
+        }
+    }
+    row_stride = base_stride;
+    return true;
+}
+
+}  // namespace
 
 torch::stable::Tensor hadacore_transform(torch::stable::Tensor& x, bool inplace) {
     auto dtype = x.scalar_type();
     STD_TORCH_CHECK(dtype == torch::headeronly::ScalarType::Half || dtype == torch::headeronly::ScalarType::BFloat16, "Only fp16 and bf16 supported currently");
     STD_TORCH_CHECK(x.is_cuda());
+    STD_TORCH_CHECK(x.dim() >= 1, "hadacore_transform expects at least a 1D tensor");
 
-    const int had_size = x.size(-1);
-    STD_TORCH_CHECK(is_power_of_two(had_size) && (had_size <= (1U << 15)),
+    const int64_t had_size = x.size(-1);
+    STD_TORCH_CHECK(had_size > 0 && had_size <= (1LL << 15) && is_power_of_two(static_cast<int>(had_size)),
         "Only power of two Hadamard sizes up to 2^15 are supported, got ", had_size);
 
+    if (inplace) {
+        check_non_overlapping_inplace(x);
+    }
+
     const auto res_shape = x.sizes();
-    x = torch::stable::reshape(x, {-1, had_size});
-
-    auto numel = x.numel();
-    if (numel % 256 != 0) {
-        x = torch::stable::pad(x, {0, 0, 0, (256 - numel % 256) / had_size});
+    const int64_t numel = x.numel();
+    if (numel == 0) {
+        return inplace ? x : torch::stable::empty(res_shape, dtype, std::nullopt, x.device());
     }
-
-    if (x.stride(-1) != 1) {
-        x = torch::stable::contiguous(x);
-    }
-    torch::stable::Tensor out = inplace ? x : torch::stable::empty_like(x);
 
     torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
     auto stream = get_current_cuda_stream();
 
-    VLLM_STABLE_DISPATCH_HALF_TYPES(x.scalar_type(), "hadacore_transform_runfht", [&] {
-      auto constexpr SCALAR_TYPE = torch::headeronly::CppTypeToScalarType<scalar_t>::value;
-      hadacore::run_fht<SCALAR_TYPE>(x.data_ptr(), out.data_ptr(), x.numel(), had_size, stream);
+    if (had_size == 1) {
+        if (inplace) {
+            return x;
+        }
+        auto out = torch::stable::empty(res_shape, dtype, std::nullopt, x.device());
+        torch::stable::copy_(out, x);
+        return out;
+    }
+
+    const int64_t num_rows = numel / had_size;
+    int64_t in_row_stride = had_size;
+    const bool has_uniform_row_stride = try_resolve_2d_row_stride(x, had_size, in_row_stride);
+    const bool cp_async_aligned =
+        has_uniform_row_stride &&
+        (reinterpret_cast<uintptr_t>(x.const_data_ptr()) % 16 == 0) &&
+        (num_rows <= 1 || (in_row_stride * 2) % 16 == 0);
+    const bool can_run_direct =
+        (had_size >= 8) && cp_async_aligned &&
+        (!inplace || num_rows <= 1 || in_row_stride >= had_size);
+
+    if (can_run_direct) {
+        torch::stable::Tensor out = inplace
+            ? x
+            : torch::stable::empty(res_shape, dtype, std::nullopt, x.device());
+        const int64_t out_row_stride = inplace ? in_row_stride : had_size;
+        const int64_t padded_numel = hadacore::ceil_div(numel, 256) * 256;
+        VLLM_STABLE_DISPATCH_HALF_TYPES(dtype, "hadacore_transform_runfht", [&] {
+            auto constexpr SCALAR_TYPE = torch::headeronly::CppTypeToScalarType<scalar_t>::value;
+            hadacore::run_fht<SCALAR_TYPE>(
+                x.const_data_ptr(), out.mutable_data_ptr(), padded_numel, had_size,
+                in_row_stride, out_row_stride, num_rows, stream);
+        });
+        return out;
+    }
+
+    torch::stable::Tensor work = torch::stable::reshape(
+        torch::stable::contiguous(x), {num_rows, had_size});
+    if (numel % 256 != 0) {
+        work = torch::stable::pad(work, {0, 0, 0, (256 - numel % 256) / had_size});
+    }
+
+    VLLM_STABLE_DISPATCH_HALF_TYPES(dtype, "hadacore_transform_runfht", [&] {
+        auto constexpr SCALAR_TYPE = torch::headeronly::CppTypeToScalarType<scalar_t>::value;
+        hadacore::run_fht<SCALAR_TYPE>(
+            work.const_data_ptr(), work.mutable_data_ptr(), work.numel(), had_size,
+            had_size, had_size, work.size(0), stream);
     });
 
     if (numel % 256 != 0) {
-        out = torch::stable::narrow(out, 0, 0, numel / had_size);
+        work = torch::stable::narrow(work, 0, 0, num_rows);
     }
 
-    if (inplace && out.data_ptr() != x.data_ptr()) {
-        torch::stable::copy_(x, torch::stable::view(out, res_shape));
+    torch::stable::Tensor res = torch::stable::reshape(work, res_shape);
+    if (inplace) {
+        torch::stable::copy_(x, res);
         return x;
     }
-    return torch::stable::reshape(out, res_shape);
+    return res;
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {

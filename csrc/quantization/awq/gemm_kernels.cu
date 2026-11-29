@@ -349,29 +349,50 @@ __global__ void __launch_bounds__(64)
 }
 
 __global__ void __launch_bounds__(64)
-    dequantize_weights(int* __restrict__ B, half* __restrict__ scaling_factors,
-                       int* __restrict__ zeros, half* __restrict__ C, int G) {
+    dequantize_weights(const int* __restrict__ B,
+                       const half* __restrict__ scaling_factors,
+                       const int* __restrict__ zeros, half* __restrict__ C,
+                       int G, int64_t in_c, int64_t qout_c,
+                       int64_t kernel_stride, int64_t scales_stride,
+                       int64_t zeros_stride) {
   static constexpr uint32_t ZERO = 0x0;
 
-  int N = blockDim.x * gridDim.x;  // 2
-  int col = (blockIdx.x * blockDim.x + threadIdx.x);
-  int row = blockIdx.y * blockDim.y + threadIdx.y;
-  int index1 = 8 * col + 8 * row * N;
-  half* C_ptr2 = C + index1;
+  const int64_t col =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+  if (col >= qout_c || row >= in_c) {
+    return;
+  }
 
-  int index2 = col + row * N;
-  int* B_ptr2 = B + index2;
+  const int64_t out_c = qout_c * 8;
+  half* C_ptr2 = C + row * out_c + 8 * col;
 
-  int index3 = col + (int)(row / G) * N;
-  int* zeros_ptr2 = zeros + index3;
-  int index4 = 8 * col + (int)(row / G) * N * 8;
-  half* scaling_factors_ptr2 = scaling_factors + index4;
+  const int* B_ptr2 = B + row * kernel_stride + col;
+  const int64_t group_row = row / G;
+  const int* zeros_ptr2 = zeros + group_row * zeros_stride + col;
+  const half* scaling_factors_ptr2 =
+      scaling_factors + group_row * scales_stride + 8 * col;
 
-  uint32_t zeros_loaded = *(uint32_t*)(zeros_ptr2);
+  uint32_t zeros_loaded = *reinterpret_cast<const uint32_t*>(zeros_ptr2);
   uint4 B_loaded_zero = dequantize_s4_to_fp16x2(zeros_loaded);
-  uint4 B_loaded_scale = *(uint4*)(scaling_factors_ptr2);
+  uint4 B_loaded_scale;
+  if ((reinterpret_cast<uintptr_t>(scaling_factors_ptr2) & 15) == 0) {
+    B_loaded_scale = *reinterpret_cast<const uint4*>(scaling_factors_ptr2);
+  } else {
+    const uint16_t* sf_u16 =
+        reinterpret_cast<const uint16_t*>(scaling_factors_ptr2);
+    B_loaded_scale = make_uint4(static_cast<uint32_t>(sf_u16[0]) |
+                                    (static_cast<uint32_t>(sf_u16[1]) << 16),
+                                static_cast<uint32_t>(sf_u16[2]) |
+                                    (static_cast<uint32_t>(sf_u16[3]) << 16),
+                                static_cast<uint32_t>(sf_u16[4]) |
+                                    (static_cast<uint32_t>(sf_u16[5]) << 16),
+                                static_cast<uint32_t>(sf_u16[6]) |
+                                    (static_cast<uint32_t>(sf_u16[7]) << 16));
+  }
 
-  uint32_t B_loaded = *(uint32_t*)B_ptr2;
+  uint32_t B_loaded = *reinterpret_cast<const uint32_t*>(B_ptr2);
   uint4 B_loaded_fp16 = dequantize_s4_to_fp16x2(B_loaded);
   asm volatile("sub.f16x2 %0, %1, %2;\n"
                : "=r"(B_loaded_fp16.x)
@@ -398,7 +419,7 @@ __global__ void __launch_bounds__(64)
                : "=r"(B_loaded_fp16.w)
                : "r"(B_loaded_fp16.w), "r"(B_loaded_scale.w), "r"(ZERO));
 
-  *(uint4*)C_ptr2 = B_loaded_fp16;
+  *reinterpret_cast<uint4*>(C_ptr2) = B_loaded_fp16;
 }
 
 }  // namespace awq
@@ -409,28 +430,38 @@ torch::stable::Tensor awq_dequantize(torch::stable::Tensor _kernel,
                                      torch::stable::Tensor _zeros,
                                      int64_t split_k_iters, int64_t thx,
                                      int64_t thy) {
-  int in_c = _kernel.size(0);
-  int qout_c = _kernel.size(1);
-  int out_c = qout_c * 8;
-  int G = in_c / _scaling_factors.size(0);
+  (void)split_k_iters;
+  STD_TORCH_CHECK(
+      _kernel.dim() == 2 && _scaling_factors.dim() == 2 && _zeros.dim() == 2,
+      "_kernel, _scaling_factors, and _zeros must be 2D tensors");
+  STD_TORCH_CHECK(_kernel.is_cuda() &&
+                      _scaling_factors.device() == _kernel.device() &&
+                      _zeros.device() == _kernel.device(),
+                  "_kernel, _scaling_factors, and _zeros must be on the same "
+                  "CUDA device");
+  STD_TORCH_CHECK(
+      _kernel.scalar_type() == torch::headeronly::ScalarType::Int &&
+          _zeros.scalar_type() == torch::headeronly::ScalarType::Int,
+      "_kernel and _zeros must be int32");
+  STD_TORCH_CHECK(
+      _scaling_factors.scalar_type() == torch::headeronly::ScalarType::Half,
+      "_scaling_factors must be float16");
 
-  int x_thread = thx;
-  int y_thread = thy;
+  const int64_t in_c = _kernel.size(0);
+  const int64_t qout_c = _kernel.size(1);
+  const int64_t out_c = qout_c * 8;
+  const int64_t scale_rows = _scaling_factors.size(0);
 
-  int x_blocks = 1;
-  int y_blocks = 1;
-  if (thx == 0) {
-    x_thread = qout_c;
-  }
-  if (thy == 0) {
-    y_thread = in_c;
-  }
-  if (thx == 0 && thy == 0) {
-    x_thread = 8;
-    y_thread = 8;
-    x_blocks = (int)(qout_c / 8);
-    y_blocks = (int)(in_c / 8);
-  }
+  STD_TORCH_CHECK(_scaling_factors.size(1) == out_c,
+                  "_scaling_factors.size(1) must equal _kernel.size(1) * 8");
+  STD_TORCH_CHECK(_zeros.size(0) == scale_rows && _zeros.size(1) == qout_c,
+                  "_zeros shape must match [_scaling_factors.size(0), "
+                  "_kernel.size(1)]");
+  STD_TORCH_CHECK(
+      qout_c <= 1 || (_kernel.stride(1) == 1 && _zeros.stride(1) == 1),
+      "_kernel and _zeros must be contiguous along dim 1");
+  STD_TORCH_CHECK(out_c <= 1 || _scaling_factors.stride(1) == 1,
+                  "_scaling_factors must be contiguous along dim 1");
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       _scaling_factors.get_device_index());
@@ -438,20 +469,50 @@ torch::stable::Tensor awq_dequantize(torch::stable::Tensor _kernel,
   auto _de_kernel =
       torch::stable::empty({in_c, out_c}, _scaling_factors.scalar_type(),
                            std::nullopt, _scaling_factors.device());
+  if (in_c == 0 || qout_c == 0) {
+    return _de_kernel;
+  }
 
-  auto kernel = reinterpret_cast<int*>(_kernel.mutable_data_ptr<int>());
-  auto de_kernel = reinterpret_cast<half*>(
+  STD_TORCH_CHECK(scale_rows > 0 && in_c % scale_rows == 0,
+                  "_kernel.size(0) must be divisible by "
+                  "_scaling_factors.size(0)");
+  const int G = static_cast<int>(in_c / scale_rows);
+  STD_TORCH_CHECK(G > 0, "group size G must be positive");
+
+  int64_t x_thread = thx;
+  int64_t y_thread = thy;
+  if (thx == 0 && thy == 0) {
+    x_thread = 8;
+    y_thread = 8;
+  } else {
+    if (x_thread == 0) {
+      x_thread = std::min<int64_t>(qout_c, 8);
+    }
+    if (y_thread == 0) {
+      y_thread = std::max<int64_t>(1, std::min<int64_t>(in_c, 64 / x_thread));
+    }
+  }
+  STD_TORCH_CHECK(x_thread > 0 && y_thread > 0 && x_thread * y_thread <= 64,
+                  "Invalid thread block configuration for awq_dequantize");
+  const int64_t x_blocks = (qout_c + x_thread - 1) / x_thread;
+  const int64_t y_blocks = (in_c + y_thread - 1) / y_thread;
+
+  const auto* kernel = _kernel.const_data_ptr<int>();
+  auto* de_kernel = reinterpret_cast<half*>(
       _de_kernel.mutable_data_ptr<torch::headeronly::Half>());
-  auto scaling_factors = reinterpret_cast<half*>(
-      _scaling_factors.mutable_data_ptr<torch::headeronly::Half>());
-  auto zeros = reinterpret_cast<int*>(_zeros.mutable_data_ptr<int>());
+  const auto* scaling_factors = reinterpret_cast<const half*>(
+      _scaling_factors.const_data_ptr<torch::headeronly::Half>());
+  const auto* zeros = _zeros.const_data_ptr<int>();
 
-  dim3 num_blocks(x_blocks, y_blocks);
-  dim3 threads_per_block(x_thread, y_thread);
+  dim3 num_blocks(static_cast<unsigned int>(x_blocks),
+                  static_cast<unsigned int>(y_blocks));
+  dim3 threads_per_block(static_cast<unsigned int>(x_thread),
+                         static_cast<unsigned int>(y_thread));
 
   const cudaStream_t stream = get_current_cuda_stream();
   vllm::awq::dequantize_weights<<<num_blocks, threads_per_block, 0, stream>>>(
-      kernel, scaling_factors, zeros, de_kernel, G);
+      kernel, scaling_factors, zeros, de_kernel, G, in_c, qout_c,
+      _kernel.stride(0), _scaling_factors.stride(0), _zeros.stride(0));
 
   return _de_kernel;
 }
