@@ -385,10 +385,22 @@ reset waits at most 60 seconds.
   `"NVLINK"` is used in the [EGM deployment example](#standalone-egm-over-nvlink);
   `"BAREX"` selects the BAR-exposed allocator. Unset by default. Both are
   incompatible with sleep mode and the CuMem allocator.
-- `cache_prefix` (str): Namespace prepended to every store key. Different prefixes isolate cached blocks, even for identical prompts. Set to `"auto"` to derive a deployment fingerprint automatically (see below). Other strings remain literal custom prefixes. Default: `""` (no prefix; existing key format).
+- `cache_prefix` (str): Namespace prepended to every store key. Different prefixes isolate cached blocks, even for identical prompts. Set to `"auto"` to derive a deployment fingerprint automatically (see below). Other strings remain literal custom prefixes. Default: `""` (no deployment prefix).
 - `save_decode_cache` (bool): Enable offloading decode tokens' KV cache. A `kv_consumer` does not save during prefill; when decode starts, it fills any missing block-aligned prompt prefix before appending completed decode blocks. Default: `false`.
 - `store_tp_size` (int): Common Store TP for divisible heterogeneous-TP
   sharing. See [Sharing one Store across multiple Prefill TP sizes](#sharing-one-store-across-multiple-prefill-tp-sizes).
+
+#### Cache compatibility
+
+Rank-local Store keys automatically include the `rank_local_v2` payload version,
+including when `cache_prefix` is empty. Previous unversioned entries in memory
+or disk replicas are treated as cache misses, so an upgrade starts with a cold
+external cache. Old entries are not deleted and there is no fallback to their
+payload format. Upgrade all instances that need to share rank-local cached
+blocks together. TP-sharded Store keys and payload formats are unchanged.
+
+This payload version separates old and new formats; it does not replace
+`cache_prefix` for isolating incompatible deployment configurations.
 
 #### Automatic cache prefix
 
