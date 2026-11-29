@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the Qwen4 MoE megakernel backend (``--moe-backend qwen4_mega_moe``).
+"""Tests for the Qwen4 MoE megakernel backend (`--moe-backend qwen4_mega_moe`).
 
 The single-process tests pin the backend's wiring: it is an explicitly
 requested, self-dispatching NVFP4 backend that refuses deployments outside the
@@ -9,7 +9,7 @@ Qwen3.8-Flash-Next routed-expert geometry on four EP ranks.
 The 4-GPU test builds two ModelOpt NVFP4 MoE layers on DEP4, loads random
 experts through the layer's weight loader and the NVFP4 oracle, and compares
 their outputs with the single-GPU FlashInfer CuTeDSL MoE (the
-``FLASHINFER_CUTEDSL`` backend's kernel) over the same kernel-format weights of
+`FLASHINFER_CUTEDSL` backend's kernel) over the same kernel-format weights of
 all 512 experts, gathered from the ranks.
 """
 
@@ -44,9 +44,6 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     RoutingMethodType,
 )
-from vllm.model_executor.layers.fused_moe.experts.qwen4_mega_moe import (
-    Qwen4MegaMoEExperts,
-)
 from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory, MoERunner
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
@@ -54,9 +51,6 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     is_global_sf_supported_for_nvfp4_backend,
     map_nvfp4_backend,
     select_nvfp4_moe_backend,
-)
-from vllm.model_executor.layers.fused_moe.qwen4_mega_moe.adapter import (
-    qwen4_mega_moe_unsupported_reasons,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
@@ -71,6 +65,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
+from vllm.models.qwen4_exp.nvidia.moe.adapter import (
+    qwen4_mega_moe_unsupported_reasons,
+)
+from vllm.models.qwen4_exp.nvidia.moe.experts import Qwen4MegaMoEExperts
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import flashinfer_cute_dsl_fused_moe_nvfp4
 from vllm.utils.network_utils import get_open_port
@@ -222,7 +220,7 @@ def test_auto_never_selects_the_megakernel():
 
 
 def _quantize(weight: torch.Tensor):
-    """ModelOpt NVFP4: E2M1 codes, linear E4M3 block scales, ``weight_scale_2``."""
+    """ModelOpt NVFP4: E2M1 codes, linear E4M3 block scales, `weight_scale_2`."""
     global_scale = (448.0 * 6.0 / weight.abs().max().float()).reshape(1)
     codes, block_scales = ops.scaled_fp4_quant(
         weight, global_scale, is_sf_swizzled_layout=False

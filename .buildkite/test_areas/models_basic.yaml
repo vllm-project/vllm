@@ -567,16 +567,23 @@ steps:
   device: b200-k8s
   source_file_dependencies:
   - csrc/qwen4_exp/
-  - vllm/models/qwen4_exp/common/
-  - vllm/models/qwen4_exp/nvidia/
+  - vllm/models/qwen4_exp/nvidia/hyperconnection.py
+  - vllm/models/qwen4_exp/nvidia/mega_moe.py
+  - vllm/models/qwen4_exp/nvidia/moe/
+  - vllm/models/qwen4_exp/nvidia/ops/hc.py
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa_fp8.py
   - tests/models/qwen4_exp/test_hc_ops.py
   - tests/models/qwen4_exp/test_mega_moe.py
+  - tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py
   - tests/models/qwen4_exp/test_qsa_reference.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/qwen4_exp/test_hc_ops.py
     - pytest -v -s tests/models/qwen4_exp/test_mega_moe.py
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py
     - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
   mirror:
     amd:

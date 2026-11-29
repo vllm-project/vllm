@@ -15,13 +15,6 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
-from vllm.model_executor.layers.fused_moe.qwen4_mega_moe.adapter import (
-    Qwen4MegaMoELayer,
-    qwen4_mega_moe_unsupported_reasons,
-    qwen4_mega_moe_weights,
-    supports_current_device,
-    validate_qwen4_mega_moe_layer,
-)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -29,6 +22,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kNvfp4Dynamic,
     kNvfp4Static,
+)
+
+from .adapter import (
+    Qwen4MegaMoELayer,
+    qwen4_mega_moe_unsupported_reasons,
+    qwen4_mega_moe_weights,
+    supports_current_device,
+    validate_qwen4_mega_moe_layer,
 )
 
 
