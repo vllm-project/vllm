@@ -82,6 +82,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
+    AbortPayload,
     CheckpointState,
     EEPNotificationType,
     EngineCoreOutput,
@@ -97,6 +98,7 @@ from vllm.v1.engine import (
     ReconfigureRankType,
     UtilityOutput,
     UtilityResult,
+    split_abort_payload,
 )
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
@@ -280,7 +282,7 @@ class EngineCore:
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
 
-        self.aborts_queue = queue.Queue[list[str]]()
+        self.aborts_queue = queue.Queue[AbortPayload]()
 
         self._idle_state_callbacks: list[Callable] = []
 
@@ -604,12 +606,15 @@ class EngineCore:
             # to free any pre-admission KV-transfer resources.
             self.abort_requests([request.request_id])
 
-    def abort_requests(self, request_ids: list[str]):
+    def abort_requests(self, request_ids: AbortPayload):
         """Abort requests from the scheduler."""
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
-        self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
+        ids, stopped_output_lengths = split_abort_payload(request_ids)
+        self.scheduler.finish_requests(
+            ids, RequestStatus.FINISHED_ABORTED, stopped_output_lengths
+        )
 
     @contextmanager
     def log_error_detail(self, scheduler_output: SchedulerOutput):
@@ -902,11 +907,15 @@ class EngineCore:
 
     def _process_aborts_queue(self):
         if not self.aborts_queue.empty():
-            request_ids = []
+            request_ids: dict[str, int | None] = {}
             while not self.aborts_queue.empty():
                 ids = self.aborts_queue.get_nowait()
                 # Should be a list here, but also handle string just in case.
-                request_ids.extend((ids,) if isinstance(ids, str) else ids)
+                ids_list, stopped = split_abort_payload(
+                    [ids] if isinstance(ids, str) else ids
+                )
+                for req_id in ids_list:
+                    request_ids[req_id] = stopped.get(req_id, request_ids.get(req_id))
             # More efficient to abort all as a single batch.
             self.abort_requests(request_ids)
 

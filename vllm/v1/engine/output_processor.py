@@ -5,7 +5,7 @@ import asyncio
 import copy
 from collections import defaultdict, deque
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -166,6 +166,8 @@ class StreamingInputOutputCollector(RequestOutputCollector):
 class OutputProcessorOutput:
     request_outputs: list[RequestOutput | PoolingRequestOutput]
     reqs_to_abort: list[str]
+    # Output tokens returned for each request stopped here at a stop string.
+    stopped_output_lengths: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -800,6 +802,7 @@ class OutputProcessor:
         """
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
+        stopped_output_lengths: dict[str, int] = {}
         for engine_core_output in engine_core_outputs:
             req_id = engine_core_output.request_id
             req_state = self.request_states.get(req_id)
@@ -826,6 +829,7 @@ class OutputProcessor:
             pooling_output = engine_core_output.pooling_output
             finish_reason = engine_core_output.finish_reason
             stop_reason = engine_core_output.stop_reason
+            trimmed = False
             kv_transfer_params = engine_core_output.kv_transfer_params
             ec_transfer_params = engine_core_output.ec_transfer_params
             if engine_core_output.routed_experts is not None:
@@ -866,8 +870,11 @@ class OutputProcessor:
                 if stop_string:
                     finish_reason = FinishReason.STOP
                     stop_reason = stop_string
-                    self._trim_surplus_tokens(
+                    trimmed = self._trim_surplus_tokens(
                         req_state, engine_core_output, num_prev_tokens
+                    )
+                    stopped_output_lengths[req_id] = (
+                        req_state.detokenizer.num_output_tokens()
                     )
 
                 if engine_core_output.new_sampling_mask is not None:
@@ -917,10 +924,16 @@ class OutputProcessor:
                         req_state.input_chunk_queue = None
                 else:
                     self._finish_request(req_state)
-                    if req_state.streaming_input or not engine_core_output.finished:
+                    if (
+                        req_state.streaming_input
+                        or not engine_core_output.finished
+                        or trimmed
+                    ):
                         # EngineCore may still have the request: a stop string
                         # was detected here, or an in-flight streaming-input
-                        # chunk may re-create the session.
+                        # chunk may re-create the session. When EngineCore
+                        # finished on tokens trimmed here, the abort reports
+                        # the output length the client saw.
                         reqs_to_abort.append(req_id)
 
                     # Track per-request stats
@@ -933,19 +946,21 @@ class OutputProcessor:
         return OutputProcessorOutput(
             request_outputs=request_outputs,
             reqs_to_abort=reqs_to_abort,
+            stopped_output_lengths=stopped_output_lengths,
         )
 
     @staticmethod
     def _trim_surplus_tokens(
         req_state: RequestState, output: EngineCoreOutput, num_prev_tokens: int
-    ) -> None:
+    ) -> bool:
         """Drop new tokens generated past a stop string matched by the
-        detokenizer, e.g. when multiple tokens are accepted in one step."""
+        detokenizer, e.g. when multiple tokens are accepted in one step.
+        Return whether any were dropped."""
         assert req_state.detokenizer is not None
         num_kept = req_state.detokenizer.num_output_tokens() - num_prev_tokens
         num_dropped = len(output.new_token_ids) - num_kept
         if num_dropped <= 0:
-            return
+            return False
         del output.new_token_ids[num_kept:]
         if output.new_logprobs is not None:
             output.new_logprobs = output.new_logprobs.slice_request(0, num_kept)
@@ -957,6 +972,7 @@ class OutputProcessor:
             output.new_activation_scores = output.new_activation_scores[:num_kept]
         if output.routed_experts is not None:
             req_state.routed_experts_chunks[-1] = output.routed_experts[:-num_dropped]
+        return True
 
     def _finish_request(self, req_state: RequestState) -> None:
         req_id = req_state.request_id

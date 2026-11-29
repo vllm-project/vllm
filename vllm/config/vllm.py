@@ -2488,6 +2488,15 @@ class VllmConfig:
                 raise NotImplementedError(
                     "Activation monitors do not support --kv-sharing-fast-prefill"
                 )
+            if (
+                self.activation_monitor_config.stateful
+                and self.model_config is not None
+                and self.model_config.enable_prompt_embeds
+            ):
+                # Embedding positions have no residual the probe was trained on.
+                raise NotImplementedError(
+                    "Sidecar activation monitors do not support prompt embeddings"
+                )
             if self.model_config is not None:
                 self.activation_monitor_config.verify_with_model_config(
                     self.model_config

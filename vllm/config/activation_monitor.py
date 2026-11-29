@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configuration for activation monitors."""
 
+import hashlib
 import math
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
@@ -268,3 +269,20 @@ def resolve_probe_file(config: ActivationMonitorConfig, filename: str) -> Path:
     return Path(
         hf_api().hf_hub_download(config.model, filename, revision=config.revision)
     )
+
+
+# Spec fields that name or describe the probe without changing its scores.
+_UNSCORED_SPEC_FIELDS = ("weights", "weights_sha256", "base_model")
+
+
+def probe_digest(spec: ProbeSpec, weights: bytes) -> str:
+    """SHA-256 of the probe weights and of every spec field that changes the
+    features or scores, such as `pool_window`, `compute_dtype` and `outputs`.
+    The engine and the sidecar scorer compare it whether they name the probe
+    by Hub ID or local path."""
+    fields = msgspec.to_builtins(spec)
+    for key in _UNSCORED_SPEC_FIELDS:
+        del fields[key]
+    digest = hashlib.sha256(weights)
+    digest.update(msgspec.json.encode(fields, order="sorted"))
+    return digest.hexdigest()

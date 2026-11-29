@@ -2108,6 +2108,42 @@ def test_stop_string_trims_activation_scores(dummy_test_vectors):
     )
 
 
+@pytest.mark.parametrize(
+    ("text", "engine_finished", "aborted"),
+    [
+        ("Hello there. More text after", False, True),
+        # EngineCore already finished, e.g. on an EOS accepted in the same
+        # multi-token step, but the client never got its last tokens.
+        ("Hello there. More text after", True, True),
+        ("Hello there.", True, False),
+    ],
+)
+def test_stop_string_reports_the_returned_output_length(
+    dummy_test_vectors, text, engine_finished, aborted
+):
+    """The abort for a stop string tells EngineCore how many output tokens the
+    client got, so the sidecar scorer can stop at the same token."""
+    tokenizer = dummy_test_vectors.tokenizer
+    output_processor = OutputProcessor(tokenizer, log_stats=False)
+    output_processor.add_request(_activation_score_request(stop=["."]), prompt=None)
+    token_ids = tokenizer.encode(text, add_special_tokens=False)
+
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=list(token_ids),
+                new_activation_scores=np.zeros((len(token_ids), 2), np.float32),
+                finish_reason=FinishReason.LENGTH if engine_finished else None,
+            )
+        ]
+    )
+
+    num_returned = len(processed.request_outputs[0].outputs[0].token_ids)
+    assert processed.reqs_to_abort == (["request-0-int"] if aborted else [])
+    assert processed.stopped_output_lengths == {"request-0-int": num_returned}
+
+
 def test_request_output_add_merges_activation_scores():
     def delta(token_ids, scores):
         completion = CompletionOutput(

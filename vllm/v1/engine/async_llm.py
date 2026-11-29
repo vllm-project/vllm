@@ -945,7 +945,8 @@ class AsyncLLM(EngineClient):
                         # 3) Abort any reqs that finished due to stop strings.
                         if processed_outputs.reqs_to_abort:
                             await engine_core.abort_requests_async(
-                                processed_outputs.reqs_to_abort
+                                processed_outputs.reqs_to_abort,
+                                processed_outputs.stopped_output_lengths,
                             )
 
                     output_processor.update_scheduler_stats(outputs.scheduler_stats)

@@ -295,6 +295,25 @@ class ActivationScores:
         return rows if np.isfinite(rows).all() else None
 
 
+@dataclass
+class ActivationFeatures:
+    """minGRU features of every scheduled row of a step, for the sidecar
+    activation monitor scorer."""
+
+    # [num_tokens, feature_size * itemsize] raw bytes of the probe's
+    # compute dtype, which NumPy may not have (bfloat16).
+    rows: np.ndarray
+    # [num_reqs] position of each request's first row
+    token_starts: np.ndarray
+    # [num_reqs + 1] row offset of each request
+    query_start_loc: np.ndarray
+
+    def slice_request(self, req_idx: int) -> tuple[int, np.ndarray]:
+        """Return the request's first position and its rows."""
+        start, end = self.query_start_loc[req_idx : req_idx + 2]
+        return int(self.token_starts[req_idx]), self.rows[start:end]
+
+
 # ModelRunnerOutput is serialized and sent to the scheduler process.
 # This is expensive for torch.Tensor so prefer to use list instead.
 @dataclass(slots=True)
@@ -355,6 +374,9 @@ class ModelRunnerOutput:
 
     # ``None`` when no activation monitor is configured.
     activation_scores: ActivationScores | None = None
+
+    # ``None`` unless a sidecar activation monitor is configured.
+    activation_features: ActivationFeatures | None = None
 
     @staticmethod
     def with_kv_conn_output_only(

@@ -653,6 +653,38 @@ def test_runner_scores_logits_rows_of_opted_in_batches(tmp_path):
     assert runner.score(aux_hidden_states, batch, num_sampled) is None
 
 
+def test_runner_captures_every_row_with_device_starts(tmp_path):
+    """A sidecar monitor projects every scheduled row of every generation
+    request and takes each request's first position from the device
+    positions, which async scheduling with drafts can move below the CPU
+    count."""
+    config = _write_probe(
+        tmp_path, _mingru_tensors(), sidecar="ipc:///tmp/scorer", **MINGRU
+    )
+    runner = ActivationMonitorRunner(
+        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+    )
+    batch = InputBatch.make_dummy(2, 6, InputBuffers(4, 8, CPU))
+    aux_hidden_states = [torch.randn(6, HIDDEN).to(torch.bfloat16)]
+    assert runner.capture(aux_hidden_states, batch) is None
+
+    for req_id in batch.req_ids:
+        runner.add_request(req_id, SamplingParams())
+    starts = (10, 3)
+    for (start, end), first in zip(
+        zip(batch.query_start_loc_np, batch.query_start_loc_np[1:]), starts
+    ):
+        batch.positions[start:end] = torch.arange(first, first + end - start)
+    captured = runner.capture(aux_hidden_states, batch)
+
+    assert captured is not None
+    torch.testing.assert_close(
+        captured.rows, runner.monitor(aux_hidden_states), atol=0, rtol=0
+    )
+    assert captured.token_starts.tolist() == list(starts)
+    np.testing.assert_array_equal(captured.query_start_loc, batch.query_start_loc_np)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")
 @pytest.mark.parametrize("architecture", ["linear", "mlp"])
 @create_new_process_for_each_test("spawn")

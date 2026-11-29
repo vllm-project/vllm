@@ -12,6 +12,7 @@ import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.platforms import current_platform
 from vllm.v1.outputs import (
+    ActivationFeatures,
     ActivationScores,
     AsyncModelRunnerOutput,
     KVConnectorOutput,
@@ -24,6 +25,7 @@ from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
+    from vllm.v1.worker.gpu.activation_monitor import CapturedFeatures
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -129,6 +131,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_verified_tokens_per_req: torch.Tensor | None = None,
         activation_scores: torch.Tensor | None = None,
         activation_cu_num_logits: torch.Tensor | None = None,
+        activation_features: "CapturedFeatures | None" = None,
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -141,6 +144,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
         self.activation_scores = activation_scores
         self.activation_cu_num_logits = activation_cu_num_logits
+        self.activation_features = activation_features
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
@@ -184,6 +188,14 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self.activation_scores_np = async_copy_to_np(activation_scores)
                 self.activation_cu_num_logits_np = async_copy_to_np(
                     activation_cu_num_logits
+                )
+            self.activation_features_np: ActivationFeatures | None = None
+            if activation_features is not None:
+                rows = activation_features.rows
+                self.activation_features_np = ActivationFeatures(
+                    async_copy_to_np(rows.view(torch.uint8)),
+                    async_copy_to_np(activation_features.token_starts),
+                    activation_features.query_start_loc,
                 )
             self.prompt_logprobs_dict = {
                 k: v.to_cpu_nonblocking() if v is not None else None
@@ -231,6 +243,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.activation_scores = ActivationScores(
                 self.activation_scores_np, self.activation_cu_num_logits_np
             )
+
+        self.model_runner_output.activation_features = self.activation_features_np
 
         if self.num_nans is not None:
             self.model_runner_output.num_nans_in_logits = dict(

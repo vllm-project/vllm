@@ -5,7 +5,7 @@ import enum
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import msgspec
 import numpy as np
@@ -402,6 +402,28 @@ class EngineCoreRequestType(enum.Enum):
     EXECUTOR_FAILED = b"\x04"
     # Sentinel to wake up input_queue.get() during shutdown.
     WAKEUP = b"\x05"
+
+
+# An ABORT payload: the request IDs, or a map from each ID to the number of
+# output tokens the frontend returned if it stopped the request at a stop
+# string, and to None otherwise.
+AbortPayload: TypeAlias = list[str] | dict[str, int | None]
+
+
+def make_abort_payload(
+    request_ids: list[str], stopped_output_lengths: Mapping[str, int] | None
+) -> AbortPayload:
+    if not stopped_output_lengths:
+        return request_ids
+    return {req_id: stopped_output_lengths.get(req_id) for req_id in request_ids}
+
+
+def split_abort_payload(payload: AbortPayload) -> tuple[list[str], dict[str, int]]:
+    """Return the request IDs and the output lengths of stopped requests."""
+    if not isinstance(payload, dict):
+        return list(payload), {}
+    stopped = {req_id: n for req_id, n in payload.items() if n is not None}
+    return list(payload), stopped
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):

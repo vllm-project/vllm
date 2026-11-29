@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import NamedTuple
+
+import numpy as np
 import torch
 from torch import nn
 
@@ -14,6 +17,17 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 logger = init_logger(__name__)
+
+
+class CapturedFeatures(NamedTuple):
+    """One step's minGRU features, still on the GPU."""
+
+    # [num_tokens, feature_size] in the probe's compute dtype
+    rows: torch.Tensor
+    # [num_reqs] position of each request's first scheduled row
+    token_starts: torch.Tensor
+    # [num_reqs + 1] row offset of each request
+    query_start_loc: np.ndarray
 
 
 class ActivationMonitorRunner:
@@ -32,7 +46,10 @@ class ActivationMonitorRunner:
         self.scored_req_ids: set[str] = set()
 
     def add_request(self, req_id: str, sampling_params: SamplingParams | None) -> None:
-        if sampling_params is not None and sampling_params.return_activation_scores:
+        if sampling_params is not None and (
+            # The sidecar scorer monitors every generation request.
+            self.monitor.exports_features or sampling_params.return_activation_scores
+        ):
             self.scored_req_ids.add(req_id)
 
     def remove_request(self, req_id: str) -> None:
@@ -56,6 +73,27 @@ class ActivationMonitorRunner:
         # Adaptive verification compacts logits on device only, so copy the
         # device offsets rather than cu_num_logits_np (as logprobs do).
         return scores, input_batch.cu_num_logits.clone()
+
+    def capture(
+        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+    ) -> CapturedFeatures | None:
+        """Project every scheduled row for the sidecar scorer, prompt rows
+        included, or return None when no request in the batch is monitored.
+
+        The scheduler keeps the rows of accepted positions. Their start comes
+        from the device positions: under async scheduling with drafts, the
+        CPU `num_computed_tokens` is only an upper bound.
+        """
+        if not self.scored_req_ids or not any(
+            req_id in self.scored_req_ids for req_id in input_batch.req_ids
+        ):
+            return None
+        num_tokens, num_reqs = input_batch.num_tokens, input_batch.num_reqs
+        rows = self.monitor([h[:num_tokens] for h in aux_hidden_states])
+        token_starts = input_batch.positions[input_batch.query_start_loc[:num_reqs]]
+        return CapturedFeatures(
+            rows, token_starts, input_batch.query_start_loc_np[: num_reqs + 1].copy()
+        )
 
 
 def init_activation_monitor(

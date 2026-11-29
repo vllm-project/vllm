@@ -2377,7 +2377,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
-        activation_scores = activation_cu_num_logits = None
+        activation_scores = activation_cu_num_logits = activation_features = None
         if self.activation_monitor is not None:
             assert aux_hidden_states is not None
             monitor_states = aux_hidden_states
@@ -2385,10 +2385,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 monitor_states = [
                     aux_hidden_states[i] for i in self._monitor_aux_indices
                 ]
-            scored = self.activation_monitor.score(
-                monitor_states, input_batch, num_sampled
-            )
-            if scored is not None:
+            if self.activation_monitor.monitor.exports_features:
+                activation_features = self.activation_monitor.capture(
+                    monitor_states, input_batch
+                )
+            elif (
+                scored := self.activation_monitor.score(
+                    monitor_states, input_batch, num_sampled
+                )
+            ) is not None:
                 activation_scores, activation_cu_num_logits = scored
 
         if self.pp_handler is not None:
@@ -2446,6 +2451,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             activation_scores=activation_scores,
             activation_cu_num_logits=activation_cu_num_logits,
+            activation_features=activation_features,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
