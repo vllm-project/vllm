@@ -438,13 +438,14 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
             if mm_config
             else {}
         )
-        loader_max_frames = video_media_io.get("max_frames")
+        loader_max_frames = video_media_io.get(
+            "max_frames", self.get_video_frame_limits().get("max_frames")
+        )
         if loader_max_frames is None:
             _, loader_max_frames = EmbeddingGemma2VideoBackend._get_processor_defaults()
-        max_frames = int(loader_max_frames)
+        max_frames = min(int(loader_max_frames), 128)
         if (processor_max_frames := video_kwargs.get("max_frames")) is not None:
             max_frames = max(max_frames, int(processor_max_frames))
-        max_frames = min(max_frames, 128)
 
         video_opts = mm_config.limit_per_prompt.get("video") if mm_config else None
         if video_opts is not None:

@@ -238,9 +238,16 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
             max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size
         if max_frames is not None:
             max_groups = min(max_groups, -(-max_frames // temporal_patch_size))
+        separator_and_timestamp_tokens = 2
         return max(
             (
-                (min(max_groups, budget // tokens), tokens)
+                (
+                    min(
+                        max_groups,
+                        max(1, budget // (tokens + separator_and_timestamp_tokens)),
+                    ),
+                    tokens,
+                )
                 for tokens in range(max_group_tokens, 0, -1)
             ),
             key=lambda groups_and_tokens: groups_and_tokens[0] * groups_and_tokens[1],

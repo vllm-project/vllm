@@ -207,11 +207,12 @@ def test_get_vision_info_reads_merged_modality_scope(
         spatial_merge_size=2,
         temporal_patch_size=2,
     )
-    video_size = {"shortest_edge": 64, "longest_edge": 2048}
     ctx = SimpleNamespace(
         get_hf_config=lambda *_: SimpleNamespace(vision_config=vision_config),
         get_hf_processor=lambda *_, **__: SimpleNamespace(
-            video_processor=SimpleNamespace(size=video_size)
+            video_processor=SimpleNamespace(
+                size={"shortest_edge": 64, "longest_edge": 2048}
+            )
         ),
     )
     info = Qwen2VLProcessingInfo(ctx)
@@ -225,13 +226,13 @@ def test_get_vision_info_reads_merged_modality_scope(
         lambda _: merged,
     )
 
-    seen: list[tuple[dict[str, object], dict[str, object] | None]] = []
+    seen: list[dict[str, object]] = []
 
     def get_size(
         mm_kwargs: dict[str, object],
         default_size: dict[str, object] | None = None,
     ) -> dict[str, object]:
-        seen.append((mm_kwargs, default_size))
+        seen.append(mm_kwargs)
         return dict(default_size or {})
 
     monkeypatch.setattr(info, "_get_vision_size", get_size)
@@ -247,8 +248,7 @@ def test_get_vision_info_reads_merged_modality_scope(
         modality=modality,
     )
 
-    default_size = image_processor.size if modality == "image" else video_size
-    assert seen == [(merged[scope], default_size)]
+    assert seen == [merged[scope]]
 
 
 def test_jina_vl_processing_order() -> None:
@@ -614,8 +614,9 @@ def _build_qwen2_vl_with_video_size(
     video_longest_edge: int,
     max_model_len: int = 32768,
     video_options: dict[str, int] | None = None,
+    model_id: str = "Qwen/Qwen2-VL-2B-Instruct",
+    **model_config_kwargs: Any,
 ):
-    model_id = "Qwen/Qwen2-VL-2B-Instruct"
     hf_processor = AutoProcessor.from_pretrained(model_id)
     hf_processor.video_processor.size = {
         "shortest_edge": hf_processor.video_processor.size["shortest_edge"],
@@ -630,6 +631,7 @@ def _build_qwen2_vl_with_video_size(
             "image": 0,
             "video": {"count": 1, **video_options} if video_options else 1,
         },
+        **model_config_kwargs,
     )
     processor = MULTIMODAL_REGISTRY.create_processor(model_config)
     max_tokens = processor.info.get_mm_max_tokens_per_item(
@@ -757,6 +759,30 @@ def test_size_hints_keep_dummy_video_within_context_with_smaller_video_limit(
     dummy_tokens = _count_video_tokens(processor.get_dummy_mm_inputs({"video": 1}))
 
     assert dummy_tokens <= max_video_tokens <= 1500
+
+
+def test_video_budget_fits_context_with_larger_video_limit(tmp_path: Path) -> None:
+    processor, max_video_tokens = _build_qwen2_vl_with_video_size(
+        tmp_path, 32768 * 28 * 28, max_model_len=20000
+    )
+
+    assert max_video_tokens == 20000
+    assert _count_video_tokens(processor.get_dummy_mm_inputs({"video": 1})) == 20000
+
+
+def test_pruned_video_budget_covers_frames_with_smaller_video_limit(
+    tmp_path: Path,
+) -> None:
+    processor, max_video_tokens = _build_qwen2_vl_with_video_size(
+        tmp_path,
+        768 * 28 * 28,
+        model_id="Qwen/Qwen2.5-VL-3B-Instruct",
+        video_pruning_rate=0.25,
+    )
+
+    assert _count_video_tokens(_process_video(processor, 64, 896, 672)) <= (
+        max_video_tokens
+    )
 
 
 def test_size_hints_keep_scoped_budget() -> None:

@@ -1236,26 +1236,30 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         split_defaults = dict(self._get_video_default_size()) != dict(
             image_processor.size
         )
-        if (
-            video_options
-            and (video_options.width or video_options.height)
-            and (use_hints or not split_defaults)
-        ):
-            image_size = self.get_image_size_with_most_features()
+
+        def frames_on_smaller_canvas() -> tuple[ImageSize, int]:
             frame_size = min(
-                image_size,
+                self.get_image_size_with_most_features(),
                 self._get_video_size_with_most_features(),
                 key=lambda size: (size.width // unit) * (size.height // unit),
             )
             num_frames = self._get_max_video_frames_for_size(frame_size, seq_len)
             num_frames //= max(mm_counts.get("video", 0), 1)
-            return image_size, max(min(num_frames, _MAX_FRAMES_PER_VIDEO), 1)
+            return frame_size, max(min(num_frames, _MAX_FRAMES_PER_VIDEO), 1)
+
+        if (
+            video_options
+            and (video_options.width or video_options.height)
+            and (use_hints or not split_defaults)
+        ):
+            _, num_frames = frames_on_smaller_canvas()
+            return self.get_image_size_with_most_features(), num_frames
 
         max_size = self._get_video_size_with_most_features()
         max_size_frames = self.get_num_frames_with_most_features(
             seq_len, mm_counts.get("video", 0)
         )
-        if mm_config.is_multimodal_pruning_enabled():
+        if mm_config.is_multimodal_pruning_enabled() and not split_defaults:
             return max_size, max_size_frames
 
         max_frames = _MAX_FRAMES_PER_VIDEO
@@ -1285,7 +1289,15 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
                 max_frames = min(max_frames, video_options.num_frames)
 
         video_tokens = seq_len // max(mm_counts.get("video", 0), 1)
+        if pruning_spec := mm_config.get_video_pruning_spec():
+            _, pruning_rate = pruning_spec
+            num_frames = self._get_max_video_frames_for_size(
+                max_size, int(video_tokens / (1 - pruning_rate))
+            )
+            return max_size, min(num_frames, max_frames)
         best = (max_size, max_size_frames)
+        if split_defaults and num_tokens(*best) > video_tokens:
+            best = frames_on_smaller_canvas()
         best_tokens = num_tokens(*best)
         for num_steps in range(1, cdiv(max_frames, temporal_patch_size) + 1):
             step_tokens = min(video_tokens // num_steps, max_step_tokens)

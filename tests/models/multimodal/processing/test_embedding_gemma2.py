@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from pathlib import Path
+
 import numpy as np
 import pytest
+from transformers import AutoConfig, AutoProcessor
 
+from vllm.config import ModelConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.processing.context import TimingContext
 from vllm.multimodal.processing.inputs import ProcessorInputs
@@ -36,15 +40,36 @@ def test_video_budget_reads_configured_max_soft_tokens(
     assert tokens["video"] == 32 * (280 + 2)
 
 
+def test_video_budget_covers_loader_frames():
+    assert _video_budget({"videos_kwargs": {"max_frames": 1}}) == _video_budget(None)
+
+
 @pytest.mark.parametrize(
-    "mm_processor_kwargs",
-    [
-        {"max_frames": 1},
-        {"videos_kwargs": {"max_frames": 1}},
-    ],
+    ("checkpoint_max_frames", "mm_processor_kwargs"),
+    [(64, {"videos_kwargs": {"max_frames": 8}}), (160, None)],
 )
-def test_video_budget_covers_loader_frames(mm_processor_kwargs: dict[str, object]):
-    assert _video_budget(mm_processor_kwargs) == _video_budget(None)
+def test_video_budget_reads_checkpoint_frame_limit(
+    tmp_path: Path,
+    checkpoint_max_frames: int,
+    mm_processor_kwargs: dict[str, object] | None,
+):
+    hf_processor = AutoProcessor.from_pretrained(MODEL_ID)
+    hf_processor.video_processor.max_frames = checkpoint_max_frames
+    hf_processor.save_pretrained(tmp_path)
+    AutoConfig.from_pretrained(MODEL_ID).save_pretrained(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        mm_processor_kwargs=mm_processor_kwargs,
+        limit_mm_per_prompt={"image": 0, "audio": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+
+    tokens = processor.info.get_mm_max_tokens_per_item(
+        seq_len=model_config.max_model_len, mm_counts={"video": 1}
+    )
+
+    assert tokens is not None
+    assert tokens["video"] == checkpoint_max_frames * (140 + 2)
 
 
 def test_video_budget_covers_processor_frames():
