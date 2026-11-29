@@ -55,6 +55,10 @@ def _fenced_call_example(city: str) -> str:
     )
 
 
+def _fenced_python_with_literal_backticks() -> str:
+    return 'Here is an example:\n```python\nprint("```")\n```'
+
+
 # (model output, reasoning, content, tool-call cities)
 CASES = {
     "direct_answer": ("17*23 = 391.", "", "17*23 = 391.", []),
@@ -90,6 +94,13 @@ CASES = {
         "",
         _fenced_call_example("Paris"),
         [],
+    ),
+    # A ``` inside a fenced string must not hide the next real tool call.
+    "fence_literal_then_tool": (
+        _fenced_python_with_literal_backticks() + _call("Paris"),
+        "",
+        _fenced_python_with_literal_backticks(),
+        ["Paris"],
     ),
 }
 

@@ -51,7 +51,12 @@ def _framed(marker: str, before: bool = True, after: bool = True) -> tuple[str, 
 
 
 def _in_unclosed_markdown_fence(text: str) -> bool:
-    return text.count(_MARKDOWN_FENCE) % 2 == 1
+    # Only lines that start a fence toggle the state. A ``` inside a string
+    # (e.g. print("```")) must not flip the parity.
+    fence_lines = sum(
+        1 for line in text.split("\n") if line.lstrip().startswith(_MARKDOWN_FENCE)
+    )
+    return fence_lines % 2 == 1
 
 
 def _ripple_arg_converter(raw_args: str, partial: bool) -> str:
