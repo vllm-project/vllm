@@ -44,21 +44,9 @@ docker run --rm -p 127.0.0.1:8000:8000 \
     render Qwen/Qwen3-0.6B --host 0.0.0.0
 ```
 
-To try it, send a chat rendering request:
-
-```bash
-curl http://127.0.0.1:8000/v1/chat/completions/render \
-    -H 'Content-Type: application/json' \
-    -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"Hello"}]}'
-```
-
 For inference with an [external engine](https://github.com/vllm-project/vllm/blob/main/rust/README.md#external-engine),
 use `serve --data-parallel-size-local 0` and match the frontend and engine tags
-(`v<version>` or `nightly-<full-commit-sha>`). To try a local build, run
-`docker buildx bake -f docker/docker-bake.hcl rust-frontend` from the repository
-root and use `local/vllm-rust-frontend:dev` in the command above.
-For an ARM64 source build, append `--set "rust-frontend.args.BUILD_BASE_IMAGE=<ARM64 builder image>"`
-using the pinned image from the [ARM64 CUDA build example](../getting_started/installation/gpu.md#building-vllms-docker-image-from-source-for-arm64aarch64).
+(`v<version>` or `nightly-<full-commit-sha>`).
 
 ## Run a vLLM Recipes configuration
 
