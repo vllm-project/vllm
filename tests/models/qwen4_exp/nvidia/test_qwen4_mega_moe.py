@@ -24,8 +24,19 @@ import torch
 from transformers import Qwen3MoeConfig, Qwen4ExpConfig, Qwen4ExpTextConfig
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from tests.distributed.eplb_utils import distributed_run, set_env_vars_and_device
-from vllm import _custom_ops as ops
+from tests.distributed.eplb_utils import distributed_run
+from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
+    HIDDEN,
+    INTER,
+    NUM_EXPERTS,
+    TOP_K,
+    RandomExperts,
+    dep_rank,
+    make_flashinfer_reference,
+    make_layer,
+    mega_moe_of,
+    route,
+)
 from vllm.config import (
     KernelConfig,
     LoadConfig,
@@ -33,7 +44,6 @@ from vllm.config import (
     ModelConfig,
     ParallelConfig,
     VllmConfig,
-    set_current_vllm_config,
 )
 from vllm.config.kernel import (
     MEGA_MOE_BACKENDS,
@@ -43,10 +53,6 @@ from vllm.config.kernel import (
     bind_passthrough_all2all_backend,
 )
 from vllm.config.utils import replace
-from vllm.distributed.parallel_state import (
-    ensure_model_parallel_initialized,
-    get_ep_group,
-)
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -54,21 +60,12 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     RoutingMethodType,
 )
-from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory, MoERunner
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     backend_to_kernel_cls,
     is_global_sf_supported_for_nvfp4_backend,
     map_nvfp4_backend,
     select_nvfp4_moe_backend,
-)
-from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
-from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
-from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
-    nvfp4_swizzled_scale_to_cutedsl_mma_view,
-)
-from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
-    activation_to_flashinfer_int,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
@@ -86,11 +83,9 @@ from vllm.models.qwen4_exp.nvidia.moe.deployment import (
 from vllm.models.qwen4_exp.nvidia.moe.experts import Qwen4MegaMoEExperts
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.flashinfer import flashinfer_cute_dsl_fused_moe_nvfp4
 from vllm.utils.network_utils import get_open_port
-from vllm.v1.worker.workspace import init_workspace_manager
 
-HIDDEN, INTER, NUM_EXPERTS, TOP_K, EP_SIZE = 2560, 640, 512, 10, 4
+EP_SIZE = 4
 CAPACITY = 512
 # Tokens per rank of two steps (ranks 0-7): the first runs the large-batch
 # tactics, the second the small-batch ones. Ranks differ, as DP ranks do.
@@ -473,175 +468,21 @@ def test_auto_keeps_the_default_on_unsupported_deployments(qwen4_model_config):
         _resolved(qwen4_model_config, QWEN4_MEGA_MOE, data_parallel_size=3)
 
 
-def _quantize(weight: torch.Tensor):
-    """ModelOpt NVFP4: E2M1 codes, linear E4M3 block scales, `weight_scale_2`."""
-    global_scale = (448.0 * 6.0 / weight.abs().max().float()).reshape(1)
-    codes, block_scales = ops.scaled_fp4_quant(
-        weight, global_scale, is_sf_swizzled_layout=False
-    )
-    return codes, block_scales, (1.0 / global_scale).reshape(())
-
-
-def _load_random_experts(layer: MoERunner, seed: int) -> None:
-    """Load a ModelOpt NVFP4 checkpoint of random experts like the model
-    loader does: through the weight loader, one expert and shard at a time."""
-    experts = layer.routed_experts
-    device = experts.w13_weight.device
-    ep_rank = experts.moe_config.moe_parallel_config.ep_rank
-    local_experts = experts.moe_config.num_local_experts
-    # The scales differ per expert, so the ranks agree on the activation
-    # quantization only if each one reduces over the scales of all experts.
-    ramp = 2.0 - torch.arange(NUM_EXPERTS, device=device) / NUM_EXPERTS
-    a13_scales, a2_scales = 1e-3 * ramp, 1e-2 * ramp
-
-    for expert in range(NUM_EXPERTS):
-
-        def load(name: str, weight: torch.Tensor, shard: str, expert=expert) -> None:
-            param = getattr(experts, name)
-            experts.weight_loader(param, weight, name, shard, expert, False)
-
-        for shard in ("w1", "w3"):
-            load("w13_input_scale", a13_scales[expert], shard)
-        load("w2_input_scale", a2_scales[expert], "w2")
-        if expert // local_experts != ep_rank:
-            continue
-
-        generator = torch.Generator(device=device).manual_seed(seed + expert)
-        w13 = 0.05 * torch.randn(2 * INTER, HIDDEN, generator=generator, device=device)
-        w2 = 0.05 * torch.randn(HIDDEN, INTER, generator=generator, device=device)
-        w13_q, w13_s, w13_s2 = _quantize(w13.bfloat16())
-        w2_q, w2_s, w2_s2 = _quantize(w2.bfloat16())
-        # ModelOpt stores w13 as [gate (w1); up (w3)].
-        for shard, rows in (("w1", slice(0, INTER)), ("w3", slice(INTER, None))):
-            load("w13_weight", w13_q[rows], shard)
-            load("w13_weight_scale", w13_s[rows], shard)
-            load("w13_weight_scale_2", w13_s2, shard)
-        load("w2_weight", w2_q, "w2")
-        load("w2_weight_scale", w2_s, "w2")
-        load("w2_weight_scale_2", w2_s2, "w2")
-
-
-def _make_layer(index: int, device: torch.device) -> MoERunner:
-    with torch.device(device):
-        layer = FusedMoEFactory(
-            num_experts=NUM_EXPERTS,
-            top_k=TOP_K,
-            hidden_size=HIDDEN,
-            intermediate_size=INTER,
-            params_dtype=torch.bfloat16,
-            renormalize=True,
-            quant_config=ModelOptNvFp4Config(
-                is_checkpoint_nvfp4_serialized=True,
-                kv_cache_quant_algo=None,
-                exclude_modules=[],
-            ),
-            prefix=f"model.layers.{index}.mlp.experts",
-        )
-    _load_random_experts(layer, seed=1000 * index)
-    layer.routed_experts.quant_method.process_weights_after_loading(
-        layer.routed_experts
-    )
-    return layer
-
-
-def _gather_experts(tensor: torch.Tensor) -> torch.Tensor:
-    raw = tensor.view(torch.uint8) if tensor.element_size() == 1 else tensor
-    ep_group = get_ep_group()
-    gathered = raw.new_empty((ep_group.world_size * raw.shape[0], *raw.shape[1:]))
-    torch.distributed.all_gather_into_tensor(
-        gathered, raw.contiguous(), group=ep_group.device_group
-    )
-    return gathered.view(tensor.dtype)
-
-
-def _make_reference(layer: MoERunner):
-    """The single-GPU FlashInfer CuTeDSL MoE over all 512 kernel-format experts."""
-    experts = layer.routed_experts
-    quant_config = experts.quant_method.moe_quant_config
-    assert quant_config is not None
-    assert quant_config.a1_gscale is not None and quant_config.a2_gscale is not None
-    w13 = _gather_experts(experts.w13_weight)
-    w13_sf = nvfp4_swizzled_scale_to_cutedsl_mma_view(
-        _gather_experts(experts.w13_weight_scale)
-    )
-    w2 = _gather_experts(experts.w2_weight)
-    w2_sf = nvfp4_swizzled_scale_to_cutedsl_mma_view(
-        _gather_experts(experts.w2_weight_scale)
-    )
-    fc1_alpha = _gather_experts(quant_config.g1_alphas)
-    fc2_alpha = _gather_experts(quant_config.g2_alphas)
-    a1_gscale = quant_config.a1_gscale[:1]
-    a2_gscale = quant_config.a2_gscale[:1]
-
-    def reference(hidden_states, topk_ids, topk_weights):
-        x, x_sf = ops.scaled_fp4_quant(
-            hidden_states, a1_gscale, is_sf_swizzled_layout=False
-        )
-        output = torch.empty_like(hidden_states)
-        flashinfer_cute_dsl_fused_moe_nvfp4(
-            x=x,
-            x_sf=x_sf.unsqueeze(-1),
-            token_selected_experts=topk_ids,
-            token_final_scales=topk_weights,
-            w1_weight=w13,
-            w1_weight_sf=w13_sf,
-            w1_alpha=fc1_alpha,
-            fc2_input_scale=a2_gscale,
-            w2_weight=w2,
-            w2_weight_sf=w2_sf,
-            w2_alpha=fc2_alpha,
-            num_experts=NUM_EXPERTS,
-            top_k=TOP_K,
-            num_local_experts=NUM_EXPERTS,
-            local_expert_offset=0,
-            output_dtype=torch.bfloat16,
-            moe_output=output,
-            activation_type=activation_to_flashinfer_int(MoEActivation.SILU),
-        )
-        return output
-
-    return reference
-
-
 def _rel_l2(output: torch.Tensor, expected: torch.Tensor) -> float:
     expected = expected.float()
     return ((output.float() - expected).norm() / expected.norm()).item()
 
 
-def _route(hidden_states, router_logits):
-    topk_weights, topk_ids, _ = fused_topk(
-        hidden_states, router_logits, TOP_K, renormalize=True
-    )
-    return topk_ids, topk_weights
-
-
 def _layers_match_reference(env: dict[str, str], world_size: int, port: int):
-    set_env_vars_and_device({**env, "MASTER_PORT": str(port)})
-    vllm_config = VllmConfig()
-    vllm_config.parallel_config.data_parallel_size = world_size
-    vllm_config.parallel_config.enable_expert_parallel = True
-    vllm_config.kernel_config.moe_backend = QWEN4_MEGA_MOE
-    vllm_config.scheduler_config.max_num_batched_tokens = CAPACITY
-    bind_passthrough_all2all_backend(QWEN4_MEGA_MOE, vllm_config.parallel_config)
-
-    with set_current_vllm_config(vllm_config):
-        ensure_model_parallel_initialized(
-            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
-        )
+    with dep_rank(env, port, CAPACITY) as vllm_config:
         rank = torch.distributed.get_rank()
-        vllm_config.parallel_config.data_parallel_rank = rank
         device = torch.device("cuda", torch.accelerator.current_device_index())
-        init_workspace_manager(device)
-        layers = [_make_layer(index, device) for index in range(2)]
-        references = [_make_reference(layer) for layer in layers]
-        mega_moe = []
-        for layer in layers:
-            moe_kernel = layer.routed_experts.quant_method.moe_kernel
-            assert moe_kernel is not None
-            experts = moe_kernel.fused_experts
-            assert isinstance(experts, Qwen4MegaMoEExperts)
-            assert experts.mega_moe is not None
-            mega_moe.append(experts.mega_moe)
+        layers = [
+            make_layer(index, device, RandomExperts(1000 * index, device))
+            for index in range(2)
+        ]
+        references = [make_flashinfer_reference(layer) for layer in layers]
+        mega_moe = [mega_moe_of(layer) for layer in layers]
         assert mega_moe[0].workspace is mega_moe[1].workspace
 
         generator = torch.Generator(device=device).manual_seed(rank)
@@ -659,7 +500,7 @@ def _layers_match_reference(env: dict[str, str], world_size: int, port: int):
         for index, (layer, reference) in enumerate(zip(layers, references)):
             for step_index, (step, hidden_states, router_logits) in enumerate(inputs):
                 expected[index, step_index] = reference(
-                    hidden_states, *_route(hidden_states, router_logits)
+                    hidden_states, *route(hidden_states, router_logits)
                 )
                 with set_forward_context(
                     None,
@@ -676,7 +517,7 @@ def _layers_match_reference(env: dict[str, str], world_size: int, port: int):
 
         # A captured step replays on new inputs.
         step, hidden_states, router_logits = inputs[1]
-        topk_ids, topk_weights = _route(hidden_states, router_logits)
+        topk_ids, topk_weights = route(hidden_states, router_logits)
         output = torch.empty_like(hidden_states)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -684,7 +525,7 @@ def _layers_match_reference(env: dict[str, str], world_size: int, port: int):
                 hidden_states, topk_ids, topk_weights, output, num_tokens_hint=max(step)
             )
         hidden_states.copy_(torch.randn_like(hidden_states))
-        new_topk_ids, new_topk_weights = _route(hidden_states, router_logits.flip(-1))
+        new_topk_ids, new_topk_weights = route(hidden_states, router_logits.flip(-1))
         topk_ids.copy_(new_topk_ids)
         topk_weights.copy_(new_topk_weights)
         graph.replay()
