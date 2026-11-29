@@ -435,6 +435,70 @@ def test_hybrid_write_attention_uses_its_own_group_not_the_first_group():
     assert plan.sess_idx == 5
 
 
+@pytest.mark.parametrize(
+    ("skip_blocks", "local", "remote"),
+    [
+        (None, [30, 31, 32], [60, 61, 62]),
+        # The decoder has the first two blocks: write only the third.
+        ([0, 0, 2], [32], [62]),
+        # Too many to skip for P's table: write every block, as before.
+        ([0, 0, 3], [30, 31, 32], [60, 61, 62]),
+    ],
+)
+def test_hybrid_write_skips_blocks_the_decoder_has(skip_blocks, local, remote):
+    worker = SimpleNamespace(
+        _has_mamba=True,
+        kv_caches={"mla": torch.empty((8, 1, 4, 3))},
+        layer_to_group={"mla": 2},
+        _region_session_indices=lambda _: [0],
+        _check_peer_block_size=lambda layer_name, remote_moriio_meta: None,
+        _compute_block_transfer_offsets=Mock(return_value=([1], [2], [3])),
+    )
+    writer = make_moriio_writer(worker)
+    task = _write_task("mla")
+    task.local_block_ids = [[10], [20], [30, 31, 32]]
+    # D can hold one more tail block for the token it recomputes.
+    info = RemoteAllocInfo(
+        block_ids=[[40], [50], [60, 61, 62, 63]], skip_blocks=skip_blocks
+    )
+    meta = _remote_meta()
+    writer._prepare_transfer_plan(task, info, meta)
+    worker._compute_block_transfer_offsets.assert_called_once_with(
+        "mla", local, remote, meta, remote_engine_id=task.dst_engine_id
+    )
+
+
+@pytest.mark.parametrize(
+    ("skip_blocks", "expected"),
+    [
+        (None, None),
+        ([0, 2], [0, 2]),
+        # Bad values fall back to writing every block.
+        ([0], None),
+        ([1, 2], None),
+        ([0, 3], None),
+        ([0, -1], None),
+        ("2", None),
+    ],
+)
+def test_remote_blocks_message_carries_checked_skip_blocks(skip_blocks, expected):
+    set_role(ROLE.PRODUCER)
+    wrapper = _wrapper_for_messages()
+    data = {
+        "type": "remote_blocks",
+        "req_id": "req",
+        "transfer_id": "xfer",
+        "block_notify_list": [[4], [5, 6, 7]],
+        "decode_rank": 0,
+    }
+    if skip_blocks is not None:
+        data["skip_blocks"] = skip_blocks
+    wrapper._handle_message(msgpack.dumps(data))
+    request_info = wrapper.done_remote_allocate_req_dict["xfer"]
+    assert request_info.block_ids == [[4], [5, 6, 7]]
+    assert request_info.skip_blocks == expected
+
+
 def test_hybrid_write_posts_both_regions_before_layer_completion():
     from unittest.mock import Mock
 
@@ -1167,3 +1231,40 @@ def test_prompt_full_attention_preserves_dcp_span():
     assert moriio_layout.select_prompt_attention_blocks(
         [10, 11, 12, 13], spec, 9, 2
     ) == [10, 11]
+
+
+@pytest.mark.parametrize(
+    ("num_local", "expected"),
+    # DCP 2 x block 4 = 8 tokens per block; a partly covered block is kept.
+    [(0, 0), (7, 0), (8, 1), (15, 1), (16, 2), (40, 3)],
+)
+def test_local_prefix_blocks_use_the_dcp_block_unit(num_local, expected):
+    spec = FullAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+        dcp_sharded=True,
+    )
+    # Prompt 20 tokens -> 3 blocks of 8; the count never passes the span.
+    assert moriio_layout.count_local_prefix_blocks(spec, 20, 2, num_local) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_local", "expected"),
+    # Prompt 15, window 8: the span is blocks 2..3 (tokens 8..15).
+    [(4, 0), (8, 0), (12, 1), (16, 2)],
+)
+def test_local_prefix_blocks_count_from_the_window_start(num_local, expected):
+    spec = SlidingWindowSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+        sliding_window=8,
+        dcp_sharded=False,
+    )
+    assert moriio_layout.select_prompt_attention_blocks(
+        [10, 11, 12, 13, 14], spec, 15, 1
+    ) == [12, 13]
+    assert moriio_layout.count_local_prefix_blocks(spec, 15, 1, num_local) == expected

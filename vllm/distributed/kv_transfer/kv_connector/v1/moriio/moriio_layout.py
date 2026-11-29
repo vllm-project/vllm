@@ -54,6 +54,31 @@ def select_prompt_attention_blocks(
     Trim speculative tail allocations before selecting the sliding window;
     selecting a suffix of the allocation would shift it into the lookahead.
     """
+    start, end, _ = _prompt_block_span(spec, num_prompt_tokens, dcp_size)
+    return list(block_ids[start:end])
+
+
+def count_local_prefix_blocks(
+    spec: KVCacheSpec,
+    num_prompt_tokens: int,
+    dcp_size: int,
+    num_local_tokens: int,
+) -> int:
+    """Count the leading prompt blocks that end at or before num_local_tokens.
+
+    The blocks are those of select_prompt_attention_blocks(). The decoder
+    already has them from its local prefix cache, so a WRITE producer does
+    not need to send them. A block that only partly covers the local prefix
+    is not counted.
+    """
+    start, end, block_size = _prompt_block_span(spec, num_prompt_tokens, dcp_size)
+    return max(0, min(num_local_tokens // block_size, end) - start)
+
+
+def _prompt_block_span(
+    spec: KVCacheSpec, num_prompt_tokens: int, dcp_size: int
+) -> tuple[int, int, int]:
+    """Return (start, end, block_size) of the prompt's retained block span."""
     block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
     end = (num_prompt_tokens + block_size - 1) // block_size
     start = 0
@@ -61,7 +86,7 @@ def select_prompt_attention_blocks(
         spec, SlidingWindowMLASpec
     ):
         start = max(0, num_prompt_tokens - spec.num_retained_tokens) // block_size
-    return list(block_ids[start:end])
+    return start, end, block_size
 
 
 class LayerTransferGeometry(NamedTuple):

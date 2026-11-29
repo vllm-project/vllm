@@ -585,12 +585,97 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
             block_notify_list=[[10], [1, 2, 3]],
             host="127.0.0.2",
             port=7000,
+            skip_blocks=None,
         )
         sched._send_transfer_release.assert_not_called()
     else:
         sched.send_notify_block.assert_not_called()
         sched._send_transfer_release.assert_called_once_with("tx", "127.0.0.2", 7000)
     assert not req.kv_transfer_params["do_remote_prefill"]
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize(
+    "num_local,external_tokens,skip_blocks",
+    [
+        # 10 prompt tokens, block 4: L=4 skips one attention block.
+        (4, 5, [0, 1]),
+        (8, 1, [0, 2]),
+        # No local hit, or L does not match the load: write every block.
+        (0, 9, None),
+        (4, 3, None),
+    ],
+)
+def test_hybrid_write_notify_tells_p_the_blocks_d_already_has(
+    num_local, external_tokens, skip_blocks
+):
+    config = _dspark_wrapped_attention_config()
+    config.select_transfer_block_ids = lambda blocks: tuple(blocks)
+    sched = moriio_connector.MoRIIOConnectorScheduler(
+        _gate_vllm_config(read_mode=False), "engine", config
+    )
+    sched.send_notify_block = Mock()
+    req = _mk_request(
+        list(range(10)),
+        params={
+            "do_remote_prefill": True,
+            "transfer_id": "tx",
+            "remote_host": "127.0.0.2",
+            "remote_notify_port": 7000,
+        },
+    )
+    req.request_id = "req"
+    # The scheduler looks up the local hit first, then allocates.
+    assert sched.get_num_new_matched_tokens(req, num_local) == (9 - num_local, True)
+    sched.update_state_after_alloc(
+        req, _FakeBlocks(([10, 11, 12], [1, 2, 3])), external_tokens
+    )
+    sched.send_notify_block.assert_called_once_with(
+        req_id="req",
+        transfer_id="tx",
+        block_notify_list=[[10], [1, 2, 3]],
+        host="127.0.0.2",
+        port=7000,
+        skip_blocks=skip_blocks,
+    )
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+def test_hybrid_write_never_skips_sliding_window_blocks():
+    """D may have evicted SWA blocks of its cached prefix, so P rewrites them."""
+    config = _dspark_wrapped_attention_config()
+    swa = SlidingWindowSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        sliding_window=4,
+    )
+    config.kv_cache_groups.append(
+        SimpleNamespace(enable_kv_transfer=True, kv_cache_spec=swa)
+    )
+    config.transfer_groups = tuple(config.kv_cache_groups)
+    config.select_transfer_block_ids = lambda blocks: tuple(blocks)
+    sched = moriio_connector.MoRIIOConnectorScheduler(
+        _gate_vllm_config(read_mode=False), "engine", config
+    )
+    sched.send_notify_block = Mock()
+    req = _mk_request(
+        list(range(10)),
+        params={
+            "do_remote_prefill": True,
+            "transfer_id": "tx",
+            "remote_host": "127.0.0.2",
+            "remote_notify_port": 7000,
+        },
+    )
+    req.request_id = "req"
+    assert sched.get_num_new_matched_tokens(req, 8) == (1, True)
+    sched.update_state_after_alloc(
+        req, _FakeBlocks(([10, 11, 12], [1, 2, 3], [4, 5, 6])), 1
+    )
+    sched.send_notify_block.assert_called_once()
+    assert sched.send_notify_block.call_args.kwargs["skip_blocks"] == [0, 2, 0]
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
@@ -901,14 +986,22 @@ def test_request_finished_all_groups_pure_attention_stays_grouped():
 
 def test_connector_supports_divergent_local_hybrid_hits():
     connector = _FakeConnector(None)
+    connector.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
     connector._transfers_mamba_state = True
     connector.mode = MoRIIOMode.READ
     assert connector.supports_divergent_local_hybrid_hits is True
+    # WRITE decoder: P pushes the state slot, so an attention-only hit is fine.
     connector.mode = MoRIIOMode.WRITE
+    assert connector.supports_divergent_local_hybrid_hits is True
+    # WRITE producer: nothing supplies the lagging state.
+    connector.kv_transfer_config = SimpleNamespace(kv_role="kv_producer")
     assert connector.supports_divergent_local_hybrid_hits is False
 
+    connector.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
     connector.mode = MoRIIOMode.READ
     connector._transfers_mamba_state = False
+    assert connector.supports_divergent_local_hybrid_hits is False
+    connector.mode = MoRIIOMode.WRITE
     assert connector.supports_divergent_local_hybrid_hits is False
 
 

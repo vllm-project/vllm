@@ -85,6 +85,46 @@ def _get_write_geometry_key(kv_cache: torch.Tensor) -> WriteGeometryKey:
     return (tuple(kv_cache.shape), tuple(kv_cache.stride()), kv_cache.dtype)
 
 
+def _parse_skip_blocks(
+    skip_blocks: Any, block_ids: list, transfer_id: TransferId
+) -> list[int] | None:
+    """Check the decoder's per-group skip counts from a remote_blocks message.
+
+    A missing or bad value gives None, so P writes every block as before.
+    """
+    if skip_blocks is None:
+        return None
+    if (
+        isinstance(skip_blocks, list)
+        and len(skip_blocks) == len(block_ids)
+        and all(
+            isinstance(n, int) and 0 <= n < max(len(blocks), 1)
+            for n, blocks in zip(skip_blocks, block_ids)
+        )
+    ):
+        return skip_blocks
+    logger.warning(
+        "MoRIIO: ignoring bad skip_blocks %r for transfer %s; writing every block",
+        skip_blocks,
+        transfer_id,
+    )
+    return None
+
+
+def _num_skip_blocks(
+    request_info: RemoteAllocInfo, group: int, local_blocks: list[int]
+) -> int:
+    """Leading blocks of this group that P does not write.
+
+    P always keeps at least one block. If its table is too short, it writes
+    every block, as before.
+    """
+    if request_info.skip_blocks is None:
+        return 0
+    num_skip = request_info.skip_blocks[group]
+    return num_skip if num_skip < len(local_blocks) else 0
+
+
 class MoRIIOWriter:
     """Handles write operations for KV cache transfers.
 
@@ -522,6 +562,11 @@ class MoRIIOWriter:
             assert request_info.block_ids is not None
             local_blocks = task.local_block_ids[group]
             remote_blocks = request_info.block_ids[group]
+            if num_skip := _num_skip_blocks(request_info, group, local_blocks):
+                # The decoder has these leading blocks from its prefix cache.
+                # Both tables start at the same token, so drop the same count.
+                local_blocks = local_blocks[num_skip:]
+                remote_blocks = remote_blocks[num_skip:]
             if self.worker._has_mamba:
                 # D can reserve a tail block for the token recomputed locally.
                 remote_blocks = remote_blocks[: len(local_blocks)]
@@ -1188,11 +1233,15 @@ class MoRIIOWrapper:
                     transfer_id,
                 )
                 return
+            block_ids = (
+                [block_notify_list]
+                if isinstance(block_notify_list[0], int)
+                else block_notify_list
+            )
             self.done_remote_allocate_req_dict[transfer_id] = RemoteAllocInfo(
-                block_ids=(
-                    [block_notify_list]
-                    if isinstance(block_notify_list[0], int)
-                    else block_notify_list
+                block_ids=block_ids,
+                skip_blocks=_parse_skip_blocks(
+                    data.get("skip_blocks"), block_ids, transfer_id
                 ),
                 decode_dp_rank=decode_dp_rank,
             )

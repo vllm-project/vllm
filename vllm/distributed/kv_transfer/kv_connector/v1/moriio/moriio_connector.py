@@ -78,6 +78,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
     compute_head_slice_offsets,
     compute_mamba_conv_split_count,
     compute_mamba_slice_offsets,
+    count_local_prefix_blocks,
     get_layer_head_layout,
     get_layer_transfer_geometry,
     get_mamba_state_layout,
@@ -112,7 +113,9 @@ from vllm.utils.network_utils import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheSpec,
     MambaSpec,
+    RSWASpec,
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     is_full_attention_spec,
@@ -135,6 +138,9 @@ logger = init_logger(__name__)
 _SQ_FULL_BACKOFF_INITIAL_S = 0.001
 _SQ_FULL_BACKOFF_MAX_S = 0.05
 _MAX_LOCAL_MAMBA_TAIL_BLOCKS = 1
+# Private kv_transfer_params key: the decoder's local prefix hit L, saved by
+# get_num_new_matched_tokens for the WRITE notify.
+_WRITE_LOCAL_TOKENS_KEY = "_moriio_write_local_tokens"
 # A WRITE failure is broadcast to every decode DP rank, so ranks that never
 # see the request would otherwise keep its transfer id forever.
 _MAX_UNMATCHED_WRITE_FAILURES = 4096
@@ -284,7 +290,15 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_divergent_local_hybrid_hits(self) -> bool:
         # The READ path always transfers the recurrent-state slot, including
         # when the attention prefix is already present locally.
-        return self.mode == MoRIIOMode.READ and self._transfers_mamba_state
+        # In WRITE, P always pushes h(N-1) into the fresh state slot that the
+        # decoder allocates, so the decoder can also take an attention-only
+        # local hit. The producer has no such source, so it stays False.
+        if not self._transfers_mamba_state:
+            return False
+        return (
+            self.mode == MoRIIOMode.READ
+            or self.kv_transfer_config.kv_role == "kv_consumer"
+        )
 
     def __init__(
         self,
@@ -564,6 +578,18 @@ def _validate_mamba_specs(specs: Collection[MambaSpec]) -> MambaSpec | None:
             "to use the same cache spec"
         )
     return reference
+
+
+def _skippable_write_group(spec: KVCacheSpec) -> bool:
+    """Whether P may skip the leading blocks of a group that D already has.
+
+    Only full attention. The KDA state is rewritten every turn, and D may
+    already have recycled or evicted sliding-window blocks of its cached
+    prefix (the draft's SWA group), so those groups are written in full.
+    """
+    return is_full_attention_spec(spec) and not any(
+        isinstance(s, RSWASpec) for s in iter_layer_specs(spec)
+    )
 
 
 class MoRIIOConnectorScheduler:
@@ -882,6 +908,8 @@ class MoRIIOConnectorScheduler:
                 # P pushes h(N-1). Do not publish it under the N-token hash
                 # when the scheduler caches a completed asynchronous load.
                 num_external_tokens = max(num_external_tokens - 1, 0)
+                # Keep L for the notify, so P can skip the blocks D has.
+                params[_WRITE_LOCAL_TOKENS_KEY] = num_computed_tokens
             return num_external_tokens, num_external_tokens > 0
 
         # READ mode always recomputes the last token locally on the decoder.
@@ -1114,6 +1142,7 @@ class MoRIIOConnectorScheduler:
         block_notify_list: list,
         host=None,
         port=None,
+        skip_blocks: list[int] | None = None,
     ):
         path = make_zmq_path("tcp", host, port)
         if path not in self.paths:
@@ -1135,6 +1164,11 @@ class MoRIIOConnectorScheduler:
             "decode_rank": self._global_dp_rank,
             "type": "remote_blocks",
         }
+        if skip_blocks is not None:
+            # Per group: how many leading blocks of block_notify_list D already
+            # has from its local prefix cache. An old P ignores this key and
+            # writes every block, which is still correct.
+            data["skip_blocks"] = skip_blocks
         serialized_data = msgpack.dumps(data)
         self.paths[path].send(serialized_data)
 
@@ -1483,12 +1517,16 @@ class MoRIIOConnectorScheduler:
                             )
 
                     block_notify_list: list[int] | list[list[int]]
+                    skip_blocks: list[int] | None = None
                     if self._has_mamba or self._is_hma_required:
-                        block_notify_list = list(
-                            self._clamp_to_prompt_blocks(
-                                request, blocks.get_block_ids()
-                            )
+                        prompt_block_ids = self._clamp_to_prompt_blocks(
+                            request, blocks.get_block_ids()
                         )
+                        block_notify_list = list(prompt_block_ids)
+                        if self._has_mamba:
+                            skip_blocks = self._write_skip_blocks(
+                                request, prompt_block_ids, num_external_tokens
+                            )
                     else:
                         block_notify_list = blocks.get_block_ids()[0]
 
@@ -1523,6 +1561,7 @@ class MoRIIOConnectorScheduler:
                             block_notify_list=block_notify_list,
                             host=_notify_host,
                             port=target_port,
+                            skip_blocks=skip_blocks,
                         )
 
             # Only trigger 1 KV transfer per request.
@@ -1559,19 +1598,12 @@ class MoRIIOConnectorScheduler:
                         clip_ssm_state_blocks(list(blocks), spec.num_speculative_blocks)
                     )
                 else:
-                    num_prompt_tokens = req.num_prompt_tokens
-                    if (
-                        isinstance(spec, SlidingWindowSpec)
-                        and not isinstance(spec, SlidingWindowMLASpec)
-                        and not self.is_producer
-                    ):
-                        # P truncates the final token before computing hybrid
-                        # state; D recomputes it. Both SWA tables must describe
-                        # that same prefix, including at window/block boundaries.
-                        num_prompt_tokens = max(1, num_prompt_tokens - 1)
                     clamped_hybrid.append(
                         select_prompt_attention_blocks(
-                            list(blocks), spec, num_prompt_tokens, dcp_size
+                            list(blocks),
+                            spec,
+                            self._hybrid_prompt_tokens(req, spec),
+                            dcp_size,
                         )
                     )
             return clamped_hybrid
@@ -1587,6 +1619,65 @@ class MoRIIOConnectorScheduler:
                 clamped[g] = group_blocks[:num_prompt_blocks]
                 changed = True
         return clamped if changed else block_ids
+
+    def _hybrid_prompt_tokens(self, req: "Request", spec: KVCacheSpec) -> int:
+        """Prompt length that selects a hybrid WRITE group's blocks."""
+        num_prompt_tokens = req.num_prompt_tokens
+        if (
+            isinstance(spec, SlidingWindowSpec)
+            and not isinstance(spec, SlidingWindowMLASpec)
+            and not self.is_producer
+        ):
+            # P truncates the final token before computing hybrid
+            # state; D recomputes it. Both SWA tables must describe
+            # that same prefix, including at window/block boundaries.
+            num_prompt_tokens = max(1, num_prompt_tokens - 1)
+        return num_prompt_tokens
+
+    def _write_skip_blocks(
+        self,
+        req: "Request",
+        block_ids: BlockIds,
+        num_external_tokens: int,
+    ) -> list[int] | None:
+        """Count, per transfer group, the leading blocks D already has.
+
+        D got tokens [0, L) from its prefix cache and loads N - L - 1 tokens
+        from P (see get_num_new_matched_tokens). Full-attention blocks that
+        end at or before L are skipped. The KDA state slot and sliding-window
+        blocks are always written (see _skippable_write_group).
+
+        Returns:
+            The skip count of each group in block_ids, or None (P
+            writes every block, as before) when L is unknown, does not match
+            this load, or nothing can be skipped.
+
+        """
+        params = req.kv_transfer_params or {}
+        num_local = params.get(_WRITE_LOCAL_TOKENS_KEY)
+        if (
+            not isinstance(num_local, int)
+            or num_local <= 0
+            or num_local + num_external_tokens + 1 != req.num_prompt_tokens
+        ):
+            return None
+        dcp_size = self.vllm_config.parallel_config.decode_context_parallel_size
+        skip_blocks: list[int] = []
+        for group, blocks in zip(
+            self.kv_cache_config.transfer_groups, block_ids, strict=True
+        ):
+            spec = group.kv_cache_spec
+            if not _skippable_write_group(spec):
+                skip_blocks.append(0)
+                continue
+            num_skip = count_local_prefix_blocks(
+                spec, self._hybrid_prompt_tokens(req, spec), dcp_size, num_local
+            )
+            if num_skip >= len(blocks):
+                # P must write at least the block that holds token L.
+                return None
+            skip_blocks.append(num_skip)
+        return skip_blocks if any(skip_blocks) else None
 
     def _is_final_prefill_chunk(
         self, req: "Request", scheduler_output: SchedulerOutput

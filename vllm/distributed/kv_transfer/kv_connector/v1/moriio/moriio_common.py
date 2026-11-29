@@ -114,6 +114,9 @@ class RemoteAllocInfo:
     """Information about remote block allocation."""
 
     block_ids: BlockIds | None
+    # Per group: leading blocks of block_ids that the decoder already has
+    # from its prefix cache. None means write every block.
+    skip_blocks: list[int] | None = None
     writes_done: int = 0
     writes_expected: int | None = None
     decode_dp_rank: int = 0
