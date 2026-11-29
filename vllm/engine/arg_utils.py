@@ -470,6 +470,27 @@ _IR_OP_PRIORITY_DEPRECATION_MESSAGE = (
 )
 
 
+def resolve_log_stats_interval(value: float) -> float:
+    """Resolve a `--log-stats-interval` value, including the deprecated env.
+
+    Applies `VLLM_LOG_STATS_INTERVAL` when the value is still the flag
+    default, then falls back to the default for non-positive values
+    (including NaN), matching the env var's resolution and the Rust
+    frontend.
+    """
+    if (
+        get_from_deprecated_env_if_set(
+            "VLLM_LOG_STATS_INTERVAL",
+            removal_version="v0.36.0",
+            field_name="--log-stats-interval",
+        )
+        is not None
+        and value == 10.0
+    ):
+        value = envs.VLLM_LOG_STATS_INTERVAL
+    return value if value > 0.0 else 10.0
+
+
 @dataclass
 class EngineArgs:
     """Arguments for vLLM engine."""
@@ -953,22 +974,7 @@ class EngineArgs:
             self.quantization, self.quantization_config
         )
 
-        # The env var is deprecated; it still sets the interval when the flag
-        # is left at its default.
-        if (
-            get_from_deprecated_env_if_set(
-                "VLLM_LOG_STATS_INTERVAL",
-                removal_version="v0.36.0",
-                field_name="--log-stats-interval",
-            )
-            is not None
-            and self.log_stats_interval == 10.0
-        ):
-            self.log_stats_interval = envs.VLLM_LOG_STATS_INTERVAL
-        # Like the env var and the Rust frontend: a non-positive interval
-        # (including NaN) falls back to the default.
-        if not self.log_stats_interval > 0.0:
-            self.log_stats_interval = 10.0
+        self.log_stats_interval = resolve_log_stats_interval(self.log_stats_interval)
 
         # Setup plugins
         from vllm.plugins import load_general_plugins
