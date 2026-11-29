@@ -23,9 +23,11 @@ NEMOTRON_MODELS = frozenset(
     {
         "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
         "nvidia/NVIDIA-Nemotron-3-Nano-4B-FP8",
+        "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+        "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8",
     }
 )
-# NVIDIA publishes this parser alongside the BF16 checkpoint. FP8 uses it too.
+# NVIDIA publishes the same parser for the 4B and 30B BF16/FP8 models.
 PARSER_URL = (
     "https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16/"
     "resolve/main/nano_v3_reasoning_parser.py"
