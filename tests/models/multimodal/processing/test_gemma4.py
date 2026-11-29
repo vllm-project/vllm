@@ -348,6 +348,23 @@ def test_dummy_reaches_budget_within_size_hints(
     assert "exceeds model's maximum" not in caplog_vllm.text
 
 
+@pytest.mark.parametrize(
+    ("modality", "expected_embeds"), [("image", 280), ("video", 2240)]
+)
+def test_unresized_dummy_without_hints(modality: str, expected_embeds: int):
+    model_config = ModelConfig(
+        GEMMA4_MODEL_ID,
+        mm_processor_kwargs={"do_resize": False},
+        limit_mm_per_prompt={modality: 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+
+    dummy = processor.get_dummy_mm_inputs({modality: 1})
+    num_embeds = sum(p.get_num_embeds() for p in dummy["mm_placeholders"][modality])
+
+    assert num_embeds == expected_embeds
+
+
 @pytest.mark.parametrize("modality", ["image", "video"])
 def test_unresized_dummy_rejects_hint_below_one_cell(modality: str):
     model_config = ModelConfig(
