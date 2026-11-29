@@ -147,7 +147,10 @@ async def test_serve_http_stops_ssl_refresher_when_server_exits(
         lambda **_kwargs: ssl_cert_refresher,
     )
     monkeypatch.setattr(launcher, "watchdog_loop", AsyncMock())
-    app = SimpleNamespace(routes=[], state=SimpleNamespace(engine_client=object()))
+    app = SimpleNamespace(
+        routes=[],
+        state=SimpleNamespace(engine_client=object(), keep_alive_on_engine_death=False),
+    )
 
     shutdown = None
     try:
