@@ -35,6 +35,8 @@ from transformers.tokenization_mistral_common import MistralCommonBackend
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
+from vllm.multimodal.image import normalize_image
+from vllm.multimodal.utils import encode_image_url
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tokenizers.protocol import TokenizerLike
 
@@ -118,8 +120,6 @@ def _image_pil_parts_to_urls(
     messages: list["ChatCompletionMessageParam"],
 ) -> list["ChatCompletionMessageParam"]:
     """Send `image_pil` parts as data URLs, which mistral-common accepts."""
-    from vllm.multimodal.image import normalize_image
-    from vllm.multimodal.utils import encode_image_url
 
     def convert(part: Any) -> Any:
         if (

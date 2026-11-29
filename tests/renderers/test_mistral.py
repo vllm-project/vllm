@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import io
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -9,13 +10,17 @@ from unittest.mock import Mock
 
 import pytest
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+from PIL import Image
 
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.entrypoints.generate.base.protocol import (
     JsonSchemaResponseFormat as OpenAIJsonSchemaResponseFormat,
 )
 from vllm.entrypoints.generate.base.protocol import (
     ResponseFormat as OpenAIResponseFormat,
 )
+from vllm.multimodal.image import normalize_image
+from vllm.multimodal.utils import encode_image_url
 from vllm.renderers import ChatParams
 from vllm.renderers.mistral import MistralRenderer, safe_apply_chat_template
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -207,14 +212,6 @@ def test_render_chat_image_pil_matches_image_url(
     exif_orientation: int | None, part_type: str | None
 ) -> None:
     """`LLM.chat` `image_pil` parts render like the same image as `image_url`."""
-    import io
-
-    from PIL import Image
-
-    from vllm.config import DeviceConfig, ModelConfig, VllmConfig
-    from vllm.multimodal.image import normalize_image
-    from vllm.multimodal.utils import encode_image_url
-
     model_id = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
     model_config = ModelConfig(model=model_id, max_model_len=4096)
     renderer = MistralRenderer(
