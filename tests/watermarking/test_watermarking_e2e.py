@@ -71,7 +71,6 @@ def test_llm_generated_sequence_is_watermarked(vllm_runner, enforce):
     not current_platform.is_cuda_alike(), reason="requires a CUDA-like accelerator"
 )
 def test_dflash2_drafts_are_watermarked(vllm_runner):
-    """DFlash2 candidate-head drafts must be accepted and their output detected."""
     watermark_config = {"algorithm": "dual_key_gumbel", "key": 42, "context_width": 4}
     detector = DualKeyGumbelWatermarkDetector(key=42, context_width=4)
     runner = vllm_runner(
@@ -127,6 +126,5 @@ def test_dflash2_drafts_are_watermarked(vllm_runner):
             for o in outputs
         )
 
-    # H100: 6-8 of 8 detected over 10 seed sets, 0 of 8 without watermarking.
     assert num_detected(outputs_wm) >= 5
     assert num_detected(outputs_no_wm) <= 1

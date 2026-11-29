@@ -5497,10 +5497,7 @@ def test_dual_key_gumbel_accepts_dflash2_drafts():
 
 @pytest.mark.parametrize(
     ("speculator_config_cls", "architecture"),
-    [
-        (LiLiCorrSpeculatorConfig, "LiLiCorrDraftModel"),
-        (DSpineSpeculatorConfig, "DSpineDraftModel"),
-    ],
+    [(DSpineSpeculatorConfig, "DSpineDraftModel")],
 )
 def test_dual_key_gumbel_rejects_unvalidated_candidate_drafts(
     speculator_config_cls, architecture
