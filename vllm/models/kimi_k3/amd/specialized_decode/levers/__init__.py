@@ -33,6 +33,8 @@ EAGERPREP = "VLLM_K31_BEAT_EAGERPREP"
 KDAK1 = "VLLM_K31_BEAT_KDAK1"
 # AITER's sampled top-k for the indexer's decode rows.
 SAMPLED_TOPK = "VLLM_K3_INDEXER_SAMPLED_TOPK"
+# The MXFP4 indexer's decode logits as ops/fp4_indexer_logits (AITER's scores).
+INDEXER_LOGITS = "VLLM_K3_INDEXER_LOGITS"
 # D1a also runs the MXFP4 indexer's prep.
 PROLOGUE_INDEXER = "VLLM_KIMI_SD_DSA_PROLOGUE_INDEXER"
 # A DFlash-family draft's replicated aux-hidden fc split over TP by output
@@ -62,6 +64,7 @@ LEVERS = (
     EAGERPREP,
     KDAK1,
     SAMPLED_TOPK,
+    INDEXER_LOGITS,
     PROLOGUE_INDEXER,
     DRAFTFC,
     LOGITSAG,

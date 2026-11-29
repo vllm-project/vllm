@@ -47,14 +47,17 @@ import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
 
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
+    COLS,
     HIDDEN,
     LDS_PAD,
     MAX_S,
     NA,
+    QC,
     XT,
     bf4_words,
     bf16r,
@@ -158,6 +161,21 @@ IQ0 = UK0  # wq: task i on CTA 208 + i (mod 256), first on the W_UK CTAs
 UK_KW = NOPE // WAVES  # 16 nope rows a wave
 # timeline points: start, slice, gate, mix, gemv, extra task, norm, q_b, wq, W_UK
 TL_POINTS = 10
+# DsaPreBuild.opt bits:
+#   1  AttnRes: every round's slice loads (blocks, prefix, delta) issued at once,
+#      not a round's after the previous round's stores
+#   4  W_UK: q_nope k-major in LDS, four tokens a load
+#   8  the q_b and W_UK CTAs' wq weights (and W_UK's) issued with their
+#      previous stage's weights, not after that stage; q_b's wq on q_b's
+#      LDS q_c rows
+#   16 W_UK: a lane's two columns as one packed FMA
+# (all bit-equal to 0; 1 x 128K, 1 GPU, 8 weight sets: 8 rows 30.7 -> 29.7 us,
+# 12 rows 35.3 -> 33.2, 16 rows 37.7 -> 34.1)
+OPT_SLICE = 1
+OPT_UKV = 4
+OPT_IQ = 8
+OPT_UKP = 16
+DSA_PRE_OPT = OPT_SLICE | OPT_UKV | OPT_IQ | OPT_UKP
 
 assert X_TASKS > 0 and XA0 + X_TASKS <= NA and QB0 >= MAX_S and UK0 + UK_TASKS == BLOCKS
 assert IQ_TASKS == BLOCKS and NOPE % WAVES == 0 and QL % (4 * 384) == 0
@@ -184,6 +202,7 @@ class DsaPreBuild:
     # quantize and head weights times ``iw_scale``) in this launch
     idx: bool = False
     iw_scale: float = 1.0
+    opt: int = DSA_PRE_OPT
 
 
 ABI = KernelAbi(
@@ -266,6 +285,105 @@ def scratch_bytes(key: DsaPreBuild) -> int:
 def max_build() -> DsaPreBuild:
     """The largest layout a served build takes (``MonoRunner``'s scratch)."""
     return DsaPreBuild(tokens=16, nblocks=8, delta=True, dump=True, idx=True)
+
+
+# ---------------------------------------------------------------- AttnRes
+# (OPT_SLICE) ``kda.stage_slice`` on words loaded up front: the same
+# arithmetic and order.
+def _raw4(ptr, i):
+    """bf16 elements i .. i + 4 as two raw words (``kda.ld_bf4``'s load)."""
+    return fx.Vector(bo.buffer_load(rsrc(ptr), i // 2, vec_width=2, dtype=T.i32))
+
+
+def _f4(w):
+    return [bf_lo(w[0]), bf_hi(w[0]), bf_lo(w[1]), bf_hi(w[1])]
+
+
+def slice_loads(c, task):
+    """Slice ``task``'s block, prefix and delta words of every round, then the
+    round-invariant ares_nw / ares_qk words (THREADS % QC == 0)."""
+    s, ns, nb, tid = c["S"], c["NS"], c["NB"], c["tid"]
+    a = c["args"]
+    c0 = task * COLS
+    n = s * ns * QC
+    blk, pre, dl = [], [], []
+    for i in range(-(-n // THREADS)):
+        e = fx.min(tid + THREADS * i, n - 1)
+        row = e // QC
+        t = row // ns
+        src = row % ns
+        col = c0 + (e % QC) * 4
+        blk.append(
+            _raw4(
+                a["blocks"], t * a["blk_sm"] + fx.min(src, nb - 1) * a["blk_sr"] + col
+            )
+        )
+        pre.append(_raw4(a["prefix"], t * HIDDEN + col))
+        if const_expr(c["delta"]):
+            dl.append(_raw4(a["delta"], t * HIDDEN + col))
+    col0 = c0 + (fx.min(tid, n - 1) % QC) * 4
+    return {
+        "blk": blk,
+        "pre": pre,
+        "dl": dl,
+        "w": _raw4(a["ares_nw"], col0),
+        "q": _raw4(a["ares_qk"], col0),
+    }
+
+
+@traced
+def stage_slice_pre(c, task, ld):
+    """``kda.stage_slice`` (no block write) on the words ``ld``
+    (``slice_loads``)."""
+    s, ns, nb, tid, lane = c["S"], c["NS"], c["NB"], c["tid"], c["lane"]
+    a = c["args"]
+    c0 = task * COLS
+    n = s * ns * QC
+    w = _f4(ld["w"])
+    q = _f4(ld["q"])
+    for i in range_constexpr((n + THREADS - 1) // THREADS):
+        e = fx.min(tid + THREADS * i, n - 1)
+        live = (tid + THREADS * i) < n
+        row = e // QC
+        t = row // ns
+        src = row % ns
+        col = c0 + (e % QC) * 4
+        is_pre = src == nb
+        blk = _f4(ld["blk"][i])
+        pre = _f4(ld["pre"][i])
+        if const_expr(c["delta"]):
+            dl = _f4(ld["dl"][i])
+            pre = [bf16r(pre[j] + dl[j]) for j in range(4)]
+            if live & is_pre:
+                bo.buffer_store(
+                    bf4_words(pre), rsrc(a["prefix"]), (t * HIDDEN + col) // 2
+                )
+        v = [
+            live.select(is_pre.select(pre[j], blk[j]), fx.Float32(0.0))
+            for j in range(4)
+        ]
+        if const_expr(c["vals_all"]):
+            if live:
+                for j in range_constexpr(4):
+                    fx.ptr_store(v[j], c["vals"] + (row * COLS + (e % QC) * 4 + j))
+        else:
+            if live & is_pre:
+                for j in range_constexpr(4):
+                    fx.ptr_store(v[j], c["vals"] + (t * COLS + (e % QC) * 4 + j))
+        sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
+        dt = (
+            v[0] * (w[0] * q[0])
+            + v[1] * (w[1] * q[1])
+            + v[2] * (w[2] * q[2])
+            + v[3] * (w[3] * q[3])
+        )
+        sq = butterfly(sq, (16, 8, 4, 2, 1))
+        dt = butterfly(dt, (16, 8, 4, 2, 1))
+        if live & (lane % 32 == 0):
+            at = ((task * s + t) * ns + src) * 2
+            c["put"](c["part"], at, sq)
+            c["put"](c["part"], at + 1, dt)
+    gpu.barrier()
 
 
 # ---------------------------------------------------------------- gemv CTAs
@@ -561,14 +679,17 @@ def stage_qb(c, task, ops):
 
 
 @traced
-def stage_iq(c, task, ops):
+def stage_iq(c, task, ops, lds_qc=False):
     """The indexer's wq rows 16 task .. against the normed q_c -> ``iq_out``
-    (bf16)."""
+    (bf16). ``lds_qc``: the rows are in LDS already (``stage_qb``'s, one
+    token tile)."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     a = c["args"]
-    wait_qc(c)
+    if const_expr(not lds_qc):
+        wait_qc(c)
     for t0, n in gemv.token_tiles(s):
-        gemv.dev_rows_to_lds(tid, c["qc"], QL, n, c["xl"], QCROW, t0=t0)
+        if const_expr(not lds_qc):
+            gemv.dev_rows_to_lds(tid, c["qc"], QL, n, c["xl"], QCROW, t0=t0)
         acc = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, n, ops)
         fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
         gpu.barrier()
@@ -612,18 +733,12 @@ def iq_fp4(c, task, t, v0, v1, live):
 
 
 # ---------------------------------------------------------------- W_UK (bf16)
-@traced
-def stage_uk(c, task):
-    """Head h = task / 4, latent columns 128 (task % 4) ..: q_nope [S, 128]
-    (QN) -> LDS f32; wave w sums nope rows 16 w .. of W_UK_T (bf16, latent
-    contiguous) a lane two columns; the waves' partials summed in order ->
-    ``q_out`` bf16."""
-    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+def uk_loads(c, task):
+    """This lane's W_UK_T words of task ``task`` (they need no hand-off)."""
+    lane, wave = c["lane"], c["wave"]
     a = c["args"]
     h = task // UK_Q
     n0 = (task % UK_Q) * 128
-    ql, pl = c["ukq"], c["ukp"]
-    # this lane's W_UK_T words first (they need no hand-off)
     wbase = h * a["uk_sh"] + n0 + 2 * lane
     ws = []
     for i in range_constexpr(UK_KW):
@@ -638,6 +753,30 @@ def stage_uk(c, task):
                 )
             )
         )
+    return ws
+
+
+def uk_tpad(s):
+    """(OPT_UKV) LDS q_nope's token stride: S up to a multiple of 4."""
+    return (s + 3) // 4 * 4
+
+
+@traced
+def stage_uk(c, task, ws=None):
+    """Head h = task / 4, latent columns 128 (task % 4) ..: q_nope [S, 128]
+    (QN) -> LDS f32; wave w sums nope rows 16 w .. of W_UK_T (bf16, latent
+    contiguous) a lane two columns; the waves' partials summed in order ->
+    ``q_out`` bf16. ``ws``: ``uk_loads``' words, issued earlier. OPT_UKV:
+    q_nope k-major in LDS (four tokens a load)."""
+    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    a = c["args"]
+    h = task // UK_Q
+    n0 = (task % UK_Q) * 128
+    ql, pl = c["ukq"], c["ukp"]
+    ukv = c["opt"] & OPT_UKV
+    sp = uk_tpad(s)
+    if const_expr(ws is None):
+        ws = uk_loads(c, task)
     n_items = s * NOPE // 2
     rounds = (n_items + THREADS - 1) // THREADS
     idx = [fx.min(tid + THREADS * r, n_items - 1) for r in range(rounds)]
@@ -649,23 +788,54 @@ def stage_uk(c, task):
     )
     for r in range_constexpr(rounds):
         e = idx[r]
+        if const_expr(ukv):
+            k2 = 2 * (e % (NOPE // 2))
+            at0 = ql + (k2 * sp + e // (NOPE // 2))
+            at1 = at0 + sp
+        else:
+            at0 = ql + 2 * e
+            at1 = at0 + 1
         if tid + THREADS * r < n_items:
-            fx.ptr_store(bf_lo(got[r][0]), ql + 2 * e)
-            fx.ptr_store(bf_hi(got[r][0]), ql + 2 * e + 1)
+            fx.ptr_store(bf_lo(got[r][0]), at0)
+            fx.ptr_store(bf_hi(got[r][0]), at1)
     gpu.barrier()
+    ukp = c["opt"] & OPT_UKP
     acc = [[fx.Float32(0.0), fx.Float32(0.0)] for _ in range(s)]
+    acc2 = []
+    if const_expr(ukp):
+        acc2 = [fx.Vector.filled(2, 0.0, fx.Float32) for _ in range(s)]
     for i in range_constexpr(UK_KW):
         k = wave * UK_KW + i
         w0, w1 = bf_lo(ws[i]), bf_hi(ws[i])
+        if const_expr(ukp):
+            w2 = fx.Vector.from_elements([w0, w1], fx.Float32)
+        if const_expr(ukv):
+            qs = []
+            for t4 in range_constexpr(sp // 4):
+                v4 = fx.Vector(
+                    fx.ptr_load(
+                        ql + (k * sp + 4 * t4),
+                        result_type=fx.Vector.make_type(4, fx.Float32),
+                    )
+                )
+                qs += [v4[j] for j in range(4)]
         for t in range_constexpr(s):
-            qv = fx.ptr_load(ql + (t * NOPE + k))
-            acc[t][0] = acc[t][0] + qv * w0
-            acc[t][1] = acc[t][1] + qv * w1
+            if const_expr(ukv):
+                qv = qs[t]
+            else:
+                qv = fx.ptr_load(ql + (t * NOPE + k))
+            if const_expr(ukp):
+                q2 = fx.Vector.from_elements([qv, qv], fx.Float32)
+                acc2[t] = fx.Vector(fmath.fma(q2, w2, acc2[t]))
+            else:
+                acc[t][0] = acc[t][0] + qv * w0
+                acc[t][1] = acc[t][1] + qv * w1
     for t in range_constexpr(s):
-        fx.ptr_store(
-            fx.Vector.from_elements([acc[t][0], acc[t][1]], fx.Float32),
-            pl + ((wave * s + t) * 128 + 2 * lane),
-        )
+        if const_expr(ukp):
+            pv = acc2[t]
+        else:
+            pv = fx.Vector.from_elements([acc[t][0], acc[t][1]], fx.Float32)
+        fx.ptr_store(pv, pl + ((wave * s + t) * 128 + 2 * lane))
     gpu.barrier()
     n_out = s * 64
     for r in range_constexpr((n_out + THREADS - 1) // THREADS):
@@ -710,7 +880,9 @@ def build(key: DsaPreBuild):
 
     @fx.struct
     class UkLds:
-        q: fx.Array[fx.Float32, s * NOPE, 16]
+        q: fx.Array[
+            fx.Float32, (uk_tpad(s) if key.opt & OPT_UKV else s) * NOPE, 16
+        ]
         p: fx.Array[fx.Float32, WAVES * s * 128, 16]
 
     @fx.union
@@ -728,7 +900,7 @@ def build(key: DsaPreBuild):
     name = (
         f"k3_mono_dsa_pre_s{s}_nb{key.nblocks}_d{int(key.delta)}"
         f"_t{int(key.timeline)}{'_dump' if key.dump else ''}"
-        f"{'_idx' if key.idx else ''}"
+        f"{'_idx' if key.idx else ''}{f'_o{key.opt}' if key.opt else ''}"
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -803,6 +975,7 @@ def build(key: DsaPreBuild):
             "dump": key.dump,
             "idx": key.idx,
             "iw_scale": key.iw_scale,
+            "opt": key.opt,
             "vals_all": vals_all(s, ns),
             "put": mb.put,
             "put_bf": mb.put_bf,
@@ -864,7 +1037,10 @@ def build(key: DsaPreBuild):
         stamp_begin(on, tls, tid, TL_POINTS)
         iq_task = first_task(bid, IQ0)  # one a CTA
         if bid < NA:
-            stage_slice(c, bid)
+            if const_expr(key.opt & OPT_SLICE):
+                stage_slice_pre(c, bid, slice_loads(c, bid))
+            else:
+                stage_slice(c, bid)
             stamp(on, tls, tid, 1)
             stage_gates(c, bid)
             stamp(on, tls, tid, 2)
@@ -876,15 +1052,37 @@ def build(key: DsaPreBuild):
                 for t in range(first_task(bid, 0), s, BLOCKS):
                     stage_norm(c, t)
                 stamp(on, tls, tid, 6)
+            if const_expr(key.opt & OPT_IQ):
+                stage_iq(c, iq_task, iq_loads(c, iq_task))
+                stamp(on, tls, tid, 8)
         if bid >= NA:
             gemv_tasks(c, bid - NA)
-            if (bid >= QB0) & (bid < UK0):
-                stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
-                stamp(on, tls, tid, 7)
-        stage_iq(c, iq_task, iq_loads(c, iq_task))
-        stamp(on, tls, tid, 8)
-        if bid >= UK0:
-            stage_uk(c, bid - UK0)
+            if const_expr(key.opt & OPT_IQ):
+                if (bid >= QB0) & (bid < UK0):
+                    qbo = qb_loads(c, bid - QB0)
+                    iqo = iq_loads(c, iq_task)
+                    stage_qb(c, bid - QB0, qbo)
+                    stamp(on, tls, tid, 7)
+                    stage_iq(c, iq_task, iqo, lds_qc=True)
+                    stamp(on, tls, tid, 8)
+                if bid < QB0:
+                    stage_iq(c, iq_task, iq_loads(c, iq_task))
+                    stamp(on, tls, tid, 8)
+                if bid >= UK0:
+                    iqo = iq_loads(c, iq_task)
+                    ws = uk_loads(c, bid - UK0)
+                    stage_iq(c, iq_task, iqo)
+                    stamp(on, tls, tid, 8)
+                    stage_uk(c, bid - UK0, ws)
+            else:
+                if (bid >= QB0) & (bid < UK0):
+                    stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
+                    stamp(on, tls, tid, 7)
+        if const_expr(not key.opt & OPT_IQ):
+            stage_iq(c, iq_task, iq_loads(c, iq_task))
+            stamp(on, tls, tid, 8)
+            if bid >= UK0:
+                stage_uk(c, bid - UK0)
         stamp(on, tls, tid, 9)
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 

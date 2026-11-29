@@ -7,11 +7,16 @@
 # Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
 # ruff: noqa: E501
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from vllm.third_party.flash_linear_attention.ops.op import exp, log
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, next_power_of_2
+
+if TYPE_CHECKING:
+    from vllm.models.kimi_k3.amd.ops.kda_replayssm import KDAReplaySSMRing
 
 
 @triton.heuristics(
@@ -127,6 +132,7 @@ def _fused_kda_gate_beta(
         "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
         "HAS_DT_BIAS": lambda args: args["dt_bias"] is not None,
         "USE_LOWER_BOUND": lambda args: args["lower_bound"] is not None,
+        "WRITE_RING": lambda args: args["ring_kd"] is not None,
     }
 )
 @triton.jit(do_not_specialize=["N", "T"])
@@ -143,6 +149,9 @@ def fused_recurrent_kda_fwd_kernel(
     cu_seqlens,
     state_indices,
     num_accepted_tokens,
+    ring_kd,
+    ring_v,
+    ring_beta,
     lower_bound,
     scale: tl.constexpr,
     N: tl.int64,
@@ -158,6 +167,7 @@ def fused_recurrent_kda_fwd_kernel(
     stride_out_token: tl.constexpr,
     stride_state_token: tl.constexpr,
     stride_indices_seq: tl.constexpr,
+    RING_LEN: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     USE_GATE_IN_KERNEL: tl.constexpr,
@@ -166,8 +176,12 @@ def fused_recurrent_kda_fwd_kernel(
     USE_LOWER_BOUND: tl.constexpr,
     IS_SINGLE_SEQUENCE: tl.constexpr,
     SEQUENCE_LENGTH: tl.constexpr,
+    WRITE_RING: tl.constexpr,
     num_stages: tl.constexpr,
 ):
+    # WRITE_RING (ReplaySSM verify, kda_replayssm.py): the state is read only;
+    # position i_t of row i_n records the normalized k, exp(gate), the raw v and
+    # the sigmoid beta it used in the ring instead of storing its state.
     pid = tl.program_id(0)
     i_v = pid % tl.cdiv(V, BV)
     i_nh = pid // tl.cdiv(V, BV)
@@ -235,6 +249,13 @@ def fused_recurrent_kda_fwd_kernel(
         b_v = tl.load(p_v, mask=m_v, other=0.0, eviction_policy="evict_first").to(
             tl.float32
         )
+        ring_pos = (i_n * H + i_h) * RING_LEN + i_t
+        if WRITE_RING:
+            tl.store(
+                ring_v + ring_pos * V + o_v,
+                b_v.to(ring_v.dtype.element_ty),
+                mask=m_v,
+            )
         if USE_QK_L2NORM_IN_KERNEL:
             b_q *= tl.rsqrt(tl.sum(b_q * b_q) + 1e-6)
             b_k *= tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
@@ -259,7 +280,8 @@ def fused_recurrent_kda_fwd_kernel(
                 )
                 b_gate = -b_a * b_softplus
 
-        b_state *= exp(b_gate[None, :])
+        b_decay = exp(b_gate)
+        b_state *= b_decay[None, :]
         b_v -= tl.sum(b_state * b_k[None, :], axis=1)
         b_beta = tl.load(p_beta, eviction_policy="evict_last").to(tl.float32)
         if APPLY_BETA_SIGMOID:
@@ -274,22 +296,29 @@ def fused_recurrent_kda_fwd_kernel(
             eviction_policy="evict_first",
         )
 
-        final_state_index = tl.load(state_indices + i_n * stride_indices_seq + i_t).to(
-            tl.int64
-        )
-        if final_state_index > 0:
-            p_final_state = (
-                state
-                + final_state_index * stride_state_token
-                + i_h * V * K
-                + o_v[:, None] * K
-                + o_k[None, :]
-            )
-            tl.store(
-                p_final_state,
-                b_state.to(p_final_state.dtype.element_ty),
-                mask=m_state,
-            )
+        if WRITE_RING:
+            if i_v == 0:
+                p_kd = ring_kd + ring_pos * 2 * K + o_k
+                tl.store(p_kd, b_k, mask=m_k)
+                tl.store(p_kd + K, b_decay, mask=m_k)
+                tl.store(ring_beta + ring_pos, b_beta)
+        else:
+            final_state_index = tl.load(
+                state_indices + i_n * stride_indices_seq + i_t
+            ).to(tl.int64)
+            if final_state_index > 0:
+                p_final_state = (
+                    state
+                    + final_state_index * stride_state_token
+                    + i_h * V * K
+                    + o_v[:, None] * K
+                    + o_k[None, :]
+                )
+                tl.store(
+                    p_final_state,
+                    b_state.to(p_final_state.dtype.element_ty),
+                    mask=m_state,
+                )
 
         p_q += stride_qkv_token
         p_k += stride_qkv_token
@@ -373,8 +402,12 @@ def fused_recurrent_kda_fwd(
     use_gate_in_kernel: bool = False,
     use_beta_sigmoid_in_kernel: bool = False,
     out: torch.Tensor | None = None,
+    ring: "KDAReplaySSMRing | None" = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch recurrent KDA with dense inner dimensions and row strides."""
+    """Launch recurrent KDA with dense inner dimensions and row strides.
+
+    With `ring` (ReplaySSM verify) the state is left unchanged and request i's
+    positions are recorded in row i of the ring."""
     B, T, H, K = q.shape
     V = v.shape[-1]
     assert B == 1 and k.shape == q.shape
@@ -410,6 +443,14 @@ def fused_recurrent_kda_fwd(
     if use_gate_in_kernel:
         assert A_log is not None and A_log.is_contiguous()
         assert dt_bias is None or dt_bias.is_contiguous()
+    if ring is not None:
+        # Speculative rows read their state at the first index; the ring holds
+        # their positions (the builder caps query lengths at its length).
+        assert num_accepted_tokens is not None
+        assert ring.rows >= N
+        assert ring.kd.shape[1:] == (H, ring.length, 2 * K)
+        assert ring.v.shape[1:] == (H, ring.length, V)
+        assert all(t.is_contiguous() for t in (ring.kd, ring.v, ring.beta))
 
     if scale is None:
         scale = K**-0.5
@@ -444,6 +485,9 @@ def fused_recurrent_kda_fwd(
         cu_seqlens=cu_seqlens,
         state_indices=ssm_state_indices,
         num_accepted_tokens=num_accepted_tokens,
+        ring_kd=ring.kd if ring is not None else None,
+        ring_v=ring.v if ring is not None else None,
+        ring_beta=ring.beta if ring is not None else None,
         lower_bound=lower_bound,
         scale=scale,
         N=N,
@@ -459,6 +503,7 @@ def fused_recurrent_kda_fwd(
         stride_out_token=out.stride(1),
         stride_state_token=initial_state.stride(0),
         stride_indices_seq=ssm_state_indices.stride(0),
+        RING_LEN=ring.length if ring is not None else 1,
         IS_SPEC_DECODING=num_accepted_tokens is not None,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         USE_GATE_IN_KERNEL=use_gate_in_kernel,
@@ -487,6 +532,7 @@ def fused_recurrent_kda(
     uniform_sequence_length: int | None = None,
     out: torch.Tensor | None = None,
     fuse_gate: bool | None = None,
+    ring: "KDAReplaySSMRing | None" = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run recurrent KDA from raw gate and beta inputs.
 
@@ -528,6 +574,7 @@ def fused_recurrent_kda(
         use_gate_in_kernel=fuse_gate,
         use_beta_sigmoid_in_kernel=fuse_gate,
         out=out,
+        ring=ring,
     )
 
 

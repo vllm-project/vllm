@@ -42,6 +42,9 @@ def layer_unsupported_reason(layer) -> str | None:
         return "needs the safe-gate lower bound"
     if not layer.use_full_rank_gate:
         return "needs the full-rank gate"
+    if getattr(layer, "use_kda_replayssm", False):
+        # one state slot a request; the ring's verify / commit is the stock path's
+        return "KDA ReplaySSM ring"
     return None
 
 

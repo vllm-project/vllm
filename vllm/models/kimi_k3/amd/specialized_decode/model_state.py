@@ -51,7 +51,7 @@ class KimiK3ModelState(MambaHybridModelState):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         decode = self.language_model.specialized_decode
         if decode is not None:
-            decode.prepare_kv()
+            decode.prepare_kv(kv_cache_config)
 
     def note_draft_attn_layers(self, draft: set[str]) -> None:
         """From a DFlash-family drafter's ``set_attn`` (``levers.dspark``): the

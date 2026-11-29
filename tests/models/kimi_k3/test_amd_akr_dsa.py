@@ -427,3 +427,44 @@ def test_fused_score_topk_across_ragged_batches(monkeypatch):
         torch.testing.assert_close(
             _selected_scores(o1, c1), _selected_scores(o0, c0), rtol=0, atol=0
         )
+
+
+@pytest.mark.parametrize("requests", [6, 7, 8])
+def test_wide_verify_step_is_one_decode_tile(monkeypatch, requests):
+    """DCP1 at a 1M context: a wide spec-verify step (6 / 7 / 8 requests of 8 rows)
+    scores and selects as one indexer tile, the same top-k sets as 32-row tiles."""
+    from vllm.config import VllmConfig
+    from vllm.forward_context import set_forward_context
+    from vllm.models.kimi_k3.amd import dsa
+    from vllm.models.kimi_k3.amd.ops.fp4_indexer import decode_tile_size, store_keys
+
+    monkeypatch.setenv("VLLM_KIMI_AKR_SCORE_TOPK", "0")
+    torch.manual_seed(0)
+    max_model_len, scale = 1 << 20, HEADS**-0.5 * 128**-0.5
+    width = max_model_len + 16 * 64  # a 1280-token attention block's table
+    keys = [int(c) for c in torch.randint(20000, 60000, (requests,))]
+    meta, used, tokens = _ragged_metadata([8] * requests, keys, 0, width)
+    assert tokens <= decode_tile_size(max_model_len, width, TOPK, HEADS)
+    knorm = _knorm()
+    _, cache = _cache(used)
+    store_keys(
+        knorm(torch.randn((used * 64, 128), device="cuda").bfloat16()),
+        cache,
+        torch.arange(used * 64, device="cuda"),
+    )
+    q = torch.randn((tokens, HEADS, 128), device="cuda", dtype=torch.bfloat16)
+    k = knorm(torch.randn((tokens, 128), device="cuda", dtype=torch.bfloat16))
+    w = torch.rand((tokens, HEADS), device="cuda", dtype=torch.bfloat16)
+    outs = []
+    for tile in (None, 32):
+        if tile is not None:
+            monkeypatch.setattr(dsa, "decode_tile_size", lambda *a: tile)
+        out = torch.full((tokens, TOPK), 9, device="cuda", dtype=torch.int32)
+        with set_forward_context({"indexer": meta}, VllmConfig()):
+            torch.ops.vllm.kimi_fp4_indexer(
+                q, k, w, cache, out, "indexer", max_model_len, weight_scale=scale
+            )
+        torch.accelerator.synchronize()
+        outs.append(out.sort(dim=1).values)
+    assert bool((outs[0] >= 0).all())
+    assert torch.equal(outs[0], outs[1])
