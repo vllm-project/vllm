@@ -86,6 +86,8 @@ def test_auto_ep_matches_explicit_backend(tmp_path, monkeypatch) -> None:
         moe_latent_size=256,
         moe_intermediate_size=512,
         moe_shared_expert_intermediate_size=512,
+        gdp_num_heads=8,
+        gdp_num_groups=8,
         gdp_head_dim=64,
         gdp_key_head_dim=128,
         max_position_embeddings=512,
