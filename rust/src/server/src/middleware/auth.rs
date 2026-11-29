@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -29,7 +29,7 @@ pub async fn authenticate_api_key(
     req: Request,
     next: Next,
 ) -> Response {
-    if req.method() == Method::OPTIONS || !requires_auth(req.uri().path()) {
+    if req.method() == Method::OPTIONS || !requires_auth(&req) {
         return next.run(req).await;
     }
 
@@ -44,8 +44,11 @@ pub async fn authenticate_api_key(
         .into_response()
 }
 
-fn requires_auth(path: &str) -> bool {
-    GUARDED_PATHS.contains(&path) || GUARDED_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+fn requires_auth(req: &Request) -> bool {
+    req.extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| GUARDED_PATHS.contains(&path.as_str()))
+        || GUARDED_PREFIXES.iter().any(|prefix| req.uri().path().starts_with(prefix))
 }
 
 fn verify_token(authorization: Option<&HeaderValue>, api_key_hashes: &[ApiKeyHash]) -> bool {

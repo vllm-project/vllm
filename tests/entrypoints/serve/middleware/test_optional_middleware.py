@@ -51,10 +51,27 @@ async def test_no_api_token(server: RemoteOpenAIServer):
 
 
 @pytest.mark.parametrize(
-    "server", [["--enable-cache-reset", "--api-key", "test"]], indirect=True
+    "server,enabled",
+    [
+        (["--api-key", "test"], False),
+        (["--enable-cache-reset", "--api-key", "test"], True),
+    ],
+    indirect=["server"],
 )
-def test_cache_reset_without_developer_mode(server: RemoteOpenAIServer, monkeypatch):
+def test_cache_reset_without_developer_mode(
+    server: RemoteOpenAIServer, enabled, monkeypatch
+):
     headers = {"Authorization": "Bearer test"}
+    if not enabled:
+        for path in ("reset_prefix_cache", "reset_mm_cache", "reset_encoder_cache"):
+            for authorization in ({}, {"Authorization": "Bearer wrong"}, headers):
+                response = requests.post(server.url_for(path), headers=authorization)
+                assert response.status_code == HTTPStatus.NOT_FOUND
+        assert (
+            requests.get(server.url_for("v1/models"), headers=headers).status_code
+            == 200
+        )
+        return
     for path in ("reset_prefix_cache", "reset_mm_cache", "reset_encoder_cache"):
         assert (
             requests.post(server.url_for(path)).status_code == HTTPStatus.UNAUTHORIZED
@@ -63,6 +80,13 @@ def test_cache_reset_without_developer_mode(server: RemoteOpenAIServer, monkeypa
         assert response.status_code == HTTPStatus.OK
         if path == "reset_prefix_cache":
             assert isinstance(response.json()["success"], bool)
+    response = requests.post(
+        server.url_for("reset_prefix_cache"),
+        params={"reset_running_requests": "true", "reset_external": "true"},
+        headers=headers,
+    )
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {"success": True}
     assert (
         requests.post(server.url_for("collective_rpc"), headers=headers).status_code
         == 404

@@ -6,6 +6,7 @@ from argparse import Namespace
 
 from fastapi import FastAPI
 from starlette.middleware.cors import CORSMiddleware
+from starlette.routing import Route
 
 from vllm import envs
 from vllm.logger import init_logger
@@ -31,9 +32,14 @@ def init_entrypoints_middleware(
 
     # Ensure --api-key option from CLI takes precedence over VLLM_API_KEY
     if tokens := [key for key in (args.api_key or [envs.VLLM_API_KEY]) if key]:
-        from .authenticate import AuthenticationMiddleware
+        from .authenticate import GUARDED_PATHS, AuthenticationMiddleware
 
-        app.add_middleware(AuthenticationMiddleware, tokens=tokens)
+        guarded_paths = GUARDED_PATHS.intersection(
+            route.path for route in app.routes if isinstance(route, Route)
+        )
+        app.add_middleware(
+            AuthenticationMiddleware, tokens=tokens, guarded_paths=guarded_paths
+        )
 
     if args.enable_request_id_headers:
         from .x_request_id import XRequestIdMiddleware

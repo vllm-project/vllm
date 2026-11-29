@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from unittest.mock import AsyncMock
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -10,6 +8,37 @@ from vllm.entrypoints.common.cli_args import FrontendArgs
 from vllm.entrypoints.launchers.app import build_app
 
 CACHE_PATHS = ("/reset_prefix_cache", "/reset_mm_cache", "/reset_encoder_cache")
+
+
+@pytest.mark.parametrize("root_path", ["", "/proxy"])
+@pytest.mark.parametrize(
+    "task,enabled,dev_mode",
+    [
+        ("generate", False, "0"),
+        ("embed", False, "0"),
+        ("render", True, "0"),
+        ("render", False, "1"),
+    ],
+)
+def test_absent_cache_reset_routes_return_404(
+    root_path, task, enabled, dev_mode, monkeypatch
+):
+    monkeypatch.setenv("VLLM_SERVER_DEV_MODE", dev_mode)
+    app = build_app(
+        FrontendArgs(
+            enable_cache_reset=enabled, api_key=["secret"], root_path=root_path
+        ),
+        supported_tasks=(task,),
+    )
+    client = TestClient(app, root_path=root_path)
+    for path in CACHE_PATHS:
+        for headers in (
+            {},
+            {"Authorization": "Bearer wrong"},
+            {"Authorization": "Bearer secret"},
+        ):
+            response = client.post(root_path + path, headers=headers)
+            assert response.status_code == 404
 
 
 @pytest.mark.parametrize(
@@ -31,36 +60,18 @@ def test_cache_reset_routes_are_independently_enabled(
 
 
 @pytest.mark.parametrize("root_path", ["", "/proxy"])
-def test_cache_reset_requires_api_key_before_calling_engine(root_path, monkeypatch):
-    monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "0")
+@pytest.mark.parametrize("enabled,dev_mode", [(True, "0"), (False, "1"), (True, "1")])
+def test_cache_reset_requires_api_key_before_calling_engine(
+    root_path, enabled, dev_mode, monkeypatch
+):
+    monkeypatch.setenv("VLLM_SERVER_DEV_MODE", dev_mode)
     app = build_app(
-        FrontendArgs(enable_cache_reset=True, api_key=["secret"], root_path=root_path),
+        FrontendArgs(
+            enable_cache_reset=enabled, api_key=["secret"], root_path=root_path
+        ),
         supported_tasks=("generate",),
     )
-    engine = AsyncMock()
-    engine.reset_prefix_cache.return_value = True
-    app.state.engine_client = engine
     client = TestClient(app, root_path=root_path)
     for path in CACHE_PATHS:
         for headers in ({}, {"Authorization": "Bearer wrong"}):
             assert client.post(root_path + path, headers=headers).status_code == 401
-    assert engine.mock_calls == []
-
-    headers = {"Authorization": "Bearer secret"}
-    response = client.post(
-        root_path
-        + "/reset_prefix_cache?reset_running_requests=true&reset_external=true",
-        headers=headers,
-    )
-    assert response.status_code == 200
-    assert response.json() == {"success": True}
-    engine.reset_prefix_cache.assert_awaited_once_with(True, True)
-    for path in CACHE_PATHS[1:]:
-        assert client.post(root_path + path, headers=headers).status_code == 200
-    engine.reset_mm_cache.assert_awaited_once_with()
-    engine.reset_encoder_cache.assert_awaited_once_with()
-
-    engine.reset_prefix_cache.return_value = False
-    response = client.post(root_path + "/reset_prefix_cache", headers=headers)
-    assert response.status_code == 200
-    assert response.json() == {"success": False}

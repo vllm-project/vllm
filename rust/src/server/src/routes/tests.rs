@@ -12086,6 +12086,55 @@ async fn reset_prefix_cache_route_sends_expected_utility_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn absent_cache_reset_routes_return_404_with_api_keys() {
+    for (has_engine, enabled, dev_mode) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (chat, engine_task) = test_chat_with_engine_handle().await;
+        let mut state = AppState::new(vec!["test-model".to_string()], chat)
+            .with_api_keys(vec!["secret".to_string()])
+            .with_api_server_options(ApiServerOptions {
+                enable_cache_reset: enabled,
+                server_dev_mode: dev_mode,
+                ..ApiServerOptions::default()
+            });
+        if has_engine {
+            state = state.with_engine_core_client();
+        }
+        let app = with_root_path(build_router(Arc::new(state)), "/proxy".to_string());
+        for prefix in ["", "/proxy"] {
+            for path in [
+                "/reset_prefix_cache",
+                "/reset_mm_cache",
+                "/reset_encoder_cache",
+            ] {
+                for authorization in [None, Some("Bearer wrong"), Some("Bearer secret")] {
+                    let mut request =
+                        Request::builder().method("POST").uri(format!("{prefix}{path}"));
+                    if let Some(value) = authorization {
+                        request = request.header("authorization", value);
+                    }
+                    let response = app
+                        .clone()
+                        .call(request.body(Body::empty()).expect("request"))
+                        .await
+                        .expect("call app");
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::NOT_FOUND,
+                        "engine={has_engine} enabled={enabled} dev={dev_mode} path={prefix}{path} auth={authorization:?}"
+                    );
+                }
+            }
+        }
+        engine_task.abort_and_join().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn cache_reset_can_be_enabled_without_development_routes_and_requires_auth() {
     let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
         default_ready_response(),
