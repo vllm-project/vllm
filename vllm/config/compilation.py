@@ -283,11 +283,25 @@ class PassConfig:
     """Enable fused MLA KV cache update with RoPE."""
     fuse_gemm_swiglu_quack: bool = False
     """Fuse an unquantized gate_up GEMM with SiLU-and-mul into QuACK's gated
-    GEMM (SM100/SM103, quack-kernels installed). Off by default."""
+    GEMM (SM100/SM103, quack-kernels installed). Off by default. For block-FP8
+    models running DeepGEMM with UE8M0 scales it also moves the MLP to QuACK's
+    MXFP8 kernels, see `quack_fp8_mlp_min_tokens`."""
     quack_swiglu_min_tokens: int = 16
     """Smallest token count for which `fuse_gemm_swiglu_quack` applies. The
     batch dimension is split into separate compile ranges at this value, so
     smaller batches compile exactly as without the fusion."""
+    quack_fp8_mlp_min_tokens: int = 128
+    """Smallest token count for the block-FP8 variant of
+    `fuse_gemm_swiglu_quack`: the MLP (quant, gate_up, SiLU-and-mul, quant,
+    down_proj) runs as MXFP8 quantization, one QuACK gated GEMM with
+    MXFP8-quantized output and one QuACK MXFP8 GEMM. Needs DeepGEMM with UE8M0
+    scales (then the weight scales expand to MXFP8 exactly and the FP8 weight
+    bytes are shared; quack-kernels releases without
+    `interleave_gated_scale` add one interleaved copy of gate_up). Results at
+    or above this count differ from the DeepGEMM path within FP8 quantization
+    error (activations use 1x32 instead of 1x128 scales); smaller batches run
+    the original kernels, bit-identically. Dispatched inside the op, so it
+    adds no compile range."""
 
     # ROCm/AITER specific fusions
     fuse_act_padding: bool = None  # type: ignore[assignment]

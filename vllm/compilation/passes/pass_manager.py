@@ -214,6 +214,15 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                     from .fusion.quack_swiglu_fusion import QuackSwigluFusionPass
 
                     self.passes += [QuackSwigluFusionPass(config)]
+                    from vllm.model_executor.layers.quack_fp8_mlp import (
+                        quack_fp8_mlp_available,
+                    )
+                    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+
+                    if quack_fp8_mlp_available() and is_deep_gemm_e8m0_used():
+                        from .fusion.quack_fp8_mlp_fusion import QuackFp8MlpFusionPass
+
+                        self.passes += [QuackFp8MlpFusionPass(config)]
                 else:
                     logger.warning_once(
                         "fuse_gemm_swiglu_quack needs SM100/SM103 and "
