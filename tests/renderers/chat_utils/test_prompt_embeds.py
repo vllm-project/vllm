@@ -160,6 +160,45 @@ def test_prompt_embeds_decode_budget_includes_combined_buffer(monkeypatch):
         _build_mixed_prompt_embeds(token_ids, [tensor, tensor], positions)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_chat_prompt_embeds_decode_budget_is_request_scoped(
+    monkeypatch, is_async
+):
+    tensor = torch.randn(64, _MOCK_HIDDEN_SIZE, dtype=_MOCK_DTYPE)
+    payload = _encode_tensor(tensor)
+    archive_bytes = len(base64.b64decode(payload))
+    tensor_bytes = tensor.numel() * tensor.element_size()
+    monkeypatch.setattr(
+        "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
+        archive_bytes + 2 * tensor_bytes - 1,
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "prompt_embeds", "data": payload},
+                {"type": "prompt_embeds", "data": payload},
+            ],
+        }
+    ]
+
+    with pytest.raises(VLLMValidationError, match="request limit"):
+        await _maybe_await(
+            parse_chat_messages_async if is_async else parse_chat_messages,
+            messages,
+            _make_mock_model_config(),
+            content_format="openai",
+        )
+
+    await _maybe_await(
+        parse_chat_messages_async if is_async else parse_chat_messages,
+        messages[:],
+        _make_mock_model_config(),
+        content_format="openai",
+    )
+
+
 def test_ensure_placeholder_token_is_single_token_and_idempotent(tokenizer):
     """Ensure the placeholder token is a single token and that multiple calls to
     "ensure" are idempotent, across all tokenizer families."""

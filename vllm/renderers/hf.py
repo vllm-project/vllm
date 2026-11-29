@@ -85,8 +85,7 @@ if TYPE_CHECKING:
         ConversationMessage,
     )
 
-    from .inputs import DictPrompt
-    from .inputs import SingletonTokPrompt
+    from .inputs import DictPrompt, SingletonTokPrompt
     from .params import ChatParams, TokenizeParams
 
 logger = init_logger(__name__)
