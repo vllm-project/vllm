@@ -52,8 +52,9 @@ def _make_tools(properties):
         [],
         "x",
         [1, 2],
+        None,
     ],
-    ids=["empty-list", "string", "list-of-int"],
+    ids=["empty-list", "string", "list-of-int", "null"],
 )
 def test_nondict_properties_preserve_string_argument(properties):
     tools = _make_tools(properties)
