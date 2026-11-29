@@ -1257,7 +1257,7 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
     assert restart_outputs == baseline_outputs
 
 
-def _parallel(*, tp=1, pp=1, dp=1, dp_local=1, dp_rank=0, nnodes=1, node_rank=0):
+def _parallel_config(*, tp=1, pp=1, dp=1, dp_local=1, dp_rank=0, nnodes=1, node_rank=0):
     from vllm.config import ParallelConfig
 
     return ParallelConfig(
@@ -1289,7 +1289,7 @@ def _parallel(*, tp=1, pp=1, dp=1, dp_local=1, dp_rank=0, nnodes=1, node_rank=0)
 def test_daemon_places_tp_and_dp_ranks_on_local_gpus(placement, expected):
     from vllm.model_executor.model_loader.weight_cache.daemon import plan_local_ranks
 
-    assert plan_local_ranks(_parallel(**placement)) == expected
+    assert plan_local_ranks(_parallel_config(**placement)) == expected
 
 
 @pytest.mark.parametrize(
@@ -1304,7 +1304,7 @@ def test_daemon_rejects_unmappable_parallelism(placement, message):
     from vllm.model_executor.model_loader.weight_cache.daemon import plan_local_ranks
 
     with pytest.raises(ValueError, match=message):
-        plan_local_ranks(_parallel(**placement))
+        plan_local_ranks(_parallel_config(**placement))
 
 
 def test_daemon_keys_dense_dp_ranks_like_the_engine():
@@ -1347,7 +1347,7 @@ def test_daemon_sets_its_rank_like_engine_workers(tmp_path):
     LlamaConfig(
         architectures=["LlamaForCausalLM"], num_hidden_layers=4
     ).save_pretrained(tmp_path)
-    parallel = _parallel(pp=4, dp=2, nnodes=4, node_rank=3)
+    parallel = _parallel_config(pp=4, dp=2, nnodes=4, node_rank=3)
     config = VllmConfig(
         model_config=ModelConfig(model=str(tmp_path)), parallel_config=parallel
     )
