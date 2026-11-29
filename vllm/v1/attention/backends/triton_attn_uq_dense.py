@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Dense-page Triton draft attention for UltraQuant + DFlash/DSpark (experiment).
+"""Dense-page Triton draft attention for UltraQuant + DFlash/DSpark.
 
 ``TRITON_ATTN_UQ_COMPAT`` caps the draft page at 256 tokens. Against the UQ
 hybrid manager block (3136 tokens, 1088 B/token/layer) a 256-token bf16 draft
@@ -11,8 +11,7 @@ the shared block pool, and the scheduler LCM is 12544.
 This backend picks the largest draft block that divides the manager block and
 whose page still fits in the UQ page: 784 for a bf16 draft, 1568 for an fp8
 draft (~94% util, scheduler LCM = manager block). Triton accepts any multiple
-of 16 as a kernel block, and keeps acceptance where the AITER dense variant
-(``ROCM_AITER_FA_UQ_DENSE``) does not.
+of 16 as a kernel block.
 
 Selected only via speculative config ``attention_backend:
 TRITON_ATTN_UQ_DENSE``.

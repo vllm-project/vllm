@@ -72,23 +72,6 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
         "vllm.v1.attention.backends.rocm_aiter_fa_dspark."
         "AiterFlashAttentionDSparkBackend"
     )
-    # DFlash draft beside an UltraQuant target. Opt-in through
-    # speculative_config.attention_backend only.
-    # AITER draft FA that also accepts UltraQuant's LBNHC layout.
-    ROCM_AITER_FA_UQ_COMPAT = (
-        "vllm.v1.attention.backends.rocm_aiter_fa_uq_compat."
-        "AiterFlashAttentionUQCompatBackend"
-    )
-    # Dense (lcm-padded 784) draft pages for a higher UltraQuant pool utilization.
-    ROCM_AITER_FA_UQ_DENSE = (
-        "vllm.v1.attention.backends.rocm_aiter_fa_uq_dense."
-        "AiterFlashAttentionUQDenseBackend"
-    )
-    # DFlash SWA window page table, so the draft does not read null blocks.
-    ROCM_AITER_FA_DFLASH_SWA = (
-        "vllm.v1.attention.backends.rocm_aiter_fa_dflash_swa."
-        "AiterFlashAttentionDFlashSwaBackend"
-    )
     # Triton draft with a capped page so an UltraQuant target keeps its dense
     # 64-token split.
     TRITON_ATTN_UQ_COMPAT = (
