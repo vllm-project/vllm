@@ -586,6 +586,38 @@ steps:
     - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py
     - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py
     - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
+
+- label: ":nvidia: (B200) Qwen4 Mega MoE DEP2/DEP4"
+  key: qwen4-mega-moe-dep4-b200
+  timeout_in_minutes: 60
+  device: b200-k8s
+  num_devices: 4
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/nvidia/moe/
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - tests/models/qwen4_exp/nvidia/
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py
+    # EP2 and EP4 cases; the EP8 ones skip on 4 GPUs
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py
+
+- label: ":nvidia: (B200) Qwen4 Mega MoE DEP8"
+  key: qwen4-mega-moe-dep8-b200
+  timeout_in_minutes: 45
+  device: b200-k8s
+  num_devices: 8
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/nvidia/moe/
+  - tests/models/qwen4_exp/nvidia/
+  working_dir: "/vllm-workspace/"
+  commands:
+    - >-
+      pytest -v -s
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_width_sweep[8]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_float64_two_sided[8]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[8]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[8]"
   mirror:
     amd:
       label: ":amd: (MI355) Qwen4 Exp HC Kernels"
