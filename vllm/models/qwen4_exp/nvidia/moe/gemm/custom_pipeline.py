@@ -130,23 +130,22 @@ class PipelineCpAsyncUmma(PipelineAsync):
     ):
         """Creates and initializes a new PipelineCpAsyncUmma instance.
 
-        :param num_stages: Number of buffer stages for this pipeline
-        :type num_stages: int
-        :param producer_group: CooperativeGroup for the producer agent
-        :type producer_group: CooperativeGroup
-        :param consumer_group: CooperativeGroup for the consumer agent
-        :type consumer_group: CooperativeGroup
-        :param barrier_storage: Pointer to the shared memory address for this pipeline's
-            mbarriers
-        :type barrier_storage: cute.Pointer, optional
-        :param cta_layout_vmnk: Layout of the cluster shape
-        :type cta_layout_vmnk: cute.Layout, optional
-        :param defer_sync: Whether to defer the sync
-        :type defer_sync: bool, optional
-        :raises ValueError: If barrier_storage is not a cute.Pointer instance
-        :return: A new PipelineCpAsyncUmma instance configured with the provided
-            parameters
-        :rtype: PipelineCpAsyncUmma
+        Args:
+            num_stages (int): Number of buffer stages for this pipeline
+            producer_group (CooperativeGroup): CooperativeGroup for the producer agent
+            consumer_group (CooperativeGroup): CooperativeGroup for the consumer agent
+            barrier_storage (cute.Pointer, optional): Pointer to the shared memory
+                address for this pipeline's mbarriers
+            cta_layout_vmnk (cute.Layout, optional): Layout of the cluster shape
+            defer_sync (bool, optional): Whether to defer the sync
+
+        Returns:
+            PipelineCpAsyncUmma: A new PipelineCpAsyncUmma instance configured with the
+                provided parameters
+
+        Raises:
+            ValueError: If barrier_storage is not a cute.Pointer instance
+
         """
         if not isinstance(barrier_storage, cute.Pointer):
             raise ValueError(

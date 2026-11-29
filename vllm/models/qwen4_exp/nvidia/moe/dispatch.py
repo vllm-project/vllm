@@ -4,12 +4,14 @@
 
 `DispatchSort` quantizes every local token to NVFP4 once and bulk-copies it to
 each rank that owns at least one of its top-k experts, into the receiver's
-`[src_rank][token]` slab; routing rows go to every rank. After all sources
-have signalled, each rank sorts its local (token, expert) pairs into 128-row
-expert tiles for the grouped GEMMs. With the streaming dispatch it exchanges
-only the routing and `DispatchPush`, run by FC1's first CTAs, sends the rows.
-The Lamport dispatch stores the rows into the receivers' armed landing rows
-and does not wait: TcGemm polls them.
+`[src_rank][token]` slab, together with the token's routing weights; its
+expert ids go to every rank. After all sources have signalled, each rank sorts
+its local (token, expert) pairs into 128-row expert tiles for the grouped
+GEMMs (TcGemm with its own tables skips the sort) and, for FC2's direct
+writes, counts each row's local pairs. With the streaming dispatch it
+exchanges only the routing and `DispatchPush`, run by FC1's first CTAs, sends
+the rows. The Lamport dispatch stores the rows into the receivers' armed
+landing rows and does not wait: TcGemm polls them.
 """
 
 import copy

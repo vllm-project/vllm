@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Device helpers shared by the Qwen4 MoE megakernel's kernels: cross-rank
-signals and waits, and indexing of routing slots and source slabs."""
+signals and waits, indexing of routing slots and source slabs, warp scans."""
 
 import cutlass
 import cutlass.cute as cute

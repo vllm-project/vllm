@@ -101,7 +101,8 @@ class SymmLayout:
     """Byte offsets inside one rank's symmetric buffer.
 
     Slabs indexed `[src_rank][token]` are written by the source rank:
-    `x`/`sf` hold the NVFP4 token, `ids`/`w` its routing. `comb` is
+    `x`/`sf` hold the NVFP4 token and `w` its routing weights (on the ranks
+    of its experts), `ids` its experts (on every rank). `comb` is
     indexed `[expert_rank][token]` and receives the expert rank's partial
     sum of this rank's token. The counters `disp_cnt` and `comb_cnt` take
     one signal per source and call: they are monotonic and compared to

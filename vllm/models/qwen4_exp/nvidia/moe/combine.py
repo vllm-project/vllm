@@ -4,7 +4,11 @@
 
 `Combine` pushes the expert rank's pre-summed row of every received token back
 to the token's home rank, then each rank sums at most one partial row per EP
-rank for each token in fp32.
+rank for each token in fp32. Variants claim rows dynamically, overlap pushes
+and reductions per token chunk (chunked), skip the rows FC2 already wrote home
+(direct writes), or, for small batches, store the rows into the home rank's
+armed landing rows without completion signals (Lamport); after the Lamport
+dispatch the Lamport combine also re-arms that dispatch's landing rows.
 """
 
 import cuda.bindings.driver as cuda

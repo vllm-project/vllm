@@ -357,36 +357,33 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         - Define shared storage for kernel
         - Launch the kernel synchronously
 
-        :param a: Input tensor A
-        :type a: cute.Tensor
-        :param b: Input tensor B
-        :type b: cute.Tensor
-        :param out: Finalized output tensor (shape [seq_len, n])
-        :type out: cute.Tensor
-        :param sfa: Scale factor tensor A
-        :type sfa: cute.Tensor
-        :param sfb: Scale factor tensor B
-        :type sfb: cute.Tensor
-        :param tile_idx_to_expert_idx: Mapping from tile index to expert ID, shape
-            (permuted_m/cta_tile_m,) where
-        cta_tile_m is the CTA tile M size
-        :type tile_idx_to_expert_idx: cute.Tensor
-        :param num_non_exiting_tiles: Number of valid tiles (valid_m/cta_tile_m), shape
-            (1,)
-        :type num_non_exiting_tiles: cute.Tensor
-        :param alpha: Alpha tensor for each group
-        :type alpha: cute.Tensor
-        :param max_active_clusters: Maximum number of active clusters
-        :type max_active_clusters: cutlass.Constexpr
-        :param stream: CUDA stream for asynchronous execution
-        :type stream: cuda.CUstream
-        :param permuted_idx_to_expanded_idx: Mapping from permuted index to expanded
-            index, shape (permuted_m,)
-        :type permuted_idx_to_expanded_idx: cute.Tensor
-        :param token_final_scales: Token-wise scaling factors, shape (m, topK)
-        :type token_final_scales: cute.Tensor
-        :raises TypeError: If input data types are incompatible with the MMA
-            instruction.
+        Args:
+            a (cute.Tensor): Input tensor A
+            b (cute.Tensor): Input tensor B
+            out (cute.Tensor): Finalized output tensor (shape [seq_len, n])
+            sfa (cute.Tensor): Scale factor tensor A
+            sfb (cute.Tensor): Scale factor tensor B
+            tile_idx_to_expert_idx (cute.Tensor): Mapping from tile index to expert
+                ID, shape (permuted_m/cta_tile_m,) where cta_tile_m is the CTA tile
+                M size
+            tile_idx_to_mn_limit (cute.Tensor): Per tile, the end of its valid
+                rows in the permuted order, shape (permuted_m/cta_tile_m,)
+            num_non_exiting_tiles (cute.Tensor): Number of valid tiles
+                (valid_m/cta_tile_m), shape (1,)
+            alpha (cute.Tensor): Alpha tensor for each group
+            max_active_clusters (cutlass.Constexpr): Maximum number of active clusters
+            stream (cuda.CUstream): CUDA stream for asynchronous execution
+            permuted_idx_to_expanded_idx (cute.Tensor): Mapping from permuted index to
+                expanded index, shape (permuted_m,)
+            token_final_scales (cute.Tensor): Token-wise scaling factors, shape (m,
+                topK)
+            direct_args (tuple): The direct writes' `rlocal` address, 8
+                destination bases and rows per source, then the addresses of B
+                and its scales for the L2 prefetch
+
+        Raises:
+            TypeError: If input data types are incompatible with the MMA instruction.
+
         """
         # Setup static attributes before smem/grid/tma computation
         self.a_dtype: type[cutlass.Numeric] = a.element_type
@@ -633,18 +630,18 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         partition smem memory (source) and
         tensor memory (destination).
 
-        :param sSF: The scale factor tensor in smem
-        :type sSF: cute.Tensor
-        :param tSF: The scale factor tensor in tmem
-        :type tSF: cute.Tensor
+        Args:
+            sSF (cute.Tensor): The scale factor tensor in smem
+            tSF (cute.Tensor): The scale factor tensor in tmem
 
-        :return: A tuple containing (tiled_copy_s2t, tCsSF_compact_s2t,
-            tCtSF_compact_s2t) where:
-            - tiled_copy_s2t: The tiled copy operation for smem to tmem load for scale
-                factor tensor(s2t)
-            - tCsSF_compact_s2t: The partitioned scale factor tensor in smem
-            - tSF_compact_s2t: The partitioned scale factor tensor in tmem
-        :rtype: Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]
+        Returns:
+            Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]: A tuple containing
+                (tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t) where:
+                - tiled_copy_s2t: The tiled copy operation for smem to tmem load for
+                  scale factor tensor(s2t)
+                - tCsSF_compact_s2t: The partitioned scale factor tensor in smem
+                - tSF_compact_s2t: The partitioned scale factor tensor in tmem
+
         """
         # (MMA, MMA_MN, MMA_K, STAGE)
         tCsSF_compact = cute.filter_zeros(sSF)
@@ -1012,9 +1009,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         #
         # qwen4_mega_moe: the scheduler warp L2-prefetches the B rows (and
         # block scales) of its first tile before the grid dependency wait.
-        # That early read of num_non_exiting_tiles and the tile lists needs
-        # them complete at launch: the preceding kernel may only trigger its
-        # dependents after its own grid dependency wait.
+        # That early read of num_non_exiting_tiles and the tile lists
+        # (DispatchSort's) needs them complete at launch: FC1 triggers its
+        # dependents only after its own grid dependency wait.
         #
         if warp_idx == self.sched_warp_id:
             pf_sched = utils.StaticPersistentTileScheduler.create(
@@ -1826,20 +1823,20 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         (source) and register array
         (destination).
 
-        :param tidx: The thread index in epilogue warp groups
-        :type tidx: cutlass.Int32
-        :param tAcc: The accumulator tensor to be copied and partitioned
-        :type tAcc: cute.Tensor
-        :param gC_mnl: The global tensor C
-        :type gC_mnl: cute.Tensor
-        :param epi_tile: The epilogue tiler
-        :type epi_tile: cute.Tile
+        Args:
+            tidx (cutlass.Int32): The thread index in epilogue warp groups
+            tAcc (cute.Tensor): The accumulator tensor to be copied and partitioned
+            gC_mnl (cute.Tensor): The global tensor C
+            epi_tile (cute.Tile): The epilogue tiler
 
-        :return: A tuple containing (tiled_copy_t2r, tTR_tAcc, tTR_rAcc) where:
-            - tiled_copy_t2r: The tiled copy operation for tmem to register copy(t2r)
-            - tTR_tAcc: The partitioned accumulator tensor
-            - tTR_rAcc: The accumulated tensor in register used to hold t2r results
-        :rtype: Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]
+        Returns:
+            Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]: A tuple containing
+                (tiled_copy_t2r, tTR_tAcc, tTR_rAcc) where:
+                - tiled_copy_t2r: The tiled copy operation for tmem to register
+                  copy(t2r)
+                - tTR_tAcc: The partitioned accumulator tensor
+                - tTR_rAcc: The accumulated tensor in register used to hold t2r results
+
         """
         # Make tiledCopy for tensor memory load
         copy_atom_t2r = sm100_utils.get_tmem_load_op(
@@ -1915,30 +1912,25 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
     ) -> tuple[int, int, int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
-        :param tiled_mma: The tiled MMA object defining the core computation.
-        :type tiled_mma: cute.TiledMma
-        :param mma_tiler_mnk: The shape (M, N, K) of the MMA tiler.
-        :type mma_tiler_mnk: tuple[int, int, int]
-        :param a_dtype: Data type of operand A.
-        :type a_dtype: type[cutlass.Numeric]
-        :param b_dtype: Data type of operand B.
-        :type b_dtype: type[cutlass.Numeric]
-        :param out_dtype: Data type of operand C (output).
-        :type out_dtype: type[cutlass.Numeric]
-        :param cta_tile: The CTA tile shape.
-        :type cta_tile: cute.Tile
-        :param sf_dtype: Data type of scale factor.
-        :type sf_dtype: type[cutlass.Numeric]
-        :param sf_vec_size: Vector size of scale factor.
-        :type sf_vec_size: int
-        :param num_smem_capacity: Total available shared memory capacity in bytes.
-        :type num_smem_capacity: int
-        :param occupancy: Target number of CTAs per SM (occupancy).
-        :type occupancy: int
+        Args:
+            tiled_mma (cute.TiledMma): The tiled MMA object defining the core
+                computation.
+            mma_tiler_mnk (tuple[int, int, int]): The shape (M, N, K) of the MMA tiler.
+            a_dtype (type[cutlass.Numeric]): Data type of operand A.
+            b_dtype (type[cutlass.Numeric]): Data type of operand B.
+            out_dtype (type[cutlass.Numeric]): Data type of operand C (output).
+            cta_tile (cute.Tile): The CTA tile shape.
+            sf_dtype (type[cutlass.Numeric]): Data type of scale factor.
+            sf_vec_size (int): Vector size of scale factor.
+            final_scale_dtype (type[cutlass.Numeric]): Data type of the router
+                scales.
+            num_smem_capacity (int): Total available shared memory capacity in bytes.
+            occupancy (int): Target number of CTAs per SM (occupancy).
 
-        :return: A tuple containing the computed number of stages for:
-                 (ACC stages, A/B operand stages, C stages)
-        :rtype: tuple[int, int, int]
+        Returns:
+            tuple[int, int, int]: A tuple containing the computed number of stages for:
+                (ACC stages, A/B operand stages, C stages)
+
         """
         # Default ACC stages
         # One ACC stage: the N-tile 256 accumulator buffers overlap
@@ -2026,19 +2018,20 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
     ) -> tuple[utils.PersistentTileSchedulerParams, tuple[int, int, int]]:
         """Use persistent tile scheduler to compute the grid size based on GEMM shape.
 
-        :param gemm_shape: The GEMM computation shape (M, N, L)
-        :type gemm_shape: tuple[int, int, int]
-        :param cta_tile_shape_mnk: The shape (M, N, K) of the CTA tile.
-        :type cta_tile_shape_mnk: tuple[int, int, int]
-        :param cluster_shape_mn: Shape of each cluster in M, N dimensions.
-        :type cluster_shape_mn: tuple[int, int]
-        :param max_active_clusters: Maximum number of active clusters.
-        :type max_active_clusters: cutlass.Constexpr
+        Args:
+            gemm_shape (tuple[int, int, int]): The GEMM computation shape (M, N, L)
+            cta_tile_shape_mnk (tuple[int, int, int]): The shape (M, N, K) of the CTA
+                tile.
+            cluster_shape_mn (tuple[int, int]): Shape of each cluster in M, N
+                dimensions.
+            max_active_clusters (cutlass.Constexpr): Maximum number of active clusters.
 
-        :return: A tuple containing:
-            - tile_sched_params: Parameters for the persistent tile scheduler.
-            - grid: Grid shape for kernel launch.
-        :rtype: Tuple[utils.PersistentTileSchedulerParams, tuple[int, int, int]]
+        Returns:
+            Tuple[utils.PersistentTileSchedulerParams, tuple[int, int, int]]: A tuple
+                containing:
+                - tile_sched_params: Parameters for the persistent tile scheduler.
+                - grid: Grid shape for kernel launch.
+
         """
         (m, n, l) = gemm_shape  # noqa: E741
 

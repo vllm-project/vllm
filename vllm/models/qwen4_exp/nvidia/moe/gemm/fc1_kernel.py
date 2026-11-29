@@ -786,18 +786,18 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         """Make tiledCopy for smem to tmem load for scale factor tensor, then use it to
         partition smem memory (source) and tensor memory (destination).
 
-        :param sSF: The scale factor tensor in smem
-        :type sSF: cute.Tensor
-        :param tSF: The scale factor tensor in tmem
-        :type tSF: cute.Tensor
+        Args:
+            sSF (cute.Tensor): The scale factor tensor in smem
+            tSF (cute.Tensor): The scale factor tensor in tmem
 
-        :return: A tuple containing (tiled_copy_s2t, tCsSF_compact_s2t,
-            tCtSF_compact_s2t) where:
-            - tiled_copy_s2t: The tiled copy operation for smem to tmem load for scale
-                factor tensor(s2t)
-            - tCsSF_compact_s2t: The partitioned scale factor tensor in smem
-            - tSF_compact_s2t: The partitioned scale factor tensor in tmem
-        :rtype: Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]
+        Returns:
+            Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]: A tuple containing
+                (tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t) where:
+                - tiled_copy_s2t: The tiled copy operation for smem to tmem load for
+                  scale factor tensor(s2t)
+                - tCsSF_compact_s2t: The partitioned scale factor tensor in smem
+                - tSF_compact_s2t: The partitioned scale factor tensor in tmem
+
         """
         # (MMA, MMA_MN, MMA_K, STAGE)
         tCsSF_compact = cute.filter_zeros(sSF)
@@ -2445,6 +2445,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             #
             c_pipeline.producer_tail()
 
+        # qwen4_mega_moe: FC2 reads DispatchSort's tile tables before its own
+        # grid dependency wait, so trigger it only after this kernel's wait.
         cute.arch.griddepcontrol_launch_dependents()
 
     def epilog_tmem_copy_and_partition(
@@ -2457,22 +2459,21 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         """Make tiledCopy for tensor memory load, then use it to partition tensor memory
         (source) and register array (destination).
 
-        :param tidx: The thread index in epilogue warp groups
-        :type tidx: cutlass.Int32
-        :param tAcc: The accumulator tensor to be copied and partitioned
-        :type tAcc: cute.Tensor
-        :param gC_mnl: The global tensor C
-        :type gC_mnl: cute.Tensor
-        :param epi_tile: The epilogue tiler
-        :type epi_tile: cute.Tile
+        Args:
+            tidx (cutlass.Int32): The thread index in epilogue warp groups
+            tAcc (cute.Tensor): The accumulator tensor to be copied and partitioned
+            gC_mnl (cute.Tensor): The global tensor C
+            epi_tile (cute.Tile): The epilogue tiler
 
-        :return: A tuple containing (tiled_copy_t2r, tTR_tAcc, tTR_rAcc_up,
-            tTR_rAcc_gate) where:
-            - tiled_copy_t2r: The tiled copy operation for tmem to register copy(t2r)
-            - tTR_tAcc: The partitioned accumulator tensor
-            - tTR_rAcc_up: The partitioned accumulator tensor for acc up
-            - tTR_rAcc_gate: The partitioned accumulator tensor for acc gate
-        :rtype: Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor, cute.Tensor]
+        Returns:
+            Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor, cute.Tensor]: A tuple
+                containing (tiled_copy_t2r, tTR_tAcc, tTR_rAcc_up, tTR_rAcc_gate) where:
+                - tiled_copy_t2r: The tiled copy operation for tmem to register
+                  copy(t2r)
+                - tTR_tAcc: The partitioned accumulator tensor
+                - tTR_rAcc_up: The partitioned accumulator tensor for acc up
+                - tTR_rAcc_gate: The partitioned accumulator tensor for acc gate
+
         """
         # Make tiledCopy for tensor memory load
         copy_atom_t2r = sm100_utils.get_tmem_load_op(
@@ -2526,21 +2527,21 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         """Make tiledCopy for shared memory store, then use it to partition register
         array (source) and shared memory (destination).
 
-        :param tiled_copy_t2r: The tiled copy operation for tmem to register copy(t2r)
-        :type tiled_copy_t2r: cute.TiledCopy
-        :param tTR_rC: The partitioned accumulator tensor
-        :type tTR_rC: cute.Tensor
-        :param tidx: The thread index in epilogue warp groups
-        :type tidx: cutlass.Int32
-        :param sC: The shared memory tensor to be copied and partitioned
-        :type sC: cute.Tensor
-        :type sepi: cute.Tensor
+        Args:
+            tiled_copy_t2r (cute.TiledCopy): The tiled copy operation for tmem to
+                register copy(t2r)
+            tTR_rC (cute.Tensor): The partitioned accumulator tensor
+            tidx (cutlass.Int32): The thread index in epilogue warp groups
+            sC (cute.Tensor): The shared memory tensor to be copied and partitioned
 
-        :return: A tuple containing (tiled_copy_r2s, tRS_rC, tRS_sC) where:
-            - tiled_copy_r2s: The tiled copy operation for register to smem copy(r2s)
-            - tRS_rC: The partitioned tensor C (register source)
-            - tRS_sC: The partitioned tensor C (smem destination)
-        :rtype: Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]
+        Returns:
+            Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]: A tuple containing
+                (tiled_copy_r2s, tRS_rC, tRS_sC) where:
+                - tiled_copy_r2s: The tiled copy operation for register to smem
+                  copy(r2s)
+                - tRS_rC: The partitioned tensor C (register source)
+                - tRS_sC: The partitioned tensor C (smem destination)
+
         """
         copy_atom_r2s = sm100_utils.get_smem_store_op(
             self.c_layout, self.c_dtype, self.acc_dtype, tiled_copy_t2r
@@ -2564,22 +2565,20 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         """Partition shared memory (source) and global memory (destination) for
         the TMA store of C.
 
-        :param tidx: The thread index in epilogue warp groups
-        :type tidx: cutlass.Int32
-        :param atom: The TMA store atom of C
-        :type atom: cute.CopyAtom
-        :param gC_mnl: The global tensor C
-        :type gC_mnl: cute.Tensor
-        :param epi_tile: The epilogue tiler
-        :type epi_tile: cute.Tile
-        :param sC: The shared memory tensor to be copied and partitioned
-        :type sC: cute.Tensor
+        Args:
+            tidx (cutlass.Int32): The thread index in epilogue warp groups
+            atom (cute.CopyAtom): The TMA store atom of C
+            gC_mnl (cute.Tensor): The global tensor C
+            epi_tile (cute.Tile): The epilogue tiler
+            sC (cute.Tensor): The shared memory tensor to be copied and partitioned
 
-        :return: A tuple containing (tma_atom_c, bSG_sC, bSG_gC) where:
-            - tma_atom_c: The TMA copy atom
-            - bSG_sC: The partitioned shared memory tensor C
-            - bSG_gC: The partitioned global tensor C
-        :rtype: Tuple[cute.CopyAtom, cute.Tensor, cute.Tensor]
+        Returns:
+            Tuple[cute.CopyAtom, cute.Tensor, cute.Tensor]: A tuple containing
+                (tma_atom_c, bSG_sC, bSG_gC) where:
+                - tma_atom_c: The TMA copy atom
+                - bSG_sC: The partitioned shared memory tensor C
+                - bSG_gC: The partitioned global tensor C
+
         """
         # (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, loopM, loopN, loopL)
         gC_epi = cute.flat_divide(
@@ -2615,32 +2614,24 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
     ) -> tuple[int, int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
-        :param tiled_mma: The tiled MMA object defining the core computation.
-        :type tiled_mma: cute.TiledMma
-        :param mma_tiler_mnk: The shape (M, N, K) of the MMA tiler.
-        :type mma_tiler_mnk: tuple[int, int, int]
-        :param a_dtype: Data type of operand A.
-        :type a_dtype: type[cutlass.Numeric]
-        :param b_dtype: Data type of operand B.
-        :type b_dtype: type[cutlass.Numeric]
-        :param epi_tile: The epilogue tile shape.
-        :type epi_tile: cute.Tile
-        :param c_dtype: Data type of operand C (output).
-        :type c_dtype: type[cutlass.Numeric]
-        :param c_layout: Layout of operand C.
-        :type c_layout: utils.LayoutEnum
-        :param sf_dtype: Data type of scale factor.
-        :type sf_dtype: type[cutlass.Numeric]
-        :param sf_vec_size: Vector size of scale factor.
-        :type sf_vec_size: int
-        :param num_smem_capacity: Total available shared memory capacity in bytes.
-        :type num_smem_capacity: int
-        :param occupancy: Target number of CTAs per SM (occupancy).
-        :type occupancy: int
+        Args:
+            tiled_mma (cute.TiledMma): The tiled MMA object defining the core
+                computation.
+            mma_tiler_mnk (tuple[int, int, int]): The shape (M, N, K) of the MMA tiler.
+            a_dtype (type[cutlass.Numeric]): Data type of operand A.
+            b_dtype (type[cutlass.Numeric]): Data type of operand B.
+            epi_tile (cute.Tile): The epilogue tile shape.
+            c_dtype (type[cutlass.Numeric]): Data type of operand C (output).
+            c_layout (utils.LayoutEnum): Layout of operand C.
+            sf_dtype (type[cutlass.Numeric]): Data type of scale factor.
+            sf_vec_size (int): Vector size of scale factor.
+            num_smem_capacity (int): Total available shared memory capacity in bytes.
+            occupancy (int): Target number of CTAs per SM (occupancy).
 
-        :return: A tuple containing the computed number of stages for:
-                 (ACC stages, A/B operand stages, C stages, tile info stages)
-        :rtype: tuple[int, int, int, int]
+        Returns:
+            tuple[int, int, int, int]: A tuple containing the computed number of stages
+                for: (ACC stages, A/B operand stages, C stages, tile info stages)
+
         """
         # One ACC stage: the N-tile 256 accumulator buffers overlap
         num_acc_stage = 1
@@ -2725,19 +2716,20 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         """Use persistent tile scheduler to compute the grid size for the output tensor
         C.
 
-        :param c: The output tensor C
-        :type c: cute.Tensor
-        :param cta_tile_shape_mnk: The shape (M, N, K) of the CTA tile.
-        :type cta_tile_shape_mnk: tuple[int, int, int]
-        :param cluster_shape_mn: Shape of each cluster in M, N dimensions.
-        :type cluster_shape_mn: tuple[int, int]
-        :param max_active_clusters: Maximum number of active clusters.
-        :type max_active_clusters: cutlass.Constexpr
+        Args:
+            c (cute.Tensor): The output tensor C
+            cta_tile_shape_mnk (tuple[int, int, int]): The shape (M, N, K) of the CTA
+                tile.
+            cluster_shape_mn (tuple[int, int]): Shape of each cluster in M, N
+                dimensions.
+            max_active_clusters (cutlass.Constexpr): Maximum number of active clusters.
 
-        :return: A tuple containing:
-            - tile_sched_params: Parameters for the persistent tile scheduler.
-            - grid: Grid shape for kernel launch.
-        :rtype: Tuple[utils.PersistentTileSchedulerParams, tuple[int, int, int]]
+        Returns:
+            Tuple[utils.PersistentTileSchedulerParams, tuple[int, int, int]]: A tuple
+                containing:
+                - tile_sched_params: Parameters for the persistent tile scheduler.
+                - grid: Grid shape for kernel launch.
+
         """
         c_shape = cute.slice_(cta_tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
