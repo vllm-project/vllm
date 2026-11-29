@@ -984,6 +984,27 @@ class TestRenderEmbedPrompt:
         for i, result in enumerate(results):
             assert torch.allclose(result["prompt_embeds"], tensor_inputs[i])
 
+    def test_prompt_embed_decode_budget_is_request_scoped(self, monkeypatch):
+        renderer = _build_renderer(MockModelConfig())
+        tensor = torch.randn(64, 768, dtype=torch.float32)
+        payload = self._create_test_embed_bytes(tensor)
+        archive_bytes = len(pybase64.b64decode(payload))
+        tensor_bytes = tensor.numel() * tensor.element_size()
+        monkeypatch.setattr(
+            "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
+            archive_bytes + 2 * tensor_bytes - 1,
+        )
+
+        with pytest.raises(VLLMValidationError, match="request limit"):
+            renderer.render_prompts(
+                _preprocess_prompt(renderer.model_config, [payload, payload])
+            )
+
+        results = renderer.render_prompts(
+            _preprocess_prompt(renderer.model_config, payload)
+        )
+        assert len(results) == 1
+
     def test_prompt_embed_truncation(self):
         renderer = _build_renderer(MockModelConfig())
 
