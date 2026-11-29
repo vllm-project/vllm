@@ -77,9 +77,7 @@ class WorkerLoRAManager:
             vllm_config.scheduler_config.max_num_batched_tokens
         )
         self.vocab_size = vllm_config.model_config.get_vocab_size()
-        self._transformers_renames = get_transformers_renames(
-            vllm_config.model_config.hf_config
-        )
+        self._hf_config = vllm_config.model_config.hf_config
         lora_config = vllm_config.lora_config
         if lora_config is None:
             raise ValueError("LoRA config must be set for WorkerLoRAManager.")
@@ -115,6 +113,10 @@ class WorkerLoRAManager:
     @property
     def is_enabled(self) -> bool:
         return True
+
+    @cached_property
+    def _transformers_renames(self) -> WeightsMapper | None:
+        return get_transformers_renames(self._hf_config)
 
     @cached_property
     def _module_names(self) -> set[str]:
