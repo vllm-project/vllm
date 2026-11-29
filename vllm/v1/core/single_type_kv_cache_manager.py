@@ -1668,6 +1668,8 @@ class MambaManager(SingleTypeKVCacheManager):
         query_end: int,
         checkpoint_position: int,
         prefill_end: int,
+        *,
+        allow_cow_reuse: bool = False,
     ) -> bool:
         assert isinstance(self.kv_cache_spec, MambaSpec)
         checkpoint_idx = cdiv(query_end, self.block_size) - 2
@@ -1682,6 +1684,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 hash_block_size=self.block_pool.hash_block_size,
                 mamba_block_size=self.block_size,
                 checkpoint_alignment=(self.kv_cache_spec.prefill_checkpoint_alignment),
+                allow_cow_reuse=allow_cow_reuse,
             )
             and checkpoint_idx >= 0
             and (
@@ -1769,12 +1772,24 @@ class MambaManager(SingleTypeKVCacheManager):
                 self.drop_eagle_checkpoint_block,
                 num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
             )
+            # On first admission a local partial hit is redirected to a
+            # private page before the worker reads it or exports a checkpoint.
+            allow_cow_reuse = (
+                self.kv_cache_spec.prefill_checkpoint_reuses_cow
+                and request_id not in self._allocated_block_reqs
+                and total_computed_tokens == num_local_computed_tokens
+                and (prefill_end == 0 or num_tokens == prefill_end)
+                and self._has_partial_local_hit(
+                    new_computed_blocks, num_local_computed_tokens
+                )
+            )
             if not self._needs_internal_checkpoint(
                 request_id,
                 total_computed_tokens,
                 num_tokens,
                 checkpoint_position,
                 prefill_end,
+                allow_cow_reuse=allow_cow_reuse,
             ):
                 checkpoint_position = 0
             checkpoint_block = int(checkpoint_position > 0)
@@ -1920,6 +1935,12 @@ class MambaManager(SingleTypeKVCacheManager):
                             self.cached_blocks_this_step.add(cow_block.block_hash)
                     else:
                         self._apply_cow(request_id, block_idx, source_block, cow_block)
+                        checkpoint = self._checkpoints.get(request_id)
+                        if checkpoint is not None and checkpoint[1] == block_idx:
+                            # This page is now reserved for an internal export.
+                            # Skip full-block hashing at its physical column;
+                            # _cache_partial_tail_block uses the exact boundary.
+                            self.num_cached_block[request_id] = block_idx + 1
                         returned_blocks = [cow_block] + returned_blocks
                 req_blocks.extend(new_blocks)
                 self._allocated_block_reqs.add(request_id)

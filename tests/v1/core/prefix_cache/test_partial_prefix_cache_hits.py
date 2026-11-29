@@ -104,6 +104,7 @@ def make_full_mamba_manager(
     num_speculative_blocks: int = 0,
     num_prefill_checkpoint_blocks: int = 0,
     num_hash_lookahead_tokens: int = 0,
+    prefill_checkpoint_reuses_cow: bool = False,
 ):
     mamba_group = KVCacheGroupSpec(
         ["mamba"],
@@ -114,6 +115,7 @@ def make_full_mamba_manager(
             mamba_cache_mode="align",
             num_speculative_blocks=num_speculative_blocks,
             num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
+            prefill_checkpoint_reuses_cow=prefill_checkpoint_reuses_cow,
             prefill_checkpoint_alignment=(
                 16 if num_prefill_checkpoint_blocks > 0 else None
             ),
@@ -638,6 +640,59 @@ def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     mamba_blocks = manager.get_blocks(replay.request_id).blocks[1]
     assert mamba_blocks[2].block_id == checkpoint_block_id
     assert mamba_blocks[3].block_id == running_block_id
+
+
+def test_internal_checkpoint_reuses_private_copy_without_poisoning_prefix():
+    hash_size = 128
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_size,
+        full_block_size=640,
+        mamba_block_size=640,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_reuses_cow=True,
+    )
+    seed = make_request("seed", list(range(1171)), hash_size, sha256)
+    assert manager.allocate_slots(seed, seed.num_tokens) is not None
+    manager.free(seed)
+    manager.new_step_starts()
+
+    prompt = list(range(1170)) + list(range(3000, 3630))
+    hot = make_request("hot", prompt, hash_size, sha256)
+    hit_blocks, hit, _ = manager.get_computed_blocks(hot)
+    assert hit == 1152
+    source = hit_blocks.blocks[1][-1]
+    assert source.block_hash_num_tokens == 1152
+    assert manager.allocate_slots(hot, 648, hit, hit_blocks) is not None
+    checkpoint, running = manager.get_blocks(hot.request_id).blocks[1][1:3]
+    assert len({source.block_id, checkpoint.block_id, running.block_id}) == 3
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert KVCacheBlockCopy(source.block_id, checkpoint.block_id) in copies
+    manager.block_pool.free_blocks(retained)
+    assert source.block_hash_num_tokens == 1152
+    assert checkpoint.block_hash_num_tokens == 1792
+    assert manager.block_pool.get_cached_block(hot.block_hashes[9], [1]) is None
+
+    # A decode can be reserved while the prefill is still in flight. The
+    # exported page is still present but must not be promoted to a full block.
+    hot.num_computed_tokens = 1800
+    hot.num_in_flight_tokens = 648
+    hot.append_output_token_ids([42])
+    assert manager.allocate_slots(hot, 1) is not None
+    assert checkpoint.block_hash_num_tokens == 1792
+    assert manager.block_pool.get_cached_block(hot.block_hashes[9], [1]) is None
+
+    manager.free(hot)
+    manager.new_step_starts()
+    repeated = make_request("repeat", prompt, hash_size, sha256)
+    repeated_blocks, repeated_hit, _ = manager.get_computed_blocks(repeated)
+    assert repeated_hit == 1792
+    assert repeated_blocks.blocks[1][-1] is checkpoint
+    sibling_prompt = prompt[:1170] + list(range(4000, 4630))
+    sibling = make_request("sibling", sibling_prompt, hash_size, sha256)
+    sibling_blocks, sibling_hit, _ = manager.get_computed_blocks(sibling)
+    assert sibling_hit == 1152
+    assert sibling_blocks.blocks[1][-1] is source
 
 
 def test_internal_checkpoint_uses_partial_hash_lifecycle():

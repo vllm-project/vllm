@@ -27,6 +27,8 @@ def compute_mamba_prefill_checkpoints(
     drop_eagle_block: bool,
     cache_hit_alignment_tokens: int,
     num_hash_lookahead_tokens: int = 0,
+    *,
+    allow_cow_reuse: bool = False,
 ) -> tuple[list[int], list[int]]:
     """Per-row internal prefill checkpoint offsets and cache block columns.
 
@@ -57,6 +59,7 @@ def compute_mamba_prefill_checkpoints(
             hash_block_size=hash_block_size,
             mamba_block_size=mamba_block_size,
             checkpoint_alignment=checkpoint_alignment,
+            allow_cow_reuse=allow_cow_reuse,
         )
         offsets.append(position - query_start if valid else 0)
         cols.append(cdiv(seq_len, mamba_block_size) - 2 if valid else -1)
@@ -138,6 +141,9 @@ class MambaPrefillCheckpointBuilder:
             checkpoint_alignment=self.kv_cache_spec.prefill_checkpoint_alignment,
             drop_eagle_block=self.drop_eagle_block,
             cache_hit_alignment_tokens=cache_hit_alignment_tokens,
+            # Only the fresh local-hit path can schedule a chunk with the
+            # same-column geometry; the scheduler splits all other such rows.
+            allow_cow_reuse=self.kv_cache_spec.prefill_checkpoint_reuses_cow,
             num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
         )
         if not any(checkpoint_offsets):

@@ -1139,6 +1139,8 @@ class MambaSpec(KVCacheSpec):
     num_speculative_blocks: int = 0
     num_prefill_checkpoint_blocks: int = 0
     prefill_checkpoint_alignment: int | None = None
+    # The backend can export into a private CoW copy of the initial state page.
+    prefill_checkpoint_reuses_cow: bool = False
     num_heads: int = 1
     tokens_per_state: int = -1
     # False: the state is sharded across TP ranks (e.g. GDN). True: every TP
@@ -1203,6 +1205,7 @@ class MambaSpec(KVCacheSpec):
             and spec.num_speculative_blocks == self.num_speculative_blocks
             and spec.num_prefill_checkpoint_blocks == self.num_prefill_checkpoint_blocks
             and spec.prefill_checkpoint_alignment == self.prefill_checkpoint_alignment
+            and spec.prefill_checkpoint_reuses_cow == self.prefill_checkpoint_reuses_cow
             and spec.page_size_bytes == self.page_size_bytes
             and spec.state_alignment == self.state_alignment
             and spec.tp_replicated == self.tp_replicated
@@ -1237,6 +1240,8 @@ def is_mamba_prefill_checkpoint_valid(
     hash_block_size: int,
     mamba_block_size: int,
     checkpoint_alignment: int | None,
+    *,
+    allow_cow_reuse: bool = False,
 ) -> bool:
     """Whether a backend can export the checkpoint in this query."""
     if checkpoint_alignment is None:
@@ -1247,7 +1252,14 @@ def is_mamba_prefill_checkpoint_valid(
     checkpoint_col = cdiv(query_end, mamba_block_size) - 2
     return (
         query_start % hash_block_size == 0
-        and checkpoint_col > initial_state_col
+        and (
+            checkpoint_col > initial_state_col
+            or (
+                allow_cow_reuse
+                and checkpoint_col == initial_state_col
+                and query_start % mamba_block_size != 0
+            )
+        )
         and query_start + hash_block_size <= checkpoint_position
         and query_start < checkpoint_position < query_end
         and (checkpoint_position - query_start) % checkpoint_alignment == 0

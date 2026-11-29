@@ -426,6 +426,14 @@ class Scheduler(SchedulerInterface):
             or group.kv_cache_spec.num_prefill_checkpoint_blocks > 0
             for group in kv_cache_config.kv_cache_groups
         )
+        self.mamba_prefill_checkpoint_reuses_cow = (
+            self.mamba_has_prefill_checkpoint_blocks
+            and all(
+                not isinstance(group.kv_cache_spec, MambaSpec)
+                or group.kv_cache_spec.prefill_checkpoint_reuses_cow
+                for group in kv_cache_config.kv_cache_groups
+            )
+        )
         # Fine-grained hits reuse the prompt's hash-aligned Mamba checkpoint.
         # Split there only if the backend cannot save it within the final chunk.
         self.mamba_partial_cache_hit = (
@@ -586,6 +594,14 @@ class Scheduler(SchedulerInterface):
                 hash_block_size=self.hash_block_size,
                 mamba_block_size=block_size,
                 checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
+                allow_cow_reuse=(
+                    getattr(self, "mamba_prefill_checkpoint_reuses_cow", False)
+                    and request.num_computed_tokens == 0
+                    and num_new_local_computed_tokens > 0
+                    and num_external_computed_tokens == 0
+                    and self.vllm_config.kv_transfer_config is None
+                    and end == request.num_prompt_tokens == request.num_tokens
+                ),
             )
         )
         if use_internal_checkpoint:

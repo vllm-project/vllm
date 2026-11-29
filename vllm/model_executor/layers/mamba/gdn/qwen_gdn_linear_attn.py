@@ -908,6 +908,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         return replace(
             spec,
             num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_reuses_cow=getattr(
+                self, "_prefill_checkpoint_reuses_cow", False
+            ),
             prefill_checkpoint_alignment=get_mamba_prefill_checkpoint_grid(vllm_config),
         )
 
