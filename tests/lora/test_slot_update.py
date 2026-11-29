@@ -15,7 +15,6 @@ from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
-    from vllm.lora.model_manager import PreparedLoRAWeightUpdate
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 pytestmark = pytest.mark.skipif(
@@ -25,59 +24,28 @@ pytestmark = pytest.mark.skipif(
 
 class SlotUpdateExtension:
     model_runner: "GPUModelRunner"
-    _moe_b_update: "PreparedLoRAWeightUpdate"
-    _moe_b_sources: list[torch.Tensor]
-    _moe_b_originals: list[torch.Tensor]
-    _moe_layers: list[FusedMoEWithLoRA]
-    _moe_slot: int
 
     @torch.inference_mode()
-    def prepare_moe_b(self, adapter_id: int) -> list[int]:
+    def update_moe_b(self, adapter_id: int, zero: bool) -> None:
         manager = self.model_runner.lora_manager
         inner = manager._adapter_manager
         adapter = inner.get_adapter(adapter_id)
         assert adapter is not None
-        self._moe_slot = inner.lora_index_to_id.index(adapter_id)
-        self._moe_b_sources, self._moe_b_originals, self._moe_layers = [], [], []
         weights: dict[str, tuple[None, list[torch.Tensor]]] = {}
         for name, layer in inner.modules.items():
-            if not isinstance(layer, FusedMoEWithLoRA):
-                continue
-            cached = inner._get_lora_layer_weights(adapter, name)
-            assert cached is not None
-            _, b = layer.slot_weights(self._moe_slot)
-            # The producer prepares GPU sources; the API changes B only.
-            originals = [t.to(device=b[0].device) for t in cached.lora_b]
-            sources = [t.clone() for t in originals]
-            weights[name] = (None, sources)
-            self._moe_b_sources.extend(sources)
-            self._moe_b_originals.extend(originals)
-            self._moe_layers.append(layer)
+            if isinstance(layer, FusedMoEWithLoRA):
+                cached = inner._get_lora_layer_weights(adapter, name)
+                assert cached is not None
+                device = self.model_runner.device
+                weights[name] = (
+                    None,
+                    [
+                        torch.zeros_like(b, device=device) if zero else b.to(device)
+                        for b in cached.lora_b
+                    ],
+                )
         assert len(weights) == 2
-        self._moe_b_update = manager.prepare_adapter_weight_update(adapter_id, weights)
-        return self._moe_slot_addresses()
-
-    @torch.inference_mode()
-    def update_moe_b(self, adapter_id: int, zero: bool) -> list[int]:
-        for source, original in zip(
-            self._moe_b_sources, self._moe_b_originals, strict=True
-        ):
-            if zero:
-                source.zero_()
-            else:
-                source.copy_(original)
-        self.model_runner.lora_manager.update_adapter_weights(
-            adapter_id, self._moe_b_update
-        )
-        return self._moe_slot_addresses()
-
-    def _moe_slot_addresses(self) -> list[int]:
-        return [
-            tensor.data_ptr()
-            for layer in self._moe_layers
-            for side in layer.slot_weights(self._moe_slot)
-            for tensor in side
-        ]
+        manager.update_adapter_weights(adapter_id, weights)
 
 
 @pytest.fixture
@@ -189,11 +157,8 @@ def test_moe_slot_update_changes_forward_and_restores_adapter(
         base, initial = generate(), generate(request)
         assert initial != base, "The loaded adapter must affect the forward"
         assert llm.llm_engine.pin_lora(1)
-        addresses = llm.collective_rpc("prepare_moe_b", args=(1,))
-        assert addresses and addresses[0]
         for zero in (True, False, True, False):
-            current = llm.collective_rpc("update_moe_b", args=(1, zero))
-            assert current == addresses
+            llm.collective_rpc("update_moe_b", args=(1, zero))
             actual, expected = generate(request), base if zero else initial
             for (tokens, scores), (ref_tokens, ref_scores) in zip(
                 actual, expected, strict=True

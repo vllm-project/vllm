@@ -176,8 +176,8 @@ def get_random_id_to_index(
 def _assert_slot_weights_round_trip(
     layer: BaseLayerWithLoRA, slot_idx: int, lora: LoRALayerWeights
 ) -> None:
-    """`slot_weights` reads back what `set_lora` wrote, in its orientation."""
-    views_a, views_b = layer.slot_weights(slot_idx)
+    """`_slot_weights` reads back what `set_lora` wrote, in its orientation."""
+    views_a, views_b = layer._slot_weights(slot_idx)
     as_list = lambda t: t if isinstance(t, list) else [t]  # noqa: E731
     for view_a, view_b, lora_a, lora_b in zip(
         views_a, views_b, as_list(lora.lora_a), as_list(lora.lora_b), strict=True

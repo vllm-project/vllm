@@ -3,9 +3,9 @@
 
 """Batched strided copies into resident LoRA buffers."""
 
+from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import partial
 
 import torch
 
@@ -100,12 +100,14 @@ def _copy_slots(metadata, n_copies, BLOCK_SIZE: tl.constexpr, MAX_DIMS: tl.const
 @dataclass(slots=True)
 class _TensorMetadata:
     tensor: torch.Tensor
+    device: torch.device
     shape: tuple[int, ...]
     strides: tuple[int, ...]
     dtype: int
     count: int
     start: int
     end: int
+    last_write_stream: int | None = None
 
 
 def _describe_tensor(
@@ -113,7 +115,7 @@ def _describe_tensor(
 ) -> _TensorMetadata:
     if tensor.device != device:
         raise ValueError("LoRA slot copies require tensors on the same CUDA device")
-    shape = tuple(tensor.shape)
+    shape = tensor.shape
     if tensor.layout != torch.strided or not 1 <= len(shape) <= 4:
         raise ValueError(
             "LoRA slot copies require strided tensors with 1 to 4 dimensions"
@@ -124,8 +126,6 @@ def _describe_tensor(
     if tensor.is_neg():
         raise ValueError("LoRA slot copies do not support negative views")
     strides = tensor.stride()
-    if any(stride < 0 for stride in strides):
-        raise ValueError("LoRA slot copies require nonnegative strides")
     count = tensor.numel()
     if destination and count:
         # Covers contiguous, permuted, padded and stepped LoRA factor views.
@@ -138,10 +138,14 @@ def _describe_tensor(
                 raise ValueError("LoRA slot destination may have overlapping elements")
             span += (size - 1) * stride
     start = tensor.data_ptr()
-    size = 1 + sum((n - 1) * stride for n, stride in zip(shape, strides))
+    if tensor.is_contiguous():
+        size = count
+    else:
+        size = 1 + sum((n - 1) * stride for n, stride in zip(shape, strides))
     dtype, item_size = dtype_info
     return _TensorMetadata(
         tensor,
+        device,
         shape,
         strides,
         dtype,
@@ -208,7 +212,8 @@ def _disjoint_columns(first: _TensorMetadata, second: _TensorMetadata) -> bool:
 
 
 def _prepare_copy(
-    destinations: Sequence[torch.Tensor], sources: Sequence[torch.Tensor]
+    destinations: Sequence[torch.Tensor | _TensorMetadata],
+    sources: Sequence[torch.Tensor],
 ) -> tuple[torch.device | None, list[int], int, int]:
     if len(destinations) != len(sources):
         raise ValueError(
@@ -221,14 +226,20 @@ def _prepare_copy(
         raise ValueError("LoRA slot copies require tensors on one CUDA device")
     pairs = []
     for destination, source in zip(destinations, sources):
-        target = _describe_tensor(destination, device, destination=True)
+        target = (
+            destination
+            if isinstance(destination, _TensorMetadata)
+            else _describe_tensor(destination, device, destination=True)
+        )
+        if target.device != device:
+            raise ValueError("LoRA slot copies require tensors on the same CUDA device")
         origin = _describe_tensor(source, device, destination=False)
         if target.shape != origin.shape:
             raise ValueError("LoRA slot source and destination shapes must match")
         if target.count:
             pairs.append((target, origin))
     _validate_disjoint([d for d, _ in pairs], [s for _, s in pairs])
-    blocks = sum(triton.cdiv(d.count, _BLOCK_SIZE) for d, _ in pairs)
+    blocks = sum((d.count + _BLOCK_SIZE - 1) // _BLOCK_SIZE for d, _ in pairs)
     if blocks > 2**31 - 1:
         raise ValueError("LoRA slot copy exceeds the maximum GPU grid size")
     descriptors = []
@@ -243,111 +254,58 @@ def _prepare_copy(
                 origin.dtype,
                 target.dtype,
                 len(target.shape),
-                *(list(target.shape) + [1] * padding),
-                *(list(origin.strides) + [0] * padding),
-                *(list(target.strides) + [0] * padding),
+                *target.shape,
+                *((1,) * padding),
+                *origin.strides,
+                *((0,) * padding),
+                *target.strides,
+                *((0,) * padding),
             ]
         )
         for first_element in range(0, target.count, _BLOCK_SIZE):
             work.extend((index, first_element))
-    return device, descriptors + work, blocks, len(pairs)
+    descriptors.extend(work)
+    return device, descriptors, blocks, len(pairs)
 
 
 def _upload_metadata(rows: list[int], device: torch.device) -> torch.Tensor:
     if torch.cuda.is_current_stream_capturing():
-        raise ValueError("Construct LoRASlotCopyPlan before CUDA graph capture")
-    host_metadata = torch.tensor(rows, dtype=torch.int64, device="cpu", pin_memory=True)
+        raise ValueError("Update LoRA slot weights outside CUDA graph capture")
+    # Convert Python integers in bulk before copying to pinned host memory.
+    host_metadata = torch.frombuffer(array("q", rows), dtype=torch.int64).pin_memory()
     return host_metadata.to(device, non_blocking=True)
 
 
-class LoRASlotCopyPlan:
-    """Reuse one descriptor table for fixed source and destination views.
-
-    Construct outside CUDA graph capture. Tensor values may change in place;
-    their storage, shape, strides and dtype must remain fixed for the lifetime
-    of the plan. The plan retains the tensors and submits copies on the current
-    CUDA stream. Callers order producers and consumers across streams.
-
-    Destination elements must not overlap. Source/destination address spans
-    must be disjoint, except for disjoint columns of a shared two-dimensional
-    row layout. Other interleaved views and self-copies are rejected. This is
-    an inference operation and does not record autograd history. A captured
-    graph must retain its plan. Construct on the capture stream before capture,
-    or call ``copy()`` on that stream before capture to establish dependencies.
-    Construction compiles and binds the kernel without writing tensor values.
-    """
-
-    def __init__(
-        self, destinations: Sequence[torch.Tensor], sources: Sequence[torch.Tensor]
-    ) -> None:
-        self._destinations = tuple(destinations)
-        self._sources = tuple(sources)
-        device, rows, self._blocks, self._copies = _prepare_copy(
-            self._destinations, self._sources
-        )
-        if not rows:
-            return
-        assert device is not None
-        self._device = device
-        assert device.index is not None
-        self._device_index = device.index
-        with torch.accelerator.device_index(device.index):
-            stream = torch.cuda.current_stream(device)
-            self._metadata = _upload_metadata(rows, device)
-            self._ready = torch.cuda.Event()
-            self._ready.record(stream)
-            self._streams = {stream.cuda_stream}
-            for tensor in (*self._destinations, *self._sources):
-                tensor.record_stream(stream)
-            compiled = _copy_slots.warmup(
-                self._metadata,
-                n_copies=self._copies,
-                BLOCK_SIZE=_BLOCK_SIZE,
-                MAX_DIMS=_MAX_DIMS,
-                grid=(self._blocks,),
-            )
-            # Binding loads the binary but never launches it against slot data.
-            self._launcher = partial(
-                compiled[(self._blocks, 1, 1)],
-                self._metadata,
-                self._copies,
-                _BLOCK_SIZE,
-                _MAX_DIMS,
-            )
-
-    def copy(self) -> None:
-        """Copy every selected factor in one kernel, preserving all other bytes."""
-        if not self._blocks:
-            return
-        if torch.accelerator.current_device_index() == self._device_index:
-            stream_id = torch._C._cuda_getCurrentRawStream(self._device_index)
-            if stream_id in self._streams:
-                # The bound launch is also safe inside an external capture.
-                self._launcher(stream=stream_id)
-                return
-        with torch.accelerator.device_index(self._device_index):
-            stream = torch.cuda.current_stream(self._device)
-            if stream.cuda_stream not in self._streams:
-                if torch.cuda.is_current_stream_capturing():
-                    raise ValueError(
-                        "Call LoRASlotCopyPlan.copy on the capture stream "
-                        "before capture"
-                    )
-                stream.wait_event(self._ready)
-                for tensor in (self._metadata, *self._destinations, *self._sources):
-                    tensor.record_stream(stream)
-                self._streams.add(stream.cuda_stream)
-            self._launcher(stream=stream.cuda_stream)
-
-
 def copy_lora_slot_weights(
-    destinations: Sequence[torch.Tensor], sources: Sequence[torch.Tensor]
+    destinations: Sequence[torch.Tensor | _TensorMetadata],
+    sources: Sequence[torch.Tensor],
 ) -> None:
     """Copy same-shaped GPU tensor pairs with one strided Triton launch.
 
     Supports one to four dimensions and float16, bfloat16 and float32, including
     mixed dtypes. Only selected destination views are written; padding is never
     cleared. CPU tensors and overlapping reads/writes are rejected before any
-    writes. For stable views, retain ``LoRASlotCopyPlan`` to reuse descriptors.
+    writes. Call outside CUDA graph capture.
     """
-    LoRASlotCopyPlan(destinations, sources).copy()
+    device, rows, blocks, copies = _prepare_copy(destinations, sources)
+    if not blocks:
+        return
+    assert device is not None and device.index is not None
+    with torch.accelerator.device_index(device.index):
+        stream = torch.cuda.current_stream(device)
+        metadata = _upload_metadata(rows, device)
+        stream_id = stream.cuda_stream
+        for destination in destinations:
+            if isinstance(destination, _TensorMetadata):
+                # The allocator remembers a recorded stream until the allocation
+                # is freed. This target view lives for the active slot lifetime.
+                if destination.last_write_stream != stream_id:
+                    destination.tensor.record_stream(stream)
+                    destination.last_write_stream = stream_id
+            else:
+                destination.record_stream(stream)
+        for source in sources:
+            source.record_stream(stream)
+        _copy_slots[(blocks,)](
+            metadata, copies, BLOCK_SIZE=_BLOCK_SIZE, MAX_DIMS=_MAX_DIMS
+        )

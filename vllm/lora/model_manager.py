@@ -3,7 +3,6 @@
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import TypeVar
 
 import torch
@@ -29,7 +28,11 @@ from vllm.lora.lora_weights import (
     PackedLoRALayerWeights,
 )
 from vllm.lora.punica_wrapper import PunicaWrapperBase, get_punica_wrapper
-from vllm.lora.slot_copy import LoRASlotCopyPlan, copy_lora_slot_weights
+from vllm.lora.slot_copy import (
+    _describe_tensor,
+    _TensorMetadata,
+    copy_lora_slot_weights,
+)
 from vllm.lora.utils import (
     from_layer,
     from_layer_classification,
@@ -78,21 +81,6 @@ LoRAWeightMapping = Mapping[
         torch.Tensor | Sequence[torch.Tensor | None] | None,
     ],
 ]
-
-
-@dataclass(frozen=True, slots=True, repr=False)
-class PreparedLoRAWeightUpdate:
-    """Worker-local fixed tensor bindings returned by prepare_adapter_weight_update.
-
-    Source values may change in place. Their storage, shape, strides and dtype
-    must stay fixed. The binding expires when the adapter leaves its GPU slot.
-    """
-
-    _manager: "LoRAModelManager"
-    _adapter_id: int
-    _slot: int
-    _generation: int
-    _plan: LoRASlotCopyPlan
 
 
 class SupportsLoRAModel(nn.Module, SupportsLoRA): ...
@@ -155,12 +143,14 @@ class LoRAModelManager:
         )
         self.max_num_batched_tokens = math.ceil(max_num_batched_tokens / 8) * 8
         self.lora_index_to_id: list[int | None] = [None] * self.lora_slots
-        self._slot_generations = [0] * self.lora_slots
         self._slot_update_targets: dict[
             int,
             dict[
                 str,
-                tuple[tuple[torch.Tensor | None, ...], tuple[torch.Tensor | None, ...]],
+                tuple[
+                    tuple[_TensorMetadata | None, ...],
+                    tuple[_TensorMetadata | None, ...],
+                ],
             ],
         ] = {}
         self.vocab_size = vocab_size
@@ -453,7 +443,6 @@ class LoRAModelManager:
             )
         self._active_adapters[lora_id] = None
         self.lora_index_to_id[index] = lora_model.id
-        self._slot_generations[index] += 1
         return True
 
     def _deactivate_adapter(self, lora_id: int):
@@ -472,9 +461,9 @@ class LoRAModelManager:
 
     def _adapter_update_targets(
         self, module: BaseLayerWithLoRA, index: int, cached: LoRALayerWeights
-    ) -> tuple[tuple[torch.Tensor | None, ...], tuple[torch.Tensor | None, ...]]:
+    ) -> tuple[tuple[_TensorMetadata | None, ...], tuple[_TensorMetadata | None, ...]]:
         """Locate loaded factor regions, using metadata without copying tensors."""
-        views = module.slot_weights(index)
+        views = module._slot_weights(index)
         max_rank = (
             module.w2_lora_a_stacked[0].shape[-2]
             if isinstance(module, FusedMoEWithLoRA)
@@ -487,11 +476,11 @@ class LoRAModelManager:
             and hasattr(module, "expand_packed_lora")
         ):
             old_a, old_b = module.expand_packed_lora(list(old_a), list(old_b))
-        targets: list[tuple[torch.Tensor | None, ...]] = []
+        targets: list[tuple[_TensorMetadata | None, ...]] = []
         for side, old in enumerate((old_a, old_b)):
             if len(old) == 1 and len(views[side]) > 1:
                 old = old * len(views[side])
-            regions: list[torch.Tensor | None] = []
+            regions: list[_TensorMetadata | None] = []
             for i, view in enumerate(views[side]):
                 factor = old[i]
                 if factor is None:
@@ -536,81 +525,28 @@ class LoRAModelManager:
                                 shape[-2] = min(shape[-2], 2 * module._tp_shard_size)
                         else:
                             shape[-2] = min(shape[-2], module._tp_shard_size)
-                regions.append(view[tuple(slice(0, n) for n in shape)])
+                region = view[tuple(slice(0, n) for n in shape)]
+                regions.append(
+                    _describe_tensor(region, region.device, destination=True)
+                )
             targets.append(tuple(regions))
         return targets[0], targets[1]
 
-    def prepare_adapter_weight_update(
-        self, adapter_id: int, weights: LoRAWeightMapping
-    ) -> PreparedLoRAWeightUpdate:
-        """Validate and bind fixed GPU sources without changing the adapter.
-
-        Prepare outside CUDA graph capture. Only source values may change after
-        preparation; storage, shape, strides and dtype must remain fixed. Keep
-        the result on this worker and prepare again after deactivation/reload.
-        """
-        index, destinations, sources = self._resolve_adapter_weight_update(
-            adapter_id, weights
-        )
-        with torch.inference_mode():
-            plan = LoRASlotCopyPlan(destinations, sources)
-        return PreparedLoRAWeightUpdate(
-            self, adapter_id, index, self._slot_generations[index], plan
-        )
-
     def update_adapter_weights(
-        self,
-        adapter_id: int,
-        weights: LoRAWeightMapping | PreparedLoRAWeightUpdate,
+        self, adapter_id: int, weights: LoRAWeightMapping
     ) -> None:
         """Overwrite selected GPU factors of an active, pinned adapter.
 
-        A mapping is validated before one batched GPU copy. A prepared update
-        reuses its fixed bindings, checking only ownership and the slot lifetime.
-        Unselected factors, padding, activation masks and loader-cache tensors
-        remain unchanged. Call between forwards on the worker stream and
-        invalidate prefix-cache entries computed with previous weights separately.
+        Pass module names and (A, B) GPU tensors in this worker's TP/EP
+        layout, with the loaded rank and scaling already folded in.
+        Packed modules take one entry per physical slice. Omitted modules
+        and None factors keep their current values. The tensors can change
+        on every call and must not overlap any selected destination.
 
-        Args:
-            adapter_id: Registered adapter pinned in a GPU slot.
-            weights: A prepared update, or module names to (A, B) tensors in
-                this worker's TP/EP layout, with the loaded rank and all scaling
-                folded in. Packed modules take one entry per physical slice.
-                None leaves a factor or a whole side unchanged. Sources must
-                be GPU tensors on the slot's device and must not overlap writes.
-
+        Call between forwards, outside CUDA graph capture. The caller orders
+        producer and consumer streams and invalidates affected prefix-cache
+        entries. This update only changes the resident GPU weights.
         """
-        if isinstance(weights, PreparedLoRAWeightUpdate):
-            if weights._manager is not self or weights._adapter_id != adapter_id:
-                raise ValueError(
-                    "Prepared LoRA update belongs to a different manager or adapter"
-                )
-            if (
-                adapter_id not in self._active_adapters
-                or adapter_id not in self._active_adapters.pinned_items
-            ):
-                raise ValueError(
-                    f"LoRA {adapter_id} must be active and pinned in a GPU slot"
-                )
-            if (
-                self.lora_index_to_id[weights._slot] != adapter_id
-                or self._slot_generations[weights._slot] != weights._generation
-            ):
-                raise ValueError(
-                    "Prepared LoRA update is stale; prepare again after reactivation"
-                )
-            weights._plan.copy()
-            return
-        _, destinations, sources = self._resolve_adapter_weight_update(
-            adapter_id, weights
-        )
-        with torch.inference_mode():
-            copy_lora_slot_weights(destinations, sources)
-
-    def _resolve_adapter_weight_update(
-        self, adapter_id: int, weights: LoRAWeightMapping
-    ) -> tuple[int, list[torch.Tensor], list[torch.Tensor]]:
-        """Resolve and validate one complete mapping before any slot write."""
         lora_model = self.get_adapter(adapter_id)
         if lora_model is None:
             raise ValueError(f"LoRA {adapter_id} is not registered")
@@ -619,7 +555,7 @@ class LoRAModelManager:
             raise ValueError(
                 f"LoRA {adapter_id} must be active and pinned in a GPU slot"
             )
-        destinations: list[torch.Tensor] = []
+        destinations: list[_TensorMetadata] = []
         sources: list[torch.Tensor] = []
         # These views describe the loaded layout, which stays fixed until the
         # adapter leaves its slot. Only caller-supplied factors change per probe.
@@ -638,6 +574,18 @@ class LoRAModelManager:
                 targets = self._adapter_update_targets(module, index, cached)
                 target_cache[module_name] = targets
             for kind, factors, regions in zip("AB", (lora_a, lora_b), targets):
+                if factors is None:
+                    continue
+                if isinstance(factors, torch.Tensor) and len(regions) == 1:
+                    target = regions[0]
+                    if target is None:
+                        raise ValueError(
+                            f"{module_name} slice 0 {kind}: no loaded factor"
+                        )
+                    if len(target.shape) != 4:
+                        destinations.append(target)
+                        sources.append(factors)
+                        continue
                 new = _as_slices(factors, len(regions))
                 if len(new) != len(regions):
                     raise ValueError(
@@ -656,20 +604,19 @@ class LoRAModelManager:
                             f"{module_name} slice {i} {kind}: "
                             "expected a GPU tensor or None"
                         )
-                    expected: tuple[int, ...] = target.shape
-                    if target.ndim == 4:
-                        expected = (expected[0], expected[1] * expected[2], expected[3])
-                    if source.shape != expected:
-                        raise ValueError(
-                            f"{module_name} slice {i} {kind}: "
-                            f"expected rank-local shape {tuple(expected)}, "
-                            f"got {tuple(source.shape)}"
-                        )
-                    if target.ndim == 4:
-                        source = source.unflatten(1, (2, target.shape[2]))
+                    if len(target.shape) == 4:
+                        experts, halves, rows, rank = target.shape
+                        if source.shape != (experts, halves * rows, rank):
+                            raise ValueError(
+                                f"{module_name} slice {i} {kind}: expected rank-local "
+                                f"shape {(experts, halves * rows, rank)}, "
+                                f"got {tuple(source.shape)}"
+                            )
+                        source = source.unflatten(1, (halves, rows))
                     destinations.append(target)
                     sources.append(source)
-        return index, destinations, sources
+        with torch.inference_mode():
+            copy_lora_slot_weights(destinations, sources)
 
     def _on_another_pp_rank(self, module_name: str) -> bool:
         """Whether `module_name` is under a layer this pipeline rank lacks.
@@ -743,6 +690,7 @@ class LoRAModelManager:
 
     def remove_all_adapters(self):
         """Remove all LoRAModels from the manager."""
+        self._slot_update_targets.clear()
         self._registered_adapters.clear()
         self.lora_index_to_id = [None] * self.lora_slots
         self._active_adapters.clear()

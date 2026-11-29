@@ -231,149 +231,49 @@ curl -X POST http://localhost:8000/v1/load_lora_adapter \
 }'
 ```
 
-### Registering an Adapter from Tensors
+### Updating GPU-resident LoRA weights
 
-An adapter can also be registered without a checkpoint on disk. Inside the worker, typically from a worker extension (the `worker_extension_cls` engine argument), build the `LoRAModel` with `LoRAModel.from_lora_tensors`, the step the path loader runs after reading the files, and add it to the manager:
+A worker can update individual A or B tensors of an active, pinned adapter
+with `update_adapter_weights(adapter_id, weights)`. This is useful in
+zeroth-order optimization or evolution strategies when successive forwards use
+different probe weights. Each call takes the current GPU tensors and writes
+the selected factors into their existing slots in one Triton launch.
 
-```python
-from vllm.lora.lora_model import LoRAModel
-from vllm.lora.peft_helper import PEFTHelper
-
-
-class LoRARegistrar:  # in an importable module, passed as worker_extension_cls
-    def register_lora(self, lora_id: int, adapter_config: dict) -> None:
-        tensors = ...  # PEFT-named lora_A/lora_B tensors, produced in the worker
-        manager = self.model_runner.get_model().lora_manager
-        peft_helper = PEFTHelper.from_dict(adapter_config)
-        peft_helper.validate_legal(manager.lora_config)
-        mapper = getattr(manager.model, "hf_to_vllm_mapper", None)
-        lora = LoRAModel.from_lora_tensors(
-            lora_id,
-            tensors,
-            peft_helper,
-            device="cpu",
-            dtype=manager.lora_config.lora_dtype,
-            model_vocab_size=manager.vocab_size,
-            weights_mapper=mapper.get_rename_mapper() if mapper else None,
-            skip_prefixes=getattr(manager.model, "lora_skip_prefixes", None),
-        )
-        manager.add_adapter(lora)
-        manager.pin_adapter(lora_id)
-```
-
-Requests then reference the adapter as `LoRARequest(name, lora_id, lora_path)` with any non-empty placeholder path: an adapter already registered under that ID is used as is, and the path is only read if the adapter has to be loaded again. Pin it, as above, so it is never evicted, and do not set `load_inplace` on its requests.
-
-### Updating GPU-Resident LoRA Weights
-
-`update_adapter_weights(lora_id, weights)` updates selected factors of an active,
-pinned adapter inside each worker. Load the adapter through the normal LoRA
-loader and pin it with `llm.llm_engine.pin_lora(lora_id)` first. The update preserves the
-adapter's rank, registered modules, GPU buffer addresses, and activation state.
-
-This API is intended for repeated updates in zeroth-order optimization (ZO) and
-evolution strategies (ES). Each probe can supply new GPU-resident factors
-without saving a checkpoint, transferring weights to the CPU, clearing a slot,
-or calling a copy kernel for every factor. The manager validates the entire
-mapping, resolves the existing slot regions, then copies all selected tensors
-in one batched GPU operation. Factors omitted from the mapping are not written.
-
-A worker extension can generate the factors or receive them through an existing
-weight-transfer channel. `collective_rpc` then carries only the arguments that
-the producer needs:
+Load the adapter and pin it with `llm.llm_engine.pin_lora(adapter_id)`. Inside a
+worker extension, pass a mapping from runtime module names to `(A, B)` pairs:
 
 ```python
-import torch
-
-
-class LoRAWriter:  # importable module selected by worker_extension_cls
-    def replace_b(
-        self, lora_id: int, module_name: str, local_shape: tuple[int, int], seed: int
-    ) -> None:
-        generator = torch.Generator(device=self.device).manual_seed(seed)
-        lora_b = torch.randn(local_shape, device=self.device, generator=generator)
-        # The producer supplies the final, scaled B values for this worker.
-        self.model_runner.lora_manager.update_adapter_weights(
-            lora_id, {module_name: (None, lora_b)}
-        )
-```
-
-For ZO probes that reuse the same source tensors, call
-`prepare_adapter_weight_update(lora_id, weights)` once, outside CUDA graph
-capture. Preparation validates the complete mapping and binds its source and
-destination views, uploads the copy descriptors, and compiles the kernel when
-needed, without writing the adapter slot. Pass the returned object to
-`update_adapter_weights` after producing each probe's factors:
-
-```python
-# Inside the worker, with an active, pinned adapter and GPU-resident lora_b.
+# new_b is already on this worker's GPU.
 manager = self.model_runner.lora_manager
-prepared = manager.prepare_adapter_weight_update(
-    lora_id, {module_name: (None, lora_b)}
+manager.update_adapter_weights(
+    adapter_id, {"model.layers.0.mlp.down_proj": (None, new_b)}
 )
-for _ in range(num_probes):
-    lora_b.normal_(generator=generator).mul_(epsilon)
-    manager.update_adapter_weights(lora_id, prepared)
-    # Score this probe before producing the next factors.
 ```
 
-Reuse updates the values of the original source tensors in place. Their
-storage, shape, stride, and dtype must stay fixed: do not resize them, call
-`set_`, or replace them with new tensors. The prepared update is valid only for
-the same manager, adapter, and slot generation while the adapter remains active
-and pinned. Prepare again after deactivation, removal, or reloading.
+This updates only the named B. Each call can use different modules and new
+source tensors. Omit a module or pass `None` for A or B to preserve its current
+values. For packed modules such as `qkv_proj`, supply a sequence in the
+module's physical slice order. Individual entries may also be `None`.
 
-This keeps mapping validation, slot-region lookup, and copy-descriptor
-construction out of each ZO probe update; each update reuses the prepared plan
-for one batched GPU copy. The mapping form remains available when the producer
-supplies new source tensors on each call.
+Use this worker's TP/EP partition at the loaded rank, excluding padding, and
+fold LoRA scaling into B (including `embed_scale` for scaled embeddings).
+Sources may be strided FP16, BF16 or FP32 tensors. The copy converts to the
+slot dtype. Source and destination elements must be disjoint. All selected
+factors are validated before the first write. Layers on other pipeline ranks
+are skipped.
 
-The `weights` mapping uses runtime module names, such as
-`model.layers.0.mlp.down_proj` or a packed `qkv_proj`, with `(lora_a, lora_b)`
-values:
+MoE tensors retain a leading local expert dimension (size one for shared
+factors). Supply gated factors in `w1, w2, w3` order, non-gated factors in
+`w1, w2` order, and 3D fused factors in `w13, w2` order. Preserve the model's
+gate/up order for `w13`. For non-interleaved B, supply the local gate rows
+followed immediately by the local up rows.
 
-- Supply tensors on the same GPU as the adapter slot. FP16, BF16, and FP32
-  sources may be strided; the copy converts to the slot's dtype.
-- Supply **this worker's TP/EP layout**, at the loaded rank, excluding unused
-  rank, vocabulary, and expert-intermediate padding. The producer owns TP/EP
-  partitioning; the update does not shard, concatenate, or pad source tensors.
-- Fold LoRA scaling into B before calling. For a scaled embedding, B must also
-  include the base embedding's `embed_scale`. A keeps the usual `(rank, vocab)`
-  orientation; the manager locates its transposed storage.
-- A or B may independently be `None` to leave that side unchanged. Packed
-  modules take a sequence with one entry per physical factor; `None` entries
-  leave individual slices unchanged. An adapter's previously absent slices
-  remain absent and cannot be added through an update.
-- Source tensors must not overlap destination storage. The API rejects aliasing
-  before writing and does not allocate cloned sources. It also rejects invalid
-  shapes, devices, or unsupported dtypes before writing any factor.
-
-Modules under a missing pipeline-parallel layer are skipped, so all workers
-may receive the same module-name mapping. Each participating worker must prepare
-its own local tensors. MoE factors retain their local expert axis (size one for
-shared factors): A is `(experts, local_rank, local_input)` and B is
-`(experts, local_output, rank)`.
-
-| MoE layer | Slice order |
-| --- | --- |
-| Gated, per-expert format | `w1`, `w2`, `w3` |
-| Non-gated | `w1`, `w2` |
-| 3D fused format | `w13`, `w2` |
-
-For fused `w13`, preserve the model's gate/up order, including interleaving when
-used. A non-interleaved `w13` B contains the local gate rows followed by the
-local up rows, with no padding gap between them; the manager maps them into the
-existing padded slot using a strided view.
-
-Updates affect only the active GPU slot. Loader-cache tensors remain unchanged;
-removing or deactivating the adapter and loading it again restores its registered
-weights. Use the normal loading/replacement API when replacing persistent
-adapter state. Keep the adapter pinned throughout online updates.
-
-Call between forwards on the worker stream. Join a separate producer stream
-before updating, and prevent concurrent forwards from reading the slot while
-it is being written. This API does not quiesce in-flight requests. Prefix-cache
-entries computed with previous weights must be invalidated separately, for
-example with `llm.reset_prefix_cache()` before the next affected request.
+Call between forwards, outside CUDA graph capture, and order the update after
+any producer on another stream. Before the next affected request, invalidate
+prefix-cache entries computed with the old weights (for example, with
+`llm.reset_prefix_cache()`). The update affects the resident slot only.
+Reloading the adapter restores the registered weights. Use adapter replacement
+when the new weights should survive eviction.
 
 ## New format for `--lora-modules`
 

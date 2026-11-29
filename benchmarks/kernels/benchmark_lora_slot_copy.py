@@ -1,184 +1,165 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Compare contiguous D2D copies with prepared, strided LoRA slot copies.
+"""Measure worker-local update_adapter_weights from the Python call to GPU completion.
 
-Run with --groups 1 for repeated access to one allocation, or --groups 64 to
-rotate through a larger working set. CUDA graphs keep Python submission gaps
-out of the device measurement. Bandwidth counts useful source reads and
-destination writes; padding is preserved and excluded from that byte count.
+The fixture contains resident linear LoRA slots and GPU sources. Model loading,
+source allocation and forward execution are outside the measured interval.
 """
 
 import argparse
 import json
-from dataclasses import dataclass
+import time
 
 import torch
+from torch import nn
 
-from vllm.lora.slot_copy import LoRASlotCopyPlan
-from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.config.lora import LoRAConfig
+from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.lora.lora_model import LoRAModel
+from vllm.lora.lora_weights import LoRALayerWeights
+from vllm.lora.model_manager import AdapterLRUCache, LRUCacheLoRAModelManager
 
-PADDING_VALUE = 19.0
+ADAPTER_ID = 1
+MODULE_SIZES = {
+    "q_proj": (1024, 2048),
+    "v_proj": (1024, 1024),
+    "down_proj": (3072, 1024),
+}
+Weights = dict[str, tuple[torch.Tensor, torch.Tensor]]
 
 
-@dataclass
-class CopyGroup:
-    sources: list[torch.Tensor]
-    destinations: list[torch.Tensor]
-    padding: list[torch.Tensor]
-
-
-def make_groups(args: argparse.Namespace, *, contiguous: bool) -> list[CopyGroup]:
-    generator = torch.Generator(device="cuda").manual_seed(args.seed)
-    shapes = [
-        shape
-        for _ in range(args.layers)
-        for inputs, outputs in (
-            (args.hidden, args.q_out),
-            (args.hidden, args.kv_out),
-            (args.intermediate, args.hidden),
-        )
-        for shape in ((args.rank, inputs), (outputs, args.rank))
-    ]
-    if contiguous:
-        shapes = [(sum(rows * cols for rows, cols in shapes), 1)]
-    groups = []
-    for _ in range(args.groups):
-        group = CopyGroup([], [], [])
-        for index, (rows, cols) in enumerate(shapes):
-            source = torch.randn(
-                rows, cols, dtype=torch.float16, device="cuda", generator=generator
+def setup(args: argparse.Namespace) -> tuple[LRUCacheLoRAModelManager, Weights]:
+    # Allocate only the state needed by an already active and pinned adapter.
+    manager = LRUCacheLoRAModelManager.__new__(LRUCacheLoRAModelManager)
+    manager.model = nn.Module()
+    manager.device = torch.device("cuda", torch.accelerator.current_device_index())
+    manager.is_pooling_model = False
+    manager.lora_config = LoRAConfig(max_lora_rank=args.slot_rank)
+    manager.lora_index_to_id = [ADAPTER_ID]
+    manager._slot_update_targets = {}
+    manager._registered_adapters = AdapterLRUCache(1, manager.deactivate_adapter)
+    manager._active_adapters = AdapterLRUCache(1, manager._deactivate_adapter)
+    manager.modules = {}
+    shapes = {}
+    cached = {}
+    for i in range(args.layers):
+        for suffix, (inputs, outputs) in MODULE_SIZES.items():
+            name = f"model.layers.{i}.{suffix}"
+            layer = BaseLinearLayerWithLoRA.__new__(BaseLinearLayerWithLoRA)
+            nn.Module.__init__(layer)
+            layer.n_slices = layer.tp_size = 1
+            layer.lora_a_stacked = (
+                torch.zeros(
+                    1, 1, args.slot_rank, inputs, device="cuda", dtype=torch.float16
+                ),
             )
-            if contiguous:
-                destination = torch.empty_like(source)
-            else:
-                shape = (
-                    (args.slot_rank, cols) if index % 2 == 0 else (rows, args.slot_rank)
-                )
-                storage = torch.full(
-                    shape, PADDING_VALUE, dtype=torch.float16, device="cuda"
-                )
-                destination = storage[:rows, :cols]
-                group.padding.append(
-                    storage[rows:] if index % 2 == 0 else storage[:, cols:]
-                )
-            group.sources.append(source)
-            group.destinations.append(destination)
-        groups.append(group)
-    return groups
-
-
-def check_groups(groups: list[CopyGroup]) -> None:
-    checks = []
-    for group in groups:
-        checks.extend(
-            torch.all(destination == source)
-            for destination, source in zip(
-                group.destinations, group.sources, strict=True
+            layer.lora_b_stacked = (
+                torch.zeros(
+                    1, 1, outputs, args.slot_rank, device="cuda", dtype=torch.float16
+                ),
             )
+            manager.modules[name] = layer
+            a = torch.zeros(args.rank, inputs, device="cpu", dtype=torch.float16)
+            b = torch.zeros(outputs, args.rank, device="cpu", dtype=torch.float16)
+            shapes[name] = (a, b)
+            cached[name] = LoRALayerWeights(name, args.rank, args.rank, a, b)
+    manager._registered_adapters[ADAPTER_ID] = LoRAModel(ADAPTER_ID, args.rank, cached)
+    manager._active_adapters[ADAPTER_ID] = None
+    manager.pin_adapter(ADAPTER_ID)
+    return manager, shapes
+
+
+def measure(
+    manager: LRUCacheLoRAModelManager,
+    groups: list[Weights],
+    args: argparse.Namespace,
+    *,
+    wait_each: bool,
+) -> float:
+    for i in range(args.warmup):
+        manager.update_adapter_weights(ADAPTER_ID, groups[i % len(groups)])
+    torch.accelerator.synchronize()
+    start = time.perf_counter_ns()
+    for i in range(args.warmup, args.warmup + args.steps):
+        manager.update_adapter_weights(ADAPTER_ID, groups[i % len(groups)])
+        if wait_each:
+            torch.accelerator.synchronize()
+    torch.accelerator.synchronize()
+    elapsed_us = (time.perf_counter_ns() - start) / (1000 * args.steps)
+    expected = groups[(args.warmup + args.steps - 1) % len(groups)]
+    for name, (a, b) in expected.items():
+        layer = manager.modules[name]
+        assert isinstance(layer, BaseLinearLayerWithLoRA)
+        dst_a = layer.lora_a_stacked[0][0, 0]
+        dst_b = layer.lora_b_stacked[0][0, 0]
+        assert torch.equal(dst_a[: args.rank], a) and torch.equal(
+            dst_b[:, : args.rank], b
         )
-        checks.extend(torch.all(padding == PADDING_VALUE) for padding in group.padding)
-    if not torch.stack(checks).all().item():
-        raise AssertionError("Copied values or preserved slot padding differ")
-
-
-def benchmark(args: argparse.Namespace, *, contiguous: bool) -> dict:
-    groups = make_groups(args, contiguous=contiguous)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        plans = (
-            []
-            if contiguous
-            else [LoRASlotCopyPlan(g.destinations, g.sources) for g in groups]
+        assert (
+            not dst_a[args.rank :].count_nonzero()
+            and not dst_b[:, args.rank :].count_nonzero()
         )
-
-    def copy(index: int) -> None:
-        if contiguous:
-            groups[index].destinations[0].copy_(
-                groups[index].sources[0], non_blocking=True
-            )
-        else:
-            plans[index].copy()
-
-    with torch.cuda.stream(stream):
-        for index in range(args.warmup):
-            copy(index % args.groups)
-    stream.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        for index in range(args.steps):
-            copy(index % args.groups)
-
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    with torch.cuda.stream(stream):
-        start.record()
-        graph.replay()
-        end.record()
-    end.synchronize()
-    copies = args.steps
-    latency_us = start.elapsed_time(end) * 1000 / copies
-    useful_bytes = 2 * sum(
-        source.numel() * source.element_size() for source in groups[0].sources
-    )
-    check_groups(groups[: max(args.steps, args.warmup)])
-    return {
-        "path": "contiguous_d2d" if contiguous else "prepared_lora_slot_copy",
-        "groups": args.groups,
-        "tensor_pairs_per_copy": len(groups[0].sources),
-        "useful_read_write_bytes_per_copy": useful_bytes,
-        "working_set_bytes": sum(
-            tensor.untyped_storage().nbytes()
-            for group in groups
-            for tensor in group.sources + group.destinations
-        ),
-        "copies_measured": copies,
-        "mean_us_per_copy": latency_us,
-        "effective_GB_per_s": useful_bytes / latency_us / 1000,
-        "correctness": "passed",
-    }
+    return elapsed_us
 
 
+@torch.inference_mode()
 def main() -> None:
-    parser = FlexibleArgumentParser(description=__doc__)
-    parser.add_argument("--seed", type=int, default=71)
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--layers", type=int, default=28)
-    parser.add_argument("--hidden", type=int, default=1024)
-    parser.add_argument("--q-out", type=int, default=2048)
-    parser.add_argument("--kv-out", type=int, default=1024)
-    parser.add_argument("--intermediate", type=int, default=3072)
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--slot-rank", type=int, default=16)
-    parser.add_argument("--groups", type=int, choices=(1, 64), default=1)
-    parser.add_argument(
-        "--warmup", type=int, default=10, help="Number of warmup copies"
-    )
-    parser.add_argument("--steps", type=int, default=100, help="Number of timed copies")
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--seed", type=int, default=71)
     args = parser.parse_args()
-    if any(value <= 0 for key, value in vars(args).items() if key != "seed"):
-        parser.error("dimensions, groups and iteration counts must be positive")
-    if args.slot_rank < args.rank:
-        parser.error("--slot-rank must be at least --rank")
+    if (
+        min(args.layers, args.rank, args.steps) < 1
+        or args.warmup < 0
+        or args.rank > args.slot_rank
+    ):
+        parser.error("check dimensions and iteration counts")
     torch.set_num_threads(1)
-    torch.set_num_interop_threads(1)
-    properties = torch.cuda.get_device_properties(
-        torch.accelerator.current_device_index()
-    )
+    manager, shapes = setup(args)
+    generator = torch.Generator(device="cuda").manual_seed(args.seed)
     print(
         json.dumps(
             {
                 "config": vars(args),
-                "dtype": "float16",
-                "device": properties.name,
-                "l2_cache_bytes": getattr(properties, "L2_cache_size", None),
+                "gpu": torch.cuda.get_device_name(),
                 "torch": torch.__version__,
             }
-        ),
-        flush=True,
+        )
     )
-    with torch.inference_mode():
-        for contiguous in (True, False):
-            print(json.dumps(benchmark(args, contiguous=contiguous)), flush=True)
+    for mode, count in (
+        ("same_sources", 1),
+        ("distinct_sources", args.steps + args.warmup),
+    ):
+        groups = [
+            {
+                name: (
+                    torch.randn(
+                        a.shape, device="cuda", dtype=a.dtype, generator=generator
+                    ),
+                    torch.randn(
+                        b.shape, device="cuda", dtype=b.dtype, generator=generator
+                    ),
+                )
+                for name, (a, b) in shapes.items()
+            }
+            for _ in range(count)
+        ]
+        for wait_each in (False, True):
+            mean_us = measure(manager, groups, args, wait_each=wait_each)
+            print(
+                json.dumps(
+                    {
+                        "sources": mode,
+                        "wait_after_each_update": wait_each,
+                        "mean_us": mean_us,
+                    }
+                ),
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

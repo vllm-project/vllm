@@ -6,7 +6,7 @@
 import pytest
 import torch
 
-from vllm.lora.slot_copy import LoRASlotCopyPlan, copy_lora_slot_weights
+from vllm.lora.slot_copy import copy_lora_slot_weights
 from vllm.platforms import current_platform
 
 requires_cuda = pytest.mark.skipif(
@@ -23,8 +23,6 @@ def test_cpu_inputs_are_refused_without_writes():
 
 def test_empty_batch_and_mismatched_lengths():
     copy_lora_slot_weights([], [])
-    empty = LoRASlotCopyPlan([], [])
-    empty.copy()
     with pytest.raises(ValueError, match="same number"):
         copy_lora_slot_weights([torch.empty(0)], [])
 
@@ -140,7 +138,7 @@ def test_shared_row_columns_are_checked_for_actual_overlap(overlap):
 
 
 @requires_cuda
-def test_reused_plan_follows_current_stream_without_cpu_sync():
+def test_copy_follows_current_stream_without_cpu_sync():
     source = torch.ones((5, 13), device="cuda", dtype=torch.float16)
     backing = torch.full((5, 17), -1.0, device="cuda", dtype=torch.bfloat16)
     destination = backing[:, :13]
@@ -149,13 +147,12 @@ def test_reused_plan_follows_current_stream_without_cpu_sync():
         torch.cuda.set_sync_debug_mode("error")
         # A GPU default device must not move the pinned descriptor to CUDA.
         with torch.device("cuda"):
-            plan = LoRASlotCopyPlan([destination], [source])
-        plan.copy()
+            copy_lora_slot_weights([destination], [source])
         source.fill_(3.0)
         other_stream = torch.cuda.Stream()
         other_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(other_stream):
-            plan.copy()
+            copy_lora_slot_weights([destination], [source])
         torch.cuda.current_stream().wait_stream(other_stream)
     finally:
         torch.cuda.set_sync_debug_mode(previous_mode)
@@ -164,8 +161,7 @@ def test_reused_plan_follows_current_stream_without_cpu_sync():
 
 
 @requires_cuda
-@pytest.mark.parametrize("prepared", [False, True])
-def test_copy_preserves_float_bits_and_row_padding(prepared):
+def test_copy_preserves_float_bits_and_row_padding():
     def bit_values(shape, dtype, patterns):
         bits_dtype = torch.int32 if dtype == torch.float32 else torch.int16
         count = torch.Size(shape).numel()
@@ -197,60 +193,11 @@ def test_copy_preserves_float_bits_and_row_padding(prepared):
         return [backing[0][:, 1:12], backing[1][:3], backing[2][..., 1:8]]
 
     expected = [t.clone() for t in buffers]
-    plan = LoRASlotCopyPlan(views(buffers), sources) if prepared else None
-    for actual, reference in zip(buffers, expected):
-        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     for destination, source in zip(views(expected), sources):
         destination.copy_(source)
-    if plan is None:
-        copy_lora_slot_weights(views(buffers), sources)
-    else:
-        plan.copy()
+    copy_lora_slot_weights(views(buffers), sources)
     for actual, reference in zip(buffers, expected):
         bits_dtype = torch.int32 if actual.dtype == torch.float32 else torch.int16
         torch.testing.assert_close(
             actual.view(bits_dtype), reference.view(bits_dtype), rtol=0, atol=0
         )
-
-
-@requires_cuda
-def test_prepared_copy_preserves_values_and_stream_order():
-    source = torch.ones((7, 11), device="cuda", dtype=torch.float16)
-    backing = torch.full((7, 19), -1.0, device="cuda", dtype=torch.bfloat16)
-    destination = backing[:, :11]
-    plan = LoRASlotCopyPlan([destination], [source])
-    torch.testing.assert_close(backing, torch.full_like(backing, -1), rtol=0, atol=0)
-    torch.testing.assert_close(source, torch.ones_like(source), rtol=0, atol=0)
-    source.fill_(3)
-    plan.copy()
-    torch.testing.assert_close(destination, source.to(destination), rtol=0, atol=0)
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        source.fill_(7)
-        plan.copy()
-        source.fill_(9)
-        plan.copy()
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.testing.assert_close(
-        destination, torch.full_like(destination, 9), rtol=0, atol=0
-    )
-    torch.testing.assert_close(backing[:, 11:], torch.full_like(backing[:, 11:], -1))
-
-
-@requires_cuda
-def test_prebuilt_plan_can_be_captured_and_replayed():
-    source = torch.ones((3, 7, 11), device="cuda", dtype=torch.float32)
-    destination = torch.empty_like(source, dtype=torch.bfloat16)
-    plan = LoRASlotCopyPlan([destination], [source])
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        plan.copy()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        plan.copy()
-    source.fill_(7.0)
-    graph.replay()
-    torch.testing.assert_close(destination, source.to(destination), rtol=0, atol=0)

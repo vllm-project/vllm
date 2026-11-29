@@ -1360,7 +1360,7 @@ def _slot_manager(model, vllm_config, device, max_loras=2):
 
 def _slot_views(manager, adapter_id, module_name):
     index = manager.lora_index_to_id.index(adapter_id)
-    return manager.modules[module_name].slot_weights(index)
+    return manager.modules[module_name]._slot_weights(index)
 
 
 def _assert_slot_holds(manager, adapter_id, module_name, lora_a, lora_b):
@@ -1384,7 +1384,7 @@ def test_update_adapter_weights_preserves_unselected_factors_and_cache(
         manager.add_adapter(lora)
         manager.activate_adapter(1)
     old = {name: (w.lora_a.clone(), w.lora_b.clone()) for name, w in lora.loras.items()}
-    new_b = torch.rand_like(old["dense1"][1])
+    new_b = old["dense1"][1]
     with pytest.raises(ValueError, match="active and pinned"):
         manager.update_adapter_weights(1, {"dense1": (None, new_b)})
     manager.pin_adapter(1)
@@ -1392,7 +1392,7 @@ def test_update_adapter_weights_preserves_unselected_factors_and_cache(
         t.data_ptr() for side in _slot_views(manager, 1, "dense1") for t in side
     ]
     for value in (1.0, 2.0):
-        new_b.fill_(value)
+        new_b = torch.full_like(new_b, value)
         manager.update_adapter_weights(1, {"dense1": (None, new_b)})
         _assert_slot_holds(manager, 1, "dense1", old["dense1"][0], new_b)
         for name in ("dense2", "lm_head"):
@@ -1412,10 +1412,15 @@ def test_update_adapter_weights_preserves_unselected_factors_and_cache(
     )
     with torch.inference_mode():
         assert manager.remove_adapter(1)
+        other = create_lora(2, manager.model, ["dense1"], device)
+        manager.add_adapter(other)
+        manager.pin_adapter(2)
         manager.add_adapter(LoRAModel(1, 4, {"dense1": replacement}))
         manager.pin_adapter(1)
     manager.update_adapter_weights(1, {"dense1": (new_a, new_b)})
     _assert_slot_holds(manager, 1, "dense1", new_a, new_b)
+    other_dense = other.loras["dense1"]
+    _assert_slot_holds(manager, 2, "dense1", other_dense.lora_a, other_dense.lora_b)
 
 
 def test_scaled_embedding_update_uses_already_scaled_b(
@@ -1447,47 +1452,6 @@ def test_scaled_embedding_update_uses_already_scaled_b(
         _assert_slot_holds(manager, 1, "embed_tokens", a, scaled_b)
     torch.testing.assert_close(cached.lora_a, a)
     torch.testing.assert_close(cached.lora_b, b)
-
-
-def test_prepared_update_reuses_sources_and_rejects_expired_slot(
-    default_vllm_config, dist_init, dummy_model, dummy_model_gate_up
-):
-    device = DEVICES[0]
-    manager = _slot_manager(dummy_model, default_vllm_config, device)
-    lora = create_lora(1, manager.model, ["dense1", "dense2"], device)
-    manager.add_adapter(lora)
-    manager.activate_adapter(1)
-    source = torch.zeros_like(lora.loras["dense1"].lora_b)
-    with pytest.raises(ValueError, match="active and pinned"):
-        manager.prepare_adapter_weight_update(1, {"dense1": (None, source)})
-    manager.pin_adapter(1)
-    prepared = manager.prepare_adapter_weight_update(1, {"dense1": (None, source)})
-    # Preparation binds the tensors without writing the current slot.
-    original = lora.loras["dense1"]
-    _assert_slot_holds(manager, 1, "dense1", original.lora_a, original.lora_b)
-    for value in (1.0, 2.0):
-        source.fill_(value)
-        manager.update_adapter_weights(1, prepared)
-        _assert_slot_holds(manager, 1, "dense1", original.lora_a, source)
-        other = lora.loras["dense2"]
-        _assert_slot_holds(manager, 1, "dense2", other.lora_a, other.lora_b)
-
-    with pytest.raises(ValueError, match="different manager or adapter"):
-        manager.update_adapter_weights(2, prepared)
-    other_manager = _slot_manager(dummy_model_gate_up, default_vllm_config, device)
-    with pytest.raises(ValueError, match="different manager or adapter"):
-        other_manager.update_adapter_weights(1, prepared)
-
-    manager.deactivate_adapter(1)
-    with pytest.raises(ValueError, match="active and pinned"):
-        manager.update_adapter_weights(1, prepared)
-    manager.pin_adapter(1)
-    with pytest.raises(ValueError, match="stale"):
-        manager.update_adapter_weights(1, prepared)
-    _assert_slot_holds(manager, 1, "dense1", original.lora_a, original.lora_b)
-    replacement = manager.prepare_adapter_weight_update(1, {"dense1": (None, source)})
-    manager.update_adapter_weights(1, replacement)
-    _assert_slot_holds(manager, 1, "dense1", original.lora_a, source)
 
 
 @pytest.mark.parametrize("invalid", ["shape", "cpu", "alias"])
@@ -1530,7 +1494,7 @@ def test_update_adapter_weights_validates_whole_batch_before_writing(
 def test_moe_rank_local_updates_match_loader_and_preserve_other_factors(
     default_vllm_config, dist_init, dummy_model, moe_lora_layer, layout, parallel
 ):
-    """Prepared local factors reproduce the loader, with no cache or mask writes."""
+    """Rank-local factors reproduce the loader and preserve its cache and mask."""
     device = DEVICES[0]
     layer = moe_lora_layer(layout, parallel, device=device)
     manager = _slot_manager(dummy_model, default_vllm_config, device)
@@ -1579,14 +1543,14 @@ def test_moe_rank_local_updates_match_loader_and_preserve_other_factors(
         loaded_a.append(loaded_a[0])
         loaded_b.append(loaded_b[0])
     reference.set_lora(0, loaded_a, loaded_b)
-    for side, expected in zip(layer.slot_weights(0), reference.slot_weights(0)):
+    for side, expected in zip(layer._slot_weights(0), reference._slot_weights(0)):
         for view, value in zip(side, expected):
             torch.testing.assert_close(view, value)
     torch.testing.assert_close(layer.adapter_enabled, enabled)
     assert all(not t.any() for t in weights.lora_a + weights.lora_b)
 
     # Updating one B leaves every A and the remaining B factors unchanged.
-    before_a, before_b = ([t.clone() for t in side] for side in layer.slot_weights(0))
+    before_a, before_b = ([t.clone() for t in side] for side in layer._slot_weights(0))
     manager.update_adapter_weights(
         1,
         {
@@ -1596,7 +1560,7 @@ def test_moe_rank_local_updates_match_loader_and_preserve_other_factors(
             )
         },
     )
-    actual_a, actual_b = layer.slot_weights(0)
+    actual_a, actual_b = layer._slot_weights(0)
     for actual, expected in zip(actual_a, before_a):
         torch.testing.assert_close(actual, expected)
     assert not actual_b[0].any()

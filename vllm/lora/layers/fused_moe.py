@@ -387,7 +387,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
     #
 
-    def slot_weights(
+    def _slot_weights(
         self, index: int
     ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
         """Rank-local factors: w1/w2/w3, w1/w2 if non-gated, w13/w2 if 3D.

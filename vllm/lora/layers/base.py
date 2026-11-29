@@ -82,7 +82,7 @@ class BaseLayerWithLoRA(nn.Module):
         """Resets the lora weights at index back to 0."""
         ...
 
-    def slot_weights(
+    def _slot_weights(
         self, index: int
     ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
         """Views of the LoRA A and B buffers of GPU slot `index`, per slice.
@@ -93,7 +93,7 @@ class BaseLayerWithLoRA(nn.Module):
         `max_lora_rank`. The views alias the buffers the forward reads, so an
         in-place write takes effect on the next forward without a copy.
         MoE factors additionally carry the local expert axis (one for shared
-        factors); see `FusedMoEWithLoRA.slot_weights` for their slice order.
+        factors); see `FusedMoEWithLoRA._slot_weights` for their slice order.
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not expose its LoRA slot buffers"

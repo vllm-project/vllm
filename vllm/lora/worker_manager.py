@@ -15,7 +15,6 @@ from vllm.lora.model_manager import (
     LoRAModelManager,
     LoRAWeightMapping,
     LRUCacheLoRAModelManager,
-    PreparedLoRAWeightUpdate,
     create_lora_manager,
 )
 from vllm.lora.peft_helper import PEFTHelper
@@ -243,18 +242,12 @@ class WorkerLoRAManager:
     def list_adapters(self) -> set[int]:
         return set(self._adapter_manager.list_adapters())
 
-    def prepare_adapter_weight_update(
-        self, adapter_id: int, weights: LoRAWeightMapping
-    ) -> PreparedLoRAWeightUpdate:
-        """Bind fixed GPU source tensors for repeated worker-local updates."""
-        return self._adapter_manager.prepare_adapter_weight_update(adapter_id, weights)
-
     def update_adapter_weights(
         self,
         adapter_id: int,
-        weights: LoRAWeightMapping | PreparedLoRAWeightUpdate,
+        weights: LoRAWeightMapping,
     ) -> None:
-        """Update resident factors from a mapping or previously prepared bindings."""
+        """Overwrite the selected GPU factors of an active, pinned adapter."""
         self._adapter_manager.update_adapter_weights(adapter_id, weights)
 
 

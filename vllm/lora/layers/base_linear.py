@@ -159,7 +159,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             self.lora_a_stacked[s_index][index] = 0
             self.lora_b_stacked[s_index][index] = 0
 
-    def slot_weights(
+    def _slot_weights(
         self, index: int
     ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
         return (
