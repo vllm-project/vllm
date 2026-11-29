@@ -47,7 +47,16 @@ def source_digest(*paths: str) -> str:
     h = hashlib.sha256()
     for rel in paths:
         root = _ROOT / rel
-        files = [root] if root.is_file() else sorted(root.rglob("*.py"))
+        files = (
+            [root]
+            if root.is_file()
+            # the wide launch (``wide/``) keys its builds on its own sources
+            else sorted(
+                f
+                for f in root.rglob("*.py")
+                if "wide" not in f.relative_to(_ROOT).parts
+            )
+        )
         if not files:
             raise FileNotFoundError(f"no kernel sources at {root}")
         for f in files:

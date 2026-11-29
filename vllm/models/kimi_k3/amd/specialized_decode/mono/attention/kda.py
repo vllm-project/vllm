@@ -24,6 +24,11 @@ behind every earlier load):
                         token written), partial norms (ONRM), gated RMSNorm ->
                         core_out
 
+``ring`` (ReplaySSM, ``ops/kda_replayssm.py``): a request has one state slot, read
+and not written; the conv threads record each token's raw v, a head's first
+task its normalized k, decay and beta in the ring, which the commit after
+sampling folds into the state.
+
 Rounding follows the original path where it is elementwise (the AttnRes prefix
 add, every bf16 hand-off between the original kernels); split-K reductions
 differ only in their order.
@@ -148,6 +153,7 @@ class KdaPreBuild:
     # not 16 x 64 B), traded into the MFMA layout by DPP: same operands. A CU
     # streams 90 MB / 197 CTAs in 14.9 us so, 21.4 us in half lines (1 GPU)
     lines: bool = True
+    ring: bool = False  # ReplaySSM: the ring instead of a state a token
 
 
 ABI = KernelAbi(
@@ -175,6 +181,9 @@ ABI = KernelAbi(
         "st_idx",
         "st_stride",
         "num_acc",
+        "ring_kd",
+        "ring_v",
+        "ring_beta",
         "core_out",
         "scratch",
         "layer",
@@ -654,12 +663,18 @@ def kda_stage(c, req, h, ch):
     a = c["args"]
     k = {}
     # every value a buffer resource is built on wave-uniform (else a waterfall)
-    k["acc_idx"] = uniform(ld_i32(a["num_acc"], req)) - 1
     k["slot_c"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"]))
-    k["slot0"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"] + k["acc_idx"]))
-    k["slots"] = [
-        uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j)) for j in range(L)
-    ]
+    if c["ring"]:
+        # the committed state and conv window are canonical: one slot, offset 0
+        k["acc_idx"] = 0
+        k["slot0"] = k["slot_c"]
+        k["slots"] = []
+    else:
+        k["acc_idx"] = uniform(ld_i32(a["num_acc"], req)) - 1
+        k["slot0"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"] + k["acc_idx"]))
+        k["slots"] = [
+            uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j)) for j in range(L)
+        ]
     # conv: thread < 48 owns channel (part, d)
     ct = fx.min(tid, 3 * VCH - 1)
     part = ct // VCH
@@ -737,6 +752,12 @@ def kda_conv(c, k, req, h, ch):
                 )
             if k["part"] == 2:
                 fx.ptr_store(o, c["vloc"] + (j * VCH + tid % VCH))
+                if const_expr(c["ring"]):
+                    bo.buffer_store(
+                        fx.Float32(o).to(fx.BFloat16),
+                        rsrc(a["ring_v"]),
+                        ((req * NH + h) * L + j) * HD + ch * VCH + tid % VCH,
+                    )
     gpu.barrier()
 
 
@@ -801,6 +822,38 @@ def kda_gates(c, k, req, h):
 
 
 @traced
+def kda_ring(c, req, h, ch):
+    """ReplaySSM: the head's normalized k, decay and beta (LDS, as the recurrence
+    reads them) -> the ring, by the head's first task."""
+    L, tid = c["L"], c["tid"]
+    a = c["args"]
+    n = L * HD // 4  # 4 columns a thread
+    if ch == 0:
+        for i in range_constexpr((n + THREADS - 1) // THREADS):
+            e = fx.min(tid + THREADS * i, n - 1)
+            j = e // (HD // 4)
+            kk = e % (HD // 4) * 4
+            kv = [fx.ptr_load(c["qkl"] + ((2 * j + 1) * HD + kk + x)) for x in range(4)]
+            dv = [fx.ptr_load(c["decay"] + (j * HD + kk + x)) for x in range(4)]
+            at = ((req * NH + h) * L + j) * 2 * HD + kk
+            if tid + THREADS * i < n:
+                bo.buffer_store(
+                    fx.Vector.from_elements(kv, fx.Float32), rsrc(a["ring_kd"]), at
+                )
+                bo.buffer_store(
+                    fx.Vector.from_elements(dv, fx.Float32),
+                    rsrc(a["ring_kd"]),
+                    at + HD,
+                )
+        if tid < L:
+            bo.buffer_store(
+                fx.ptr_load(c["beta"] + tid),
+                rsrc(a["ring_beta"]),
+                (req * NH + h) * L + tid,
+            )
+
+
+@traced
 def kda_recur(c, k, req, h, ch):
     """State rows 16 ch .. of head h: the recurrence over the L tokens, a state
     written a token, bf16 outputs to LDS ``ol`` and their partial norms (ONRM)."""
@@ -822,15 +875,16 @@ def kda_recur(c, k, req, h, ch):
         o = stv[0] * qv[0] + stv[1] * qv[1] + stv[2] * qv[2] + stv[3] * qv[3]
         o = bf16r(butterfly(o, (16, 8, 4, 2, 1)))
         o = live0.select(o, fx.Float32(0.0))
-        slot = k["slots"][j]
-        if (slot > 0) & live0:
-            dst = rsrc(a["rstate"] + fx.Int64(slot) * fx.Int64(a["rs_seq"]) * 4)
-            bo.buffer_store(
-                fx.Vector.from_elements(stv, fx.Float32),
-                dst,
-                k["head_off"],
-                cache_modifier=c["st_cm"],
-            )
+        if const_expr(not c["ring"]):
+            slot = k["slots"][j]
+            if (slot > 0) & live0:
+                dst = rsrc(a["rstate"] + fx.Int64(slot) * fx.Int64(a["rs_seq"]) * 4)
+                bo.buffer_store(
+                    fx.Vector.from_elements(stv, fx.Float32),
+                    dst,
+                    k["head_off"],
+                    cache_modifier=c["st_cm"],
+                )
         if lane % 32 == 0:
             fx.ptr_store(o, c["ol"] + (j * VCH + v))
     gpu.barrier()
@@ -883,6 +937,8 @@ def kda_tasks(c, on, tls):
         kda_conv(c, k, req, h, ch)
         stamp(on, tls, tid, 8)
         kda_gates(c, k, req, h)
+        if const_expr(c["ring"]):
+            kda_ring(c, req, h, ch)
         stamp(on, tls, tid, 9)
         kda_recur(c, k, req, h, ch)
         stamp(on, tls, tid, 10)
@@ -940,6 +996,7 @@ def build(key: KdaPreBuild):
         + ("_ns" if key.stream_states else "")
         + f"_ip{key.inproj}"
         + ("_ln" if key.lines else "")
+        + ("_ring" if key.ring else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -967,6 +1024,9 @@ def build(key: KdaPreBuild):
         st_idx: Int64,
         st_stride: Int32,
         num_acc: Int64,
+        ring_kd: Int64,
+        ring_v: Int64,
+        ring_beta: Int64,
         core_out: Int64,
         scratch: Int64,
         layer: Int32,
@@ -1001,6 +1061,7 @@ def build(key: KdaPreBuild):
             "kda0": key.kda0,
             "write_idx": key.write_idx,
             "st_cm": (CM_NT | CM_DEV) if key.stream_states else 0,
+            "ring": key.ring,
             "vals_all": vals_all(s, ns),
             "lines": key.lines,
             "put": mb.put,
@@ -1039,6 +1100,9 @@ def build(key: KdaPreBuild):
                 "st_idx": st_idx,
                 "st_stride": st_stride,
                 "num_acc": num_acc,
+                "ring_kd": ring_kd,
+                "ring_v": ring_v,
+                "ring_beta": ring_beta,
                 "core_out": core_out,
             },
         }
@@ -1113,6 +1177,9 @@ def build(key: KdaPreBuild):
         st_idx: Int64,
         st_stride: Int32,
         num_acc: Int64,
+        ring_kd: Int64,
+        ring_v: Int64,
+        ring_beta: Int64,
         core_out: Int64,
         scratch: Int64,
         layer: Int32,
@@ -1147,6 +1214,9 @@ def build(key: KdaPreBuild):
             st_idx,
             st_stride,
             num_acc,
+            ring_kd,
+            ring_v,
+            ring_beta,
             core_out,
             scratch,
             layer,
@@ -1191,12 +1261,19 @@ def kda_pre(
     health,
     alarm,
     tl=None,
+    ring=None,
 ):
     """Host launcher. ``conv_state`` [slots, dim, state_len] or a transposed view
     of [slots, state_len, dim] (strides read); ``rstate`` [slots, 12, 128, 128]
-    fp32; ``st_idx`` [R, >= L] int32; ``scratch`` zeroed before the step's first
-    layer (tags are a layer's); ``epoch`` a device int32 bumped once a step and
-    ``layer`` this launch's slot below ``TAG_SLOTS``."""
+    fp32; ``st_idx`` [R, >= L] int32 ([R, >= 1] with ``ring``, a
+    ``KDAReplaySSMRing`` of >= R rows and length L, iff ``key.ring``);
+    ``scratch`` zeroed before the step's first layer (tags are a layer's);
+    ``epoch`` a device int32 bumped once a step and ``layer`` this launch's slot
+    below ``TAG_SLOTS``."""
+    assert key.ring == (ring is not None)
+    if ring is not None:
+        assert ring.rows >= key.tokens // key.qlen and ring.length == key.qlen
+        assert ring.kd.shape[1:] == (NH, key.qlen, 2 * HD)
     f = build(key)
     _run_compiled(
         f,
@@ -1223,6 +1300,9 @@ def kda_pre(
         st_idx.data_ptr(),
         st_idx.stride(0),
         num_acc.data_ptr(),
+        ptr(ring.kd if ring is not None else None),
+        ptr(ring.v if ring is not None else None),
+        ptr(ring.beta if ring is not None else None),
         core_out.data_ptr(),
         scratch.data_ptr(),
         layer,

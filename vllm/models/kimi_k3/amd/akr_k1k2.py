@@ -162,6 +162,12 @@ def k1_launch(
     return lib.kda_mono_decode(*args, **kw)
 
 
+# K2Build fields the entry does not take, at the value of a launch it serves: DSA
+# head groups / whole-request query length, and a launch up to the MoE front
+# (experts=False).
+_STOCK_ONLY = {"dsa_groups": 1, "dsa_qlen": 0, "experts": True}
+
+
 def k2_launch(runner, key, **kw) -> bool:
     """K2 of a layer on the amd_kernels port: True when it ran (kw as the stock
     `k2_launch`, `out` written), False to let the stock K2 run (an MLA / DSA M1b in the
@@ -169,11 +175,16 @@ def k2_launch(runner, key, **kw) -> bool:
     tail = getattr(runner, "akr_k2", None)
     if tail is None or key.m1b_qlen or key.m1c or key.dsa:
         return False
+    if any(getattr(key, name) != value for name, value in _STOCK_ONLY.items()):
+        return False
     lib = _k2_lib()
     build = {
-        f.name: getattr(key, f.name) for f in dataclasses.fields(key) if f.name != "opt"
+        f.name: getattr(key, f.name)
+        for f in dataclasses.fields(key)
+        if f.name != "opt" and f.name not in _STOCK_ONLY
     }
     for drop in (
+        "front",
         "m1b_in",
         "m1c_in",
         "dsa_in",

@@ -10,6 +10,7 @@ capture. ``prepare_kv`` binds it to every KV cache vLLM allocates. Each step
 ``plan`` returns a ``Step`` or None; ``Step.layer(i)`` is the kernel replacing
 decoder layer i (None for vLLM's layers). Weight reloads are not supported."""
 
+import os
 from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any, NamedTuple
@@ -33,7 +34,9 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import (
     AUTO,
     OFF,
     DsaM1Layer,
+    WideDsaLayer,
     dsa_reasons,
+    wide_dsa_modes,
     width_served,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import (
@@ -54,10 +57,14 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import (
+    WideLayer,
+    WideRuntime,
+)
 
 logger = init_logger(__name__)
 
-Kernel = WholeLayer | FfnLayer | MlaOpsLayer | DsaM1Layer
+Kernel = WholeLayer | FfnLayer | MlaOpsLayer | DsaM1Layer | WideDsaLayer | WideLayer
 
 
 class Step(NamedTuple):
@@ -74,11 +81,16 @@ class Step(NamedTuple):
 
 
 def step_reason(
-    attn_metadata, kda_prefix: str, width: int, mla_prefix: str = ""
+    attn_metadata,
+    kda_prefix: str,
+    width: int,
+    mla_prefix: str = "",
+    q: int | None = None,
 ) -> str | None:
     """None if a step's KDA and MLA metadata (identical on every TP rank) are a
-    pure spec-verify step of whole uniform requests filling ``width`` rows, else
-    why not."""
+    pure spec-verify step of whole uniform requests of ``q`` rows (the
+    speculative tokens + 1; needed with ReplaySSM, whose state indices are
+    [R, 1]) filling ``width`` rows, else why not."""
     if not isinstance(attn_metadata, dict):
         return "no metadata"
     m: Any = attn_metadata.get(kda_prefix)
@@ -86,9 +98,18 @@ def step_reason(
         return "not spec-verify"
     if m.num_prefills or m.num_decodes or m.num_spec_decodes < 1:
         return "not pure decode"
-    q = m.spec_state_indices_tensor.size(-1)
-    if m.uniform_spec_sequence_length != q or m.num_spec_decodes * q != width:
+    rows = m.spec_state_indices_tensor.size(-1)
+    if getattr(m, "replayssm_commit", None) is not None:
+        # ReplaySSM keeps one state slot a request: its rows are the window's
+        rows = q
+    if (
+        rows is None
+        or (q is not None and rows != q)
+        or m.uniform_spec_sequence_length != rows
+        or m.num_spec_decodes * rows != width
+    ):
         return "not uniform"
+    q = rows
     if mla_prefix:
         a: Any = attn_metadata.get(mla_prefix)
         if a is None or a.decode is None:
@@ -164,7 +185,15 @@ class SpecializedDecode:
             # the M1 layers' metadata: their MLAAttention's
             wrapper = backbone.layers[ffn[0]].self_attn.mla_attn
             runner.mla_prefix = wrapper.mla_attn.layer_name
+        runner.dsa_layers = tuple(ffn)
         dsa = self._dsa_widths(ffn, config.widths)
+        # a wide step's DSA layers where the narrow ones run the DSA path, per
+        # width (``dsa.wide_dsa_modes``; default aiter at 32 rows, vLLM's DSA
+        # layers at 64; at DCP8 too)
+        wide_modes = wide_dsa_modes(config.wide) if dsa else {}
+        wide_dsa = [
+            w for w in config.wide if w in wide_modes and width_served(runner, w)
+        ]
         mla_kernel = FfnLayer if m1 else MlaOpsLayer
         self.kernels: dict[int, dict[int, Kernel]] = {
             w: {
@@ -183,6 +212,32 @@ class SpecializedDecode:
             k for k in self.kernels[config.widths[0]].values()
             if isinstance(k, WholeLayer)
         ]  # fmt: skip
+        # Kimi-K3.1 steps past MAX_ROWS: the KDA layers' wide launches, the DSA
+        # layers dsa_front + K2 between them at the VLLM_KIMI_SD_WIDE_DSA widths
+        # (else vLLM's), the other layers vLLM's
+        self.wide: WideRuntime | None = None
+        if config.wide:
+            # VLLM_KIMI_SD_WIDE_LAYERS (debugging): the KDA layers served wide
+            # (the others run vLLM's layer at the wide widths)
+            only = os.environ.get("VLLM_KIMI_SD_WIDE_LAYERS")
+            wide = [i for i in whole if not only or str(i) in only.split(",")]
+            if wide:
+                self.wide = WideRuntime(backbone, wide, config.wide, config.q)
+            for w in config.wide:
+                by: dict[int, Kernel] = {}
+                if self.wide is not None:
+                    by.update({i: WideLayer(self.wide, i, w) for i in wide})
+                if w in wide_dsa:
+                    wd = {
+                        i: WideDsaLayer(backbone.layers[i], runner, w, wide_modes[w])
+                        for i in ffn
+                    }
+                    # the runner's epoch: once a step, before its first launch
+                    for i, k in wd.items():
+                        k.first = i == min(ffn)
+                    by.update(wd)
+                if by:
+                    self.kernels[w] = by
         self.mla: list[FfnLayer] = [
             k for k in self.kernels[config.widths[0]].values()
             if isinstance(k, FfnLayer)
@@ -202,13 +257,23 @@ class SpecializedDecode:
         if not m1 and dsa:
             dk = self.kernels[dsa[0]][ffn[0]]
             k = dk.key  # type: ignore[union-attr]
-            how = "its own launch" if k.standalone else "in K2"
-            how += ", the top-k fold" if k.fold else ""
-            pre = "D1a, the indexer's scoring, " if getattr(dk, "pre", False) else ""
-            mla = (
-                f"{pre}DSA split-K attention ({k.splits} splits, {how}), then K2, "
-                f"at widths {dsa}; else vLLM's ops"
-            )
+            if k is None:
+                mla = (
+                    f"DSA at DCP{runner.dcp}: the LSE combine in K2 at widths "
+                    f"{dsa + wide_dsa}; else vLLM's ops"
+                )
+            else:
+                how = "its own launch" if k.standalone else "in K2"
+                how += ", the top-k fold" if k.fold else ""
+                pre = (
+                    "D1a, the indexer's scoring, " if getattr(dk, "pre", False) else ""
+                )
+                if getattr(dk, "front", None) is not None:
+                    pre = "dsa_front (the prologue, indexer scoring and top-k), "
+                mla = (
+                    f"{pre}DSA split-K attention ({k.splits} splits, {how}), then "
+                    f"K2, at widths {dsa + wide_dsa}; else vLLM's ops"
+                )
         elif not m1:
             mla = "vLLM's ops"
         logger.info(
@@ -222,8 +287,9 @@ class SpecializedDecode:
 
     def _dsa_widths(self, ffn: list[int], widths) -> list[int]:
         """The widths whose DSA layers run ``DsaM1Layer`` (``VLLM_KIMI_SD_DSA``):
-        every TP rank's DSA layers served (``dsa.dsa_reasons``), one request a
-        step. ``auto`` logs why not and runs vLLM's ops, ``split`` raises."""
+        every TP rank's DSA layers served (``dsa.dsa_reasons``), whole requests a
+        step whose slices fit the grid. ``auto`` logs why not and runs vLLM's
+        ops, ``split`` raises."""
         runner, cpu = self.runner, get_tp_group().cpu_group
         mode = dsa_mode()
         if mode == OFF or not ffn or not dsa_model(self.backbone.config):
@@ -250,8 +316,9 @@ class SpecializedDecode:
         served = [w for w in widths if width_served(runner, w)]
         if not served:
             why = (
-                f"VLLM_KIMI_SD_DSA={mode} serves one request a step "
-                f"({runner.num_spec + 1} rows), none of the widths {list(widths)}"
+                f"VLLM_KIMI_SD_DSA={mode} serves whole requests of "
+                f"{runner.num_spec + 1} rows whose slices fit the grid, none of "
+                f"the widths {list(widths)}"
             )
             if mode != AUTO:
                 raise ValueError(f"Kimi-K3 specialized decode: {why}")
@@ -270,15 +337,21 @@ class SpecializedDecode:
             return None
         return state[1].data_ptr(), state[1].numel()
 
-    def prepare_kv(self) -> None:
+    def prepare_kv(self, kv_cache_config=None) -> None:
         """Checks and binds the KDA states and MLA caches vLLM just bound (the
-        CUDA-graph memory profiling cache, then the real one)."""
+        CUDA-graph memory profiling cache, then the real one). The wide launches
+        read each KDA layer's metadata by its KV cache group (`kv_cache_config`)."""
         self._kv = None
         if self._kv_key() is None:
             return
         caches = {k.layer.self_attn.prefix: k.caches() for k in self.kda}
         caches.update({k.wrapper.mla_attn.layer_name: k.caches() for k in self.mla})
-        agree(cache_reasons(caches), get_tp_group().cpu_group, "the KV caches")
+        reasons = cache_reasons(caches)
+        if self.wide is not None:
+            reasons += self.wide.state_reasons()
+        agree(reasons, get_tp_group().cpu_group, "the KV caches")
+        if self.wide is not None:
+            self.wide.prepare_kv(kv_cache_config)
         self._kv = self._kv_key()
 
     def plan(self, positions: torch.Tensor, intermediate_tensors) -> Step | None:
@@ -311,7 +384,18 @@ class SpecializedDecode:
             return None
         md = context.attn_metadata
         runner = self.runner
-        if step_reason(md, runner.kda_prefix, width, runner.mla_prefix) is not None:
+        if (
+            step_reason(
+                md,
+                runner.kda_prefix,
+                width,
+                # no M1 layers in a wide step (Kimi-K3.1: its DSA layers check
+                # their own metadata)
+                "" if width in self.config.wide else runner.mla_prefix,
+                self.config.q,
+            )
+            is not None
+        ):
             return None
         assert isinstance(md, dict)
         if self._kv_key() != self._kv:

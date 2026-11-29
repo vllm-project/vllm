@@ -6,7 +6,10 @@ from typing import Any
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backends.recoverssm_metadata import RecoverSSMMetadata
+from vllm.v1.attention.backends.recoverssm_metadata import (
+    RecoverSSMMetadata,
+    RecoverSSMPostprocessMetadata,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -48,8 +51,18 @@ class RecoverSSMState:
         if isinstance(num_sampled, int) or step is None:
             return
 
-        for metadata in step:
-            postprocess_meta = metadata.commit_recoverssm_state(num_sampled)
+        posts: list[RecoverSSMPostprocessMetadata | None] = []
+        rest = list(step)
+        while rest:
+            kind = type(rest[0])
+            commit = getattr(kind, "commit_recoverssm_states", None)
+            if commit is None:
+                posts.append(rest.pop(0).commit_recoverssm_state(num_sampled))
+                continue
+            posts += commit([m for m in rest if type(m) is kind], num_sampled)
+            rest = [m for m in rest if type(m) is not kind]
+
+        for postprocess_meta in posts:
             if postprocess_meta is None:
                 continue
             assert state_indices is not None

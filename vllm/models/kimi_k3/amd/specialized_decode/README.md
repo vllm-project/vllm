@@ -29,16 +29,85 @@ but at 32 and 64 rows they lose to vLLM's decode, so a served step is capped at 
 
 Kimi-K3.1 DSA layers run vLLM's prologue and indexer, then K2 runs the sparse
 MLA itself (`VLLM_KIMI_SD_DSA`, default `auto`): split-K attention over the
-indexer's top-k (`VLLM_KIMI_SD_DSA_SPLITS` slices per row, 16 by default) on
+indexer's top-k (`VLLM_KIMI_SD_DSA_SPLITS` slices per row, 16 by default,
+fewer once rows x slices exceed the grid) on
 K2's top CTAs, with the logical-to-physical index conversion folded in
 (`VLLM_KIMI_SD_DSA_FOLD`), then the split combine, the bf16 W_UV and the gate,
 then o_proj and the latent MoE. `split` runs the attention as its own launch
 before K2, `off` keeps vLLM's sparse MLA (K2 then takes the gated attention
 output). `auto` runs `fused` at DCP1 with the `fp8_ds_mla` cache, a top-k of 2048,
-a bf16 W_UV (no AITER FP4 / FP8 MLA bmms) and one request a step, else falls
-back to `off` and logs why. DSA layers never
+a bf16 W_UV (no AITER FP4 / FP8 MLA bmms) and whole requests a step whose
+slices fit the grid (the fold reads each token's request's block-table row),
+else falls back to `off` and logs why. At DCP8 `auto` runs vLLM's prologue (the
+indexer scores the rank's key shard), query gather and sparse attention of the
+96 gathered heads over the rank's KV shard, then K2, whose M1b combines the
+ranks' partials by LSE over peer memory, then W_UV, the gate, o_proj and the MoE;
+with `VLLM_KIMI_SD_DSA_FRONT=1` the front scores the rank's key shard (every row
+with local keys, the selected keys' scores into the indexer's `dcp_scores`),
+and with `VLLM_KIMI_SD_DSA_DCP_ATTN=k2` K2 attends the merged stream itself (a
+CTA a token and group of 12 heads, up to 32 rows). With the front up to 32 rows,
+its own query gather replaces vLLM's (the rank's 12 heads pushed to every rank's
+peer memory as tagged bf16 pairs, the 96 read back in the same launch;
+`VLLM_KIMI_SD_DSA_DCP_QG=0`: vLLM's) and, with K2's stage, its score gather
+replaces the all-gather the merge reads (`VLLM_KIMI_SD_DSA_DCP_SG=0`: the
+all-gather).
+`VLLM_KIMI_SD_DSA_FRONT=1` (default 0) runs the
+prologue, the MXFP4 indexer's scoring and the exact top-k as one launch
+(`dsa_front`) where it serves the layer and the step; elsewhere the layer runs
+D1a (`VLLM_KIMI_SD_DSA_PROLOGUE=1`) or vLLM's prologue. With both, D1a runs up
+to its 16 rows (with the indexer's scoring and top-k it beats the front there:
+~69 / 82 vs 137 / 167 us at 8 / 16 rows, 128K) and the front past them. DSA layers never
 run M1. Eligible KDA layers retain K1/K2. Prefill and unsupported decode batches
 use the standard layer path.
+
+**Wide steps** (Kimi-K3.1 spec verify at 6 or 8 rows a request, 16 < rows <= 64:
+2 .. 8 requests of q rows, e.g. 24, 32, .. 64 at DSpark k = 7; under FULL decode
+graphs the captured request counts only; the GEMMs take the smallest 16, 32 or
+64-row tile that holds the rows): each KDA layer is
+one persistent launch from sgl-project/sgl-amd-mono's K3.1 wide path
+(`mono/wide/`, `runtime/wide.py`): the previous KDA layer's MoE tail (latent
+all-reduce + RMSNorm + up_proj + shared partials), AttnRes, in_proj, KDA (a
+task a request and head; vLLM's spec-decode states, or with `--use-replayssm`
+the request's one state slot read and the layer's ring written, as K1's ring
+mode), o_proj + reduce-scatter,
+the MLP AttnRes and the MoE front (router top-16, latent down, shared experts),
+then vLLM's routed experts (AITER) on the launch's latent. Inside a run of KDA
+layers the stream is column-sharded; a run's last launch also gathers the
+stream's columns of every rank in-kernel (pushed to each peer at the
+reduce-scatter + residual, copied out at the launch's end), its MoE tail runs as
+vLLM ops, and vLLM's tensors go to the next layer. A run's entry is one Triton
+kernel (the stream's columns, the bank's new blocks; the step's first also bumps
+the launches' epoch). An AttnRes
+block-write KDA layer (12, 24, .. 84) starts a run and writes its block
+in-kernel (the host writes the same block, the stream entering the layer, into
+vLLM's bank). Each KDA layer reads the state slots of its KV cache group; the
+next launch reads the routed experts' output in place. The launch reads the
+router, latent down and shared gate_up weights as one tensor: when the
+deployment serves wide steps, `KimiMoE` creates the three parameters as row
+views of one tensor before the weights load (`wide.lay_out_front`), so vLLM's
+ops, K2 and the launch read the same storage. Layer 0 runs vLLM's ops at these
+widths; the DSA layers too, except at the `VLLM_KIMI_SD_WIDE_DSA` widths (`k2` or
+`aiter`: every wide width, `0`: none, `32:aiter,64:k2`: per width; default
+`32:aiter`). `k2` runs each DSA layer between the runs as at <= 16 rows (the
+prologue: `dsa_front` with `VLLM_KIMI_SD_DSA_FRONT=1`, else vLLM's ops; then K2
+with the sparse attention, M1b, o_proj and the latent MoE) on the tensors a
+run's exit hands over (the full prefix_sum and prefix_delta,
+vLLM's bank); the next run's entry reads K2's prefix_sum and MoE output
+(`dsa.WideDsaLayer`). `=aiter` ends that K2 launch with the MoE front (route,
+latent down, shared experts) and runs the routed experts as vLLM's AITER MoE, as
+the KDA layers do; `VLLM_KIMI_SD_WIDE_DSA_FRONT=0` keeps vLLM's prologue before
+K2. At 64 rows none of these beats vLLM's DSA layers (MI350X and MI355X); at 32
+rows on MI355X `aiter` does (~2.5% decode tok/s; at DCP8 +1.5%), hence the
+default, at DCP1 and DCP8. With `VLLM_KIMI_SD_DSA_PROLOGUE=1` the prologue of a
+wide DSA layer up to `VLLM_KIMI_SD_WIDE_DSA_PRE` rows (default 32, 0: off) is
+D1a, 16 rows a launch (each launch past the first on a mailbox slot below K2's
+no DSA layer takes); wider, each launch reads every projection weight again and
+vLLM's prologue is faster. At DCP1 and 128K-token requests `dsa_front` costs
+225 / 286 / 315 / 353 us at 32 / 48 / 56 / 64 rows, more than vLLM's prologue,
+scoring and top-k. The MXFP4 indexer scores and selects a wide step's rows (up
+to 64) as one tile (`fp4_indexer.MIN_DECODE_TILE`).
+`VLLM_KIMI_SD_WIDE=0` turns the wide steps off (they run vLLM's decode);
+`VLLM_KIMI_SD_WIDE_LAYERS=1,2,..` (debugging) serves only those KDA layers wide.
 
 ## Enabling
 
@@ -60,7 +129,10 @@ flag that defaults to 1 and is ignored without it: `VLLM_K31_BEAT_MARKOV`,
 `VLLM_K31_BEAT_DRAFTMETA`, `VLLM_K31_BEAT_K2SYNC`, `VLLM_K31_BEAT_EAGERPREP`,
 `VLLM_K31_BEAT_KDAK1`, `VLLM_K31_BEAT_DRAFTFC`, `VLLM_K31_BEAT_LOGITSAG`,
 `VLLM_K31_BEAT_MARKOVTP`, `VLLM_K31_BEAT_CTXKV`,
-`VLLM_K3_INDEXER_SAMPLED_TOPK` and `VLLM_KIMI_SD_DSA_PROLOGUE_INDEXER` (the last only with `VLLM_KIMI_SD_DSA_PROLOGUE=1`,
+`VLLM_K3_INDEXER_SAMPLED_TOPK`, `VLLM_K3_INDEXER_LOGITS` (the MXFP4 indexer's
+decode logits from `ops/fp4_indexer_logits.py`: AITER's
+`pa_mqa_logits_fp4_rowgroup` scores bit for bit, at most 8 rows a request and 4
+requests) and `VLLM_KIMI_SD_DSA_PROLOGUE_INDEXER` (the last only with `VLLM_KIMI_SD_DSA_PROLOGUE=1`,
 which defaults to 0, and `VLLM_K3_FUSED_INDEXER_PREP=1`). Set one to 0 to turn
 that lever off.
 
@@ -125,6 +197,28 @@ The levers by drafter:
 - `VLLM_K31_BEAT_K2SYNC`, `_EAGERPREP`, `_KDAK1`, `VLLM_K3_INDEXER_SAMPLED_TOPK`
   and the DSA prologue indexer touch only the target.
 
+`VLLM_K31_DRAFT_MONO=1` (default 0): the release draft's decoder layers run as
+persistent FlyDSL launches (`draft/`), for draft forwards of at most 16 rows
+(two requests' 7-row blocks; wider ones run the stock forward; past 8 rows
+gate_up's normed rows are in LDS a K half at a time). A first launch (layer 0's head from the
+embeddings: input_layernorm, the qkv GEMV, q / k RMSNorm, neox RoPE, the bf16
+K / V insert), then per layer the FlyDSL SWA attention and one launch from its
+output to the next layer's head (o_proj, its all-reduce over peer memory, the
+residual add + post_attention_layernorm, gate_up, SiLU x up, down, its
+all-reduce, the residual add + the next input_layernorm, the next head); the
+last layer's ends in the final norm. 224 worker CTAs stream the weights, 32
+reducer CTAs sum the all-reduces. `VLLM_K31_DRAFT_MONO_HEAD=0` keeps vLLM's
+heads (qkv_proj .. the cache write) and runs only the tails. BF16 weights read
+in place, the stock ops' bf16 rounding points; not bit-equal (GEMV order).
+With the heads, the first launch also gathers the embedding rows (EMBEDREP's
+replicated table; `VLLM_K31_DRAFT_MONO_EMBED=0`: vLLM's lookup), and the 7
+Markov sampling steps of a one-request draft run as one persistent Triton
+launch (`draft/markov.py`): this rank's lm_head shard is its vocabulary slice
+(no logits all-gather), each step's rank maxima are exchanged over the draft's
+peer memory; the stock lever's (MARKOV + MARKOVTP) arithmetic, noise draws and
+tokens, bit-equal. It is opt-in (`VLLM_K31_DRAFT_MONO_MARKOV=1`; default the
+stock lever): a served GSM8K run stalled in it.
+
 The release draft's sliding-window cache group turns off fine-grained
 (`--prefix-match-unit`) prefix-cache hits: vLLM's sliding-window manager needs
 block-aligned lookups.
@@ -140,6 +234,10 @@ no KV cache interleave (it writes the slots vLLM maps), but at DCP8 vLLM's AITER
 MLA backend serves DSpark at interleave 1 only. A DSA model (Kimi-K3.1) runs no
 M1, so none of the DCP1 limits apply to it; at any other max_num_seqs it serves
 steps up to 8 rows (`FALLBACK_ROWS`) and runs wider steps with vLLM's decode.
+Kimi-K3.1 at 5 or 7 speculative tokens serves steps up to 64 rows (the wide
+steps; pass their widths, e.g. 24, 32, 40, 48, 56 and 64, in
+`--cudagraph-capture-sizes`; a step of an uncaptured request count is padded),
+its narrow steps up to 16.
 
 M1 also needs the `ROCM_AITER_MLA` attention backend (it reads AITER MLA's decode
 metadata), an fp8 E4M3 KV cache (`fp8` or `fp8_e4m3`) and MLA's W_UK / W_UV as
@@ -158,8 +256,16 @@ If you request the specialized decode for anything else, startup fails with one
   context parallelism, EPLB, DBO, LoRA, AITER off, unsupported KV connectors,
   routed-expert capture, sleep mode, CPU weight offload, weight updates,
   no speculative decoding, an unserved max_num_seqs / speculative tokens / DCP,
-  adaptive verification, dynamic speculative decoding, ReplaySSM / RecoverSSM,
+  adaptive verification, dynamic speculative decoding, ReplaySSM without
+  speculative decoding, RecoverSSM records (`VLLM_ROCM_KDA_REPLAYSSM=recoverssm`),
   the V1 model runner, `STOCK_TORCH_COMPILE`, another model's shapes, another GPU.
+  With speculative decoding, `--use-replayssm` runs K1 (and the wide launches)
+  in ring mode: it reads
+  each request's single state slot and records the verified positions in the
+  KDA layer's ring, which the commit after sampling folds into the state
+  (`ops/kda_replayssm.py`: one launch for every KDA layer of every KV cache
+  group; `kda_metadata.kda_replayssm_mode` picks the ring under this backend,
+  K3's RecoverSSM records elsewhere).
 - **Loaded weights, when the model state builds the executor:** each kernel
   layer's weight shapes and dtypes and the MoE backend (`AITER_MXFP4_BF16`, K3
   SiTU). Each MLA layer's attention backend, shapes, gate, DCP setup, fp8 E4M3
@@ -184,9 +290,12 @@ requests get the reserved null state slot and one accepted token, and the kernel
 serve them like real ones. To capture every width exactly, pass them in
 `--cudagraph-capture-sizes`.
 
-Every launch's mailbox tag is the step epoch and a slot: K1 and M1a use the layer
-index, K2 (and the M1b it runs) 128 + the layer index. The peer buffer holds K2's
-regions, then M1a's gathered query, then M1b's partials (both M1 at DCP8 only). A
+Every launch's mailbox tag is the step epoch and a slot: K1, M1a and `dsa_front`
+use the layer index, K2 (and the M1b it runs) 128 + the layer index. The peer
+buffer holds K2's regions, then M1a's gathered query (M1 at DCP8 only; without
+M1 at DCP8 `dsa_front`'s bf16 QG of up to 32 rows, the same bytes), then M1b's
+partials (at DCP8: M1's or the DSA layers'); `dsa_front`'s gathered scores (SG)
+sit past K2's sentinel and RLOGP regions. A
 region is reused by the next layer only after K2's all-reduce, which every rank
 reaches past its M1b.
 
@@ -245,14 +354,18 @@ runtime/
                  and indexer, then K2 with the split-K sparse MLA)
     runner.py    per-rank launch state: scratch, step epoch, health, peers
     peer.py      peer memory and TP agreement (adapted from ROCm/ATOM, MIT)
+    wide.py      Kimi-K3.1's wide steps: the KDA layers' launches, the routed
+                 experts between them, a run's exit
 mono/            kernel source
     layer.py     K2
     attention/   kda.py (K1), mla.py (M1a), mla_back.py (M1b),
                  mla_attn.py + mla_attn_geom.py (M1c), dsa_attn.py (DSA
                  split-K sparse MLA) + dsa_fold.py (its top-k fold's block
-                 division), back.py
+                 division), dsa_front.py (the DSA prologue, indexer scoring
+                 and top-k in one launch), back.py
     stages/      moe.py, gemv.py
     common/      device ops, mailbox sync, MX helpers, plan / build keys
                  (adapted from ROCm/ATOM atom/mono, MIT)
     abi.py       the error-word layout
+    wide/        the wide KDA layer launch (adapted from sgl-amd-mono, Apache-2.0)
 ```

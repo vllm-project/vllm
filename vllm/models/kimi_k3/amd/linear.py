@@ -505,6 +505,14 @@ class KimiMoE(nn.Module):
             self.routed_expert_norm = None
             self.routed_expert_up_proj = None
             self.routed_output_transform = None
+        if self.use_latent_moe and self.shared_experts is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import (
+                lay_out_front,
+            )
+
+            # the specialized decode's wide launch reads the router, latent down
+            # and shared gate_up weights as one tensor
+            lay_out_front(get_current_vllm_config(), self)
 
         # --moe-backend aiter_mega_moe (P/D prefill node): EP over the TP
         # group through AITER MegaMoEV2 for the routed experts only.

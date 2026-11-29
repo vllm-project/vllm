@@ -397,6 +397,40 @@ def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:
     metadata.commit_recoverssm_state.assert_called_once_with(num_sampled)
 
 
+def test_recoverssm_commits_groups_of_one_metadata_class_together() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    class Grouped(RecoverSSMMetadata):
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def commit_recoverssm_state(self, num_accepted_tokens):
+            raise AssertionError("committed one group alone")
+
+        @classmethod
+        def commit_recoverssm_states(cls, step, num_accepted_tokens):
+            calls.append(tuple(m.name for m in step))
+            return [None] * len(step)
+
+    single = Mock(spec=RecoverSSMMetadata)
+    single.commit_recoverssm_state.return_value = None
+    step = {"a": Grouped("a"), "s": single, "b": Grouped("b")}
+    groups = [
+        [SimpleNamespace(layer_names=[n], metadata_builders=[object()])] for n in step
+    ]
+    state = RecoverSSMState()
+    num_sampled = torch.tensor([2], dtype=torch.int32)
+    state.record_step(step, groups, for_capture=False)  # type: ignore[arg-type]
+    state.commit_step(
+        num_sampled,
+        torch.tensor([0], dtype=torch.int32),
+        state_indices=None,
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+    )
+    assert calls == [("a", "b")]
+    single.commit_recoverssm_state.assert_called_once_with(num_sampled)
+
+
 @pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")
 @pytest.mark.parametrize(
     ("computed", "sampled", "expected_column"),

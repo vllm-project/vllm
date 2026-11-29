@@ -105,10 +105,10 @@ def _inputs(S: int, nb: int, seed: int = 0):
     return w
 
 
-def _launch(key, w, scratch, epoch, health, flags, idx=None):
+def _launch(key, w, scratch, epoch, health, flags, idx=None, layer=3):
     """``idx``: the indexer's cache, slots and top-k rows (``key.idx``); the
     query's MXFP4 and head weights come back as ``iq_pay``, ``iq_sc``,
-    ``iw``."""
+    ``iw``. Launches of one epoch need distinct ``layer`` slots."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre as d
 
     S = key.tokens
@@ -140,7 +140,7 @@ def _launch(key, w, scratch, epoch, health, flags, idx=None):
         ik_out=out["ik"],
         iv_out=out["iv"],
         scratch=scratch,
-        layer=3,
+        layer=layer,
         epoch=epoch,
         health=health,
         alarm=flags.data_ptr(),
@@ -383,6 +383,83 @@ def test_d1a_graph_replay(idx: bool) -> None:
             assert torch.equal(got[k], eager[k]), (seed, k)
         for k in got_state:
             assert torch.equal(got_state[k], live[k]), (seed, k)
+
+
+def _opt_launches(S, nb, opt, seeds, n=4):
+    """``n`` D1a launches (layer slots 0 .. n - 1, one scratch, input sets
+    ``seeds[0]`` + i) after one epoch bump, captured once, then replayed over
+    the input sets ``seeds[1:]`` -> every replay's outputs and inputs."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre as d
+
+    key = d.DsaPreBuild(
+        tokens=S, nblocks=nb, delta=True, idx=True, iw_scale=0.0125, opt=opt
+    )
+    scratch = torch.zeros(d.scratch_bytes(key), dtype=torch.uint8, device="cuda")
+    epoch, health, flags = _state()
+    ws = [_inputs(S, nb, seed=seeds[0] + i) for i in range(n)]
+    ixs = [_indexer_state(S, seed=seeds[0] + 50 + i) for i in range(n)]
+    outs = [None] * n
+
+    def step():
+        epoch.add_(1)
+        for i in range(n):
+            outs[i] = _launch(
+                key, ws[i], scratch, epoch, health, flags, idx=ixs[i][1], layer=i
+            )
+
+    step()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    res = []
+    for seed in seeds[1:]:
+        for i in range(n):
+            fresh = _inputs(S, nb, seed=seed + i)
+            for k in ("prefix", "delta", "blocks", "slots", "kv_cache"):
+                ws[i][k].copy_(fresh[k])
+            ixs[i][0].copy_(_indexer_state(S, seed=seed + 50 + i)[0])
+            ixs[i][1]["topk"].fill_(7)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert not health.any() and not flags.any()
+        got = []
+        for i in range(n):
+            r = {k: v.clone() for k, v in outs[i].items()}
+            for k in ("prefix", "blocks", "kv_cache"):
+                r[k] = ws[i][k].clone()
+            r["ik_storage"] = ixs[i][0].clone()
+            r["topk"] = ixs[i][1]["topk"].clone()
+            got.append(r)
+        res.append(got)
+    return res
+
+
+def _opts_tested():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre as d
+
+    return sorted(
+        {d.OPT_SLICE, d.OPT_UKV, d.OPT_IQ, d.OPT_UKP, d.DSA_PRE_OPT} - {0}
+    )
+
+
+@needs_gfx950
+@pytest.mark.parametrize("S", [1, 8, 12, 16])
+@torch.inference_mode()
+def test_d1a_opts_bit_equal(S: int) -> None:
+    """Every DsaPreBuild.opt build (and the default) writes what opt 0 writes,
+    bit for bit: the outputs, the KV and indexer caches, the top-k rows and the
+    AttnRes prefix / blocks, over a graph of four launches on one scratch
+    replayed over new inputs."""
+    nb = 4
+    seeds = [11, 200, 300]
+    ref = _opt_launches(S, nb, 0, seeds)
+    for opt in _opts_tested():
+        got = _opt_launches(S, nb, opt, seeds)
+        for r, (rr, gg) in enumerate(zip(ref, got)):
+            for i, (a, b) in enumerate(zip(rr, gg)):
+                for k in a:
+                    assert torch.equal(a[k], b[k]), (opt, r, i, k)
 
 
 @needs_gfx950

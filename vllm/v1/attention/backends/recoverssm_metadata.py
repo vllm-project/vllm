@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import abc
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -24,3 +25,11 @@ class RecoverSSMMetadata(abc.ABC):
         self, num_accepted_tokens: torch.Tensor
     ) -> RecoverSSMPostprocessMetadata | None:
         raise NotImplementedError
+
+    @classmethod
+    def commit_recoverssm_states(
+        cls, step: Sequence["RecoverSSMMetadata"], num_accepted_tokens: torch.Tensor
+    ) -> Sequence[RecoverSSMPostprocessMetadata | None]:
+        """The commits of a step's KV cache groups whose metadata is of this
+        class, in one call (a subclass may fuse them)."""
+        return [m.commit_recoverssm_state(num_accepted_tokens) for m in step]
