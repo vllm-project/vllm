@@ -397,6 +397,11 @@ class WorkerWrapperBase:
             self.worker = worker_class(**kwargs)
             self._worker_extension_cls = worker_extension_cls
             if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                from vllm.plugins.builtin_live_reload import (
+                    register_builtin_live_reload,
+                )
+
+                register_builtin_live_reload()
                 self._bind_live_runtime_rpcs()
 
     def _bind_live_runtime_rpcs(self) -> None:
