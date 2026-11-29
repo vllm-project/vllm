@@ -33,7 +33,6 @@ from .layout import (
     SLOTS,
     TILE_M,
     TOPK,
-    TRACE_CTAS,
     X_BYTES,
     EpGeometry,
     LocalLayout,
@@ -57,7 +56,6 @@ class DispatchSort:
         num_ctas: int,
         warps: int = 8,
         slots: int = 4,
-        trace: bool = False,
         pdl: bool = False,
         direct_write_home_rank: bool = False,
         stream_group: int = 0,
@@ -71,8 +69,6 @@ class DispatchSort:
         self.num_ctas = num_ctas
         self.warps = warps
         self.slots = slots
-        self.trace = trace
-        assert not trace or num_ctas <= TRACE_CTAS
         self.pdl = pdl
         # To sort, an extra warp per CTA counts its share of this rank's pairs
         # per expert while the others push (into send_hist); the last one
@@ -114,19 +110,6 @@ class DispatchSort:
         self.ll = LocalLayout(cap, geo)
         self.threads = (warps + int(sort)) * 32
         assert self.threads >= geo.sort_experts
-
-    @cute.jit
-    def _stamp(self, lws, kernel_id: int, slot: int):
-        if cutlass.const_expr(self.trace):
-            bidx, _, _ = cute.arch.block_idx()
-            tidx, _, _ = cute.arch.thread_idx()
-            if tidx == 0:
-                addr = (
-                    lws
-                    + self.ll.trace
-                    + Int64((kernel_id * TRACE_CTAS + bidx) * 8 + slot) * 8
-                )
-                ptx.st_b64(addr, ptx.globaltimer())
 
     @cute.jit
     def __call__(
@@ -198,7 +181,6 @@ class DispatchSort:
             if cutlass.const_expr(self.early_trigger):
                 cute.arch.griddepcontrol_launch_dependents()
         ep = ptx.ld_volatile_b32(lws + ll.epoch)
-        self._stamp(lws, 0, 0)
         par = ep & 1
         local = ptx.ld_b64(peers + Int64(rank) * 8)
         ids_o = sl.ids + Int64(par) * sl.ids_set
@@ -310,7 +292,6 @@ class DispatchSort:
             slot = (slot + 1) % self.slots
             t += self.num_ctas * self.warps
 
-        self._stamp(lws, 0, 1)
         if lane == 0:
             ptx.bulk_wait(0)
             ptx.fence_proxy_async()
@@ -319,7 +300,6 @@ class DispatchSort:
                 for d in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.st_b32(pb[d] + rm_o + rank * 4, m)
         cute.arch.barrier()
-        self._stamp(lws, 0, 2)
         if cutlass.const_expr(self.stream_group > 0):
             i = tidx
             while i < self.num_segs:
@@ -347,8 +327,6 @@ class DispatchSort:
             _wait_flags(local + sl.disp_cnt, ep + 1, self.geo.num_ranks)
         if cutlass.const_expr(self.pdl and not self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()
-        self._stamp(lws, 0, 3)
-
         # ------------------------------------------------------------------
         # Phase 2: sort local pairs by expert
         # ------------------------------------------------------------------
@@ -368,8 +346,6 @@ class DispatchSort:
 
         T = self.threads
         counts = lws + ll.counts + par * self.geo.sort_experts * 4
-        self._stamp(lws, 0, 5)
-
         # per-expert padded starts (warp 0, epl experts per lane)
         if warp == 0:
             c = []
@@ -461,9 +437,7 @@ class DispatchSort:
                     ptx.fence_acq_rel_gpu()
                     ptx.st_relaxed_sys(lws + ll.tables_ready, ep + 1)
         if cutlass.const_expr(self.sort):
-            self._count_local(
-                lws, lo, hi, es, local + ids_o, lo_e, s_hist, s_base, counts
-            )
+            self._count_local(lo, hi, es, local + ids_o, lo_e, s_hist, s_base, counts)
         if cutlass.const_expr(self.stream_group > 0):
             # FC1 still issues (predicated-off) scale loads for a tile's padding
             # rows from their perm entries; point them at a row that is already
@@ -500,7 +474,6 @@ class DispatchSort:
             i += 4 * T
         if cutlass.const_expr(self.stream_group > 0):
             self._scatter_push_list(lws, m, par, s_sstart)
-        self._stamp(lws, 0, 6)
 
     @cute.jit
     def _send_counts(self, ids, m, lws, pb, rank, s_send, rh_o):
@@ -565,7 +538,7 @@ class DispatchSort:
         return res
 
     @cute.jit
-    def _count_local(self, lws, lo, hi, es, lids, lo_e, s_hist, s_base, counts):
+    def _count_local(self, lo, hi, es, lids, lo_e, s_hist, s_base, counts):
         """This CTA's local pairs per expert in s_hist, and its base in each
         expert segment from the counts cursor in s_base."""
         tidx, _, _ = cute.arch.thread_idx()
@@ -579,7 +552,6 @@ class DispatchSort:
                     ptx.atom_add_shared(s_hist + les[u] * 4, 1)
             i += 4 * T
         cute.arch.barrier()
-        self._stamp(lws, 0, 4)
         if tidx < self.geo.sort_experts:
             h = ptx.lds_b32(s_hist + tidx * 4)
             b0 = Int32(0)
@@ -967,7 +939,6 @@ class Combine:
         num_ctas: int,
         warps: int = 8,
         slots: int = 4,
-        trace: bool = False,
         dyn: bool = False,
         direct_write_home_rank: bool = False,
         chunked: bool = False,
@@ -982,8 +953,6 @@ class Combine:
         self.num_ctas = num_ctas
         self.warps = warps
         self.slots = slots
-        self.trace = trace
-        assert not trace or num_ctas <= TRACE_CTAS
         # Flat combine without completion signals: rows are stored straight
         # into the home rank's armed landing rows (`lcomb`), which the home
         # rank polls, reads and re-arms. A row is rewritten only in the next
@@ -1014,19 +983,6 @@ class Combine:
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)
         self.threads = warps * 32
-
-    @cute.jit
-    def _stamp(self, lws, kernel_id: int, slot: int):
-        if cutlass.const_expr(self.trace):
-            bidx, _, _ = cute.arch.block_idx()
-            tidx, _, _ = cute.arch.thread_idx()
-            if tidx == 0:
-                addr = (
-                    lws
-                    + self.ll.trace
-                    + Int64((kernel_id * TRACE_CTAS + bidx) * 8 + slot) * 8
-                )
-                ptx.st_b64(addr, ptx.globaltimer())
 
     @cute.jit
     def _first(self, cursor, lane, bidx, warp):
@@ -1128,7 +1084,6 @@ class Combine:
             if bidx == 0:  # noqa: SIM102
                 if tidx == 0:
                     ptx.st_b32(lws + ll.epoch, ep + 1)
-        self._stamp(lws, 1, 0)
         local = ptx.ld_b64(peers + Int64(rank) * 8)
         lo_e = rank * self.geo.local_experts
         cm = local + sl.call_m
@@ -1186,7 +1141,6 @@ class Combine:
         ll = self.ll
         tidx, _, _ = cute.arch.thread_idx()
         cute.arch.barrier()
-        self._stamp(lws, 1, 4)
         if tidx == 0:
             ptx.fence_acq_rel_gpu()
             old = ptx.atom_add_gpu(lws + ll.done, 1)
@@ -1257,16 +1211,12 @@ class Combine:
                 j += 1
             base = self._next(lws + ll.push_head, lane, base, G)
 
-        self._stamp(lws, 1, 1)
         if lane == 0:
             ptx.bulk_wait(0)
             ptx.fence_proxy_async()
         cute.arch.barrier()
-        self._stamp(lws, 1, 2)
         _signal_peers_once(lws + ll.arrive1, G, pb, sl.comb_cnt, rank)
         _wait_flags(local + sl.comb_cnt, ep + 1, self.geo.num_ranks)
-        self._stamp(lws, 1, 3)
-
         # ------------------------------------------------------------------
         # Phase 1: out[t] = sum of the partial rows of t's expert ranks
         # ------------------------------------------------------------------
@@ -1580,8 +1530,6 @@ class Combine:
                 self._chunk_done(lws, pb, rank, ep, pc, pn, units, lane, 0)
             if nu > 0:
                 self._chunk_done(lws, pb, rank, ep, cw, nu, units, lane, 0)
-        self._stamp(lws, 1, 1)
-
         ru = self.reduce_unit
         waited = Int32(-1)
         t0 = _claim(lws + ll.reduce_head, ru, lane)

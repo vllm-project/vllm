@@ -31,8 +31,6 @@ MAX_GROUPS = 64
 # Counters and flags get a line of their own: they take atomics or polls,
 # often from every CTA or rank at once.
 LINE = 128
-# DispatchSort / Combine CTAs with a slot in the (debug) phase trace.
-TRACE_CTAS = 256
 
 
 def _align(x: int, a: int) -> int:
@@ -275,8 +273,6 @@ class LocalLayout:
             ("perm", self.max_perm * 4, LINE),
             # [num_ranks * cap] local expert count of each received token row
             ("rlocal", n * cap * 4, LINE),
-            # [2 kernels][TRACE_CTAS][8] int64 phase timestamps (debug only)
-            ("trace", 2 * TRACE_CTAS * 8 * 8, LINE),
             # Streaming dispatch (sender side): push cursor, push CTA arrivals
             ("push_ctl", 4, LINE),
             ("push_arrive", 4, LINE),
@@ -363,10 +359,6 @@ class LocalLayout:
     @property
     def rlocal(self) -> int:
         return self._off["rlocal"]
-
-    @property
-    def trace(self) -> int:
-        return self._off["trace"]
 
     @property
     def push_ctl(self) -> int:

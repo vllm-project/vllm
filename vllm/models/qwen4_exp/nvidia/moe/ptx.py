@@ -635,11 +635,6 @@ def f32x8_to_e2m1x8(v0, v1, v2, v3, v4, v5, v6, v7, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def globaltimer(*, loc=None, ip=None):
-    return Int64(_asm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", loc, ip))
-
-
-@dsl_user_op
 def st_b64(addr, v, *, loc=None, ip=None):
     _asm(
         None,

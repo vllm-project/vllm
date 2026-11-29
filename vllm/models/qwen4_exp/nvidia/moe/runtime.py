@@ -13,7 +13,6 @@ and benchmarks tune a workspace through its `overrides` at creation or by
 setting its tuning attributes, never through the environment.
 """
 
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -30,7 +29,6 @@ from .layout import (
     SF_BYTES,
     SLOTS,
     TILE_M,
-    TRACE_CTAS,
     X_BYTES,
     EpGeometry,
     LocalLayout,
@@ -190,11 +188,6 @@ class Qwen4MegaMoEWorkspace:
         self.tile_limit = i32[ll.tile_limit // 4 : ll.tile_limit // 4 + ll.max_tiles]
         self.perm = i32[ll.perm // 4 : ll.perm // 4 + ll.max_perm]
         self.ntiles = i32[ll.ntiles // 4 : ll.ntiles // 4 + 1]
-        self.trace_buf = (
-            i32[ll.trace // 4 : ll.trace // 4 + 2 * TRACE_CTAS * 8 * 2]
-            .view(torch.int64)
-            .view(2, TRACE_CTAS, 8)
-        )
         self.inter = torch.empty(
             ll.max_perm, INTER // 2, dtype=torch.uint8, device=device
         )
@@ -211,7 +204,6 @@ class Qwen4MegaMoEWorkspace:
         torch.accelerator.synchronize(device)
         dist.barrier(group=group)
 
-        trace = os.environ.get("Q4MOE_TRACE", "0") == "1"
         self.overrides = dict(overrides or {})
         points = _switch_points(geo.num_ranks, self.overrides)
         self.small_dispatch_tokens = points["SMALL_DISPATCH"]
@@ -322,7 +314,6 @@ class Qwen4MegaMoEWorkspace:
         self._direct_bases = tuple(
             p + sl.comb + self.rank * self.cap * ROW_BYTES for p in ptrs
         ) + (0,) * (8 - geo.num_ranks)
-        self._trace = trace
         # variant -> compiled kernel, compiled on first use (warmup
         # runs before CUDA-graph capture).
         self._dispatch_fns: dict = {}
@@ -403,7 +394,6 @@ class Qwen4MegaMoEWorkspace:
                 self.cap,
                 self.geo,
                 dispatch_ctas,
-                trace=self._trace,
                 pdl=pdl,
                 direct_write_home_rank=direct,
                 stream_group=stream_group,
@@ -436,7 +426,6 @@ class Qwen4MegaMoEWorkspace:
                 self.cap,
                 self.geo,
                 combine_ctas,
-                trace=self._trace,
                 dyn=c_dyn,
                 direct_write_home_rank=direct,
                 chunked=chunked,
