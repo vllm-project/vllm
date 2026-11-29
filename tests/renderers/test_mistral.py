@@ -196,3 +196,55 @@ def test_apply_mistral_chat_template_thinking_chunk():
     )
 
     assert string_tokens == expected_tokens
+
+
+@pytest.mark.parametrize(
+    ("exif_orientation", "part_type"),
+    [(None, "image_pil"), (6, None)],
+    ids=["image_pil", "exif_rotated_untyped"],
+)
+def test_render_chat_image_pil_matches_image_url(
+    exif_orientation: int | None, part_type: str | None
+) -> None:
+    """`LLM.chat` `image_pil` parts render like the same image as `image_url`."""
+    import io
+
+    from PIL import Image
+
+    from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+    from vllm.multimodal.image import normalize_image
+    from vllm.multimodal.utils import encode_image_url
+
+    model_id = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
+    model_config = ModelConfig(model=model_id, max_model_len=4096)
+    renderer = MistralRenderer(
+        VllmConfig(model_config=model_config, device_config=DeviceConfig("cpu")),
+        tokenizer=MistralTokenizer.from_pretrained(model_id),
+    )
+
+    image = Image.new("RGB", (64, 32), "red")
+    if exif_orientation is not None:
+        # Orientation 6 shows the stored 64x32 image as 32x64.
+        exif = image.getexif()
+        exif[274] = exif_orientation
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", exif=exif)
+        image = Image.open(buf)
+
+    def render(image_part: dict[str, Any]) -> dict[str, Any]:
+        message = {
+            "role": "user",
+            "content": [{"type": "text", "text": "Describe"}, image_part],
+        }
+        _, prompts = renderer.render_chat([[message]], ChatParams())  # type: ignore[list-item]
+        return prompts[0]
+
+    pil_part: dict[str, Any] = {"image_pil": image}
+    if part_type is not None:
+        pil_part["type"] = part_type
+    url = encode_image_url(normalize_image(image))
+    pil_prompt = render(pil_part)
+    url_prompt = render({"type": "image_url", "image_url": {"url": url}})
+
+    assert pil_prompt["prompt_token_ids"] == url_prompt["prompt_token_ids"]
+    assert pil_prompt["mm_placeholders"] == url_prompt["mm_placeholders"]
