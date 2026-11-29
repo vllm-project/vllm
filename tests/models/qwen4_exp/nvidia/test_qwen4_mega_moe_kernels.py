@@ -427,19 +427,6 @@ def _float64_two_sided(env: dict[str, str], world_size: int, port: int | None):
         _assert_on_every_rank(failures)
 
 
-def _kernel_caches(workspace) -> dict[str, set]:
-    """The keys of every cache of kernels the runtime compiles on first use."""
-    from vllm.models.qwen4_exp.nvidia.moe.gemm import api
-
-    return {
-        "DispatchSort": set(workspace._dispatch_fns),
-        "Combine": set(workspace._combine_fns),
-        "TcGemm": set(workspace._tc_fns),
-        "FC1": set(api._fc1_cache),
-        "FC2": set(api._fc2_cache),
-    }
-
-
 def _no_compile_after_warmup(env: dict[str, str], world_size: int, port: int | None):
     with dep_rank(env, port, CAPACITY):
         rank = torch.distributed.get_rank()
@@ -447,7 +434,7 @@ def _no_compile_after_warmup(env: dict[str, str], world_size: int, port: int | N
         layer = make_layer(0, device, RandomExperts(1000, device))
         mega_moe = mega_moe_of(layer)
         workspace = mega_moe.workspace
-        warm = _kernel_caches(workspace)
+        warm = workspace.compiled_kernels()
         x, topk_ids, topk_weights = _inputs("uniform", workspace.cap, rank, device)
         out = torch.empty_like(x)
         for hint in range(1, workspace.cap + 1):
@@ -461,7 +448,7 @@ def _no_compile_after_warmup(env: dict[str, str], world_size: int, port: int | N
             if hint % 512 == 0:
                 torch.accelerator.synchronize()
         torch.accelerator.synchronize()
-        swept = _kernel_caches(workspace)
+        swept = workspace.compiled_kernels()
         new = {name: keys - warm[name] for name, keys in swept.items()}
         failures = [f"rank {rank}: {name} compiled {k}" for name, k in new.items() if k]
         if not torch.isfinite(out).all():
@@ -515,8 +502,9 @@ def _race_stress(
             expected[hint] = steps[hint][-1].clone()
             norms[hint] = expected[hint].float().norm(dim=1).clamp_min(1e-30)
 
-        # stall one rank between the kernels of a step: the runtime launches
-        # them through these methods
+        # The races need one rank late between the kernels of a step, which
+        # nothing public can do: wrap the methods the runtime launches them
+        # through and delay with torch.cuda._sleep (captured into the graph).
         stall = {"where": None, "cycles": 0}
         launchers = {"_compute": "inside", "_combine_into": "after"}
         originals = {name: getattr(workspace, name) for name in launchers}

@@ -292,6 +292,17 @@ class Qwen4MegaMoEWorkspace:
         """Layers bound to the workspace."""
         return len(self._layers)
 
+    def compiled_kernels(self) -> dict[str, frozenset]:
+        """Keys of the kernels compiled so far: the workspace's DispatchSort,
+        Combine and TcGemm variants and the process's FC1 and FC2 GEMMs."""
+        return {
+            "DispatchSort": frozenset(self._dispatch_fns),
+            "Combine": frozenset(self._combine_fns),
+            "TcGemm": frozenset(self._tc_fns),
+            "FC1": frozenset(gemm_api._fc1_cache),
+            "FC2": frozenset(gemm_api._fc2_cache),
+        }
+
     def bind(self, w: Qwen4MegaMoEWeights) -> None:
         """Register a layer's weights before it runs: builds their TMA
         descriptors for `TcGemm` (a host-to-device copy, which graph capture
