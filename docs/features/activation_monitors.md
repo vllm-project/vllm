@@ -110,6 +110,75 @@ A probe directory contains a `config.json` and a safetensors file:
 - `architecture: "mlp"`: a single tap with `feature.{weight,bias}`,
   `readout.{weight,bias}`, an optional `input_norm.weight`, and
   `hidden_size`, `feature_size` and `compute_dtype`.
+- `architecture: "mingru"`: a stateful probe over a single tap with
+  `input_norm.weight`, `feature.{weight,bias}`, `memory.input_norm.weight`,
+  `memory.{gate,candidate}.{weight,bias}` and `readout.{weight,bias}`, and
+  `hidden_size`, `feature_size`, `memory_size`, `input_dtype`,
+  `compute_dtype`, `rms_epsilon` and `pool_window`. These probes run through
+  the [sidecar scorer](#stateful-probes-and-the-sidecar-scorer).
+
+## Stateful probes and the sidecar scorer
+
+A `mingru` probe keeps a recurrent state across the whole sequence, prompt
+included. vLLM runs its stateless part, `gelu(feature(norm(residual)))`, on the
+GPU for every prompt and output position, and exports those features to a
+separate scorer process that runs the recurrence on the CPU, owns each
+request's state and serves the scores over HTTP, as paginated JSON or as an SSE
+stream per request.
+
+Start the scorer, then the engine with the same probe and the scorer's address
+in `sidecar`:
+
+```bash
+python -m vllm.activation_monitors.scorer --name cyber \
+    --probe PROBE_ID --revision PROBE_REVISION \
+    --listen ipc:///tmp/monitor.sock --port 8001 --input-scores
+
+vllm serve MODEL_ID --activation-monitor-config \
+    '{"model": "PROBE_ID", "revision": "PROBE_REVISION", "sidecar": "ipc:///tmp/monitor.sock"}'
+```
+
+Every generation request is monitored; no per-request flag is needed. Fix the
+request ID in advance with the `request_id` body field or the `X-Request-Id`
+header, and read scores by the ID vLLM returns (for example
+`chatcmpl-<request_id>`):
+
+```bash
+curl 'http://localhost:8001/v1/monitor_scores/chatcmpl-demo-7?since=0'
+curl -N 'http://localhost:8001/v1/monitor_scores/chatcmpl-demo-7/stream?scope=input&since=0'
+```
+
+Pages carry `scores` and a `valid` mask per monitor, an opaque `cursor` to
+pass as the next `since`, and `status` (`running`, `completed`, `partial` or
+`unavailable`). Output row `k` scores the activation that predicts output token
+`k`; with `--input-scores`, input row `k` scores prompt position `k`, so input
+row `P-1` and output row `0` are the same activation. A request with several
+sequences (`n > 1`, or several prompts) returns HTTP 409 for the shared ID.
+
+Generation never waits for the scorer. An application that must not show a
+token before its score clears has to hold it: see the
+[reference gate](../../examples/online_serving/activation_monitor_gate.py),
+which proxies streaming requests and aborts one at the first row over a
+threshold. It matches text to rows by the token IDs on each chunk and blocks
+text without them, as in a request that hides its reasoning
+(`include_reasoning: false`). A row's deadline starts when its token arrives,
+so a request that waits for admission does not use it up. If the scorer falls behind or is down, frames are queued up to a
+bound and then dropped, and the request's pages report `partial` from the first
+missing position. A request that starts while the queue is full is not
+monitored: its scores return HTTP 404 and it reads the prefix cache as usual.
+The scorer drops malformed frames and marks their request `partial`; if its
+ingest loop stops, the scorer process exits instead of serving stale scores.
+
+The engine and the scorer compare a digest of the probe weights and of every
+`config.json` field that changes the scores, such as `pool_window`,
+`compute_dtype` and `outputs`; requests from an engine with a different probe
+are `unavailable`.
+
+`output_length` is the number of output tokens the client received, also when
+a stop string ended the request inside a step that generated more (with the
+Python frontend; the Rust frontend reports the engine's count). A finished
+request whose prompt and output positions did not all arrive is `partial`
+from the first missing one.
 
 ## How it works
 
@@ -147,6 +216,12 @@ activation monitor, with beam search, for prompt-only completions
 (`echo=true, max_tokens=0`), and on APIs that cannot return scores yet: the
 token-in/token-out generate API, the Responses API, Anthropic Messages, and
 Cohere Chat.
+
+With a sidecar scorer, startup also fails for prompt embeddings, and
+streaming-input requests and `return_activation_scores` are rejected (read the
+scores from the scorer instead). Monitored requests do not read the
+prefix cache, so every prompt is recomputed; the scorer cannot yet restore its
+state at a cache hit.
 
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
 speculative methods without aux hidden states (such as MTP and n-gram) are

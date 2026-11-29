@@ -409,6 +409,7 @@ steps:
     - tests/activation_monitors
     - tests/watermarking
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+    - examples/online_serving/activation_monitor_gate.py
     - rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
   device: cpu-small
   commands:
