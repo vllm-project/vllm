@@ -14,6 +14,7 @@ from typing import Any, Literal
 import vllm.envs as envs
 from vllm.config import config
 from vllm.config.mm_tensor_refs import MMTensorRefsConfig
+from vllm.config.utils import get_from_deprecated_env_if_set
 from vllm.engine.arg_utils import AsyncEngineArgs, optional_type
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicDisabledThinkingEffortOption,
@@ -411,6 +412,11 @@ class FrontendArgs(BaseFrontendArgs):
     endpoint_plugin_stop_timeout: int = ENDPOINT_PLUGIN_STOP_TIMEOUT_DEFAULT
     """Total seconds the API server waits for all endpoint plugin `stop` hooks
     during shutdown. Must be positive."""
+    keep_alive_on_engine_death: bool = False
+    """If set, the API server keeps running (returning errors for new
+    requests) after the engine becomes permanently unhealthy, instead of
+    shutting down. Replaces the deprecated `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`
+    environment variable."""
 
     @classmethod
     def _customize_cli_kwargs(
@@ -442,6 +448,20 @@ class FrontendArgs(BaseFrontendArgs):
             del frontend_kwargs["disable_access_log_for_endpoints"]["nargs"]
 
         return frontend_kwargs
+
+
+def resolve_keep_alive_on_engine_death(value: bool) -> bool:
+    """Resolve `--keep-alive-on-engine-death`, including the deprecated env.
+
+    The env var still enables keep-alive when the flag is off.
+    """
+    if get_from_deprecated_env_if_set(
+        "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
+        removal_version="v0.36.0",
+        field_name="--keep-alive-on-engine-death",
+    ):
+        return value or envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+    return value
 
 
 def resolve_default_chat_template_kwargs(
