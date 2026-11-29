@@ -399,13 +399,19 @@ async fn harmony_assistant_event_stream(
             DecodedTextEvent::Start {
                 prompt_token_ids,
                 prompt_logprobs,
-                ..
+                prompt_token_id_logprobs,
             } => {
                 y.yield_ok(AssistantEvent::Start {
                     prompt_token_ids,
                     prompt_logprobs,
                 })
                 .await;
+                if let Some(prompt_token_id_logprobs) = prompt_token_id_logprobs {
+                    y.yield_ok(AssistantEvent::PromptTokenIdLogprobs(Box::new(
+                        prompt_token_id_logprobs,
+                    )))
+                    .await;
+                }
             }
             DecodedTextEvent::TextDelta {
                 decoded: _, // harmony takes raw token IDs as input, so we ignore decoded text here
@@ -414,7 +420,7 @@ async fn harmony_assistant_event_stream(
                         timestamp,
                         token_ids,
                         logprobs,
-                        ..
+                        sampling_mask,
                     },
                 finished,
             } => {
@@ -430,6 +436,9 @@ async fn harmony_assistant_event_stream(
                     }
                 }
 
+                if let Some(sampling_mask) = sampling_mask {
+                    y.yield_ok(AssistantEvent::SamplingMask(sampling_mask)).await;
+                }
                 if logprobs.is_some() || !token_ids.is_empty() {
                     y.yield_ok(AssistantEvent::LogprobsDelta {
                         logprobs,

@@ -219,7 +219,11 @@ impl OutputItemStreamer {
     /// Process one chat event, returning the SSE events to emit.
     pub(crate) fn on_event(&mut self, event: &ChatEvent) -> Vec<ResponseStreamEvent> {
         let mut events = match event {
-            ChatEvent::Start { .. } | ChatEvent::LogprobsDelta { .. } | ChatEvent::Done { .. } => {
+            ChatEvent::Start { .. }
+            | ChatEvent::PromptTokenIdLogprobs(..)
+            | ChatEvent::SamplingMask(..)
+            | ChatEvent::LogprobsDelta { .. }
+            | ChatEvent::Done { .. } => {
                 vec![]
             }
             ChatEvent::BlockStart { .. } => vec![],

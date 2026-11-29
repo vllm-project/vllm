@@ -13,10 +13,14 @@ use vllm_llm::WeightVersionSpan;
 use vllm_text::SamplingParams;
 
 use super::features::MultiModalFeatures;
+use crate::routes::openai::chat_completions::types::{ChatCompletionMessage, ChatMessageDelta};
 use crate::routes::openai::utils::metrics::{
     SpeculativeDecodingMetrics, StreamingSpeculativeDecodingMetrics,
 };
-use crate::routes::openai::utils::types::{ChatLogProbs, StreamOptions, StringOrArray, Usage};
+use crate::routes::openai::utils::types::{
+    ChatLogProbs, StreamOptions, StringOrArray, Tool, ToolChoice, ToolChoiceValue, Usage,
+    default_true,
+};
 
 /// Sampling parameters for the token-in/token-out generate API.
 ///
@@ -87,8 +91,59 @@ pub struct GenerateRequest {
     /// Set by `/render` so the engine-side reasoning parser agrees with the
     /// frontend on flags such as `enable_thinking`.
     pub reasoning_parser_kwargs: Option<ReasoningParserKwargs>,
+    /// Parsing context for `output_mode="derender"`, typically produced by
+    /// `/v1/chat/completions/render`.
+    pub parse_context: Option<ParseContext>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+fn default_parse_context_tool_choice() -> Option<ToolChoice> {
+    Some(ToolChoice::Value(ToolChoiceValue::None))
+}
+
+fn default_parse_context_parallel_tool_calls() -> Option<bool> {
+    Some(true)
+}
+
+/// Request-scoped chat output parsing context for `POST /inference/v1/generate`
+/// when `output_mode="derender"`, mirroring Python's `ParseContext`.
+///
+/// Unknown fields are preserved during deserialization so callers at `tokens`
+/// or `text` levels do not fail if `/render` emits additional keys; validation
+/// rejects unexpected keys only when `output_mode="derender"`.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ParseContext {
+    pub tools: Option<Vec<Tool>>,
+    #[serde(default = "default_parse_context_tool_choice")]
+    pub tool_choice: Option<ToolChoice>,
+    #[serde(default = "default_parse_context_parallel_tool_calls")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default = "default_true")]
+    pub include_reasoning: bool,
+    pub return_tokens_as_token_ids: Option<bool>,
+    #[serde(default)]
+    pub chat_template_kwargs: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub history_tool_call_cnt: u64,
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+impl Default for ParseContext {
+    fn default() -> Self {
+        Self {
+            tools: None,
+            tool_choice: default_parse_context_tool_choice(),
+            parallel_tool_calls: default_parse_context_parallel_tool_calls(),
+            include_reasoning: true,
+            return_tokens_as_token_ids: None,
+            chat_template_kwargs: None,
+            history_tool_call_cnt: 0,
+            other: Map::new(),
+        }
+    }
 }
 
 /// Response level of the generate API, mirroring Python's `OutputMode`.
@@ -101,6 +156,19 @@ pub enum GenerateOutputMode {
     /// Token IDs plus detokenized text and logprobs with decoded token
     /// strings.
     Text,
+    /// Token IDs plus parsed chat message (`reasoning`, `content`, `tool_calls`)
+    /// and chat-shaped logprobs.
+    Derender,
+}
+
+impl GenerateOutputMode {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tokens => "tokens",
+            Self::Text => "text",
+            Self::Derender => "derender",
+        }
+    }
 }
 
 /// Output logprobs of one choice, shaped by the response level.
@@ -109,7 +177,7 @@ pub enum GenerateOutputMode {
 pub(super) enum GenerateChoiceLogProbs {
     /// `tokens`: integer token IDs, as Python's `GenerateLogProbs`.
     Tokens(GenerateLogProbs),
-    /// `text`: decoded token strings with `bytes`, as Python's
+    /// `text` / `derender`: decoded token strings with `bytes`, as Python's
     /// `ChatCompletionLogProbs`.
     Text(ChatLogProbs),
 }
@@ -126,10 +194,13 @@ pub(super) struct GenerateResponseChoice {
     /// `token_ids` keeps every generated token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The parsed assistant message, at the `derender` level only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<ChatCompletionMessage>,
     pub logprobs: Option<GenerateChoiceLogProbs>,
     pub finish_reason: Option<String>,
     pub stop_reason: Option<StopReason>,
-    pub token_ids: Vec<u32>,
+    pub token_ids: Option<Vec<u32>>,
     /// Base64 `.npy` routed-expert rows `[num_tokens - 1, num_layers, top_k]`,
     /// set on the terminal response, as Python `numpy2base64` encodes them.
     pub routed_experts: Option<String>,
@@ -144,10 +215,15 @@ pub(super) struct GenerateResponseStreamChoice {
     pub index: u32,
     /// The text delta since the previous chunk, at the `text` level only.
     pub text: Option<String>,
+    /// The parsed assistant message delta, at the `derender` level only.
+    pub delta: Option<ChatMessageDelta>,
     pub logprobs: Option<GenerateChoiceLogProbs>,
     pub finish_reason: Option<String>,
     pub stop_reason: Option<StopReason>,
-    pub token_ids: Vec<u32>,
+    /// Generated token IDs for this chunk (`null` when hidden by
+    /// `include_reasoning=false`).
+    #[serialize_always]
+    pub token_ids: Option<Vec<u32>>,
     /// Base64 `.npy` routed-expert rows `[num_tokens - 1, num_layers, top_k]`,
     /// set on the terminal response, as Python `numpy2base64` encodes them.
     pub routed_experts: Option<String>,
@@ -273,5 +349,36 @@ mod tests {
         }))
         .expect("`stream: null` is accepted");
         assert!(!request.stream);
+    }
+
+    #[test]
+    fn parse_context_defaults_and_extra_fields_deserialize() {
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "token_ids": [11, 22],
+            "sampling_params": {},
+            "output_mode": "derender",
+            "parse_context": {
+                "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                "future_field": "kept_in_other"
+            }
+        }))
+        .expect("parse request");
+        let ctx = request.parse_context.expect("parse_context");
+        assert!(ctx.include_reasoning);
+        assert_eq!(ctx.parallel_tool_calls, Some(true));
+        assert_eq!(ctx.history_tool_call_cnt, 0);
+        assert!(matches!(
+            ctx.tool_choice,
+            Some(super::ToolChoice::Value(super::ToolChoiceValue::None))
+        ));
+        assert_eq!(ctx.other.get("future_field"), Some(&json!("kept_in_other")));
+
+        // Negative history_tool_call_cnt must be rejected at deserialization.
+        let invalid = serde_json::from_value::<GenerateRequest>(json!({
+            "token_ids": [11, 22],
+            "sampling_params": {},
+            "parse_context": {"history_tool_call_cnt": -1}
+        }));
+        assert!(invalid.is_err());
     }
 }
