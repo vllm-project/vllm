@@ -34,7 +34,7 @@ NUM_LAYERS = 4
 CPU = torch.device("cpu")
 
 
-def _write_probe(path, tensors, **config):
+def _write_probe(path, tensors, sidecar=None, **config):
     save_file(tensors, str(path / "probe.safetensors"))
     config = {
         "format_version": 1,
@@ -43,7 +43,7 @@ def _write_probe(path, tensors, **config):
         **config,
     }
     (path / "config.json").write_text(json.dumps(config))
-    return ActivationMonitorConfig(model=str(path))
+    return ActivationMonitorConfig(model=str(path), sidecar=sidecar)
 
 
 def test_linear_probe_reads_taps_in_layer_order(tmp_path):
@@ -198,6 +198,71 @@ def test_mlp_probe(tmp_path):
     )
     expected = F.linear(features, tensors["readout.weight"], tensors["readout.bias"])
     torch.testing.assert_close(monitor([x]), expected)
+
+
+MINGRU = dict(
+    architecture="mingru",
+    tap_ids=["layer.2.input"],
+    hidden_size=HIDDEN,
+    feature_size=16,
+    memory_size=4,
+    input_dtype="bfloat16",
+    compute_dtype="bfloat16",
+)
+
+
+def _mingru_tensors():
+    return {
+        "input_norm.weight": torch.rand(HIDDEN),
+        "feature.weight": torch.randn(16, HIDDEN),
+        "feature.bias": torch.randn(16),
+        "memory.input_norm.weight": torch.rand(16),
+        "memory.gate.weight": torch.randn(4, 16),
+        "memory.gate.bias": torch.randn(4),
+        "memory.candidate.weight": torch.randn(4, 16),
+        "memory.candidate.bias": torch.randn(4),
+        "readout.weight": torch.randn(1, 4),
+        "readout.bias": torch.randn(1),
+    }
+
+
+def test_mingru_probe_exports_features(tmp_path):
+    torch.manual_seed(0)
+    tensors = _mingru_tensors()
+    config = _write_probe(tmp_path, tensors, sidecar="ipc:///tmp/scorer", **MINGRU)
+
+    monitor = load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+
+    assert monitor.exports_features
+    x = torch.randn(4, HIDDEN).to(torch.bfloat16)
+    normed = F.rms_norm(x.float(), (HIDDEN,), tensors["input_norm.weight"], 1e-6)
+    expected = F.gelu(
+        F.linear(
+            normed.to(torch.bfloat16),
+            tensors["feature.weight"].to(torch.bfloat16),
+            tensors["feature.bias"].to(torch.bfloat16),
+        )
+    )
+    torch.testing.assert_close(monitor([x]), expected)
+
+
+@pytest.mark.parametrize(
+    ("architecture", "sidecar"), [("mingru", None), ("mlp", "ipc:///tmp/scorer")]
+)
+def test_sidecar_is_required_exactly_for_mingru(tmp_path, architecture, sidecar):
+    config = {**MINGRU, "architecture": architecture}
+    with pytest.raises(ValueError, match="sidecar"):
+        _write_probe(tmp_path, _mingru_tensors(), sidecar=sidecar, **config)
+
+
+@pytest.mark.parametrize(
+    ("name", "shape"), [("memory.gate.weight", (4, 15)), ("readout.weight", (2, 4))]
+)
+def test_mingru_probe_checks_scorer_tensors(tmp_path, name, shape):
+    tensors = {**_mingru_tensors(), name: torch.randn(shape)}
+    config = _write_probe(tmp_path, tensors, sidecar="ipc:///tmp/scorer", **MINGRU)
+    with pytest.raises(ValueError, match=name):
+        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
 
 def test_probe_rejects_mismatched_model(tmp_path):

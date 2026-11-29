@@ -37,7 +37,7 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):
     """The `config.json` of a probe directory."""
 
     format_version: Literal[1]
-    architecture: Literal["linear", "mlp"]
+    architecture: Literal["linear", "mlp", "mingru"]
     weights: str
     tap_ids: tuple[str, ...]
     outputs: tuple[ProbeOutput, ...]
@@ -47,6 +47,10 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):
     feature_size: int | None = None
     compute_dtype: Literal["float32", "float16", "bfloat16"] = "float32"
     normalization: dict[str, Any] | None = None
+    memory_size: int | None = None
+    input_dtype: Literal["float32", "bfloat16"] | None = None
+    rms_epsilon: float = 1e-6
+    pool_window: int = 1
 
     def __post_init__(self) -> None:
         weights = PurePosixPath(self.weights)
@@ -73,6 +77,29 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):
             )
         if self.normalization_type == "rms_norm":
             _check_rms_normalization(self.normalization)
+        if self.architecture == "mingru":
+            self._check_mingru()
+
+    def _check_mingru(self) -> None:
+        sizes = (self.hidden_size, self.feature_size, self.memory_size)
+        if any(size is None or size <= 0 for size in sizes):
+            raise ValueError(
+                "minGRU activation monitors need positive hidden_size, "
+                "feature_size and memory_size"
+            )
+        if self.input_dtype is None or self.compute_dtype == "float16":
+            raise ValueError(
+                "minGRU activation monitors need input_dtype and a float32 or "
+                "bfloat16 compute_dtype"
+            )
+        if self.pool_window <= 0:
+            raise ValueError("Activation monitor pool_window must be positive")
+        if not math.isfinite(self.rms_epsilon) or self.rms_epsilon <= 0:
+            raise ValueError(
+                "Activation monitor rms_epsilon must be finite and positive"
+            )
+        if len(self.tap_ids) != 1:
+            raise ValueError("minGRU activation monitors read exactly one tap")
 
     @property
     def normalization_type(self) -> str:
@@ -140,16 +167,37 @@ class ActivationMonitorConfig:
     """Hugging Face revision of the probe. Resolved to a commit at startup so
     every process loads the same files."""
 
+    name: str = Field(default="probe", min_length=1)
+    """Name of the probe in score pages, as the scorer's `--name`."""
+
+    sidecar: str | None = None
+    """ZeroMQ address the activation monitor scorer listens on, such as
+    `ipc:///run/vllm/iris.sock`. Required for stateful (`mingru`) probes: the
+    engine exports their per-token features and the scorer runs the
+    recurrence. Every generation request is then monitored."""
+
     def __post_init__(self) -> None:
         if not Path(self.model).expanduser().is_dir():
             self.revision = _resolve_commit(self.model, self.revision)
         self._spec = msgspec.json.decode(
             resolve_probe_file(self, "config.json").read_bytes(), type=ProbeSpec
         )
+        if self.stateful != (self.sidecar is not None):
+            raise ValueError(
+                "Activation monitor `sidecar` is required for minGRU probes and "
+                f"unsupported for {self._spec.architecture} probes, which the "
+                "engine scores inline"
+            )
 
     @property
     def spec(self) -> ProbeSpec:
         return self._spec
+
+    @property
+    def stateful(self) -> bool:
+        """Whether the probe keeps state across tokens, so the engine exports
+        features to the sidecar scorer instead of scoring."""
+        return self._spec.architecture == "mingru"
 
     @property
     def outputs(self) -> list[dict[str, str]]:
@@ -180,7 +228,7 @@ class ActivationMonitorConfig:
 
     def compile_factors(self) -> CompileFactors:
         # The taps decide which aux hidden states the compiled model returns.
-        factors = get_compile_factors(self, {"model", "revision"})
+        factors = get_compile_factors(self, {"model", "revision", "name", "sidecar"})
         factors["tap_ids"] = list(self._spec.tap_ids)
         return factors
 

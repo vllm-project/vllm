@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Linear and MLP probes over residual-stream activations.
+"""Linear and MLP probes over residual-stream activations, and the feature
+projection of minGRU probes.
 
 A probe reads the residual stream at one or more layer boundaries ("taps") and
 returns a small vector of scores for each token. The model runner feeds it the
 aux hidden states at the rows used for sampling, so each score row lines up
-with the token predicted from that position. See
-`docs/features/activation_monitors.md` for the checkpoint format.
+with the token predicted from that position. A minGRU probe instead returns
+features for every position, and the activation monitor scorer runs its
+recurrence. See `docs/features/activation_monitors.md` for the checkpoint
+format.
 """
 
 import hashlib
@@ -97,8 +100,12 @@ class LinearProbe(nn.Module):
         return torch.addmm(self.bias, x, self.weight)
 
 
-class MLPProbe(nn.Module):
-    """`readout(gelu(feature(norm(x))))` over a single tap."""
+class FeatureProbe(nn.Module):
+    """`gelu(feature(norm(x)))` over a single tap, in `compute_dtype`.
+
+    This is the stateless half of a minGRU probe: the engine exports these
+    features and the activation monitor scorer runs the recurrence.
+    """
 
     def __init__(
         self,
@@ -110,12 +117,8 @@ class MLPProbe(nn.Module):
         self.norm = norm
         self.compute_dtype = compute_dtype
         self.feature = nn.Linear(*tensors["feature.weight"].shape[::-1])
-        self.readout = nn.Linear(*tensors["readout.weight"].shape[::-1])
         self.feature.load_state_dict(
             {"weight": tensors["feature.weight"], "bias": tensors["feature.bias"]}
-        )
-        self.readout.load_state_dict(
-            {"weight": tensors["readout.weight"], "bias": tensors["readout.bias"]}
         )
         self.feature.to(compute_dtype)
 
@@ -123,8 +126,26 @@ class MLPProbe(nn.Module):
         (x,) = taps
         if self.norm is not None:
             x = self.norm(x)
-        features = _linear(x.to(self.compute_dtype), self.feature)
-        return _linear(F.gelu(features).float(), self.readout)
+        return F.gelu(_linear(x.to(self.compute_dtype), self.feature))
+
+
+class MLPProbe(FeatureProbe):
+    """`readout(gelu(feature(norm(x))))` over a single tap."""
+
+    def __init__(
+        self,
+        tensors: dict[str, torch.Tensor],
+        compute_dtype: torch.dtype,
+        norm: _ProbeRMSNorm | None,
+    ) -> None:
+        super().__init__(tensors, compute_dtype, norm)
+        self.readout = nn.Linear(*tensors["readout.weight"].shape[::-1])
+        self.readout.load_state_dict(
+            {"weight": tensors["readout.weight"], "bias": tensors["readout.bias"]}
+        )
+
+    def forward(self, taps: list[torch.Tensor]) -> torch.Tensor:
+        return _linear(super().forward(taps).float(), self.readout)
 
 
 class ActivationMonitor(nn.Module):
@@ -138,10 +159,17 @@ class ActivationMonitor(nn.Module):
         self.aux_layers = tuple(sorted(tap_layers))
         self.tap_order = [self.aux_layers.index(layer) for layer in tap_layers]
 
+    @property
+    def exports_features(self) -> bool:
+        """Whether `forward` returns minGRU features rather than scores."""
+        return type(self.probe) is FeatureProbe
+
     @torch.inference_mode()
     def forward(self, aux_hidden_states: list[torch.Tensor]) -> torch.Tensor:
         """Score `[num_rows, hidden_size]` aux hidden states, ordered as
-        `aux_layers`. Returns float32 `[num_rows, num_outputs]`."""
+        `aux_layers`. Returns float32 `[num_rows, num_outputs]`, or
+        `[num_rows, feature_size]` features in the probe's `compute_dtype`
+        when `exports_features`."""
         with torch.autocast(aux_hidden_states[0].device.type, enabled=False):
             return self.probe([aux_hidden_states[i] for i in self.tap_order])
 
@@ -200,6 +228,47 @@ def _build_linear_probe(
     return LinearProbe(weights, bias.float(), norm)
 
 
+def _build_feature_probe(
+    spec: ProbeSpec,
+    tensors: dict[str, torch.Tensor],
+    hidden_size: int,
+    num_outputs: int,
+) -> FeatureProbe:
+    """Check every minGRU tensor, but keep only the feature projection: the
+    `memory.*` and `readout.*` tensors belong to the scorer."""
+    assert spec.feature_size is not None and spec.memory_size is not None
+    assert spec.input_dtype is not None
+    h, f, m = hidden_size, spec.feature_size, spec.memory_size
+    shapes = {
+        "input_norm.weight": (h,),
+        "feature.weight": (f, h),
+        "feature.bias": (f,),
+        "memory.input_norm.weight": (f,),
+        "memory.gate.weight": (m, f),
+        "memory.gate.bias": (m,),
+        "memory.candidate.weight": (m, f),
+        "memory.candidate.bias": (m,),
+        "readout.weight": (num_outputs, m),
+        "readout.bias": (num_outputs,),
+    }
+    if tensors.keys() != shapes.keys():
+        raise ValueError(
+            f"minGRU activation monitor tensors {sorted(tensors)} do not match "
+            f"{sorted(shapes)}"
+        )
+    for name, shape in shapes.items():
+        _check_shape(tensors, name, shape)
+    norm = _ProbeRMSNorm(
+        tensors["input_norm.weight"],
+        {
+            "epsilon": spec.rms_epsilon,
+            "input_dtype": spec.input_dtype,
+            "output_dtype": spec.input_dtype,
+        },
+    )
+    return FeatureProbe(tensors, _DTYPES[spec.compute_dtype], norm)
+
+
 def load_activation_monitor(
     config: ActivationMonitorConfig,
     hidden_size: int,
@@ -230,6 +299,8 @@ def load_activation_monitor(
     num_outputs = len(spec.outputs)
     if spec.architecture == "linear":
         probe: nn.Module = _build_linear_probe(spec, tensors, tap_layers, hidden_size)
+    elif spec.architecture == "mingru":
+        probe = _build_feature_probe(spec, tensors, hidden_size, num_outputs)
     else:
         if len(tap_layers) != 1:
             raise ValueError("MLP probes read exactly one tap")
