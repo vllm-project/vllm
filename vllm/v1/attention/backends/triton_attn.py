@@ -84,6 +84,17 @@ class HD512CascadeBufs:
     (VLLM_GEMMA4_HD512_CASCADE); written per step by the builder from the
     runner-side group detection, captured into decode CUDA graphs."""
 
+    it_row: torch.Tensor
+    it_mem: torch.Tensor
+    it_sblk: torch.Tensor
+    grp_flag: torch.Tensor
+    sq_shifted: torch.Tensor
+    bt_shifted: torch.Tensor
+    grp_part_o: torch.Tensor
+    grp_part_ml: torch.Tensor
+    max_items: int
+    capacity: int
+
     __slots__ = (
         "it_row",
         "it_mem",
@@ -295,9 +306,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             and kv_cache_spec.num_kv_heads == 2
         ):
             max_reqs = vllm_config.scheduler_config.max_num_seqs
-            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
-            if capture_sizes:
-                max_reqs = max(max_reqs, max(capture_sizes))
+            hd512_capture_sizes = (
+                vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            )
+            if hd512_capture_sizes:
+                max_reqs = max(max_reqs, max(hd512_capture_sizes))
             part_o_elems, part_ml_elems = hd512_partial_scratch_shape(max_reqs)
             self.hd512_part_o = torch.empty(
                 part_o_elems, dtype=torch.float32, device=device
@@ -316,7 +329,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # holds >= 2 members. Capacity matches the split-KV scratch.
         self.hd512_cascade_bufs: HD512CascadeBufs | None = None
         self._cascade_pin: dict | None = None
-        self._cascade_step = None
+        self._cascade_step: tuple | None = None
         if (
             envs.VLLM_GEMMA4_HD512_CASCADE
             and current_platform.is_rocm()
@@ -325,9 +338,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             and kv_cache_spec.num_kv_heads == 2
         ):
             max_reqs = vllm_config.scheduler_config.max_num_seqs
-            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
-            if capture_sizes:
-                max_reqs = max(max_reqs, max(capture_sizes))
+            hd512_capture_sizes = (
+                vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            )
+            if hd512_capture_sizes:
+                max_reqs = max(max_reqs, max(hd512_capture_sizes))
             max_items = max_reqs // 2
             max_blk = (
                 model_config.max_model_len + self.block_size - 1
@@ -477,8 +492,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         keeps no runner-side CPU block_table object)."""
         bufs = self.hd512_cascade_bufs
         if os.environ.get("VLLM_GEMMA4_HD512_CASCADE_DBG") == "1":
-            print(f"[hd512] set_step_np n={num_reqs} bufs={bufs is not None} "
-                  f"capturing={torch.cuda.is_current_stream_capturing()}", flush=True)
+            print(
+                f"[hd512] set_step_np n={num_reqs} bufs={bufs is not None} "
+                f"capturing={torch.cuda.is_current_stream_capturing()}",
+                flush=True,
+            )
         if bufs is None:
             return
         (
@@ -529,9 +547,13 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         pin = self._cascade_pin
         step = self._cascade_step
         self._cascade_step = None
+        assert bufs is not None and pin is not None
         if os.environ.get("VLLM_GEMMA4_HD512_CASCADE_DBG") == "1":
-            print(f"[hd512] commit step={'set' if step is not None else 'none'} "
-                  f"capturing={torch.cuda.is_current_stream_capturing()}", flush=True)
+            print(
+                f"[hd512] commit step={'set' if step is not None else 'none'} "
+                f"capturing={torch.cuda.is_current_stream_capturing()}",
+                flush=True,
+            )
         if step is None or torch.cuda.is_current_stream_capturing():
             # No hook this step (CUDA-graph capture builds, draft-decode
             # refresh) or a capture-build running on current main: fall
@@ -1074,15 +1096,18 @@ class TritonAttentionImpl(AttentionImpl):
                 attn_metadata.hd512_step = plan
             if plan is not None and plan.num_dec <= attn_metadata.hd512_capacity:
                 if plan.num_dec:
+                    assert plan.dec_req is not None
+                    assert plan.dec_tok is not None
+                    assert plan.q_map is not None
                     # Mixed-batch precedence: with CASCADE_MIXED (which
                     # requires CASCADE) the decode-row subset runs the
                     # cascade chain over the step's group descriptors
                     # instead of the plain split-KV row pass.
-                    _bufs = attn_metadata.hd512_cascade
+                    mixed_bufs = attn_metadata.hd512_cascade
                     if (
                         self._hd512_cascade_mixed
-                        and _bufs is not None
-                        and attn_metadata.num_reqs <= _bufs.capacity
+                        and mixed_bufs is not None
+                        and attn_metadata.num_reqs <= mixed_bufs.capacity
                     ):
                         hd512_cascade_rows(
                             query[:num_actual_tokens],
@@ -1092,7 +1117,7 @@ class TritonAttentionImpl(AttentionImpl):
                             plan.dec_tok,
                             plan.q_map,
                             attn_metadata.block_table,
-                            _bufs,
+                            mixed_bufs,
                             attn_metadata.hd512_part_o,
                             attn_metadata.hd512_part_ml,
                             self.scale,
@@ -1108,6 +1133,11 @@ class TritonAttentionImpl(AttentionImpl):
                             self.scale,
                         )
                 if plan.routed:
+                    assert plan.rt_tile_map is not None
+                    assert plan.rt_prefixes is not None
+                    assert plan.rt_q_off is not None
+                    assert plan.rt_seqk is not None
+                    assert plan.rt_bt is not None
                     n_o, n_ml = hd512c_scratch_shape(
                         plan.rt_ntiles, self._hd512_chunk_segs
                     )
@@ -1139,6 +1169,9 @@ class TritonAttentionImpl(AttentionImpl):
                         segs=self._hd512_chunk_segs,
                     )
                 if plan.stock_tok is not None:
+                    assert plan.stock_cu is not None
+                    assert plan.bt_stock is not None
+                    assert plan.sl_stock is not None
                     kv_t = kv_cache.transpose(1, 2)
                     key_cache, value_cache = kv_t.split(self.head_size, dim=-1)
                     q_chunk = query[:num_actual_tokens].index_select(0, plan.stock_tok)
@@ -1221,6 +1254,9 @@ class TritonAttentionImpl(AttentionImpl):
                     self.scale,
                 )
                 if split.chunk_tok is not None:
+                    assert split.chunk_cu is not None
+                    assert split.bt_chunk is not None
+                    assert split.sl_chunk is not None
                     kv_t = kv_cache.transpose(1, 2)
                     key_cache, value_cache = kv_t.split(self.head_size, dim=-1)
                     q_chunk = query[:num_actual_tokens].index_select(0, split.chunk_tok)
