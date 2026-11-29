@@ -192,6 +192,9 @@ class KVCacheManager:
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
         # Full and sliding-window groups let a running request's decode step
         # skip the coordinator when no group frees, allocates or caches a block.
+        # The no-op check reads `num_cached_block`, which only prefix caching
+        # maintains, and counts one hash per block: a coarser full-attention
+        # block also caches a partial prompt tail.
         self._single_type_managers = self.coordinator.single_type_managers
         self._hash_block_size = self.block_pool.hash_block_size
         self.decode_fast_path = enable_caching and all(
@@ -564,10 +567,8 @@ class KVCacheManager:
             and new_computed_blocks is None
             and not num_new_computed_tokens
             and not num_external_computed_tokens
-            and not num_encoder_tokens
             and not full_sequence_must_fit
             and not reserved_blocks
-            and not delay_cache_blocks
             and self._is_decode_noop(request, num_new_tokens, num_lookahead_tokens)
         ):
             return self.empty_kv_cache_blocks
@@ -735,44 +736,33 @@ class KVCacheManager:
         num_tokens_need_slot = num_computed + num_new_tokens + num_lookahead_tokens
         if num_tokens_need_slot > self.max_model_len:
             return False
-        num_blocks_upper = (num_computed + num_new_tokens) // block_size
-        num_blocks_to_cache = -1
+        # `cache_blocks` caches up to the finalized and hashed full blocks; the
+        # caps are read only once the step reaches an uncached block boundary.
+        num_blocks_to_cache = (num_computed + num_new_tokens) // block_size
         for manager in self._single_type_managers:
-            num_cached_blocks = manager.num_cached_block.get(request_id)
-            if num_cached_blocks is None:
-                return False
-            if num_blocks_upper > num_cached_blocks:
-                if num_blocks_to_cache < 0:
-                    num_tokens = request.num_tokens
-                    num_tokens_to_cache = num_computed + num_new_tokens
-                    if num_tokens_to_cache > num_tokens:
-                        num_tokens_to_cache = num_tokens
-                    num_blocks_to_cache = num_tokens_to_cache // block_size
-                    num_hashed_blocks = len(request.block_hashes)
-                    if num_hashed_blocks < num_blocks_to_cache:
-                        num_blocks_to_cache = num_hashed_blocks
-                if num_blocks_to_cache > num_cached_blocks:
-                    return False
-            if manager._partial_hit_reqs and request_id in manager._partial_hit_reqs:
-                return False
-            if (
-                num_tokens_need_slot
-                > len(manager.req_to_blocks[request_id]) * block_size
+            num_slots = len(manager.req_to_blocks[request_id]) * block_size
+            num_cached = manager.num_cached_block.get(request_id, 0)
+            if num_tokens_need_slot > num_slots or (
+                num_cached < num_blocks_to_cache
+                and num_cached < len(request.block_hashes)
+                and num_cached < request.num_tokens // block_size
             ):
                 return False
         if self._swa_managers:
+            # `remove_skipped_blocks` frees backwards from the last block left
+            # of the window, stopping at the first null block.
             num_processed_tokens = num_computed - request.num_in_flight_tokens
-            for swa in self._swa_managers:
-                if num_processed_tokens > swa.num_retained_tokens:
-                    blocks = swa.req_to_blocks[request_id]
-                    num_skipped_blocks = (
-                        num_processed_tokens - swa.num_retained_tokens
-                    ) // block_size
+            for manager in self._swa_managers:
+                num_skipped_blocks = (
+                    num_processed_tokens - manager.num_retained_tokens
+                ) // block_size
+                if num_skipped_blocks > 0:
+                    blocks = manager.req_to_blocks[request_id]
                     if num_skipped_blocks > len(blocks):
                         num_skipped_blocks = len(blocks)
                     if (
                         num_skipped_blocks
-                        and blocks[num_skipped_blocks - 1] is not swa._null_block
+                        and not blocks[num_skipped_blocks - 1].is_null
                     ):
                         return False
         return True
@@ -942,20 +932,17 @@ class KVCacheManager:
         """
         if not self.enable_caching:
             return
-        if self.decode_fast_path:
-            request_id = request.request_id
-            num_blocks = num_computed_tokens // self._hash_block_size
-            num_hashed_blocks = -1
-            for manager in self._single_type_managers:
-                num_cached = manager.num_cached_block.get(request_id, 0)
-                if num_cached < num_blocks:
-                    if num_hashed_blocks < 0:
-                        num_hashed_blocks = len(request.block_hashes)
-                    if num_cached < num_hashed_blocks:
-                        break
-            else:
+        if not self.decode_fast_path:
+            self.coordinator.cache_blocks(request, num_computed_tokens)
+            return
+        # Skip the coordinator unless some group gains a hashed full block.
+        num_blocks = num_computed_tokens // self._hash_block_size
+        request_id = request.request_id
+        for manager in self._single_type_managers:
+            num_cached = manager.num_cached_block.get(request_id, 0)
+            if num_cached < num_blocks and num_cached < len(request.block_hashes):
+                self.coordinator.cache_blocks(request, num_computed_tokens)
                 return
-        self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]
