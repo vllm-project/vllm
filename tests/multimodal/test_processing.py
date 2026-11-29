@@ -1239,7 +1239,7 @@ def test_text_fallback_does_not_turn_text_into_special_tokens():
         mm_data_items=processor.info.parse_mm_data({"image": image}),
     )
 
-    with pytest.raises(PromptUpdateMismatchError, match="special tokens"):
+    with pytest.raises(PromptUpdateMismatchError, match="prompt replacement"):
         processor.apply(inputs, TimingContext(enabled=False))
 
 
@@ -1282,28 +1282,29 @@ class _FakeSpecialTokenizer(_FakeTokenizer):
 
 
 @pytest.mark.parametrize(
-    "target",
+    ("target", "expected"),
     [
-        [ord(c) for c in "<s>"],  # replaces the real <s>
-        [ord("<")],  # cuts through the real <s>
+        ([ord(c) for c in "<s>"], [7, 201, 100, 200]),
+        ([ord("<")], [7, 201, 100, 200, ord("s"), ord(">")]),
     ],
 )
-def test_text_fallback_keeps_special_token_positions(target):
-    """Removing the real `<s>` while its text spelling later in the prompt
-    becomes `<s>` keeps the special token counts, but must still be rejected.
+def test_text_fallback_skips_occurrences_with_special_tokens(target, expected):
+    """A target spelled with regular tokens matches the later text spelling,
+    not the real `<s>` (or part of it) that decodes to the same text.
     """
     processor = _TextFallbackProcessor(_FakeSpecialTokenizer())
 
-    with pytest.raises(PromptUpdateMismatchError, match="special tokens"):
-        processor._apply_prompt_updates(
-            [7, 1000, *map(ord, "<s>")],  # "<s>food<s>", only the first is special
-            {
-                "image": [
-                    [PromptReplacement("image", target, [200]).resolve(0)],
-                    [PromptReplacement("image", [101, 111, 111], [201]).resolve(1)],
-                ]
-            },
-        )
+    new_token_ids, _ = processor._apply_prompt_updates(
+        [7, 1000, *map(ord, "<s>")],  # "<s>food<s>", only the first is special
+        {
+            "image": [
+                [PromptReplacement("image", target, [200]).resolve(0)],
+                [PromptReplacement("image", [101, 111, 111], [201]).resolve(1)],
+            ]
+        },
+    )
+
+    assert new_token_ids == expected
 
 
 def test_text_fallback_keeps_untouched_token_ids():

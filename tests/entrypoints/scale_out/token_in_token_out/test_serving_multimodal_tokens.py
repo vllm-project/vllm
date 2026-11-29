@@ -419,7 +419,7 @@ async def test_content_parts_placeholder_spelled_as_text_is_rejected(
         [*unexpanded[:start], *spelled_ids, *unexpanded[start + 3 :]]
     )
     assert gen_resp.status_code == 400
-    assert "special tokens" in gen_resp.text
+    assert "prompt replacement" in gen_resp.text
 
 
 @pytest.mark.asyncio

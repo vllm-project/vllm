@@ -1758,9 +1758,10 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         kept as token IDs. Only text that a match cuts out of a run of
         regular tokens is encoded again.
 
-        Raises `PromptUpdateMismatchError` if a match differs from its target
-        in added tokens or cuts through one, or if the re-encoded text would
-        contain an added token (e.g. the text spelling of a special token).
+        A text occurrence of a target only matches if it has the same added
+        tokens as the target and does not cut through one. Raises
+        `PromptUpdateMismatchError` if the re-encoded text would contain an
+        added token (e.g. the text spelling of a special token).
         """
         tokenizer = self.info.get_tokenizer()
         added_tokens = {v: k for k, v in tokenizer.get_added_vocab().items()}
@@ -1786,6 +1787,9 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         prompt_text, segments = decode_segments(token_ids)
         seg_starts = [start for start, _, _ in segments]
 
+        def first_segment(start_idx: int) -> int:
+            return max(bisect_left(seg_starts, start_idx) - 1, 0)
+
         def iter_segments(
             start_idx: int, end_idx: int | None
         ) -> Generator[tuple[int, int, list[int]], None, None]:
@@ -1793,8 +1797,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             cut-out text span of a regular run that overlaps it partially."""
             if end_idx is not None and start_idx > end_idx:
                 raise mismatch_error
-            lo = max(bisect_left(seg_starts, start_idx) - 1, 0)
-            for seg_start, seg_end, seg_ids in segments[lo:]:
+            for k in range(first_segment(start_idx), len(segments)):
+                seg_start, seg_end, seg_ids = segments[k]
                 if end_idx is not None and seg_start >= end_idx:
                     break
                 if start_idx <= seg_start and (end_idx is None or seg_end <= end_idx):
@@ -1807,15 +1811,42 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                         raise mismatch_error
                     yield cut_start, cut_end, []
 
-        matched_updates, result = _plan_prompt_updates_with(
-            mm_prompt_updates,
-            lambda update, start_idx: self._iter_text_matches(
+        def get_added_ids(start_idx: int, end_idx: int) -> list[int] | None:
+            """Return the added tokens in `[start_idx, end_idx)`, or `None` if
+            the span cuts through one."""
+            added_ids = list[int]()
+            for k in range(first_segment(start_idx), len(segments)):
+                seg_start, seg_end, seg_ids = segments[k]
+                if seg_start >= end_idx:
+                    break
+                if seg_ids[0] not in added_tokens:
+                    continue
+                if seg_start < start_idx < seg_end or seg_end > end_idx:
+                    return None
+                if seg_start >= start_idx:
+                    added_ids.append(seg_ids[0])
+            return added_ids
+
+        def iter_valid_matches(
+            update: ResolvedPromptUpdate, start_idx: int
+        ) -> Generator[PromptTargetMatch, None, None]:
+            target_added_ids = (
+                []
+                if isinstance(update.target, PromptIndex)
+                else [t for t in update.target if t in added_tokens]
+            )
+            for match in self._iter_text_matches(
                 update,
                 prompt_text,
                 tokenizer,
                 lambda ids: decode_segments(ids)[0],
                 start_idx=start_idx,
-            ),
+            ):
+                if get_added_ids(match.start_idx, match.end_idx) == target_added_ids:
+                    yield match
+
+        matched_updates, result = _plan_prompt_updates_with(
+            mm_prompt_updates, iter_valid_matches
         )
 
         new_token_ids = list[int]()
@@ -1849,19 +1880,6 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                 end_idx_to_insert = match.start_idx
             else:
                 assert_never(update.mode)
-
-            target_added_ids = (
-                []
-                if isinstance(update.target, PromptIndex)
-                else [t for t in update.target if t in added_tokens]
-            )
-            match_added_ids = [
-                seg_ids[0]
-                for _, _, seg_ids in iter_segments(match.start_idx, match.end_idx)
-                if seg_ids and seg_ids[0] in added_tokens
-            ]
-            if match_added_ids != target_added_ids:
-                raise mismatch_error
 
             keep(prev_end_idx, end_idx_to_insert)
             new_token_ids.extend(update.content.full)
