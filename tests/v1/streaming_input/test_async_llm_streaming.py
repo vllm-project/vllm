@@ -7,13 +7,19 @@ from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from msgspec.structs import replace
 
 from vllm.engine.protocol import StreamingInput
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import STREAM_FINISHED, RequestOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.async_llm import AsyncLLM
-from vllm.v1.engine.output_processor import RequestOutputCollector
+from vllm.v1.engine.output_processor import (
+    OutputProcessor,
+    RequestOutputCollector,
+    StreamingInputOutputCollector,
+)
 
 
 @pytest.fixture
@@ -94,6 +100,57 @@ async def test_generate_normal_flow(mock_async_llm):
     assert len(outputs) == 2
     assert outputs[0].finished is False
     assert outputs[1].finished is True
+
+
+@pytest.mark.asyncio
+async def test_generate_yields_finished_output_when_input_stream_closes_late(
+    mock_async_llm,
+):
+    request = EngineCoreRequest(
+        request_id="internal",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        sampling_params=SamplingParams(
+            detokenize=False, output_kind=RequestOutputKind.DELTA
+        ),
+        pooling_params=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        resumable=True,
+        external_req_id="external",
+    )
+    queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, "internal")
+    processor = OutputProcessor(None, collect_stats=False)
+
+    async def mock_add_request(*args, **kwargs):
+        processor.add_request(request, None, queue=queue)
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="internal",
+                    new_token_ids=[4],
+                    finish_reason=FinishReason.LENGTH,
+                )
+            ]
+        )
+        processor.add_request(
+            replace(request, resumable=False, prompt_token_ids=[0]), None
+        )
+        return queue
+
+    mock_async_llm.add_request = mock_add_request
+    outputs = [
+        output
+        async for output in mock_async_llm.generate(
+            prompt="unused",
+            sampling_params=SamplingParams(max_tokens=1),
+            request_id="external",
+        )
+    ]
+    assert outputs[-1].finished is True
+    assert outputs[-1].outputs[0].finish_reason == "length"
 
 
 def make_output(request_id: str, finished: bool) -> RequestOutput:
