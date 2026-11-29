@@ -15,6 +15,8 @@ auto-clearing those when `mask_mod` is set; leaving `causal=True` would
 short out the mask_mod on SM90 and clip bidirectional ranges on SM100.
 """
 
+import dataclasses
+
 import numpy as np
 import pytest
 import torch
@@ -931,13 +933,30 @@ PREFIX_LM_MM_RANGES = {
 @requires_prefix_lm_fa
 @pytest.mark.parametrize("head_size", [128, 256])
 @pytest.mark.parametrize("with_decode", [False, True])
-def test_triton_prefix_lm_matches_dense_reference(head_size: int, with_decode: bool):
+@pytest.mark.parametrize("sliding_window", [None, 32])
+def test_triton_prefix_lm_matches_dense_reference(
+    head_size: int, with_decode: bool, sliding_window: int | None, monkeypatch
+):
     """A PrefixLM prefill takes the FlashAttention path, anything else Triton.
 
     The batch is built from real metadata and a real `TritonAttentionImpl`.
     The decode row has a query outside every range, so it must leave the fast
-    path off; both paths are checked against the same dense reference.
+    path off. A sliding-window layer must keep Triton too: FlashAttention would
+    let query 200 of request 0 see key 0, outside its 32-token window. Without
+    a window the output is checked against the dense reference; with one it
+    must equal the Triton kernel's own output, because this path leaves such
+    layers unchanged.
     """
+    import vllm.v1.attention.backends.fa_utils as fa_utils
+
+    fa_calls = []
+    flash_attn_varlen_func = fa_utils.flash_attn_varlen_func
+
+    def counting_flash_attn(*args, **kwargs):
+        fa_calls.append(kwargs.get("fa_version"))
+        return flash_attn_varlen_func(*args, **kwargs)
+
+    monkeypatch.setattr(fa_utils, "flash_attn_varlen_func", counting_flash_attn)
     torch.manual_seed(0)
     num_reqs = 3 if with_decode else 2
     seq_lens = PREFIX_LM_SEQ_LENS[:num_reqs]
@@ -1011,7 +1030,7 @@ def test_triton_prefix_lm_matches_dense_reference(head_size: int, with_decode: b
             scale=scale,
             num_kv_heads=num_kv_heads,
             alibi_slopes=None,
-            sliding_window=None,
+            sliding_window=sliding_window,
             kv_cache_dtype="auto",
         )
         layer = MockAttentionLayer(DEVICE)
@@ -1027,6 +1046,22 @@ def test_triton_prefix_lm_matches_dense_reference(head_size: int, with_decode: b
         )
 
     assert (attn_metadata.prefix_lm_fa is not None) is (not with_decode)
+    takes_fa = not with_decode and sliding_window is None
+    assert bool(fa_calls) is takes_fa
+
+    if sliding_window is not None:
+        with set_current_vllm_config(vllm_config):
+            triton_only = impl.forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                dataclasses.replace(attn_metadata, prefix_lm_fa=None),
+                output=torch.empty_like(query),
+            )
+        torch.testing.assert_close(actual, triton_only, atol=0, rtol=0)
+        return
 
     ref_args = (query, k_fulls, v_fulls, query_lens, seq_lens)
     expected = _dense_reference(*ref_args, mm_ranges, None, scale)

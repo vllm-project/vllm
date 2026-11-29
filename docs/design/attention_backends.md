@@ -120,9 +120,11 @@ A query in range `[start, end]` attends to keys `0..end`, so each
 path also requires:
 
 - the FA2 or FA3 build to be available;
-- a decoder layer with head size 256 or less and no sliding window, ALiBi,
-  logits soft cap or sinks;
-- an unquantized KV cache and an FP16 or BF16 query.
+- a decoder layer with head size 256 or less (equal for keys and values) and
+  no sliding window, chunked local attention, R-SWA, ALiBi, logits soft cap or
+  sinks;
+- an unquantized KV cache and an FP16 or BF16 query;
+- `VLLM_BATCH_INVARIANT` off, since the choice depends on the whole batch.
 
 Any other batch, including one with decodes or causal text tokens, runs the
 Triton kernel. Images inside a text prompt therefore stay on Triton. Other GPUs
