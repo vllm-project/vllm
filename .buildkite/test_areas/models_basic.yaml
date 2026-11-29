@@ -630,6 +630,10 @@ steps:
   num_devices: 2
   source_file_dependencies:
   - vllm/models/nemotron_shortcut/
+  - vllm/model_executor/models/registry.py
+  - vllm/config/model.py
+  - vllm/config/parallel.py
+  - vllm/config/vllm.py
   - tests/models/nemotron_shortcut/
   commands:
   - pytest -v -s models/nemotron_shortcut/

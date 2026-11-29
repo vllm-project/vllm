@@ -2253,6 +2253,11 @@ class ModelConfig:
         return self._model_info.supports_lora
 
     @property
+    def supported_all2all_backends(self) -> tuple[str, ...] | None:
+        """Model-specific MoE communication backends, or None if unrestricted."""
+        return self._model_info.supported_all2all_backends
+
+    @property
     def is_attention_free(self) -> bool:
         return self._model_info.is_attention_free
 

@@ -420,6 +420,9 @@ def _has_heterogeneous_moe_layers(model_config: "ModelConfig") -> bool:
 
 def _one_sided_model_unsupported_reason(model_config: "ModelConfig") -> str | None:
     """Why a model's MoE layers cannot use flashinfer_nvlink_one_sided."""
+    supported = model_config.supported_all2all_backends
+    if supported is not None and "flashinfer_nvlink_one_sided" not in supported:
+        return f"{model_config.architecture}'s MoE communication backends {supported}"
     # One shared communication object serves every MoE layer, so all of them
     # must have the same num_experts and top_k (e.g. Nemotron Puzzle varies them
     # per layer).
