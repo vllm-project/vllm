@@ -124,6 +124,8 @@ my_admin_api = "my_pkg.endpoints:MyAdminEndpointPlugin"  # adds the HTTP route
 
 Do not expect a single endpoint plugin to also mutate engine/worker state. If your route needs a worker side method that doesn't already exist then add it via a paired `general_plugins` entry point.
 
+For opt-in live-runtime worker RPCs activated by `VLLM_ENABLE_LIVE_RUNTIME=1` inside that `vllm.general_plugins` entry point, see [Live Runtime Plugin Seams](live_runtime_plugins.md).
+
 ## Path-prefix convention
 
 Plugin hooks run after the core routers have been registered. HTTP routes added by plugins replace earlier routes with the same path template and HTTP method, including their OpenAPI description. Methods not overridden by the plugin remain available. When multiple plugins register the same operation, the last registered route takes precedence. Different path templates are not treated as equivalent.

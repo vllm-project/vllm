@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 import vllm.ir
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer import (
@@ -17,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import get_current_attn_bac
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache import worker_receiver_cache_from_config
+from vllm.plugins.live_runtime import get_worker_rpcs
 from vllm.tracing import instrument
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.system_utils import update_environment_variables
@@ -393,6 +396,26 @@ class WorkerWrapperBase:
             # To make vLLM config available during worker initialization
             self.worker = worker_class(**kwargs)
             self._worker_extension_cls = worker_extension_cls
+            if envs.VLLM_ENABLE_LIVE_RUNTIME:
+                self._bind_live_runtime_rpcs()
+
+    def _bind_live_runtime_rpcs(self) -> None:
+        wrapper_type = type(self)
+        for name, handler in get_worker_rpcs().items():
+            if not name.isidentifier() or name.startswith("__"):
+                raise ValueError(f"Invalid live runtime worker RPC name: {name!r}")
+            if name in self.__dict__ or hasattr(wrapper_type, name):
+                raise ValueError(
+                    f"WorkerWrapperBase already has an attribute {name!r}, "
+                    "which conflicts with live runtime worker RPC."
+                )
+            if hasattr(self.worker, name):
+                raise ValueError(
+                    f"Worker {type(self.worker).__name__} already has an "
+                    f"attribute {name!r}, which conflicts with live runtime "
+                    "worker RPC."
+                )
+            setattr(self.worker, name, partial(handler, self.worker))
 
     def initialize_from_config(self, kv_cache_configs: list[Any]) -> None:
         kv_cache_config = kv_cache_configs[self.global_rank]
