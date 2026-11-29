@@ -527,3 +527,73 @@ def test_grouped_topk_single_group_nonfinite_scores(
 
     torch.testing.assert_close(actual_ids, expected_ids)
     torch.testing.assert_close(actual_values, expected_values, atol=2e-5, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize(
+    "num_experts,n_group,topk_group,topk",
+    [
+        (256, 8, 4, 8),
+        (512, 8, 4, 8),
+        (128, 1, 1, 8),
+        (896, 1, 1, 16),
+    ],
+)
+@pytest.mark.parametrize("row_pad", [64, 5])
+@pytest.mark.parametrize("scoring_func", [0, 1])
+def test_grouped_topk_strided_and_empty(
+    num_experts: int,
+    n_group: int,
+    topk_group: int,
+    topk: int,
+    row_pad: int,
+    scoring_func: int,
+) -> None:
+    """Regression test for https://github.com/vllm-project/vllm/issues/70379."""
+    set_random_seed(0)
+    num_tokens = 17
+    scores_full = torch.randn(
+        (num_tokens + 2, num_experts + row_pad), dtype=torch.bfloat16, device="cuda"
+    )
+    if scoring_func == 0:
+        scores_full[:, :num_experts] = torch.softmax(
+            scores_full[:, :num_experts].float(), dim=-1
+        ).to(torch.bfloat16)
+    scores_view = scores_full[:num_tokens, :num_experts]
+
+    bias_full = torch.randn((num_experts * 2,), dtype=torch.float32, device="cuda")
+    bias_view = bias_full[::2]
+
+    actual_vals, actual_ids = torch.ops._moe_C.grouped_topk(
+        scores_view, n_group, topk_group, topk, True, 2.5, bias_view, scoring_func, None
+    )
+    ref_vals, ref_ids = torch.ops._moe_C.grouped_topk(
+        scores_view.contiguous(),
+        n_group,
+        topk_group,
+        topk,
+        True,
+        2.5,
+        bias_view.contiguous(),
+        scoring_func,
+        None,
+    )
+    assert torch.equal(actual_vals, ref_vals)
+    assert torch.equal(actual_ids, ref_ids)
+
+    # Empty token batch must return empty [0, topk] tensors cleanly.
+    empty_vals, empty_ids = torch.ops._moe_C.grouped_topk(
+        scores_view[:0],
+        n_group,
+        topk_group,
+        topk,
+        True,
+        2.5,
+        bias_view,
+        scoring_func,
+        torch.empty((0,), dtype=torch.bool, device="cuda"),
+    )
+    assert empty_vals.shape == (0, topk) and empty_vals.dtype == torch.float32
+    assert empty_ids.shape == (0, topk) and empty_ids.dtype == torch.int32

@@ -560,3 +560,53 @@ def test_moe_permute_invalid_expert_ids_without_expert_map(
         actual = permuted[lo:hi, 0].long().sort().values
         expected = (valid_ids == e).any(dim=1).nonzero().flatten()
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "num_cols,in_pad,out_pad", [(128, 64, 32), (128, 3, 5), (13, 7, 3)]
+)
+def test_shuffle_rows_strided_and_empty(
+    dtype: torch.dtype, num_cols: int, in_pad: int, out_pad: int
+) -> None:
+    """Regression test for https://github.com/vllm-project/vllm/issues/70380."""
+    if not current_platform.is_cuda():
+        pytest.skip("shuffle_rows requires CUDA")
+
+    set_random_seed(0)
+    num_src_rows, num_dst_rows = 8, 11
+    in_full = torch.randn(
+        num_src_rows + 2, num_cols + in_pad, device="cuda", dtype=dtype
+    )
+    in_view = in_full[:num_src_rows, :num_cols]
+
+    canary = -777.0
+    out_full = torch.full(
+        (num_dst_rows + 2, num_cols + out_pad), canary, device="cuda", dtype=dtype
+    )
+    out_expected = out_full.clone()
+    out_view = out_full[:num_dst_rows, :num_cols]
+
+    dst2src_full = torch.tensor(
+        [3, 0, -1, 7, 8, 2, 5, -3, 1, 4, 6, 0], device="cuda", dtype=torch.int32
+    )
+    dst2src_map = dst2src_full[:num_dst_rows]
+
+    ref_out = torch.empty((num_dst_rows, num_cols), device="cuda", dtype=dtype)
+    torch.ops._moe_C.shuffle_rows(in_view.contiguous(), dst2src_map, ref_out)
+    out_expected[:num_dst_rows, :num_cols] = ref_out
+
+    torch.ops._moe_C.shuffle_rows(in_view, dst2src_map, out_view)
+    assert torch.equal(out_full, out_expected)
+
+    # Empty destination batch must return cleanly without altering canary data.
+    empty_out = out_full[:0, :num_cols]
+    torch.ops._moe_C.shuffle_rows(in_view, dst2src_map[:0], empty_out)
+    assert torch.equal(out_full, out_expected)
+
+    with pytest.raises(RuntimeError, match="contiguous along columns"):
+        bad_in = torch.randn(4, 16, device="cuda", dtype=dtype)[:, ::2]
+        bad_out = torch.empty((4, 8), device="cuda", dtype=dtype)
+        torch.ops._moe_C.shuffle_rows(
+            bad_in, torch.arange(4, device="cuda", dtype=torch.int32), bad_out
+        )

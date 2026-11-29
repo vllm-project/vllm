@@ -170,6 +170,9 @@ __launch_bounds__(TPB) __global__ void moeTopK(
     int* source_rows,
     const int num_experts,
     const int k,
+    const int64_t weights_row_stride,
+    const int64_t indices_row_stride,
+    const int64_t source_rows_row_stride,
     const int start_expert,
     const int end_expert,
     const bool renormalize,
@@ -211,7 +214,8 @@ __launch_bounds__(TPB) __global__ void moeTopK(
 
             for (int prior_k = 0; prior_k < k_idx; ++prior_k)
             {
-                const int prior_winning_expert = indices[k * block_row + prior_k];
+                const int prior_winning_expert =
+                    indices[static_cast<int64_t>(block_row) * indices_row_stride + prior_k];
 
                 if (prior_winning_expert == expert)
                 {
@@ -231,13 +235,16 @@ __launch_bounds__(TPB) __global__ void moeTopK(
             const bool should_process_row = row_is_active && node_uses_expert;
             const bool is_pad_row = is_padding != nullptr && is_padding[block_row];
 
-            const int idx = k * block_row + k_idx;
+            const int64_t weights_idx = static_cast<int64_t>(block_row) * weights_row_stride + k_idx;
+            const int64_t indices_idx = static_cast<int64_t>(block_row) * indices_row_stride + k_idx;
+            const int64_t source_rows_idx =
+                static_cast<int64_t>(block_row) * source_rows_row_stride + k_idx;
             // Return the unbiased scores for output weights
-            output[idx] = inputs_after_softmax[thread_read_offset + expert];
-            indices[idx] = is_pad_row ? static_cast<IndType>(-1)
-                                       : (should_process_row ? (expert - start_expert) : num_experts);
-            assert(is_pad_row || indices[idx] >= 0);
-            source_rows[idx] = k_idx * num_rows + block_row;
+            output[weights_idx] = inputs_after_softmax[thread_read_offset + expert];
+            indices[indices_idx] = is_pad_row ? static_cast<IndType>(-1)
+                                               : (should_process_row ? (expert - start_expert) : num_experts);
+            assert(is_pad_row || indices[indices_idx] >= 0);
+            source_rows[source_rows_idx] = k_idx * num_rows + block_row;
             if (renormalize) {
                 selected_sum += inputs_after_softmax[thread_read_offset + expert];
             }
@@ -253,8 +260,8 @@ __launch_bounds__(TPB) __global__ void moeTopK(
             scale /= denom;
         }
         for (int k_idx = 0; k_idx < k; ++k_idx) {
-            const int idx = k * block_row + k_idx;
-            output[idx] = output[idx] * scale;
+            const int64_t weights_idx = static_cast<int64_t>(block_row) * weights_row_stride + k_idx;
+            output[weights_idx] = output[weights_idx] * scale;
         }
     }
 }
@@ -360,8 +367,10 @@ template <int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WA
           typename InputType = float, ScoringFunc SF, bool FULL_WARP_SELECT = false>
 __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     void topkGating(const InputType* input, const bool* finished, float* output, const int num_rows, IndType* indices,
-        int* source_rows, const int k, const int start_expert, const int end_expert, const bool renormalize,
-        const float* bias, const double routed_scaling_factor, const bool* is_padding)
+        int* source_rows, const int k, const int64_t input_row_stride, const int64_t weights_row_stride,
+        const int64_t indices_row_stride, const int64_t source_rows_row_stride, const int start_expert,
+        const int end_expert, const bool renormalize, const float* bias, const double routed_scaling_factor,
+        const bool* is_padding)
 {
     static_assert(std::is_same_v<InputType, float> || std::is_same_v<InputType, __nv_bfloat16> ||
                       std::is_same_v<InputType, __half>,
@@ -425,7 +434,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
 
     // We finally start setting up the read pointers for each thread. First, each thread jumps to the start of the
     // row it will read.
-    const InputType* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+    const InputType* thread_row_ptr = input + static_cast<int64_t>(thread_row) * input_row_stride;
 
     // Now, we compute the group each thread belong to in order to determine the first column to start loads.
     const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
@@ -576,11 +585,14 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         const bool should_process_row = row_is_active && node_uses_expert;
         const bool is_pad_row = is_padding != nullptr && is_padding[thread_row];
         // Lane i writes selection i, so the k results of the row are one coalesced store.
-        const int idx = k * thread_row + thread_group_idx;
-        output[idx] = selection.score * scale;
-        indices[idx] = is_pad_row ? static_cast<IndType>(-1)
-                                   : (should_process_row ? (selection.expert - start_expert) : NUM_EXPERTS);
-        source_rows[idx] = thread_group_idx * num_rows + thread_row;
+        const int64_t weights_idx = static_cast<int64_t>(thread_row) * weights_row_stride + thread_group_idx;
+        const int64_t indices_idx = static_cast<int64_t>(thread_row) * indices_row_stride + thread_group_idx;
+        const int64_t source_rows_idx =
+            static_cast<int64_t>(thread_row) * source_rows_row_stride + thread_group_idx;
+        output[weights_idx] = selection.score * scale;
+        indices[indices_idx] = is_pad_row ? static_cast<IndType>(-1)
+                                           : (should_process_row ? (selection.expert - start_expert) : NUM_EXPERTS);
+        source_rows[source_rows_idx] = thread_group_idx * num_rows + thread_row;
       }
       return;
     }
@@ -666,11 +678,14 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
 
             // The lead thread from each sub-group will write out the final results to global memory. (This will be a
             // single) thread per row of the input/output matrices.
-            const int idx = k * thread_row + k_idx;
-            output[idx] = max_val;
-            indices[idx] = is_pad_row ? static_cast<IndType>(-1)
-                                       : (should_process_row ? (expert - start_expert) : NUM_EXPERTS);
-            source_rows[idx] = k_idx * num_rows + thread_row;
+            const int64_t weights_idx = static_cast<int64_t>(thread_row) * weights_row_stride + k_idx;
+            const int64_t indices_idx = static_cast<int64_t>(thread_row) * indices_row_stride + k_idx;
+            const int64_t source_rows_idx =
+                static_cast<int64_t>(thread_row) * source_rows_row_stride + k_idx;
+            output[weights_idx] = max_val;
+            indices[indices_idx] = is_pad_row ? static_cast<IndType>(-1)
+                                               : (should_process_row ? (expert - start_expert) : NUM_EXPERTS);
+            source_rows[source_rows_idx] = k_idx * num_rows + thread_row;
             if (renormalize) {
                 selected_sum += max_val;
             }
@@ -700,8 +715,8 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         scale /= denom;
       }
       for (int k_idx = 0; k_idx < k; ++k_idx) {
-        const int idx = k * thread_row + k_idx;
-        output[idx] = output[idx] * scale;
+        const int64_t weights_idx = static_cast<int64_t>(thread_row) * weights_row_stride + k_idx;
+        output[weights_idx] = output[weights_idx] * scale;
       }
     }
 }
@@ -723,8 +738,10 @@ struct TopkConstants
 
 template <int EXPERTS, int WARPS_PER_TB, int WARP_SIZE_PARAM, int MAX_BYTES_PER_LDG, typename IndType, typename InputType, ScoringFunc SF>
 void topkGatingLauncherHelper(const InputType* input, const bool* finished, float* output, IndType* indices,
-    int* source_row, const int num_rows, const int k, const int start_expert, const int end_expert, const bool renormalize,
-    const float* bias, const double routed_scaling_factor, cudaStream_t stream, const bool* is_padding)
+    int* source_row, const int num_rows, const int k, const int64_t input_row_stride, const int64_t weights_row_stride,
+    const int64_t indices_row_stride, const int64_t source_rows_row_stride, const int start_expert,
+    const int end_expert, const bool renormalize, const float* bias, const double routed_scaling_factor,
+    cudaStream_t stream, const bool* is_padding)
 {
     static constexpr int BYTES_PER_LDG = MIN(MAX_BYTES_PER_LDG, sizeof(InputType) * EXPERTS);
     using Constants = detail::TopkConstants<EXPERTS, BYTES_PER_LDG, WARP_SIZE_PARAM, InputType>;
@@ -758,12 +775,15 @@ void topkGatingLauncherHelper(const InputType* input, const bool* finished, floa
     auto err = cudaLaunchKernelEx(
         &config,
         kernel,
-        input, finished, output, num_rows, indices, source_row, k, start_expert,
+        input, finished, output, num_rows, indices, source_row, k, input_row_stride,
+        weights_row_stride, indices_row_stride, source_rows_row_stride, start_expert,
         end_expert, renormalize, bias, routed_scaling_factor, is_padding);
     STD_TORCH_CHECK(err == cudaSuccess, "PDL topkGating launch failed: ", cudaGetErrorString(err));
 #else
     topkGating<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType, SF><<<num_blocks, block_dim, 0, stream>>>(
-        input, finished, output, num_rows, indices, source_row, k, start_expert, end_expert, renormalize, bias, routed_scaling_factor, is_padding);
+        input, finished, output, num_rows, indices, source_row, k, input_row_stride, weights_row_stride,
+        indices_row_stride, source_rows_row_stride, start_expert, end_expert, renormalize, bias, routed_scaling_factor,
+        is_padding);
 #endif
 }
 
@@ -774,25 +794,31 @@ void topkGatingLauncherHelper(const InputType* input, const bool* finished, floa
     topkGatingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, WARP_SIZE, MAX_BYTES, \
                              IndType, InputType, SF>(                         \
         gating_output, nullptr, topk_weights, topk_indices,                   \
-        token_expert_indices, num_tokens, topk, 0, num_experts, renormalize,  \
-        bias, routed_scaling_factor, stream, is_padding);
+        token_expert_indices, num_tokens, topk, input_row_stride,             \
+        weights_row_stride, indices_row_stride, source_rows_row_stride, 0,    \
+        num_experts, renormalize, bias, routed_scaling_factor, stream,        \
+        is_padding);
 #else
-  #define LAUNCH_TOPK(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                    \
-    if (WARP_SIZE == 64) {                                                     \
-      topkGatingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 64, MAX_BYTES,       \
-                               IndType, InputType, SF>(                        \
-          gating_output, nullptr, topk_weights, topk_indices,                  \
-          token_expert_indices, num_tokens, topk, 0, num_experts, renormalize, \
-          bias, routed_scaling_factor, stream, is_padding);                                            \
-    } else if (WARP_SIZE == 32) {                                              \
-      topkGatingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES,       \
-                               IndType, InputType, SF>(                        \
-          gating_output, nullptr, topk_weights, topk_indices,                  \
-          token_expert_indices, num_tokens, topk, 0, num_experts, renormalize, \
-          bias, routed_scaling_factor, stream, is_padding);                                            \
-    } else {                                                                   \
-      assert(false &&                                                          \
-             "Unsupported warp size. Only 32 and 64 are supported for ROCm");  \
+  #define LAUNCH_TOPK(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                   \
+    if (WARP_SIZE == 64) {                                                    \
+      topkGatingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 64, MAX_BYTES,      \
+                               IndType, InputType, SF>(                       \
+          gating_output, nullptr, topk_weights, topk_indices,                 \
+          token_expert_indices, num_tokens, topk, input_row_stride,           \
+          weights_row_stride, indices_row_stride, source_rows_row_stride, 0,  \
+          num_experts, renormalize, bias, routed_scaling_factor, stream,      \
+          is_padding);                                                        \
+    } else if (WARP_SIZE == 32) {                                             \
+      topkGatingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES,      \
+                               IndType, InputType, SF>(                       \
+          gating_output, nullptr, topk_weights, topk_indices,                 \
+          token_expert_indices, num_tokens, topk, input_row_stride,           \
+          weights_row_stride, indices_row_stride, source_rows_row_stride, 0,  \
+          num_experts, renormalize, bias, routed_scaling_factor, stream,      \
+          is_padding);                                                        \
+    } else {                                                                  \
+      assert(false &&                                                         \
+             "Unsupported warp size. Only 32 and 64 are supported for ROCm"); \
     }
 #endif
 
@@ -806,6 +832,10 @@ void topkGatingKernelLauncher(
     const int num_tokens,
     const int num_experts,
     const int64_t input_row_stride,
+    const int64_t weights_row_stride,
+    const int64_t indices_row_stride,
+    const int64_t source_rows_row_stride,
+    const bool input_aligned_16b,
     const int topk,
     const bool renormalize,
     const float* bias,
@@ -821,93 +851,76 @@ void topkGatingKernelLauncher(
     static constexpr int BYTES_PER_LDG_MULTIPLE_64 =
     (std::is_same_v<InputType, __nv_bfloat16> || std::is_same_v<InputType, __half>) ? 4 : 8;
 #endif
-    // Inductor can pad GEMM outputs (for example, a [M, 60] view with a row
-    // stride of 64). The fused kernels assume packed rows, so use the
-    // stride-aware unfused path for row-padded inputs.
-    if (input_row_stride != num_experts) {
-        STD_TORCH_CHECK(workspace != nullptr,
-            "workspace must be provided for row-padded gating output.");
-        static constexpr int TPB = 256;
-        if constexpr (SF == SCORING_SOFTMAX) {
-          moeSoftmax<TPB, InputType><<<num_tokens, TPB, 0, stream>>>(
-            gating_output, nullptr, workspace, num_experts, input_row_stride);
-        } else if constexpr (SF == SCORING_SIGMOID) {
-          moeSigmoid<TPB, InputType><<<num_tokens, TPB, 0, stream>>>(
-            gating_output, nullptr, workspace, num_experts, input_row_stride);
-        } else {
-            STD_TORCH_CHECK(false, "Unsupported scoring func");
-        }
-        moeTopK<TPB><<<num_tokens, TPB, 0, stream>>>(
-            workspace, nullptr, topk_weights, topk_indices, token_expert_indices,
-            num_experts, topk, 0, num_experts, renormalize, bias,
-            routed_scaling_factor, is_padding);
-        return;
-    }
-    switch (num_experts) {
-        case 1:
-            LAUNCH_TOPK(1, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
-        case 2:
-            LAUNCH_TOPK(2, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
-        case 4:
-            LAUNCH_TOPK(4, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
-        case 8:
-            LAUNCH_TOPK(8, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
-        case 16:
-            LAUNCH_TOPK(16, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
-        case 32:
-            LAUNCH_TOPK(32, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
-        case 64:
-            LAUNCH_TOPK(64, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
-        case 128:
-            LAUNCH_TOPK(128, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
-#ifndef USE_ROCM
-        case 192:
-            LAUNCH_TOPK(192, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
-            return;
-#endif
-        case 256:
-            LAUNCH_TOPK(256, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
-#ifndef USE_ROCM
-        case 320:
-            LAUNCH_TOPK(320, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
-            return;
-        case 352:
-            if constexpr (SF == SCORING_SIGMOID) {
-                // Eleven scalar loads per lane cover this 32-expert multiple.
-                LAUNCH_TOPK(352, WARPS_PER_TB, sizeof(InputType));
+    // Use the fused warp kernel whenever input pointer and row stride satisfy
+    // 16B vectorized load alignment; fall back to the scalar unfused path
+    // otherwise.
+    if (input_aligned_16b) {
+        switch (num_experts) {
+            case 1:
+                LAUNCH_TOPK(1, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
                 return;
-            }
-            break;
-        case 384:
-            LAUNCH_TOPK(384, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
-            return;
-        case 448:
-            LAUNCH_TOPK(448, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
-            return;
-#endif
-        case 512:
-            LAUNCH_TOPK(512, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
-            return;
+            case 2:
+                LAUNCH_TOPK(2, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 4:
+                LAUNCH_TOPK(4, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 8:
+                LAUNCH_TOPK(8, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 16:
+                LAUNCH_TOPK(16, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 32:
+                LAUNCH_TOPK(32, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 64:
+                LAUNCH_TOPK(64, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 128:
+                LAUNCH_TOPK(128, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
 #ifndef USE_ROCM
-        case 576:
-            LAUNCH_TOPK(576, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
-            return;
+            case 192:
+                LAUNCH_TOPK(192, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
 #endif
-        default:
-            break;
+            case 256:
+                LAUNCH_TOPK(256, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+#ifndef USE_ROCM
+            case 320:
+                LAUNCH_TOPK(320, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
+            case 352:
+                if constexpr (SF == SCORING_SIGMOID) {
+                    // Eleven scalar loads per lane cover this 32-expert multiple.
+                    LAUNCH_TOPK(352, WARPS_PER_TB, sizeof(InputType));
+                    return;
+                }
+                break;
+            case 384:
+                LAUNCH_TOPK(384, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
+            case 448:
+                LAUNCH_TOPK(448, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
+#endif
+            case 512:
+                LAUNCH_TOPK(512, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+#ifndef USE_ROCM
+            case 576:
+                LAUNCH_TOPK(576, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
+#endif
+            default:
+                break;
+        }
     }
 
     STD_TORCH_CHECK(workspace != nullptr,
-        "workspace must be provided for num_experts that are not a power of 2 or multiple of 64.");
+        "workspace must be provided for unfused topk path.");
     static constexpr int TPB = 256;
     if constexpr (SF == SCORING_SOFTMAX) {
       moeSoftmax<TPB, InputType><<<num_tokens, TPB, 0, stream>>>(
@@ -920,7 +933,8 @@ void topkGatingKernelLauncher(
     }
     moeTopK<TPB><<<num_tokens, TPB, 0, stream>>>(
         workspace, nullptr, topk_weights, topk_indices, token_expert_indices,
-        num_experts, topk, 0, num_experts, renormalize, bias, routed_scaling_factor, is_padding);
+        num_experts, topk, weights_row_stride, indices_row_stride, source_rows_row_stride,
+        0, num_experts, renormalize, bias, routed_scaling_factor, is_padding);
 }
 
 } // namespace moe
@@ -934,35 +948,17 @@ void dispatch_topk_launch(
     torch::stable::Tensor& topk_indices,
     torch::stable::Tensor& token_expert_indices,
     torch::stable::Tensor& softmax_workspace,
-    int num_tokens, int num_experts, int topk, bool renormalize,
-    std::optional<torch::stable::Tensor> bias,
+    int num_tokens, int num_experts, int topk, bool input_aligned_16b,
+    bool renormalize,
+    const float* bias_ptr,
     double routed_scaling_factor,
     cudaStream_t stream,
-    std::optional<torch::stable::Tensor> is_padding)
+    const bool* is_padding_ptr)
  {
-    const float* bias_ptr = nullptr;
-    if (bias.has_value()) {
-      const torch::stable::Tensor& bias_tensor = bias.value();
-      STD_TORCH_CHECK(bias_tensor.scalar_type() == torch::headeronly::ScalarType::Float,
-                      "bias tensor must be float32");
-      STD_TORCH_CHECK(bias_tensor.dim() == 1, "bias tensor must be 1D");
-      STD_TORCH_CHECK(bias_tensor.size(0) == num_experts,
-                      "bias size mismatch, expected: ", num_experts);
-      STD_TORCH_CHECK(bias_tensor.is_contiguous(), "bias tensor must be contiguous");
-      bias_ptr = bias_tensor.const_data_ptr<float>();
-    }
-
-    const bool* is_padding_ptr = nullptr;
-    if (is_padding.has_value()) {
-      const torch::stable::Tensor& is_padding_tensor = is_padding.value();
-      STD_TORCH_CHECK(is_padding_tensor.scalar_type() == torch::headeronly::ScalarType::Bool,
-                      "is_padding tensor must be bool");
-      STD_TORCH_CHECK(is_padding_tensor.dim() == 1, "is_padding tensor must be 1D");
-      STD_TORCH_CHECK(is_padding_tensor.size(0) == num_tokens,
-                      "is_padding size mismatch, expected: ", num_tokens);
-      STD_TORCH_CHECK(is_padding_tensor.is_contiguous(), "is_padding tensor must be contiguous");
-      is_padding_ptr = is_padding_tensor.const_data_ptr<bool>();
-    }
+    const int64_t input_row_stride = gating_output.stride(0);
+    const int64_t weights_row_stride = topk_weights.stride(0);
+    const int64_t indices_row_stride = topk_indices.stride(0);
+    const int64_t source_rows_row_stride = token_expert_indices.stride(0);
 
     if (topk_indices.scalar_type() == torch::headeronly::ScalarType::Int) {
         vllm::moe::topkGatingKernelLauncher<int, ComputeType, SF>(
@@ -971,8 +967,9 @@ void dispatch_topk_launch(
             topk_indices.mutable_data_ptr<int>(),
             token_expert_indices.mutable_data_ptr<int>(),
             softmax_workspace.mutable_data_ptr<float>(),
-            num_tokens, num_experts, gating_output.stride(0), topk, renormalize,
-            bias_ptr, routed_scaling_factor, stream, is_padding_ptr);
+            num_tokens, num_experts, input_row_stride, weights_row_stride,
+            indices_row_stride, source_rows_row_stride, input_aligned_16b, topk,
+            renormalize, bias_ptr, routed_scaling_factor, stream, is_padding_ptr);
     } else if (topk_indices.scalar_type() == torch::headeronly::ScalarType::UInt32) {
         vllm::moe::topkGatingKernelLauncher<uint32_t, ComputeType, SF>(
             reinterpret_cast<const ComputeType*>(gating_output.const_data_ptr()),
@@ -980,8 +977,9 @@ void dispatch_topk_launch(
             topk_indices.mutable_data_ptr<uint32_t>(),
             token_expert_indices.mutable_data_ptr<int>(),
             softmax_workspace.mutable_data_ptr<float>(),
-            num_tokens, num_experts, gating_output.stride(0), topk, renormalize,
-            bias_ptr, routed_scaling_factor, stream, is_padding_ptr);
+            num_tokens, num_experts, input_row_stride, weights_row_stride,
+            indices_row_stride, source_rows_row_stride, input_aligned_16b, topk,
+            renormalize, bias_ptr, routed_scaling_factor, stream, is_padding_ptr);
     } else {
         STD_TORCH_CHECK(topk_indices.scalar_type() == torch::headeronly::ScalarType::Long);
         vllm::moe::topkGatingKernelLauncher<int64_t, ComputeType, SF>(
@@ -990,10 +988,151 @@ void dispatch_topk_launch(
             topk_indices.mutable_data_ptr<int64_t>(),
             token_expert_indices.mutable_data_ptr<int>(),
             softmax_workspace.mutable_data_ptr<float>(),
-            num_tokens, num_experts, gating_output.stride(0), topk, renormalize,
-            bias_ptr, routed_scaling_factor, stream, is_padding_ptr);
+            num_tokens, num_experts, input_row_stride, weights_row_stride,
+            indices_row_stride, source_rows_row_stride, input_aligned_16b, topk,
+            renormalize, bias_ptr, routed_scaling_factor, stream, is_padding_ptr);
     }
 }
+
+namespace {
+
+template <vllm::moe::ScoringFunc SF>
+void topk_score_impl(
+    torch::stable::Tensor& topk_weights,                // [num_tokens, topk]
+    torch::stable::Tensor& topk_indices,                // [num_tokens, topk]
+    torch::stable::Tensor& token_expert_indices,        // [num_tokens, topk]
+    torch::stable::Tensor& gating_output,               // [num_tokens, num_experts]
+    bool renormalize,
+    std::optional<torch::stable::Tensor> bias,
+    double routed_scaling_factor,
+    std::optional<torch::stable::Tensor> is_padding)
+{
+    STD_TORCH_CHECK(gating_output.dim() == 2,
+                    "gating_output must be a 2D tensor");
+    const int64_t num_tokens = gating_output.size(0);
+    const int64_t num_experts = gating_output.size(1);
+    STD_TORCH_CHECK(num_experts > 0, "num_experts must be positive");
+    STD_TORCH_CHECK(num_experts == 1 || gating_output.stride(1) == 1,
+                    "gating_output's last dimension must be contiguous");
+    STD_TORCH_CHECK(num_tokens <= 1 || gating_output.stride(0) >= 0,
+                    "gating_output must have non-negative row stride");
+
+    STD_TORCH_CHECK(topk_weights.dim() == 2 && topk_indices.dim() == 2 &&
+                        token_expert_indices.dim() == 2,
+                    "topk_weights, topk_indices, and token_expert_indices must be 2D tensors");
+    const int64_t topk = topk_weights.size(1);
+    STD_TORCH_CHECK(topk_weights.size(0) == num_tokens &&
+                        topk_indices.size(0) == num_tokens &&
+                        token_expert_indices.size(0) == num_tokens,
+                    "output tensors must have num_tokens rows");
+    STD_TORCH_CHECK(topk_indices.size(1) == topk &&
+                        token_expert_indices.size(1) == topk,
+                    "output tensors must have matching topk columns");
+    STD_TORCH_CHECK(topk_weights.scalar_type() == torch::headeronly::ScalarType::Float,
+                    "topk_weights must be float32");
+    STD_TORCH_CHECK(
+        topk_indices.scalar_type() == torch::headeronly::ScalarType::Int ||
+            topk_indices.scalar_type() == torch::headeronly::ScalarType::UInt32 ||
+            topk_indices.scalar_type() == torch::headeronly::ScalarType::Long,
+        "topk_indices must be int32, uint32, or int64");
+    STD_TORCH_CHECK(token_expert_indices.scalar_type() == torch::headeronly::ScalarType::Int,
+                    "token_expert_indices must be int32");
+    STD_TORCH_CHECK(
+        topk_weights.device() == gating_output.device() &&
+            topk_indices.device() == gating_output.device() &&
+            token_expert_indices.device() == gating_output.device(),
+        "all tensors must be on the same device");
+    STD_TORCH_CHECK(
+        topk <= 1 || (topk_weights.stride(1) == 1 && topk_indices.stride(1) == 1 &&
+                      token_expert_indices.stride(1) == 1),
+        "output tensors must be contiguous in the last dimension");
+    STD_TORCH_CHECK(
+        num_tokens <= 1 || (topk_weights.stride(0) >= topk &&
+                            topk_indices.stride(0) >= topk &&
+                            token_expert_indices.stride(0) >= topk),
+        "output tensors must have non-overlapping row strides");
+
+    const auto gating_dtype = gating_output.scalar_type();
+    STD_TORCH_CHECK(
+        gating_dtype == torch::headeronly::ScalarType::Float ||
+            gating_dtype == torch::headeronly::ScalarType::Half ||
+            gating_dtype == torch::headeronly::ScalarType::BFloat16,
+        "Unsupported gating_output data type: ", gating_dtype);
+
+    const float* bias_ptr = nullptr;
+    if (bias.has_value()) {
+        const torch::stable::Tensor& bias_tensor = bias.value();
+        STD_TORCH_CHECK(bias_tensor.scalar_type() == torch::headeronly::ScalarType::Float,
+                        "bias tensor must be float32");
+        STD_TORCH_CHECK(bias_tensor.dim() == 1, "bias tensor must be 1D");
+        STD_TORCH_CHECK(bias_tensor.size(0) == num_experts,
+                        "bias size mismatch, expected: ", num_experts);
+        STD_TORCH_CHECK(bias_tensor.is_contiguous(), "bias tensor must be contiguous");
+        STD_TORCH_CHECK(bias_tensor.device() == gating_output.device(),
+                        "bias tensor must be on the gating_output device");
+        bias_ptr = bias_tensor.const_data_ptr<float>();
+    }
+
+    const bool* is_padding_ptr = nullptr;
+    if (is_padding.has_value()) {
+        const torch::stable::Tensor& is_padding_tensor = is_padding.value();
+        STD_TORCH_CHECK(is_padding_tensor.scalar_type() == torch::headeronly::ScalarType::Bool,
+                        "is_padding tensor must be bool");
+        STD_TORCH_CHECK(is_padding_tensor.dim() == 1, "is_padding tensor must be 1D");
+        STD_TORCH_CHECK(is_padding_tensor.size(0) == num_tokens,
+                        "is_padding size mismatch, expected: ", num_tokens);
+        STD_TORCH_CHECK(is_padding_tensor.is_contiguous(), "is_padding tensor must be contiguous");
+        STD_TORCH_CHECK(is_padding_tensor.device() == gating_output.device(),
+                        "is_padding tensor must be on the gating_output device");
+        is_padding_ptr = is_padding_tensor.const_data_ptr<bool>();
+    }
+
+    if (num_tokens == 0 || topk == 0) {
+        return;
+    }
+
+    const int64_t elem_bytes = gating_output.element_size();
+    const int64_t input_row_stride = gating_output.stride(0);
+    const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
+    const int64_t required_align_bytes =
+        is_pow_2 ? std::min<int64_t>(16, num_experts * elem_bytes) : 16;
+    const bool input_aligned_16b =
+        (reinterpret_cast<uintptr_t>(gating_output.const_data_ptr()) %
+             required_align_bytes ==
+         0) &&
+        (num_tokens <= 1 ||
+         (input_row_stride * elem_bytes) % required_align_bytes == 0);
+    const bool needs_workspace = !is_pow_2 || num_experts > 256 || !input_aligned_16b;
+    const int64_t workspace_size = needs_workspace ? num_tokens * num_experts : 0;
+
+    torch::stable::accelerator::DeviceGuard guard(gating_output.get_device_index());
+    const cudaStream_t stream =
+        get_current_cuda_stream(gating_output.get_device_index());
+    auto workspace = torch::stable::new_empty(
+        gating_output, {workspace_size}, torch::headeronly::ScalarType::Float);
+
+    if (gating_dtype == torch::headeronly::ScalarType::Float) {
+        dispatch_topk_launch<float, SF>(
+            gating_output, topk_weights, topk_indices, token_expert_indices,
+            workspace, static_cast<int>(num_tokens), static_cast<int>(num_experts),
+            static_cast<int>(topk), input_aligned_16b, renormalize, bias_ptr,
+            routed_scaling_factor, stream, is_padding_ptr);
+    } else if (gating_dtype == torch::headeronly::ScalarType::Half) {
+        dispatch_topk_launch<__half, SF>(
+            gating_output, topk_weights, topk_indices, token_expert_indices,
+            workspace, static_cast<int>(num_tokens), static_cast<int>(num_experts),
+            static_cast<int>(topk), input_aligned_16b, renormalize, bias_ptr,
+            routed_scaling_factor, stream, is_padding_ptr);
+    } else {
+        dispatch_topk_launch<__nv_bfloat16, SF>(
+            gating_output, topk_weights, topk_indices, token_expert_indices,
+            workspace, static_cast<int>(num_tokens), static_cast<int>(num_experts),
+            static_cast<int>(topk), input_aligned_16b, renormalize, bias_ptr,
+            routed_scaling_factor, stream, is_padding_ptr);
+    }
+}
+
+}  // namespace
 
 void topk_softmax(
     torch::stable::Tensor& topk_weights,                // [num_tokens, topk]
@@ -1004,40 +1143,9 @@ void topk_softmax(
     std::optional<torch::stable::Tensor> bias,
     std::optional<torch::stable::Tensor> is_padding)
 {
-    STD_TORCH_CHECK(gating_output.dim() == 2,
-                    "gating_output must be a 2D tensor");
-    const int num_experts = gating_output.size(-1);
-    STD_TORCH_CHECK(num_experts == 1 || gating_output.stride(1) == 1,
-                    "gating_output's last dimension must be contiguous");
-    const auto num_tokens = gating_output.numel() / num_experts;
-    const int topk = topk_weights.size(-1);
-
-    const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
-    const bool needs_workspace = !is_pow_2 || num_experts > 256 ||
-                                 gating_output.stride(0) != num_experts;
-    const int64_t workspace_size = needs_workspace ? num_tokens * num_experts : 0;
-
-    torch::stable::accelerator::DeviceGuard guard(gating_output.get_device_index());
-    const cudaStream_t stream =
-        get_current_cuda_stream(gating_output.get_device_index());
-    auto softmax_workspace = torch::stable::new_empty(
-        gating_output, {workspace_size}, torch::headeronly::ScalarType::Float);
-
-    if (gating_output.scalar_type() == torch::headeronly::ScalarType::Float) {
-        dispatch_topk_launch<float, vllm::moe::SCORING_SOFTMAX>(gating_output, topk_weights, topk_indices,
-            token_expert_indices, softmax_workspace, num_tokens, num_experts, topk, renormalize,
-            bias, 1.0, stream, is_padding);
-    } else if (gating_output.scalar_type() == torch::headeronly::ScalarType::Half) {
-        dispatch_topk_launch<__half, vllm::moe::SCORING_SOFTMAX>(gating_output, topk_weights, topk_indices,
-            token_expert_indices, softmax_workspace, num_tokens, num_experts, topk, renormalize,
-            bias, 1.0, stream, is_padding);
-    } else if (gating_output.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
-        dispatch_topk_launch<__nv_bfloat16, vllm::moe::SCORING_SOFTMAX>(gating_output, topk_weights, topk_indices,
-            token_expert_indices, softmax_workspace, num_tokens, num_experts, topk, renormalize,
-            bias, 1.0, stream, is_padding);
-    } else {
-        STD_TORCH_CHECK(false, "Unsupported gating_output data type: ", gating_output.scalar_type());
-    }
+    topk_score_impl<vllm::moe::SCORING_SOFTMAX>(
+        topk_weights, topk_indices, token_expert_indices, gating_output,
+        renormalize, std::move(bias), 1.0, std::move(is_padding));
 }
 
 void topk_sigmoid(
@@ -1050,38 +1158,7 @@ void topk_sigmoid(
     double routed_scaling_factor,
     std::optional<torch::stable::Tensor> is_padding)
 {
-    STD_TORCH_CHECK(gating_output.dim() == 2,
-                    "gating_output must be a 2D tensor");
-    const int num_experts = gating_output.size(-1);
-    STD_TORCH_CHECK(num_experts == 1 || gating_output.stride(1) == 1,
-                    "gating_output's last dimension must be contiguous");
-    const auto num_tokens = gating_output.numel() / num_experts;
-    const int topk = topk_weights.size(-1);
-
-    const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
-    const bool needs_workspace = !is_pow_2 || num_experts > 256 ||
-                                 gating_output.stride(0) != num_experts;
-    const int64_t workspace_size = needs_workspace ? num_tokens * num_experts : 0;
-
-    torch::stable::accelerator::DeviceGuard guard(gating_output.get_device_index());
-    const cudaStream_t stream =
-        get_current_cuda_stream(gating_output.get_device_index());
-    auto workspace = torch::stable::new_empty(
-        gating_output, {workspace_size}, torch::headeronly::ScalarType::Float);
-
-    if (gating_output.scalar_type() == torch::headeronly::ScalarType::Float) {
-        dispatch_topk_launch<float, vllm::moe::SCORING_SIGMOID>(gating_output, topk_weights, topk_indices,
-            token_expert_indices, workspace, num_tokens, num_experts, topk, renormalize,
-            bias, routed_scaling_factor, stream, is_padding);
-    } else if (gating_output.scalar_type() == torch::headeronly::ScalarType::Half) {
-        dispatch_topk_launch<__half, vllm::moe::SCORING_SIGMOID>(gating_output, topk_weights, topk_indices,
-            token_expert_indices, workspace, num_tokens, num_experts, topk, renormalize,
-            bias, routed_scaling_factor, stream, is_padding);
-    } else if (gating_output.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
-        dispatch_topk_launch<__nv_bfloat16, vllm::moe::SCORING_SIGMOID>(gating_output, topk_weights, topk_indices,
-            token_expert_indices, workspace, num_tokens, num_experts, topk, renormalize,
-            bias, routed_scaling_factor, stream, is_padding);
-    } else {
-        STD_TORCH_CHECK(false, "Unsupported gating_output data type: ", gating_output.scalar_type());
-    }
+    topk_score_impl<vllm::moe::SCORING_SIGMOID>(
+        topk_weights, topk_indices, token_expert_indices, gating_output,
+        renormalize, std::move(bias), routed_scaling_factor, std::move(is_padding));
 }

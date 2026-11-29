@@ -467,3 +467,102 @@ def test_topk_without_bias_matches_zero_bias(
             atol=0,
             rtol=0,
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="This test is skipped on non-CUDA platform.",
+)
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+@pytest.mark.parametrize("num_experts,in_pad", [(32, 32), (16, 3), (6, 10)])
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("indices_dtype", [torch.int32, torch.int64])
+def test_topk_ops_strided_outputs_and_empty(
+    scoring_func: str,
+    num_experts: int,
+    in_pad: int,
+    use_bias: bool,
+    indices_dtype: torch.dtype,
+) -> None:
+    """Regression test for https://github.com/vllm-project/vllm/issues/70376."""
+    torch.manual_seed(0)
+    num_tokens, topk, out_pad = 9, 4, 4
+    dtype = torch.bfloat16
+
+    gating_full = torch.randn(
+        (num_tokens + 1, num_experts + in_pad), dtype=dtype, device="cuda"
+    )
+    gating_view = gating_full[:num_tokens, :num_experts]
+    bias = (
+        torch.randn(num_experts, dtype=torch.float32, device="cuda")
+        if use_bias
+        else None
+    )
+    is_padding = torch.arange(num_tokens, device="cuda") % 4 == 3
+    topk_func = ops.topk_softmax if scoring_func == "softmax" else ops.topk_sigmoid
+    extra_kwargs = {"routed_scaling_factor": 1.5} if scoring_func == "sigmoid" else {}
+
+    w_full = torch.full(
+        (num_tokens + 1, topk + out_pad), -777.0, dtype=torch.float32, device="cuda"
+    )
+    i_full = torch.full(
+        (num_tokens + 1, topk + out_pad), -777, dtype=indices_dtype, device="cuda"
+    )
+    t_full = torch.full(
+        (num_tokens + 1, topk + out_pad), -777, dtype=torch.int32, device="cuda"
+    )
+    w_expected = w_full.clone()
+    i_expected = i_full.clone()
+    t_expected = t_full.clone()
+
+    ref_w = torch.empty((num_tokens, topk), dtype=torch.float32, device="cuda")
+    ref_i = torch.empty((num_tokens, topk), dtype=indices_dtype, device="cuda")
+    ref_t = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
+    topk_func(
+        ref_w,
+        ref_i,
+        ref_t,
+        gating_view.contiguous(),
+        renormalize=True,
+        e_score_correction_bias=bias,
+        is_padding=is_padding,
+        **extra_kwargs,
+    )
+    w_expected[:num_tokens, :topk] = ref_w
+    i_expected[:num_tokens, :topk] = ref_i
+    t_expected[:num_tokens, :topk] = ref_t
+
+    topk_func(
+        w_full[:num_tokens, :topk],
+        i_full[:num_tokens, :topk],
+        t_full[:num_tokens, :topk],
+        gating_view,
+        renormalize=True,
+        e_score_correction_bias=bias,
+        is_padding=is_padding,
+        **extra_kwargs,
+    )
+    torch.testing.assert_close(
+        w_full[:num_tokens, :topk][~is_padding],
+        ref_w[~is_padding],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    assert torch.all(w_full[:, topk:] == -777.0)
+    assert torch.all(w_full[num_tokens:] == -777.0)
+    assert torch.equal(i_full, i_expected)
+    assert torch.equal(t_full, t_expected)
+
+    w_snapshot = w_full.clone()
+    # Direct custom-op empty-batch call must return cleanly without launch error.
+    topk_func(
+        w_full[:0, :topk],
+        i_full[:0, :topk],
+        t_full[:0, :topk],
+        gating_view[:0],
+        renormalize=True,
+        e_score_correction_bias=bias,
+        is_padding=is_padding[:0],
+        **extra_kwargs,
+    )
+    assert torch.equal(w_full, w_snapshot)

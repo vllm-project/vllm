@@ -248,39 +248,63 @@ void moe_unpermute(
   });
 }
 
-template <typename T>
-__global__ void shuffleInputRowsKernel(const T* input,
-                                       const int32_t* dst2src_map, T* output,
-                                       int64_t num_src_rows,
-                                       int64_t num_dst_rows, int64_t num_cols) {
-  int64_t dest_row_idx = blockIdx.x;
-  if (blockIdx.x < num_dst_rows) {
-    int64_t const source_row_idx = dst2src_map[dest_row_idx];
-    // Load 128-bits per thread
-    constexpr int64_t ELEM_PER_THREAD = 128 / sizeof(T) / 8;
-    using DataElem = cutlass::Array<T, ELEM_PER_THREAD>;
-
-    auto* dest_row_ptr =
-        reinterpret_cast<DataElem*>(output + dest_row_idx * num_cols);
+template <typename T, bool Vectorized>
+__global__ void shuffleInputRowsKernel(
+    const T* input, const int32_t* dst2src_map, T* output, int64_t num_src_rows,
+    int64_t num_dst_rows, int64_t num_cols, int64_t input_row_stride,
+    int64_t output_row_stride, int64_t map_stride) {
+  for (int64_t dest_row_idx = blockIdx.x; dest_row_idx < num_dst_rows;
+       dest_row_idx += gridDim.x) {
+    int64_t const source_row_idx = dst2src_map[dest_row_idx * map_stride];
     int64_t const start_offset = threadIdx.x;
     int64_t const stride = blockDim.x;
-    int64_t const num_elems_in_col = num_cols / ELEM_PER_THREAD;
 
-    if (source_row_idx < 0 || source_row_idx >= num_src_rows) {
-      DataElem const zero{};
-      for (int elem_index = start_offset; elem_index < num_elems_in_col;
-           elem_index += stride) {
-        dest_row_ptr[elem_index] = zero;
+    if constexpr (Vectorized) {
+      // Load 128-bits per thread when pointers and row strides are 16B-aligned.
+      constexpr int64_t ELEM_PER_THREAD = 128 / sizeof(T) / 8;
+      using DataElem = cutlass::Array<T, ELEM_PER_THREAD>;
+
+      auto* dest_row_ptr = reinterpret_cast<DataElem*>(
+          output + dest_row_idx * output_row_stride);
+      int64_t const num_elems_in_col = num_cols / ELEM_PER_THREAD;
+
+      if (source_row_idx < 0 || source_row_idx >= num_src_rows) {
+        DataElem const zero{};
+        for (int64_t elem_index = start_offset; elem_index < num_elems_in_col;
+             elem_index += stride) {
+          dest_row_ptr[elem_index] = zero;
+        }
+        continue;
       }
-      return;
-    }
 
-    // Duplicate and permute rows
-    auto const* source_row_ptr =
-        reinterpret_cast<DataElem const*>(input + source_row_idx * num_cols);
-    for (int elem_index = start_offset; elem_index < num_elems_in_col;
-         elem_index += stride) {
-      dest_row_ptr[elem_index] = source_row_ptr[elem_index];
+      auto const* source_row_ptr = reinterpret_cast<DataElem const*>(
+          input + source_row_idx * input_row_stride);
+      for (int64_t elem_index = start_offset; elem_index < num_elems_in_col;
+           elem_index += stride) {
+        dest_row_ptr[elem_index] = source_row_ptr[elem_index];
+      }
+    } else {
+      using RawT = std::conditional_t<
+          sizeof(T) == 1, uint8_t,
+          std::conditional_t<sizeof(T) == 2, uint16_t, uint32_t>>;
+      static_assert(sizeof(RawT) == sizeof(T));
+
+      auto* dest_row_ptr =
+          reinterpret_cast<RawT*>(output) + dest_row_idx * output_row_stride;
+      if (source_row_idx < 0 || source_row_idx >= num_src_rows) {
+        for (int64_t col_idx = start_offset; col_idx < num_cols;
+             col_idx += stride) {
+          dest_row_ptr[col_idx] = 0;
+        }
+        continue;
+      }
+
+      auto const* source_row_ptr = reinterpret_cast<RawT const*>(input) +
+                                   source_row_idx * input_row_stride;
+      for (int64_t col_idx = start_offset; col_idx < num_cols;
+           col_idx += stride) {
+        dest_row_ptr[col_idx] = source_row_ptr[col_idx];
+      }
     }
   }
 }
@@ -290,26 +314,78 @@ void shuffle_rows(const torch::stable::Tensor& input_tensor,
                   torch::stable::Tensor& output_tensor) {
   STD_TORCH_CHECK(input_tensor.scalar_type() == output_tensor.scalar_type(),
                   "Input and output tensors must have the same data type");
+  STD_TORCH_CHECK(input_tensor.dim() == 2 && output_tensor.dim() == 2,
+                  "Input and output tensors must be 2D tensors");
+  STD_TORCH_CHECK(dst2src_map.dim() == 1, "dst2src_map must be a 1D tensor");
+  STD_TORCH_CHECK(
+      dst2src_map.scalar_type() == torch::headeronly::ScalarType::Int,
+      "dst2src_map must be int32");
+  STD_TORCH_CHECK(input_tensor.device() == output_tensor.device() &&
+                      dst2src_map.device() == output_tensor.device(),
+                  "input_tensor, dst2src_map, and output_tensor must be on the "
+                  "same device");
 
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      output_tensor.get_device_index());
-  auto stream = get_current_cuda_stream(output_tensor.get_device_index());
-  const int64_t blocks = output_tensor.size(0);
-  const int64_t threads = 256;
   const int64_t num_dest_rows = output_tensor.size(0);
   const int64_t num_src_rows = input_tensor.size(0);
   const int64_t num_cols = input_tensor.size(1);
 
-  STD_TORCH_CHECK(!(num_cols % (128 / input_tensor.element_size() / 8)),
-                  "num_cols must be divisible by 128 / "
-                  "input_tensor.element_size() / 8");
+  STD_TORCH_CHECK(output_tensor.size(1) == num_cols,
+                  "Input and output tensors must have the same number of "
+                  "columns");
+  STD_TORCH_CHECK(dst2src_map.size(0) == num_dest_rows,
+                  "dst2src_map length must match output_tensor rows");
+  STD_TORCH_CHECK(
+      num_cols <= 1 ||
+          (input_tensor.stride(1) == 1 && output_tensor.stride(1) == 1),
+      "Input and output tensors must be contiguous along columns (dim 1)");
+  STD_TORCH_CHECK(num_dest_rows <= 1 || output_tensor.stride(0) >= num_cols,
+                  "output_tensor must have non-overlapping row stride");
+  STD_TORCH_CHECK(num_src_rows <= 1 || input_tensor.stride(0) >= 0,
+                  "input_tensor must have non-negative row stride");
+
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      output_tensor.get_device_index());
+  auto stream = get_current_cuda_stream(output_tensor.get_device_index());
+
+  const int64_t input_row_stride = input_tensor.stride(0);
+  const int64_t output_row_stride = output_tensor.stride(0);
+  const int64_t map_stride = dst2src_map.stride(0);
+  constexpr int64_t kVecBytes = 16;
+  const int64_t elem_bytes = input_tensor.element_size();
+  const int64_t elem_per_thread = kVecBytes / elem_bytes;
+  const bool can_vectorize =
+      (num_cols % elem_per_thread == 0) &&
+      (reinterpret_cast<uintptr_t>(input_tensor.const_data_ptr()) % kVecBytes ==
+       0) &&
+      (reinterpret_cast<uintptr_t>(output_tensor.const_data_ptr()) %
+           kVecBytes ==
+       0) &&
+      (num_src_rows <= 1 || (input_row_stride * elem_bytes) % kVecBytes == 0) &&
+      (num_dest_rows <= 1 || (output_row_stride * elem_bytes) % kVecBytes == 0);
+
+  const uint32_t blocks =
+      static_cast<uint32_t>(std::min<int64_t>(num_dest_rows, int64_t(65535)));
+  const uint32_t threads = 256;
 
   MOE_DISPATCH(input_tensor.scalar_type(), [&] {
-    shuffleInputRowsKernel<scalar_t><<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const scalar_t*>(input_tensor.const_data_ptr()),
-        reinterpret_cast<const int32_t*>(dst2src_map.const_data_ptr()),
-        reinterpret_cast<scalar_t*>(output_tensor.mutable_data_ptr()),
-        num_src_rows, num_dest_rows, num_cols);
+    if (num_dest_rows == 0 || num_cols == 0) {
+      return;
+    }
+    if (can_vectorize) {
+      shuffleInputRowsKernel<scalar_t, true><<<blocks, threads, 0, stream>>>(
+          reinterpret_cast<const scalar_t*>(input_tensor.const_data_ptr()),
+          dst2src_map.const_data_ptr<int32_t>(),
+          reinterpret_cast<scalar_t*>(output_tensor.mutable_data_ptr()),
+          num_src_rows, num_dest_rows, num_cols, input_row_stride,
+          output_row_stride, map_stride);
+    } else {
+      shuffleInputRowsKernel<scalar_t, false><<<blocks, threads, 0, stream>>>(
+          reinterpret_cast<const scalar_t*>(input_tensor.const_data_ptr()),
+          dst2src_map.const_data_ptr<int32_t>(),
+          reinterpret_cast<scalar_t*>(output_tensor.mutable_data_ptr()),
+          num_src_rows, num_dest_rows, num_cols, input_row_stride,
+          output_row_stride, map_stride);
+    }
   });
 }
 

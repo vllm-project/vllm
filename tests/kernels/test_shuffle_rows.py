@@ -273,3 +273,22 @@ def test_shuffle_rows_contiguous_output():
 
     # Verify output is contiguous
     assert output.is_contiguous()
+
+
+def test_shuffle_rows_strided_views_and_empty() -> None:
+    """Regression test for https://github.com/vllm-project/vllm/issues/70380."""
+    if not current_platform.is_cuda():
+        pytest.skip("shuffle_rows requires CUDA")
+
+    torch.manual_seed(0)
+    in_full = torch.randn(6, 133, device="cuda", dtype=torch.bfloat16)
+    in_view = in_full[:, :128]
+    dst2src_map = torch.tensor([2, -1, 0, 5, 6, 1], device="cuda", dtype=torch.int32)
+
+    out_full = torch.full((6, 160), -555.0, device="cuda", dtype=torch.bfloat16)
+    out_expected = out_full.clone()
+    out_expected[:, :128] = shuffle_rows(in_view.contiguous(), dst2src_map)
+
+    torch.ops._moe_C.shuffle_rows(in_view, dst2src_map, out_full[:, :128])
+    assert torch.equal(out_full, out_expected)
+    assert shuffle_rows(in_view, dst2src_map[:0]).shape == (0, 128)

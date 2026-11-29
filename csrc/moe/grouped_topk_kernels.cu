@@ -432,6 +432,7 @@ __device__ inline T apply_scoring(T val) {
 
 template <typename T, typename BiasT, ScoringFunc SF>
 __device__ void topk_with_k2(T* output, T const* input, BiasT const* bias,
+                             int64_t const bias_stride,
                              cg::thread_block_tile<32> const& tile,
                              int32_t const lane_id,
                              int const num_experts_per_group) {
@@ -442,7 +443,8 @@ __device__ void topk_with_k2(T* output, T const* input, BiasT const* bias,
   if (num_experts_per_group > WARP_SIZE) {
     for (int i = lane_id; i < num_experts_per_group; i += WARP_SIZE) {
       T value = apply_scoring<SF>(input[i]);
-      value = value + static_cast<T>(bias[i]);
+      value =
+          value + static_cast<T>(bias[static_cast<int64_t>(i) * bias_stride]);
 
       if (value > largest) {
         second_largest = largest;
@@ -454,7 +456,8 @@ __device__ void topk_with_k2(T* output, T const* input, BiasT const* bias,
   } else {
     for (int i = lane_id; i < num_experts_per_group; i += WARP_SIZE) {
       T value = apply_scoring<SF>(input[i]);
-      value = value + static_cast<T>(bias[i]);
+      value =
+          value + static_cast<T>(bias[static_cast<int64_t>(i) * bias_stride]);
       largest = value;
     }
   }
@@ -478,8 +481,9 @@ __device__ void topk_with_k2(T* output, T const* input, BiasT const* bias,
 
 template <typename T, typename BiasT, typename IdxT, ScoringFunc SF>
 __global__ void grouped_topk_fused_kernel(
-    T* scores, float* topk_values, IdxT* topk_indices, BiasT const* bias,
+    T const* scores, float* topk_values, IdxT* topk_indices, BiasT const* bias,
     bool const* is_padding, int64_t const num_tokens, int64_t const num_experts,
+    int64_t const scores_row_stride, int64_t const bias_stride,
     int64_t const n_group, int64_t const topk_group, int64_t const topk,
     bool renormalize, double routed_scaling_factor) {
   int32_t const token_id = static_cast<int32_t>(blockIdx.x);
@@ -502,7 +506,8 @@ __global__ void grouped_topk_fused_kernel(
 
   int32_t const num_experts_per_group = num_experts_i32 / n_group_i32;
 
-  T* scores_token = scores + static_cast<int64_t>(token_id) * num_experts;
+  T const* scores_token =
+      scores + static_cast<int64_t>(token_id) * scores_row_stride;
 
   cg::thread_block block = cg::this_thread_block();
   cg::thread_block_tile<32> tile = cg::tiled_partition<32>(block);
@@ -529,9 +534,10 @@ __global__ void grouped_topk_fused_kernel(
 
   // phase 1: per-group scan
   int32_t const group_offset = warp_id * num_experts_per_group;
-  topk_with_k2<T, BiasT, SF>(s_group_scores + warp_id,
-                             scores_token + group_offset, bias + group_offset,
-                             tile, lane_id, num_experts_per_group);
+  topk_with_k2<T, BiasT, SF>(
+      s_group_scores + warp_id, scores_token + group_offset,
+      bias + static_cast<int64_t>(group_offset) * bias_stride, bias_stride,
+      tile, lane_id, num_experts_per_group);
 
   __syncthreads();
 
@@ -599,7 +605,8 @@ __global__ void grouped_topk_fused_kernel(
         T input = scores_token[idx];
         if (is_finite(input)) {
           T score = apply_scoring<SF>(input);
-          cand = score + static_cast<T>(bias[idx]);
+          cand = score +
+                 static_cast<T>(bias[static_cast<int64_t>(idx) * bias_stride]);
         }
       }
       expert_sel.add(cand, idx);
@@ -641,11 +648,12 @@ template <typename T, typename BiasT, typename IdxT, ScoringFunc SF,
           int MaxNumExperts, bool UseGroups,
           int MaxNumTopExperts = DefaultMaxNumTopExperts>
 __global__ void grouped_topk_fused_small_expert_count_kernel(
-    T* scores, float* topkValues, IdxT* topkIndices, BiasT const* routingBias,
-    bool const* is_padding, int64_t const numTokens, int64_t const numGroup,
-    int64_t const topkGroup, int64_t const topk, int64_t const numExperts,
-    int64_t const numExpertsPerGroup, bool const renormalize,
-    double const routedScalingFactor) {
+    T const* scores, float* topkValues, IdxT* topkIndices,
+    BiasT const* routingBias, bool const* is_padding, int64_t const numTokens,
+    int64_t const numGroup, int64_t const topkGroup, int64_t const topk,
+    int64_t const numExperts, int64_t const scoresRowStride,
+    int64_t const biasStride, int64_t const numExpertsPerGroup,
+    bool const renormalize, double const routedScalingFactor) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
@@ -683,9 +691,11 @@ __global__ void grouped_topk_fused_small_expert_count_kernel(
     expertSelected = laneIdx < numExpertsPerGroup;
   }
 
-  auto scoreIdx = int64_t{blockIdx.x} * int64_t{numExperts} + threadExpert;
-  auto biasVal = expertSelected ? static_cast<float>(routingBias[threadExpert])
-                                : invalidScoreFloat;
+  auto scoreIdx = int64_t{blockIdx.x} * scoresRowStride + threadExpert;
+  auto biasVal =
+      expertSelected
+          ? static_cast<float>(routingBias[int64_t{threadExpert} * biasStride])
+          : invalidScoreFloat;
   topkValues += blockIdx.x * topk;
   topkIndices += blockIdx.x * topk;
 
@@ -926,13 +936,11 @@ __device__ __forceinline__ void write_outputs(
 
 template <typename T, typename BiasT, typename IdxT, ScoringFunc SF,
           int MaxNumExperts, int MaxNumTopExperts>
-__global__ void __launch_bounds__(BlockDim)
-    single_group_topk_block_kernel(T const* scores, float* topk_values,
-                                   IdxT* topk_indices, BiasT const* bias,
-                                   bool const* is_padding, int64_t num_experts,
-                                   int64_t topk, bool renormalize,
-                                   float routed_scaling_factor,
-                                   bool enable_pdl) {
+__global__ void __launch_bounds__(BlockDim) single_group_topk_block_kernel(
+    T const* scores, float* topk_values, IdxT* topk_indices, BiasT const* bias,
+    bool const* is_padding, int64_t num_experts, int64_t scores_row_stride,
+    int64_t bias_stride, int64_t topk, bool renormalize,
+    float routed_scaling_factor, bool enable_pdl) {
   static constexpr int NumChunks = (MaxNumExperts + WARP_SIZE - 1) / WARP_SIZE;
   static constexpr int WorkerValuesPerLane =
       UseTunedBlockPath<MaxNumExperts, MaxNumTopExperts> ? 8 : 4;
@@ -967,13 +975,13 @@ __global__ void __launch_bounds__(BlockDim)
   int32_t const warp_id = static_cast<int32_t>(threadIdx.x) / WARP_SIZE;
   int32_t const num_experts_i32 = static_cast<int32_t>(num_experts);
   int32_t const topk_i32 = static_cast<int32_t>(topk);
-  T const* token_scores = scores + int64_t{token} * num_experts;
+  T const* token_scores = scores + int64_t{token} * scores_row_stride;
 
   for (int32_t expert = static_cast<int32_t>(threadIdx.x);
        expert < num_experts_i32; expert += BlockDim) {
-    preprocess_score<T, BiasT, SF>(token_scores[expert], bias[expert],
-                                   unbiased_scores[expert],
-                                   biased_scores[expert]);
+    preprocess_score<T, BiasT, SF>(
+        token_scores[expert], bias[int64_t{expert} * bias_stride],
+        unbiased_scores[expert], biased_scores[expert]);
   }
   __syncthreads();
 
@@ -1103,7 +1111,9 @@ __global__ void __launch_bounds__(WarpTopKLaunchConfig<MaxNumExperts>::BlockDim)
     single_group_topk_warp_kernel(T const* scores, float* topk_values,
                                   IdxT* topk_indices, BiasT const* bias,
                                   bool const* is_padding, int64_t num_tokens,
-                                  int64_t num_experts, int64_t topk,
+                                  int64_t num_experts,
+                                  int64_t scores_row_stride,
+                                  int64_t bias_stride, int64_t topk,
                                   bool renormalize, float routed_scaling_factor,
                                   bool enable_pdl) {
   static constexpr int NumChunks = (MaxNumExperts + WARP_SIZE - 1) / WARP_SIZE;
@@ -1134,7 +1144,7 @@ __global__ void __launch_bounds__(WarpTopKLaunchConfig<MaxNumExperts>::BlockDim)
 
   for (int32_t token = global_warp; token < num_tokens;
        token += global_warp_stride) {
-    T const* token_scores = scores + int64_t{token} * num_experts;
+    T const* token_scores = scores + int64_t{token} * scores_row_stride;
     float local_scores[NumChunks];
     int32_t local_indices[NumChunks];
 #pragma unroll
@@ -1143,7 +1153,8 @@ __global__ void __launch_bounds__(WarpTopKLaunchConfig<MaxNumExperts>::BlockDim)
       float unbiased;
       float selection;
       if (expert < num_experts_i32) {
-        preprocess_score<T, BiasT, SF>(token_scores[expert], bias[expert],
+        preprocess_score<T, BiasT, SF>(token_scores[expert],
+                                       bias[int64_t{expert} * bias_stride],
                                        unbiased, selection);
       } else {
         selection = InvalidScore;
@@ -1169,7 +1180,9 @@ __global__ void __launch_bounds__(WarpTopKLaunchConfig<MaxNumExperts>::BlockDim)
 
     float lane_unbiased = 0.0F;
     if (lane < topk_i32 && lane_expert >= 0 && lane_expert < num_experts_i32) {
-      lane_unbiased = lane_score - cuda_cast<float, BiasT>(bias[lane_expert]);
+      lane_unbiased =
+          lane_score -
+          cuda_cast<float, BiasT>(bias[int64_t{lane_expert} * bias_stride]);
     }
     write_outputs(warp, lane_score, lane_unbiased, lane_expert, lane, token,
                   topk_i32, topk_values, topk_indices, renormalize,
@@ -1204,11 +1217,11 @@ using PrecomputedSoftmaxBiasTiers =
 
 template <typename T, typename BiasT, typename IdxT, ScoringFunc SF,
           int MaxNumExperts, int MaxNumTopExperts>
-void launch(T* scores, float* topk_values, IdxT* topk_indices,
+void launch(T const* scores, float* topk_values, IdxT* topk_indices,
             BiasT const* bias, bool const* is_padding, int64_t num_tokens,
-            int64_t num_experts, int64_t topk, bool renormalize,
-            double routed_scaling_factor, bool enable_pdl,
-            cudaLaunchConfig_t& config) {
+            int64_t num_experts, int64_t scores_row_stride, int64_t bias_stride,
+            int64_t topk, bool renormalize, double routed_scaling_factor,
+            bool enable_pdl, cudaLaunchConfig_t& config) {
   config.dynamicSmemBytes = 0;
   bool const use_block_kernel =
       UseTunedBlockPath<MaxNumExperts, MaxNumTopExperts> ||
@@ -1217,81 +1230,93 @@ void launch(T* scores, float* topk_values, IdxT* topk_indices,
   if (use_block_kernel) {
     config.gridDim = static_cast<uint32_t>(num_tokens);
     config.blockDim = BlockDim;
-    cudaLaunchKernelEx(
+    auto err = cudaLaunchKernelEx(
         &config,
         &single_group_topk_block_kernel<T, BiasT, IdxT, SF, MaxNumExperts,
                                         MaxNumTopExperts>,
-        scores, topk_values, topk_indices, bias, is_padding, num_experts, topk,
-        renormalize, static_cast<float>(routed_scaling_factor), enable_pdl);
+        scores, topk_values, topk_indices, bias, is_padding, num_experts,
+        scores_row_stride, bias_stride, topk, renormalize,
+        static_cast<float>(routed_scaling_factor), enable_pdl);
+    STD_TORCH_CHECK(err == cudaSuccess,
+                    "single_group_topk_block_kernel launch failed: ",
+                    cudaGetErrorString(err));
   } else {
     using WarpConfig = WarpTopKLaunchConfig<MaxNumExperts>;
     config.gridDim = WarpConfig::grid_dim(num_tokens);
     config.blockDim = WarpConfig::BlockDim;
-    cudaLaunchKernelEx(
+    auto err = cudaLaunchKernelEx(
         &config,
         &single_group_topk_warp_kernel<T, BiasT, IdxT, SF, MaxNumExperts,
                                        MaxNumTopExperts>,
         scores, topk_values, topk_indices, bias, is_padding, num_tokens,
-        num_experts, topk, renormalize,
+        num_experts, scores_row_stride, bias_stride, topk, renormalize,
         static_cast<float>(routed_scaling_factor), enable_pdl);
+    STD_TORCH_CHECK(err == cudaSuccess,
+                    "single_group_topk_warp_kernel launch failed: ",
+                    cudaGetErrorString(err));
   }
 }
 
 template <typename T, typename BiasT, typename IdxT, ScoringFunc SF>
-bool dispatch(TierList<>*, T*, float*, IdxT*, BiasT const*, bool const*,
-              int64_t, int64_t, int64_t, bool, double, bool,
+bool dispatch(TierList<>*, T const*, float*, IdxT*, BiasT const*, bool const*,
+              int64_t, int64_t, int64_t, int64_t, int64_t, bool, double, bool,
               cudaLaunchConfig_t&) {
   return false;
 }
 
 template <typename T, typename BiasT, typename IdxT, ScoringFunc SF,
           typename First, typename... Rest>
-bool dispatch(TierList<First, Rest...>*, T* scores, float* topk_values,
+bool dispatch(TierList<First, Rest...>*, T const* scores, float* topk_values,
               IdxT* topk_indices, BiasT const* bias, bool const* is_padding,
-              int64_t num_tokens, int64_t num_experts, int64_t topk,
+              int64_t num_tokens, int64_t num_experts,
+              int64_t scores_row_stride, int64_t bias_stride, int64_t topk,
               bool renormalize, double routed_scaling_factor, bool enable_pdl,
               cudaLaunchConfig_t& config) {
   if (num_experts <= First::kExperts && topk <= First::kTopK) {
     launch<T, BiasT, IdxT, SF, First::kExperts, First::kTopK>(
         scores, topk_values, topk_indices, bias, is_padding, num_tokens,
-        num_experts, topk, renormalize, routed_scaling_factor, enable_pdl,
-        config);
+        num_experts, scores_row_stride, bias_stride, topk, renormalize,
+        routed_scaling_factor, enable_pdl, config);
     return true;
   }
   return dispatch<T, BiasT, IdxT, SF>(
       static_cast<TierList<Rest...>*>(nullptr), scores, topk_values,
-      topk_indices, bias, is_padding, num_tokens, num_experts, topk,
-      renormalize, routed_scaling_factor, enable_pdl, config);
+      topk_indices, bias, is_padding, num_tokens, num_experts,
+      scores_row_stride, bias_stride, topk, renormalize, routed_scaling_factor,
+      enable_pdl, config);
 }
 
 }  // namespace detail
 
 template <typename T, typename BiasT, typename IdxT, ScoringFunc SF>
-bool invoke(T* scores, float* topk_values, IdxT* topk_indices,
+bool invoke(T const* scores, float* topk_values, IdxT* topk_indices,
             BiasT const* bias, bool const* is_padding, int64_t num_tokens,
-            int64_t num_experts, int64_t topk, bool renormalize,
-            double routed_scaling_factor, bool enable_pdl,
-            cudaLaunchConfig_t& config) {
+            int64_t num_experts, int64_t scores_row_stride, int64_t bias_stride,
+            int64_t topk, bool renormalize, double routed_scaling_factor,
+            bool enable_pdl, cudaLaunchConfig_t& config) {
   static_assert(SF == SCORING_NONE || SF == SCORING_SIGMOID);
   if constexpr (SF == SCORING_SIGMOID) {
     return detail::dispatch<T, BiasT, IdxT, SF>(
         static_cast<detail::SigmoidBiasTiers*>(nullptr), scores, topk_values,
-        topk_indices, bias, is_padding, num_tokens, num_experts, topk,
-        renormalize, routed_scaling_factor, enable_pdl, config);
+        topk_indices, bias, is_padding, num_tokens, num_experts,
+        scores_row_stride, bias_stride, topk, renormalize,
+        routed_scaling_factor, enable_pdl, config);
   } else {
     return detail::dispatch<T, BiasT, IdxT, SF>(
         static_cast<detail::PrecomputedSoftmaxBiasTiers*>(nullptr), scores,
         topk_values, topk_indices, bias, is_padding, num_tokens, num_experts,
-        topk, renormalize, routed_scaling_factor, enable_pdl, config);
+        scores_row_stride, bias_stride, topk, renormalize,
+        routed_scaling_factor, enable_pdl, config);
   }
 }
 
 }  // namespace single_group_topk
 
 template <typename T, typename BiasT, typename IdxT, ScoringFunc SF>
-void invokeNoAuxTc(T* scores, float* topk_values, IdxT* topk_indices,
+void invokeNoAuxTc(T const* scores, float* topk_values, IdxT* topk_indices,
                    BiasT const* bias, bool const* is_padding,
                    int64_t const num_tokens, int64_t const num_experts,
+                   int64_t const scores_row_stride, int64_t const bias_stride,
                    int64_t const n_group, int64_t const topk_group,
                    int64_t const topk, bool const renormalize,
                    double const routed_scaling_factor,
@@ -1307,8 +1332,8 @@ void invokeNoAuxTc(T* scores, float* topk_values, IdxT* topk_indices,
   if (n_group == 1 && topk_group == 1 &&
       single_group_topk::invoke<T, BiasT, IdxT, SF>(
           scores, topk_values, topk_indices, bias, is_padding, num_tokens,
-          num_experts, topk, renormalize, routed_scaling_factor, enable_pdl,
-          config)) {
+          num_experts, scores_row_stride, bias_stride, topk, renormalize,
+          routed_scaling_factor, enable_pdl, config)) {
     return;
   }
 
@@ -1359,10 +1384,15 @@ void invokeNoAuxTc(T* scores, float* topk_values, IdxT* topk_indices,
     config.gridDim = num_tokens;
     config.blockDim = num_threads;
     config.dynamicSmemBytes = 0;
-    cudaLaunchKernelEx(&config, kernel_instance, scores, topk_values,
-                       topk_indices, bias, is_padding, num_tokens, n_group,
-                       topk_group, topk, num_experts, num_experts / n_group,
-                       renormalize, routed_scaling_factor);
+    auto err = cudaLaunchKernelEx(
+        &config, kernel_instance, scores, topk_values, topk_indices, bias,
+        is_padding, num_tokens, n_group, topk_group, topk, num_experts,
+        scores_row_stride, bias_stride, num_experts / n_group, renormalize,
+        routed_scaling_factor);
+    STD_TORCH_CHECK(
+        err == cudaSuccess,
+        "grouped_topk_fused_small_expert_count_kernel launch failed: ",
+        cudaGetErrorString(err));
   } else {
     auto* kernel_instance = &grouped_topk_fused_kernel<T, BiasT, IdxT, SF>;
     // One block per token; one warp per group.
@@ -1379,20 +1409,24 @@ void invokeNoAuxTc(T* scores, float* topk_values, IdxT* topk_indices,
     size_t const internal_bytes = val_bytes_aligned + idx_bytes;
     size_t const extra_bytes = 16 + static_cast<size_t>(n_group) * sizeof(T);
     config.dynamicSmemBytes = internal_bytes + extra_bytes;
-    cudaLaunchKernelEx(&config, kernel_instance, scores, topk_values,
-                       topk_indices, bias, is_padding, num_tokens, num_experts,
-                       n_group, topk_group, topk, renormalize,
-                       routed_scaling_factor);
+    auto err = cudaLaunchKernelEx(
+        &config, kernel_instance, scores, topk_values, topk_indices, bias,
+        is_padding, num_tokens, num_experts, scores_row_stride, bias_stride,
+        n_group, topk_group, topk, renormalize, routed_scaling_factor);
+    STD_TORCH_CHECK(
+        err == cudaSuccess,
+        "grouped_topk_fused_kernel launch failed: ", cudaGetErrorString(err));
   }
 }
 
-#define INSTANTIATE_NOAUX_TC(T, BiasT, IdxT, SF)                             \
-  template void invokeNoAuxTc<T, BiasT, IdxT, SF>(                           \
-      T * scores, float* topk_values, IdxT* topk_indices, BiasT const* bias, \
-      bool const* is_padding, int64_t const num_tokens,                      \
-      int64_t const num_experts, int64_t const n_group,                      \
-      int64_t const topk_group, int64_t const topk, bool const renormalize,  \
-      double const routed_scaling_factor, const bool enable_pdl,             \
+#define INSTANTIATE_NOAUX_TC(T, BiasT, IdxT, SF)                            \
+  template void invokeNoAuxTc<T, BiasT, IdxT, SF>(                          \
+      T const* scores, float* topk_values, IdxT* topk_indices,              \
+      BiasT const* bias, bool const* is_padding, int64_t const num_tokens,  \
+      int64_t const num_experts, int64_t const scores_row_stride,           \
+      int64_t const bias_stride, int64_t const n_group,                     \
+      int64_t const topk_group, int64_t const topk, bool const renormalize, \
+      double const routed_scaling_factor, const bool enable_pdl,            \
       cudaStream_t const stream);
 
 INSTANTIATE_NOAUX_TC(float, float, int32_t, SCORING_SIGMOID);
@@ -1426,6 +1460,17 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> grouped_topk(
   STD_TORCH_CHECK(scores.dim() == 2, "scores must be a 2D Tensor");
   const int64_t num_tokens = scores.size(0);
   const int64_t num_experts = scores.size(1);
+  STD_TORCH_CHECK(num_experts > 0, "num_experts must be positive");
+  STD_TORCH_CHECK(num_experts == 1 || scores.stride(1) == 1,
+                  "scores must be contiguous in the last dimension");
+  STD_TORCH_CHECK(num_tokens <= 1 || scores.stride(0) >= 0,
+                  "scores must have non-negative row stride");
+  STD_TORCH_CHECK(bias.dim() == 1 && bias.size(0) == num_experts,
+                  "bias must be a 1D tensor of size num_experts");
+  STD_TORCH_CHECK(bias.device() == scores.device(),
+                  "bias must be on the scores device");
+  STD_TORCH_CHECK(num_experts <= 1 || bias.stride(0) >= 0,
+                  "bias must have non-negative stride");
   STD_TORCH_CHECK(n_group > 0, "n_group must be positive");
   STD_TORCH_CHECK(topk > 0, "topk must be positive");
   STD_TORCH_CHECK(topk_group > 0, "topk_group must be positive");
@@ -1442,6 +1487,16 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> grouped_topk(
       scoring_func == vllm::moe::SCORING_NONE ||
           scoring_func == vllm::moe::SCORING_SIGMOID,
       "scoring_func must be SCORING_NONE (0) or SCORING_SIGMOID (1)");
+  STD_TORCH_CHECK(
+      data_type == torch::headeronly::ScalarType::Half ||
+          data_type == torch::headeronly::ScalarType::Float ||
+          data_type == torch::headeronly::ScalarType::BFloat16,
+      "Invalid dtype, only supports float16, float32, and bfloat16");
+  STD_TORCH_CHECK(
+      bias_type == torch::headeronly::ScalarType::Half ||
+          bias_type == torch::headeronly::ScalarType::Float ||
+          bias_type == torch::headeronly::ScalarType::BFloat16,
+      "Invalid bias dtype, only supports float16, float32, and bfloat16");
 
   const bool* is_padding_ptr = nullptr;
   if (is_padding.has_value()) {
@@ -1462,7 +1517,12 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> grouped_topk(
       scores, {num_tokens, topk}, torch::headeronly::ScalarType::Float);
   auto topk_indices = torch::stable::new_empty(
       scores, {num_tokens, topk}, torch::headeronly::ScalarType::Int);
+  if (num_tokens == 0) {
+    return {topk_values, topk_indices};
+  }
   const bool pdl_flag = num_tokens <= vllm::moe::PDLEnableTokens;
+  const int64_t scores_row_stride = scores.stride(0);
+  const int64_t bias_stride = bias.stride(0);
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       scores.get_device_index());
@@ -1475,20 +1535,22 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> grouped_topk(
     switch (sf) {                                                             \
       case vllm::moe::SCORING_NONE:                                           \
         vllm::moe::invokeNoAuxTc<T, BiasT, IdxT, vllm::moe::SCORING_NONE>(    \
-            reinterpret_cast<T*>(scores.mutable_data_ptr()),                  \
+            reinterpret_cast<T const*>(scores.const_data_ptr()),              \
             reinterpret_cast<float*>(topk_values.mutable_data_ptr()),         \
             reinterpret_cast<IdxT*>(topk_indices.mutable_data_ptr()),         \
-            reinterpret_cast<BiasT const*>(bias.data_ptr()), is_padding_ptr,  \
-            num_tokens, num_experts, n_group, topk_group, topk, renormalize,  \
+            reinterpret_cast<BiasT const*>(bias.const_data_ptr()),            \
+            is_padding_ptr, num_tokens, num_experts, scores_row_stride,       \
+            bias_stride, n_group, topk_group, topk, renormalize,              \
             routed_scaling_factor, pdl_flag, stream);                         \
         break;                                                                \
       case vllm::moe::SCORING_SIGMOID:                                        \
         vllm::moe::invokeNoAuxTc<T, BiasT, IdxT, vllm::moe::SCORING_SIGMOID>( \
-            reinterpret_cast<T*>(scores.mutable_data_ptr()),                  \
+            reinterpret_cast<T const*>(scores.const_data_ptr()),              \
             reinterpret_cast<float*>(topk_values.mutable_data_ptr()),         \
             reinterpret_cast<IdxT*>(topk_indices.mutable_data_ptr()),         \
-            reinterpret_cast<BiasT const*>(bias.data_ptr()), is_padding_ptr,  \
-            num_tokens, num_experts, n_group, topk_group, topk, renormalize,  \
+            reinterpret_cast<BiasT const*>(bias.const_data_ptr()),            \
+            is_padding_ptr, num_tokens, num_experts, scores_row_stride,       \
+            bias_stride, n_group, topk_group, topk, renormalize,              \
             routed_scaling_factor, pdl_flag, stream);                         \
         break;                                                                \
       default:                                                                \
