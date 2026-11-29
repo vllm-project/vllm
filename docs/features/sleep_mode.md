@@ -156,6 +156,36 @@ llm.release_kv_cache_memory()
 llm.wake_up(tags=["kv_cache"])  # Reallocate KV cache and resume scheduling.
 ```
 
+#### Keep the KV connector cache
+
+Discarding the KV cache, by a sleep at level 1 or 2 or by `release_kv_cache_memory()`, also resets a configured KV connector's cache, such as blocks offloaded to CPU or kept in an external store. Pass `reset_connector=False` to keep it, so that requests after the wake-up load those blocks instead of recomputing them:
+
+```python
+llm.sleep(level=1, reset_connector=False)
+llm.wake_up()
+```
+
+Block hashes do not cover the weights. If the weights may change before the wake-up, keep the default, or give requests a `cache_salt` per weight version so that blocks computed with older weights are never matched.
+
+#### Free a KV connector's host memory
+
+Resetting the connector's cache does not return its host memory. A connector
+that keeps a CPU pool inside the vLLM process, such as `MooncakeStoreConnector`
+in its default `embedded` mode, holds that pool for as long as the engine runs,
+also while it sleeps. When a colocated trainer needs that memory, run the pool
+in its own process with Mooncake's `standalone-store` mode, and stop that
+process while the engine sleeps:
+
+1. Put the engine to sleep.
+2. Stop `mooncake_client`. vLLM keeps running.
+3. Start `mooncake_client` again, at the same address, before serving resumes.
+
+The KV cache held in the pool is lost, so later lookups miss and the prefixes
+are computed again. Each vLLM rank still keeps its Mooncake `local_buffer_size`
+buffer. See
+[MooncakeStoreConnector](mooncake_store_connector_usage.md#disk-offloading)
+for the `standalone-store` setup.
+
 #### Offloading CUDA graph memory
 
 By default, CUDA graph memory stays on the GPU while asleep. With
@@ -252,14 +282,35 @@ curl -X POST 'http://localhost:8000/wake_up?tags=kv_cache'
 
 #### HTTP endpoints
 
-- `POST /sleep?level=1` — Put the model to sleep (`level=1`).
-- `POST /release_kv_cache_memory` — Discard KV cache memory after a completed pause, while all executor memory is resident.
+- `POST /sleep?level=1` — Put the model to sleep (`level=1`). `reset_connector=false` keeps the KV connector's cache.
+- `POST /release_kv_cache_memory` — Discard KV cache memory after a completed pause, while all executor memory is resident. `reset_connector=false` keeps the KV connector's cache.
 - `POST /wake_up` — Wake up the model. Supports optional `tags` query parameters for partial wake-up (e.g., `?tags=weights`).
 - `POST /collective_rpc` — Perform a collective remote procedure call (RPC).
 - `GET /is_sleeping` — Check if the model is sleeping.
 
 !!! note
     These endpoints are only available when passing `VLLM_SERVER_DEV_MODE=1`.
+
+## Custom model loaders
+
+A custom `BaseModelLoader` can react to sleep and wake-up by overriding three optional methods. All keep today's behavior by default, so existing loaders are unaffected. For example, a loader that serves weights to other processes over RDMA directly from GPU memory must stop serving before that memory is freed.
+
+| Method | Called | Default |
+| --- | --- | --- |
+| `on_sleep(level)` | Before `Worker.sleep(level)` frees GPU memory. Pause anything that reads that memory. | No-op |
+| `on_wake_up(tags)` | After `Worker.wake_up(tags)` returns. | No-op |
+| `reload_model(vllm_config, model_config, model, *, is_checkpoint_format)` | From `reload_weights()`, when no weights are passed. | `get_all_weights()` + `model.load_weights()` |
+
+What the weights contain when `on_wake_up` runs for a wake-up that includes them (`tags` is `None` or contains `"weights"`) depends on the sleep level:
+
+| Sleep level | Weights in `on_wake_up` | When to resume |
+| --- | --- | --- |
+| 1 | Restored and valid | In `on_wake_up` |
+| 2 | Discarded; memory is re-allocated but empty | After `reload_model` completes |
+
+The hooks go to the loader instance that loaded the model, which records itself in `BaseModelLoader.load_model()`. A loader that overrides `load_model()` must call `bind_model_loader(model, self)` to receive them. When a loader overrides `reload_model`, `reload_weights()` reuses that same instance, so state kept across `on_sleep` and `on_wake_up` sees the reload. Loaders that keep the default get a fresh instance, as before.
+
+See the docstrings on `BaseModelLoader` for the exact contract.
 
 ## Limitation
 
