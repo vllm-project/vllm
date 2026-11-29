@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from math import lcm
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
@@ -155,6 +156,7 @@ class KVCacheCoordinator(ABC):
         # (``scheduler_block_size``) to land on real cache-hit boundaries.
         # 0 = keep only the latest replay boundary; None = dense;
         self.retention_interval = kv_cache_config.prefix_cache_retention_interval
+        self.sparse_retention_misses = 0
         _validate_prefix_cache_retention_interval(
             self.retention_interval,
             self.scheduler_block_size,
@@ -737,6 +739,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             num_request_tokens = max_cache_hit_length + 1
         hit_length = max_cache_hit_length
         longest_hit_length = 0
+        self.sparse_retention_misses = 0
         hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
 
         # Simple hybrid (1 full attn + 1 other): one iteration suffices.
@@ -774,6 +777,15 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     ].dcp_world_size,
                     num_request_tokens=num_request_tokens,
                 )
+                if issubclass(manager_cls, (SlidingWindowManager, MambaManager)):
+                    # Tokens another group matched that this sparse group has
+                    # no state for. Remainders no aligned block boundary
+                    # covers are not counted.
+                    reusable = round_down(
+                        min(curr_hit_length, longest_hit_length),
+                        lcm(block_size, self._cache_hit_alignment_tokens),
+                    )
+                    self.sparse_retention_misses += max(reusable - _new_hit_length, 0)
                 curr_hit_length = _new_hit_length
                 for group_id, blocks in zip(group_ids, hit_blocks):
                     hit_blocks_by_group[group_id] = blocks
