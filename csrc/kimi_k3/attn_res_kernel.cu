@@ -35,6 +35,8 @@ constexpr int CONSUMER_WARPS = CONSUMER_THREADS / 32;
 constexpr int CONSUMER_GROUPS = 2;  // two 128-thread consumer groups
 constexpr int CONSUMER_THREADS_PER_GROUP = CONSUMER_THREADS / CONSUMER_GROUPS;
 constexpr int FIRST_USER_NAMED_BARRIER = 8;
+constexpr int STATS_WRITTEN_BARRIER = 0;
+constexpr int STATS_READ_BARRIER = 1;
 
 __device__ __forceinline__ const bf16_t* residual_addr(
     const bf16_t* block_res, const bf16_t* layer_res, int source, int N,
@@ -598,7 +600,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
             plan.ws_stats[comp_wid][n] = reduce_pair[n];
           }
         }
-        named_barrier_sync(CONSUMER_THREADS, 0);
+        named_barrier_sync(CONSUMER_THREADS, STATS_WRITTEN_BARRIER);
 
         float local_rsig = 0.f;
         float local_logit = 0.f;
@@ -610,7 +612,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
         }
         // Every warp must finish reading ws_stats before any warp overwrites
         // it with the next chunk's partial sums.
-        named_barrier_sync(CONSUMER_THREADS, 1);
+        named_barrier_sync(CONSUMER_THREADS, STATS_READ_BARRIER);
   #pragma unroll
         for (int offset = CONSUMER_WARPS / 2; offset > 0; offset >>= 1) {
           totals.x +=
@@ -826,9 +828,9 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
         if (lane == 0) {
           plan.ws_stats[comp_wid][0] = make_float2(output_sq, 0.f);
         }
-        named_barrier_sync(CONSUMER_THREADS, 0);
+        named_barrier_sync(CONSUMER_THREADS, STATS_WRITTEN_BARRIER);
         float total_sq = lane < CONSUMER_WARPS ? plan.ws_stats[lane][0].x : 0.f;
-        named_barrier_sync(CONSUMER_THREADS, 1);
+        named_barrier_sync(CONSUMER_THREADS, STATS_READ_BARRIER);
   #pragma unroll
         for (int offset = CONSUMER_WARPS / 2; offset > 0; offset >>= 1) {
           total_sq +=
