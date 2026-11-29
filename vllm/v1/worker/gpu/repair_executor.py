@@ -405,9 +405,13 @@ class _RepairPreflight:
         capability: the model-capability code (0 = the replay seam is
             present; divergent capabilities abort on every rank).
         error_detail: the contained local failure's diagnostic record.
-        pre_write_ownership/pre_write_coverage/auth_present/auth_slots_ok/
-            auth_table_ok/auth_distinct_ok/pre_write_ok: the pre-write
-            fence flags (the commit check reuses them verbatim).
+        pre_write_ownership: Slots belong to the request's block table.
+        pre_write_coverage: Slots cover exactly the repair span.
+        auth_present: The scheduler supplied a nonempty write authorization.
+        auth_slots_ok: Slots match the ordered authorized destinations.
+        auth_table_ok: The table span matches the authorized blocks.
+        auth_distinct_ok: Authorized blocks are distinct.
+        pre_write_ok: The combined pre-write fence passed.
         peer_reasons: all-gathered refusal codes (filled by the
             consensus helper; None before it).
         geometry: the validated write geometry of the authorized work
