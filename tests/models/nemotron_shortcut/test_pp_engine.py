@@ -78,7 +78,7 @@ def test_auto_ep_matches_explicit_backend(tmp_path, monkeypatch) -> None:
     """Automatic EP selection must use AG/RS and preserve generated tokens."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     text = make_config(
-        layer_types=["shortcut_moe_attn"],
+        layer_types=["linear_attention", "shortcut_moe_attn"],
         vocab_size=VOCAB,
         hidden_size=256,
         num_attention_heads=4,
@@ -86,6 +86,8 @@ def test_auto_ep_matches_explicit_backend(tmp_path, monkeypatch) -> None:
         moe_latent_size=256,
         moe_intermediate_size=512,
         moe_shared_expert_intermediate_size=512,
+        gdp_head_dim=64,
+        gdp_key_head_dim=128,
         max_position_embeddings=512,
         tie_word_embeddings=False,
     )
@@ -102,6 +104,8 @@ def test_auto_ep_matches_explicit_backend(tmp_path, monkeypatch) -> None:
             all2all_backend=backend,
             dtype="bfloat16",
             max_model_len=512,
+            max_num_seqs=2,
+            enable_chunked_prefill=True,
             block_size=None,
             enforce_eager=True,
             limit_mm_per_prompt={"image": 0, "video": 0},
