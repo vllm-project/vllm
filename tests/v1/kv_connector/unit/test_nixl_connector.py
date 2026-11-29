@@ -3300,6 +3300,49 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     connector.shutdown()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pin_host_buffer needs CUDA")
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_pin_host_buffer_allocates_and_releases_pinned_buffers(dist_init):
+    """pin_host_buffer gives each layer a page-locked host buffer with a device
+    view for the block copies, and shutdown releases them."""
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    kv_transfer_config = vllm_config.kv_transfer_config
+    assert kv_transfer_config is not None
+    kv_transfer_config.kv_buffer_device = "cpu"
+    kv_transfer_config.kv_connector_extra_config["pin_host_buffer"] = True
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer0"], spec)],
+    )
+    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
+    (cache,) = dense_kv_cache_views(
+        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    )
+    with set_current_vllm_config(vllm_config):
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector.register_kv_caches({"layer0": cache})
+    worker = connector.connector_worker
+    assert worker is not None
+    host = worker.host_xfer_buffers["layer0"]
+    view = worker._host_xfer_device_views["layer0"]
+    assert host.is_pinned() and view.is_cuda
+    assert view.shape == host.shape and view.data_ptr() == host.data_ptr()
+    pinned = list(worker._pinned_host_buffers)
+    assert pinned
+    connector.shutdown()
+    assert not worker._pinned_host_buffers
+    assert all(buf.host is None for buf in pinned)
+
+
 def test_registration_generation_bumps_on_changed_payload(
     default_vllm_config, dist_init
 ):

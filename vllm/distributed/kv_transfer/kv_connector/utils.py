@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV cache helper for store."""
 
+import math
+import mmap
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -20,7 +22,10 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import (
+    async_tensor_h2d,
+    get_accelerator_view_from_cpu_tensor,
+)
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -334,6 +339,77 @@ def copy_kv_blocks(
         src_tensor = src_kv_caches[layer_name]
         dst_tensor = dst_kv_caches[layer_name]
         copy_fn(src_tensor, dst_tensor, src_indices, dst_indices)
+
+
+_HUGE_PAGE_BYTES = 2 << 20
+_CUDA_HOST_REGISTER_MAPPED = 2
+
+
+class PinnedHostBuffer:
+    """Page-locked host tensor for KV transfers, with a device (UVA) view.
+
+    GPU kernels read and write the buffer through `device_view`, so block copies
+    to and from it can be issued on the compute stream without a host sync. The
+    memory is an anonymous mapping advised for transparent huge pages, which keeps
+    GPU access to a buffer as large as the KV cache within TLB reach, and it has
+    exactly the requested size (`pin_memory=True` rounds large requests up).
+    """
+
+    def __init__(self, shape: tuple[int, ...], dtype: torch.dtype):
+        nbytes = math.prod(shape) * dtype.itemsize
+        size = max(1, -(-nbytes // _HUGE_PAGE_BYTES)) * _HUGE_PAGE_BYTES
+        self._mmap = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        if hasattr(mmap, "MADV_HUGEPAGE"):
+            self._mmap.madvise(mmap.MADV_HUGEPAGE)
+        raw = torch.frombuffer(self._mmap, dtype=torch.uint8)
+        # Fault the pages in (as huge pages where possible) before pinning them.
+        raw.zero_()
+        self._ptr: int | None = raw.data_ptr()
+        torch.cuda.check_error(
+            torch.cuda.cudart().cudaHostRegister(
+                self._ptr, size, _CUDA_HOST_REGISTER_MAPPED
+            )
+        )
+        self.host: torch.Tensor | None = raw[:nbytes].view(dtype).view(shape)
+        self.device_view: torch.Tensor | None = get_accelerator_view_from_cpu_tensor(
+            self.host
+        )
+
+    def release(self) -> None:
+        """Unpin the memory. Callers must drop their references to it first."""
+        if self._ptr is None:
+            return
+        self.host = self.device_view = None
+        torch.cuda.check_error(torch.cuda.cudart().cudaHostUnregister(self._ptr))
+        self._ptr = None
+
+
+def copy_kv_blocks_on_device(
+    src_kv_caches: dict[str, torch.Tensor],
+    dst_kv_caches: dict[str, torch.Tensor],
+    src_block_ids: list[int],
+    dst_block_ids: list[int],
+) -> None:
+    """Copy whole kv blocks with GPU kernels on the current stream, no host sync.
+
+    Every tensor must be device-accessible: a device tensor or the device view of
+    pinned host memory (`PinnedHostBuffer.device_view`). Blocks are indexed on
+    dim 0; the block indices are uploaded asynchronously.
+    """
+    if not src_kv_caches or not src_block_ids:
+        return
+    assert len(src_block_ids) == len(dst_block_ids)
+    device = next(iter(src_kv_caches.values())).device
+    src_indices = async_tensor_h2d(src_block_ids, dtype=torch.int64, device=device)
+    dst_indices = (
+        src_indices
+        if dst_block_ids == src_block_ids
+        else async_tensor_h2d(dst_block_ids, dtype=torch.int64, device=device)
+    )
+    for layer_name, src in src_kv_caches.items():
+        dst_kv_caches[layer_name].index_copy_(
+            0, dst_indices, src.index_select(0, src_indices)
+        )
 
 
 def kv_postprocess_blksize_on_receive(cache, indices, block_size_ratio):
