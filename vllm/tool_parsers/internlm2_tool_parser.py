@@ -77,11 +77,12 @@ class Internlm2ToolParser(ToolParser):
             return None
 
         new_delta = current_text[last_pos:]
-        text, action = new_delta.split("<|action_start|><|plugin|>")
+        text, action = new_delta.split("<|action_start|><|plugin|>", 1)
 
+        content_delta: str | None = None
         if len(text) > 0:
-            self.position = self.position + len(text)
-            return DeltaMessage(content=text)
+            self.position += len(text)
+            content_delta = text
 
         action = action.strip()
         action = action.split("<|action_end|>".strip())[0]
@@ -101,6 +102,8 @@ class Internlm2ToolParser(ToolParser):
                 tool_call_arr: dict = partial_json_parser.loads(parsable_arr, flags)
             except partial_json_parser.core.exceptions.MalformedJSON:
                 logger.debug("not enough tokens to parse into JSON yet")
+                if content_delta:
+                    return DeltaMessage(content=content_delta)
                 return None
 
             # if the current tool name hasn't been sent, send if available
@@ -109,20 +112,30 @@ class Internlm2ToolParser(ToolParser):
                 function_name = tool_call_arr.get("name")
                 if function_name:
                     self.current_tool_id = self.current_tool_id + 1
+                    cur_arguments = self.get_arguments(tool_call_arr)
+                    if is_complete_json(parsable_arr) and cur_arguments is not None:
+                        arguments_json = json.dumps(cur_arguments, ensure_ascii=False)
+                        function = DeltaFunctionCall(
+                            name=function_name, arguments=arguments_json
+                        ).model_dump(exclude_none=True)
+                        self.streamed_args_for_tool.append(arguments_json)
+                    else:
+                        function = DeltaFunctionCall(name=function_name).model_dump(
+                            exclude_none=True
+                        )
+                        self.streamed_args_for_tool.append("")
                     delta = DeltaMessage(
+                        content=content_delta,
                         tool_calls=[
                             DeltaToolCall(
                                 index=self.current_tool_id,
                                 type="function",
                                 id=make_tool_call_id(),
-                                function=DeltaFunctionCall(
-                                    name=function_name
-                                ).model_dump(exclude_none=True),
+                                function=function,
                             )
-                        ]
+                        ],
                     )
                     self.current_tool_name_sent = True
-                    self.streamed_args_for_tool.append("")
                 else:
                     delta = None
             # now we know we're on the same tool call and we're streaming
@@ -158,6 +171,7 @@ class Internlm2ToolParser(ToolParser):
                         # Still partial: wait for more text.
                         return None
                     delta = DeltaMessage(
+                        content=content_delta,
                         tool_calls=[
                             DeltaToolCall(
                                 index=self.current_tool_id,
@@ -165,7 +179,7 @@ class Internlm2ToolParser(ToolParser):
                                     arguments=arguments_delta
                                 ).model_dump(exclude_none=True),
                             )
-                        ]
+                        ],
                     )
                     self.streamed_args_for_tool[self.current_tool_id] += arguments_delta
                 # both prev and cur parameters, send the increase parameters
@@ -184,29 +198,41 @@ class Internlm2ToolParser(ToolParser):
                     else:
                         argument_diff = ""
 
-                    delta = DeltaMessage(
-                        tool_calls=[
-                            DeltaToolCall(
-                                index=self.current_tool_id,
-                                function=DeltaFunctionCall(
-                                    arguments=argument_diff
-                                ).model_dump(exclude_none=True),
-                            )
-                        ]
-                    )
-                    self.streamed_args_for_tool[self.current_tool_id] += argument_diff
+                    if argument_diff:
+                        delta = DeltaMessage(
+                            content=content_delta,
+                            tool_calls=[
+                                DeltaToolCall(
+                                    index=self.current_tool_id,
+                                    function=DeltaFunctionCall(
+                                        arguments=argument_diff
+                                    ).model_dump(exclude_none=True),
+                                )
+                            ],
+                        )
+                        self.streamed_args_for_tool[self.current_tool_id] += (
+                            argument_diff
+                        )
+                    else:
+                        delta = None
 
             # check to see if the name is defined and has been sent. if so,
             # stream the name - otherwise keep waiting
             # finish by setting old and returning None as base case
             tool_call_arr["arguments"] = self.get_arguments(tool_call_arr)
             self.prev_tool_call_arr = [tool_call_arr]
+            if delta is None:
+                if content_delta:
+                    return DeltaMessage(content=content_delta)
+                return None
             return delta
         except Exception:
             logger.exception("Error trying to handle streaming tool call.")
             logger.debug(
                 "Skipping chunk as a result of tool streaming extraction error"
             )
+            if content_delta:
+                return DeltaMessage(content=content_delta)
             return None
 
     def extract_tool_calls(
