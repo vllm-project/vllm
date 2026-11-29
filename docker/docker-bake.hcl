@@ -111,16 +111,8 @@ target "rust-frontend" {
   tags     = ["local/vllm-rust-frontend:dev"]
   output   = ["type=docker"]
   args = {
-    BUILD_BASE_IMAGE_REPO = split("/", BAKE_LOCAL_PLATFORM)[1] == "arm64" ? "pytorch/manylinuxaarch64-builder" : null
-    VLLM_IMAGE_TAG        = "local/vllm-rust-frontend:dev"
+    VLLM_IMAGE_TAG = "local/vllm-rust-frontend:dev"
   }
-}
-
-# Release labels and staging tags are supplied by docker-build-metadata-args.sh.
-target "release-openai" {
-  inherits = ["_common"]
-  target   = "vllm-openai"
-  output   = ["type=docker"]
 }
 
 # Ubuntu 24.04 targets

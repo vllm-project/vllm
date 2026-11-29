@@ -189,50 +189,88 @@ steps:
         id: build-release-image-x86
         agents:
           queue: cpu_queue_release
-        env:
-          BUILD_BASE_IMAGE_REPO: pytorch/manylinux2_28-builder
-          TORCH_CUDA_ARCH_LIST: "${CUDA_ARCH_X86}"
         commands:
           - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
-          - &build_release_images |
-            set -euo pipefail
-            metadata_file=$$(mktemp)
-            trap 'rm -f "$$metadata_file"' EXIT
-            BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker buildx bake -f docker/docker-bake.hcl \
-              $(bash .buildkite/scripts/docker-build-metadata-args.sh "" release-openai) \
-              $(bash .buildkite/scripts/docker-build-metadata-args.sh rust-frontend rust-frontend) \
-              --set "*.args.BUILD_BASE_IMAGE_REPO=$$BUILD_BASE_IMAGE_REPO" \
-              --set '*.args.USE_SCCACHE=1' --set '*.args.CUDA_VERSION=13.2.1' \
-              --set 'release-openai.args.GIT_REPO_CHECK=1' --set 'release-openai.args.INSTALL_KV_CONNECTORS=true' \
-              --set 'rust-frontend.output=type=registry' --metadata-file "$$metadata_file" --progress plain \
-              release-openai rust-frontend
-            repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
-            arch=$(uname -m)
-            digest=$(jq -er '."rust-frontend"."containerimage.digest"' "$$metadata_file")
-            docker run --rm "$$repo@$$digest" --version
-            openai_binary_sha256=$(docker run --rm --entrypoint sha256sum "$$repo:$$BUILDKITE_COMMIT-$$arch" /usr/local/bin/vllm-rs)
-            frontend_binary_sha256=$(docker run --rm --entrypoint sha256sum "$$repo@$$digest" /usr/local/bin/vllm-rs)
-            test "$$openai_binary_sha256" = "$$frontend_binary_sha256"
-            buildkite-agent meta-data set "rust-frontend-$$arch" "$$digest"
+          - |
+            DOCKER_BUILDKIT=1 docker build \
+              $(bash .buildkite/scripts/docker-build-metadata-args.sh) \
+              --build-arg max_jobs=16 \
+              --build-arg USE_SCCACHE=1 \
+              --build-arg GIT_REPO_CHECK=1 \
+              --build-arg CUDA_VERSION=13.2.1 \
+              --build-arg torch_cuda_arch_list="${CUDA_ARCH_X86}" \
+              --build-arg INSTALL_KV_CONNECTORS=true \
+              --build-arg BUILD_BASE_IMAGE=pytorch/manylinux2_28-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e \
+              --target vllm-openai \
+              --progress plain \
+              -f docker/Dockerfile .
           - "docker push public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-$(uname -m)"
           # re-tag to default image tag and push, just in case arm64 build fails
           - "docker tag public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-$(uname -m) public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT"
           - "docker push public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT"
           - 'bash .buildkite/scripts/annotate-build-artifact.sh "$$BUILDKITE_LABEL" "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-$(uname -m)" release-images'
+          # The frontend packaging job fails if this artifact is missing.
+          - &upload_rust_frontend |
+            dir=artifacts/rust-frontend/$(uname -m)
+            image=public.ecr.aws/q9t5s3a7/vllm-release-repo:$$BUILDKITE_COMMIT-$(uname -m)
+            mkdir -p "$$dir" &&
+              docker run --rm --entrypoint cat "$$image" /usr/local/bin/vllm-rs > "$$dir/vllm-rs" &&
+              buildkite-agent artifact upload "$$dir/vllm-rs" ||
+              echo "Warning: failed to upload vllm-rs for frontend packaging" >&2
 
       - label: "Build release image - aarch64 - CUDA 13.0"
         depends_on: ~
         id: build-release-image-arm64
         agents:
           queue: arm64_cpu_queue_release
-        env:
-          BUILD_BASE_IMAGE_REPO: pytorch/manylinuxaarch64-builder
-          TORCH_CUDA_ARCH_LIST: "${CUDA_ARCH_AARCH64}"
         commands:
           - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
-          - *build_release_images
+          - |
+            DOCKER_BUILDKIT=1 docker build \
+              $(bash .buildkite/scripts/docker-build-metadata-args.sh) \
+              --build-arg max_jobs=16 \
+              --build-arg USE_SCCACHE=1 \
+              --build-arg GIT_REPO_CHECK=1 \
+              --build-arg CUDA_VERSION=13.2.1 \
+              --build-arg torch_cuda_arch_list="${CUDA_ARCH_AARCH64}" \
+              --build-arg INSTALL_KV_CONNECTORS=true \
+              --build-arg BUILD_BASE_IMAGE=pytorch/manylinuxaarch64-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e \
+              --target vllm-openai \
+              --progress plain \
+              -f docker/Dockerfile .
           - "docker push public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-$(uname -m)"
           - 'bash .buildkite/scripts/annotate-build-artifact.sh "$$BUILDKITE_LABEL" "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-$(uname -m)" release-images'
+          - *upload_rust_frontend
+
+      - label: "Package Rust frontend - x86_64"
+        key: package-rust-frontend-x86
+        depends_on: build-release-image-x86
+        agents: {queue: small_cpu_queue_release}
+        commands: &package_rust_frontend
+          - |
+            set -euo pipefail
+            arch=$(uname -m)
+            workdir=$$(mktemp -d)
+            trap 'rm -rf "$$workdir"' EXIT
+            artifact=artifacts/rust-frontend/$$arch/vllm-rs
+            buildkite-agent artifact download "$$artifact" "$$workdir"
+            test -s "$$workdir/$$artifact"
+            cp LICENSE "$$workdir/"
+            repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
+            aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${repo%/*}"
+            docker buildx build -f docker/Dockerfile --target vllm-rust-frontend \
+              --build-context "rust-frontend-binary=$$workdir/$${artifact%/*}" \
+              $(bash .buildkite/scripts/docker-build-metadata-args.sh rust-frontend) \
+              --provenance=false --push --metadata-file "$$workdir/image.json" "$$workdir"
+            digest=$(jq -er '."containerimage.digest"' "$$workdir/image.json")
+            docker run --rm "$$repo@$$digest" --version
+            buildkite-agent meta-data set "rust-frontend-$$arch" "$$digest"
+
+      - label: "Package Rust frontend - aarch64"
+        key: package-rust-frontend-arm64
+        depends_on: build-release-image-arm64
+        agents: {queue: arm64_cpu_queue_release}
+        commands: *package_rust_frontend
 
       # CUDA_VERSION must match FINAL_BASE_IMAGE.
       - label: "Build release image - x86_64 - Rubin CUDA 13.5"
@@ -502,7 +540,7 @@ steps:
 
       - label: "Publish nightly Rust frontend to Docker Hub"
         key: publish-nightly-rust-frontend
-        depends_on: [build-release-image-x86, build-release-image-arm64]
+        depends_on: [package-rust-frontend-x86, package-rust-frontend-arm64]
         if: build.env("NIGHTLY") == "1"
         agents: {queue: small_cpu_queue_release}
         concurrency: 1
@@ -776,7 +814,10 @@ steps:
 
   - label: "Publish release Rust frontend to Docker Hub"
     key: publish-release-rust-frontend
-    depends_on: block-publish-release-images
+    depends_on:
+      - block-publish-release-images
+      - package-rust-frontend-x86
+      - package-rust-frontend-arm64
     agents: {queue: small_cpu_queue_release}
     concurrency: 1
     concurrency_group: rust-frontend-release-publish

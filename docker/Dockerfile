@@ -43,8 +43,8 @@ ARG EFA_INSTALLER_SHA256=83993044fa4df3dc2f8b5c2f7051d61b9689441be023a2c92ea51d3
 # docker build --build-arg BUILD_BASE_IMAGE=registry.acme.org/mirror/pytorch/manylinux2_28-builder:cuda13.2
 
 # Build wheels against the same glibc floor as PyTorch's published wheels.
-ARG BUILD_BASE_IMAGE_REPO=pytorch/manylinux2_28-builder
-ARG BUILD_BASE_IMAGE=${BUILD_BASE_IMAGE_REPO}:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e
+ARG MANYLINUX_IMAGE_TAG=cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e
+ARG BUILD_BASE_IMAGE=manylinux-${TARGETARCH}
 # Using cuda base image with minimal dependencies necessary for JIT compilation (FlashInfer, DeepGEMM, EP kernels)
 ARG FINAL_BASE_IMAGE=nvidia/cuda:${CUDA_VERSION}-base-ubuntu${UBUNTU_VERSION}
 
@@ -97,6 +97,8 @@ ARG INSTALL_KV_CONNECTORS=false
 
 #################### BASE BUILD IMAGE ####################
 # prepare basic build environment
+FROM pytorch/manylinux2_28-builder:${MANYLINUX_IMAGE_TAG} AS manylinux-amd64
+FROM pytorch/manylinuxaarch64-builder:${MANYLINUX_IMAGE_TAG} AS manylinux-arm64
 FROM ${BUILD_BASE_IMAGE} AS base
 
 ARG TARGETPLATFORM
@@ -368,6 +370,9 @@ RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh
 #################### RUST BUILD IMAGE ####################
 
+FROM scratch AS rust-frontend-binary
+COPY --from=rust-build /workspace/vllm/vllm-rs /vllm-rs
+
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS vllm-rust-frontend
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg libstdc++6 libturbojpeg0 libwebp7 \
@@ -375,7 +380,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid 2000 --gid 0 --create-home vllm \
     && install -d -o vllm -g root -m 0775 /home/vllm/.cache/huggingface \
     && chmod -R g+rwX /home/vllm
-COPY --from=rust-build /workspace/vllm/vllm-rs /usr/local/bin/vllm-rs
+COPY --chmod=0755 --from=rust-frontend-binary /vllm-rs /usr/local/bin/vllm-rs
 COPY LICENSE /usr/share/doc/vllm/LICENSE
 ARG VLLM_BUILD_COMMIT
 ARG VLLM_BUILD_PIPELINE
