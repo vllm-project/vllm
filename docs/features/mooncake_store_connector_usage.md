@@ -607,6 +607,8 @@ restart recovery or forced teardown during transfers.
 
 ## Notes
 
+- If a KV cache memory region cannot be registered with Mooncake, worker initialization fails before transfer threads start. The error includes the region address, size, memory kind, and Mooncake return code.
+
 ### Reproducible Block Hashes Across Processes
 
 The `MooncakeStoreConnector` relies on consistent block hashes across all vLLM processes sharing the distributed store. Block hashes chain from `NONE_HASH`, which is derived from a fixed default seed, so identical prompts produce identical block hashes across processes by default — enabling cross-process prefix cache hits without extra configuration.
