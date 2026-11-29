@@ -35,6 +35,7 @@ from cohere.types import (
     AssistantMessageResponse,
     Citation,
     Document,
+    LogprobItem,
     SystemChatMessageV2,
     ToolCallV2,
     ToolCallV2Function,
@@ -1482,6 +1483,7 @@ class CohereServingChatV2(OpenAIServingChat):
                 if choice.finish_reason is not None:
                     state.finish_reason = choice.finish_reason
                     state.stop_reason = choice.stop_reason
+                state.record_choice_logprobs(choice)
 
                 delta = choice.delta
 
@@ -1553,6 +1555,7 @@ class CohereServingChatV2(OpenAIServingChat):
         # directly instead of opening a thinking content block. The
         # ``tool-plan-delta`` event has no start/end pair around it.
         if not self._is_reasoning_model:
+            state.clear_logprobs()
             events: list[str] = list(self._close_open_blocks(state))
             events.append(
                 _emit(
@@ -1590,6 +1593,7 @@ class CohereServingChatV2(OpenAIServingChat):
                 ContentDeltaEvent(
                     index=state.active_block_index,
                     delta={"message": {"content": {"thinking": delta_text}}},
+                    logprobs=state.take_logprobs(delta_text),
                 )
             )
         )
@@ -1622,12 +1626,14 @@ class CohereServingChatV2(OpenAIServingChat):
                 ContentDeltaEvent(
                     index=state.active_block_index,
                     delta={"message": {"content": {"text": delta_text}}},
+                    logprobs=state.take_logprobs(delta_text),
                 )
             )
         )
         return events
 
     def _handle_tool_call_deltas(self, state: _StreamState, deltas: list) -> list[str]:
+        state.clear_logprobs()
         events: list[str] = []
         for tc in deltas:
             tc_index = tc.index
@@ -1812,6 +1818,8 @@ class _StreamState:
         self._next_index: int = 0
         self._next_citation_index: int = 0
         self.tool_calls_seen: set[int] = set()
+        self.pending_token_ids: list[int] = []
+        self.pending_logprobs: list[float] = []
 
     def next_content_index(self) -> int:
         idx = self._next_index
@@ -1822,3 +1830,28 @@ class _StreamState:
         idx = self._next_citation_index
         self._next_citation_index += 1
         return idx
+
+    def record_choice_logprobs(self, choice: Any) -> None:
+        if (
+            choice.logprobs is None
+            or not choice.logprobs.content
+            or choice.token_ids is None
+        ):
+            return
+        for entry, token_id in zip(
+            choice.logprobs.content, choice.token_ids, strict=True
+        ):
+            self.pending_token_ids.append(token_id)
+            self.pending_logprobs.append(entry.logprob)
+
+    def take_logprobs(self, text: str) -> LogprobItem | None:
+        if not self.pending_token_ids:
+            return None
+        token_ids = list(self.pending_token_ids)
+        logprobs = list(self.pending_logprobs)
+        self.clear_logprobs()
+        return LogprobItem(text=text, token_ids=token_ids, logprobs=logprobs)
+
+    def clear_logprobs(self) -> None:
+        self.pending_token_ids.clear()
+        self.pending_logprobs.clear()
