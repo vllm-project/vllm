@@ -7,6 +7,9 @@ from vllm.config import ModelConfig, ParallelConfig, VllmConfig, replace
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    resolve_sm100_dflash_attention_backend,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.config import dspark_draft_supports_eplb
 
 logger = init_logger(__name__)
@@ -29,7 +32,7 @@ def _resolve_dspark_attention_backend(
                 target_backend.name,
             )
         return target_backend
-    return None
+    return resolve_sm100_dflash_attention_backend(draft_model_config, draft_backend)
 
 
 def _get_dspark_parallel_config(
