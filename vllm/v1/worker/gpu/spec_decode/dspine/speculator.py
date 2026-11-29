@@ -11,6 +11,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 class DSpineSpeculator(DFlash2Speculator):
     _speculator_name = "DSpine"
     _candidate_top_k_key = "transition_top_k"
+    _vocab_parallel_scores = True  # Transition scoring sums the LM-head shards.
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None

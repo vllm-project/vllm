@@ -7,6 +7,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.parallel_state import GroupCoordinator, get_tp_group
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -120,6 +121,7 @@ class CandidateSampler:
     ):
         self.num_steps = num_steps
         self.top_k = top_k
+        self.tp_group: GroupCoordinator | None = None
         self.scores = torch.empty(
             max_num_reqs, num_steps, top_k, dtype=torch.float32, device=device
         )
@@ -161,6 +163,13 @@ class CandidateSampler:
             num_warps=1,
         )
 
+        if self.tp_group is not None:
+            # Rank-local edge scores can break a tie differently. Verify
+            # rank 0's tokens and cache the conditional scores of that walk.
+            self.tp_group.broadcast(draft_tokens[:num_reqs], src=0)
+            if draft_logits is not None:
+                self.tp_group.broadcast(self.scores[:num_reqs], src=0)
+
         if draft_logits is not None:
             self._cache_draft_logits(
                 candidate_ids,
@@ -196,6 +205,7 @@ class CandidateSampler:
 class DFlash2Speculator(DFlashSpeculator):
     _speculator_name = "DFlash2"
     _candidate_top_k_key = "selector_top_k"
+    _vocab_parallel_scores = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -203,6 +213,14 @@ class DFlash2Speculator(DFlashSpeculator):
         self.top_k = int(draft_config[self._candidate_top_k_key])
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
+        )
+
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)
+        group = get_tp_group()
+        scores_reduced = self._vocab_parallel_scores and self.model.lm_head.tp_size > 1
+        self.candidate_sampler.tp_group = (
+            group if group.world_size > 1 and not scores_reduced else None
         )
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
