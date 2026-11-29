@@ -10,6 +10,7 @@ at _cast_arguments (step3_tool_parser.py:100).
 After the fix, the parser returns the tool call with uncoerced arguments.
 """
 
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -26,7 +27,7 @@ TOOL_CALL_TEXT = (
     "function"
     "<｜tool_sep｜>"
     '<steptml:invoke name="get_weather">'
-    '<steptml:parameter name="city">London</steptml:parameter>'
+    '<steptml:parameter name="zip_code">10001</steptml:parameter>'
     "</steptml:invoke>"
     "<｜tool_call_end｜>"
     "<｜tool_calls_end｜>"
@@ -54,7 +55,7 @@ def _make_tools(properties):
     ],
     ids=["empty-list", "string", "list-of-int"],
 )
-def test_nondict_property_no_exception(properties):
+def test_nondict_properties_preserve_string_argument(properties):
     tools = _make_tools(properties)
     tokenizer = MagicMock()
     parser = Step3ToolParser(tokenizer, tools=tools)
@@ -63,10 +64,12 @@ def test_nondict_property_no_exception(properties):
     assert result.tools_called
     assert len(result.tool_calls) == 1
     assert result.tool_calls[0].function.name == "get_weather"
+    arguments = json.loads(result.tool_calls[0].function.arguments)
+    assert arguments == {"zip_code": "10001"}
 
 
 def test_dict_property_still_works():
-    tools = _make_tools({"city": {"type": "string"}})
+    tools = _make_tools({"zip_code": {"type": "string"}})
     tokenizer = MagicMock()
     parser = Step3ToolParser(tokenizer, tools=tools)
     req = MagicMock(spec=ChatCompletionRequest)
