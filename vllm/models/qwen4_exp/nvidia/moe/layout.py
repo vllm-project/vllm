@@ -37,6 +37,9 @@ RECV_M_SET = 64
 RHIST_SET = NUM_EXPERTS * 4
 # Streaming dispatch: local-expert groups with their own arrival flag.
 MAX_GROUPS = 64
+# Tokens per rank: the streaming dispatch's push list packs a token's index
+# above its 9-bit segment in an int32.
+MAX_CAPACITY = 1 << 22
 # Counters and flags get a line of their own: they take atomics or polls,
 # often from every CTA or rank at once.
 LINE = 128

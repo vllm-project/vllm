@@ -34,6 +34,7 @@ from .layout import (
     EP_SIZES,
     HIDDEN,
     INTER,
+    MAX_CAPACITY,
     ROW_BYTES,
     SF_BYTES,
     SLOTS,
@@ -123,6 +124,12 @@ class Qwen4MegaMoEWorkspace:
         self.rank = group.rank()
         self.device = device
         self.cap = round_up(cap, TILE_M)
+        if self.cap > MAX_CAPACITY:
+            raise ValueError(
+                f"qwen4_mega_moe: a capacity of {cap} tokens per rank is above "
+                f"the {MAX_CAPACITY} the streaming dispatch indexes; lower "
+                "--max-num-batched-tokens"
+            )
         self.sl = SymmLayout(self.cap, geo)
         self.ll = LocalLayout(self.cap, geo)
         sl, ll = self.sl, self.ll
@@ -347,13 +354,17 @@ class Qwen4MegaMoEWorkspace:
             evict_first_b=evict_first,
         )
 
-    def tc_tensor_maps(self, w: Qwen4MegaMoEWeights):
-        """TMA descriptors of a layer's w13 and w2 for `TcGemm`; build them
-        before graph capture."""
-        maps = self._tc_tmaps.get(w.w13.data_ptr())
-        if maps is None:
-            maps = self._tc_tmaps[w.w13.data_ptr()] = tensor_maps(w.w13, w.w2)
-        return maps
+    @property
+    def num_layers(self) -> int:
+        """Layers bound to the workspace."""
+        return len(self._tc_tmaps)
+
+    def bind(self, w: Qwen4MegaMoEWeights) -> None:
+        """Register a layer's weights before it runs: builds their TMA
+        descriptors for `TcGemm` (a host-to-device copy, which graph capture
+        does not allow)."""
+        if w.w13.data_ptr() not in self._tc_tmaps:
+            self._tc_tmaps[w.w13.data_ptr()] = tensor_maps(w.w13, w.w2)
 
     def _tc(
         self,
@@ -366,7 +377,10 @@ class Qwen4MegaMoEWorkspace:
         of up to that many tokens per source; then DispatchSort launches it at
         its start and it waits for the exchange itself (`lamport`: polls the
         Lamport dispatch's landing rows)."""
-        tmap13, tmap2 = self.tc_tensor_maps(w)
+        maps = self._tc_tmaps.get(w.w13.data_ptr())
+        if maps is None:
+            raise RuntimeError("qwen4_mega_moe: bind() a layer's weights first")
+        tmap13, tmap2 = maps
         args = [
             Int64(self.buf.data_ptr()),
             Int32(self.rank),
@@ -411,12 +425,17 @@ class Qwen4MegaMoEWorkspace:
         """`num_tokens_hint`: the max token count over the EP ranks (it picks
         the kernel variants, which all ranks must agree on)."""
         m = hidden_states.shape[0]
-        assert m <= self.cap
+        hint = num_tokens_hint if num_tokens_hint is not None else m
+        if not m <= hint <= self.cap:
+            raise ValueError(
+                f"qwen4_mega_moe: {m} tokens with a hint of {hint}; the hint "
+                "must be the largest token count over the EP ranks and at most "
+                f"the capacity {self.cap}"
+            )
         assert topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
         assert output.is_contiguous()
         topk_weights = topk_weights.float().contiguous()
         hs = hidden_states.contiguous()
-        hint = num_tokens_hint if num_tokens_hint is not None else m
         v = self.variants(hint)
         disp = self._dispatch_kernel(
             self._ctas(v.small_dispatch, v.few_ctas),
@@ -483,17 +502,27 @@ def get_workspace(
 ) -> Qwen4MegaMoEWorkspace:
     """The EP group's shared workspace for at least `cap` tokens per rank.
 
-    The workspace is replaced when it is too small (keeping its overrides) or
-    when `overrides` differ from its own; tests and benchmarks create it with
-    their overrides before the layers ask for it.
+    A workspace that no layer is bound to yet is replaced when it is too
+    small (keeping its overrides) or when `overrides` differ from its own;
+    tests and benchmarks create it with their overrides before the layers ask
+    for it. Bound layers keep their workspace, so then this raises instead.
     """
     key = (str(group.group_name), device.index or 0)
     ws = _WORKSPACES.get(key)
     if ws is not None and overrides is None:
         overrides = ws.overrides
-    if ws is None or ws.cap < cap or ws.overrides != dict(overrides or {}):
-        if ws is not None:
-            ws.destroy()
+    overrides = dict(overrides or {})
+    if ws is not None and (ws.cap < cap or ws.overrides != overrides):
+        if ws.num_layers:
+            raise RuntimeError(
+                f"qwen4_mega_moe: {ws.num_layers} layers are bound to the EP "
+                f"group's workspace (capacity {ws.cap}, overrides "
+                f"{ws.overrides}); it cannot be replaced for capacity {cap}, "
+                f"overrides {overrides}"
+            )
+        ws.destroy()
+        ws = None
+    if ws is None:
         ws = Qwen4MegaMoEWorkspace(group, cap, device, overrides)
         _WORKSPACES[key] = ws
     return ws

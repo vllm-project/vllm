@@ -53,7 +53,9 @@ from vllm.config.kernel import (
     SELF_DISPATCHING_MOE_BACKENDS,
     bind_passthrough_all2all_backend,
 )
+from vllm.config.parallel import _is_gb200_gb300_or_vr200
 from vllm.config.utils import replace
+from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -342,6 +344,12 @@ def _deployment(
 _BLACKWELL = DeviceCapability(10, 0)
 
 
+def _reasons(vllm_config, capability=_BLACKWELL, multi_node_nvlink=True):
+    return qwen4_mega_moe_deployment_unsupported_reasons(
+        vllm_config, capability, multi_node_nvlink=multi_node_nvlink
+    )
+
+
 @pytest.mark.parametrize(
     ("deployment", "reasons"),
     [
@@ -388,22 +396,40 @@ _BLACKWELL = DeviceCapability(10, 0)
 def test_deployment_requirements(qwen4_model_config, deployment, reasons):
     """`auto` picks the megakernel exactly where nothing is in the list."""
     vllm_config = _deployment(qwen4_model_config, **deployment)
-    assert (
-        qwen4_mega_moe_deployment_unsupported_reasons(vllm_config, _BLACKWELL)
-        == reasons
+    assert _reasons(vllm_config) == reasons
+
+
+@pytest.mark.parametrize(
+    ("dp_local", "multi_node_nvlink", "spans_hosts"),
+    [(8, False, False), (4, False, True), (4, True, False)],
+)
+def test_deployment_across_hosts_needs_multi_node_nvlink(
+    qwen4_model_config, dp_local, multi_node_nvlink, spans_hosts
+):
+    """DEP8 on one host, or on two hosts of a GB200/GB300/VR200 rack, runs
+    the megakernel; across hosts without NVLink the symmetric buffers cannot
+    be mapped."""
+    vllm_config = _deployment(
+        qwen4_model_config, data_parallel_size=8, data_parallel_size_local=dp_local
     )
+    reason = (
+        "expert parallel ranks on several hosts without multi-node NVLink "
+        "(needs one host, or a GB200 / GB300 / VR200 rack)"
+    )
+    reasons = _reasons(vllm_config, multi_node_nvlink=multi_node_nvlink)
+    assert reasons == ([reason] if spans_hosts else [])
 
 
 def test_deployment_requires_blackwell(qwen4_model_config):
     vllm_config = _deployment(qwen4_model_config, data_parallel_size=4)
-    assert qwen4_mega_moe_deployment_unsupported_reasons(
-        vllm_config, DeviceCapability(9, 0)
-    ) == ["device capability 9.0 (needs SM100 or SM103)"]
+    assert _reasons(vllm_config, DeviceCapability(9, 0)) == [
+        "device capability 9.0 (needs SM100 or SM103)"
+    ]
 
 
 def test_auto_keeps_the_default_for_other_models(other_model_config):
     vllm_config = _deployment(other_model_config, data_parallel_size=4)
-    assert qwen4_mega_moe_deployment_unsupported_reasons(vllm_config, _BLACKWELL) == [
+    assert _reasons(vllm_config) == [
         (
             "model architecture ['Qwen3MoeForCausalLM'] (needs one of "
             "['Qwen4ExpForCausalLM', 'Qwen4ExpForConditionalGeneration'])"
@@ -426,8 +452,10 @@ def test_explicit_megakernel_names_every_unmet_requirement(qwen4_model_config):
     vllm_config = _deployment(
         qwen4_model_config, QWEN4_MEGA_MOE, data_parallel_size=3, tensor_parallel_size=2
     )
-    reasons = qwen4_mega_moe_deployment_unsupported_reasons(
-        vllm_config, current_platform.get_device_capability()
+    reasons = _reasons(
+        vllm_config,
+        current_platform.get_device_capability(),
+        _is_gb200_gb300_or_vr200(),
     )
     assert reasons[:2] == [
         "data parallel size 3 (needs 2, 4 or 8)",
@@ -453,7 +481,12 @@ def test_auto_resolves_to_the_explicit_config(qwen4_model_config):
     `SpeculativeConfig.apply_draft_overrides` does), the draft keeps the
     regular backend and all2all."""
     for moe_backend in ("auto", QWEN4_MEGA_MOE):
-        vllm_config = _resolved(qwen4_model_config, moe_backend, data_parallel_size=4)
+        vllm_config = _resolved(
+            qwen4_model_config,
+            moe_backend,
+            data_parallel_size=4,
+            data_parallel_size_local=4,
+        )
         assert vllm_config.kernel_config.moe_backend == QWEN4_MEGA_MOE
         assert vllm_config.parallel_config.all2all_backend == (
             PASSTHROUGH_ALL2ALL_BACKEND
@@ -553,6 +586,11 @@ def _layers_match_reference(
         mega_moe = [mega_moe_of(layer) for layer in layers]
         assert mega_moe[0].workspace is mega_moe[1].workspace
         assert mega_moe[0].workspace.overrides == (overrides or {})
+        # The bound layers keep their workspace: no larger one replaces it.
+        from vllm.models.qwen4_exp.nvidia.moe.runtime import get_workspace
+
+        with pytest.raises(RuntimeError, match="layers are bound"):
+            get_workspace(get_ep_group().device_group, 2 * CAPACITY, device)
 
         generator = torch.Generator(device=device).manual_seed(rank)
         inputs = []
@@ -588,6 +626,15 @@ def _layers_match_reference(
         step, hidden_states, router_logits = inputs[1]
         topk_ids, topk_weights = route(hidden_states, router_logits)
         output = torch.empty_like(hidden_states)
+        # The hint is the largest step over the ranks: less would drop rows.
+        with pytest.raises(ValueError, match="largest token count"):
+            mega_moe[0](
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                output,
+                num_tokens_hint=step[rank] - 1,
+            )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             mega_moe[0](

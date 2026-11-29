@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config.kernel import PASSTHROUGH_ALL2ALL_BACKEND, QWEN4_MEGA_MOE
+from vllm.config.parallel import _ep_spans_hosts, _is_gb200_gb300_or_vr200
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -64,10 +65,14 @@ def _routed_experts_quant_reason(vllm_config: "VllmConfig") -> str | None:
 
 
 def qwen4_mega_moe_deployment_unsupported_reasons(
-    vllm_config: "VllmConfig", capability: DeviceCapability | None
+    vllm_config: "VllmConfig",
+    capability: DeviceCapability | None,
+    *,
+    multi_node_nvlink: bool,
 ) -> list[str]:
     """Every requirement of the megakernel that the deployment on GPUs of
-    `capability` does not meet.
+    `capability` does not meet; `multi_node_nvlink`: NVLink connects the
+    GPUs of several hosts (GB200 / GB300 / VR200 racks).
 
     Expert bias and SwiGLU variants are not in this list: the supported
     architectures build their routed experts without them.
@@ -116,6 +121,12 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     ):
         if size != 1:
             reasons.append(f"{what} parallel size {size} (needs 1)")
+    # Every rank maps the symmetric buffers of all EP ranks over NVLink.
+    if not multi_node_nvlink and _ep_spans_hosts(parallel, parallel.data_parallel_size):
+        reasons.append(
+            "expert parallel ranks on several hosts without multi-node NVLink "
+            "(needs one host, or a GB200 / GB300 / VR200 rack)"
+        )
     all2all = parallel.all2all_backend
     if all2all not in _REPLACEABLE_ALL2ALL_BACKENDS and not (
         all2all == "flashinfer_nvlink_one_sided"
@@ -150,7 +161,9 @@ def _unsupported_reasons(vllm_config: "VllmConfig") -> list[str]:
     # kernels dispatch and combine collectively: the decision may only read
     # the config and the device capability, which all EP ranks share.
     return qwen4_mega_moe_deployment_unsupported_reasons(
-        vllm_config, current_platform.get_device_capability()
+        vllm_config,
+        current_platform.get_device_capability(),
+        multi_node_nvlink=_is_gb200_gb300_or_vr200(),
     )
 
 

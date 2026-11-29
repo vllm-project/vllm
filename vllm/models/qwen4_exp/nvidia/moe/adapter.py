@@ -157,7 +157,7 @@ class Qwen4MegaMoELayer:
         self._workspace = get_workspace(
             get_ep_group().device_group, moe.max_num_tokens, weights.w13.device
         )
-        self._workspace.tc_tensor_maps(weights)
+        self._workspace.bind(weights)
         self._weights = weights
         self._sp_size = moe.moe_parallel_config.sp_size
 

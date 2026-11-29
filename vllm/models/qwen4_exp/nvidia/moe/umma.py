@@ -118,7 +118,8 @@ def sw64_tensor_map(w, rows_box: int, chunks_box: int):
         cuda.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
         cuda.CUtensorMapFloatOOBfill.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
     )
-    assert err == cuda.CUresult.CUDA_SUCCESS, err
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuTensorMapEncodeTiled failed: {err}")
     words = [int(x) for x in tmap.opaque]
     return torch.tensor(
         [x - (1 << 64) if x >= 1 << 63 else x for x in words],
