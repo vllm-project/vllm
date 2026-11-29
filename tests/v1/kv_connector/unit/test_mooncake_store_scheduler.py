@@ -1134,6 +1134,8 @@ def test_full_external_hit_keeps_kvpool_cached_tokens_block_aligned():
     assert load_async is True
     load_spec = scheduler.load_specs["req-0"]
     assert lookup_client.num_tokens == [48]
+    # The load mask must use the request length the lookup used.
+    assert load_spec.num_request_tokens == 48
     assert load_spec.vllm_cached_tokens == 16
     assert load_spec.kvpool_cached_tokens == 32
     assert load_spec.kvpool_cached_tokens % 16 == 0

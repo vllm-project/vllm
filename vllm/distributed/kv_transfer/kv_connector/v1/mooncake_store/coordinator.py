@@ -185,13 +185,19 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[bool], ...], int]:
         """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
         recv-side callers skip False slots.
+
+        `num_request_tokens` is the request length, for managers whose hit
+        needs only what the request reads past its end (a DFlash/DSpark
+        drafter window). `None` uses `max_length`. Lookup and load pass the
+        same value so their masks match.
         """
         blocks_per_group, hit_length = self._find_hit_blocks(
-            block_hashes, max_length, cached_block_pool
+            block_hashes, max_length, cached_block_pool, num_request_tokens
         )
         masks = tuple(
             [blk is not cached_block_pool.null_block for blk in blocks]
@@ -203,10 +209,12 @@ class MooncakeStoreCoordinator:
         self,
         block_hashes: Sequence[BlockHash],
         token_len: int,
+        num_request_tokens: int | None = None,
     ) -> tuple[list[bool], ...]:
         """Per-group load masks: `mask[g][i]` is True iff group `g`'s
         spec would populate physical block `i` at length `token_len`
-        (e.g. SWA / Mamba tail-only).
+        (e.g. SWA / Mamba tail-only). `num_request_tokens` must match the
+        lookup's (see `find_longest_cache_hit`).
         """
         masks, _ = self.find_longest_cache_hit(
             block_hashes,
@@ -215,6 +223,7 @@ class MooncakeStoreCoordinator:
                 self.hash_block_size,
                 num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             ),
+            num_request_tokens,
         )
         return masks
 
@@ -315,6 +324,7 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Converge registered managers' hits as in HybridKVCacheCoordinator."""
         alignment_tokens = (
@@ -333,6 +343,7 @@ class MooncakeStoreCoordinator:
                 block_size=block_size,
                 manager_config=manager_config,
                 alignment_tokens=alignment_tokens,
+                num_request_tokens=num_request_tokens,
             )
             num_groups = len(self.kv_cache_groups)
             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
@@ -366,6 +377,7 @@ class MooncakeStoreCoordinator:
                     block_size=block_size,
                     manager_config=manager_config,
                     alignment_tokens=alignment_tokens,
+                    num_request_tokens=num_request_tokens,
                 )
                 curr_hit_length = _new_hit_length
                 for gid, blocks in zip(group_ids, hit_blocks, strict=True):

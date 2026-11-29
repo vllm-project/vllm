@@ -227,6 +227,8 @@ class LoadSpec:
     can_load: bool
     token_len: int = 0
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    # Request length the lookup used; the load mask must use the same.
+    num_request_tokens: int | None = None
 
 
 @dataclass(slots=True)
