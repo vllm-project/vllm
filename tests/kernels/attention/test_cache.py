@@ -785,6 +785,225 @@ def test_reshape_and_cache_flash_unaligned_rows(
     )
 
 
+@pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE)
+@pytest.mark.parametrize("head_pad", [64, 3])
+@torch.inference_mode()
+def test_reshape_and_cache_strided_heads(
+    kv_cache_factory,
+    kv_cache_dtype: str,
+    head_pad: int,
+) -> None:
+    """Regression test for strided head views in reshape_and_cache."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    num_tokens, num_heads, head_size = 17, 4, 64
+    block_size, num_blocks = 16, 8
+    dtype = torch.bfloat16
+
+    k_base = torch.randn(
+        num_tokens + 2, num_heads + 1, head_size + head_pad, dtype=dtype
+    )
+    v_base = torch.randn(
+        num_tokens + 2, num_heads + 1, head_size + head_pad, dtype=dtype
+    )
+    key = k_base[:num_tokens, :num_heads, :head_size]
+    value = v_base[:num_tokens, :num_heads, :head_size]
+    assert key.stride(1) != head_size and key.stride(2) == 1
+
+    slot_mapping = torch.randperm(num_blocks * block_size)[:num_tokens].to(torch.long)
+    k_scale = torch.tensor(0.5, dtype=torch.float32)
+    v_scale = torch.tensor(0.25, dtype=torch.float32)
+
+    key_caches, value_caches = kv_cache_factory(
+        num_blocks,
+        block_size,
+        1,
+        num_heads,
+        head_size,
+        kv_cache_dtype,
+        dtype,
+        0,
+        device,
+    )
+    key_cache, value_cache = key_caches[0], value_caches[0]
+    ref_key_cache = key_cache.clone()
+    ref_value_cache = value_cache.clone()
+
+    ops.reshape_and_cache(
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slot_mapping,
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+    )
+    ops.reshape_and_cache(
+        key.contiguous(),
+        value.contiguous(),
+        ref_key_cache,
+        ref_value_cache,
+        slot_mapping,
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+    )
+    assert torch.equal(key_cache, ref_key_cache)
+    assert torch.equal(value_cache, ref_value_cache)
+
+    # Empty batch must be a clean no-op without modifying the cache.
+    ops.reshape_and_cache(
+        key[:0],
+        value[:0],
+        key_cache,
+        value_cache,
+        slot_mapping[:0],
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+    )
+    assert torch.equal(key_cache, ref_key_cache)
+
+
+@pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE)
+@pytest.mark.parametrize("kv_cache_layout", CACHE_LAYOUTS)
+@pytest.mark.parametrize("kv_scale_type", KV_SCALE_TYPES)
+@pytest.mark.parametrize(
+    "num_heads,head_size,head_pad", [(4, 64, 128), (4, 64, 3), (1, 16, 16)]
+)
+@torch.inference_mode()
+def test_reshape_and_cache_flash_strided_heads(
+    kv_cache_factory_flashinfer,
+    kv_cache_dtype: str,
+    kv_cache_layout: str,
+    kv_scale_type: str,
+    num_heads: int,
+    head_size: int,
+    head_pad: int,
+) -> None:
+    """Regression test for https://github.com/vllm-project/vllm/issues/70375."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    num_tokens, block_size, num_blocks = 13, 16, 8
+    dtype = torch.bfloat16
+
+    k_base = torch.randn(
+        num_tokens + 2, num_heads + 1, head_size + head_pad, dtype=dtype
+    )
+    v_base = torch.randn(
+        num_tokens + 2, num_heads + 1, head_size + head_pad, dtype=dtype
+    )
+    key = k_base[:num_tokens, :num_heads, :head_size]
+    value = v_base[:num_tokens, :num_heads, :head_size]
+    assert key.stride(2) == 1 and value.stride(2) == 1
+
+    slot_mapping = torch.randperm(num_blocks * block_size)[:num_tokens].to(torch.long)
+    scale_shape = (1,) if kv_scale_type == "tensor" else (num_heads,)
+    k_scale = torch.linspace(0.25, 0.75, scale_shape[0], dtype=torch.float32)
+    v_scale = torch.linspace(0.35, 0.85, scale_shape[0], dtype=torch.float32)
+
+    key_caches, value_caches = kv_cache_factory_flashinfer(
+        num_blocks,
+        block_size,
+        1,
+        num_heads,
+        head_size,
+        kv_cache_dtype,
+        dtype,
+        device=device,
+        cache_layout=kv_cache_layout,
+    )
+    key_cache, value_cache = key_caches[0], value_caches[0]
+    ref_key_cache = key_cache.clone()
+    ref_value_cache = value_cache.clone()
+
+    ops.reshape_and_cache_flash(
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slot_mapping,
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+    )
+    ops.reshape_and_cache_flash(
+        key.contiguous(),
+        value.contiguous(),
+        ref_key_cache,
+        ref_value_cache,
+        slot_mapping,
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+    )
+    assert torch.equal(key_cache, ref_key_cache)
+    assert torch.equal(value_cache, ref_value_cache)
+
+    # Asymmetric K/V views sliced from one packed QKV projection buffer.
+    if num_heads == 4 and kv_cache_layout == "NHD" and kv_scale_type == "tensor":
+        v_head_size = 32
+        packed_kv = torch.randn(
+            num_tokens, num_heads, head_size + v_head_size + 16, dtype=dtype
+        )
+        k_asym = packed_kv[:, :, :head_size]
+        v_asym = packed_kv[:, :, head_size : head_size + v_head_size]
+        cache_dtype = torch.uint8 if kv_cache_dtype == "fp8" else dtype
+        packed_cache = torch.zeros(
+            num_blocks,
+            block_size,
+            num_heads,
+            head_size + v_head_size,
+            dtype=cache_dtype,
+        )
+        kc_asym, vc_asym = packed_cache.split([head_size, v_head_size], dim=-1)
+        ref_packed_cache = packed_cache.clone()
+        ref_kc_asym, ref_vc_asym = ref_packed_cache.split(
+            [head_size, v_head_size], dim=-1
+        )
+        ops.reshape_and_cache_flash(
+            k_asym,
+            v_asym,
+            kc_asym,
+            vc_asym,
+            slot_mapping,
+            kv_cache_dtype,
+            k_scale,
+            v_scale,
+        )
+        ops.reshape_and_cache_flash(
+            k_asym.contiguous(),
+            v_asym.contiguous(),
+            ref_kc_asym,
+            ref_vc_asym,
+            slot_mapping,
+            kv_cache_dtype,
+            k_scale,
+            v_scale,
+        )
+        assert torch.equal(packed_cache, ref_packed_cache)
+
+    # Empty slot_mapping must return cleanly without altering cache contents.
+    ops.reshape_and_cache_flash(
+        key[:0],
+        value[:0],
+        key_cache,
+        value_cache,
+        slot_mapping[:0],
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+    )
+    assert torch.equal(key_cache, ref_key_cache)
+
+
 @pytest.mark.parametrize("direction", COPYING_DIRECTION)
 @pytest.mark.parametrize("num_mappings", NUM_MAPPINGS)
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
@@ -944,6 +1163,63 @@ def test_fp8_e4m3_conversion(
     ops.convert_fp8(converted_cache, cache_fp8)
 
     torch.testing.assert_close(cache, converted_cache, atol=0.001, rtol=0.1)
+
+
+@pytest.mark.parametrize("kv_dtype", ["fp8", "fp8_e4m3"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_convert_fp8_strided_views(kv_dtype: str, dtype: torch.dtype) -> None:
+    """Regression test for https://github.com/vllm-project/vllm/issues/70382."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+
+    for full_shape, slice_shape in [
+        ((6, 96), (4, 64)),
+        ((5, 6, 96), (3, 4, 64)),
+        ((5, 10, 6, 96), (3, 8, 4, 64)),
+    ]:
+        src_full = torch.randn(full_shape, dtype=dtype, device=device)
+        slices = tuple(slice(0, s) for s in slice_shape)
+        src_view = src_full[slices]
+
+        dst_full = torch.full(full_shape, 0x5A, dtype=torch.uint8, device=device)
+        dst_expected = dst_full.clone()
+        dst_view = dst_full[slices]
+
+        ref_u8 = torch.empty(slice_shape, dtype=torch.uint8, device=device)
+        ops.convert_fp8(ref_u8, src_view.contiguous(), 0.5, kv_dtype=kv_dtype)
+        dst_expected[slices] = ref_u8
+
+        ops.convert_fp8(dst_view, src_view, 0.5, kv_dtype=kv_dtype)
+        assert torch.equal(dst_full, dst_expected)
+
+        # Round-trip dequantize from strided uint8 view into strided float view.
+        deq_full = torch.full(full_shape, -777.0, dtype=dtype, device=device)
+        deq_expected = deq_full.clone()
+        deq_view = deq_full[slices]
+        ref_deq = torch.empty(slice_shape, dtype=dtype, device=device)
+        ops.convert_fp8(ref_deq, ref_u8, 0.5, kv_dtype=kv_dtype)
+        deq_expected[slices] = ref_deq
+
+        ops.convert_fp8(deq_view, dst_view, 0.5, kv_dtype=kv_dtype)
+        assert torch.equal(deq_full, deq_expected)
+
+    # Permuted HND 4D view and empty slice.
+    src_hnd = torch.randn(4, 8, 16, 64, dtype=dtype, device=device).permute(0, 2, 1, 3)
+    dst_hnd = torch.empty_like(src_hnd, dtype=torch.uint8)
+    ref_hnd = torch.empty(src_hnd.shape, dtype=torch.uint8, device=device)
+    ops.convert_fp8(dst_hnd, src_hnd, 1.0, kv_dtype=kv_dtype)
+    ops.convert_fp8(ref_hnd, src_hnd.contiguous(), 1.0, kv_dtype=kv_dtype)
+    assert torch.equal(dst_hnd.contiguous(), ref_hnd)
+
+    empty_src = torch.empty((0, 4, 64), dtype=dtype, device=device)
+    empty_dst = torch.empty((0, 4, 64), dtype=torch.uint8, device=device)
+    ops.convert_fp8(empty_dst, empty_src, 1.0, kv_dtype=kv_dtype)
+
+    with pytest.raises(RuntimeError, match="contiguous in the last dimension"):
+        bad_src = torch.randn(4, 64, dtype=dtype, device=device)[:, ::2]
+        bad_dst = torch.empty_like(bad_src, dtype=torch.uint8)
+        ops.convert_fp8(bad_dst, bad_src, 1.0, kv_dtype=kv_dtype)
 
 
 def _create_mla_cache(
