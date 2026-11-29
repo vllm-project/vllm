@@ -10,9 +10,9 @@ TAG_VARIANT="$1"
 aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7
 if [[ $TAG_VARIANT == rust-frontend ]]; then
     hub=vllm/vllm-rust-frontend
-    index_ref=$(buildkite-agent meta-data get rust-frontend-index)
+    staging_repo=${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
     docker buildx imagetools create -t "$hub:nightly-$BUILDKITE_COMMIT" \
-        -t "$hub:nightly" -t vllm/vllm:nightly-rust-frontend "$index_ref"
+        -t "$hub:nightly" -t vllm/vllm:nightly-rust-frontend "$staging_repo:$BUILDKITE_BUILD_ID-rust-frontend"
     exit 0
 fi
 

@@ -22,12 +22,14 @@ if [[ -n "${BUILDKITE:-}" || -n "${BUILDKITE_COMMIT:-}" ]]; then
   release_version="${release_version#v}"
   release_version="${release_version:-${tag_commit}}"
 
-  staging_image_ref="${staging_repo}:${tag_commit}-$(uname -m)${variant_suffix}"
-
+  staging_id="${tag_commit}"
+  staging_suffix="${variant_suffix}"
   if [[ "${variant}" == "rust-frontend" ]]; then
+    staging_id="${BUILDKITE_BUILD_ID:-${tag_commit}}"
     image_name="vllm/vllm-rust-frontend"
     variant_suffix=""
   fi
+  staging_image_ref="${staging_repo}:${staging_id}-$(uname -m)${staging_suffix}"
 
   if [[ "${NIGHTLY:-}" == "1" ]]; then
     if [[ -z "${variant}" ]]; then

@@ -239,14 +239,14 @@ if target_enabled cpu; then
 fi
 
 if target_enabled rust-frontend; then
-  index_ref=$(buildkite-agent meta-data get rust-frontend-index)
+  staging_repo=${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
   hub=vllm/vllm-rust-frontend
   tag="v${RELEASE_VERSION}"
   tags=(-t "$hub:$tag" -t "vllm/vllm:$tag-rust-frontend")
   if [[ $tag =~ ^v[0-9]+(\.[0-9]+){2,}(\.post[0-9]+)?$ ]]; then
     tags+=(-t "$hub:latest" -t "vllm/vllm:latest-rust-frontend")
   fi
-  docker buildx imagetools create "${tags[@]}" "$index_ref"
+  docker buildx imagetools create "${tags[@]}" "$staging_repo:$BUILDKITE_BUILD_ID-rust-frontend"
 fi
 
 echo ""

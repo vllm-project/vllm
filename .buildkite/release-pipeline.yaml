@@ -262,10 +262,8 @@ steps:
             docker buildx build -f docker/Dockerfile --target vllm-rust-frontend \
               --build-arg BUILD_BASE_IMAGE=scratch --build-context "rust-frontend-binary=$$workdir/$$artifact_dir" \
               $(bash .buildkite/scripts/docker-build-metadata-args.sh rust-frontend) \
-              --provenance=false --push --metadata-file "$$workdir/image.json" "$$workdir"
-            digest=$(jq -er '."containerimage.digest"' "$$workdir/image.json")
-            docker run --rm "$$staging_repo@$$digest" --version
-            buildkite-agent meta-data set "rust-frontend-$$arch" "$$digest"
+              --provenance=false --push "$$workdir"
+            docker run --rm --pull=always "$$staging_repo:$$BUILDKITE_BUILD_ID-$$arch-rust-frontend" --version
 
       - label: "Package Rust frontend - aarch64"
         key: package-rust-frontend-arm64
@@ -547,17 +545,10 @@ steps:
           - |
             set -euo pipefail
             staging_repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
-            amd64_digest=$(buildkite-agent meta-data get rust-frontend-x86_64)
-            arm64_digest=$(buildkite-agent meta-data get rust-frontend-aarch64)
             aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
-            staging_tag="$$staging_repo:$$BUILDKITE_BUILD_ID-rust-frontend"
-            docker buildx imagetools create -t "$$staging_tag" "$$staging_repo@$$amd64_digest" "$$staging_repo@$$arm64_digest"
-            digest=$(docker buildx imagetools inspect "$$staging_tag" --format '{{json .Manifest.Digest}}' | jq -er .)
-            index_ref="$$staging_repo@$$digest"
-            docker buildx imagetools inspect "$$index_ref" --raw | jq -e --arg amd64 "$$amd64_digest" --arg arm64 "$$arm64_digest" \
-              '([.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort)
-               == [["linux","amd64",$$amd64],["linux","arm64",$$arm64]]'
-            buildkite-agent meta-data set rust-frontend-index "$$index_ref"
+            build_ref="$$staging_repo:$$BUILDKITE_BUILD_ID"
+            docker buildx imagetools create -t "$$build_ref-rust-frontend" \
+              "$$build_ref-x86_64-rust-frontend" "$$build_ref-aarch64-rust-frontend"
 
       - label: "Publish nightly Rust frontend to Docker Hub"
         key: publish-nightly-rust-frontend
