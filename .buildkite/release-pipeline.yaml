@@ -252,18 +252,19 @@ steps:
             arch=$(uname -m)
             workdir=$$(mktemp -d)
             trap 'rm -rf "$$workdir"' EXIT
-            artifact=artifacts/rust-frontend/$$arch/vllm-rs
-            buildkite-agent artifact download "$$artifact" "$$workdir"
-            test -s "$$workdir/$$artifact"
+            artifact_dir=artifacts/rust-frontend/$$arch
+            buildkite-agent artifact download "$$artifact_dir/vllm-rs" "$$workdir"
+            test -s "$$workdir/$$artifact_dir/vllm-rs"
             cp LICENSE "$$workdir/"
-            repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
-            aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${repo%/*}"
+            staging_repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
+            aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
+            # BuildKit resolves the build base even when the artifact supplies the binary.
             docker buildx build -f docker/Dockerfile --target vllm-rust-frontend \
-              --build-context "rust-frontend-binary=$$workdir/$${artifact%/*}" \
+              --build-arg BUILD_BASE_IMAGE=scratch --build-context "rust-frontend-binary=$$workdir/$$artifact_dir" \
               $(bash .buildkite/scripts/docker-build-metadata-args.sh rust-frontend) \
               --provenance=false --push --metadata-file "$$workdir/image.json" "$$workdir"
             digest=$(jq -er '."containerimage.digest"' "$$workdir/image.json")
-            docker run --rm "$$repo@$$digest" --version
+            docker run --rm "$$staging_repo@$$digest" --version
             buildkite-agent meta-data set "rust-frontend-$$arch" "$$digest"
 
       - label: "Package Rust frontend - aarch64"
@@ -538,15 +539,35 @@ steps:
           - "bash .buildkite/scripts/xpu/create-xpu-ecr-manifest.sh"
           - 'bash .buildkite/scripts/annotate-build-artifact.sh "Manifest: XPU" "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-xpu" release-manifests'
 
+      - label: "Create multi-arch manifest - Rust frontend"
+        key: create-rust-frontend-manifest
+        depends_on: [package-rust-frontend-x86, package-rust-frontend-arm64]
+        agents: {queue: small_cpu_queue_release}
+        commands:
+          - |
+            set -euo pipefail
+            staging_repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
+            amd64_digest=$(buildkite-agent meta-data get rust-frontend-x86_64)
+            arm64_digest=$(buildkite-agent meta-data get rust-frontend-aarch64)
+            aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
+            staging_tag="$$staging_repo:$$BUILDKITE_BUILD_ID-rust-frontend"
+            docker buildx imagetools create -t "$$staging_tag" "$$staging_repo@$$amd64_digest" "$$staging_repo@$$arm64_digest"
+            digest=$(docker buildx imagetools inspect "$$staging_tag" --format '{{json .Manifest.Digest}}' | jq -er .)
+            index_ref="$$staging_repo@$$digest"
+            docker buildx imagetools inspect "$$index_ref" --raw | jq -e --arg amd64 "$$amd64_digest" --arg arm64 "$$arm64_digest" \
+              '([.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort)
+               == [["linux","amd64",$$amd64],["linux","arm64",$$arm64]]'
+            buildkite-agent meta-data set rust-frontend-index "$$index_ref"
+
       - label: "Publish nightly Rust frontend to Docker Hub"
         key: publish-nightly-rust-frontend
-        depends_on: [package-rust-frontend-x86, package-rust-frontend-arm64]
+        depends_on: create-rust-frontend-manifest
         if: build.env("NIGHTLY") == "1"
         agents: {queue: small_cpu_queue_release}
         concurrency: 1
         concurrency_group: rust-frontend-nightly-publish
         commands:
-          - bash .buildkite/scripts/publish-release-images.sh rust-frontend-nightly
+          - bash .buildkite/scripts/push-nightly-builds.sh rust-frontend
           - bash .buildkite/scripts/cleanup-nightly-builds.sh nightly- vllm/vllm-rust-frontend
         secrets: {RELEASE_DOCKERHUB_TOKEN: VLLM_DOCKERHUB_TOKEN}
         plugins:
@@ -786,9 +807,7 @@ steps:
       # the others; the cuda-13-0-efa publish job fails on a partial build.
       - step: create-multi-arch-manifest-efa
         allow_failure: true
-      - step: package-rust-frontend-x86
-        allow_failure: true
-      - step: package-rust-frontend-arm64
+      - step: create-rust-frontend-manifest
         allow_failure: true
 
   - label: "Publish {{matrix}} release images to DockerHub"

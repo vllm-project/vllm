@@ -57,6 +57,8 @@ use `serve --data-parallel-size-local 0` and match the frontend and engine tags
 (`v<version>` or `nightly-<full-commit-sha>`). To try a local build, run
 `docker buildx bake -f docker/docker-bake.hcl rust-frontend` from the repository
 root and use `local/vllm-rust-frontend:dev` in the command above.
+For an ARM64 source build, append `--set "rust-frontend.args.BUILD_BASE_IMAGE=<ARM64 builder image>"`
+using the pinned image from the [ARM64 CUDA build example](../getting_started/installation/gpu.md#building-vllms-docker-image-from-source-for-arm64aarch64).
 
 ## Run a vLLM Recipes configuration
 
