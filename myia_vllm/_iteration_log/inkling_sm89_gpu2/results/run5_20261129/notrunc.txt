@@ -1,0 +1,24 @@
+=== mmlu_pro (paired n=210)
+  neither truncated n=184: swift 159/184 = 86.4% | inkling 161/184 = 87.5% | +swift=9 +inkling=11 McNemar p=0.8238
+  swift: own non-truncated 176/210 = 83.8% | trunc=0 | med latency 19.56 s | med ctok 458
+  inkling: own non-truncated 161/184 = 87.5% | trunc=26 | med latency 23.97 s | med ctok 1021
+=== ifeval (paired n=200)
+  neither truncated n=197: swift 179/197 = 90.9% | inkling 185/197 = 93.9% | +swift=1 +inkling=7 McNemar p=0.0703
+  swift: own non-truncated 179/197 = 90.9% | trunc=3 | med latency 33.62 s | med ctok 815
+  inkling: own non-truncated 187/199 = 94.0% | trunc=1 | med latency 28.27 s | med ctok 1333
+=== lcb (paired n=80)
+  neither truncated n=40: swift 23/40 = 57.5% | inkling 23/40 = 57.5% | +swift=0 +inkling=0 McNemar p=1.0000
+  swift: own non-truncated 25/54 = 46.3% | trunc=26 | med latency 122.42 s | med ctok 2464
+  inkling: own non-truncated 25/43 = 58.1% | trunc=37 | med latency 107.79 s | med ctok 5392
+  swift by difficulty (n/ok/trunc): ? 80/25/26
+  inkling by difficulty (n/ok/trunc): ? 80/25/37
+=== tools (paired n=32)
+  neither truncated n=31: swift 31/31 = 100.0% | inkling 25/31 = 80.6% | +swift=6 +inkling=0 McNemar p=0.0312
+  swift: own non-truncated 32/32 = 100.0% | trunc=0 | med latency 4.55 s | med ctok 75
+  inkling: own non-truncated 25/31 = 80.6% | trunc=1 | med latency 15.64 s | med ctok 134
+swift {'easy': '17/27 ok, 0 trunc', 'hard': '1/26 ok, 19 trunc', 'medium': '7/27 ok, 7 trunc'}
+inkling {'easy': '17/27 ok, 1 trunc', 'hard': '1/26 ok, 25 trunc', 'medium': '7/27 ok, 11 trunc'}
+swift lcb n 80 median tok/s 21.3
+swift ifeval n 200 median tok/s 26.2
+inkling lcb n 80 median tok/s 49.2
+inkling ifeval n 200 median tok/s 45.5

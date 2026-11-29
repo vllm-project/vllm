@@ -1,0 +1,11 @@
+[ifeval] 117 done, 83 todo -> D:\vllm\.tmp\inkling_bench\results\inkling\ifeval.jsonl
+[ifeval] 127/200 ok=119 trunc=0 elapsed=104s
+[ifeval] 137/200 ok=129 trunc=0 elapsed=164s
+[ifeval] 147/200 ok=139 trunc=0 elapsed=257s
+[ifeval] 157/200 ok=148 trunc=0 elapsed=352s
+[ifeval] 167/200 ok=156 trunc=0 elapsed=445s
+[ifeval] 177/200 ok=166 trunc=0 elapsed=533s
+[ifeval] 187/200 ok=176 trunc=0 elapsed=625s
+[ifeval] 197/200 ok=185 trunc=0 elapsed=741s
+[ifeval] 200/200 ok=187 trunc=1 elapsed=749s
+[ifeval] DONE in 749s -> D:\vllm\.tmp\inkling_bench\results\inkling\ifeval.jsonl

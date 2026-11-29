@@ -23,7 +23,13 @@ This is a **vLLM fork** with a custom `myia_vllm/` directory for self-hosting LL
 
 **Inkling 2 Mini, conditional user GO of 2026-11-22**: it replaces Swift on GPUs 0/1, legacy aliases kept, **only if a paired capability bench is conclusive**.
 - The Swift side of the bench is done (harness under `.tmp/inkling_bench/`). Swift scores MMLU-Pro 83.8 % (n=210), IFEval 89.5 % (n=200) and LiveCodeBench 31.2 % pass@1 (n=80, of which 26 were truncated at 8,192 tokens). Tools score 100 % on both the OpenAI and the Anthropic paths (n=32).
-- The Inkling side waits for a GPU 2 slot from CoursIA.
+- **The bench is complete (2026-11-29) and NOT conclusive, so the migration does not proceed** (record `myia_vllm/_iteration_log/inkling_sm89_gpu2/NOTES.md` §Window 3). The INT4 Inkling (`inkling-sm89-test:v2`, GPU 2, TP=1) vs Swift:
+  - MMLU-Pro 76.7 vs 83.8 % strict, but a tie without truncations (p=0.82).
+  - IFEval 93.5 vs 89.5 % (p=0.02 strict, p=0.07 without truncations).
+  - LiveCodeBench 31.2 vs 31.2 %, the same items pass and fail.
+  - **Tools 81.2 vs 100 % (p=0.03)**, a behavioural regression.
+  - Capacity on one 4090 at gpu-util 0.90: **393,611 KV tokens at `MAXLEN` 262,144** (1 sequence).
+  - Untested confound: this is the double-quantised AWQ, not the original checkpoint.
 - SM89 boot was measured on GPU 2 on 2026-11-22 (PR #584/#588). It boots only with the extensible KV cache disabled; KV is 6,826 tokens in bf16 and 8,006 in fp8 at TP=1.
 - Local test image `inkling-sm89-test:v2`.)**
 
