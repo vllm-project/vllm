@@ -22,9 +22,7 @@ async fn reset_prefix_cache(config: &BenchConfig) -> Result<()> {
         .send()
         .await
         .map_err(|e| BenchError::Backend(format!("Failed to reset prefix cache: {e}")))?;
-    if resp.status().is_success() {
-        tracing::info!(url = %url, "reset prefix cache");
-    } else {
+    if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         return Err(BenchError::Backend(format!(
@@ -32,6 +30,13 @@ async fn reset_prefix_cache(config: &BenchConfig) -> Result<()> {
              Was the server started with --enable-cache-reset?"
         )));
     }
+    let body: serde_json::Value = resp.json().await?;
+    if body.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(BenchError::Backend(
+            "Prefix cache reset did not succeed; stopping the sweep".into(),
+        ));
+    }
+    tracing::info!(url = %url, "reset prefix cache");
     Ok(())
 }
 
@@ -410,9 +415,71 @@ fn fmt_f64(v: Option<f64>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::cli::BenchServeArgs;
+
+    #[tokio::test]
+    async fn prefix_cache_reset_requires_http_and_json_success() {
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: BenchServeArgs,
+        }
+
+        for (status, body, succeeds) in [
+            (200, r#"{"success": true}"#, true),
+            (200, r#"{"success": false}"#, false),
+            (200, "{}", false),
+            (200, "null", false),
+            (200, r#"{"success": "true"}"#, false),
+            (200, "not json", false),
+            (401, r#"{"success": true}"#, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("POST /proxy/reset_prefix_cache "));
+                assert!(request.to_ascii_lowercase().contains("authorization: bearer test\r\n"));
+                let response = format!(
+                    "HTTP/1.1 {status} test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let base_url = format!("http://{address}/proxy");
+            let args = TestCli::parse_from([
+                "vllm-bench",
+                "--model",
+                "stub",
+                "--base-url",
+                &base_url,
+                "--header",
+                "Authorization=Bearer test",
+            ])
+            .args;
+            let config = BenchConfig::from_args(&args).unwrap();
+            let result = reset_prefix_cache(&config).await;
+            server.await.unwrap();
+            assert_eq!(
+                result.is_ok(),
+                succeeds,
+                "status={status} body={body}: {result:?}"
+            );
+        }
+    }
 
     fn point(result_json: serde_json::Value) -> SweepPoint {
         let ss_request_throughput = ss_f64(&result_json, "request_throughput");

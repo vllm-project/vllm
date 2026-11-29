@@ -217,6 +217,12 @@ class ServerProcess:
             for endpoint in self.VLLM_RESET_CACHE_ENDPOINTS:
                 res = self.http.post(server_address + endpoint, headers=headers)
                 res.raise_for_status()
+                if endpoint == "/reset_prefix_cache":
+                    body = res.json()
+                    if not isinstance(body, dict) or body.get("success") is not True:
+                        raise RuntimeError(
+                            "Prefix cache reset did not succeed; stopping the sweep"
+                        )
         elif server_cmd[0].endswith("infinity_emb"):
             if "--vector-disk-cache" in server_cmd:
                 raise NotImplementedError(

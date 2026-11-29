@@ -21,7 +21,20 @@ pytestmark = [
 ]
 
 
-def test_rust_benchmark_reset_preserves_explicit_authorization(monkeypatch):
+@pytest.mark.parametrize(
+    "reset_body,succeeds",
+    [
+        ('{"success": true}', True),
+        ('{"success": false}', False),
+        ("{}", False),
+        ("null", False),
+        ('{"success": "true"}', False),
+        ("not json", False),
+    ],
+)
+def test_rust_benchmark_reset_preserves_explicit_authorization(
+    monkeypatch, reset_body, succeeds
+):
     """Rust-only options must not discard the inference credential at reset."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("VLLM_USE_RUST_BENCH", "1")
@@ -31,7 +44,9 @@ def test_rust_benchmark_reset_preserves_explicit_authorization(monkeypatch):
         if request.headers.get("Authorization") != "Bearer cli=key":
             return web.Response(status=401)
         reset_calls.append(request.path)
-        return web.json_response({"success": True})
+        if request.path == "/reset_prefix_cache":
+            return web.Response(text=reset_body, content_type="application/json")
+        return web.Response()
 
     async def run():
         app = web.Application()
@@ -59,8 +74,13 @@ def test_rust_benchmark_reset_preserves_explicit_authorization(monkeypatch):
                 ],
             )
 
-    asyncio.run(run())
-    assert reset_calls == ServerProcess.VLLM_RESET_CACHE_ENDPOINTS
+    if succeeds:
+        asyncio.run(run())
+        assert reset_calls == ServerProcess.VLLM_RESET_CACHE_ENDPOINTS
+    else:
+        with pytest.raises((RuntimeError, ValueError)):
+            asyncio.run(run())
+        assert reset_calls == ["/reset_prefix_cache"]
 
 
 @pytest.mark.parametrize("stop_kwargs", [{}, {"grace_period": 1.0}])
@@ -123,16 +143,24 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
 
 
 @pytest.mark.parametrize(
-    "env_key,benchmark_fails,cross_origin",
+    "env_key,benchmark_fails,cross_origin,reset_succeeds,continue_on_error",
     [
-        (None, False, False),
-        ("env-key", False, False),
-        (None, True, False),
-        ("env-key", False, True),
+        (None, False, False, True, False),
+        ("env-key", False, False, True, False),
+        (None, True, False, True, True),
+        ("env-key", False, True, True, False),
+        (None, False, False, False, False),
+        (None, False, False, False, True),
     ],
 )
 def test_sweep_reset_uses_benchmark_authorization(
-    tmp_path, monkeypatch, env_key, benchmark_fails, cross_origin
+    tmp_path,
+    monkeypatch,
+    env_key,
+    benchmark_fails,
+    cross_origin,
+    reset_succeeds,
+    continue_on_error,
 ):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("VLLM_USE_RUST_BENCH", "0")
@@ -151,6 +179,8 @@ def test_sweep_reset_uses_benchmark_authorization(
         reset_calls.append(request.path)
         if request.headers.getall("Authorization", []) != [reset_authorization]:
             return web.Response(status=401)
+        if request.path == "/reset_prefix_cache":
+            return web.json_response({"success": reset_succeeds})
         return web.Response()
 
     async def completions(request):
@@ -212,10 +242,17 @@ def test_sweep_reset_uses_benchmark_authorization(
                 bench_comb=ParameterSweepItem({"header": f"authorization={explicit}"}),
                 link_vars=[],
                 base_path=tmp_path / "results",
-                num_runs=1,
+                num_runs=1 if reset_succeeds else 2,
                 dry_run=False,
-                continue_on_error=benchmark_fails,
+                continue_on_error=continue_on_error,
             )
+
+    if not reset_succeeds:
+        with pytest.raises(RuntimeError, match="Prefix cache reset did not succeed"):
+            asyncio.run(sweep())
+        assert set(reset_calls) == {"/reset_prefix_cache"}
+        assert not (tmp_path / "results" / "run=1.json").exists()
+        return
 
     results = asyncio.run(sweep())
     assert reset_calls == ServerProcess.VLLM_RESET_CACHE_ENDPOINTS
