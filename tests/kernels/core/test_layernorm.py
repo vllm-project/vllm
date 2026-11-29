@@ -258,3 +258,80 @@ def test_gemma_rms_norm_mixed_input_weight_dtype(default_vllm_config) -> None:
 
     assert out.dtype == x.dtype
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("has_weight", [False, True])
+@torch.inference_mode()
+def test_rms_norm_strided_and_unaligned_views(
+    dtype: torch.dtype, has_weight: bool
+) -> None:
+    """Regression test for https://github.com/vllm-project/vllm/issues/70378."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    torch.set_default_device(device)
+
+    hidden_size = 128
+    eps = 1e-6
+    w_storage = torch.randn(hidden_size + 3, dtype=dtype)
+    weight = w_storage[1 : 1 + hidden_size] if has_weight else None
+
+    def _ref_rms(x_t: torch.Tensor, w_t: torch.Tensor | None) -> torch.Tensor:
+        xf = x_t.float()
+        y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        if w_t is not None:
+            y = y * w_t.float()
+        return y.to(dtype)
+
+    # 1) Odd row strides, partial-alignment strides, and unaligned storage offsets
+    # across 2D, 3D, and 4D strided input & output slices.
+    for full_shape, slice_shape in [
+        ((9, hidden_size + 3), (7, hidden_size)),
+        ((9, hidden_size + 2), (7, hidden_size)),
+        ((4, 6, hidden_size + 3), (3, 4, hidden_size)),
+        ((3, 4, 5, hidden_size + 3), (2, 3, 4, hidden_size)),
+    ]:
+        slices = tuple(slice(0, s) for s in slice_shape)
+        x_base = torch.randn(full_shape, dtype=dtype) * 0.1
+        x_view = x_base[slices]
+        out_base = torch.full(full_shape, -777.0, dtype=dtype)
+        out_expected = out_base.clone()
+        out_expected[slices] = _ref_rms(x_view, weight)
+
+        torch.ops._C.rms_norm(out_base[slices], x_view, weight, eps)
+        torch.testing.assert_close(out_base, out_expected, atol=1e-2, rtol=1e-2)
+
+        # In-place fused_add_rms_norm on 2D/3D/4D strided views with canary check.
+        in_base = torch.full(full_shape, -555.0, dtype=dtype)
+        in_base[slices] = x_view
+        res_base = torch.full(full_shape, -333.0, dtype=dtype)
+        res_base[slices] = torch.randn(slice_shape, dtype=dtype) * 0.1
+        res_expected = res_base.clone()
+        res_expected[slices] = in_base[slices] + res_base[slices]
+        in_expected = in_base.clone()
+        in_expected[slices] = _ref_rms(res_expected[slices], weight)
+
+        torch.ops._C.fused_add_rms_norm(in_base[slices], res_base[slices], weight, eps)
+        torch.testing.assert_close(res_base, res_expected, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(in_base, in_expected, atol=1e-2, rtol=1e-2)
+
+    # 2) Unaligned base pointer on otherwise contiguous [num_tokens, hidden_size].
+    flat = torch.randn(7 * hidden_size + 3, dtype=dtype) * 0.1
+    x_unaligned = flat[1 : 1 + 7 * hidden_size].view(7, hidden_size)
+    out_unaligned = torch.empty_like(flat)[3 : 3 + 7 * hidden_size].view(7, hidden_size)
+    torch.ops._C.rms_norm(out_unaligned, x_unaligned, weight, eps)
+    torch.testing.assert_close(
+        out_unaligned, _ref_rms(x_unaligned, weight), atol=1e-2, rtol=1e-2
+    )
+
+    # 3) Empty batch no-op and rejection of transposed input in fused_add_rms_norm.
+    empty_x = torch.empty((0, hidden_size), dtype=dtype)
+    empty_out = torch.empty_like(empty_x)
+    torch.ops._C.rms_norm(empty_out, empty_x, weight, eps)
+    torch.ops._C.fused_add_rms_norm(empty_x, empty_out, weight, eps)
+
+    if dtype == torch.bfloat16 and not has_weight:
+        with pytest.raises(RuntimeError, match="contiguous in the last dimension"):
+            bad_in = torch.randn(hidden_size, 4, dtype=dtype).t()
+            res = torch.randn(4, hidden_size, dtype=dtype)
+            torch.ops._C.fused_add_rms_norm(bad_in, res, None, eps)

@@ -3224,3 +3224,125 @@ def test_decode_chunk_budget_disabled_fitting_and_invalid():
         _decode_chunk_ranges(32, 1024, -1, 2)
     with pytest.raises(ValueError, match="16 logits rows"):
         _decode_chunk_ranges(32, 1024, 1024, 2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("num_rows", [8, 12292])
+@torch.inference_mode()
+def test_top_k_per_row_prefill_and_decode_strided_indices(num_rows: int) -> None:
+    """Regression test for https://github.com/vllm-project/vllm/issues/70377."""
+    set_random_seed(0)
+    top_k, out_pad = 64, 32
+    vocab_size, logit_pad = 256, 7
+
+    logits_full = torch.randn(
+        num_rows + 1, vocab_size + logit_pad, dtype=torch.float32, device="cuda"
+    )
+    logits = logits_full[:num_rows, :vocab_size]
+    row_starts = torch.zeros(num_rows, dtype=torch.int32, device="cuda")
+    row_ends = torch.full((num_rows,), vocab_size, dtype=torch.int32, device="cuda")
+    row_ends[0] = top_k // 2  # Exercises rowLen <= topK shortcut too.
+
+    out_full = torch.full(
+        (num_rows + 1, top_k + out_pad), -777, dtype=torch.int32, device="cuda"
+    )
+    ref_out = torch.empty((num_rows, top_k), dtype=torch.int32, device="cuda")
+
+    torch.ops._C.top_k_per_row_prefill(
+        logits.contiguous(),
+        row_starts,
+        row_ends,
+        ref_out,
+        num_rows,
+        vocab_size,
+        1,
+        top_k,
+    )
+    torch.ops._C.top_k_per_row_prefill(
+        logits,
+        row_starts,
+        row_ends,
+        out_full[:num_rows, :top_k],
+        num_rows,
+        logits.stride(0),
+        logits.stride(1),
+        top_k,
+    )
+    assert torch.equal(
+        torch.sort(out_full[:num_rows, :top_k], dim=-1)[0],
+        torch.sort(ref_out, dim=-1)[0],
+    )
+    assert torch.all(out_full[:, top_k:] == -777)
+    assert torch.all(out_full[num_rows:] == -777)
+
+    out_snapshot = out_full.clone()
+    # Empty prefill call must leave canary values untouched.
+    torch.ops._C.top_k_per_row_prefill(
+        logits[:0],
+        row_starts[:0],
+        row_ends[:0],
+        out_full[:0, :top_k],
+        0,
+        logits.stride(0),
+        logits.stride(1),
+        top_k,
+    )
+    assert torch.equal(out_full, out_snapshot)
+
+    if num_rows == 8:
+        for dec_vocab in (512, 200_128):
+            dec_logits_full = torch.randn(
+                num_rows, dec_vocab + 5, dtype=torch.float32, device="cuda"
+            )
+            dec_logits = dec_logits_full[:, :dec_vocab]
+            seq_lens = torch.full(
+                (num_rows,), dec_vocab, dtype=torch.int32, device="cuda"
+            )
+            seq_lens[0] = top_k // 2
+            dec_full = torch.full(
+                (num_rows + 1, top_k + out_pad), -777, dtype=torch.int32, device="cuda"
+            )
+            dec_ref = torch.empty((num_rows, top_k), dtype=torch.int32, device="cuda")
+            torch.ops._C.top_k_per_row_decode(
+                dec_logits.contiguous(),
+                1,
+                seq_lens,
+                dec_ref,
+                num_rows,
+                dec_vocab,
+                1,
+                top_k,
+            )
+            torch.ops._C.top_k_per_row_decode(
+                dec_logits,
+                1,
+                seq_lens,
+                dec_full[:num_rows, :top_k],
+                num_rows,
+                dec_logits.stride(0),
+                dec_logits.stride(1),
+                top_k,
+            )
+            assert torch.equal(
+                torch.sort(dec_full[:num_rows, :top_k], dim=-1)[0],
+                torch.sort(dec_ref, dim=-1)[0],
+            )
+            assert torch.all(dec_full[:, top_k:] == -777)
+            assert torch.all(dec_full[num_rows:] == -777)
+
+        with pytest.raises(RuntimeError, match="contiguous along columns"):
+            bad_out = torch.empty(
+                (num_rows, top_k * 2), dtype=torch.int32, device="cuda"
+            )[:, ::2]
+            torch.ops._C.top_k_per_row_prefill(
+                logits,
+                row_starts,
+                row_ends,
+                bad_out,
+                num_rows,
+                logits.stride(0),
+                1,
+                top_k,
+            )
