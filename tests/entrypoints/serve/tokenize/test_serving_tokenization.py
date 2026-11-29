@@ -118,6 +118,41 @@ async def test_tokenize_chat_skips_mm_cache_for_renderer_only_path():
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("tool_choice", "expect_tools"), [("none", False), ("auto", True)]
+)
+async def test_tokenize_chat_honors_exclude_tools_when_tool_choice_none(
+    tool_choice, expect_tools
+):
+    """Like the chat route, leave tools out of the prompt for tool_choice="none"
+    under `--exclude-tools-when-tool-choice-none`."""
+    mock_engine = MagicMock(spec=AsyncLLM)
+    mock_engine.errored = False
+    mock_engine.model_config = MockModelConfig()
+    mock_engine.input_processor = MagicMock()
+    mock_engine.renderer = MagicMock()
+
+    serving = _build_serving_tokenization(mock_engine)
+    serving.online_renderer.exclude_tools_when_tool_choice_none = True
+    serving.online_renderer.preprocess_chat = AsyncMock(  # type: ignore[method-assign]
+        return_value=([], [{"prompt_token_ids": [1, 2, 3]}])
+    )
+
+    request = TokenizeChatRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Test prompt"}],
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        tool_choice=tool_choice,
+    )
+
+    await serving.create_tokenize(request, MagicMock(headers={}))
+
+    tool_dicts = serving.online_renderer.preprocess_chat.call_args.kwargs["tool_dicts"]
+    assert (tool_dicts is not None) == expect_tools
+
+
 @pytest.mark.skip_global_cleanup
 def test_tokenize_chat_forwards_response_format_to_renderer():
     """Structured formats must affect Mistral tokenization, not just generation."""

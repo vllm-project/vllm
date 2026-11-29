@@ -110,6 +110,7 @@ vLLM supports the `tool_choice='none'` option in the chat completion API. When t
 
 !!! note
     When tools are specified in the request, vLLM includes tool definitions in the prompt by default, regardless of the `tool_choice` setting. To exclude tool definitions when `tool_choice='none'`, use the `--exclude-tools-when-tool-choice-none` option.
+    `/tokenize` accepts the same `tool_choice` and `parallel_tool_calls` fields and renders tools the same way.
 
 ## Constrained Decoding Behavior
 

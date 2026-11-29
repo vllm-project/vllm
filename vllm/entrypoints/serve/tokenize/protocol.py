@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-from typing import Annotated, Any, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, model_validator
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import AnyResponseFormat
 from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
@@ -142,6 +143,16 @@ class TokenizeChatRequest(OpenAIBaseModel):
         default=None,
         description="A list of tools the model may call.",
     )
+    tool_choice: (
+        Literal["none", "auto", "required"] | ChatCompletionNamedToolChoiceParam | None
+    ) = Field(
+        default=None,
+        description="Tool choice to render, as in the chat completions request.",
+    )
+    parallel_tool_calls: bool | None = Field(
+        default=True,
+        description="Whether to render parallel tool calls as allowed.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -186,6 +197,8 @@ class TokenizeChatRequest(OpenAIBaseModel):
                 extra_kwargs,
             ),
             media_io_kwargs=self.media_io_kwargs,
+            tool_choice=self.tool_choice if self.tools else None,
+            parallel_tool_calls=self.parallel_tool_calls is not False,
             response_format=self.response_format,
         )
 
@@ -203,6 +216,8 @@ class TokenizeChatRequest(OpenAIBaseModel):
                 "model",
                 "messages",
                 "tools",
+                "tool_choice",
+                "parallel_tool_calls",
                 "add_generation_prompt",
                 "continue_final_message",
                 "add_special_tokens",
