@@ -573,9 +573,26 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
 
         if not attn_metadata.is_prefill:
             # Pure decode batch — fast path
+            output_buf = None
+            if (
+                not self._use_flydsl
+                and output.dtype == q.dtype
+                and output.device == q.device
+                and output.is_contiguous()
+            ):
+                output_buf = output[:N].view(N, self.num_heads, self.head_size)
             attn_out = self._decode_attention(
-                q, kv_cache, attn_metadata, Pi, centroids, PiT, layer
+                q,
+                kv_cache,
+                attn_metadata,
+                Pi,
+                centroids,
+                PiT,
+                layer,
+                output_buf=output_buf,
             )
+            if output_buf is not None:
+                return output
         elif num_decodes == 0:
             # Pure prefill batch
             k = key[:N].view(N, self.num_kv_heads, self.head_size)
@@ -1106,6 +1123,8 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         centroids: torch.Tensor,
         PiT: torch.Tensor | None = None,
         layer: torch.nn.Module | None = None,
+        *,
+        output_buf: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Acquire shared decode scratch buffers from WorkspaceManager.
         # Layers execute sequentially so one set of buffers is sufficient.
@@ -1114,16 +1133,19 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         D = self.head_size
         S = self.max_num_kv_splits
         Hq = self.num_heads
-        mid_o_buf = output_buf = lse_buf = None
+        mid_o_buf = lse_buf = None
         if is_workspace_manager_initialized():
-            # output_buf in query dtype — matches the in-kernel fp16 cast in stage2.
-            mid_o_buf, output_buf, lse_buf = (
-                current_workspace_manager().get_simultaneous(
-                    ((B, Hq, S, D + 1), torch.float32),
+            workspace = current_workspace_manager()
+            mid_o_spec = ((B, Hq, S, D + 1), torch.float32)
+            lse_spec = ((B, Hq), torch.float32)
+            if output_buf is None:
+                mid_o_buf, output_buf, lse_buf = workspace.get_simultaneous(
+                    mid_o_spec,
                     ((B, Hq, D), query.dtype),
-                    ((B, Hq), torch.float32),
+                    lse_spec,
                 )
-            )
+            else:
+                mid_o_buf, lse_buf = workspace.get_simultaneous(mid_o_spec, lse_spec)
 
         if self._use_flydsl:
             # FlyDSL decode (gfx950, MSE-key, HEAD_SIZE=128, GQA in {6, 8, 16}).

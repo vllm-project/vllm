@@ -673,6 +673,88 @@ class TestHadamardRotation:
 class TestStoreDecodeRoundTrip:
     """End-to-end: store KV into TQ cache, decode, compare vs fp16 ref."""
 
+    @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only graph test")
+    @pytest.mark.parametrize("preset", ["turboquant_k8v4", "turboquant_4bit_nc"])
+    def test_decode_writes_directly_to_output(self, preset, tmp_path):
+        from torch.utils._python_dispatch import TorchDispatchMode
+        from transformers import Qwen2Config
+
+        from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+        from vllm.v1.attention.backends.turboquant_attn import (
+            TurboQuantAttentionImpl,
+            TurboQuantMetadata,
+        )
+
+        torch.manual_seed(123)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        heads, kv_heads, dim = 4, 2, 128
+        Qwen2Config().save_pretrained(tmp_path)
+        config = VllmConfig(
+            model_config=ModelConfig(
+                model=str(tmp_path),
+                skip_tokenizer_init=True,
+                mm_device_do_normalize=False,
+            )
+        )
+        with set_current_vllm_config(config):
+            impl = TurboQuantAttentionImpl(
+                heads, dim, dim**-0.5, num_kv_heads=kv_heads, kv_cache_dtype=preset
+            )
+
+        layer = torch.nn.Module()
+        query = torch.randn(3, heads, dim, device=device, dtype=dtype)
+        keys = torch.randn(16, kv_heads, dim, device=device, dtype=dtype)
+        values = torch.randn_like(keys)
+        slots = torch.arange(16, device=device, dtype=torch.int64)
+        cache = torch.zeros(
+            1,
+            kv_heads,
+            16,
+            impl.tq_config.slot_size_aligned,
+            device=device,
+            dtype=torch.uint8,
+        )
+        impl.do_kv_cache_update(layer, keys, values, cache, slots)
+        metadata = TurboQuantMetadata(
+            seq_lens=torch.tensor([16, 7], device=device, dtype=torch.int32),
+            slot_mapping=slots[:2],
+            block_table=torch.zeros(2, 1, device=device, dtype=torch.int32),
+            query_start_loc=torch.arange(3, device=device, dtype=torch.int32),
+            num_actual_tokens=2,
+            max_query_len=1,
+            max_seq_len=16,
+            num_decodes=2,
+            num_decode_tokens=2,
+        )
+        output = torch.full((3, heads * dim), -19, device=device, dtype=dtype)
+        reference = torch.full((3, heads * dim, 2), -19, device=device, dtype=dtype)[
+            ..., 0
+        ]
+
+        class RejectOutputCopy(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func is torch.ops.aten.copy_.default:
+                    assert args[0].data_ptr() != output.data_ptr(), (
+                        "TurboQuant copied from scratch into the caller's output"
+                    )
+                return func(*args, **(kwargs or {}))
+
+        impl.forward(layer, query, keys, values, cache, metadata, output=reference)
+        with RejectOutputCopy():
+            impl.forward(layer, query, keys, values, cache, metadata, output=output)
+        torch.testing.assert_close(output, reference, atol=0, rtol=0)
+        assert (output[2] == -19).all()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            impl.forward(layer, query, keys, values, cache, metadata, output=output)
+        query.mul_(0.5)
+        metadata.seq_lens.sub_(1)
+        graph.replay()
+        impl.forward(layer, query, keys, values, cache, metadata, output=reference)
+        torch.testing.assert_close(output, reference, atol=0, rtol=0)
+
     @pytest.mark.parametrize(
         "preset",
         ["turboquant_k8v4", "turboquant_4bit_nc"],

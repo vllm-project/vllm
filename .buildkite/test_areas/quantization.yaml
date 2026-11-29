@@ -17,6 +17,7 @@ steps:
   - vllm/transformers_utils/model_arch_config_convertor.py
   - vllm/models/deepseek_v41/quant_config.py
   - vllm/utils/humming.py
+  - vllm/v1/attention/backends/turboquant_attn.py
   - tests/quantization
   - tests/single_rank_group.py
   - requirements/test/quantization_deps_cuda.txt
@@ -47,6 +48,7 @@ steps:
       - tests/single_rank_group.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
+      - vllm/v1/attention/backends/turboquant_attn.py
       - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
       - vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
       - tests/rocm/test_moe_weight_replay.py
