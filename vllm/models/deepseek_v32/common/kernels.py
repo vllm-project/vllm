@@ -1047,11 +1047,13 @@ def fused_q(
         mqa_q = mqa_q_fp8
     else:
         # bf16 path: only the RoPE'd q_pe is produced; ql_nope used directly.
-        q_pe_out = torch.empty_like(q_pe)
+        q_pe_out = torch.empty_like(q_pe, memory_format=torch.contiguous_format)
         mqa_q_fp8 = q_pe_out  # unused placeholder for the fp8 pack pointer
         mqa_q = q_pe_out
 
-    index_q_fp8 = torch.empty_like(index_q, dtype=_FP8_DTYPE)
+    index_q_fp8 = torch.empty_like(
+        index_q, dtype=_FP8_DTYPE, memory_format=torch.contiguous_format
+    )
     index_weights_out = torch.empty_like(index_weights, dtype=torch.float32)
     if cutedsl_kernel is not None:
         cutedsl_kernel(
