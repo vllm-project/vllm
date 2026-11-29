@@ -595,15 +595,16 @@ class Inkling2DSparkModel(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Advance the recurrent head and return `(state, greedy_argmax)`.
 
-        For small batches (`rows <= 8`, non-batch-invariant), fuses the folded
-        head projection, softcap, and TP-local argmax into a single HBM pass;
-        for larger batches, uses Tensor-Core `addmm` followed by local argmax.
+        For single-row decode (`rows == 1`, non-batch-invariant), fuses the
+        folded head projection, softcap, and TP-local argmax into a single HBM
+        pass; for batched decode (`rows > 1`), uses Tensor-Core `addmm`
+        followed by local argmax so `fold_weight` is shared across rows.
         """
         head = self.model.markov_head
         assert head.fold_weight is not None and head.fold_bias is not None
         rows = state.shape[0]
         if (
-            0 < rows <= 8
+            rows == 1
             and not envs.VLLM_BATCH_INVARIANT
             and base_logits.is_cuda
             and head.fold_weight.shape[1] % 64 == 0

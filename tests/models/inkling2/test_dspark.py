@@ -24,6 +24,7 @@ if not (
     )
 
 from vllm.models.inkling2 import (  # noqa: E402
+    Inkling2DSparkModel,
     Inkling2MarkovHead,
     add_softcap,
     block_decode_attention,
@@ -330,5 +331,59 @@ def test_fused_markov_local_argmax_tp_parity_and_cudagraph(tp_size, rows):
     with torch.cuda.graph(graph):
         graph_out = run_sharded()
     graph.replay()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert torch.equal(graph_out, ref_idx)
+
+
+@pytest.mark.parametrize("rows", [0, 1, 4])
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_markov_step_argmax_branches(
+    dist_init, default_vllm_config, monkeypatch, rows, batch_invariant
+):
+    """`Inkling2DSparkModel.markov_step_argmax` (shared speculator contract across
+    CUDA and ROCm) matches `markov_step` + `greedy_argmax(markov_logits)` across
+    empty, single-row fused, batched, and batch-invariant branches."""
+    from vllm import envs
+    from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    g = torch.Generator().manual_seed(890 + rows * 3 + int(batch_invariant))
+    width, rank, vocab, cap = 128, 64, 512, 30.0
+    cfg = SimpleNamespace(
+        hidden_size=width,
+        markov_rank=rank,
+        padded_vocab_size=vocab,
+        vocab_size=vocab - 19,
+        rms_norm_eps=1e-6,
+        final_logit_softcapping=cap,
+    )
+    with torch.device(DEVICE):
+        head = Inkling2MarkovHead(cfg).bfloat16()
+    head.hidden_out.weight.data = (
+        torch.randn(width, rank, generator=g).mul(0.03).bfloat16().to(DEVICE)
+    )
+    head.hidden_out.bias.data = (
+        torch.randn(width, generator=g).mul(0.03).bfloat16().to(DEVICE)
+    )
+    head.fold(torch.randn(vocab, width, generator=g).mul(0.03).bfloat16().to(DEVICE))
+
+    holder = SimpleNamespace(config=cfg, model=SimpleNamespace(markov_head=head))
+    holder.markov_step = Inkling2DSparkModel.markov_step.__get__(holder)
+    holder.markov_logits = Inkling2DSparkModel.markov_logits.__get__(holder)
+    holder.markov_argmax = Inkling2DSparkModel.markov_argmax.__get__(holder)
+    step_argmax = Inkling2DSparkModel.markov_step_argmax.__get__(holder)
+
+    state0 = torch.randn(rows, rank, generator=g).mul(0.2).bfloat16().to(DEVICE)
+    prev = torch.randint(0, cfg.vocab_size, (rows,), generator=g).to(DEVICE)
+    ctx = torch.randn(rows, 3 * rank, generator=g).mul(0.5).to(DEVICE)
+    base = torch.randn(rows, vocab, generator=g).mul(3.0).bfloat16().to(DEVICE)
+    if rows:
+        base[:, cfg.vocab_size :] = 999.0
+
+    ref_state, ref_bias = holder.markov_step(state0.clone(), prev, ctx)
+    ref_tok = greedy_argmax(holder.markov_logits(base, ref_bias))
+    out_state, out_tok = step_argmax(state0.clone(), prev, ctx, base)
+
+    assert out_tok.dtype == torch.int64
+    assert torch.equal(out_state, ref_state)
+    assert torch.equal(out_tok, ref_tok)
