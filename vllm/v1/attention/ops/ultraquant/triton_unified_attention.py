@@ -13,6 +13,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops.triton_attention_helpers import softmax_step
 from vllm.v1.attention.ops.triton_unified_attention import (
     reduce_segments,
 )
@@ -410,14 +411,8 @@ def kernel_ultraquant_unified_attention_2d(
             S,
             float("-inf"),
         )
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-        P = tl.exp(S - m_j[:, None])
-        l_j = tl.sum(P, axis=1)
-        alpha = tl.exp(M - m_j)
+        M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
-        L = L * alpha + l_j
-        M = m_j
         acc += _ultraquant_pv(
             P,
             KV_cache_ptr,
@@ -488,14 +483,8 @@ def kernel_ultraquant_unified_attention_2d(
             S,
             float("-inf"),
         )
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-        P = tl.exp(S - m_j[:, None])
-        l_j = tl.sum(P, axis=1)
-        alpha = tl.exp(M - m_j)
+        M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
-        L = L * alpha + l_j
-        M = m_j
         acc += _ultraquant_pv(
             P,
             KV_cache_ptr,
@@ -709,14 +698,8 @@ def kernel_ultraquant_unified_attention_3d(
             S,
             float("-inf"),
         )
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-        P = tl.exp(S - m_j[:, None])
-        l_j = tl.sum(P, axis=1)
-        alpha = tl.exp(M - m_j)
+        M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
-        L = L * alpha + l_j
-        M = m_j
         acc += _ultraquant_pv(
             P,
             KV_cache_ptr,
@@ -787,14 +770,8 @@ def kernel_ultraquant_unified_attention_3d(
             S,
             float("-inf"),
         )
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-        P = tl.exp(S - m_j[:, None])
-        l_j = tl.sum(P, axis=1)
-        alpha = tl.exp(M - m_j)
+        M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
-        L = L * alpha + l_j
-        M = m_j
         acc += _ultraquant_pv(
             P,
             KV_cache_ptr,
