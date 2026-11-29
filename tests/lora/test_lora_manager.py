@@ -351,6 +351,70 @@ def test_dedup_shared_module_across_paths(
     assert "moe.runner.gate" not in manager.modules
 
 
+def test_dedup_shared_module_with_divergent_alias_name(
+    default_vllm_config, dist_init, dummy_model, monkeypatch
+):
+    """The alias attribute name generally differs from the adapter-visible
+    name. NemotronH latent MoE holds the projection on the block as
+    `fc1_latent_proj` while its MoE runner references the SAME module as
+    `routed_input_transform`. When target_modules names the canonical
+    attribute, the alias suffix does not match the target filter, so the
+    dedup/rewire step must run BEFORE that filter — otherwise the runner
+    keeps calling the original unwrapped module and the latent-projection
+    LoRA is silently never applied (vllm-project/vllm#70628).
+    """
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    # Mirrors NemotronHMoE: block exposes `fc1_latent_proj`; the inner MoE
+    # runner references the same module as `routed_input_transform`.
+    class _Runner(nn.Module):
+        def __init__(self, proj):
+            super().__init__()
+            # alias path: "moe.experts.routed_input_transform"
+            self.routed_input_transform = proj
+
+    class _LatentMoE(nn.Module):
+        def __init__(self, proj: nn.Module):
+            super().__init__()
+            self.fc1_latent_proj = proj  # canonical: "moe.fc1_latent_proj"
+            self.experts = _Runner(proj)
+
+    monkeypatch.setattr("vllm.lora.model_manager.MoERunner", _Runner)
+    proj = ReplicatedLinear(10, 4, bias=False)
+    model = dummy_model
+    model.add_module("moe", _LatentMoE(proj))
+
+    assert model.moe.fc1_latent_proj is model.moe.experts.routed_input_transform
+
+    manager = LoRAModelManager(
+        model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=8,
+            max_cpu_loras=8,
+            max_loras=8,
+            lora_dtype=DEFAULT_DTYPE,
+            target_modules=["fc1_latent_proj"],
+        ),
+        torch.device(DEVICES[0]),
+        default_vllm_config,
+    )
+
+    canonical = manager.model.get_submodule("moe.fc1_latent_proj")
+    alias = manager.model.get_submodule("moe.experts.routed_input_transform")
+
+    # The runner alias must be rewired to the same wrapper; otherwise the
+    # forward through `routed_input_transform` bypasses LoRA entirely.
+    assert isinstance(canonical, ReplicatedLinearWithLoRA)
+    assert alias is canonical
+
+    # Only the canonical path is tracked as a LoRA target.
+    assert "moe.fc1_latent_proj" in manager.modules
+    assert "moe.experts.routed_input_transform" not in manager.modules
+
+
 def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):
     """The dedup logic must NOT collapse `lm_head` even when it is reachable
     from another attribute path (tied-embedding models do
