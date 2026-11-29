@@ -1341,11 +1341,9 @@ def draft_philox_candidate_sample(
     """Walk a candidate-head draft block in step order, watermarking each step.
 
     `scores` `[R, S, K, K]` holds each step's candidate scores given the previous
-    step's pick, `candidate_ids` `[R, S, K]` the candidates. Picks the same tokens
-    as `DraftWatermarker.sample` on dense rows that are -inf outside the picked
-    score row. Writes `draft_tokens` (flattened as (request, step)) and the picked
-    score rows to `realized_scores`, and advances `contexts`. Padding rows
-    (index -1) are left untouched.
+    step's pick, `candidate_ids` `[R, S, K]` the candidates. Writes `draft_tokens`
+    (flattened as (request, step)) and the picked score rows to `realized_scores`,
+    and advances `contexts`. Padding rows (index -1) are left untouched.
     """
     num_reqs, num_steps, top_k = candidate_ids.shape
     assert scores.shape == (num_reqs, num_steps, top_k, top_k)

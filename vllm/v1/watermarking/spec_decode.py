@@ -13,7 +13,10 @@ from vllm.v1.watermarking.watermarker import (
     SupportsSpeculativeDecoding,
     Watermarker,
 )
-from vllm.v1.worker.gpu.sample.watermark import draft_watermarking_mask
+from vllm.v1.worker.gpu.sample.watermark import (
+    draft_philox_candidate_sample,
+    draft_watermarking_mask,
+)
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
 
@@ -239,30 +242,28 @@ class DraftWatermarker:
         realized_scores: torch.Tensor,
         use_fp64: bool = False,
     ) -> None:
-        """Sample a candidate-head draft block, writing `draft_tokens` and the
-        picked score rows to `realized_scores`."""
-        # sample_pos is the predicted token's position P. Sampling keys a draw
-        # by the position before the sampled token, P-1.
-        random_sampler = RandomSampler(
+        state = self.state
+        draft_philox_candidate_sample(
+            scores,
+            candidate_ids,
+            state.contexts,
+            _philox_key(self.watermarker),
             expanded_idx_mapping=idx_mapping,
             temperatures=temperature,
             seeds=seed,
             positions=sample_pos - 1,
+            enabled=state.enabled,
+            draft_tokens=draft_tokens,
+            realized_scores=realized_scores,
             use_fp64=use_fp64,
-            is_drafting=True,
+            prior_contexts=state.prior_contexts,
+            all_token_ids=state.all_token_ids,
+            prompt_lens=state.prompt_lens,
+            total_lens=state.total_lens,
+            deduplicate=state.deduplicate_contexts != "none",
+            max_history=state.deduplicate_contexts_max_history,
+            include_prompt=state.deduplicate_contexts == "all",
         )
-        if not self.watermarker._try_sample_candidates(
-            scores,
-            candidate_ids,
-            random_sampler,
-            self.state,
-            draft_tokens,
-            realized_scores,
-        ):
-            raise NotImplementedError(
-                f"{type(self.watermarker).__name__} cannot watermark "
-                "candidate-head drafts on this device."
-            )
 
 
 def create_speculative_target_watermarker(watermarker: Watermarker) -> Watermarker:
