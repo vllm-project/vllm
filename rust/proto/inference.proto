@@ -68,6 +68,11 @@ message GenerateRequest {
   // Media loading options keyed by modality, as in the HTTP `media_io_kwargs`
   // request field. Only `video.fps` (frames sampled per second) is supported.
   google.protobuf.Struct media_io_kwargs = 19;
+
+  // Minimum new tokens per streamed output after the first. Omitted uses the
+  // server's stream interval. A positive value can raise that minimum, and
+  // the final output flushes any remaining tokens.
+  optional uint32 stream_interval = 20;
 }
 
 // Inputs to the engine's reasoning gate, which keeps a structured-output
