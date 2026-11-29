@@ -45,24 +45,42 @@ def make_async(
 
 def make_async_with_semaphore(
     func: Callable[P, T],
-    executor: ThreadPoolExecutor,
+    executor: Executor,
+    *,
+    max_concurrency: int | None = None,
 ) -> Callable[P, Awaitable[T]]:
-    """Take a blocking function, and run it on in an executor thread.
+    """Offload blocking work while bounding submitted, unfinished calls.
 
-    This function prevents the blocking function from blocking the
-    asyncio event loop.
-    The code in this function needs to be thread safe.
-
-    The function is wrapped in a semaphore to limit the number of
-    concurrent executions making it easier to cancel tasks before they start.
+    Cancelling a waiter does not release its slot until its worker finishes.
+    Waiting calls can be cancelled before they are submitted to the executor.
+    The function must be thread safe. By default, use the thread pool's size;
+    other executor implementations require an explicit `max_concurrency`.
     """
-    semaphore = asyncio.Semaphore(executor._max_workers)
+    if max_concurrency is None:
+        if not isinstance(executor, ThreadPoolExecutor):
+            raise ValueError("max_concurrency is required for this executor")
+        max_concurrency = executor._max_workers
+    if max_concurrency < 1:
+        raise ValueError("max_concurrency must be positive")
+    semaphore = asyncio.Semaphore(max_concurrency)
+
+    def release(future: Future[T]) -> None:
+        semaphore.release()
+        # Observe errors even if the caller disconnected before completion.
+        if not future.cancelled():
+            future.exception()
 
     async def _async_wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-        loop = asyncio.get_event_loop()
-        p_func = partial(func, *args, **kwargs)
-        async with semaphore:
-            return await loop.run_in_executor(executor, p_func)
+        await semaphore.acquire()
+        try:
+            loop = asyncio.get_running_loop()
+            future = loop.run_in_executor(executor, partial(func, *args, **kwargs))
+        except BaseException:
+            semaphore.release()
+            raise
+        future.add_done_callback(release)
+        # Cancelling an asyncio executor future does not stop its thread.
+        return await asyncio.shield(future)
 
     return _async_wrapper
 

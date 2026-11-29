@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
@@ -342,7 +342,7 @@ class TestGPTOSSChat:
                     }
                 ],
             },
-            {"role": "tool", "content": "The weather in Paris, TX is sunny, 22°C"},
+            {"role": "tool", "content": "The weather in Paris, TX is sunny, 22Â°C"},
         ]
 
         response_string = await gptoss_client.chat.completions.create(
@@ -409,7 +409,7 @@ class TestGPTOSSChat:
                 "role": "tool",
                 "content": [
                     {"type": "text", "text": "Weather data: "},
-                    {"type": "text", "text": "Austin, TX - Partly cloudy, 25°C"},
+                    {"type": "text", "text": "Austin, TX - Partly cloudy, 25Â°C"},
                     {"type": "text", "text": " with 60% humidity"},
                 ],
             },
@@ -972,6 +972,7 @@ async def test_chat_per_request_metrics_suppressed_for_n_greater_than_one():
 
 
 @pytest.mark.asyncio
+<<<<<<< HEAD
 async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     prompts: list[list[int] | None] = []
 
@@ -1032,6 +1033,8 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
 
 
 @pytest.mark.asyncio
+=======
+>>>>>>> 78bfe70101 ([Bugfix][Frontend] Offload non-streaming chat parsing)
 async def test_chat_streaming_metrics_ride_on_usage_chunk():
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=True)
     chunks = await _collect_metrics_stream_chunks(
@@ -1691,7 +1694,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
     assert mock_engine.generate.call_args.args[1].max_tokens == 10
 
     # Model author's generation_config.json sets max_tokens (auto, no override)
-    # — should act as fallback only, not ceiling
+    # â€” should act as fallback only, not ceiling
     mock_model_config = MockModelConfig()
     mock_model_config.diff_sampling_param = {"max_tokens": 10}
 
@@ -1734,7 +1737,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
     assert mock_engine.generate.call_args.args[1].max_tokens == 5
 
     # User explicitly sets max_tokens via --override-generation-config
-    # — should act as a ceiling
+    # â€” should act as a ceiling
     mock_model_config = MockModelConfig()
     mock_model_config.diff_sampling_param = {"max_tokens": 10}
     mock_model_config.override_generation_config = {"max_new_tokens": 10}
@@ -1747,7 +1750,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
 
     serving_chat = _build_serving_chat(mock_engine)
 
-    # Test Case 3.1: No max_tokens — uses override as default
+    # Test Case 3.1: No max_tokens â€” uses override as default
     req = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "what is 1+1?"}],
@@ -1758,7 +1761,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
 
     assert mock_engine.generate.call_args.args[1].max_tokens == 10
 
-    # Test Case 3.2: Request max_tokens higher — capped by user ceiling from override
+    # Test Case 3.2: Request max_tokens higher â€” capped by user ceiling from override
     req.max_tokens = 15
 
     with suppress(Exception):
@@ -1766,7 +1769,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
 
     assert mock_engine.generate.call_args.args[1].max_tokens == 10
 
-    # Test Case 3.3: Request max_tokens lower — respected
+    # Test Case 3.3: Request max_tokens lower â€” respected
     req.max_tokens = 5
 
     with suppress(Exception):
