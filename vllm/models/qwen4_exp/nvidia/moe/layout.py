@@ -93,8 +93,9 @@ class SymmLayout:
     Slabs indexed `[src_rank][token]` are written by the source rank:
     `x`/`sf` hold the NVFP4 token, `ids`/`w` its routing. `comb` is
     indexed `[expert_rank][token]` and receives the expert rank's partial
-    sum of this rank's token. Counters are monotonic and compared to
-    `(epoch + 1) * num_ctas`.
+    sum of this rank's token. The counters `disp_cnt` and `comb_cnt` take
+    one signal per source and call: they are monotonic and compared to
+    `epoch + 1`.
 
     Every source writes `ids`, `recv_m` and `rhist` to all ranks, also to
     those it does not wait for in the Lamport combine: these have two sets

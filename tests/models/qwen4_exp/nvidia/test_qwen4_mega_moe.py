@@ -194,7 +194,8 @@ def test_explicit_backend_refuses_a_swiglu_clamp():
     ],
 )
 def test_unsupported_reasons_name_the_violated_constraint(overrides, reason):
-    """The kernel is specialized for Qwen3.8-Flash-Next NVFP4 on EP4."""
+    """The kernel is specialized for Qwen3.8-Flash-Next NVFP4 on 2, 4 or 8 EP
+    ranks."""
     reasons = qwen4_mega_moe_unsupported_reasons(_moe_config(**overrides))
     assert reasons == (() if reason is None else (reason,))
 

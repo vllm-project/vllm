@@ -3,9 +3,10 @@
 """FC1 + FC2 of a rank's received tokens in one launch on the tensor cores.
 
 For small received batches: one persistent CTA per SM streams the weights of
-the experts DispatchSort's tile tables name through a smem ring of 128 rows x
-640 K stages; swapped-operand block-scaled UMMAs take the 128 weight rows as
-M and up to `nb` tokens of one expert as N (rounded up to 8). Every stage
+the experts DispatchSort's tile tables name (or of the tables it builds from
+the received routing) through a smem ring of 128 rows x 640 K stages;
+swapped-operand block-scaled UMMAs take the 128 weight rows as M and up to
+`nb` tokens of one expert as N (rounded up to 8). Every stage
 carries its job's B operand: an FC1 stage the K slice of the job's received
 NVFP4 rows (copied from the receive slabs through `perm`), an FC2 stage the
 FC1 intermediates of the job's tokens. Each tile of the tables is split into
@@ -20,7 +21,7 @@ flags of its virtual expert. FC2 reduces the router-weighted bf16 rows into
 
 Warps: 0-3 epilogues (TMEM lane quarters), 4 issues the UMMAs, 5 and 6 stage
 the B operands of alternate stages, 7 claims the jobs and issues the weight
-copies. Derived from the EP1 `Ep1WideTc` kernel.
+copies.
 """
 
 import cuda.bindings.driver as cuda

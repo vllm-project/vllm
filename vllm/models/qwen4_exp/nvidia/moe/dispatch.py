@@ -78,9 +78,10 @@ class DispatchSort:
         # list, so FC1's tile pairs (2i, 2i + 1) span two experts only at
         # odd-expert seams.
         self.pair_order = pair_order
-        # With PDL: launch FC1 right after this kernel's own grid dependency
-        # wait instead of after the exchange, so FC1's weight prefetch
-        # overlaps the exchange too.
+        # With PDL: launch the next kernel right after this kernel's own grid
+        # dependency wait instead of after the exchange, so FC1's weight
+        # prefetch overlaps the exchange too (TcGemm with its own tables waits
+        # for the exchange itself).
         self.early_trigger = early_trigger
         # Rows with a single local expert: DispatchSort counts each row's local
         # pairs in rlocal, FC2 copies such rows straight to the home rank,

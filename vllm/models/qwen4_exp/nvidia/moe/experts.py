@@ -113,7 +113,7 @@ class Qwen4MegaMoEExperts(mk.FusedMoEExpertsModular):
         The oracle has already put the weights in the FlashInfer CuTeDSL
         layout, which the megakernel reads in place. As for
         `FLASHINFER_CUTEDSL`, the input scales are folded into the alphas.
-        The first layer of a workspace also compiles every tactic.
+        The first layer of a workspace also compiles every kernel variant.
         """
         validate_qwen4_mega_moe_layer(layer)  # type: ignore[arg-type]
         layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
