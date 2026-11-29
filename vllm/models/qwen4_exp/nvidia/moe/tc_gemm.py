@@ -37,7 +37,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from vllm.utils.math_utils import round_up
 
 from . import ptx, umma
-from .comm import pick
+from .comm import pick, warp_incl_scan
 from .layout import (
     DISPATCH_SENTINEL,
     HIDDEN,
@@ -603,11 +603,7 @@ class TcGemm:
                 c = Int32(0)
             cnts.append(c)
             own = own + (c + nb - 1) // nb
-        x = own
-        for d in cutlass.range_constexpr(5):
-            y = cute.arch.shuffle_sync_up(x, 1 << d)
-            if lane >= (1 << d):
-                x = x + y
+        x = warp_incl_scan(lane, own)
         if lane == 31:
             wsum[warp] = x
         cute.arch.barrier()
@@ -704,11 +700,7 @@ class TcGemm:
                 c = c + cute.arch.popc(mask[tidx * mw + w])
         nv = (c + nb - 1) // nb
         own = (c << 16) | nv
-        x = own
-        for d in cutlass.range_constexpr(5):
-            y = cute.arch.shuffle_sync_up(x, 1 << d)
-            if lane >= (1 << d):
-                x = x + y
+        x = warp_incl_scan(lane, own)
         if lane == 31:
             wsum[warp] = x
         cute.arch.barrier()
@@ -766,7 +758,7 @@ class TcGemm:
             ef = self.evict_first
             fb = full.toint()
             umma.tma_3d(dst, tmap, Int32(0), row0, Int32(z), fb, ef)
-            umma.bulk_g2s(dst + A_BYTES, sfsrc, SFA_BYTES, fb, ef)
+            ptx.bulk_g2s(dst + A_BYTES, sfsrc, SFA_BYTES, fb, ef)
         cute.arch.sync_warp()
 
     @cute.jit

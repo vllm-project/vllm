@@ -522,16 +522,27 @@ def bulk_wait(n: int, *, loc=None, ip=None):
     _asm(None, [], f"cp.async.bulk.wait_group {n};", "~{memory}", loc, ip)
 
 
+# createpolicy encoding of an L2 evict-first access (CUTLASS CacheHintSm90).
+L2_EVICT_FIRST = 0x12F0000000000000
+
+
 @dsl_user_op
-def bulk_g2s(dst_smem, src, nbytes, mbar, *, loc=None, ip=None):
+def bulk_g2s(
+    dst_smem, src, nbytes, mbar, evict_first: bool = False, *, loc=None, ip=None
+):
     """Bulk copy global -> own smem, completing `nbytes` tx on `mbar`."""
+    args = [_i32(dst_smem, loc, ip), _i64(src, loc, ip), _i32(nbytes, loc, ip)]
+    args.append(_i32(mbar, loc, ip))
+    hint, cons = "", "r,l,r,r"
+    if evict_first:
+        args.append(_i64(Int64(L2_EVICT_FIRST), loc, ip))
+        hint, cons = ".L2::cache_hint", cons + ",l"
     _asm(
         None,
-        [_i32(dst_smem, loc, ip), _i64(src, loc, ip), _i32(nbytes, loc, ip)]
-        + [_i32(mbar, loc, ip)],
-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
-        "[$0], [$1], $2, [$3];",
-        "r,l,r,r,~{memory}",
+        args,
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"
+        f"{hint} [$0], [$1], $2, [$3]{', $4' if evict_first else ''};",
+        cons + ",~{memory}",
         loc,
         ip,
     )

@@ -47,8 +47,7 @@
 # Vendored from FlashInfer 0.7.2.post1:
 # flashinfer/fused_moe/cute_dsl/blackwell/utils.py (blk_reduce_bf16),
 # flashinfer/fused_moe/cute_dsl/common/kernel_utils.py (pointer helpers, fmin,
-# griddepcontrol_*, is_power_of_2). Only the symbols used by
-# fc1_kernel/fc2_kernel/api.
+# is_power_of_2). Only the symbols used by fc1_kernel/fc2_kernel/api.
 
 """CuTeDSL kernel utilities for the vendored Blackwell (SM100) MoE GEMM kernels."""
 
@@ -178,36 +177,6 @@ def fmin(
         # CUDA 13: nvvm.fmin(a, b, ...)
         result = nvvm.fmin(a_val, b_val, nan=nan, loc=loc, ip=ip)
     return cutlass.Float32(result)
-
-
-@dsl_user_op
-def griddepcontrol_wait(*, loc=None, ip=None) -> None:
-    """Wait for previous kernel's grid to finish."""
-    llvm.inline_asm(
-        res=None,
-        operands_=[],
-        asm_string="griddepcontrol.wait;",
-        constraints="",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def griddepcontrol_launch_dependents(*, loc=None, ip=None) -> None:
-    """Hint dependent kernel to launch earlier."""
-    llvm.inline_asm(
-        res=None,
-        operands_=[],
-        asm_string="griddepcontrol.launch_dependents;",
-        constraints="",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
 
 
 # ============================================================================

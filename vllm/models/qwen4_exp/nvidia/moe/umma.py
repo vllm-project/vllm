@@ -56,42 +56,19 @@ def ld_acc(taddr, n: int, *, loc=None, ip=None):
     return ptx._unpack(res, n, loc, ip)
 
 
-# createpolicy encoding of an L2 evict-first access (CUTLASS CacheHintSm90).
-L2_EVICT_FIRST = 0x12F0000000000000
-
-
 @dsl_user_op
 def tma_3d(dst, tmap, x, y, z, mbar, evict_first: bool, *, loc=None, ip=None):
     args = [ptx._i32(dst, loc, ip), ptx._i64(tmap, loc, ip)]
     args += [ptx._i32(v, loc, ip) for v in (x, y, z, mbar)]
     hint, cons = "", "r,l,r,r,r,r"
     if evict_first:
-        args.append(ptx._i64(Int64(L2_EVICT_FIRST), loc, ip))
+        args.append(ptx._i64(Int64(ptx.L2_EVICT_FIRST), loc, ip))
         hint, cons = ".L2::cache_hint", cons + ",l"
     ptx._asm(
         None,
         args,
         "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes"
         f"{hint} [$0], [$1, {{$2, $3, $4}}], [$5]{', $6' if evict_first else ''};",
-        cons + ",~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def bulk_g2s(dst, src, nbytes, mbar, evict_first: bool, *, loc=None, ip=None):
-    args = [ptx._i32(dst, loc, ip), ptx._i64(src, loc, ip)]
-    args += [ptx._i32(nbytes, loc, ip), ptx._i32(mbar, loc, ip)]
-    hint, cons = "", "r,l,r,r"
-    if evict_first:
-        args.append(ptx._i64(Int64(L2_EVICT_FIRST), loc, ip))
-        hint, cons = ".L2::cache_hint", cons + ",l"
-    ptx._asm(
-        None,
-        args,
-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"
-        f"{hint} [$0], [$1], $2, [$3]{', $4' if evict_first else ''};",
         cons + ",~{memory}",
         loc,
         ip,

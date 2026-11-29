@@ -47,12 +47,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from .. import ptx, umma
 from .custom_pipeline import PipelineCpAsyncUmma
-from .utils import (
-    fmin,
-    griddepcontrol_launch_dependents,
-    griddepcontrol_wait,
-    prefetch_b_tile,
-)
+from .utils import fmin, prefetch_b_tile
 
 """
 Persistent FC1 GEMM for SM100 with A-row gather and SwiGLU fusion:
@@ -114,7 +109,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # source's whole-dispatch counter reached epoch + 1). 0 = off.
         self.stream_group = stream_group
         self.stream_sources = stream_sources
-        # qwen4_mega_moe: object with ``num_ctas``, ``ring``, ``fit(smem,
+        # qwen4_mega_moe: object with ``num_ctas``, ``RING``, ``fit(smem,
         # warps)`` (a copy sized to the B stages, with ``warps``) and ``run(peers,
         # rank, lws, cta, smem, mbars)``. Its first ``num_ctas`` CTAs run it
         # (staging in the B stages) before their roles; tiles are then claimed
@@ -553,7 +548,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 cute.cosize(self.b_smem_layout_staged.outer) * self.b_dtype.width // 8
             )
             self.pusher = self.pusher.fit(b_bytes, self.threads_per_cta // 32)
-            num_push_mbar = self.pusher.warps * self.pusher.ring
+            num_push_mbar = self.pusher.warps * self.pusher.RING
 
         @cute.struct
         class SharedStorage:
@@ -1170,7 +1165,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         else:
             self.cta_sync_barrier.arrive_and_wait()
 
-        griddepcontrol_wait()
+        cute.arch.griddepcontrol_wait()
 
         if cutlass.const_expr(self.pusher is not None):
             # persistent CTA index (the scheduler's linear start) is bidz
@@ -1740,7 +1735,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
                     tma_bar = b_pipeline.producer_get_barrier(b_producer_state)
                     b_policy = (
-                        cutlass.Int64(umma.L2_EVICT_FIRST)
+                        cutlass.Int64(ptx.L2_EVICT_FIRST)
                         if cutlass.const_expr(self.evict_first_b)
                         else None
                     )
@@ -2450,7 +2445,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             #
             c_pipeline.producer_tail()
 
-        griddepcontrol_launch_dependents()
+        cute.arch.griddepcontrol_launch_dependents()
 
     def epilog_tmem_copy_and_partition(
         self,

@@ -20,7 +20,14 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
 from . import ptx
-from .comm import NO_EXPERT, local_of, signal_peers_once, src_of, wait_flags
+from .comm import (
+    NO_EXPERT,
+    local_of,
+    signal_peers_once,
+    src_of,
+    wait_flags,
+    warp_incl_scan,
+)
 from .layout import (
     DISPATCH_SENTINEL,
     LAMPORT_DISPATCH_ROWS,
@@ -49,13 +56,14 @@ SLOT_VECS = SLOT_BYTES // 16
 class DispatchSort:
     """One launch: quantize + push tokens, signal, wait, sort local pairs."""
 
+    WARPS = 8  # pushing warps per CTA
+    STAGES = 4  # rows a warp has in flight to their destinations
+
     def __init__(
         self,
         cap: int,
         geo: EpGeometry,
         num_ctas: int,
-        warps: int = 8,
-        slots: int = 4,
         pdl: bool = False,
         direct_write_home_rank: bool = False,
         stream_group: int = 0,
@@ -68,8 +76,6 @@ class DispatchSort:
         self.cap = cap
         self.geo = geo
         self.num_ctas = num_ctas
-        self.warps = warps
-        self.slots = slots
         self.pdl = pdl
         # > 0: the Lamport dispatch of this many token slots per source
         # (TcGemm's own-table rows), see `_lamport`.
@@ -119,7 +125,7 @@ class DispatchSort:
         self.epl = geo.sort_experts // 32
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)
-        self.threads = (warps + int(sort)) * 32
+        self.threads = (self.WARPS + int(sort)) * 32
         assert self.threads >= geo.sort_experts
 
     @cute.jit
@@ -182,7 +188,7 @@ class DispatchSort:
 
         alloc = cutlass.utils.SmemAllocator()
         slots_ptr = alloc.allocate_array(
-            cutlass.Uint8, self.warps * self.slots * SLOT_BYTES, byte_alignment=128
+            cutlass.Uint8, self.WARPS * self.STAGES * SLOT_BYTES, byte_alignment=128
         )
         sort_ptr = alloc.allocate_array(
             Int32, 8 * self.geo.sort_experts + 64, byte_alignment=16
@@ -235,9 +241,9 @@ class DispatchSort:
         inv_gs = ptx.rcp(gs)
         pb = [ptx.ld_b64(peers + d * 8) for d in range(self.geo.num_ranks)]
         slot = Int32(0)
-        t = bidx * self.warps + warp
+        t = bidx * self.WARPS + warp
         if cutlass.const_expr(self.sort):
-            if warp == self.warps:
+            if warp == self.WARPS:
                 self._send_counts(ids, m, lws, pb, rank, s_send, rh_o)
                 t = m
         while t < m:
@@ -261,9 +267,9 @@ class DispatchSort:
                     mask = mask | (1 << d)
 
             if lane == 0:
-                ptx.bulk_wait_read(self.slots - 1)
+                ptx.bulk_wait_read(self.STAGES - 1)
             cute.arch.sync_warp()
-            s_row = s_slots + (warp * self.slots + slot) * SLOT_BYTES
+            s_row = s_slots + (warp * self.STAGES + slot) * SLOT_BYTES
             _quantize(raw, gs, inv_gs, s_row, lane, False)
             pgs = [Int32(255)] * (self.geo.num_ranks - 1)
             if cutlass.const_expr(self.stream_group > 0):
@@ -300,8 +306,8 @@ class DispatchSort:
                         if ((mask >> d) & 1) != 0:
                             _push_token(pb[d], sl, tok, s_row)
                 ptx.bulk_commit()
-            slot = (slot + 1) % self.slots
-            t += self.num_ctas * self.warps
+            slot = (slot + 1) % self.STAGES
+            t += self.num_ctas * self.WARPS
 
         if lane == 0:
             ptx.bulk_wait(0)
@@ -380,8 +386,8 @@ class DispatchSort:
                     odd = nt[k] % 2
                     tot_o = tot_o + nt[k] * odd
                     tot_e = tot_e + nt[k] * (1 - odd)
-                incl_e = _warp_incl_scan(lane, tot_e)
-                incl_o = _warp_incl_scan(lane, tot_o)
+                incl_e = warp_incl_scan(lane, tot_e)
+                incl_o = warp_incl_scan(lane, tot_o)
                 run_e = incl_e - tot_e
                 run_o = cute.arch.shuffle_sync(incl_e, 31) + incl_o - tot_o
                 for k in cutlass.range_constexpr(self.epl):
@@ -399,7 +405,7 @@ class DispatchSort:
                 s = nt[0]
                 for k in cutlass.range_constexpr(1, self.epl):
                     s = s + nt[k]
-                incl = _warp_incl_scan(lane, s)
+                incl = warp_incl_scan(lane, s)
                 run = incl - s
                 for k in cutlass.range_constexpr(self.epl):
                     e = lane * self.epl + k
@@ -515,7 +521,7 @@ class DispatchSort:
         lane = tidx % 32
         alloc = cutlass.utils.SmemAllocator()
         s_rows = alloc.allocate_array(
-            cutlass.Uint8, self.warps * SLOT_BYTES, byte_alignment=128
+            cutlass.Uint8, self.WARPS * SLOT_BYTES, byte_alignment=128
         )
         s_row = s_rows.toint() + warp * SLOT_BYTES
 
@@ -527,7 +533,7 @@ class DispatchSort:
         gs = ptx.as_f32(ptx.ld_b32(gs_ptr))
         inv_gs = ptx.rcp(gs)
         pb = [ptx.ld_b64(peers + d * 8) for d in range(nr)]
-        t = bidx * self.warps + warp
+        t = bidx * self.WARPS + warp
         while t < L:
             on = Int32(t < m)
             my_id = Int32(NO_EXPERT)
@@ -575,7 +581,7 @@ class DispatchSort:
                                 pb[d] + sl.lw + lset + (row * SLOTS + lane) * 4, wv
                             )
                 cute.arch.sync_warp()
-            t += self.num_ctas * self.warps
+            t += self.num_ctas * self.WARPS
 
         if bidx == 0:
             for d in cutlass.range_constexpr(nr):
@@ -742,7 +748,7 @@ class DispatchSort:
             tot = u[0]
             for k in cutlass.range_constexpr(1, spl):
                 tot = tot + u[k]
-            incl = _warp_incl_scan(lane, tot)
+            incl = warp_incl_scan(lane, tot)
             run = incl - tot
             for k in cutlass.range_constexpr(spl):
                 sg = lane * spl + k
@@ -793,6 +799,7 @@ class DispatchPush:
 
     LAG = 2  # units accounted once this many newer ones were committed
     MAX_WARPS = 16
+    RING = 2  # 4-row units per warp being loaded / sent (>= 2)
 
     def __init__(
         self,
@@ -800,7 +807,6 @@ class DispatchPush:
         geo: EpGeometry,
         num_ctas: int,
         stream_group: int,
-        ring: int = 2,
     ):
         self.cap = cap
         self.geo = geo
@@ -808,8 +814,6 @@ class DispatchPush:
         # pushing warps, set by `fit` from the host kernel's smem (the CTA may
         # have more; they only join the barriers)
         self.warps = 0
-        # 4-row units per warp being loaded / sent (>= 2)
-        self.ring = ring
         self.num_groups = geo.local_experts // stream_group
         self.num_segs = self.num_groups * (geo.num_ranks - 1)
         assert self.num_groups <= MAX_GROUPS
@@ -823,12 +827,12 @@ class DispatchPush:
         )
 
     def key(self):
-        return (self.cap, self.geo, self.num_ctas, self.num_groups, self.ring)
+        return (self.cap, self.geo, self.num_ctas, self.num_groups)
 
     def fit(self, smem_bytes: int, cta_warps: int) -> "DispatchPush":
         """Copy pushing on as many of the CTA's `cta_warps` warps as
         `smem_bytes` of staging hold."""
-        unit = self.ring * 4 * SLOT_BYTES
+        unit = self.RING * 4 * SLOT_BYTES
         warps = min(cta_warps, self.MAX_WARPS, (smem_bytes - self.table_bytes) // unit)
         assert warps > 0, (smem_bytes, unit)
         p = copy.copy(self)
@@ -837,7 +841,7 @@ class DispatchPush:
 
     def smem_bytes(self) -> int:
         """Shared memory of `run` besides its mbarriers (128 B aligned)."""
-        return self.table_bytes + self.warps * self.ring * 4 * SLOT_BYTES
+        return self.table_bytes + self.warps * self.RING * 4 * SLOT_BYTES
 
     @cute.jit
     def _dest_base(self, pb, rank, sg):
@@ -878,12 +882,12 @@ class DispatchPush:
     def run(self, peers, rank, lws, pidx, s_base, s_mbar):
         """Push on CTA `pidx` of `num_ctas`; every thread of the CTA calls
         this (warps from `warps` on only join its barriers). `s_base`:
-        `smem_bytes()` of 128 B aligned smem, `s_mbar`: `warps * ring`
+        `smem_bytes()` of 128 B aligned smem, `s_mbar`: `warps * RING`
         mbarriers."""
         sl, ll = self.sl, self.ll
         cap = self.cap
         G = self.num_ctas
-        R = self.ring
+        R = self.RING
         tidx, _, _ = cute.arch.thread_idx()
         warp = tidx // 32
         lane = tidx % 32
@@ -915,7 +919,7 @@ class DispatchPush:
             tot = u[0]
             for k in cutlass.range_constexpr(1, spl):
                 tot = tot + u[k]
-            incl = _warp_incl_scan(lane, tot)
+            incl = warp_incl_scan(lane, tot)
             run = incl - tot
             for k in cutlass.range_constexpr(spl):
                 sg = lane * spl + k
@@ -1119,14 +1123,3 @@ def _wait_flags_or(flags, cnts, target, num_ranks: int):
         ptx.ld_acquire_sys(flag)
         ptx.ld_acquire_sys(cnt)
     cute.arch.barrier()
-
-
-@cute.jit
-def _warp_incl_scan(lane, v):
-    incl = v
-    for off in cutlass.range_constexpr(5):
-        o = 1 << off
-        sh = cute.arch.shuffle_sync(incl, lane - o)
-        if lane >= o:
-            incl = incl + sh
-    return incl

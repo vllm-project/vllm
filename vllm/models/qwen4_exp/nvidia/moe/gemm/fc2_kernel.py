@@ -46,13 +46,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from .. import ptx, umma
-from .utils import (
-    blk_reduce_bf16,
-    griddepcontrol_launch_dependents,
-    griddepcontrol_wait,
-    is_power_of_2,
-    prefetch_b_tile,
-)
+from .utils import blk_reduce_bf16, is_power_of_2, prefetch_b_tile
 
 """
 Persistent warp-specialized grouped NVFP4 GEMM with fused MoE finalize for SM100
@@ -1040,7 +1034,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         cute.size(mB_nkl, mode=[1]),
                         self.sf_vec_size,
                     )
-        griddepcontrol_wait()
+        cute.arch.griddepcontrol_wait()
 
         #
         # Persistent tile scheduler state. Emit the first tile before the
@@ -1245,7 +1239,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         mcast_mask=a_full_mcast_mask,
                     )
                     b_policy = (
-                        cutlass.Int64(umma.L2_EVICT_FIRST)
+                        cutlass.Int64(ptx.L2_EVICT_FIRST)
                         if cutlass.const_expr(self.evict_first_b)
                         else None
                     )
@@ -1819,7 +1813,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
 
-        griddepcontrol_launch_dependents()
+        cute.arch.griddepcontrol_launch_dependents()
 
     def epilog_tmem_copy_and_partition(
         self,

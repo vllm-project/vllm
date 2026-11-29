@@ -42,14 +42,14 @@ class Combine:
 
     CHUNKS = ROW_BYTES // 16  # 320 x 16 B per row
     REDUCE_UNIT = 2  # tokens per reduce claim of the chunked combine
+    WARPS = 8
+    STAGES = 4  # rows a warp has in flight to their home ranks
 
     def __init__(
         self,
         cap: int,
         geo: EpGeometry,
         num_ctas: int,
-        warps: int = 8,
-        slots: int = 4,
         dyn: bool = False,
         direct_write_home_rank: bool = False,
         chunked: bool = False,
@@ -62,8 +62,6 @@ class Combine:
         self.cap = cap
         self.geo = geo
         self.num_ctas = num_ctas
-        self.warps = warps
-        self.slots = slots
         # Flat combine without completion signals: rows are stored straight
         # into the home rank's armed landing rows (`lcomb`), which the home
         # rank polls, reads and re-arms. A row is rewritten only in the next
@@ -97,18 +95,18 @@ class Combine:
         assert not chunked or (dyn and num_chunks <= MAX_CHUNKS)
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)
-        self.threads = warps * 32
+        self.threads = self.WARPS * 32
 
     @cute.jit
     def _first(self, cursor, lane, bidx, warp):
-        res = bidx * self.warps + warp
+        res = bidx * self.WARPS + warp
         if cutlass.const_expr(self.dyn):
             res = _claim(cursor, self.chunk, lane)
         return res
 
     @cute.jit
     def _next(self, cursor, lane, cur, G):
-        res = cur + G * self.warps
+        res = cur + G * self.WARPS
         if cutlass.const_expr(self.dyn):
             res = _claim(cursor, self.chunk, lane)
         return res
@@ -118,9 +116,9 @@ class Combine:
         """Stage one acc row in smem, clear it, bulk-copy it to its home rank."""
         nchunk = self.CHUNKS // 32
         if lane == 0:
-            ptx.bulk_wait_read(self.slots - 1)
+            ptx.bulk_wait_read(self.STAGES - 1)
         cute.arch.sync_warp()
-        s_row = s_slots + (warp * self.slots + slot) * ROW_BYTES
+        s_row = s_slots + (warp * self.STAGES + slot) * ROW_BYTES
         for c in cutlass.range_constexpr(nchunk):
             v = vals[c]
             ptx.sts_v4(s_row + (lane + 32 * c) * 16, v[0], v[1], v[2], v[3])
@@ -136,7 +134,7 @@ class Combine:
                     base = pb[d]
             ptx.bulk_s2g(base + dst, s_row, ROW_BYTES)
             ptx.bulk_commit()
-        return (slot + 1) % self.slots
+        return (slot + 1) % self.STAGES
 
     @cute.jit
     def __call__(
@@ -169,27 +167,21 @@ class Combine:
         rank: Int32,
         lws: Int64,
     ):
-        alloc = cutlass.utils.SmemAllocator()
-        nslot = 16 if self.lamport else self.warps * self.slots * ROW_BYTES
-        slots_ptr = alloc.allocate_array(cutlass.Uint8, nslot, byte_alignment=128)
-        self.body(out, ids, m, acc, peers, rank, lws, slots_ptr.toint(), self.num_ctas)
-
-    @cute.jit
-    def body(
-        self,
-        out: Int64,
-        ids: Int64,
-        m: Int32,
-        acc: Int64,
-        peers: Int64,
-        rank: Int32,
-        lws: Int64,
-        s_slots: Int32,
-        G: Int32,
-    ):
-        """Combine on G co-resident CTAs; `s_slots` holds the push slots."""
         sl, ll = self.sl, self.ll
+        G = self.num_ctas
         tidx, _, _ = cute.arch.thread_idx()
+        # push slots (the Lamport combine stores rows straight from registers)
+        s_slots = None
+        if cutlass.const_expr(not self.lamport):
+            s_slots = (
+                cutlass.utils.SmemAllocator()
+                .allocate_array(
+                    cutlass.Uint8,
+                    self.WARPS * self.STAGES * ROW_BYTES,
+                    byte_alignment=128,
+                )
+                .toint()
+            )
 
         cute.arch.griddepcontrol_wait()
         ep = ptx.ld_volatile_b32(lws + ll.epoch)
@@ -337,15 +329,15 @@ class Combine:
         # ------------------------------------------------------------------
         # Phase 1: out[t] = sum of the partial rows of t's expert ranks
         # ------------------------------------------------------------------
-        t = bidx * self.warps + warp
+        t = bidx * self.WARPS + warp
         if cutlass.const_expr(self.reduce_split):
             while t < 2 * m:
                 self._reduce_token(out, ids, local, t // 2, lane, t % 2, 1)
-                t += G * self.warps
+                t += G * self.WARPS
         else:
             while t < m:
                 self._reduce_token(out, ids, local, t, lane)
-                t += G * self.warps
+                t += G * self.WARPS
 
     @cute.jit
     def _combine_lamport(
@@ -360,7 +352,7 @@ class Combine:
         warp = tidx // 32
         lane = tidx % 32
         nchunk = self.CHUNKS // 32
-        j = bidx * self.warps + warp
+        j = bidx * self.WARPS + warp
         while j < total:
             si, t = src_of(j, es)
             s = (rank + 1 + si) % self.geo.num_ranks
@@ -398,21 +390,21 @@ class Combine:
                     ptx.st_relaxed_sys(
                         ids_row + (row * SLOTS + lane) * 4, DISPATCH_SENTINEL
                     )
-            j += G * self.warps
+            j += G * self.WARPS
         # keep the signalled combines' monotonic counters in step
         if bidx == 0:
             for d in cutlass.range_constexpr(self.geo.num_ranks):
                 if tidx == d:
                     ptx.red_relaxed_sys_add(pb[d] + sl.comb_cnt + rank * 4, 1)
-        t = bidx * self.warps + warp
+        t = bidx * self.WARPS + warp
         if cutlass.const_expr(self.reduce_split):
             while t < 2 * m:
                 self._reduce_lamport(out, ids, local, t // 2, lane, t % 2, 1)
-                t += G * self.warps
+                t += G * self.WARPS
         else:
             while t < m:
                 self._reduce_lamport(out, ids, local, t, lane)
-                t += G * self.warps
+                t += G * self.WARPS
 
     @cute.jit
     def _rearm_landing(self, base, row, lane, hit):
@@ -624,7 +616,7 @@ class Combine:
         units = self.geo.num_ranks * quads
         slot = Int32(0)
         lag = 2
-        if warp < self.warps - self.reduce_warps:
+        if warp < self.WARPS - self.reduce_warps:
             # A chunk's units are accounted once `lag` newer bulk groups were
             # committed (wait_group lag), so warps do not all drain NVLink at
             # the chunk boundary.

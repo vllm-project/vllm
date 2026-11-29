@@ -64,6 +64,17 @@ def pick(vals, q):
 
 
 @cute.jit
+def warp_incl_scan(lane, v):
+    """Inclusive prefix sum of `v` over the lanes of a warp."""
+    incl = v
+    for d in cutlass.range_constexpr(5):
+        up = cute.arch.shuffle_sync_up(incl, 1 << d)
+        if lane >= (1 << d):
+            incl = incl + up
+    return incl
+
+
+@cute.jit
 def src_of(i, es):
     """Split a flat index over the source slabs (starts `es` of sources
     1, 2, ...) into (src, rem)."""
