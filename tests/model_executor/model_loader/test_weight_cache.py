@@ -1323,30 +1323,6 @@ def test_daemon_rejects_unmappable_parallelism(placement, message):
         plan_local_ranks(config)
 
 
-def test_validate_seed_args_rejects_whitespace_seed():
-    from types import SimpleNamespace
-
-    from vllm.entrypoints.cli.preload import _validate_seed_args
-
-    args = SimpleNamespace(
-        seed_listen_host=None,
-        seed_listen_port=None,
-        seed_source_host=None,
-        seed_source_port=None,
-        seed_token=None,
-        weight_cache_seed="   ",
-    )
-    with pytest.raises(ValueError, match="at least one address"):
-        _validate_seed_args(
-            args,
-            world_size=1,
-            num_groups=1,
-            nnodes=1,
-            local_world_size=1,
-            addresses=[],
-        )
-
-
 def test_daemon_keys_dense_dp_ranks_like_the_engine():
     """The engine runs non-MoE DP ranks as independent DP=1 replicas, so the
     daemon must fingerprint them the same way or no engine can map them."""

@@ -130,8 +130,6 @@ def _validate_seed_args(
         raise ValueError(
             "--weight-cache-seed conflicts with --seed-source-host/--seed-source-port"
         )
-    if args.weight_cache_seed is not None and not addresses:
-        raise ValueError("--weight-cache-seed must specify at least one address")
     unix_seed = any(isinstance(address, str) for address in addresses)
     remote_seed = any(not isinstance(address, str) for address in addresses)
     if unix_seed and remote_seed:
