@@ -48,7 +48,7 @@ The table below lists the quantization schemes supported by each fusion on each 
 | `fuse_act_quant`             | FP8 static, NVFP4                        | FP8 static, FP8 per-group (128/64)       | FP8 static, FP8 per-group (128/64)       | —             | FP8 per-group                            |
 | `fuse_act_padding`           | —                                        | —                                        | —                                        | —             | FP16/BF16                                |
 | `fuse_mla_dual_rms_norm`     | —                                        | —                                        | —                                        | —             | BF16                                     |
-| `fuse_gemm_swiglu_quack`     | FP16/BF16 (unquantized)                  | —                                        | —                                        | —             | —                                        |
+| `fuse_gemm_swiglu_quack`     | FP16/BF16 (unquantized), NVFP4           | —                                        | —                                        | —             | —                                        |
 
 \* `fuse_attn_quant` support depends on the attention backend in use; not all backends support
 fused quantization output. See the [`fuse_attn_quant` section](#attention--quantization-fuse_attn_quant)
@@ -356,8 +356,14 @@ q_fp8, q_scale, kv_normed = fused_mla_dual_rms_norm_per_token_quant(
 so the `(num_tokens, 2 * intermediate_size)` tensor is never written to memory.
 
 It applies only to batches of at least `quack_swiglu_min_tokens` tokens (default 16): the pass adds a compile-range
-boundary there, and smaller batches compile exactly as without it. It is skipped for quantized models and under
+boundary there, and smaller batches compile exactly as without it. It is skipped for other quantized models and under
 `VLLM_BATCH_INVARIANT=1`.
+
+**NVFP4 models.** For an NVFP4 model the same flag replaces the gate_up GEMM followed by `silu_and_mul_nvfp4_quant`
+with one QuACK gated GEMM that writes the packed FP4 values and block scales directly. It runs for batches of at least
+`quack_swiglu_nvfp4_min_tokens` tokens (default 128); smaller batches run the original two ops with bit-identical
+results. The dispatch is inside the op, so no compile range is added. With quack-kernels 0.6.5 the gate_up weight is
+also kept in an interleaved copy (about the size of gate_up); a later QuACK release removes it.
 
 ```bash
 vllm serve Qwen/Qwen3-32B -cc.pass_config.fuse_gemm_swiglu_quack=True

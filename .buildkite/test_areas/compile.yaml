@@ -60,10 +60,13 @@ steps:
   - vllm/model_executor/layers/quack_swiglu.py
   - tests/compile/passes/test_quack_swiglu_fusion.py
   - tests/kernels/test_quack_swiglu.py
+  - tests/kernels/test_quack_nvfp4_swiglu.py
+  - tests/model_executor/model_loader/test_reload_quack_nvfp4_swiglu.py
   commands:
     # b200 runners are limited, so we limit the tests to the minimum set only supported on Blackwell
     - nvidia-smi
     - pytest -v -s tests/compile/passes/test_quack_swiglu_fusion.py tests/kernels/test_quack_swiglu.py
+    - pytest -v -s tests/kernels/test_quack_nvfp4_swiglu.py tests/model_executor/model_loader/test_reload_quack_nvfp4_swiglu.py
     - pytest -v -s tests/compile/passes/test_fusion_attn.py -k FLASHINFER
     - pytest -v -s tests/compile/passes/test_mla_attn_quant_fusion.py
     - pytest -v -s tests/compile/passes/test_silu_mul_quant_fusion.py
