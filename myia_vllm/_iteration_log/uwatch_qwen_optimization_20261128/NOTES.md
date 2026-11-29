@@ -123,7 +123,7 @@ files; no decision here depends on their content beyond the cards), `AGENTS.md`,
 other than `skills/measurement/references/validation.md` (read for the follow-up below),
 `results/step-anatomy.md`.
 
-## Follow-up (2026-11-28 16:3x-16:5xZ): the logit-KL gate is built
+## Follow-up (2026-11-28, committed 16:40:56Z): the logit-KL gate is built
 
 `myia_vllm/scripts/testing/logit_kl_gate.py` (stdlib only, 15 tests in `test_logit_kl_gate.py`). It
 implements the method of `validation.md` (Apache-2.0); no code was copied.
@@ -169,7 +169,7 @@ Protocol for a window A/B:
 Keep C the same on both sides. Background traffic is part of the noise. A spec-dec candidate (MTP) is
 lossless if its KL stays near the matched floor, which is the statement the 09/11 A/B could not make.
 
-## Follow-up (2026-11-28 16:5xZ): E053 is already handled upstream, by replacing Marlin
+## Follow-up (2026-11-28, committed 16:44:57Z): E053 is already handled upstream, by replacing Marlin
 
 We opened no issue on the fixed cost of Marlin at small M. Upstream tracks the replacement of Marlin with
 Humming on every NVIDIA architecture in
