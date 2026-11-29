@@ -740,6 +740,13 @@ def test_processor_per_video_hashes_survive_partitioning(
     assert changed["mm_hashes"]["video"][0] == full["mm_hashes"]["video"][0]
     assert changed["mm_hashes"]["video"][1] != full["mm_hashes"]["video"][1]
 
+    child_kwargs = {**kwargs, "_epd_video_partition": [1, 2]}
+    warm = run([None], child_kwargs, ["v1"], cache=cache)
+    assert warm["mm_hashes"]["video"] == full["mm_hashes"]["video"][1:]
+    assert torch.equal(warm["mm_kwargs"].get_data()["video_grid_thw"][0], full_grids[1])
+    with pytest.raises(ValueError, match="Cache miss for video.*data is not provided"):
+        run([None], child_kwargs, ["uncached"], cache=cache)
+
 
 @pytest.mark.parametrize("partition", [[-1, 2], [2, 2], [True, 2], None])
 @pytest.mark.skip_global_cleanup

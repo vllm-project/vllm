@@ -108,6 +108,7 @@ from vllm.multimodal.processing.context import (
     get_video_frame_dimensions,
     validate_video_preprocessing_budget,
 )
+from vllm.multimodal.processing.video_kwargs import QWEN3_VL_PER_VIDEO_KWARGS
 from vllm.multimodal.video_prune.evs import (
     compute_mrope_for_media,
     compute_retained_tokens_count,
@@ -1343,7 +1344,7 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
 
 
 class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo]):
-    per_video_kwargs = ("fps", "num_frames")
+    per_video_kwargs = QWEN3_VL_PER_VIDEO_KWARGS
 
     def _resolve_per_video_kwargs(
         self, kwargs: Mapping[str, object]

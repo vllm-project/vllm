@@ -1610,7 +1610,7 @@ def test_epd_partition_passthrough_preserves_vision_chunk_processing():
 
 class _DeclaredVideoProcessor(_VisionChunkProcessor):
     modality = "video"
-    per_video_kwargs = ("num_frames", "fps")
+    per_video_kwargs = {"num_frames": "video_or_flat", "fps": "video_or_flat"}
 
     def _apply_hf_processor_main(self, mm_items, hf_kwargs):
         self.received_kwargs = dict(hf_kwargs)

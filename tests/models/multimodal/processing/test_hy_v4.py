@@ -12,6 +12,7 @@ from vllm.models.hy_v4.common.mm_preprocess import (
     HYV4VLMultiModalProcessor,
 )
 from vllm.models.hy_v4_flash.common.vl_model import HYV4FlashVLProcessingInfo
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.transformers_utils.configs.hy_v4 import HYV4VLVisionConfig
 
 from ...utils import build_model_context
@@ -91,6 +92,7 @@ def test_hy_v4_flash_preserves_timing_across_epd_partition(configured):
         "tencent/Hy4-flash",
         model_config_kwargs={"max_model_len": 4096},
         limit_mm_per_prompt={"video": 2},
+        mm_processor_cache_gb=1,
         mm_processor_kwargs={"second_per_grid_ts": [2.0, 3.0]} if configured else None,
     )
     mm_config = ctx.model_config.get_multimodal_config()
@@ -113,12 +115,13 @@ def test_hy_v4_flash_preserves_timing_across_epd_partition(configured):
     )
     kwargs = intervals
 
-    def run(data, count, options):
+    def run(data, count, options, *, cache=None, uuid="same-video"):
         return processor(
             placeholder * count,
             info.parse_mm_data({"video": data}),
-            {"video": ["same-video"] * count},
+            {"video": [uuid] * count},
             hf_processor_mm_kwargs=options,
+            cache=cache,
         )
 
     parent = run([video, video], 2, kwargs)
@@ -140,6 +143,25 @@ def test_hy_v4_flash_preserves_timing_across_epd_partition(configured):
     assert run(metadata, 2, kwargs)["mm_hashes"]["video"] == keys
     with pytest.raises(ValueError, match="must match video count"):
         run([video, video], 2, {"second_per_grid_ts": [0.5]})
+
+    if configured:
+        disabled = run([video, video], 2, {"second_per_grid_ts": None})
+        for item in disabled["mm_kwargs"]["video"]:
+            assert float(item["video_timestamps"].data[1]) == 0.25
+        assert disabled["mm_hashes"]["video"][0] == disabled["mm_hashes"]["video"][1]
+        assert not set(disabled["mm_hashes"]["video"]) & set(keys)
+
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+    child_kwargs = {**kwargs, "_epd_video_partition": [1, 2]}
+    run([video], 1, child_kwargs, cache=cache)
+    warm = run([None], 1, child_kwargs, cache=cache)
+    assert warm["mm_hashes"]["video"] == keys[1:]
+    torch.testing.assert_close(
+        warm["mm_kwargs"]["video"][0]["video_timestamps"].data,
+        parent["mm_kwargs"]["video"][1]["video_timestamps"].data,
+    )
+    with pytest.raises(ValueError, match="Cache miss for video.*data is not provided"):
+        run([None], 1, child_kwargs, cache=cache, uuid="uncached")
 
 
 @pytest.mark.parametrize("projector_type", [None, "rmsnorm_mlp_adapter"])

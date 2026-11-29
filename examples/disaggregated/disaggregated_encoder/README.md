@@ -121,6 +121,9 @@ fields that a processor does not support are rejected. For audio extracted from
 video, put per-video `fps` or `num_frames` lists inside
 `mm_processor_kwargs.videos_kwargs` so the audio cache keys match across stages.
 
+For streaming requests, encoder errors are returned as HTTP errors before the
+proxy starts the SSE response.
+
 ### Dynamic registration
 
 Alternatively, let the external launcher register ready instances over HTTP.

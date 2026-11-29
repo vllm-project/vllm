@@ -47,6 +47,7 @@ from ..parse import MultiModalDataItems, MultiModalUUIDItems, VideoProcessorItem
 from .context import BaseProcessingInfo, TimingContext, profiling_media
 from .dummy_inputs import BaseDummyInputsBuilder, MultiModalDummyOptions
 from .inputs import EPD_VIDEO_PARTITION_KEY, ProcessorInputs
+from .video_kwargs import KNOWN_PER_VIDEO_KWARGS, VideoKwargScope
 
 if TYPE_CHECKING:
     from ..cache import BaseMultiModalProcessorCache
@@ -54,9 +55,6 @@ else:
     BaseMultiModalProcessorCache = object
 
 logger = init_logger(__name__)
-
-_EPD_VIDEO_SAMPLING_FIELDS = ("fps", "num_frames")
-_EPD_VIDEO_TIMING_FIELD = "second_per_grid_ts"
 
 
 @lru_cache(maxsize=2048)
@@ -1040,7 +1038,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     """
 
     requires_tokenizer: ClassVar[bool] = True
-    per_video_kwargs: ClassVar[tuple[str, ...]] = ()
+    per_video_kwargs: ClassVar[Mapping[str, VideoKwargScope]] = {}
     """Fields whose list values are indexed by video position."""
 
     def __init__(
@@ -1539,17 +1537,23 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         return self.info.ctx.get_merged_mm_kwargs(kwargs)
 
     @staticmethod
-    def _video_kwarg_scope(kwargs: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    def _video_kwarg_scope(
+        kwargs: Mapping[str, Any], key: str, scope: VideoKwargScope
+    ) -> Mapping[str, Any]:
         scoped = kwargs.get("videos_kwargs")
-        return scoped if isinstance(scoped, Mapping) and key in scoped else kwargs
+        if scope == "video_or_flat" and isinstance(scoped, Mapping) and key in scoped:
+            return scoped
+        return kwargs
 
     def _get_per_video_lists(
         self, kwargs: Mapping[str, object], num_videos: int = 0
     ) -> dict[str, list[Any]]:
         values = {
             key: value
-            for key in self.per_video_kwargs
-            if isinstance(value := self._video_kwarg_scope(kwargs, key).get(key), list)
+            for key, scope in self.per_video_kwargs.items()
+            if isinstance(
+                value := self._video_kwarg_scope(kwargs, key, scope).get(key), list
+            )
         }
         for key, items in values.items():
             if len(items) < num_videos:
@@ -1569,7 +1573,11 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             scoped = dict(video_scope)
             updated["videos_kwargs"] = scoped
         for key, items in values.items():
-            target = scoped if key in scoped else updated
+            target = (
+                scoped
+                if self.per_video_kwargs[key] == "video_or_flat" and key in scoped
+                else updated
+            )
             if items is not None:
                 target[key] = items
             elif isinstance(target.get(key), list):
@@ -1590,14 +1598,19 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         video_index: int,
     ) -> dict[str, list[Any]]:
         videos = inputs.mm_data_items.get("video")
+        uuids = (inputs.mm_uuid_items or {}).get("video")
         if (
             not isinstance(videos, VideoProcessorItems)
             or len(videos) != 1
-            or videos[0] is None
+            or (videos[0] is None and not (uuids and uuids[0] is not None))
         ):
             raise VLLMValidationError(
                 "EPD video kwargs partitioning requires a single raw video.",
                 parameter="mm_processor_kwargs",
+            )
+        if videos[0] is None and inputs.cache is None:
+            raise ValueError(
+                "Cache miss for video at index 0 but data is not provided."
             )
         return self._select_per_video_kwargs(values, (video_index,))
 
@@ -1613,14 +1626,10 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     def _reject_unsupported_epd_video_kwargs(
         self, kwargs: Mapping[str, object]
     ) -> None:
-        for key in (*_EPD_VIDEO_SAMPLING_FIELDS, _EPD_VIDEO_TIMING_FIELD):
+        for key, scope in KNOWN_PER_VIDEO_KWARGS.items():
             if key in self.per_video_kwargs:
                 continue
-            value = (
-                kwargs.get(key)
-                if key == _EPD_VIDEO_TIMING_FIELD
-                else self._video_kwarg_scope(kwargs, key).get(key)
-            )
+            value = self._video_kwarg_scope(kwargs, key, scope).get(key)
             if isinstance(value, (list, tuple)):
                 raise VLLMValidationError(
                     f"This processor does not support EPD video kwargs "
@@ -1638,10 +1647,21 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         if not values:
             return inputs
         selected = self._select_epd_video_kwargs(inputs, values, video_index)
+        return self._apply_per_video_partition(
+            inputs, self._update_per_video_lists(kwargs, selected), values, video_index
+        )
+
+    def _apply_per_video_partition(
+        self,
+        inputs: ProcessorInputs,
+        kwargs: Mapping[str, object],
+        values: Mapping[str, list[Any]],
+        video_index: int,
+    ) -> ProcessorInputs:
         hashes = self._get_per_video_hashes(inputs, values, (video_index,))
         return replace(
             inputs,
-            hf_processor_mm_kwargs=self._update_per_video_lists(kwargs, selected),
+            hf_processor_mm_kwargs=kwargs,
             mm_hashes_override=hashes,
         )
 

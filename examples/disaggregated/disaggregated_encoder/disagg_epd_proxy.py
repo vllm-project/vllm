@@ -659,6 +659,9 @@ def _validate_proxy_request(req_data: dict, enable_slicing: bool) -> None:
             _validate_per_video_kwargs(mm_kwargs, num_videos)
 
 
+EncoderResult = tuple[dict[int, list[dict]], dict[str, Any]]
+
+
 async def fanout_encoder_primer(
     orig_request: dict,
     e_urls: list[str],
@@ -666,7 +669,7 @@ async def fanout_encoder_primer(
     consumer_zmq: str | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
-) -> tuple[dict[int, list[dict]], dict[str, Any]]:
+) -> EncoderResult:
     """1. Group images by encoder, retaining per-item round-robin assignment.
     2. Send them concurrently to the encode cluster.
     3. Raise if any of them fails.
@@ -1102,20 +1105,25 @@ async def prepare_for_decode(
     prefill_dp_rank: int | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
+    initial_encode: tuple[EncoderResult, float] | None = None,
 ) -> tuple[dict, float, float]:
     """Encode, rewrite and prefill, returning the body to send to decode.
 
     `req_data` is left untouched so a retry starts from the original media
     rather than from a body whose images are already metadata references.
     """
-    _t0 = time.perf_counter()
-    item_meta, ec_params = await fanout_encoder_primer(
-        req_data,
-        e_urls,
-        req_id,
-        consumer_zmq,
-        enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
-    )
+    if initial_encode is None:
+        _t0 = time.perf_counter()
+        item_meta, ec_params = await fanout_encoder_primer(
+            req_data,
+            e_urls,
+            req_id,
+            consumer_zmq,
+            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+        )
+        encode_s = time.perf_counter() - _t0
+    else:
+        (item_meta, ec_params), encode_s = initial_encode
     _t1 = time.perf_counter()
     prepared = req_data if NO_REWRITE else rewrite_for_decode(req_data, item_meta)
     if ec_params:
@@ -1127,7 +1135,7 @@ async def prepare_for_decode(
         prepared = {**prepared, "ec_transfer_params": handles}
     _t2 = time.perf_counter()
     prepared = await maybe_prefill(prepared, p_url, req_id, prefill_dp_rank)
-    return prepared, _t1 - _t0, _t2 - _t1
+    return prepared, encode_s, _t2 - _t1
 
 
 async def forward_non_stream(
@@ -1218,6 +1226,44 @@ async def forward_non_stream(
         raise HTTPException(status_code=500, detail=f"Proxy error: {str(e)}") from e
 
 
+async def start_streaming(
+    req_data: dict,
+    req_id: str,
+    e_urls: list[str],
+    p_url: str,
+    d_url: str,
+    consumer_zmq: str | None,
+    dp_rank: int | None = None,
+    prefill_dp_rank: int | None = None,
+    *,
+    enable_per_video_kwargs_slicing: bool = False,
+) -> StreamingResponse:
+    # Finish the first encoder fan-out before committing the SSE response.
+    start = time.perf_counter()
+    encoded = await fanout_encoder_primer(
+        req_data,
+        e_urls,
+        req_id,
+        consumer_zmq,
+        enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+    )
+    return StreamingResponse(
+        forward_stream(
+            req_data,
+            req_id,
+            e_urls,
+            p_url,
+            d_url,
+            consumer_zmq,
+            dp_rank,
+            prefill_dp_rank,
+            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+            initial_encode=(encoded, time.perf_counter() - start),
+        ),
+        media_type="text/event-stream",
+    )
+
+
 async def forward_stream(
     req_data: dict,
     req_id: str,
@@ -1229,10 +1275,12 @@ async def forward_stream(
     prefill_dp_rank: int | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
+    initial_encode: tuple[EncoderResult, float] | None = None,
 ) -> AsyncIterator[bytes]:
     try:
         for attempt in range(DECODE_RETRIES + 1):
-            _t0 = time.perf_counter()
+            first_encode = initial_encode if attempt == 0 else None
+            _t0 = time.perf_counter() - (first_encode[1] if first_encode else 0)
             prepared, encode_s, rewrite_s = await prepare_for_decode(
                 req_data,
                 req_id,
@@ -1241,6 +1289,7 @@ async def forward_stream(
                 consumer_zmq,
                 prefill_dp_rank,
                 enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+                initial_encode=first_encode,
             )
             _t2 = time.perf_counter()
 
@@ -1328,18 +1377,15 @@ async def chat_completions(request: Request):
         is_streaming = req_data.get("stream", False)
 
         if is_streaming:
-            return StreamingResponse(
-                forward_stream(
-                    req_data,
-                    req_id,
-                    e_urls,
-                    p_url,
-                    d_url,
-                    consumer_zmq,
-                    dp_rank,
-                    enable_per_video_kwargs_slicing=enable_slicing,
-                ),
-                media_type="text/event-stream",
+            return await start_streaming(
+                req_data,
+                req_id,
+                e_urls,
+                p_url,
+                d_url,
+                consumer_zmq,
+                dp_rank,
+                enable_per_video_kwargs_slicing=enable_slicing,
             )
         return await forward_non_stream(
             req_data,
@@ -1567,13 +1613,10 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
             "prefill_dp_rank": route.dp_rank if route.prefill is not None else None,
         }
         if req_data.get("stream", False):
-            return StreamingResponse(
-                forward_stream(
-                    *args,
-                    **ranks,
-                    enable_per_video_kwargs_slicing=enable_slicing,
-                ),
-                media_type="text/event-stream",
+            return await start_streaming(
+                *args,
+                **ranks,
+                enable_per_video_kwargs_slicing=enable_slicing,
             )
         return await forward_non_stream(
             *args,

@@ -9,7 +9,7 @@ from functools import partial
 
 import torch
 
-from vllm.multimodal.inputs import MultiModalFieldConfig
+from vllm.multimodal.inputs import HfVideoItem, MultiModalFieldConfig
 from vllm.multimodal.parse import (
     DictEmbeddingItems,
     ImageSize,
@@ -27,6 +27,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.multimodal.processing.inputs import EPD_VIDEO_PARTITION_KEY
 from vllm.multimodal.processing.processor import replace_token_matches
+from vllm.multimodal.processing.video_kwargs import HYV4_PER_VIDEO_KWARGS
 from vllm.transformers_utils.configs.hy_v4 import HYV4VLConfig
 from vllm.transformers_utils.processors.hy_v4 import (
     HYV4VLProcessor,
@@ -263,7 +264,7 @@ class HYV4VLDummyInputsBuilder(BaseDummyInputsBuilder[HYV4VLProcessingInfo]):
 
 
 class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
-    per_video_kwargs = ("second_per_grid_ts",)
+    per_video_kwargs = HYV4_PER_VIDEO_KWARGS
 
     def apply(self, inputs, timing_ctx):
         kwargs = {
@@ -290,14 +291,9 @@ class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
         return super().apply(replace(inputs, prompt=prompt), timing_ctx)
 
     def _get_per_video_lists(self, kwargs, num_videos=0):
-        # The timing path consumes the list while preparing video metadata.
-        return {}
-
-    def _get_video_intervals(self, inputs, num_videos):
-        options = self.info.ctx.get_merged_mm_kwargs(inputs.hf_processor_mm_kwargs)
-        intervals = options.get("second_per_grid_ts")
+        intervals = kwargs.get("second_per_grid_ts")
         if intervals is None or not num_videos:
-            return None
+            return {}
         if not isinstance(intervals, (list, tuple)) or len(intervals) != num_videos:
             raise ValueError("second_per_grid_ts must match video count")
         if any(
@@ -307,52 +303,58 @@ class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
             raise ValueError(
                 "second_per_grid_ts must contain positive finite intervals"
             )
-        return intervals
+        return {"second_per_grid_ts": list(intervals)}
 
-    def _partition_video_kwargs(self, inputs, video_index, num_videos):
-        intervals = self._get_video_intervals(inputs, num_videos)
+    def _apply_per_video_partition(self, inputs, kwargs, values, video_index):
+        return self._prepare_video_timing(inputs, kwargs["second_per_grid_ts"])
+
+    def _prepare_video_timing(self, inputs, intervals):
+        kwargs = dict(inputs.hf_processor_mm_kwargs)
+        if kwargs.get("second_per_grid_ts") is not None:
+            del kwargs["second_per_grid_ts"]
+        inputs = replace(inputs, hf_processor_mm_kwargs=kwargs)
         if intervals is None:
             return inputs
-        selected = self._select_epd_video_kwargs(
-            inputs, {"second_per_grid_ts": intervals}, video_index
-        )
-        return replace(
-            inputs, hf_processor_mm_kwargs={**inputs.hf_processor_mm_kwargs, **selected}
-        )
 
-    def _cached_apply_hf_processor(self, inputs, timing_ctx):
-        videos = inputs.mm_data_items.get("video", ())
-        intervals = self._get_video_intervals(inputs, len(videos))
-        if intervals is not None:
-            mm_items = inputs.mm_data_items
-            if not isinstance(videos, DictEmbeddingItems):
-                normalized = []
-                for item, interval in zip(videos, intervals):
-                    if item is None:
-                        raise ValueError(
-                            "Video timing overrides require media metadata"
-                        )
+        videos = inputs.mm_data_items["video"]
+        if not isinstance(videos, DictEmbeddingItems):
+            normalized: list[HfVideoItem | None] = []
+            for item, interval in zip(videos, intervals, strict=True):
+                if item is None:
+                    normalized.append(None)
+                else:
                     frames, metadata = item
                     normalized.append(
                         (frames, {**metadata, "second_per_grid_t": float(interval)})
                     )
-                mm_items = MultiModalDataItems(
+            inputs = replace(
+                inputs,
+                mm_data_items=MultiModalDataItems(
                     {**inputs.mm_data_items, "video": VideoProcessorItems(normalized)}
-                )
-            inputs = replace(inputs, mm_data_items=mm_items)
-        if "second_per_grid_ts" in inputs.hf_processor_mm_kwargs:
-            kwargs = dict(inputs.hf_processor_mm_kwargs)
-            del kwargs["second_per_grid_ts"]
-            inputs = replace(inputs, hf_processor_mm_kwargs=kwargs)
-        if intervals is not None:
-            # Explicit UUIDs bypass the media metadata when computing base keys.
-            # Fold the effective interval in for both raw and metadata-only items.
-            hashes = dict(self._get_mm_hashes(inputs))
-            hashes["video"] = self._hash_video_items(
-                hashes["video"],
-                ({"second_per_grid_t": float(interval)} for interval in intervals),
+                ),
             )
-            inputs = replace(inputs, mm_hashes_override=hashes)
+        # Explicit UUIDs bypass metadata in the base key, so fold in the interval.
+        hashes = dict(self._get_base_mm_hashes(inputs))
+        hashes["video"] = self._hash_video_items(
+            hashes["video"],
+            ({"second_per_grid_t": float(interval)} for interval in intervals),
+        )
+        # The interval is now in the metadata. Prevent the next kwargs merge
+        # from restoring the parent's configured list for a partial cache miss.
+        return replace(
+            inputs,
+            hf_processor_mm_kwargs={**kwargs, "second_per_grid_ts": None},
+            mm_hashes_override=hashes,
+        )
+
+    def _cached_apply_hf_processor(self, inputs, timing_ctx):
+        if inputs.mm_hashes_override is None:
+            kwargs = self._resolve_per_video_kwargs(inputs.hf_processor_mm_kwargs)
+            count = inputs.mm_data_items.get_count("video", strict=False)
+            intervals = self._get_per_video_lists(kwargs, count).get(
+                "second_per_grid_ts"
+            )
+            inputs = self._prepare_video_timing(inputs, intervals)
         return super()._cached_apply_hf_processor(inputs, timing_ctx)
 
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):

@@ -1050,7 +1050,7 @@ def test_fanout_default_preserves_base_hash_kwargs(proxy, monkeypatch, nested, s
 async def test_per_video_kwargs_http_validation(
     proxy, monkeypatch, dynamic, stream, enabled, kwargs, invalid_at_proxy, trust
 ):
-    """Distinguish proxy-side 400s from encoder 400s after SSE starts."""
+    """Return proxy and encoder validation errors before SSE starts."""
     seen: dict[str, list[dict]] = {"encode": [], "prefill": [], "decode": []}
     expected = b"data: [DONE]\n\n" if stream else b'{"choices": []}'
     hy4_error = isinstance(kwargs, dict) and "second_per_grid_ts" in kwargs
@@ -1166,14 +1166,9 @@ async def test_per_video_kwargs_http_validation(
     elif hy4_error or trust_error:
         assert len(seen["encode"]) == 2
         assert seen["prefill"] == seen["decode"] == []
-        if stream:
-            assert response.status_code == 200
-            assert response.headers["content-type"].startswith("text/event-stream")
-            assert response.content == b""
-            assert not stream_finished
-        else:
-            assert response.status_code == 400
-            assert encoder_error in response.json()["detail"]
+        assert response.status_code == 400
+        assert encoder_error in response.json()["detail"]
+        assert not response.headers["content-type"].startswith("text/event-stream")
     else:
         assert response.status_code == 200
         assert response.content == expected
