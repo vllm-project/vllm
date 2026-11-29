@@ -212,3 +212,123 @@ def test_all_reduce_add_rmsnorm_matches_unfused(world):
     mp.spawn(_all_reduce_norm_worker, args=(world, 29620 + world, queue), nprocs=world)
     results = [queue.get() for _ in range(world)]
     assert all(not failures for _, failures, _ in results), results
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="Local-argmax DSpark Triton kernels are CUDA-only",
+)
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("rows", [0, 1, 7])
+def test_add_softcap_local_argmax_tp_parity(tp_size, rows):
+    """Sharded `add_softcap_local_argmax` + `merge_tp_argmax` matches full-vocab
+    `greedy_argmax(add_softcap(...))` bitwise, including NaNs, all-NaN rows,
+    softcap-saturation ties across shards, and padded trailing vocab columns."""
+    from vllm.models.inkling2.nvidia.ops.dspark import (
+        add_softcap_local_argmax,
+        merge_tp_argmax,
+    )
+    from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+    g = torch.Generator().manual_seed(860 + tp_size * 10 + rows)
+    shard_size = 4096
+    padded_vocab = shard_size * tp_size
+    vocab_size = padded_vocab - 37  # non-aligned trailing padding on last shard
+    cap = 30.0
+
+    base = (torch.randn(rows, padded_vocab, generator=g) * 5.0).bfloat16().to(DEVICE)
+    bias = (torch.randn(rows, padded_vocab, generator=g) * 2.0).bfloat16().to(DEVICE)
+    if rows >= 1:
+        # Inject NaNs and high-value padding beyond vocab_size.
+        base[0, 17] = float("nan")
+        base[0, vocab_size:] = 1000.0
+    if rows >= 3:
+        # Row 1: all NaN -> must resolve to index 0.
+        base[1, :] = float("nan")
+        # Row 2: softcap saturation tie across shards -> must pick smallest index.
+        base[2, :] = 0.0
+        bias[2, :] = 0.0
+        base[2, 123] = 500.0
+        if tp_size > 1:
+            base[2, shard_size + 5] = 600.0
+
+    ref_logits = add_softcap(base, bias, cap)[:, :vocab_size]
+    ref_idx = greedy_argmax(ref_logits)
+
+    shards = []
+    for rank in range(tp_size):
+        s = slice(rank * shard_size, (rank + 1) * shard_size)
+        shards.append(
+            add_softcap_local_argmax(
+                base[:, s].contiguous(),
+                bias[:, s].contiguous(),
+                cap,
+                vocab_size,
+                shard_offset=rank * shard_size,
+            )
+        )
+    gathered = torch.cat(shards, dim=0)
+    out_idx = merge_tp_argmax(gathered, tp_size)
+    assert out_idx.dtype == torch.int64
+    assert torch.equal(out_idx, ref_idx)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="Local-argmax DSpark Triton kernels are CUDA-only",
+)
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("rows", [1, 4, 8])
+def test_fused_markov_local_argmax_tp_parity_and_cudagraph(tp_size, rows):
+    """Fused Markov head + local argmax matches the unfused `addmm` + `add_softcap`
+    + `greedy_argmax` path at real Inkling2-Mini shapes and is CUDA-graph safe."""
+    from vllm.models.inkling2.nvidia.ops.dspark import (
+        fused_markov_local_argmax,
+        merge_tp_argmax,
+    )
+    from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+    g = torch.Generator().manual_seed(870 + tp_size * 10 + rows)
+    vocab_size = 201024
+    shard_size = vocab_size // tp_size
+    rank_dim = 256
+    cap = 30.0
+
+    base = (torch.randn(rows, vocab_size, generator=g) * 4.0).bfloat16().to(DEVICE)
+    fold_bias = (torch.randn(vocab_size, generator=g) * 0.5).bfloat16().to(DEVICE)
+    fold_weight = (
+        (torch.randn(vocab_size, rank_dim, generator=g) * 0.05).bfloat16().to(DEVICE)
+    )
+    latent = (torch.randn(rows, rank_dim, generator=g) * 0.5).bfloat16().to(DEVICE)
+
+    ref_bias = torch.addmm(fold_bias, latent, fold_weight.T)
+    ref_idx = greedy_argmax(add_softcap(base, ref_bias, cap))
+
+    def run_sharded() -> torch.Tensor:
+        shards = []
+        for r in range(tp_size):
+            s = slice(r * shard_size, (r + 1) * shard_size)
+            shards.append(
+                fused_markov_local_argmax(
+                    base[:, s].contiguous(),
+                    fold_bias[s].contiguous(),
+                    fold_weight[s].contiguous(),
+                    latent,
+                    cap,
+                    vocab_size,
+                    shard_offset=r * shard_size,
+                )
+            )
+        return merge_tp_argmax(torch.cat(shards, dim=0), tp_size)
+
+    out_idx = run_sharded()
+    assert out_idx.dtype == torch.int64
+    assert torch.equal(out_idx, ref_idx)
+
+    # Verify CUDA graph capture and replay.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_out = run_sharded()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(graph_out, ref_idx)

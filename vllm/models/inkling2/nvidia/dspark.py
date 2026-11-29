@@ -11,6 +11,7 @@ from typing import cast
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -34,14 +35,16 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionImpl,
     FlashAttentionMetadata,
 )
-from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
 from ..configs import Inkling2DSparkConfig
 from ..speculator_config import Inkling2DSparkSpeculatorConfig
 from .ops.attention import block_decode_attention, plan_decode_attention
 from .ops.dspark import (
     add_softcap,
+    add_softcap_local_argmax,
+    fused_markov_local_argmax,
     markov_gate,
+    merge_tp_argmax,
     mix_rmsnorm,
     qk_norm_rope_,
     rope_,
@@ -563,8 +566,70 @@ class Inkling2DSparkModel(nn.Module):
     def markov_argmax(
         self, base_logits: torch.Tensor, bias: torch.Tensor
     ) -> torch.Tensor:
-        """`markov_logits(...).argmax(-1)`, NaN as -inf."""
-        return greedy_argmax(self.markov_logits(base_logits, bias))
+        """`markov_logits(...).argmax(-1)`, NaN as -inf.
+
+        Computes local argmax per TP shard without materializing softcapped
+        logits and gathers only `(max_val, global_idx)` (8 bytes per request)
+        instead of full-vocab logits.
+        """
+        tp_size = get_tensor_model_parallel_world_size()
+        tp_rank = get_tp_group().rank_in_group if tp_size > 1 else 0
+        shard_offset = tp_rank * base_logits.shape[1]
+        packed = add_softcap_local_argmax(
+            base_logits,
+            bias,
+            self.config.final_logit_softcapping,
+            self.config.vocab_size,
+            shard_offset,
+        )
+        if tp_size > 1:
+            packed = tensor_model_parallel_all_gather(packed, dim=0)
+        return merge_tp_argmax(packed, tp_size)
+
+    def markov_step_argmax(
+        self,
+        state: torch.Tensor,
+        prev_tokens: torch.Tensor,
+        context: torch.Tensor,
+        base_logits: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance the recurrent head and return `(state, greedy_argmax)`.
+
+        For small batches (`rows <= 8`, non-batch-invariant), fuses the folded
+        head projection, softcap, and TP-local argmax into a single HBM pass;
+        for larger batches, uses Tensor-Core `addmm` followed by local argmax.
+        """
+        head = self.model.markov_head
+        assert head.fold_weight is not None and head.fold_bias is not None
+        rows = state.shape[0]
+        if (
+            0 < rows <= 8
+            and not envs.VLLM_BATCH_INVARIANT
+            and base_logits.is_cuda
+            and head.fold_weight.shape[1] % 64 == 0
+        ):
+            inputs = torch.cat([state, head.markov_w1(prev_tokens)], dim=-1)
+            weight = head.rnn_proj.weight[:, : 2 * head.markov_rank]
+            raw = torch.addmm(context, inputs, weight.T, out_dtype=torch.float32)
+            state, latent = markov_gate(raw, state)
+            tp_size = get_tensor_model_parallel_world_size()
+            tp_rank = get_tp_group().rank_in_group if tp_size > 1 else 0
+            shard_offset = tp_rank * base_logits.shape[1]
+            packed = fused_markov_local_argmax(
+                base_logits,
+                head.fold_bias,
+                head.fold_weight,
+                latent,
+                self.config.final_logit_softcapping,
+                self.config.vocab_size,
+                shard_offset,
+            )
+            if tp_size > 1:
+                packed = tensor_model_parallel_all_gather(packed, dim=0)
+            return state, merge_tp_argmax(packed, tp_size)
+
+        state, bias = self.markov_step(state, prev_tokens, context)
+        return state, self.markov_argmax(base_logits, bias)
 
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids
