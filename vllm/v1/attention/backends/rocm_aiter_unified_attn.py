@@ -24,14 +24,16 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.backends.rocm_attn import (
     RocmAttentionBackend,
     RocmAttentionImpl,
     RocmAttentionMetadata,
     RocmAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.utils import set_triton_ptr_range
+from vllm.v1.attention.backends.utils import (
+    set_triton_ptr_range,
+    split_decodes_and_prefills,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -311,6 +313,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         if attn_metadata is None:
             # Profiling run.
             return output.fill_(0)
+        assert isinstance(attn_metadata, RocmAiterUnifiedAttentionMetadata)
 
         # IMPORTANT!
         # NOTE(woosuk): With piece-wise CUDA graphs, this method is executed in
