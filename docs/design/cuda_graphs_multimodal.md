@@ -40,6 +40,10 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
     For Qwen2-VL and Qwen2.5-VL only FA2 and FA3 has been tested.
     Encoder CUDA Graph has also been tested with AMD MI350X (gfx950) used `--mm-encoder-attn-backend=FLASH_ATTN` (the ROCm default).
 
+### LLaVA-OneVision capture limits
+
+LLaVA-OneVision declares each vision tile as a fixed-size item on its encoder path. The manager captures integer tile counts using the path's minimum token budget. For the usual 729-token tiles, the default `encoder_cudagraph_max_token_budget` of 5120 covers up to seven image tiles or video frames per batch. Larger any-resolution images and videos with more than seven frames use the eager encoder path. Increase `encoder_cudagraph_max_token_budget` or supply `encoder_cudagraph_token_budgets` to capture larger groups within the model and frame limits. For example, a maximum budget of 8192 covers up to eleven 729-token tiles or frames.
+
 ## Motivation
 
 Vision encoder inference incurs CUDA kernel launch overhead on the host side. The overhead is more significant when the batch size is small or image size is small.

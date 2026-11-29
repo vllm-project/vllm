@@ -32,7 +32,6 @@ from vllm.multimodal.parse import (
 from vllm.multimodal.processing import PromptReplacement, PromptUpdate
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
-from vllm.v1.worker.encoder_cudagraph_defs import ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG
 
 from .clip import CLIPVisionModel
 from .interfaces import (
@@ -579,70 +578,22 @@ class LlavaOnevisionForConditionalGeneration(
             counts.append(count)
         return counts
 
-    def _encoder_cudagraph_token_budgets(self) -> list[int]:
-        from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
-
-        vllm_config = getattr(self, "vllm_config", None)
-        if vllm_config is None:
-            return []
-
-        comp_config = vllm_config.compilation_config
-        user_budgets = list(comp_config.encoder_cudagraph_token_budgets or [])
-        if user_budgets:
-            return sorted(user_budgets)
-
-        min_budget, max_budget = self.get_encoder_cudagraph_budget_range(vllm_config)
-        user_max_vision_items = getattr(
-            comp_config, "encoder_cudagraph_max_vision_items_per_batch", 0
-        )
-        effective_min = (
-            max(min_budget, user_max_vision_items)
-            if user_max_vision_items > 0
-            else min_budget
-        )
-        # The padding axis must match the bucket the manager uses for replay.
-        return EncoderCudaGraphManager._generate_budgets(
-            effective_min, max_budget, comp_config.encoder_cudagraph_max_token_budget
-        )
-
-    def _encoder_padding_axis_values(self) -> tuple[int, ...]:
-        budgets = self._encoder_cudagraph_token_budgets()
-        if not budgets:
-            return (0,)
-
-        tokens_per_tile = self._encoder_tokens_per_tile()
-        max_padding = 0
-        previous_budget = 0
-        for budget in budgets:
-            bucket_tiles = (budget + tokens_per_tile - 1) // tokens_per_tile
-            min_tiles = previous_budget // tokens_per_tile + 1
-            max_padding = max(max_padding, bucket_tiles - min_tiles)
-            previous_budget = budget
-        return tuple(range(max_padding + 1))
-
-    def _encoder_padding_axis(self, total_tiles: int) -> int:
-        budgets = self._encoder_cudagraph_token_budgets()
-        if not budgets:
-            return 0
-        tokens_per_tile = self._encoder_tokens_per_tile()
-        raw_tokens = total_tiles * tokens_per_tile
-        budget = next((b for b in budgets if b >= raw_tokens), None)
-        if budget is None:
-            return 0
-        bucket_tiles = (budget + tokens_per_tile - 1) // tokens_per_tile
-        return max(bucket_tiles - total_tiles, 0)
-
     def get_encoder_cudagraph_config(self):
-        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
 
         return EncoderCudaGraphConfig(
             modalities=["image", "video"],
             buffer_keys=["pixel_values"],
             out_hidden_size=self.config.text_config.hidden_size,
             max_frames_per_video=_MAX_FRAMES_PER_VIDEO,
-            capture_axes=(self._encoder_padding_axis_values(),)
-            if hasattr(self, "vllm_config")
-            else (),
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._encoder_tokens_per_tile(),
+                )
+            },
         )
 
     def get_encoder_cudagraph_budget_range(
@@ -706,28 +657,13 @@ class LlavaOnevisionForConditionalGeneration(
 
         if modality == "video":
             selected_videos = [pixel_items[i] for i in indices]
-            selected: dict[str, Any] = {"pixel_values_videos": selected_videos}
-            if hasattr(self, "vllm_config"):
-                total_tiles = sum(int(item.shape[0]) for item in selected_videos)
-                selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] = (
-                    self._encoder_padding_axis(total_tiles),
-                )
-            return selected
+            return {"pixel_values_videos": selected_videos}
 
         image_sizes = mm_kwargs.get("image_sizes")
         tile_counts = self._get_image_tile_counts(pixel_items, image_sizes)
         selected_pixels = [pixel_items[i][: tile_counts[i]] for i in indices]
         selected_sizes = None if image_sizes is None else image_sizes[indices]
-        selected = {
-            "pixel_values": selected_pixels,
-            "image_sizes": selected_sizes,
-        }
-        if hasattr(self, "vllm_config"):
-            total_tiles = sum(int(item.shape[0]) for item in selected_pixels)
-            selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] = (
-                self._encoder_padding_axis(total_tiles),
-            )
-        return selected
+        return {"pixel_values": selected_pixels, "image_sizes": selected_sizes}
 
     def get_max_frames_per_video(self) -> int:
         return _MAX_FRAMES_PER_VIDEO
@@ -757,15 +693,9 @@ class LlavaOnevisionForConditionalGeneration(
     ):
         from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphCaptureInputs
 
-        del max_batch_size, max_frames_per_batch
+        del max_batch_size, max_frames_per_batch, axis_keys
         assert path == "default"
-        tokens_per_tile = self._encoder_tokens_per_tile()
-        bucket_tiles = max(
-            (token_budget + tokens_per_tile - 1) // tokens_per_tile,
-            1,
-        )
-        padding_tiles = int(axis_keys[0]) if axis_keys else 0
-        num_tiles = max(bucket_tiles - padding_tiles, 1)
+        num_tiles = max(token_budget // self._encoder_tokens_per_tile(), 1)
         vision_config = self.config.vision_config
         pixel_values = torch.zeros(
             (

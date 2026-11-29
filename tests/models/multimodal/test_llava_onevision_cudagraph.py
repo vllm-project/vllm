@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fusion.mm_input_norm import (
     FusedMMInputNorm,
     IdentityInputNorm,
@@ -15,9 +15,6 @@ from vllm.model_executor.models.llava_onevision import (
     LlavaOnevisionForConditionalGeneration,
 )
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
-from vllm.v1.worker.encoder_cudagraph_defs import (
-    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
-)
 
 
 def _model_stub():
@@ -113,16 +110,15 @@ def test_llava_onevision_capture_buffer_matches_replay_input(device_normalize):
         lambda: 729,
     )
     capture = model.prepare_encoder_cudagraph_capture_inputs(
-        token_budget=4096,
+        token_budget=3 * 729,
         max_batch_size=8,
         max_frames_per_batch=16,
         device=torch.device("cpu"),
         dtype=torch.float32,
     )
-    # ceil(4096 / 729) = 6. Using floor would under-allocate the graph
-    # buffer and make a valid 6-tile replay impossible.
+    # The path budget is an exact number of tiles, with the replay dtype.
     captured_pixels = capture.values["pixel_values"]
-    assert captured_pixels.shape[0] == 6
+    assert captured_pixels.shape[0] == 3
     assert captured_pixels.dtype == (torch.uint8 if device_normalize else torch.float32)
 
 
@@ -203,87 +199,34 @@ def test_llava_onevision_image_token_count_matches_eager_merge(height, width):
     assert model._get_image_output_tokens(image_size) == expected.shape[0]
 
 
-def _set_explicit_encoder_budgets(model, budgets):
-    object.__setattr__(
-        model,
-        "vllm_config",
-        SimpleNamespace(
-            compilation_config=SimpleNamespace(
-                encoder_cudagraph_token_budgets=list(budgets),
-            ),
-        ),
-    )
-
-
-def test_llava_onevision_auto_budgets_match_encoder_manager(monkeypatch):
+@pytest.mark.parametrize("max_budget", [5120, 8192])
+def test_llava_onevision_fixed_tile_budgets_match_capture(monkeypatch, max_budget):
     _patch_encoder_tokens(monkeypatch)
     model = _model_stub()
-    object.__setattr__(
-        model,
-        "vllm_config",
-        SimpleNamespace(
-            compilation_config=CompilationConfig(
-                encoder_cudagraph_token_budgets=[],
-                encoder_cudagraph_max_vision_items_per_batch=2000,
-            ),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=10000),
-            model_config=SimpleNamespace(max_model_len=10000),
-        ),
-    )
-    config = model.vllm_config.compilation_config
-    expected = EncoderCudaGraphManager._generate_budgets(
-        2000, 10000, config.encoder_cudagraph_max_token_budget
-    )
-    assert model._encoder_cudagraph_token_budgets() == expected
-    assert model._encoder_padding_axis(3) == 1
-
-
-def test_llava_onevision_capture_axis_covers_explicit_budget_padding(monkeypatch):
-    _patch_encoder_tokens(monkeypatch)
-    model = _model_stub()
-    _set_explicit_encoder_budgets(model, [8192])
     config = model.get_encoder_cudagraph_config()
-    assert config.capture_axes == (tuple(range(12)),)
+    assert config.capture_axes == ()
+    item_tokens = config.paths["default"].min_token_budget
+    assert item_tokens == 729
 
-
-def test_llava_onevision_select_items_returns_padding_axis(monkeypatch):
-    _patch_encoder_tokens(monkeypatch)
-    model = _model_stub()
-    _set_explicit_encoder_budgets(model, [8192])
-    pixels = [torch.empty(3, 3, 384, 384)]
-    selected = model.select_encoder_cudagraph_items(
-        {
-            "pixel_values": pixels,
-            "image_sizes": torch.tensor([[384, 768]]),
-        },
-        [0],
-    )
-    assert selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] == (9,)
-
-
-def test_llava_onevision_capture_axis_restores_exact_tile_count(monkeypatch):
-    _patch_encoder_tokens(monkeypatch)
-    model = _model_stub()
-    _set_explicit_encoder_budgets(model, [8192])
-    capture = model.prepare_encoder_cudagraph_capture_inputs(
-        token_budget=8192,
-        max_batch_size=1,
-        max_frames_per_batch=4,
-        device=torch.device("cpu"),
-        dtype=torch.float32,
-        axis_keys=(9,),
-    )
-    assert capture.values["pixel_values"].shape[0] == 3
-
-
-def test_llava_onevision_video_selection_uses_total_frames_axis(monkeypatch):
-    _patch_encoder_tokens(monkeypatch)
-    model = _model_stub()
-    _set_explicit_encoder_budgets(model, [8192])
-    selected = model.select_encoder_cudagraph_items(
-        {"pixel_values_videos": [torch.empty(4, 3, 384, 384)]}, [0]
-    )
-    assert selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] == (8,)
+    budgets = EncoderCudaGraphManager._item_multiple_budgets(item_tokens, max_budget)
+    assert budgets == [729 * count for count in range(1, max_budget // 729 + 1)]
+    for budget in budgets:
+        count = budget // 729
+        capture = model.prepare_encoder_cudagraph_capture_inputs(
+            token_budget=budget,
+            max_batch_size=8,
+            max_frames_per_batch=16,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        pixels = capture.values["pixel_values"]
+        assert pixels.shape == (count, 3, 384, 384)
+        selected = model.select_encoder_cudagraph_items(
+            {"pixel_values_videos": [pixels]}, [0]
+        )
+        assert set(selected) == {"pixel_values_videos"}
+        replay = model.prepare_encoder_cudagraph_replay_buffers(selected, 8, 16)
+        assert replay.values["pixel_values"].shape == pixels.shape
 
 
 def test_llava_onevision_missing_image_sizes_matches_eager_merge(monkeypatch):
