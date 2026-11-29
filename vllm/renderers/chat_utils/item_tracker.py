@@ -572,24 +572,22 @@ class AsyncMultiModalItemTracker(BaseMultiModalItemTracker[_AsyncMultiModalItem]
         item_groups = list(self._items_by_modality.items())
         # Break the parser <-> tracker reference cycle once items are snapshotted.
         self._items_by_modality.clear()
-        items = [item for _, group in item_groups for item in group]
-        results = await asyncio.gather(
-            *(item() for item in items), return_exceptions=True
-        )
-        for result in results:
-            if isinstance(result, BaseException):
-                # Gathering with return_exceptions=True lets every task finish
-                # (or itself fail) before we raise, instead of abandoning
-                # still-in-flight fetches (real network/thread-pool work) the
-                # moment the first one fails.
-                raise result
-
         resolved_items_by_modality: dict[str, list[Any]] = {}
-        result_idx = 0
         for modality, group in item_groups:
-            next_result_idx = result_idx + len(group)
-            resolved_items_by_modality[modality] = results[result_idx:next_result_idx]
-            result_idx = next_result_idx
+            if modality == "prompt_embeds":
+                resolved_items_by_modality[modality] = [await item() for item in group]
+                continue
+
+            results = await asyncio.gather(
+                *(item() for item in group), return_exceptions=True
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    # Gathering with return_exceptions=True lets every task
+                    # finish (or itself fail) before we raise, instead of
+                    # abandoning in-flight network or thread-pool work.
+                    raise result
+            resolved_items_by_modality[modality] = results
 
         mm_processor = (
             self.mm_processor if self._model_config.is_multimodal_model else None

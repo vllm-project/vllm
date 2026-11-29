@@ -33,6 +33,7 @@ from vllm.renderers.chat_utils.content_parser import (
     PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX,
     PROMPT_EMBEDS_PLACEHOLDER_TOKEN,
 )
+from vllm.renderers.embed_utils import safe_load_prompt_embeds
 from vllm.renderers.hf import (
     _PROMPT_EMBEDS_PLACEHOLDER_SPAN_MISMATCH_ERROR,
     HfRenderer,
@@ -43,7 +44,6 @@ from vllm.renderers.hf import (
     _expand_prompt_embeds_placeholders,
     _filter_prompt_embeds_by_template,
 )
-from vllm.renderers.embed_utils import safe_load_prompt_embeds
 from vllm.utils.sparse_utils import TensorDecodeBudget
 
 # Cover distinct tokenizer families:
@@ -125,18 +125,32 @@ def test_prompt_embeds_keys_registered():
 
 
 def test_prompt_embeds_decode_budget_is_shared(monkeypatch):
-    tensor = torch.ones(2, _MOCK_HIDDEN_SIZE, dtype=_MOCK_DTYPE)
-    per_tensor_bytes = tensor.numel() * tensor.element_size()
+    tensor = torch.randn(64, _MOCK_HIDDEN_SIZE, dtype=_MOCK_DTYPE)
+    payload = _encode_tensor(tensor)
+    archive_bytes = len(base64.b64decode(payload))
     monkeypatch.setattr(
-        "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES", per_tensor_bytes
+        "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES", archive_bytes
     )
     budget = TensorDecodeBudget()
 
-    safe_load_prompt_embeds(_make_mock_model_config(), _encode_tensor(tensor), budget)
+    safe_load_prompt_embeds(_make_mock_model_config(), payload, budget)
     with pytest.raises(VLLMValidationError, match="request limit"):
-        safe_load_prompt_embeds(
-            _make_mock_model_config(), _encode_tensor(tensor), budget
-        )
+        safe_load_prompt_embeds(_make_mock_model_config(), payload, budget)
+
+
+def test_prompt_embeds_decode_budget_includes_combined_buffer(monkeypatch):
+    tensor = torch.ones(2, _MOCK_HIDDEN_SIZE, dtype=_MOCK_DTYPE)
+    token_ids = list(range(12))
+    positions = [(2, tensor.shape[0]), (6, tensor.shape[0])]
+    total_bytes = 2 * tensor.numel() * tensor.element_size() + (
+        len(token_ids) * tensor.shape[1] * tensor.element_size()
+    )
+    monkeypatch.setattr(
+        "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES", total_bytes - 1
+    )
+
+    with pytest.raises(VLLMValidationError, match="combined prompt"):
+        _build_mixed_prompt_embeds(token_ids, [tensor, tensor], positions)
 
 
 def test_ensure_placeholder_token_is_single_token_and_idempotent(tokenizer):

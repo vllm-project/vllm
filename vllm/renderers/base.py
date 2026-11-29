@@ -766,14 +766,14 @@ class BaseRenderer(ABC, Generic[_T]):
             )
 
         budget = TensorDecodeBudget()
-        return await asyncio.gather(
-            *(
-                self._render_prompt_async(
+        rendered_prompts = []
+        for prompt in prompts:
+            rendered_prompts.append(
+                await self._render_prompt_async(
                     prompt, prompt_embeds_budget=budget
                 )
-                for prompt in prompts
             )
-        )
+        return rendered_prompts
 
     @abstractmethod
     def render_messages(
