@@ -127,13 +127,9 @@ class CompressedTensorsW8A8Int8(CompressedTensorsScheme):
                     "Compressed-tensors W8A8 INT8 backend cannot use "
                     "pre-processed weights"
                 )
-            layer._already_called_process_weights_after_loading = True
             return
 
-        if getattr(layer, "_already_called_process_weights_after_loading", False):
-            return
         self.kernel.process_weights_after_loading(layer)
-        layer._already_called_process_weights_after_loading = True
 
     def apply_weights(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None
