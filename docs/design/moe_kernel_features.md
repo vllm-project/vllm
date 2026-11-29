@@ -84,6 +84,14 @@ HPC fused MoE does not implement this clamp. Models requiring a SwiGLU limit
 exclude HPC during kernel selection; explicitly requesting HPC fails rather
 than silently running an unclamped activation.
 
+ROCm AITER fused MoE applies this clamp to FP8 experts (block, per-tensor and
+per-channel weight scales) from AITER v0.1.30
+([ROCm/aiter#7019](https://github.com/ROCm/aiter/pull/7019)). With an older
+AITER, `VLLM_ROCM_USE_AITER=1` logs a warning and runs the FP8 experts of
+models that set a limit on another backend (Triton), which is slower; an
+explicit AITER MoE request (`--moe-backend aiter` or
+`VLLM_ROCM_USE_AITER_MOE=1`) fails when the model is built.
+
 As with the backends, some experts support applying topk weights on the input activations. The entries in the column in this table only apply to the non-modular experts.
 
 Most experts flavors include an equivalent modular interface which will be a subclass of `FusedMoEExpertsModular`.
