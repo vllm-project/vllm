@@ -767,7 +767,7 @@ def test_partial_tail_store_skips_a_boundary_past_the_hashes():
     jobs = _partial_tail_store_jobs(scheduler, output)
 
     assert jobs == {}
-    scheduler.manager.prepare_store.assert_not_called()
+    _as_mock(scheduler.manager.prepare_store).assert_not_called()
 
 
 def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
@@ -4217,10 +4217,10 @@ def test_overwrite_store_jobs_keep_null_placeholders(request_runner):
 
     assert [
         (
-            job.src_spec.block_ids.tolist(),
-            job.src_spec.group_sizes,
-            job.src_spec.block_indices,
-            job.dst_spec.offload_keys,
+            cast(GPULoadStoreSpec, job.src_spec).block_ids.tolist(),
+            cast(GPULoadStoreSpec, job.src_spec).group_sizes,
+            cast(GPULoadStoreSpec, job.src_spec).block_indices,
+            cast(MockLoadStoreSpec, job.dst_spec).offload_keys,
         )
         for job in store_jobs.values()
     ] == [
@@ -4257,7 +4257,7 @@ def test_overwrite_keeps_chunk_of_block_with_same_data(request_runner):
     overwrite_handler._overwrite_map.add([kept, overwritten])
 
     assert overwrite_handler._overwrite_map.take_overwritten(
-        {10: "b10", 20: "b99"}
+        cast(dict[int, OffloadKey | None], {10: "b10", 20: "b99"})
     ) == [overwritten]
     assert overwrite_handler._overwrite_map.by_block == {10: [kept], 11: [kept]}
 
@@ -4300,7 +4300,10 @@ def test_overwrite_map_keeps_the_chunks_of_a_written_load():
     overwrite_map = OverwriteMap()
     chunk = GpuChunk("k1", 0, 0, (10, 11), ("b10", "b11"))
     overwrite_map.add_load("r", [chunk])
-    assert overwrite_map.take_overwritten({10: "b10"}) == []
+    assert (
+        overwrite_map.take_overwritten(cast(dict[int, OffloadKey | None], {10: "b10"}))
+        == []
+    )
 
     overwrite_map.complete_load("r", written=True)
 
@@ -4363,7 +4366,10 @@ def test_overwrite_stores_one_copy_of_a_key(request_runner):
     overwrite_handler._build_overwrite_store_jobs(sink)
     store_jobs = sink.jobs
 
-    assert [job.dst_spec.offload_keys for job in store_jobs.values()] == [["k1"]]
+    assert [
+        cast(MockLoadStoreSpec, job.dst_spec).offload_keys
+        for job in store_jobs.values()
+    ] == [["k1"]]
     assert overwrite_handler._overwrite_map.by_block == {}
 
 
@@ -4398,7 +4404,9 @@ def test_copy_destination_keeps_the_block_key_of_its_owner(request_runner):
     )
     scheduler = runner.connector_scheduler
     overwrite_handler = _on_overwrite(scheduler)
-    overwrite_handler._allocated_block_keys = {5: "b5"}
+    overwrite_handler._allocated_block_keys = cast(
+        dict[int, OffloadKey | None], {5: "b5"}
+    )
     scheduler_output = SimpleNamespace(
         scheduled_new_reqs=[],
         scheduled_cached_reqs=SimpleNamespace(
