@@ -21,6 +21,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
+from .deployment import SUPPORTED_CAPABILITIES
 from .layout import EP_SIZES, HIDDEN, INTER, NUM_EXPERTS, TOPK
 
 if TYPE_CHECKING:
@@ -31,8 +32,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
     from .runtime import Qwen4MegaMoEWeights, Qwen4MegaMoEWorkspace
-
-_SUPPORTED_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 
 # Layer parameter behind each per-expert tensor the megakernel reads.
 _KERNEL_PARAMS = (
@@ -50,7 +49,7 @@ _warmed_up: weakref.WeakSet[Qwen4MegaMoEWorkspace] = weakref.WeakSet()
 def supports_current_device() -> bool:
     capability = current_platform.get_device_capability()
     return capability is not None and (
-        (capability.major, capability.minor) in _SUPPORTED_CAPABILITIES
+        (capability.major, capability.minor) in SUPPORTED_CAPABILITIES
     )
 
 
