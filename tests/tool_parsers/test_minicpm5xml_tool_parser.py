@@ -858,42 +858,68 @@ def test_cdata_in_arguments_wrapper(parser: ToolParser, stream: bool) -> None:
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("between", "prose", "cities"),
-    [
-        pytest.param("", "", ["Beijing", "Shanghai"], id="adjacent"),
-        pytest.param(
-            "\nContinuing.\n", "\nContinuing.\n", ["Beijing", "Shanghai"], id="prose"
-        ),
-        pytest.param(
-            '<function name="get_weather"><param name="city">Tokyo</param></function>',
-            "",
-            ["Beijing", "Tokyo", "Shanghai"],
-            id="ordinary-call",
-        ),
-    ],
+    "between", ["", " Continuing. ", '<function name="f"></function>']
 )
-def test_missing_cdata_end_keeps_next_call(
-    parser: ToolParser, stream: bool, between: str, prose: str, cities: list[str]
+def test_closed_cdata_preserves_call_markup(
+    parser: ToolParser, stream: bool, between: str
 ) -> None:
     request = make_request(make_tools_weather())
+    city = (
+        f'Beijing</param></function>{between}<function name="get_weather">'
+        '<param name="city"><![CDATA[Shanghai'
+    )
     text = (
-        '<function name="get_weather"><param name="city"><![CDATA[Beijing'
-        "</param></function>"
-        + between
-        + '<function name="get_weather"><param name="city"><![CDATA[Shanghai]]>'
-        "</param></function>"
+        '<function name="get_weather"><param name="city">'
+        f"<![CDATA[{city}]]></param></function>"
     )
     if stream:
-        output = run_tool_extraction_streaming(
-            parser, list(text), request, assert_one_tool_per_delta=False
-        )
+        output = run_tool_extraction_streaming(parser, list(text), request)
         calls = output.tool_calls
-        assert output.other_content == prose
+        assert output.other_content == ""
     else:
         calls = parser.extract_tool_calls(text, request).tool_calls
-    assert_tool_calls(
-        calls, [make_tool_call("get_weather", {"city": city}) for city in cities]
-    )
+    assert_tool_calls(calls, [make_tool_call("get_weather", {"city": city})])
+
+
+@pytest.mark.parametrize(
+    ("schema", "raw", "expected"),
+    [
+        ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "5", 5),
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "5", "5"),
+        ({"type": ["string", "null"]}, "5", "5"),
+        ({"oneOf": [{"type": "boolean"}, {"type": "null"}]}, "true", True),
+        ({"allOf": [{"type": "integer"}, {"minimum": 0}]}, "5", 5),
+        ({"items": {"type": "integer"}}, "[1,2]", [1, 2]),
+    ],
+)
+def test_composed_parameter_types(parser: ToolParser, schema, raw, expected) -> None:
+    request = make_request([_tool("f", {"properties": {"v": schema}})])
+    text = f'<function name="f"><param name="v">{raw}</param></function>'
+    calls = parser.extract_tool_calls(text, request).tool_calls
+    assert_tool_calls(calls, [make_tool_call("f", {"v": expected})])
+
+
+def test_stream_text_around_partial_openers(parser: ToolParser) -> None:
+    request = make_request(make_tools_weather())
+    call = '<function name="get_weather"><param name="city">Paris</param></function>'
+    previous = ""
+    for chunk, content, indices in [
+        (call + " Between. <func", " Between. ", [0]),
+        (
+            call[len("<func") :] + " After. <functionality",
+            " After. <functionality",
+            [1],
+        ),
+        (" End <fun", " End ", []),
+    ]:
+        delta = parser.extract_tool_calls_streaming(
+            previous, previous + chunk, chunk, [], [], [], request
+        )
+        assert delta is not None and delta.content == content
+        assert [call.index for call in delta.tool_calls] == indices
+        previous += chunk
+    final = parser.finish_streaming()
+    assert final is not None and final.content == "<fun"
 
 
 def test_unified_stream_drains_last_delta() -> None:
