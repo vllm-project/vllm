@@ -22,6 +22,7 @@ from tests.quantization.utils import (
     quant_config_args,
 )
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from tests.utils import multi_gpu_test
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm._custom_ops import scaled_fp4_quant
@@ -57,6 +58,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle.base import RequantizationSourceExperts
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     _backend_activation_key,
@@ -272,31 +274,34 @@ def test_online_linear_methods_resolve_activation_quant_key(
 
 
 @pytest.mark.parametrize(
-    ("layer_kind", "layer_cls", "weight_key", "raises"),
+    ("layer_kind", "layer_cls", "weight_key", "accepted", "error"),
     [
-        ("linear", _TestLinear, kFp8StaticTensorSym, True),
-        ("linear", _TestLinear, kFp8Static128BlockSym, True),
-        ("linear", _TestLinear, kMxfp8Static, True),
-        ("linear", _TestLinear, kMxfp4Static, False),
-        ("linear", _TestLinear, kNvfp4Static, True),
-        ("moe", _TestRoutedExperts, kFp8StaticTensorSym, True),
-        ("moe", _TestRoutedExperts, kFp8Static128BlockSym, True),
-        ("moe", _TestRoutedExperts, kFp8StaticChannelSym, True),
-        ("moe", _TestRoutedExperts, kMxfp8Static, True),
-        ("moe", _TestRoutedExperts, kMxfp4Static, False),
+        ("linear", _TestLinear, kFp8StaticTensorSym, (), "activation override"),
+        ("linear", _TestLinear, kFp8Static128BlockSym, (), "activation override"),
+        ("linear", _TestLinear, kMxfp8Static, (), "activation override"),
+        ("linear", _TestLinear, kMxfp4Static, None, None),
+        ("linear", _TestLinear, kNvfp4Static, (), "activation override"),
+        ("moe", _TestRoutedExperts, kFp8StaticTensorSym, (), "activation override"),
+        ("moe", _TestRoutedExperts, kFp8Static128BlockSym, (), "activation override"),
+        ("moe", _TestRoutedExperts, kFp8StaticChannelSym, (), "activation override"),
+        ("moe", _TestRoutedExperts, kMxfp8Static, (kMxfp8Dynamic,), "supports only"),
+        ("moe", _TestRoutedExperts, kMxfp4Static, None, None),
     ],
 )
-@pytest.mark.parametrize("activation_quant_key", [None, kFp8DynamicTensorSym])
+@pytest.mark.parametrize(
+    "activation_quant_key", [None, kFp8DynamicTensorSym, kMxfp8Dynamic]
+)
 def test_online_activation_override(
-    layer_kind, layer_cls, weight_key, activation_quant_key, raises
+    layer_kind, layer_cls, weight_key, accepted, error, activation_quant_key
 ) -> None:
-    """Only MXFP4 online methods honor an activation override, `null` included."""
+    """MXFP4 online methods honor any activation override, `null` included;
+    the MXFP8 MoE method honors only MXFP8 activations; others reject one."""
     args = QuantizationConfigArgs(
         **{layer_kind: QuantSpec(weight=weight_key, activation=activation_quant_key)}
     )
     config = OnlineQuantizationConfig(args)
-    if raises:
-        with pytest.raises(NotImplementedError, match="activation override"):
+    if accepted is not None and activation_quant_key not in accepted:
+        with pytest.raises(NotImplementedError, match=error):
             config.resolve_quant_method_cls(layer_cls, layer_kind)
         return
 
@@ -2293,7 +2298,16 @@ def test_nvfp4_one_sided_rejects_unsupported_input_dtype(input_dtype: torch.dtyp
             id="targets_activation_override",
         ),
         pytest.param(
-            "vllm-project/Qwen3-0.6B-MXFP8",
+            GRANITE_MODEL_NAME,
+            "online",
+            {"moe": {"weight": "mxfp8", "activation": "mxfp8"}},
+            UnquantizedLinearMethod,
+            Mxfp8OnlineMoEMethod,
+            {},
+            id="mxfp8_moe_mxfp8_activation",
+        ),
+        pytest.param(
+            "vllm/Qwen3-0.6B-MXFP8",
             None,
             {"linear": "fp8_per_channel"},
             Fp8PtpcOnlineLinearMethod,
@@ -2358,7 +2372,11 @@ def test_online_quantization(
     if current_platform.is_rocm():
         monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1" if use_rocm_aiter else "0")
         rocm_aiter_ops.refresh_env_variables()
-        if not use_rocm_aiter and "activation" in str(online_quant_args):
+        if (
+            not use_rocm_aiter
+            and expected_moe_cls is Mxfp4OnlineMoEMethod
+            and "activation" in str(online_quant_args)
+        ):
             pytest.skip("Only AITER computes BF16 activations for MXFP4 MoE.")
 
     if current_platform.is_xpu():
@@ -2413,7 +2431,7 @@ def test_online_quantization(
             assert_source_weights_released,
         )
 
-    if model_name == "vllm-project/Qwen3-0.6B-MXFP8":
+    if model_name == "vllm/Qwen3-0.6B-MXFP8":
         original_process = Fp8PtpcOnlineLinearMethod.process_weights_after_loading
 
         def assert_source_weights_released(method, layer) -> None:
@@ -2489,7 +2507,7 @@ def test_online_quantization(
     if model_name == PARTIALLY_PREQUANTIZED_MODEL_NAME:
         o_proj = model.model.layers[1].self_attn.o_proj
         moe = model.model.layers[0].mlp.experts
-    elif model_name == "vllm-project/Qwen3-0.6B-MXFP8":
+    elif model_name == "vllm/Qwen3-0.6B-MXFP8":
         o_proj = model.model.layers[0].self_attn.o_proj
         moe = None
     elif model_name in (NVFP4_MOE_MODEL_NAME, MODELOPT_NVFP4_MOE_MODEL_NAME):
@@ -2507,10 +2525,14 @@ def test_online_quantization(
     moe_args = (
         online_quant_args.get("moe") if isinstance(online_quant_args, dict) else None
     )
-    if (isinstance(moe_args, dict) and "activation" in moe_args) or isinstance(
-        target_specs.get("*experts*"), dict
-    ):
-        assert moe._quant_method.activation_quant_key is None
+    moe_spec = moe_args if isinstance(moe_args, dict) else target_specs.get("*experts*")
+    if isinstance(moe_spec, dict) and "activation" in moe_spec:
+        activation = moe_spec["activation"]
+        assert moe._quant_method.activation_quant_key == (
+            None if activation is None else QUANT_KEY_NAMES[activation]
+        )
+    if expected_moe_cls is Mxfp8OnlineMoEMethod and on_gfx942() and use_rocm_aiter:
+        assert moe._quant_method.fp8_backend == Fp8MoeBackend.AITER_TRITON_MXFP8_MXFP8
 
     if model_name == PARTIALLY_PREQUANTIZED_MODEL_NAME and isinstance(
         o_proj.quant_method.kernel, (MarlinMxfp8LinearKernel, HummingMxfp8LinearKernel)
@@ -2989,6 +3011,31 @@ def test_online_nvfp4_per_token_moe(vllm_runner, monkeypatch) -> None:
         llm.apply_model(check_model)
         outputs = llm.generate_greedy(["Hello my name is"], max_tokens=4)
         print(outputs[0][1])
+
+
+def _check_loaded_ep_experts(model: torch.nn.Module) -> None:
+    experts = next(
+        layer for layer in model.modules() if isinstance(layer, RoutedExperts)
+    )
+    assert experts.expert_map is not None
+    num_local = (experts.expert_map >= 0).sum().item()
+    assert 0 < num_local < experts.expert_map.numel()
+    assert experts.w2_weight.shape[0] == num_local
+    assert getattr(experts, "w2_input_scale", None) is None
+
+
+@multi_gpu_test(num_gpus=4)
+def test_modelopt_nvfp4_mxfp4_ep_loads_local_experts(vllm_runner, monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    with vllm_runner(
+        MODELOPT_NVFP4_MOE_MODEL_NAME,
+        quantization="mxfp4",
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enforce_eager=True,
+        max_model_len=256,
+    ) as llm:
+        llm.apply_model(_check_loaded_ep_experts)
 
 
 @pytest.mark.skipif(
@@ -3814,7 +3861,7 @@ def test_online_nvfp4_quantizes_original_expert_weights(staging_device: str) -> 
         # time, so the peak stays close to the model memory instead of holding the
         # whole serialized model next to the requantized one.
         (
-            "vllm-project/Qwen3-0.6B-MXFP8",
+            "vllm/Qwen3-0.6B-MXFP8",
             0.76,
             {"quantization_config": {"linear": "fp8_per_channel"}},
         ),
