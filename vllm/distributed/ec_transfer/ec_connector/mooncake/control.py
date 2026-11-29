@@ -125,9 +125,9 @@ class ControlClient:
                 socket_to_peer.pop(socket, None)
                 with contextlib.suppress(Exception):
                     socket.disable_monitor()
-                if monitor is not None:
-                    # Drain the stop event before allocating a replacement;
-                    # libzmq owns an internal socket for every monitor.
+                if monitor is not None and not self._closed:
+                    # Drain the stop event before opening a replacement. During
+                    # shutdown no replacement is opened, so skip this wait.
                     stop_deadline = time.monotonic() + 0.1
                     while time.monotonic() < stop_deadline:
                         try:

@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mooncake connector cache-state and control-client lifecycle tests."""
 
+import contextlib
 import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -141,6 +142,26 @@ def _assert_expired_and_no_load(conn: ECMooncakeScheduler, mm_hash: str) -> None
     assert conn._transfers.begin_load(mm_hash, _TRANSFER_ID, "r2") is None
 
 
+@contextlib.contextmanager
+def _run_server_thread(
+    target: Callable[[], None],
+    ready: queue.Queue[Any],
+    stop: threading.Event,
+    timeout: float,
+) -> Iterator[Any]:
+    server = threading.Thread(target=target, daemon=True)
+    server.start()
+    try:
+        result = ready.get(timeout=timeout)
+        if isinstance(result, Exception):
+            raise result
+        yield result
+    finally:
+        stop.set()
+        server.join(timeout=5)
+        assert not server.is_alive()
+
+
 @pytest.fixture
 def mooncake_control_server() -> Iterator[tuple[list[str], list[int]]]:
     ready: queue.Queue[list[str] | Exception] = queue.Queue(maxsize=1)
@@ -179,19 +200,8 @@ def mooncake_control_server() -> Iterator[tuple[list[str], list[int]]]:
                 socket.close(linger=0)
             context.term()
 
-    server = threading.Thread(target=serve, daemon=True)
-    server.start()
-    result = ready.get(timeout=10)
-    if isinstance(result, Exception):
-        stop.set()
-        server.join(timeout=5)
-        raise result
-    try:
+    with _run_server_thread(serve, ready, stop, timeout=10) as result:
         yield result, requests
-    finally:
-        stop.set()
-        server.join(timeout=5)
-        assert not server.is_alive()
 
 
 def _track_control_sockets(
@@ -249,22 +259,26 @@ def test_control_client_keeps_different_peers_in_flight_concurrently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sockets, context_class = _track_control_sockets(monkeypatch)
-    ready: queue.Queue[list[str]] = queue.Queue(maxsize=1)
+    ready: queue.Queue[list[str] | Exception] = queue.Queue(maxsize=1)
     stop = threading.Event()
 
     def serve_after_both_requests_arrive() -> None:
-        context = context_class()
-        peers = [context.socket(zmq.REP) for _ in range(2)]
-        addresses = [
-            f"tcp://127.0.0.1:{peer.bind_to_random_port('tcp://127.0.0.1')}"
-            for peer in peers
-        ]
-        poller = zmq.Poller()
-        for peer in peers:
-            poller.register(peer, zmq.POLLIN)
-        ready.put(addresses)
-        pending: list[zmq.Socket] = []
+        context = None
+        peers: list[zmq.Socket] = []
+        ready_sent = False
         try:
+            context = context_class()
+            peers = [context.socket(zmq.REP) for _ in range(2)]
+            addresses = [
+                f"tcp://127.0.0.1:{peer.bind_to_random_port('tcp://127.0.0.1')}"
+                for peer in peers
+            ]
+            poller = zmq.Poller()
+            for peer in peers:
+                poller.register(peer, zmq.POLLIN)
+            ready.put(addresses)
+            ready_sent = True
+            pending: list[zmq.Socket] = []
             while not stop.is_set():
                 for peer, flags in poller.poll(timeout=50):
                     if flags & zmq.POLLIN:
@@ -274,32 +288,34 @@ def test_control_client_keeps_different_peers_in_flight_concurrently(
                     for peer in pending:
                         peer.send_json({"ok": True, "result": {"alive": True}})
                     pending.clear()
+        except Exception as exc:
+            if not ready_sent:
+                ready.put(exc)
+            raise
         finally:
             for peer in peers:
                 peer.close(linger=0)
-            context.term()
+            if context is not None:
+                context.term()
 
-    server = threading.Thread(target=serve_after_both_requests_arrive, daemon=True)
-    server.start()
-    addresses = ready.get(timeout=5)
-    client = control.ControlClient(timeout_ms=3000)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = [
-                executor.submit(client.request, address, {"op": "ping"})
-                for address in addresses
-            ]
-            assert [future.result(timeout=5) for future in futures] == [
-                {"alive": True},
-                {"alive": True},
-            ]
+    with _run_server_thread(
+        serve_after_both_requests_arrive, ready, stop, timeout=5
+    ) as addresses:
+        client = control.ControlClient(timeout_ms=3000)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [
+                    executor.submit(client.request, address, {"op": "ping"})
+                    for address in addresses
+                ]
+                assert [future.result(timeout=5) for future in futures] == [
+                    {"alive": True},
+                    {"alive": True},
+                ]
 
-        assert len(sockets) == 4
-    finally:
-        client.close()
-        stop.set()
-        server.join(timeout=5)
-    assert not server.is_alive()
+            assert len(sockets) == 4
+        finally:
+            client.close()
     assert all(socket.closed for socket in sockets)
 
 
@@ -328,88 +344,102 @@ def test_control_client_evicts_idle_connection_when_peer_disconnects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sockets, context_class = _track_control_sockets(monkeypatch)
-    ready: queue.Queue[int] = queue.Queue(maxsize=1)
+    ready: queue.Queue[int | Exception] = queue.Queue(maxsize=1)
     stop = threading.Event()
+    server_closed = threading.Event()
 
     def serve_once() -> None:
-        context = context_class()
-        socket = context.socket(zmq.REP)
-        port = socket.bind_to_random_port("tcp://127.0.0.1")
-        ready.put(port)
+        context = None
+        socket = None
+        ready_sent = False
         try:
+            context = context_class()
+            socket = context.socket(zmq.REP)
+            port = socket.bind_to_random_port("tcp://127.0.0.1")
+            ready.put(port)
+            ready_sent = True
             while not stop.is_set():
                 if socket.poll(timeout=50, flags=zmq.POLLIN):
                     socket.recv_json()
                     socket.send_json({"ok": True, "result": {"alive": True}})
+        except Exception as exc:
+            if not ready_sent:
+                ready.put(exc)
+            raise
         finally:
-            socket.close(linger=0)
-            context.term()
+            if socket is not None:
+                socket.close(linger=0)
+            if context is not None:
+                context.term()
+            server_closed.set()
 
-    server = threading.Thread(target=serve_once, daemon=True)
-    server.start()
-    address = f"tcp://127.0.0.1:{ready.get(timeout=5)}"
-    client = control.ControlClient(timeout_ms=5000)
-    try:
-        assert client.request(address, {"op": "ping"}) == {"alive": True}
-        assert len(sockets) == 2
-        request_socket = sockets[0]
+    with _run_server_thread(serve_once, ready, stop, timeout=5) as port:
+        address = f"tcp://127.0.0.1:{port}"
+        client = control.ControlClient(timeout_ms=5000)
+        try:
+            assert client.request(address, {"op": "ping"}) == {"alive": True}
+            assert len(sockets) == 2
+            request_socket = sockets[0]
 
-        stop.set()
-        server.join(timeout=5)
-        assert not server.is_alive()
+            stop.set()
+            assert server_closed.wait(timeout=5)
 
-        deadline = time.monotonic() + 5
-        while not request_socket.closed and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert request_socket.closed
-    finally:
-        client.close()
-        stop.set()
-        server.join(timeout=5)
+            deadline = time.monotonic() + 5
+            while not request_socket.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert request_socket.closed
+        finally:
+            client.close()
 
 
 def test_control_client_discards_timed_out_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sockets, context_class = _track_control_sockets(monkeypatch)
-    ready: queue.Queue[int] = queue.Queue(maxsize=1)
+    ready: queue.Queue[int | Exception] = queue.Queue(maxsize=1)
     stop = threading.Event()
     received = threading.Event()
 
     def serve_without_reply() -> None:
-        context = context_class()
-        socket = context.socket(zmq.REP)
-        port = socket.bind_to_random_port("tcp://127.0.0.1")
-        ready.put(port)
+        context = None
+        socket = None
+        ready_sent = False
         try:
+            context = context_class()
+            socket = context.socket(zmq.REP)
+            port = socket.bind_to_random_port("tcp://127.0.0.1")
+            ready.put(port)
+            ready_sent = True
             while not stop.is_set():
                 if socket.poll(timeout=50, flags=zmq.POLLIN):
                     socket.recv_json()
                     received.set()
                     stop.wait()
+        except Exception as exc:
+            if not ready_sent:
+                ready.put(exc)
+            raise
         finally:
-            socket.close(linger=0)
-            context.term()
+            if socket is not None:
+                socket.close(linger=0)
+            if context is not None:
+                context.term()
 
-    server = threading.Thread(target=serve_without_reply, daemon=True)
-    server.start()
-    address = f"tcp://127.0.0.1:{ready.get(timeout=5)}"
-    client = control.ControlClient(timeout_ms=100)
-    try:
-        with pytest.raises(zmq.ZMQError) as error:
-            client.request(address, {"op": "stall"})
-        assert error.value.errno == zmq.ETIMEDOUT
-        assert received.wait(timeout=2)
+    with _run_server_thread(serve_without_reply, ready, stop, timeout=5) as port:
+        address = f"tcp://127.0.0.1:{port}"
+        client = control.ControlClient(timeout_ms=100)
+        try:
+            with pytest.raises(zmq.ZMQError) as error:
+                client.request(address, {"op": "stall"})
+            assert error.value.errno == zmq.ETIMEDOUT
+            assert received.wait(timeout=2)
 
-        deadline = time.monotonic() + 5
-        while sockets and not sockets[0].closed and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert sockets and sockets[0].closed
-    finally:
-        client.close()
-        stop.set()
-        server.join(timeout=5)
-    assert not server.is_alive()
+            deadline = time.monotonic() + 5
+            while sockets and not sockets[0].closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert sockets and sockets[0].closed
+        finally:
+            client.close()
 
 
 def test_control_client_bounds_topology_cache(
