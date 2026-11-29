@@ -68,7 +68,7 @@ class DeepseekV4GroupedWoAWithLoRA(ColumnParallelLinearWithLoRA):
         for lora_b in self.lora_b_stacked:
             lora_b[index] = 0
 
-    def set_lora(
+    def _copy_lora(
         self,
         index: int,
         lora_a: torch.Tensor | list[torch.Tensor],
@@ -76,7 +76,6 @@ class DeepseekV4GroupedWoAWithLoRA(ColumnParallelLinearWithLoRA):
     ):
         assert isinstance(lora_a, torch.Tensor)
         assert isinstance(lora_b, torch.Tensor)
-        self.reset_lora(index)
         if self.tp_size > 1:
             lora_a = self.slice_lora_a(lora_a)
             lora_b = self.slice_lora_b(lora_b)

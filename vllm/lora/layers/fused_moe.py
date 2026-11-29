@@ -408,13 +408,20 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         lora_a: torch.Tensor | list[torch.Tensor],
         lora_b: torch.Tensor | list[torch.Tensor],
     ):
+        self.reset_lora(index)
+        self.adapter_enabled[index : index + 1].fill_(1)
+        self._copy_lora(index, lora_a, lora_b)
+
+    def _copy_lora(
+        self,
+        index: int,
+        lora_a: torch.Tensor | list[torch.Tensor],
+        lora_b: torch.Tensor | list[torch.Tensor],
+    ):
         """Overwrites lora tensors at index."""
         # Make mypy happy
         assert isinstance(lora_a, list)
         assert isinstance(lora_b, list)
-
-        self.reset_lora(index)
-        self.adapter_enabled[index : index + 1].fill_(1)
 
         w1_lora_a, w2_lora_a, w3_lora_a = lora_a
         w1_lora_b, w2_lora_b, w3_lora_b = lora_b
@@ -599,7 +606,7 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
 
             return torch.cat([sliced_w1_lora_b, sliced_w3_lora_b], dim=1)
 
-    def set_lora(
+    def _copy_lora(
         self,
         index: int,
         lora_a: torch.Tensor | list[torch.Tensor],
@@ -610,9 +617,6 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
         assert isinstance(lora_a, list)
         assert isinstance(lora_b, list)
         assert len(lora_a) == len(lora_b) == 2
-
-        self.reset_lora(index)
-        self.adapter_enabled[index : index + 1].fill_(1)
 
         w13_lora_a, w2_lora_a = lora_a
         w13_lora_b, w2_lora_b = lora_b

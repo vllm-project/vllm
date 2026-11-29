@@ -458,7 +458,10 @@ class LoRAModelManager:
         For repeated GPU-resident writes, pin the adapter before retaining
         these views, and keep all writes ordered with forwards on the worker
         stream. Removing the adapter or unpinning and evicting it invalidates
-        the association between a retained view and this adapter.
+        the association between a retained view and this adapter. Keep unused
+        padding zero and write only layers enabled for this adapter; direct
+        views do not update MoE activation. GPU-only replacement preserves
+        these regions rather than clearing them on every update.
         """
         index = self.get_adapter_slot(adapter_id)
         if index is None:
@@ -499,13 +502,16 @@ class LoRAModelManager:
         which avoids the device-to-host copy for frequent updates; the adapter
         must then be pinned (`pin_adapter`) so it cannot be evicted and
         silently reloaded with the old weights, and every slice must be given.
+        Only the effective factor regions are copied, retaining the zero
+        padding from activation and the existing MoE enable state.
 
         Input metadata is validated before anything is written; inputs that
-        alias a destination are snapshotted before `set_lora` resets it.
+        alias a destination are snapshotted before any copies or resets.
         Prefix-cache entries computed with previous weights are not invalidated.
         Call only between forwards: this API does not coordinate concurrent
         requests. For high-frequency ZO probes, use pinned slot views to write
-        directions directly, avoiding cache copies and reset-then-copy work.
+        directions directly, or use `update_cpu_cache=False` to validate and
+        replace GPU factors without cache copies or resetting the slot.
         """
         lora_model = self.get_adapter(adapter_id)
         if lora_model is None:
@@ -589,8 +595,8 @@ class LoRAModelManager:
                     copies.append((o, n))
             plan.append((module, (cached.lora_a, cached.lora_b), copies))
 
-        # set_lora resets its slot before copying. Snapshot only inputs
-        # aliasing a destination (including another module in this call).
+        # Snapshot inputs aliasing any destination before the first write,
+        # including when one module reads another module's slot in this call.
         destinations = {
             (t.device, t.untyped_storage().data_ptr())
             for module, _, copies in plan
@@ -619,7 +625,7 @@ class LoRAModelManager:
                     tuple(new for (_, new) in safe_copies[:n_slices]),
                     tuple(new for (_, new) in safe_copies[n_slices:]),
                 )
-                # Preserve the non-gated w3 placeholder expected by set_lora.
+                # Preserve the non-gated w3 placeholder expected by the layer.
                 if (
                     isinstance(module, FusedMoEWithLoRA)
                     and not isinstance(module, FusedMoE3DWithLoRA)
@@ -640,7 +646,10 @@ class LoRAModelManager:
                         for cached_tensor, new_tensor in copies:
                             cached_tensor.copy_(new_tensor)
                     if index is not None:
-                        module.set_lora(index, source_a, source_b)
+                        if update_cpu_cache:
+                            module.set_lora(index, source_a, source_b)
+                        else:
+                            module._copy_lora(index, source_a, source_b)
 
     def _on_another_pp_rank(self, module_name: str) -> bool:
         """Whether `module_name` is under a layer this pipeline rank lacks.

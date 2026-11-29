@@ -8,6 +8,7 @@ import pytest
 import torch
 from safetensors.torch import load_file
 from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
 from vllm.config import ModelConfig, VllmConfig
@@ -1355,6 +1356,22 @@ def _slot_manager(model, vllm_config, device, max_loras=2):
     )
 
 
+class _RecordSlotWrites(TorchDispatchMode):
+    """Count actual storage writes, including same-value padding resets."""
+
+    def __init__(self, tensors):
+        super().__init__()
+        self.written = {t.untyped_storage().data_ptr(): 0 for t in tensors}
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func._schema.is_mutable and isinstance(args[0], torch.Tensor):
+            target = args[0]
+            pointer = target.untyped_storage().data_ptr()
+            if pointer in self.written:
+                self.written[pointer] += target.numel()
+        return func(*args, **(kwargs or {}))
+
+
 def _assert_slot_holds(manager, adapter_id, module_name, lora_a, lora_b):
     """The slot equals (lora_a, lora_b), zero-padded to max_lora_rank."""
     (view_a,), (view_b,) = manager.get_adapter_slot_weights(adapter_id, [module_name])[
@@ -1443,13 +1460,63 @@ def test_gpu_only_update_requires_a_pinned_adapter(
             1, {"dense1": (new_a, new_b)}, update_cpu_cache=False
         )
     manager.pin_adapter(1)
-    manager.update_adapter_weights(
-        1, {"dense1": (new_a, new_b)}, update_cpu_cache=False
-    )
-    _assert_slot_holds(manager, 1, "dense1", new_a, new_b)
+    views = manager.get_adapter_slot_weights(1, ["dense1"])["dense1"]
+    for value in (1.0, 2.0):
+        new_a.fill_(value)
+        new_b.fill_(value)
+        with _RecordSlotWrites([t for side in views for t in side]) as writes:
+            manager.update_adapter_weights(
+                1, {"dense1": (new_a, new_b)}, update_cpu_cache=False
+            )
+        # Repeated writes touch the actual rank once, leaving padding alone.
+        assert sum(writes.written.values()) == new_a.numel() + new_b.numel()
+        _assert_slot_holds(manager, 1, "dense1", new_a, new_b)
     # The cached copy is left as it was.
     torch.testing.assert_close(cached.lora_a, cached_a)
     torch.testing.assert_close(cached.lora_b, cached_b)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_gpu_only_embedding_update_preserves_rank_padding(
+    default_vllm_config, dist_init, dummy_model, device
+):
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+
+    class ScaledEmbedding(VocabParallelEmbedding):
+        embed_scale = 2.0
+
+    with torch.device(device):
+        dummy_model.add_module("embed_tokens", ScaledEmbedding(67, 10))
+    dummy_model.embedding_modules = {
+        "lm_head": "lm_head",
+        "embed_tokens": "embed_tokens",
+    }
+    manager = _slot_manager(dummy_model, default_vllm_config, device)
+    a = torch.ones(8, 67, device=device)
+    b = torch.ones(10, 8, device=device)
+    cached = LoRALayerWeights("embed_tokens", 8, 8, a.clone(), b.clone())
+    manager.add_adapter(LoRAModel(1, 8, {"embed_tokens": cached}))
+    manager.activate_adapter(1)
+    manager.pin_adapter(1)
+    (view_a,), (view_b,) = manager.get_adapter_slot_weights(1, ["embed_tokens"])[
+        "embed_tokens"
+    ]
+    for value in (3.0, 4.0):
+        a.fill_(value)
+        b.fill_(value)
+        with _RecordSlotWrites([view_a, view_b]) as writes:
+            manager.update_adapter_weights(
+                1, {"embed_tokens": (a, b)}, update_cpu_cache=False
+            )
+        # B is copied and scaled once; no rank padding or padded vocab is written.
+        assert sum(writes.written.values()) == a.numel() + 2 * b.numel()
+        torch.testing.assert_close(view_a[:8], a)
+        torch.testing.assert_close(view_b[:, :8], b * ScaledEmbedding.embed_scale)
+        assert not view_a[8:].any() and not view_b[:, 8:].any()
+    torch.testing.assert_close(cached.lora_a, torch.ones_like(a))
+    torch.testing.assert_close(cached.lora_b, torch.ones_like(b))
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -1585,9 +1652,12 @@ def test_moe_slot_updates_follow_loading_layout_and_cache_policy(
     manager.activate_adapter(1)
     if not update_cpu_cache:
         manager.pin_adapter(1)
-    manager.update_adapter_weights(
-        1, {"experts": (new_a, new_b)}, update_cpu_cache=update_cpu_cache
-    )
+    with _RecordSlotWrites([layer.adapter_enabled]) as writes:
+        manager.update_adapter_weights(
+            1, {"experts": (new_a, new_b)}, update_cpu_cache=update_cpu_cache
+        )
+    if not update_cpu_cache:
+        assert sum(writes.written.values()) == 0
     actual = manager.get_adapter_slot_weights(1, ["experts"])["experts"]
     # Independently load the expected weights through the existing layer API.
     reference = moe_lora_layer(layout, parallel)
@@ -1668,10 +1738,38 @@ def test_update_one_slice_of_a_packed_module(
     with pytest.raises(ValueError, match="2 LoRA slices"):
         manager.update_adapter_weights(1, {"gate_up_proj": (up_a, up_b)})
     manager.pin_adapter(1)
+    source_a = [views_a[1][:8], views_a[0][:8]]
+    source_b = [views_b[1][:, :8], views_b[0][:, :8]]
+    expected_a = [t.clone() for t in source_a]
+    expected_b = [t.clone() for t in source_b]
+    manager.update_adapter_weights(
+        1, {"gate_up_proj": (source_a, source_b)}, update_cpu_cache=False
+    )
+    for views, expected in ((views_a, expected_a), (views_b, expected_b)):
+        for view, value in zip(views, expected):
+            torch.testing.assert_close(view[: value.shape[0], : value.shape[1]], value)
     with pytest.raises(ValueError, match="needs every slice"):
         manager.update_adapter_weights(
             1, {"gate_up_proj": ([None, up_a], [None, up_b])}, update_cpu_cache=False
         )
+
+    # The GPU-only API also refuses an adapter whose gate slice was never loaded.
+    missing = LoRAModel(
+        2,
+        8,
+        {"up_proj": LoRALayerWeights("up_proj", 8, 8, up_a, up_b)},
+    )
+    manager.add_adapter(missing)
+    manager.activate_adapter(2)
+    manager.pin_adapter(2)
+    with pytest.raises(ValueError, match="needs every slice"):
+        manager.update_adapter_weights(
+            2, {"gate_up_proj": ([None, up_a], [None, up_b])}, update_cpu_cache=False
+        )
+    absent_a, absent_b = manager.get_adapter_slot_weights(2, ["gate_up_proj"])[
+        "gate_up_proj"
+    ]
+    assert not absent_a[0].any() and not absent_b[0].any()
 
 
 @pytest.mark.parametrize("device", DEVICES)

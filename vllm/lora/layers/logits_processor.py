@@ -139,7 +139,7 @@ class LogitsProcessorWithLoRA(BaseLayerWithLoRA):
     ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
         return (self.lora_a_stacked[index, 0],), (self.lora_b_stacked[index, 0],)
 
-    def set_lora(
+    def _copy_lora(
         self,
         index: int,
         lora_a: torch.Tensor | list[torch.Tensor],
@@ -147,7 +147,6 @@ class LogitsProcessorWithLoRA(BaseLayerWithLoRA):
     ):
         assert isinstance(lora_a, torch.Tensor)
         assert isinstance(lora_b, torch.Tensor)
-        self.reset_lora(index)
         self.lora_a_stacked[index, 0, : lora_a.shape[0], : lora_a.shape[1]].copy_(
             lora_a, non_blocking=True
         )

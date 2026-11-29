@@ -88,8 +88,23 @@ class BaseLayerWithLoRA(nn.Module):
         lora_a: torch.Tensor | list[torch.Tensor],
         lora_b: torch.Tensor | list[torch.Tensor],
     ):
-        """Overwrites lora tensors at index."""
-        ...
+        """Overwrites lora tensors at index, clearing unused storage."""
+        self.reset_lora(index)
+        self._copy_lora(index, lora_a, lora_b)
+
+    def _copy_lora(
+        self,
+        index: int,
+        lora_a: torch.Tensor | list[torch.Tensor],
+        lora_b: torch.Tensor | list[torch.Tensor],
+    ):
+        """Copy factors into an initialized slot without clearing its padding.
+
+        The manager validates fixed shapes and snapshots aliased inputs before
+        calling this for an active adapter. Implementations share the slicing
+        and copying used by ordinary ``set_lora`` loading.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot copy LoRA weights")
 
     def slot_weights(
         self, index: int

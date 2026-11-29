@@ -316,14 +316,12 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             start_idx += covered
         return expanded_a, expanded_b
 
-    def set_lora(
+    def _copy_lora(
         self,
         index: int,
         lora_a: torch.Tensor | list[torch.Tensor],
         lora_b: torch.Tensor | list[torch.Tensor],
     ):
-        self.reset_lora(index)
-
         # Expand packed adapter groups when they don't match n_slices.
         # E.g. in_proj_qkv (covers Q+K+V) + in_proj_z as 2 groups for a
         # 4-slice layer: split b_qkv by output_sizes and replicate a_qkv.
@@ -726,7 +724,7 @@ class MergedColumnParallelLinearVariableSliceWithLoRA(
             and len(source_layer.output_sizes) >= 3
         )
 
-    def set_lora(
+    def _copy_lora(
         self,
         index: int,
         lora_a: torch.Tensor | list[torch.Tensor],
@@ -734,8 +732,6 @@ class MergedColumnParallelLinearVariableSliceWithLoRA(
     ):
         """Override to handle single tensor weights
         that need to be split into slices."""
-        self.reset_lora(index)
-
         # Handle case where checkpoint has single tensor weights
         # lora_a shape: (rank, input_size) - same for all slices, duplicate it
         if isinstance(lora_a, torch.Tensor):
@@ -753,5 +749,5 @@ class MergedColumnParallelLinearVariableSliceWithLoRA(
                 start_idx = end_idx
             lora_b = lora_b_list
 
-        # Now call parent's set_lora which expects lists
-        super().set_lora(index, lora_a, lora_b)
+        # The shared copy implementation expects lists.
+        super()._copy_lora(index, lora_a, lora_b)
