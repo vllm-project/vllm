@@ -1322,7 +1322,7 @@ def test_hisparse_async_import_preserves_hot_transition_reservation(tmp_path):
     assert manager.block_pool.get_num_free_blocks() == 13
     second = _add_hisparse_request(scheduler, "second", 2, offset=1000)
     assert second.status == RequestStatus.WAITING
-    assert scheduler._request_remaining_blocks(first) == (14, 0)
+    assert scheduler._request_remaining_blocks(first) == 14
     assert manager.block_pool.get_num_free_blocks() == 13
     assert manager.allocate_slots(first, 2 * block, reserved_blocks=8) is None
     assert manager.block_pool.get_num_free_blocks() == 13
@@ -7611,7 +7611,6 @@ def test_short_conv_state_admission_cap_ignores_chunk_size():
             config, 4, in_flight_tokens, 262144
         )
         assert cap == 3 * 2 + 3
-    assert ShortConvStateManager.max_resident_blocks(config, 4, 262144) is None
 
 
 def test_short_conv_state_load_backs_the_rows_before_its_hit():

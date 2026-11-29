@@ -117,41 +117,9 @@ class SingleTypeKVCacheManager(ABC):
         Single source of truth for both startup pool sizing
         (`max_allocated_blocks_per_request`) and the runtime admission gate, so requests
         admitted by startup can also be admitted at runtime. `None` means no
-        cap: the request holds every block until it finishes. Bounds summed
-        over several requests split this cap; see `max_resident_blocks`.
+        cap: the request holds every block until it finishes.
         """
         return None
-
-    @classmethod
-    def max_resident_blocks(
-        cls,
-        config: ManagerConfig,
-        block_size: int,
-        max_model_len: int,
-    ) -> int | None:
-        """The part of `max_admission_blocks` a request keeps once its
-        in-flight tokens settle.
-
-        The rest of the cap backs in-flight tokens, which the token budget
-        bounds for all requests together (`max_in_flight_tokens`), so a set of
-        requests shares one `shared_in_flight_reserve_blocks` for them.
-        `None` means the whole cap belongs to the request.
-        """
-        return None
-
-    @classmethod
-    def shared_in_flight_reserve_blocks(
-        cls,
-        config: ManagerConfig,
-        block_size: int,
-        max_in_flight_tokens: int,
-        max_model_len: int,
-    ) -> int:
-        """Blocks all requests together need for in-flight tokens beyond their
-        `max_resident_blocks`; 0 if the manager has no resident bound."""
-        if cls.max_resident_blocks(config, block_size, max_model_len) is None:
-            return 0
-        return cdiv(max_in_flight_tokens, block_size)
 
     @classmethod
     def max_allocated_blocks_per_request(
@@ -221,7 +189,6 @@ class SingleTypeKVCacheManager(ABC):
         dcp_world_size: int = 1,
         needs_kv_cache_zeroing: bool = False,
         max_admission_blocks_per_request: int | None = None,
-        max_resident_blocks_per_request: int | None = None,
         retention_interval: int | None = None,
     ) -> None:
         """Initializes the SingleTypeKVCacheManager.
@@ -242,10 +209,6 @@ class SingleTypeKVCacheManager(ABC):
                 chunked-local); `None` (the default) means no cap, which is
                 correct for full-attention-style managers that hold every
                 block until the request finishes.
-            max_resident_blocks_per_request: The part of
-                `max_admission_blocks_per_request` that is not in-flight
-                reserve (see `max_resident_blocks`); `None` if all of it is
-                the request's own.
             retention_interval: The prefix-cache retention interval; `None`
                 is dense (see `cache_blocks`).
 
@@ -264,7 +227,6 @@ class SingleTypeKVCacheManager(ABC):
         self.enable_caching = enable_caching
         self.retention_interval = retention_interval
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
-        self.max_resident_blocks_per_request = max_resident_blocks_per_request
         # Record newly allocated block ids only when worker-side zeroing will
         # consume them and this manager's blocks get zeroed.
         self._record_new_block_ids = needs_kv_cache_zeroing and self.zeroes_new_blocks
@@ -1181,21 +1143,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         return cdiv(num_tokens, block_size) + 1
 
     @classmethod
-    def max_resident_blocks(
-        cls,
-        config: ManagerConfig,
-        block_size: int,
-        max_model_len: int,
-    ) -> int | None:
-        # `max_admission_blocks` without its in-flight tokens.
-        params = config.params
-        assert isinstance(params, SlidingWindowManager.Params)
-        num_tokens = min(
-            params.sliding_window - 1 + params.extra_retained_tokens, max_model_len
-        )
-        return cdiv(num_tokens, block_size) + 1
-
-    @classmethod
     def max_allocated_blocks_per_request(
         cls,
         config: ManagerConfig,
@@ -1476,17 +1423,6 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             + 1
         )
         return min(window_blocks, (params.max_in_flight_steps + 1) * tail_blocks)
-
-    @classmethod
-    def max_resident_blocks(
-        cls,
-        config: ManagerConfig,
-        block_size: int,
-        max_model_len: int,
-    ) -> int | None:
-        # Each in-flight step backs its own tail however few tokens it has, so
-        # the token budget does not bound the tails across requests.
-        return None
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
@@ -3742,12 +3678,5 @@ def create_single_type_manager(
     )
     if max_admission_blocks is not None:
         kwargs["max_admission_blocks_per_request"] = max_admission_blocks
-    max_resident_blocks = manager_class.max_resident_blocks(
-        kv_cache_group.manager_config,
-        kv_cache_group.block_size,
-        max_model_len=max_model_len,
-    )
-    if max_resident_blocks is not None:
-        kwargs["max_resident_blocks_per_request"] = max_resident_blocks
     manager = manager_class(kv_cache_group, **kwargs)
     return manager
