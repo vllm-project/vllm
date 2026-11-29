@@ -6,6 +6,7 @@ from typing import cast
 
 from starlette.datastructures import State
 
+from vllm.engine.arg_utils import resolve_log_stats_interval
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import (
     resolve_default_chat_template_kwargs,
@@ -71,7 +72,9 @@ async def init_app_state(
     state.keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(
         getattr(args, "keep_alive_on_engine_death", False)
     )
-    state.log_stats_interval = args.log_stats_interval
+    # The namespace keeps the raw CLI value; resolve the deprecated env var
+    # the same way EngineArgs does so the polling loop matches the engine.
+    state.log_stats_interval = resolve_log_stats_interval(args.log_stats_interval)
     state.vllm_config = vllm_config
     state.args = args
     resolved_chat_template = load_chat_template(args.chat_template)
