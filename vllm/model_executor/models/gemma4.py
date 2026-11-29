@@ -74,6 +74,7 @@ from vllm.v1.attention.backend import AttentionLayer, AttentionMetadata
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
+from .config import gemma4_kv_source_layer
 from .interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
@@ -564,11 +565,8 @@ class Gemma4Attention(nn.Module):
         # cache with earlier layers of the same type.
         kv_sharing_target_layer_name = None
         if self.is_kv_shared_layer:
-            # Find the last non-shared layer of the same attention type
-            prev_layers = config.layer_types[:first_kv_shared_layer_idx]
-            current_layer_type = config.layer_types[layer_idx]
-            kv_shared_layer_index = (
-                len(prev_layers) - 1 - prev_layers[::-1].index(current_layer_type)
+            kv_shared_layer_index = gemma4_kv_source_layer(
+                config.layer_types, first_kv_shared_layer_idx, layer_type
             )
             if kv_shared_layer_index >= 0:
                 if ".layers." in prefix:
@@ -1261,6 +1259,12 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             self.per_layer_input_scale = None
             self.per_layer_projection_scale = None
 
+        pp_group = get_pp_group()
+        layer_range = None
+        if pp_group.world_size > 1:
+            layer_range = vllm_config.model_config.get_pp_layer_range(
+                pp_group.rank_in_group, pp_group.world_size
+            )
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: Gemma4DecoderLayer(
@@ -1270,6 +1274,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 prefix=prefix,
             ),
             prefix=f"{prefix}.layers",
+            layer_range=layer_range,
         )
         # Final norm: output = norm(x) * weight
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
