@@ -930,7 +930,9 @@ def test_engram_head_shards_reconstruct_checkpoint(
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA host prefetch")
 @pytest.mark.parametrize("sort_rows", [False, True])
-@pytest.mark.parametrize("fmt", ["fp8", "packed_fp8", "packed_fp8_wide", "packed_fp4"])
+@pytest.mark.parametrize(
+    "fmt", ["fp8", "software_fp8", "packed_fp8", "packed_fp8_wide", "packed_fp4"]
+)
 @pytest.mark.parametrize("mode", ["ready", "late", "wrong_hash"])
 def test_engram_host_prefetch_matches_regular_lookup(sort_rows, fmt, mode):
     """Use staging only for matching rows; preserve the regular lookup bits."""
@@ -940,6 +942,9 @@ def test_engram_host_prefetch_matches_regular_lookup(sort_rows, fmt, mode):
     torch.manual_seed(0)
     packed = fmt in ("packed_fp8", "packed_fp8_wide")
     packed_fp4 = fmt == "packed_fp4"
+    # GPUs below SM89 decode E4M3 from uint8 rows.
+    software_fp8 = fmt == "software_fp8"
+    byte_rows = packed_fp4 or software_fp8
     word = tl.uint64 if fmt == "packed_fp8_wide" else tl.uint8
     rows, tokens, heads, dim = 4096, 17, 24, 256
     row_bytes = dim // 2 if packed_fp4 else dim
@@ -953,7 +958,7 @@ def test_engram_host_prefetch_matches_regular_lookup(sort_rows, fmt, mode):
     flat = ids.flatten()
     cpu_rows = flat.clamp(0, rows - 1).cpu().long()
     staged_u8 = weight[cpu_rows].cuda()
-    staged = staged_u8 if packed_fp4 else staged_u8.view(torch.float8_e4m3fn)
+    staged = staged_u8 if byte_rows else staged_u8.view(torch.float8_e4m3fn)
     staged_scales = scales[cpu_rows].cuda()
     staged_hashes = flat.clone()
     ready = torch.tensor([int(mode != "late")], device="cuda", dtype=torch.int64)
@@ -977,7 +982,7 @@ def test_engram_host_prefetch_matches_regular_lookup(sort_rows, fmt, mode):
     )
     actual = torch.empty_like(expected)
     weight_uva = get_accelerator_view_from_cpu_tensor(
-        weight if packed_fp4 else weight.view(torch.float8_e4m3fn)
+        weight if byte_rows else weight.view(torch.float8_e4m3fn)
     )
     scales_uva = get_accelerator_view_from_cpu_tensor(scales)
 
@@ -1004,6 +1009,7 @@ def test_engram_host_prefetch_matches_regular_lookup(sort_rows, fmt, mode):
             OUT_STRIDE=out.stride(0),
             WORD=word,
             PACKED_FP4=packed_fp4,
+            SOFTWARE_FP8=software_fp8,
             **kwargs,
         )
 
