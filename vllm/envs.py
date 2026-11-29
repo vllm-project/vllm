@@ -2462,9 +2462,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ).upper(),
     # FP8 lm_head: per-vocab-row weight scales (created on first use from the
     # bf16 table) x per-token dynamic activations through torch._scaled_mm
-    "VLLM_ROCM_FP8_LM_HEAD": lambda: bool(
-        int(os.getenv("VLLM_ROCM_FP8_LM_HEAD", "0"))
-    ),
+    "VLLM_ROCM_FP8_LM_HEAD": lambda: bool(int(os.getenv("VLLM_ROCM_FP8_LM_HEAD", "0"))),
 }
 
 
