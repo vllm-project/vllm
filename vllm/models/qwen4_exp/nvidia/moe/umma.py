@@ -103,8 +103,6 @@ def sw64_tensor_map(w, rows_box: int, chunks_box: int):
     (`[..., rows, K / 2]` bytes): boxes of `chunks_box` 64 B K chunks x
     `rows_box` rows, stored chunk-major with the 64 B swizzle (the UMMA
     SW64 K-major layout, 8-row atoms 512 B apart)."""
-    import torch
-
     kb = w.shape[-1]
     rows = w.numel() // kb
     err, tmap = cuda.cuTensorMapEncodeTiled(

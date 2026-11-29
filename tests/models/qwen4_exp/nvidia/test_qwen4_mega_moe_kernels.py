@@ -419,7 +419,6 @@ def _kernel_caches(workspace) -> dict[str, set]:
         "DispatchSort": set(workspace._dispatch_fns),
         "Combine": set(workspace._combine_fns),
         "TcGemm": set(workspace._tc_fns),
-        "DispatchPush": set(workspace._pushers),
         "FC1": set(api._fc1_cache),
         "FC2": set(api._fc2_cache),
     }

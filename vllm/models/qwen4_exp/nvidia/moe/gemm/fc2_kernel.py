@@ -47,7 +47,6 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from .. import ptx, umma
 from .utils import (
-    L2_EVICT_FIRST,
     blk_reduce_bf16,
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
@@ -96,8 +95,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         mma_tiler_mn: tuple[int, int],
         cluster_shape_mn: tuple[int, int],
         direct_write_home_rank: bool = False,
-        k_blocks: int = 2,
-        prefetch_b: bool = False,
         evict_first_b: bool = False,
     ):
         self.sf_vec_size = sf_vec_size
@@ -106,15 +103,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # combine slot (dst_base[src] + t * row_bytes) instead of reduced into
         # `out`. rlocal[row] holds the row's local expert count.
         self.direct_write_home_rank = direct_write_home_rank
-        # MMA instructions per K-tile; 2 (K-tile 128) halves the A/B stage so
-        # 5 stages fit next to the epilogue smem instead of 2.
-        self.k_blocks = k_blocks
-        # qwen4_mega_moe: the scheduler warp L2-prefetches the B rows (and
-        # block scales) of its first tile before the grid dependency wait.
-        # That early read of the tile lists needs them complete at launch:
-        # the preceding kernel may only trigger its dependents after its own
-        # grid dependency wait.
-        self.prefetch_b = prefetch_b
         # B (weight) tiles are read once per call: load them evict-first.
         self.evict_first_b = evict_first_b
         self.acc_dtype = cutlass.Float32
@@ -215,7 +203,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
         # Compute mma/cluster/tile shapes
         mma_inst_shape_k = cute.size(tiled_mma.shape_mnk, mode=[2])
-        mma_inst_tile_k = self.k_blocks
+        # Two MMAs per K-tile (128) halve the A/B stage, so 5 stages fit next
+        # to the epilogue smem instead of 2.
+        mma_inst_tile_k = 2
         self.mma_tiler = (
             self.mma_tiler[0],
             self.mma_tiler[1],
@@ -1026,33 +1016,30 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         tCgC = thr_mma.partition_C(gC_mnl)
 
         #
-        # Grid dependency wait before the first read of the routing outputs
-        # (num_non_exiting_tiles and the tile lists). Under programmatic
-        # dependent launch this grid may start while the kernel two launches
-        # back (the routing kernel) is still writing them: the dense GEMM1
-        # triggers its dependents at entry, before its own wait. Reading the
-        # lists earlier picked up a stale group index and faulted in the
-        # scheduler warp (about 1 in 30 graph replays in CI).
+        # qwen4_mega_moe: the scheduler warp L2-prefetches the B rows (and
+        # block scales) of its first tile before the grid dependency wait.
+        # That early read of num_non_exiting_tiles and the tile lists needs
+        # them complete at launch: the preceding kernel may only trigger its
+        # dependents after its own grid dependency wait.
         #
-        if cutlass.const_expr(self.prefetch_b):
-            if warp_idx == self.sched_warp_id:
-                pf_sched = utils.StaticPersistentTileScheduler.create(
-                    tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
-                )
-                pf_tile = pf_sched.initial_work_tile_info()
-                pf_m = pf_tile.tile_idx[0] // cute.size(tiled_mma.thr_id.shape)
-                if pf_tile.is_valid_tile and pf_m < num_non_exiting_tiles[0]:
-                    with cute.arch.elect_one():
-                        prefetch_b_tile(
-                            pf_b,
-                            pf_sfb,
-                            tile_idx_to_expert_idx[pf_m],
-                            pf_tile.tile_idx[1],
-                            self.mma_tiler[1],
-                            cute.size(mB_nkl, mode=[0]),
-                            cute.size(mB_nkl, mode=[1]),
-                            self.sf_vec_size,
-                        )
+        if warp_idx == self.sched_warp_id:
+            pf_sched = utils.StaticPersistentTileScheduler.create(
+                tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
+            )
+            pf_tile = pf_sched.initial_work_tile_info()
+            pf_m = pf_tile.tile_idx[0] // cute.size(tiled_mma.thr_id.shape)
+            if pf_tile.is_valid_tile and pf_m < num_non_exiting_tiles[0]:
+                with cute.arch.elect_one():
+                    prefetch_b_tile(
+                        pf_b,
+                        pf_sfb,
+                        tile_idx_to_expert_idx[pf_m],
+                        pf_tile.tile_idx[1],
+                        self.mma_tiler[1],
+                        cute.size(mB_nkl, mode=[0]),
+                        cute.size(mB_nkl, mode=[1]),
+                        self.sf_vec_size,
+                    )
         griddepcontrol_wait()
 
         #
@@ -1258,7 +1245,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         mcast_mask=a_full_mcast_mask,
                     )
                     b_policy = (
-                        cutlass.Int64(L2_EVICT_FIRST)
+                        cutlass.Int64(umma.L2_EVICT_FIRST)
                         if cutlass.const_expr(self.evict_first_b)
                         else None
                     )

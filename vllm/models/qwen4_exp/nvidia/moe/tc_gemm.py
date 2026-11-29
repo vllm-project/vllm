@@ -327,13 +327,12 @@ class TcGemm:
         geo: EpGeometry,
         max_recv: int,
         own_hint: int = 0,
-        early: bool = False,
         evict_first: bool = True,
     ):
         """`own_hint` > 0: the tables come from the received routing of up
         to that many tokens per source instead of DispatchSort's tile tables
-        (which may then be empty); `early` (own tables only): launched at
-        DispatchSort's start, it waits for the exchange flags itself instead
+        (which may then be empty), and the kernel is launched at
+        DispatchSort's start: it waits for the exchange flags itself instead
         of for DispatchSort; `evict_first`: the weight copies are L2
         evict-first."""
         self.G = num_ctas
@@ -341,8 +340,7 @@ class TcGemm:
         self.geo = geo
         self.nb = NB
         self.own_hint = own_hint
-        self.early = early
-        assert own_hint or not early
+        self.early = own_hint > 0
         self.evict_first = evict_first
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)

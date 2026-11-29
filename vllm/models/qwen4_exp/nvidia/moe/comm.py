@@ -614,12 +614,7 @@ class DispatchSort:
             tot = u[0]
             for k in cutlass.range_constexpr(1, spl):
                 tot = tot + u[k]
-            incl = tot
-            for off in cutlass.range_constexpr(5):
-                o = 1 << off
-                v = cute.arch.shuffle_sync(incl, lane - o)
-                if lane >= o:
-                    incl = incl + v
+            incl = _warp_incl_scan(lane, tot)
             run = incl - tot
             for k in cutlass.range_constexpr(spl):
                 sg = lane * spl + k
@@ -792,12 +787,7 @@ class DispatchPush:
             tot = u[0]
             for k in cutlass.range_constexpr(1, spl):
                 tot = tot + u[k]
-            incl = tot
-            for off in cutlass.range_constexpr(5):
-                o = 1 << off
-                v = cute.arch.shuffle_sync(incl, lane - o)
-                if lane >= o:
-                    incl = incl + v
+            incl = _warp_incl_scan(lane, tot)
             run = incl - tot
             for k in cutlass.range_constexpr(spl):
                 sg = lane * spl + k
@@ -931,6 +921,7 @@ class Combine:
     """
 
     CHUNKS = ROW_BYTES // 16  # 320 x 16 B per row
+    REDUCE_UNIT = 2  # tokens per reduce claim of the chunked combine
 
     def __init__(
         self,
@@ -944,7 +935,6 @@ class Combine:
         chunked: bool = False,
         num_chunks: int = 8,
         reduce_warps: int = 3,
-        reduce_unit: int = 2,
         reduce_split: bool = False,
         lamport: bool = False,
     ):
@@ -973,12 +963,11 @@ class Combine:
         self.direct_write_home_rank = direct_write_home_rank
         # Push and reduce overlap per token chunk: rows go out chunk by chunk,
         # each chunk is signalled to its home rank once all its rows landed,
-        # and ``reduce_warps`` warps per CTA (all warps after the push) reduce
-        # chunks as they complete, ``reduce_unit`` tokens per claim.
+        # and `reduce_warps` warps per CTA (all warps after the push) reduce
+        # chunks as they complete, REDUCE_UNIT tokens per claim.
         self.chunked = chunked
         self.num_chunks = num_chunks
         self.reduce_warps = reduce_warps
-        self.reduce_unit = reduce_unit
         assert not chunked or (dyn and num_chunks <= MAX_CHUNKS)
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)
@@ -1530,7 +1519,7 @@ class Combine:
                 self._chunk_done(lws, pb, rank, ep, pc, pn, units, lane, 0)
             if nu > 0:
                 self._chunk_done(lws, pb, rank, ep, cw, nu, units, lane, 0)
-        ru = self.reduce_unit
+        ru = self.REDUCE_UNIT
         waited = Int32(-1)
         t0 = _claim(lws + ll.reduce_head, ru, lane)
         while t0 < nch * csz:

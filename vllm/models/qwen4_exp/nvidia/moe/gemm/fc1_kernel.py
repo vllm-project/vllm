@@ -51,7 +51,6 @@ from .utils import (
     DEFAULT_SWIGLU_ALPHA,
     DEFAULT_SWIGLU_BETA,
     DEFAULT_SWIGLU_LIMIT,
-    L2_EVICT_FIRST,
     fmin,
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
@@ -75,6 +74,8 @@ if not hasattr(cutlass, "__version__"):
 
 # Reciprocal of the largest Float4E2M1FN magnitude.
 FP4_RCP_MAX = 1 / 6.0
+# K-tiles of A scales the `sfa_warp_k` warp loads ahead.
+SFA_AHEAD = 3
 
 
 class BlockScaledContiguousGatherGroupedGemmKernel:
@@ -100,12 +101,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         cluster_shape_mn: tuple[int, int],
         topk: cutlass.Int64,
         stream_group: int = 0,
-        stream_sources: int = 4,
+        stream_sources: int = 0,
         pusher=None,
         evict_first_b: bool = False,
         prefetch_first_tiles: int = 0,
         sfa_warp_k: int = 0,
-        sfa_ahead: int = 3,
         mcast_tiles: int = 0,
         prefetch_tables: bool = False,
     ):
@@ -137,11 +137,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # experts.
         self.prefetch_tables = prefetch_tables
         # qwen4_mega_moe: with ``sfa_warp_k`` (the static K) warp 11 loads the
-        # A scales, 16 B per row and K-tile and ``sfa_ahead`` K-tiles ahead,
+        # A scales, 16 B per row and K-tile and SFA_AHEAD K-tiles ahead,
         # instead of 4 B LDGSTS per row and scale atom in the A warps.
         self.sfa_warp = sfa_warp_k > 0
         self.sfa_k_tiles = sfa_warp_k // 256
-        self.sfa_ahead = sfa_ahead
         # qwen4_mega_moe: 1-CTA MMAs on a (mcast_tiles, 1) cluster that takes
         # consecutive tiles. The CTAs whose tiles belong to one expert split
         # every B (and SFB) stage into cluster-size slices, each issued by one
@@ -149,7 +148,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # the last tile's group without rows.
         self.mcast_tiles = mcast_tiles
         if mcast_tiles:
-            assert mcast_tiles in (2, 4) and mma_tiler_mn[0] == 128
+            assert mcast_tiles == 2 and mma_tiler_mn[0] == 128
             assert tuple(cluster_shape_mn) == (mcast_tiles, 1)
             assert pusher is None and stream_group == 0
         self.info_fields = 6 if mcast_tiles else 5
@@ -749,7 +748,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     valid[j] = cutlass.Int32(1)
                 srcs[j] = sf_base + cutlass.Int64(tok) * sf_row_bytes
             w = [None] * self.sfa_k_tiles
-            for k_tile in cutlass.range_constexpr(self.sfa_k_tiles + self.sfa_ahead):
+            for k_tile in cutlass.range_constexpr(self.sfa_k_tiles + SFA_AHEAD):
                 if cutlass.const_expr(k_tile < self.sfa_k_tiles):
                     if cutlass.const_expr(self.stream_group > 0):
                         w[k_tile] = [
@@ -761,7 +760,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             ptx.ld_v4(srcs[j] + k_tile * sf_ktile_bytes)
                             for j in range(4)
                         ]
-                kt = k_tile - self.sfa_ahead
+                kt = k_tile - SFA_AHEAD
                 if cutlass.const_expr(kt >= 0):
                     a_pipeline.sync_object_empty.wait(st.index, st.phase)
                     dst = sfa_lane[(None, None, None, None, st.index)].iterator.toint()
@@ -1744,7 +1743,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
                     tma_bar = b_pipeline.producer_get_barrier(b_producer_state)
                     b_policy = (
-                        cutlass.Int64(L2_EVICT_FIRST)
+                        cutlass.Int64(umma.L2_EVICT_FIRST)
                         if cutlass.const_expr(self.evict_first_b)
                         else None
                     )
@@ -2808,7 +2807,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         mcast_tiles: int = 0,
     ) -> bool:
         """Whether the kernel supports this tile, cluster and (m, n, k, l)."""
-        if tuple(mma_tiler_mn) != (128, 256) or mcast_tiles not in (0, 2, 4):
+        if tuple(mma_tiler_mn) != (128, 256) or mcast_tiles not in (0, 2):
             return False
         cluster_m = mcast_tiles if mcast_tiles else 1
         if tuple(cluster_shape_mn) != (cluster_m, 1):

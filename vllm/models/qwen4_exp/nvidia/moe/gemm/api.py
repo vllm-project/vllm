@@ -97,7 +97,6 @@ def fc1(
     evict_first_b: bool = False,
     prefetch_first_tiles: int = 0,
     sfa_warp: bool = False,
-    sfa_ahead: int = 3,
     mcast_tiles: int = 0,
     prefetch_tables: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -144,8 +143,7 @@ def fc1(
         sfa_warp: One warp loads the A scales (16 B per row and K-tile)
             instead of 4 B LDGSTS per row and scale atom; K must be a multiple
             of 256.
-        sfa_ahead: K-tiles the `sfa_warp` loads ahead.
-        mcast_tiles: 2 or 4 (0: off): 128-row tiles on
+        mcast_tiles: 2 (0: off): 128-row tiles on
             `cluster_shape_mn=(mcast_tiles, 1)` clusters that take
             consecutive tiles; CTAs whose tiles belong to one expert share
             each B stage by TMA multicast. The tiles past the last one of a
@@ -196,7 +194,6 @@ def fc1(
         evict_first_b,
         prefetch_first_tiles,
         sfa_warp,
-        sfa_ahead,
         mcast_tiles,
         prefetch_tables is not None,
     )
@@ -265,7 +262,6 @@ def fc1(
                 evict_first_b=evict_first_b,
                 prefetch_first_tiles=prefetch_first_tiles,
                 sfa_warp_k=k if sfa_warp else 0,
-                sfa_ahead=sfa_ahead,
                 mcast_tiles=mcast_tiles,
                 prefetch_tables=prefetch_tables is not None,
             )
@@ -299,9 +295,7 @@ def fc2(
     *,
     mma_tiler_mn: tuple[int, int],
     cluster_shape_mn: tuple[int, int],
-    direct_write_home_rank: tuple[int, tuple[int, int, int, int], int] | None = None,
-    k_blocks: int = 2,
-    prefetch_b: bool = False,
+    direct_write_home_rank: tuple[int, tuple[int, ...], int] | None = None,
     evict_first_b: bool = False,
 ) -> torch.Tensor:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
@@ -311,6 +305,9 @@ def fc2(
     into `out[e // topk]` with bulk bf16 reduce-add (order is not fixed).
     Same semantics as FlashInfer's
     `blockscaled_contiguous_grouped_gemm_finalize_fusion` with NVFP4 A/B.
+    K-tiles of 128 (two MMAs each); each CTA L2-prefetches the B rows and
+    scales of its first tile before its grid dependency wait, so the tile
+    lists must be complete when FC2 launches.
 
     Args:
         a: (permuted_m, k // 2) packed NVFP4 activations (FC1 output).
@@ -331,11 +328,7 @@ def fc2(
             rows `r` with int32 `rlocal[r] == 1` (a single contribution,
             so no reduction) are bulk-copied to `dst_bases[r // rows_per_src]
             + (r % rows_per_src) * n * 2` (e.g. a peer's combine slot)
-            instead of being reduced into `out`.
-        k_blocks: MMA instructions per K-tile (2: K-tile 128).
-        prefetch_b: L2-prefetch the B rows and scales of each CTA's first
-            tile before the grid dependency wait (the tile lists must be
-            complete when FC2 launches).
+            instead of being reduced into `out`; 8 bases.
         evict_first_b: Load B and its scales with an L2 evict-first hint.
 
     Returns:
@@ -364,8 +357,6 @@ def fc2(
         topk,
         mac,
         direct_write_home_rank is not None,
-        k_blocks,
-        prefetch_b,
         evict_first_b,
     )
     rlocal, bases, rows_per_src = direct_write_home_rank or (0, (0,) * 8, 1)
@@ -412,8 +403,6 @@ def fc2(
                 mma_tiler_mn=mma_tiler_mn,
                 cluster_shape_mn=cluster_shape_mn,
                 direct_write_home_rank=direct_write_home_rank is not None,
-                k_blocks=k_blocks,
-                prefetch_b=prefetch_b,
                 evict_first_b=evict_first_b,
             )
             compiled = cute.compile(

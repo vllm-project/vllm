@@ -45,7 +45,7 @@
 # This file is copied and modified from cutlass https://github.com/NVIDIA/cutlass/blob/main/python/CuTeDSL/cutlass/cute/core.py
 
 # Vendored from FlashInfer 0.7.2.post1:
-# flashinfer/fused_moe/cute_dsl/blackwell/utils.py (blk_copy, blk_reduce_bf16),
+# flashinfer/fused_moe/cute_dsl/blackwell/utils.py (blk_reduce_bf16),
 # flashinfer/fused_moe/cute_dsl/common/kernel_utils.py (pointer helpers, fmin,
 # griddepcontrol_*, is_power_of_2) and the DEFAULT_SWIGLU_* constants of
 # flashinfer/tllm_enums.py. Only the symbols used by fc1_kernel/fc2_kernel/api.
@@ -69,9 +69,6 @@ from .. import ptx
 DEFAULT_SWIGLU_ALPHA = 1.0
 DEFAULT_SWIGLU_BETA = 0.0
 DEFAULT_SWIGLU_LIMIT = 3.4028234663852886e38  # torch.finfo(torch.float32).max
-
-# TMA L2 cache-policy operand (cute::TMA::CacheHintSm90::EVICT_FIRST).
-L2_EVICT_FIRST = 0x12F0000000000000
 
 
 class _Pointer(Pointer):
@@ -221,25 +218,6 @@ def griddepcontrol_launch_dependents(*, loc=None, ip=None) -> None:
 # ============================================================================
 # Blackwell-specific functions
 # ============================================================================
-
-
-@dsl_user_op
-def blk_copy(dst_gemm, src_smem, size, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [
-            dst_gemm.iterator.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
-            src_smem.iterator.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
-            size.ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2;",
-        "l,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
 
 
 @dsl_user_op

@@ -3,10 +3,11 @@
 """Runtime of the Qwen4 MoE megakernel on one EP rank.
 
 Per call: `DispatchSort` -> FC1 (gather + SwiGLU + NVFP4) -> FC2 (+ routed
-pre-sum into `acc`) -> `Combine`. One `Qwen4MegaMoEWorkspace` per EP
-group holds every buffer and compiled kernel and is shared by all MoE layers;
-each layer only brings its weights. Launches never synchronize with the host
-and are CUDA-graph capturable.
+pre-sum into `acc`) -> `Combine`; for small batches one `TcGemm` launch
+replaces FC1 and FC2. One `Qwen4MegaMoEWorkspace` per EP group holds every
+buffer and compiled kernel and is shared by all MoE layers; each layer only
+brings its weights. Launches never synchronize with the host and are
+CUDA-graph capturable.
 
 The kernel variants switch at token counts per rank (`_SWITCH_POINTS`). Tests
 and benchmarks tune a workspace through its `overrides` at creation or by
@@ -17,10 +18,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
+import cutlass.cute as cute
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
+from cutlass import Int32, Int64
 
+from .comm import Combine, DispatchPush, DispatchSort
+from .gemm import api as gemm_api
 from .layout import (
     EP_SIZES,
     HIDDEN,
@@ -34,6 +39,9 @@ from .layout import (
     LocalLayout,
     SymmLayout,
 )
+from .tc_gemm import FLAG_WORDS as TC_FLAG_WORDS
+from .tc_gemm import TcGemm, job_flag_words, tensor_maps
+from .tc_gemm import max_tokens as tc_limit
 
 _OFF = 1 << 30
 
@@ -60,7 +68,7 @@ _SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # with skewed routing.
     "STREAM_MIN": {2: _OFF, 4: 6400, 8: 5120},
     "EVICT_FIRST_MAX": 6144,
-    # only with the 48-CTA DispatchSort (up to SMALL_DISPATCH)
+    # only with the small DispatchSort (up to SMALL_DISPATCH)
     "EARLY_TRIGGER_MAX": {2: 768, 4: 1920, 8: 768},
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736},
     # One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) replaces FC1
@@ -88,6 +96,23 @@ _NO_TINY_SORT = (
     "built for; a one-CTA sort for these sizes is not implemented. Override "
     "TINY_SORT with 0 to sort them with all DispatchSort CTAs instead."
 )
+
+# Streaming dispatch: DispatchSort only exchanges the routing and sends the
+# rows of the first _STREAM_EARLY local experts; FC1's first _PUSH_CTAS CTAs
+# send the other rows (DispatchPush) and then take GEMM tiles, which wait for
+# their group of _STREAM_GROUP local experts.
+_STREAM_GROUP = 8
+_STREAM_EARLY = 24
+_PUSH_CTAS = 48
+
+# FC1's CTAs L2-prefetch the weights of their first tiles before their grid
+# dependency wait. Once DispatchSort's tile tables are ready (tables_ready)
+# they take the tables' experts; in the early-trigger window FC1 starts
+# before the tables exist and takes M-tile m as local expert m, true while
+# the experts have one M-tile each (up to about 5376 received tokens, 105
+# rows per expert; the DEP4 and DEP8 windows reach past that).
+_FC1_PREFETCH_TILES = 1
+_FC1_GUESSED_PREFETCH_TILES = 2
 
 
 def _switch_points(num_ranks: int, overrides: Mapping[str, int]) -> dict[str, int]:
@@ -148,12 +173,6 @@ class Qwen4MegaMoEWorkspace:
         device: torch.device,
         overrides: Mapping[str, int] | None = None,
     ):
-        from cutlass import Int32, Int64
-
-        from .tc_gemm import FLAG_WORDS as TC_FLAG_WORDS
-        from .tc_gemm import job_flag_words
-        from .tc_gemm import max_tokens as tc_limit
-
         self.geo = geo = EpGeometry(group.size())
         self.group = group
         self.rank = group.rank()
@@ -167,9 +186,8 @@ class Qwen4MegaMoEWorkspace:
         self.handle = symm_mem.rendezvous(self.buf, group)
         self.buf.zero_()
         self.buf[sl.lcomb :].fill_(255)
-        self.peers = torch.tensor(
-            [int(p) for p in self.handle.buffer_ptrs], dtype=torch.int64, device=device
-        )
+        ptrs = [int(p) for p in self.handle.buffer_ptrs]
+        self.peers = torch.tensor(ptrs, dtype=torch.int64, device=device)
         self.lws = torch.zeros(ll.nbytes // 4, dtype=torch.int32, device=device)
         rows = geo.num_ranks * self.cap
         self.acc = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device=device)
@@ -206,15 +224,15 @@ class Qwen4MegaMoEWorkspace:
 
         self.overrides = dict(overrides or {})
         points = _switch_points(geo.num_ranks, self.overrides)
-        self.small_dispatch_tokens = points["SMALL_DISPATCH"]
-        self.small_combine_tokens = points["SMALL_COMBINE"]
         # Up to this many tokens (256 received, num_ranks x hint) TcGemm builds
         # its expert tables from the received routing and DispatchSort does
         # not sort.
         self.tiny_sort_tokens = points["TINY_SORT"]
-        # CTAs of the small DispatchSort and Combine; up to
-        # few_ctas_max_tokens they run on few_ctas CTAs: fewer arrivals to
-        # count, more SMs free for TcGemm.
+        # Up to these many tokens DispatchSort and Combine run on small_ctas
+        # CTAs instead of one per SM; up to few_ctas_max_tokens on few_ctas
+        # CTAs: fewer arrivals to count, more SMs free for TcGemm.
+        self.small_dispatch_tokens = points["SMALL_DISPATCH"]
+        self.small_combine_tokens = points["SMALL_COMBINE"]
         self.small_ctas = 48
         self.few_ctas = 8
         self.few_ctas_max_tokens = points["FEW_CTAS_MAX"]
@@ -231,7 +249,6 @@ class Qwen4MegaMoEWorkspace:
         self.chunked_min_tokens = points["CHUNKED_MIN"]
         self.num_chunks = 8
         self.reduce_warps = 3
-        self.reduce_unit = 2
         # Up to this many tokens, the flat combine reduces each token on two
         # warps (column halves): one round of loads instead of two.
         self.reduce_split_max_tokens = points["REDUCE_SPLIT_MAX"]
@@ -240,44 +257,23 @@ class Qwen4MegaMoEWorkspace:
         # signals: as many as it has landing rows per source (LAMPORT_ROWS, at
         # most cap).
         self.lamport_max_tokens = sl.lrows
-        # From this many tokens, DispatchSort only exchanges routing and sorts
-        # (and still sends the rows of the first stream_early local experts);
-        # FC1's first push_ctas CTAs send the other rows (DispatchPush) and
-        # then take GEMM tiles, which wait for their group of stream_group
-        # local experts.
+        # From this many tokens, the streaming dispatch (see _STREAM_GROUP).
         self.stream_min_tokens = points["STREAM_MIN"]
         # Up to this many tokens, the GEMMs load their weights L2 evict-first
         # so the weight stream does not push FC1's output out of L2.
         self.evict_first_max_tokens = points["EVICT_FIRST_MAX"]
-        # While DispatchSort triggers FC1 before sorting (the early trigger),
-        # FC1's CTAs L2-prefetch the weights of their first fc1_prefetch_tiles
-        # tiles during the sort, taking M-tile m as local expert m. That holds
-        # while the experts have one M-tile each (up to about 5376 received
-        # tokens, 105 rows per expert); the DEP4 and DEP8 windows reach past
-        # that.
-        self.fc1_prefetch_tiles = 2
-        # Up to this many tokens (above TcGemm, with the 48-CTA DispatchSort),
+        # Up to this many tokens (above TcGemm, with the small DispatchSort),
         # DispatchSort (with PDL) launches FC1 right after its own grid
         # dependency wait instead of after the exchange.
         self.early_trigger_max_tokens = points["EARLY_TRIGGER_MAX"]
         # From this many tokens (without the streaming dispatch), FC1 runs on
         # (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
-        # weight stages of same-expert pairs by TMA multicast; with
-        # fc1_pair_order DispatchSort lists the experts with an even tile
-        # count first.
+        # weight stages of same-expert pairs by TMA multicast; DispatchSort
+        # then lists the experts with an even tile count first.
         self.fc1_pair_min_tokens = points["FC1_PAIR_MIN"]
-        self.fc1_pair_order = 1
         # From this many tokens, one FC1 warp loads the A scales with 16 B
         # loads instead of 4 B LDGSTS per scale atom.
         self.fc1_sfa_warp_min_tokens = points["FC1_SFA_WARP_MIN"]
-        # The sources send their pairs per expert with the exchange, so
-        # DispatchSort writes the tile tables before it scans the routing (no
-        # grid barrier). Outside the early-trigger window and the streaming
-        # dispatch FC1's first-tile prefetch waits for them and takes the real
-        # experts instead of guessing: the weights of fc1_exact_tiles tiles per
-        # CTA. Outside the streaming dispatch DispatchSort always uses PDL, so
-        # that prefetch overlaps its sort too.
-        self.fc1_exact_tiles = 1
         # Up to this many tokens one TcGemm launch replaces FC1 and FC2 (no
         # direct writes); up to tiny_sort_tokens (where DispatchSort does not
         # sort) it builds its tables from the received routing. Its tables are
@@ -293,9 +289,6 @@ class Qwen4MegaMoEWorkspace:
         if self.tiny_sort_tokens > min(self.tc_max_tokens, _TC_OWN_HINTS[-1]):
             raise ValueError(_NO_TINY_SORT)
         self._tc_tokens = min(self.cap, self.tc_max_tokens)
-        # With own tables DispatchSort launches TcGemm at its start, and
-        # TcGemm waits for the exchange flags itself.
-        self.tc_early = 1
         self.tc_flags = torch.zeros(TC_FLAG_WORDS, dtype=torch.int32, device=device)
         self.tc_job_flags = torch.zeros(
             job_flag_words(geo, geo.num_ranks * self._tc_tokens, _TC_OWN_HINTS[-1]),
@@ -303,22 +296,18 @@ class Qwen4MegaMoEWorkspace:
             device=device,
         )
         self._num_sms = torch.cuda.get_device_properties(device).multi_processor_count
-        self._tc_fns: dict = {}
-        self._tc_tmaps: dict = {}
-        self.stream_group = 8
-        self.stream_early = 24
-        self.push_ctas = 48
-        self._pushers: dict = {}
-        ptrs = [int(p) for p in self.handle.buffer_ptrs]
-        # Combine slot of this rank on each home rank: comb[rank][t].
+        self._pusher = DispatchPush(self.cap, geo, _PUSH_CTAS, _STREAM_GROUP)
+        # Combine slot of this rank on each home rank: comb[rank][t]; FC2
+        # takes one base per possible EP rank.
         self._direct_bases = tuple(
             p + sl.comb + self.rank * self.cap * ROW_BYTES for p in ptrs
-        ) + (0,) * (8 - geo.num_ranks)
+        ) + (0,) * (max(EP_SIZES) - geo.num_ranks)
         # variant -> compiled kernel, compiled on first use (warmup
         # runs before CUDA-graph capture).
         self._dispatch_fns: dict = {}
         self._combine_fns: dict = {}
-        self._I32, self._I64 = Int32, Int64
+        self._tc_fns: dict = {}
+        self._tc_tmaps: dict = {}
 
     def destroy(self) -> None:
         self.handle = None
@@ -351,125 +340,57 @@ class Qwen4MegaMoEWorkspace:
         bounds |= {b + d for b in _TC_OWN_HINTS for d in (0, 1)}
         return sorted({min(b, self.cap) for b in bounds})
 
-    def _kernels(
-        self,
-        mode_d: int,
-        small_c: bool,
-        direct: bool,
-        chunked: bool,
-        stream_group: int = 0,
-        combine_dyn: bool = False,
-        early_trigger: bool = False,
-        pair_order: bool = False,
-        pdl: bool = False,
-        sort: bool = True,
-        reduce_split: bool = False,
-        lamport: bool = False,
-        few: bool = False,
-    ):
-        """mode_d: 0 = one CTA per SM, 1 = small_ctas CTAs, 2 = small_ctas
-        CTAs without a sort; `few`: few_ctas CTAs instead of small_ctas."""
-        import cutlass.cute as cute
+    def _ctas(self, small: bool, few: bool) -> int:
+        """CTAs of DispatchSort or Combine: one per SM unless `small`."""
+        if not small:
+            return self._num_sms
+        return self.few_ctas if few else self.small_ctas
 
-        from .comm import Combine, DispatchSort
+    def _dispatch_kernel(self, num_ctas: int, **variant):
+        key = (num_ctas, *sorted(variant.items()))
+        fn = self._dispatch_fns.get(key)
+        if fn is None:
+            kernel = DispatchSort(self.cap, self.geo, num_ctas, **variant)
+            z64, z32 = Int64(0), Int32(0)
+            fn = cute.compile(kernel, z64, z64, z64, z32, z64, z64, z32, z64, _stream())
+            self._dispatch_fns[key] = fn
+        return fn
 
-        z64, z32 = self._I64(0), self._I32(0)
-        early = self.stream_early // stream_group if stream_group else 0
-        early_trigger = early_trigger and mode_d > 0
-        pdl = pdl or mode_d > 0
-        small_ctas = self.few_ctas if few else self.small_ctas
-        dispatch_ctas = small_ctas if mode_d else self._num_sms
-        kd = (
-            dispatch_ctas,
-            direct,
-            stream_group,
-            early,
-            early_trigger,
-            pair_order,
-            pdl,
-            sort,
-        )
-        if kd not in self._dispatch_fns:
-            d = DispatchSort(
-                self.cap,
-                self.geo,
-                dispatch_ctas,
-                pdl=pdl,
-                direct_write_home_rank=direct,
-                stream_group=stream_group,
-                early_groups=early,
-                early_trigger=early_trigger,
-                pair_order=pair_order,
-                sort=sort,
-            )
-            self._dispatch_fns[kd] = cute.compile(
-                d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
-            )
-        chunked = chunked and not small_c
-        reduce_split = reduce_split and not chunked
-        c_dyn = combine_dyn or chunked
-        lamport = lamport and not (chunked or direct or c_dyn)
-        combine_ctas = small_ctas if small_c else self._num_sms
-        kc = (
-            combine_ctas,
-            c_dyn,
-            direct,
-            chunked,
-            self.num_chunks,
-            self.reduce_warps,
-            self.reduce_unit,
-            reduce_split,
-            lamport,
-        )
-        if kc not in self._combine_fns:
-            c = Combine(
-                self.cap,
-                self.geo,
-                combine_ctas,
-                dyn=c_dyn,
-                direct_write_home_rank=direct,
-                chunked=chunked,
-                num_chunks=self.num_chunks,
-                reduce_warps=self.reduce_warps,
-                reduce_unit=self.reduce_unit,
-                reduce_split=reduce_split,
-                lamport=lamport,
-            )
-            self._combine_fns[kc] = cute.compile(
-                c, z64, z64, z32, z64, z64, z32, z64, _stream()
-            )
-        return self._dispatch_fns[kd], self._combine_fns[kc]
-
-    def _pusher(self, stream_group: int):
-        from .comm import DispatchPush
-
-        if stream_group not in self._pushers:
-            self._pushers[stream_group] = DispatchPush(
-                self.cap, self.geo, self.push_ctas, stream_group
-            )
-        return self._pushers[stream_group]
+    def _combine_kernel(self, num_ctas: int, **variant):
+        key = (num_ctas, *sorted(variant.items()))
+        fn = self._combine_fns.get(key)
+        if fn is None:
+            kernel = Combine(self.cap, self.geo, num_ctas, **variant)
+            z64, z32 = Int64(0), Int32(0)
+            fn = cute.compile(kernel, z64, z64, z32, z64, z64, z32, z64, _stream())
+            self._combine_fns[key] = fn
+        return fn
 
     def _fc1(
         self,
         w: Qwen4MegaMoEWeights,
-        stream_group: int = 0,
-        pusher=None,
-        evict_first: bool = False,
-        prefetch_tiles: int = 0,
-        pair: bool = False,
-        sfa_warp: bool = False,
-        prefetch_tables: bool = False,
+        stream: bool,
+        evict_first: bool,
+        pair: bool,
+        sfa_warp: bool,
+        early: bool,
     ) -> None:
-        from .gemm import api as gemm_api
-
+        lws = self.lws.data_ptr()
         wait = (0, 0, 0)
-        if pusher is not None:
+        if stream:
             local = self.buf.data_ptr()
             wait = (
                 local + self.sl.grp_flag,
                 local + self.sl.disp_cnt,
-                self.lws.data_ptr() + self.ll.epoch,
+                lws + self.ll.epoch,
             )
+        prefetch_tables = None
+        prefetch_tiles = 0
+        if early:
+            prefetch_tiles = _FC1_GUESSED_PREFETCH_TILES
+        elif not stream:
+            prefetch_tables = (lws + self.ll.tables_ready, lws + self.ll.epoch)
+            prefetch_tiles = _FC1_PREFETCH_TILES
 
         gemm_api.fc1(
             a=self.recv_x,
@@ -487,39 +408,21 @@ class Qwen4MegaMoEWorkspace:
             topk=SLOTS,
             mma_tiler_mn=(TILE_M, _TILE_N),
             cluster_shape_mn=(2, 1) if pair else (1, 1),
-            stream_group=stream_group,
+            stream_group=_STREAM_GROUP if stream else 0,
             stream_sources=self.geo.num_ranks,
             stream_wait=wait,
-            pusher=pusher,
-            push_args=(
-                self.peers.data_ptr(),
-                self.rank,
-                self.lws.data_ptr() + self.ll.fc1_ctr,
-            ),
+            pusher=self._pusher if stream else None,
+            push_args=(self.peers.data_ptr(), self.rank, lws + self.ll.fc1_ctr),
             evict_first_b=evict_first,
             prefetch_first_tiles=prefetch_tiles,
             mcast_tiles=2 if pair else 0,
             sfa_warp=sfa_warp,
-            prefetch_tables=(
-                (
-                    self.lws.data_ptr() + self.ll.tables_ready,
-                    self.lws.data_ptr() + self.ll.epoch,
-                )
-                if prefetch_tables
-                else None
-            ),
+            prefetch_tables=prefetch_tables,
         )
 
-    def _fc2(
-        self,
-        w: Qwen4MegaMoEWeights,
-        direct: bool,
-        evict_first: bool = False,
-    ) -> None:
+    def _fc2(self, w: Qwen4MegaMoEWeights, direct: bool, evict_first: bool) -> None:
         """FC2's CTAs L2-prefetch the weights of their first tile while FC1
         finishes."""
-        from .gemm import api as gemm_api
-
         gemm_api.fc2(
             a=self.inter,
             b=w.w2,
@@ -534,64 +437,51 @@ class Qwen4MegaMoEWorkspace:
             out=self.acc,
             mma_tiler_mn=(TILE_M, _TILE_N),
             cluster_shape_mn=(1, 2),
-            k_blocks=2,
             direct_write_home_rank=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
                 if direct
                 else None
             ),
-            prefetch_b=True,
             evict_first_b=evict_first,
         )
 
     def tc_tensor_maps(self, w: Qwen4MegaMoEWeights):
         """TMA descriptors of a layer's w13 and w2 for `TcGemm`; build them
         before graph capture."""
-        from .tc_gemm import tensor_maps
-
         maps = self._tc_tmaps.get(w.w13.data_ptr())
         if maps is None:
             maps = self._tc_tmaps[w.w13.data_ptr()] = tensor_maps(w.w13, w.w2)
         return maps
 
-    def _tc(
-        self,
-        w: Qwen4MegaMoEWeights,
-        evict_first: bool,
-        hint: int,
-        own: bool,
-        early: bool,
-    ) -> None:
-        import cutlass.cute as cute
-
-        from .tc_gemm import TcGemm
-
+    def _tc(self, w: Qwen4MegaMoEWeights, evict_first: bool, hint: int, own: bool):
+        """`own`: TcGemm builds its tables from the received routing; then
+        DispatchSort launches it at its start and it waits for the exchange
+        itself."""
         if hint > self._tc_tokens:
             raise RuntimeError(
                 f"qwen4_mega_moe: TcGemm's tables hold {self._tc_tokens} tokens "
                 f"per rank (TC_MAX at workspace creation), got {hint}"
             )
-        I32, I64 = self._I32, self._I64
         tmap13, tmap2 = self.tc_tensor_maps(w)
         args = [
-            I64(self.buf.data_ptr()),
-            I32(self.rank),
-            I64(self.lws.data_ptr()),
-            I64(tmap13.data_ptr()),
-            I64(w.w13_sf.data_ptr()),
-            I64(tmap2.data_ptr()),
-            I64(w.w2_sf.data_ptr()),
-            I64(w.fc1_alpha.data_ptr()),
-            I64(w.fc2_alpha.data_ptr()),
-            I64(w.a2_gscale.data_ptr()),
-            I64(self.acc.data_ptr()),
-            I64(self.inter.data_ptr()),
-            I64(self.inter_sf.data_ptr()),
-            I64(self.tc_job_flags.data_ptr()),
-            I64(self.tc_flags.data_ptr()),
+            Int64(self.buf.data_ptr()),
+            Int32(self.rank),
+            Int64(self.lws.data_ptr()),
+            Int64(tmap13.data_ptr()),
+            Int64(w.w13_sf.data_ptr()),
+            Int64(tmap2.data_ptr()),
+            Int64(w.w2_sf.data_ptr()),
+            Int64(w.fc1_alpha.data_ptr()),
+            Int64(w.fc2_alpha.data_ptr()),
+            Int64(w.a2_gscale.data_ptr()),
+            Int64(self.acc.data_ptr()),
+            Int64(self.inter.data_ptr()),
+            Int64(self.inter_sf.data_ptr()),
+            Int64(self.tc_job_flags.data_ptr()),
+            Int64(self.tc_flags.data_ptr()),
         ]
         own_hint = next(b for b in _TC_OWN_HINTS if hint <= b) if own else 0
-        key = (evict_first, own_hint, early)
+        key = (evict_first, own_hint)
         fn = self._tc_fns.get(key)
         if fn is None:
             k = TcGemm(
@@ -600,7 +490,6 @@ class Qwen4MegaMoEWorkspace:
                 self.geo,
                 self.geo.num_ranks * self._tc_tokens,
                 own_hint=min(own_hint, self.cap),
-                early=early,
                 evict_first=evict_first,
             )
             fn = self._tc_fns[key] = cute.compile(k, *args, _stream())
@@ -615,8 +504,8 @@ class Qwen4MegaMoEWorkspace:
         output: torch.Tensor,
         num_tokens_hint: int | None = None,
     ) -> torch.Tensor:
-        """`num_tokens_hint`: the max token count over the EP ranks."""
-        I32, I64 = self._I32, self._I64
+        """`num_tokens_hint`: the max token count over the EP ranks (it picks
+        the kernel variants, which all ranks must agree on)."""
         m = hidden_states.shape[0]
         assert m <= self.cap
         assert topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
@@ -624,85 +513,73 @@ class Qwen4MegaMoEWorkspace:
         topk_weights = topk_weights.float().contiguous()
         hs = hidden_states.contiguous()
         hint = num_tokens_hint if num_tokens_hint is not None else m
-        mode_d = (
-            2
-            if hint <= self.tiny_sort_tokens
-            else (1 if hint <= self.small_dispatch_tokens else 0)
-        )
-        chunked = hint >= self.chunked_min_tokens
-        sg = self.stream_group if mode_d == 0 and hint >= self.stream_min_tokens else 0
+        # DispatchSort does not sort: TcGemm (tc holds, tiny_sort_tokens <=
+        # tc_max_tokens) builds its own tables
+        own = hint <= self.tiny_sort_tokens
+        small = own or hint <= self.small_dispatch_tokens
+        stream = not small and hint >= self.stream_min_tokens
         # TcGemm does not push the streaming dispatch's rows.
-        tc = sg == 0 and hint <= self.tc_max_tokens
-        direct = hint >= self.direct_min_tokens and not tc
-        pair = sg == 0 and hint >= self.fc1_pair_min_tokens
+        tc = not stream and hint <= self.tc_max_tokens
+        direct = not tc and hint >= self.direct_min_tokens
+        pair = not stream and hint >= self.fc1_pair_min_tokens
         # The early trigger pays only for FC1: launched before the exchange, its
         # guessed prefetch overlaps it (waiting for the tile tables would not).
         # TcGemm has no guessed prefetch.
-        early = not tc and mode_d > 0 and hint <= self.early_trigger_max_tokens
-        # DispatchSort does not sort: TcGemm (tc holds, tiny_sort_tokens <=
-        # tc_max_tokens) builds its own tables
-        own = mode_d == 2
-        tc_early = own and bool(self.tc_early)
-        disp, comb = self._kernels(
-            mode_d,
-            hint <= self.small_combine_tokens,
-            direct,
-            chunked,
-            sg,
-            hint >= self.combine_dyn_min_tokens,
-            early or tc_early,
-            pair and bool(self.fc1_pair_order),
-            sg == 0,
-            not own,
-            hint <= self.reduce_split_max_tokens,
-            hint <= self.lamport_max_tokens,
-            hint <= self.few_ctas_max_tokens,
+        early = not tc and small and hint <= self.early_trigger_max_tokens
+        few = hint <= self.few_ctas_max_tokens
+        small_c = hint <= self.small_combine_tokens
+        chunked = not small_c and hint >= self.chunked_min_tokens
+        dyn = chunked or hint >= self.combine_dyn_min_tokens
+
+        disp = self._dispatch_kernel(
+            self._ctas(small, few),
+            pdl=not stream,
+            direct_write_home_rank=direct,
+            stream_group=_STREAM_GROUP if stream else 0,
+            early_groups=_STREAM_EARLY // _STREAM_GROUP if stream else 0,
+            early_trigger=early or own,
+            pair_order=pair,
+            sort=not own,
         )
-        s = _stream()
+        comb = self._combine_kernel(
+            self._ctas(small_c, few),
+            dyn=dyn,
+            direct_write_home_rank=direct,
+            chunked=chunked,
+            num_chunks=self.num_chunks,
+            reduce_warps=self.reduce_warps,
+            reduce_split=not chunked and hint <= self.reduce_split_max_tokens,
+            lamport=not (dyn or direct) and hint <= self.lamport_max_tokens,
+        )
         disp(
-            I64(hs.data_ptr()),
-            I64(topk_ids.data_ptr()),
-            I64(topk_weights.data_ptr()),
-            I32(m),
-            I64(w.a1_gscale.data_ptr()),
-            I64(self.peers.data_ptr()),
-            I32(self.rank),
-            I64(self.lws.data_ptr()),
-            s,
+            Int64(hs.data_ptr()),
+            Int64(topk_ids.data_ptr()),
+            Int64(topk_weights.data_ptr()),
+            Int32(m),
+            Int64(w.a1_gscale.data_ptr()),
+            Int64(self.peers.data_ptr()),
+            Int32(self.rank),
+            Int64(self.lws.data_ptr()),
+            _stream(),
         )
-        ef = hint <= self.evict_first_max_tokens
+        evict_first = hint <= self.evict_first_max_tokens
         if tc:
-            self._tc(w, ef, hint, own, tc_early)
-            return self._combine_into(comb, output, topk_ids, m)
-        exact = sg == 0 and not early
-        fc1_pf = 0
-        if exact:
-            fc1_pf = self.fc1_exact_tiles
-        elif mode_d > 0:
-            fc1_pf = self.fc1_prefetch_tiles
-        self._fc1(
-            w,
-            sg,
-            self._pusher(sg) if sg else None,
-            ef,
-            fc1_pf,
-            pair,
-            hint >= self.fc1_sfa_warp_min_tokens,
-            exact,
-        )
-        self._fc2(w, direct, ef)
+            self._tc(w, evict_first, hint, own)
+        else:
+            sfa_warp = hint >= self.fc1_sfa_warp_min_tokens
+            self._fc1(w, stream, evict_first, pair, sfa_warp, early)
+            self._fc2(w, direct, evict_first)
         return self._combine_into(comb, output, topk_ids, m)
 
     def _combine_into(self, comb, output, topk_ids, m: int) -> torch.Tensor:
-        I32, I64 = self._I32, self._I64
         comb(
-            I64(output.data_ptr()),
-            I64(topk_ids.data_ptr()),
-            I32(m),
-            I64(self.acc.data_ptr()),
-            I64(self.peers.data_ptr()),
-            I32(self.rank),
-            I64(self.lws.data_ptr()),
+            Int64(output.data_ptr()),
+            Int64(topk_ids.data_ptr()),
+            Int32(m),
+            Int64(self.acc.data_ptr()),
+            Int64(self.peers.data_ptr()),
+            Int32(self.rank),
+            Int64(self.lws.data_ptr()),
             _stream(),
         )
         return output
@@ -733,41 +610,3 @@ def get_workspace(
         ws = Qwen4MegaMoEWorkspace(group, cap, device, overrides)
         _WORKSPACES[key] = ws
     return ws
-
-
-class Qwen4MegaMoE:
-    """One layer: shared workspace + this layer's weights."""
-
-    def __init__(
-        self,
-        group: dist.ProcessGroup,
-        cap: int,
-        w13: torch.Tensor,
-        w13_sf: torch.Tensor,
-        w2: torch.Tensor,
-        w2_sf: torch.Tensor,
-        fc1_alpha: torch.Tensor,
-        fc2_alpha: torch.Tensor,
-        a1_gscale: torch.Tensor,
-        a2_gscale: torch.Tensor,
-    ):
-        self.ws = get_workspace(group, cap, w13.device)
-        assert w13.shape[0] == self.ws.geo.local_experts
-        self.weights = Qwen4MegaMoEWeights(
-            w13=w13,
-            w13_sf=w13_sf,
-            w2=w2,
-            w2_sf=w2_sf,
-            fc1_alpha=fc1_alpha.float().contiguous(),
-            fc2_alpha=fc2_alpha.float().contiguous(),
-            a1_gscale=a1_gscale.float().reshape(1).contiguous(),
-            a2_gscale=a2_gscale.float().reshape(1).contiguous(),
-        )
-        self.ws.tc_tensor_maps(self.weights)
-
-    def __call__(
-        self, hidden_states, topk_ids, topk_weights, output, num_tokens_hint=None
-    ):
-        return self.ws.run(
-            self.weights, hidden_states, topk_ids, topk_weights, output, num_tokens_hint
-        )
