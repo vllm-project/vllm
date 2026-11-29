@@ -1248,9 +1248,9 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             return frame_size, max(min(num_frames, _MAX_FRAMES_PER_VIDEO), 1)
 
         if (
-            video_options
+            use_hints
+            and video_options
             and (video_options.width or video_options.height)
-            and (use_hints or not split_defaults)
         ):
             _, num_frames = frames_on_smaller_canvas()
             return self.get_image_size_with_most_features(), num_frames
@@ -1293,6 +1293,8 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         if num_tokens(*best) > video_tokens:
             best = frames_on_smaller_canvas()
         best_tokens = num_tokens(*best)
+        if best_tokens > video_tokens:
+            best_tokens = 0
         for num_steps in range(1, cdiv(max_frames, temporal_patch_size) + 1):
             step_tokens = min(video_tokens // num_steps, max_step_tokens)
             if step_tokens < min_step_tokens:
@@ -1311,16 +1313,36 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         seq_len: int,
         mm_counts: Mapping[str, int],
     ) -> int:
-        size, num_frames = self.get_video_size_and_frames_with_most_features(
-            seq_len, mm_counts, use_hints=False
+        image_processor = self.get_image_processor()
+
+        def num_tokens(size: ImageSize, num_frames: int) -> int:
+            return self.get_num_video_tokens(
+                image_width=size.width,
+                image_height=size.height,
+                num_frames=num_frames,
+                image_processor=image_processor,
+                mm_kwargs={},
+            )
+
+        max_tokens = num_tokens(
+            *self.get_video_size_and_frames_with_most_features(
+                seq_len, mm_counts, use_hints=False
+            )
         )
-        return self.get_num_video_tokens(
-            image_width=size.width,
-            image_height=size.height,
-            num_frames=num_frames,
-            image_processor=self.get_image_processor(),
-            mm_kwargs={},
-        )
+        video_options = self.ctx.get_mm_config().limit_per_prompt.get("video")
+        if video_options and (video_options.width or video_options.height):
+            size, num_frames = self.get_video_size_and_frames_with_most_features(
+                seq_len, mm_counts
+            )
+            if dict(self._get_video_default_size()) == dict(image_processor.size):
+                max_tokens = min(max_tokens, num_tokens(size, num_frames))
+            dummy_size = ImageSize(
+                width=min(size.width, video_options.width or size.width),
+                height=min(size.height, video_options.height or size.height),
+            )
+            dummy_frames = min(num_frames, video_options.num_frames or num_frames)
+            max_tokens = max(max_tokens, num_tokens(dummy_size, dummy_frames))
+        return max_tokens
 
 
 class Qwen2VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen2VLProcessingInfo]):
