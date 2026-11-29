@@ -4,7 +4,7 @@
 
 import os
 from dataclasses import dataclass, replace
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -82,6 +82,17 @@ class HD512CascadeBufs:
     """Persistent device buffers for the hd512 cascade decode path
     (VLLM_GEMMA4_HD512_CASCADE); written per step by the builder from the
     runner-side group detection, captured into decode CUDA graphs."""
+
+    it_row: torch.Tensor
+    it_mem: torch.Tensor
+    it_sblk: torch.Tensor
+    grp_flag: torch.Tensor
+    sq_shifted: torch.Tensor
+    bt_shifted: torch.Tensor
+    grp_part_o: torch.Tensor
+    grp_part_ml: torch.Tensor
+    max_items: int
+    capacity: int
 
     __slots__ = (
         "it_row",
@@ -294,7 +305,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             and kv_cache_spec.num_kv_heads == 2
         ):
             max_reqs = vllm_config.scheduler_config.max_num_seqs
-            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or []
             if capture_sizes:
                 max_reqs = max(max_reqs, max(capture_sizes))
             part_o_elems, part_ml_elems = hd512_partial_scratch_shape(max_reqs)
@@ -315,7 +326,9 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # holds >= 2 members. Capacity matches the split-KV scratch.
         self.hd512_cascade_bufs: HD512CascadeBufs | None = None
         self._cascade_pin: dict | None = None
-        self._cascade_step = None
+        self._cascade_step: tuple[
+            int, Any, Any, Any, Any, Any, Any, Any
+        ] | None = None
         if (
             envs.VLLM_GEMMA4_HD512_CASCADE
             and current_platform.is_rocm()
@@ -324,7 +337,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             and kv_cache_spec.num_kv_heads == 2
         ):
             max_reqs = vllm_config.scheduler_config.max_num_seqs
-            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or []
             if capture_sizes:
                 max_reqs = max(max_reqs, max(capture_sizes))
             max_items = max_reqs // 2
@@ -524,6 +537,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         bufs = self.hd512_cascade_bufs
         pin = self._cascade_pin
         step = self._cascade_step
+        assert bufs is not None and pin is not None
         self._cascade_step = None
         if step is None:
             # No hook this step (CUDA-graph capture builds, draft-decode
@@ -1060,6 +1074,7 @@ class TritonAttentionImpl(AttentionImpl):
                         self.scale,
                     )
                 if plan.routed:
+                    assert plan.rt_seqk is not None
                     n_o, n_ml = hd512c_scratch_shape(
                         plan.rt_ntiles, self._hd512_chunk_segs
                     )

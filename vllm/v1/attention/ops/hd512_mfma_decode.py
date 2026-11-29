@@ -25,7 +25,12 @@ Cache layout is read from the tensor strides: works on the default
 at +head_size) and any layout with a stride-1 content dimension.
 """
 
+from typing import TYPE_CHECKING
+
 import torch
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.ops.hd512_mfma_chunk import HD512ChunkStepPlan
 
 _KERNEL = None
 
@@ -716,6 +721,17 @@ class HD512MixedSplit:
     unified kernel over a packed subset.
     """
 
+    num_dec: int
+    dec_tok: torch.Tensor
+    bt_dec: torch.Tensor
+    sl_dec: torch.Tensor
+    num_chunk: int
+    chunk_tok: torch.Tensor | None
+    chunk_cu: torch.Tensor | None
+    bt_chunk: torch.Tensor | None
+    sl_chunk: torch.Tensor | None
+    chunk_max_q: int
+
     __slots__ = (
         "num_dec",
         "dec_tok",
@@ -792,7 +808,7 @@ def hd512_decode_rows(
     query: torch.Tensor,
     output: torch.Tensor,
     kv_cache: torch.Tensor,
-    split: HD512MixedSplit,
+    split: "HD512MixedSplit | HD512ChunkStepPlan",
     part_o: torch.Tensor,
     part_ml: torch.Tensor,
     softmax_scale: float,

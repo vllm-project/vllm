@@ -539,6 +539,24 @@ class HD512ChunkStepPlan:
         index-tuple parity with the mixed-batch decode-row split.
     """
 
+    num_dec: int
+    dec_tok: torch.Tensor | None
+    bt_dec: torch.Tensor | None
+    sl_dec: torch.Tensor | None
+    stock_tok: torch.Tensor | None
+    stock_cu: torch.Tensor | None
+    bt_stock: torch.Tensor | None
+    sl_stock: torch.Tensor | None
+    stock_max_q: int
+    routed: bool
+    rt_ntiles: int
+    rt_tile_map: torch.Tensor | None
+    rt_prefixes: torch.Tensor | None
+    rt_q_off: torch.Tensor | None
+    rt_seqk: torch.Tensor | None
+    rt_bt: torch.Tensor | None
+    rt_nblk_max: int
+
     __slots__ = (
         "num_dec",
         "dec_tok",
