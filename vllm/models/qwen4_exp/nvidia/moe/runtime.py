@@ -7,9 +7,14 @@ pre-sum into `acc`) -> `Combine`. One `Qwen4MegaMoEWorkspace` per EP
 group holds every buffer and compiled kernel and is shared by all MoE layers;
 each layer only brings its weights. Launches never synchronize with the host
 and are CUDA-graph capturable.
+
+The kernel variants switch at token counts per rank (`_SWITCH_POINTS`). Tests
+and benchmarks tune a workspace through its `overrides` at creation or by
+setting its tuning attributes, never through the environment.
 """
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
@@ -18,6 +23,7 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
 from .layout import (
+    EP_SIZES,
     HIDDEN,
     INTER,
     ROW_BYTES,
@@ -37,8 +43,12 @@ _OFF = 1 << 30
 _TILE_N = 256
 
 # Kernel variant switch points in tokens per rank, per EP size where they
-# differ; the Q4MOE_* environment variables of the same names override them.
+# differ. A workspace's `overrides` replace them by name; a `*_MIN` of `_OFF`
+# or a `*_MAX`, `SMALL_*` or TINY_SORT of 0 turns its variant off.
 _SWITCH_POINTS: dict[str, int | dict[int, int]] = {
+    # Up to 256 received tokens DispatchSort does not sort and TcGemm builds
+    # its expert tables from the received routing.
+    "TINY_SORT": {n: 256 // n for n in EP_SIZES},
     "SMALL_DISPATCH": {2: 2048, 4: 1920, 8: 1664},
     "SMALL_COMBINE": 112,
     # DEP8: with the direct writes
@@ -65,30 +75,36 @@ _SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # DEP8: the whole flat combine (below CHUNKED_MIN)
     "REDUCE_SPLIT_MAX": {2: 640, 4: 512, 8: 3071},
     "FEW_CTAS_MAX": 16,
+    # FC1's A-scale warp pays once the experts get about 140 rows each (7168
+    # received tokens).
+    "FC1_SFA_WARP_MIN": {n: 7168 // n for n in EP_SIZES},
 }
 
 # TcGemm's own tables are built for up to these many tokens per source.
 _TC_OWN_HINTS = (8, 16, 32, 64, 128)
 
-
-TINY_SORT_RECV_TOKENS = 256
 _NO_TINY_SORT = (
-    "qwen4_mega_moe: up to Q4MOE_TINY_SORT tokens per rank (256 received) "
-    "DispatchSort does not sort and TcGemm builds its own expert tables, so "
-    "Q4MOE_TINY_SORT must not exceed Q4MOE_TC_MAX nor the "
-    f"{_TC_OWN_HINTS[-1]} tokens TcGemm's own tables are built for; a one-CTA "
-    "sort for these sizes is not implemented. Set Q4MOE_TINY_SORT=0 to sort "
-    "them with all DispatchSort CTAs instead."
+    "qwen4_mega_moe: up to TINY_SORT tokens per rank DispatchSort does not "
+    "sort and TcGemm builds its own expert tables, so TINY_SORT must not "
+    f"exceed TC_MAX nor the {_TC_OWN_HINTS[-1]} tokens TcGemm's own tables are "
+    "built for; a one-CTA sort for these sizes is not implemented. Override "
+    "TINY_SORT with 0 to sort them with all DispatchSort CTAs instead."
 )
-# FC1's A-scale warp pays once the experts get about 140 rows each.
-FC1_SFA_WARP_RECV_TOKENS = 7168
 
 
-def _switch_point(name: str, num_ranks: int) -> int:
-    default = _SWITCH_POINTS[name]
-    if isinstance(default, dict):
-        default = default[num_ranks]
-    return int(os.environ.get(f"Q4MOE_{name}", default))
+def _switch_points(num_ranks: int, overrides: Mapping[str, int]) -> dict[str, int]:
+    unknown = overrides.keys() - _SWITCH_POINTS.keys()
+    if unknown:
+        raise ValueError(
+            f"qwen4_mega_moe: unknown switch points {sorted(unknown)}; "
+            f"known: {sorted(_SWITCH_POINTS)}"
+        )
+    points = {}
+    for name, default in _SWITCH_POINTS.items():
+        if isinstance(default, dict):
+            default = default[num_ranks]
+        points[name] = int(overrides.get(name, default))
+    return points
 
 
 @dataclass
@@ -117,13 +133,22 @@ def _stream() -> cuda.CUstream:
 
 class Qwen4MegaMoEWorkspace:
     """Symmetric buffer, scratch and compiled kernels of one EP group; the
-    group's size is the EP size the kernels are compiled for."""
+    group's size is the EP size the kernels are compiled for.
+
+    `overrides` replace switch points of `_SWITCH_POINTS` by name. The
+    `*_tokens` attributes, `small_ctas`, `few_ctas`, `num_chunks` and
+    `reduce_warps` are tuning attributes: every call picks its kernel variants
+    from them (compiled on first use), so tests and benchmarks may set them
+    between calls. TcGemm's tables are sized at creation for `tc_max_tokens`
+    and `tiny_sort_tokens`: raise those only through `overrides`.
+    """
 
     def __init__(
         self,
         group: dist.ProcessGroup,
         cap: int,
         device: torch.device,
+        overrides: Mapping[str, int] | None = None,
     ):
         from cutlass import Int32, Int64
 
@@ -187,38 +212,37 @@ class Qwen4MegaMoEWorkspace:
         dist.barrier(group=group)
 
         trace = os.environ.get("Q4MOE_TRACE", "0") == "1"
-        self.small_dispatch_tokens = _switch_point("SMALL_DISPATCH", geo.num_ranks)
-        self.small_combine_tokens = _switch_point("SMALL_COMBINE", geo.num_ranks)
+        self.overrides = dict(overrides or {})
+        points = _switch_points(geo.num_ranks, self.overrides)
+        self.small_dispatch_tokens = points["SMALL_DISPATCH"]
+        self.small_combine_tokens = points["SMALL_COMBINE"]
         # Up to this many tokens (256 received, num_ranks x hint) TcGemm builds
         # its expert tables from the received routing and DispatchSort does
         # not sort.
-        self.tiny_sort_tokens = int(
-            os.environ.get("Q4MOE_TINY_SORT", TINY_SORT_RECV_TOKENS // geo.num_ranks)
-        )
-        small_ctas = int(os.environ.get("Q4MOE_SMALL_CTAS", "48"))
-        # Up to this many tokens the small DispatchSort and Combine run on
-        # few_ctas CTAs: fewer arrivals to count, more SMs free for TcGemm.
-        self.few_ctas_max_tokens = _switch_point("FEW_CTAS_MAX", geo.num_ranks)
-        self._few_ctas = int(os.environ.get("Q4MOE_FEW_CTAS", "8"))
+        self.tiny_sort_tokens = points["TINY_SORT"]
+        # CTAs of the small DispatchSort and Combine; up to
+        # few_ctas_max_tokens they run on few_ctas CTAs: fewer arrivals to
+        # count, more SMs free for TcGemm.
+        self.small_ctas = 48
+        self.few_ctas = 8
+        self.few_ctas_max_tokens = points["FEW_CTAS_MAX"]
         # From this many tokens, Combine claims rows from an atomic cursor
         # instead of a fixed stride (the chunked combine always does).
-        self.dyn = os.environ.get("Q4MOE_DYN", "1") == "1"
-        self.combine_dyn_min_tokens = _switch_point("COMBINE_DYN_MIN", geo.num_ranks)
+        self.combine_dyn_min_tokens = points["COMBINE_DYN_MIN"]
         # From this many tokens, rows with a single local expert go from the
         # FC2 epilogue straight to the home rank's combine slot (skip acc and
         # the Combine push).
-        self.direct_write_home_rank = os.environ.get("Q4MOE_DIRECT", "1") == "1"
-        self.direct_min_tokens = _switch_point("DIRECT_MIN", geo.num_ranks)
-        # From this many tokens, the combine reduces token chunks while later
-        # chunks are still being pushed.
-        self.chunked = os.environ.get("Q4MOE_CHUNKED", "1") == "1"
-        self.chunked_min_tokens = _switch_point("CHUNKED_MIN", geo.num_ranks)
-        self.num_chunks = int(os.environ.get("Q4MOE_NCH", "8"))
-        self.reduce_warps = int(os.environ.get("Q4MOE_REDUCE_WARPS", "3"))
+        self.direct_min_tokens = points["DIRECT_MIN"]
+        # From this many tokens, the combine reduces num_chunks token chunks
+        # on reduce_warps warps per CTA while later chunks are still being
+        # pushed.
+        self.chunked_min_tokens = points["CHUNKED_MIN"]
+        self.num_chunks = 8
+        self.reduce_warps = 3
         self.reduce_unit = 2
         # Up to this many tokens, the flat combine reduces each token on two
         # warps (column halves): one round of loads instead of two.
-        self.reduce_split_max_tokens = _switch_point("REDUCE_SPLIT_MAX", geo.num_ranks)
+        self.reduce_split_max_tokens = points["REDUCE_SPLIT_MAX"]
         # Up to this many tokens the flat combine (TcGemm's sizes) stores the
         # rows into the home ranks' armed landing rows without completion
         # signals: as many as it has landing rows per source (LAMPORT_ROWS, at
@@ -229,10 +253,10 @@ class Qwen4MegaMoEWorkspace:
         # FC1's first push_ctas CTAs send the other rows (DispatchPush) and
         # then take GEMM tiles, which wait for their group of stream_group
         # local experts.
-        self.stream_min_tokens = _switch_point("STREAM_MIN", geo.num_ranks)
+        self.stream_min_tokens = points["STREAM_MIN"]
         # Up to this many tokens, the GEMMs load their weights L2 evict-first
         # so the weight stream does not push FC1's output out of L2.
-        self.evict_first_max_tokens = _switch_point("EVICT_FIRST_MAX", geo.num_ranks)
+        self.evict_first_max_tokens = points["EVICT_FIRST_MAX"]
         # While DispatchSort triggers FC1 before sorting (the early trigger),
         # FC1's CTAs L2-prefetch the weights of their first fc1_prefetch_tiles
         # tiles during the sort, taking M-tile m as local expert m. That holds
@@ -243,23 +267,17 @@ class Qwen4MegaMoEWorkspace:
         # Up to this many tokens (above TcGemm, with the 48-CTA DispatchSort),
         # DispatchSort (with PDL) launches FC1 right after its own grid
         # dependency wait instead of after the exchange.
-        self.early_trigger_max_tokens = _switch_point(
-            "EARLY_TRIGGER_MAX", geo.num_ranks
-        )
+        self.early_trigger_max_tokens = points["EARLY_TRIGGER_MAX"]
         # From this many tokens (without the streaming dispatch), FC1 runs on
         # (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
         # weight stages of same-expert pairs by TMA multicast; with
         # fc1_pair_order DispatchSort lists the experts with an even tile
         # count first.
-        self.fc1_pair_min_tokens = _switch_point("FC1_PAIR_MIN", geo.num_ranks)
+        self.fc1_pair_min_tokens = points["FC1_PAIR_MIN"]
         self.fc1_pair_order = 1
         # From this many tokens, one FC1 warp loads the A scales with 16 B
         # loads instead of 4 B LDGSTS per scale atom.
-        self.fc1_sfa_warp_min_tokens = int(
-            os.environ.get(
-                "Q4MOE_FC1_SFA_WARP_MIN", FC1_SFA_WARP_RECV_TOKENS // geo.num_ranks
-            )
-        )
+        self.fc1_sfa_warp_min_tokens = points["FC1_SFA_WARP_MIN"]
         # The sources send their pairs per expert with the exchange, so
         # DispatchSort writes the tile tables before it scans the routing (no
         # grid barrier). Outside the early-trigger window and the streaming
@@ -272,10 +290,10 @@ class Qwen4MegaMoEWorkspace:
         # direct writes); up to tiny_sort_tokens (where DispatchSort does not
         # sort) it builds its tables from the received routing. Its tables are
         # sized for tc_max_tokens here.
-        self.tc_max_tokens = _switch_point("TC_MAX", geo.num_ranks)
+        self.tc_max_tokens = points["TC_MAX"]
         if self.tc_max_tokens > tc_limit(geo):
             raise ValueError(
-                f"qwen4_mega_moe: Q4MOE_TC_MAX={self.tc_max_tokens} is above "
+                f"qwen4_mega_moe: TC_MAX={self.tc_max_tokens} is above "
                 f"{tc_limit(geo)} tokens per rank, the most TcGemm's tables can "
                 f"address ({geo.num_ranks} x that many received rows, 16-bit "
                 "list positions)."
@@ -305,7 +323,6 @@ class Qwen4MegaMoEWorkspace:
             p + sl.comb + self.rank * self.cap * ROW_BYTES for p in ptrs
         ) + (0,) * (8 - geo.num_ranks)
         self._trace = trace
-        self._small_ctas = small_ctas
         # variant -> compiled kernel, compiled on first use (warmup
         # runs before CUDA-graph capture).
         self._dispatch_fns: dict = {}
@@ -359,8 +376,8 @@ class Qwen4MegaMoEWorkspace:
         lamport: bool = False,
         few: bool = False,
     ):
-        """mode_d: 0 = one CTA per SM, 1 = 48 CTAs, 2 = 48 CTAs without a sort;
-        `few`: few_ctas CTAs instead of 48."""
+        """mode_d: 0 = one CTA per SM, 1 = small_ctas CTAs, 2 = small_ctas
+        CTAs without a sort; `few`: few_ctas CTAs instead of small_ctas."""
         import cutlass.cute as cute
 
         from .comm import Combine, DispatchSort
@@ -369,10 +386,10 @@ class Qwen4MegaMoEWorkspace:
         early = self.stream_early // stream_group if stream_group else 0
         early_trigger = early_trigger and mode_d > 0
         pdl = pdl or mode_d > 0
-        small_ctas = self._few_ctas if few else self._small_ctas
+        small_ctas = self.few_ctas if few else self.small_ctas
+        dispatch_ctas = small_ctas if mode_d else self._num_sms
         kd = (
-            mode_d,
-            few,
+            dispatch_ctas,
             direct,
             stream_group,
             early,
@@ -385,7 +402,7 @@ class Qwen4MegaMoEWorkspace:
             d = DispatchSort(
                 self.cap,
                 self.geo,
-                small_ctas if mode_d else self._num_sms,
+                dispatch_ctas,
                 trace=self._trace,
                 pdl=pdl,
                 direct_write_home_rank=direct,
@@ -398,13 +415,13 @@ class Qwen4MegaMoEWorkspace:
             self._dispatch_fns[kd] = cute.compile(
                 d, z64, z64, z64, z32, z64, z64, z32, z64, _stream()
             )
-        chunked = chunked and self.dyn and not small_c
+        chunked = chunked and not small_c
         reduce_split = reduce_split and not chunked
         c_dyn = combine_dyn or chunked
         lamport = lamport and not (chunked or direct or c_dyn)
+        combine_ctas = small_ctas if small_c else self._num_sms
         kc = (
-            small_c,
-            few,
+            combine_ctas,
             c_dyn,
             direct,
             chunked,
@@ -418,7 +435,7 @@ class Qwen4MegaMoEWorkspace:
             c = Combine(
                 self.cap,
                 self.geo,
-                small_ctas if small_c else self._num_sms,
+                combine_ctas,
                 trace=self._trace,
                 dyn=c_dyn,
                 direct_write_home_rank=direct,
@@ -563,7 +580,7 @@ class Qwen4MegaMoEWorkspace:
         if hint > self._tc_tokens:
             raise RuntimeError(
                 f"qwen4_mega_moe: TcGemm's tables hold {self._tc_tokens} tokens "
-                f"per rank (Q4MOE_TC_MAX at workspace creation), got {hint}"
+                f"per rank (TC_MAX at workspace creation), got {hint}"
             )
         I32, I64 = self._I32, self._I64
         tmap13, tmap2 = self.tc_tensor_maps(w)
@@ -623,13 +640,11 @@ class Qwen4MegaMoEWorkspace:
             if hint <= self.tiny_sort_tokens
             else (1 if hint <= self.small_dispatch_tokens else 0)
         )
-        chunked = self.chunked and hint >= self.chunked_min_tokens
+        chunked = hint >= self.chunked_min_tokens
         sg = self.stream_group if mode_d == 0 and hint >= self.stream_min_tokens else 0
         # TcGemm does not push the streaming dispatch's rows.
         tc = sg == 0 and hint <= self.tc_max_tokens
-        direct = (
-            self.direct_write_home_rank and hint >= self.direct_min_tokens and not tc
-        )
+        direct = hint >= self.direct_min_tokens and not tc
         pair = sg == 0 and hint >= self.fc1_pair_min_tokens
         # The early trigger pays only for FC1: launched before the exchange, its
         # guessed prefetch overlaps it (waiting for the tile tables would not).
@@ -645,7 +660,7 @@ class Qwen4MegaMoEWorkspace:
             direct,
             chunked,
             sg,
-            self.dyn and hint >= self.combine_dyn_min_tokens,
+            hint >= self.combine_dyn_min_tokens,
             early or tc_early,
             pair and bool(self.fc1_pair_order),
             sg == 0,
@@ -704,19 +719,29 @@ class Qwen4MegaMoEWorkspace:
         return output
 
 
-_WORKSPACES: dict[tuple[str, int, int], Qwen4MegaMoEWorkspace] = {}
+_WORKSPACES: dict[tuple[str, int], Qwen4MegaMoEWorkspace] = {}
 
 
 def get_workspace(
-    group: dist.ProcessGroup, cap: int, device: torch.device
+    group: dist.ProcessGroup,
+    cap: int,
+    device: torch.device,
+    overrides: Mapping[str, int] | None = None,
 ) -> Qwen4MegaMoEWorkspace:
-    """Shared workspace per (EP group, capacity); capacity only grows."""
-    key = (str(group.group_name), device.index or 0, 0)
+    """The EP group's shared workspace for at least `cap` tokens per rank.
+
+    The workspace is replaced when it is too small (keeping its overrides) or
+    when `overrides` differ from its own; tests and benchmarks create it with
+    their overrides before the layers ask for it.
+    """
+    key = (str(group.group_name), device.index or 0)
     ws = _WORKSPACES.get(key)
-    if ws is None or ws.cap < cap:
+    if ws is not None and overrides is None:
+        overrides = ws.overrides
+    if ws is None or ws.cap < cap or ws.overrides != dict(overrides or {}):
         if ws is not None:
             ws.destroy()
-        ws = Qwen4MegaMoEWorkspace(group, cap, device)
+        ws = Qwen4MegaMoEWorkspace(group, cap, device, overrides)
         _WORKSPACES[key] = ws
     return ws
 

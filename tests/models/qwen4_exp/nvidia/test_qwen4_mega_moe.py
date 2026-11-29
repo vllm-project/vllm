@@ -473,8 +473,13 @@ def _rel_l2(output: torch.Tensor, expected: torch.Tensor) -> float:
     return ((output.float() - expected).norm() / expected.norm()).item()
 
 
-def _layers_match_reference(env: dict[str, str], world_size: int, port: int):
-    with dep_rank(env, port, CAPACITY) as vllm_config:
+def _layers_match_reference(
+    env: dict[str, str],
+    world_size: int,
+    port: int,
+    overrides: dict[str, int] | None = None,
+):
+    with dep_rank(env, port, CAPACITY, overrides) as vllm_config:
         rank = torch.distributed.get_rank()
         device = torch.device("cuda", torch.accelerator.current_device_index())
         layers = [
@@ -484,6 +489,7 @@ def _layers_match_reference(env: dict[str, str], world_size: int, port: int):
         references = [make_flashinfer_reference(layer) for layer in layers]
         mega_moe = [mega_moe_of(layer) for layer in layers]
         assert mega_moe[0].workspace is mega_moe[1].workspace
+        assert mega_moe[0].workspace.overrides == (overrides or {})
 
         generator = torch.Generator(device=device).manual_seed(rank)
         inputs = []
@@ -560,12 +566,8 @@ def _layers_match_reference(env: dict[str, str], world_size: int, port: int):
 def _streaming_dispatch_matches_reference(
     env: dict[str, str], world_size: int, port: int
 ):
-    streaming = {
-        "Q4MOE_STREAM_MIN": "0",
-        "Q4MOE_SMALL_DISPATCH": "0",
-        "Q4MOE_TINY_SORT": "0",
-    }
-    _layers_match_reference({**env, **streaming}, world_size, port)
+    streaming = {"STREAM_MIN": 0, "SMALL_DISPATCH": 0, "TINY_SORT": 0}
+    _layers_match_reference(env, world_size, port, streaming)
 
 
 @requires_sm100
