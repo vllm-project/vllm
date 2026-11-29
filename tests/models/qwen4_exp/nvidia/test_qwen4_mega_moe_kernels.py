@@ -518,7 +518,7 @@ def _race_stress(
         # stall one rank between the kernels of a step: the runtime launches
         # them through these methods
         stall = {"where": None, "cycles": 0}
-        launchers = {"_tc": "inside", "_fc1": "inside", "_combine_into": "after"}
+        launchers = {"_compute": "inside", "_combine_into": "after"}
         originals = {name: getattr(workspace, name) for name in launchers}
 
         def stalled(name):

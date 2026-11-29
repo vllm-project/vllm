@@ -2,16 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Launchers for the vendored FlashInfer CuTeDSL NVFP4 MoE GEMMs.
 
-`fc1` / `fc2` replace FlashInfer's
+`fc1_launcher` / `fc2_launcher` replace FlashInfer's
 `blockscaled_contiguous_gather_grouped_gemm_act_fusion` and
 `blockscaled_contiguous_grouped_gemm_finalize_fusion` on the path used by
 qwen4_mega_moe: NVFP4 A/B with E4M3 block scales (vector 16), SwiGLU and NVFP4
 output for FC1, fused router-scale + bf16 scatter-reduce for FC2. Outputs are
-caller-allocated. Kernels compile on first use of a variant and launch on the
-current torch stream with PDL, so calls are CUDA-graph capturable after warmup.
+caller-allocated. Kernels compile on first use of a variant (TVM-FFI calling
+convention); a launcher binds every argument but the stream and launches with
+PDL, so calls are CUDA-graph capturable after warmup.
 """
 
 import functools
+from collections.abc import Callable
 from typing import Any
 
 import cuda.bindings.driver as cuda
@@ -68,11 +70,25 @@ def _check_sm100(device: torch.device) -> None:
         raise ValueError(f"qwen4_mega_moe GEMMs require SM10x, got SM{major}{minor}")
 
 
-def _stream() -> cuda.CUstream:
-    return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+def current_stream(device_index: int) -> cuda.CUstream:
+    """The current torch stream of the device, for the compiled launchers
+    (`torch.cuda.current_stream()` builds a Python stream object per call)."""
+    return cuda.CUstream(torch._C._cuda_getCurrentRawStream(device_index))
 
 
-def fc1(
+def _typed_ptrs(ptrs) -> tuple:
+    """`(dtype, tensor, assumed alignment)` triples as the typed pointers the
+    kernels compile for; the compiled launchers take the bare addresses."""
+    return tuple(
+        make_ptr(dtype, t.data_ptr(), _GMEM, assumed_align=align)
+        for dtype, t, align in ptrs
+    )
+
+
+Launcher = Callable[[cuda.CUstream], None]
+
+
+def fc1_launcher(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scale: torch.Tensor,
@@ -99,7 +115,7 @@ def fc1(
     sfa_warp: bool = False,
     mcast_tiles: int = 0,
     prefetch_tables: tuple[int, int] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> Launcher:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
 
     Row `r` of the permuted output reads A row `token_id_mapping[r] // topk`.
@@ -155,7 +171,7 @@ def fc1(
             then prefetches the listed experts' tiles.
 
     Returns:
-        `(out, out_scale)`.
+        The launch of FC1 on these tensors: call it with the stream.
 
     """
     orig_m = a.shape[0]
@@ -210,18 +226,18 @@ def fc1(
         raise ValueError(f"sfa_warp needs K divisible by 256, got {k}")
 
     ptrs = (
-        make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),
-        make_ptr(_AB_DTYPE, b.data_ptr(), _GMEM, assumed_align=32),
-        make_ptr(_SF_DTYPE, a_scale.data_ptr(), _GMEM, assumed_align=16),
-        make_ptr(_SF_DTYPE, b_scale.data_ptr(), _GMEM, assumed_align=16),
-        make_ptr(_AB_DTYPE, out.data_ptr(), _GMEM, assumed_align=32),
-        make_ptr(_SF_DTYPE, out_scale.data_ptr(), _GMEM, assumed_align=16),
-        make_ptr(cutlass.Float32, alpha.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, tile_idx_to_mn_limit.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, token_id_mapping.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, num_non_exiting_tiles.data_ptr(), _GMEM),
-        make_ptr(cutlass.Float32, global_scale.data_ptr(), _GMEM),
+        (_AB_DTYPE, a, 32),
+        (_AB_DTYPE, b, 32),
+        (_SF_DTYPE, a_scale, 16),
+        (_SF_DTYPE, b_scale, 16),
+        (_AB_DTYPE, out, 32),
+        (_SF_DTYPE, out_scale, 16),
+        (cutlass.Float32, alpha, None),
+        (cutlass.Int32, tile_idx_to_expert_idx, None),
+        (cutlass.Int32, tile_idx_to_mn_limit, None),
+        (cutlass.Int32, token_id_mapping, None),
+        (cutlass.Int32, num_non_exiting_tiles, None),
+        (cutlass.Float32, global_scale, None),
     )
     dims = (
         orig_m,
@@ -229,15 +245,12 @@ def fc1(
         n,
         k,
         num_experts,
-        *(cutlass.Int64(x) for x in (prefetch_tables or (0, 0))),
-        *(cutlass.Int64(x) for x in stream_wait),
-        cutlass.Int64(push_args[0]),
-        cutlass.Int32(push_args[1]),
-        cutlass.Int64(push_args[2]),
-        cutlass.Int64(b.data_ptr()),
-        cutlass.Int64(b_scale.data_ptr()),
+        *(prefetch_tables or (0, 0)),
+        *stream_wait,
+        *push_args,
+        b.data_ptr(),
+        b_scale.data_ptr(),
     )
-    stream = _stream()
 
     shape = (permuted_m, n, k, num_experts)
     entry = _fc1_cache.get(key)
@@ -267,20 +280,20 @@ def fc1(
             )
             compiled = cute.compile(
                 gemm.wrapper,
-                *ptrs,
+                *_typed_ptrs(ptrs),
                 *dims,
                 tile_size=mma_tiler_mn[0],
                 scaling_vector_size=SF_VEC_SIZE,
                 max_active_clusters=mac,
-                stream=stream,
+                stream=current_stream(a.device.index),
+                options="--enable-tvm-ffi",
             )
             entry = _fc1_cache[key] = (compiled, set())
         entry[1].add(shape)
-    entry[0](*ptrs, *dims, stream=stream)
-    return out, out_scale
+    return functools.partial(entry[0], *(t.data_ptr() for _, t, _ in ptrs), *dims)
 
 
-def fc2(
+def fc2_launcher(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scale: torch.Tensor,
@@ -297,7 +310,7 @@ def fc2(
     cluster_shape_mn: tuple[int, int],
     direct_write_home_rank: tuple[int, tuple[int, ...], int] | None = None,
     evict_first_b: bool = False,
-) -> torch.Tensor:
+) -> Launcher:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
     Each valid permuted row `r` with `e = permuted_idx_to_expanded_idx[r]`
@@ -332,7 +345,7 @@ def fc2(
         evict_first_b: Load B and its scales with an L2 evict-first hint.
 
     Returns:
-        `out`.
+        The launch of FC2 on these tensors: call it with the stream.
 
     """
     permuted_m = a.shape[0]
@@ -360,31 +373,32 @@ def fc2(
         evict_first_b,
     )
     rlocal, bases, rows_per_src = direct_write_home_rank or (0, (0,) * 8, 1)
-    direct_args = (
-        cutlass.Int64(rlocal),
-        *(cutlass.Int64(x) for x in bases),
-        cutlass.Int32(rows_per_src),
-        cutlass.Int64(b.data_ptr()),
-        cutlass.Int64(b_scale.data_ptr()),
-    )
-
     ptrs = (
-        make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),
-        make_ptr(_AB_DTYPE, b.data_ptr(), _GMEM, assumed_align=32),
-        make_ptr(_SF_DTYPE, a_scale.data_ptr(), _GMEM, assumed_align=16),
-        make_ptr(_SF_DTYPE, b_scale.data_ptr(), _GMEM, assumed_align=16),
-        make_ptr(cutlass.BFloat16, out.data_ptr(), _GMEM, assumed_align=32),
-        make_ptr(cutlass.Float32, alpha.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, tile_idx_to_mn_limit.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, permuted_idx_to_expanded_idx.data_ptr(), _GMEM),
-        make_ptr(cutlass.Int32, num_non_exiting_tiles.data_ptr(), _GMEM),
-        make_ptr(
-            cutlass.Float32, token_final_scales.data_ptr(), _GMEM, assumed_align=16
-        ),
+        (_AB_DTYPE, a, 32),
+        (_AB_DTYPE, b, 32),
+        (_SF_DTYPE, a_scale, 16),
+        (_SF_DTYPE, b_scale, 16),
+        (cutlass.BFloat16, out, 32),
+        (cutlass.Float32, alpha, None),
+        (cutlass.Int32, tile_idx_to_expert_idx, None),
+        (cutlass.Int32, tile_idx_to_mn_limit, None),
+        (cutlass.Int32, permuted_idx_to_expanded_idx, None),
+        (cutlass.Int32, num_non_exiting_tiles, None),
+        (cutlass.Float32, token_final_scales, 16),
     )
-    dims = (permuted_m, n, k, num_experts, num_tokens, topk, *direct_args)
-    stream = _stream()
+    dims = (
+        permuted_m,
+        n,
+        k,
+        num_experts,
+        num_tokens,
+        topk,
+        rlocal,
+        *bases,
+        rows_per_src,
+        b.data_ptr(),
+        b_scale.data_ptr(),
+    )
 
     shape = (permuted_m, n, k, num_experts)
     entry = _fc2_cache.get(key)
@@ -407,14 +421,14 @@ def fc2(
             )
             compiled = cute.compile(
                 gemm.wrapper,
-                *ptrs,
+                *_typed_ptrs(ptrs),
                 *dims,
                 tile_size=mma_tiler_mn[0],
                 scaling_vector_size=SF_VEC_SIZE,
                 max_active_clusters=mac,
-                stream=stream,
+                stream=current_stream(a.device.index),
+                options="--enable-tvm-ffi",
             )
             entry = _fc2_cache[key] = (compiled, set())
         entry[1].add(shape)
-    entry[0](*ptrs, *dims, stream=stream)
-    return out
+    return functools.partial(entry[0], *(t.data_ptr() for _, t, _ in ptrs), *dims)
