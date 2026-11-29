@@ -4,8 +4,10 @@ With `kv_load_failure_policy="repair"`, a connector can report a failed
 KV span and certify the healthy cache entries that follow it. For a
 single full-attention cache group whose missing object covers every model
 layer, the scheduler admits the span as a regular prefill chunk. Healthy
-prefill and decode requests can share the same model forward. At most one
-repair is admitted per batch; batching multiple repairs is not required.
+prefill and decode requests can share the same model forward. Multiple full-depth repairs can share one batch within the normal request,
+token and memory budgets. Each request still has one eligible hole.
+Multi-repair batches currently require TP=1 and PP=1; distributed scheduling
+retains the previous single-repair admission limit pending qualification.
 
 For a hole `[4096, 4224)` and a certified restored extent of 8064 tokens,
 the repair row has 128 query tokens at their original positions and an
@@ -20,6 +22,12 @@ surcharge. Insufficient remaining space defers that request while healthy
 traffic continues. Transfer-generation checks, exclusive ownership of the
 write blocks, per-layer cache-layout checks, and distributed preflight and
 commit agreement remain required before the restored suffix is trusted.
+
+All admitted repair rows pass their individual position, layout and ownership
+fences before the shared forward runs once. A cross-row fence also rejects
+repair destinations that alias another row’s live prefix or retained suffix.
+A refused preflight prevents the entire shared forward; a failed shared forward
+cannot commit any repair. Successful verdicts remain request- and generation-bound.
 
 Full-depth repairs support the ordinary compiled forward and piecewise
 CUDA graphs. The repair preflight and commit checks run outside the graph;

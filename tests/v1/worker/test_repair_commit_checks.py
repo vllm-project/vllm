@@ -2184,3 +2184,51 @@ def test_request_gone_before_verdict_settles_without_touching():
     )
     assert disposition2 == "aborted"
     assert scheduler.recovery_plans.get(r2.request_id) is None
+
+
+@pytest.mark.parametrize("alias", [None, "repair", "prefix", "suffix", "decode"])
+def test_full_forward_write_sets_preserve_other_rows(alias: str | None):
+    """A destination must be private even when another row only reads it."""
+    from vllm.v1.worker.gpu.repair_executor import _validate_full_forward_write_sets
+
+    works, _, _, _, meta = _multi_work_setup()
+    works = {
+        name: dataclasses_replace(work, layer_end=2, restored_extent=2 * BS)
+        for name, work in works.items()
+    }
+    tables = [[2, 4, 0], [4, 3, 0], [4, 9, 0]]
+    if alias == "repair":
+        works["req-b"] = dataclasses_replace(
+            works["req-b"], expected_write_block_ids=(2,)
+        )
+        tables[1][1] = 2
+    elif alias == "prefix":
+        tables[1][0] = 2
+    elif alias == "suffix":
+        tables[1][2] = 2
+        works["req-b"] = dataclasses_replace(works["req-b"], restored_extent=3 * BS)
+    elif alias == "decode":
+        tables[2][0] = 2
+    meta = dataclasses_replace(
+        meta,
+        block_table=torch.tensor(tables, dtype=torch.int32),
+        seq_lens=torch.tensor([BS, 2 * BS, BS + 1], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, BS, 2 * BS, 2 * BS + 1], dtype=torch.int32),
+        num_actual_tokens=2 * BS + 1,
+        max_query_len=BS,
+        max_seq_len=2 * BS,
+        slot_mapping=torch.cat(
+            [
+                _span_slots(2),
+                _span_slots(works["req-b"].expected_write_block_ids[0]),
+                torch.tensor([9 * BS], dtype=torch.int64),
+            ]
+        ),
+    )
+    if alias is None:
+        _validate_full_forward_write_sets(works, meta, ["req-a", "req-b", "decode"], BS)
+    else:
+        with pytest.raises(ValueError, match="overlap|aliases"):
+            _validate_full_forward_write_sets(
+                works, meta, ["req-a", "req-b", "decode"], BS
+            )
