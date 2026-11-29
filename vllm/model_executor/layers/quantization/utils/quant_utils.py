@@ -239,6 +239,8 @@ kNvfp4Static = QuantKey(
 
 kDynamic128Scale = ScaleDesc(torch.float32, False, GroupShape(1, 128))
 kFp8Dynamic128Sym = QuantKey(FP8_DTYPE, kDynamic128Scale, symmetric=True)
+kDynamic128E8M0Scale = ScaleDesc(torch.int32, False, GroupShape(1, 128))
+kFp8Dynamic128E8M0Sym = QuantKey(FP8_DTYPE, kDynamic128E8M0Scale, symmetric=True)
 
 kStatic128BlockScale = ScaleDesc(torch.float32, True, GroupShape(128, 128))
 kFp8Static128BlockSym = QuantKey(FP8_DTYPE, kStatic128BlockScale, symmetric=True)
