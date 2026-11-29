@@ -1333,10 +1333,8 @@ def test_daemon_keys_dense_dp_ranks_like_the_engine():
     assert get_engine_dp_placement(daemon_config(is_moe=True), dp_rank=3) == (4, 3)
 
 
-def test_daemon_sets_its_rank_like_engine_workers(tmp_path):
+def test_daemon_sets_its_rank_like_engine_workers():
     """Each DP replica spans two nodes. Its local DP index starts at zero on each."""
-    from transformers import LlamaConfig
-
     from vllm.config import ModelConfig, VllmConfig
     from vllm.model_executor.model_loader.weight_cache.daemon import (
         WeightCacheDaemon,
@@ -1344,12 +1342,9 @@ def test_daemon_sets_its_rank_like_engine_workers(tmp_path):
         plan_local_ranks,
     )
 
-    LlamaConfig(
-        architectures=["LlamaForCausalLM"], num_hidden_layers=4
-    ).save_pretrained(tmp_path)
     parallel = _parallel_config(pp=4, dp=2, nnodes=4, node_rank=3)
     config = VllmConfig(
-        model_config=ModelConfig(model=str(tmp_path)), parallel_config=parallel
+        model_config=ModelConfig(model=QWEN_CASE.model), parallel_config=parallel
     )
     ranks = plan_local_ranks(parallel)
     assert list(ranks) == [6, 7]
