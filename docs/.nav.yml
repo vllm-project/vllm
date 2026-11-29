@@ -15,6 +15,7 @@ nav:
       - serving/*
       - serving/integrations
     - Deployment:
+      - deployment/secure_deployment.md
       - deployment/*
       - deployment/frameworks
       - deployment/integrations

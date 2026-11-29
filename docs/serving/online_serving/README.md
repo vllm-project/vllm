@@ -2,6 +2,8 @@
 
 vLLM provides an HTTP server that is compatible with many interfaces!
 
+Before exposing the server to clients, configure network isolation, gateway authentication, and request limits. See [Deploy vLLM securely](../../deployment/secure_deployment.md).
+
 ## OpenAI-Compatible Server
 
 We currently support the following OpenAI APIs:

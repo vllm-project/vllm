@@ -2,6 +2,8 @@
 
 This document shows how to launch multiple vLLM serving containers and use Nginx to act as a load balancer between the servers.
 
+Before using this setup with untrusted clients, restrict direct access to the backend ports and apply the gateway controls in [Deploy vLLM securely](secure_deployment.md).
+
 ## Build Nginx Container
 
 This guide assumes that you have just cloned the vLLM project and you're currently in the vllm root directory.
