@@ -48,7 +48,13 @@ else
   staging_image_ref="${image_tag}"
 fi
 
+# A second argument selects the Bake target that receives these same values.
+bake_target="${2:-}"
 emit_arg() {
+  if [[ -n "$bake_target" ]]; then
+    printf -- "--set %s.args.%s=%s " "$bake_target" "$1" "$2"
+    return
+  fi
   printf -- "--build-arg %s=%s " "$1" "$2"
 }
 
@@ -57,4 +63,8 @@ emit_arg VLLM_BUILD_PIPELINE "${build_pipeline}"
 emit_arg VLLM_BUILD_URL "${build_url}"
 # This is the intended public tag. The final digest is only known after push.
 emit_arg VLLM_IMAGE_TAG "${image_tag}"
-printf -- "--tag %s " "${staging_image_ref}"
+if [[ -n "$bake_target" ]]; then
+  printf -- "--set %s.tags=%s " "$bake_target" "$staging_image_ref"
+else
+  printf -- "--tag %s " "${staging_image_ref}"
+fi

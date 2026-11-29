@@ -20,6 +20,10 @@ The edges of the build graph represent:
 The `test-deps` stage branches from `vllm-runtime-base` so Git and the test
 requirements remain cached independently of per-commit vLLM wheels and source.
 
+The wheel and the standalone `vllm-rust-frontend` image both copy `vllm-rs` from
+`rust-build`. The native release jobs build both targets together so BuildKit
+can reuse the compiled binary for that architecture.
+
 Mount only the requirement files a dependency stage reads. Mounting the entire
 `requirements/` directory makes unrelated changes, such as ROCm test pins,
 invalidate CUDA dependency layers and their downstream native builds.

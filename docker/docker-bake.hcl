@@ -106,11 +106,21 @@ target "openai" {
 }
 
 target "rust-frontend" {
-  context    = "."
-  dockerfile = "docker/Dockerfile.rust"
-  target     = "rust-frontend"
-  tags       = ["local/vllm-rust-frontend:dev"]
-  output     = ["type=docker"]
+  inherits = ["_common"]
+  target   = "vllm-rust-frontend"
+  tags     = ["local/vllm-rust-frontend:dev"]
+  output   = ["type=docker"]
+  args = {
+    BUILD_BASE_IMAGE = split("/", BAKE_LOCAL_PLATFORM)[1] == "arm64" ? "pytorch/manylinuxaarch64-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e" : null
+    VLLM_IMAGE_TAG   = "local/vllm-rust-frontend:dev"
+  }
+}
+
+# Release labels and staging tags are supplied by docker-build-metadata-args.sh.
+target "release-openai" {
+  inherits = ["_common"]
+  target   = "vllm-openai"
+  output   = ["type=docker"]
 }
 
 # Ubuntu 24.04 targets

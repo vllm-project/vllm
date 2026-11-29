@@ -36,9 +36,7 @@ steps:
   timeout_in_minutes: 60
   no_plugin: true
   source_file_dependencies:
-  - rust/
-  - rust-toolchain.toml
-  - docker/Dockerfile.rust
+  - docker/Dockerfile
   - docker/docker-bake.hcl
   - .dockerignore
   - LICENSE
