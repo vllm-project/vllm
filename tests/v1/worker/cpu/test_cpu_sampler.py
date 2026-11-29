@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Sequence
+
 import numpy as np
 import pytest
 import torch
@@ -16,7 +18,10 @@ from vllm.v1.watermarking.gumbel import (
     DualKeyGumbelWatermarker,
     GumbelWatermarker,
 )
-from vllm.v1.worker.cpu.logits_processors import LogitsContext
+from vllm.v1.worker.cpu.logits_processors import (
+    LogitsContext,
+    custom_logits_proc_request_state,
+)
 from vllm.v1.worker.cpu.sampler import (
     CPUSampler,
     CPUSamplingMaskTensors,
@@ -26,6 +31,12 @@ from vllm.v1.worker.cpu.sampler import (
     get_num_nans,
 )
 from vllm.v1.worker.cpu.states import CPURequestState
+from vllm.v1.worker.gpu.sample.logits_processor import (
+    LogitsContext as CustomLogitsContext,
+)
+from vllm.v1.worker.gpu.sample.logits_processor import (
+    LogitsProcessor as CustomLogitsProcessor,
+)
 
 if current_platform.is_cpu():
     import vllm._C  # noqa: F401
@@ -42,6 +53,10 @@ END = 91
 END_A = 92
 END_B = 93
 VOCAB_SIZE = 128
+TARGET_TOKEN = 7
+BIAS = 5.0
+BOOST = 100.0
+TEMPERATURE = 2.0
 
 
 class ReasoningConfig:
@@ -413,6 +428,7 @@ def test_cpu_sampling_mask_matches_wide_finite_support(max_num_kept: int) -> Non
 
 def _make_sampler(
     sampling_params: list[SamplingParams],
+    custom_logits_processors: Sequence[CustomLogitsProcessor] = (),
 ) -> tuple[CPUSampler, torch.Tensor]:
     req_states = CPURequestState(
         max_num_reqs=4,
@@ -427,6 +443,7 @@ def _make_sampler(
         vocab_size=VOCAB_SIZE,
         device=torch.device("cpu"),
         req_states=req_states,
+        custom_logits_processors=custom_logits_processors,
     )
     req_indices = []
     for i, params in enumerate(sampling_params):
@@ -534,6 +551,101 @@ def test_cpu_sampler_clears_processing_when_slot_is_reused() -> None:
     )
 
     torch.testing.assert_close(actual, logits)
+
+
+class _RecordingProcessor(CustomLogitsProcessor):
+    """Adds BOOST to TARGET_TOKEN and records its lifecycle callbacks."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.seen_logits: torch.Tensor | None = None
+
+    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        self.events.append(f"add_request:{req_idx}")
+        return True
+
+    def apply_staged_writes(self) -> None:
+        self.events.append("apply_staged_writes")
+
+    def apply(self, logits: torch.Tensor, ctx: CustomLogitsContext) -> torch.Tensor:
+        self.events.append("apply")
+        self.seen_logits = logits.clone()
+        logits[:, TARGET_TOKEN] += BOOST
+        return logits
+
+
+def _apply_sampling_params(
+    sampler: CPUSampler, idx_mapping: torch.Tensor, logits: torch.Tensor
+) -> torch.Tensor:
+    return sampler.apply_sampling_params(
+        logits,
+        idx_mapping,
+        idx_mapping,
+        idx_mapping.numpy(),
+        torch.tensor([1], dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        np.ones(1, dtype=np.int64),
+    )
+
+
+def test_cpu_sampler_runs_custom_processor_after_builtins() -> None:
+    """A custom processor's staged writes are flushed before it runs, and it
+    sees the built-in bias but not temperature scaling."""
+    proc = _RecordingProcessor()
+    sampler, idx_mapping = _make_sampler(
+        [SamplingParams(logit_bias={TARGET_TOKEN: BIAS}, temperature=TEMPERATURE)],
+        custom_logits_processors=[proc],
+    )
+    sampler.apply_staged_writes()
+
+    out = _apply_sampling_params(sampler, idx_mapping, torch.zeros((1, VOCAB_SIZE)))
+
+    assert proc.events == [
+        f"add_request:{int(idx_mapping[0])}",
+        "apply_staged_writes",
+        "apply",
+    ]
+    assert proc.seen_logits is not None
+    assert proc.seen_logits[0, TARGET_TOKEN].item() == BIAS
+    assert out[0, TARGET_TOKEN].item() == (BIAS + BOOST) / TEMPERATURE
+
+
+def test_cpu_sampler_runs_custom_processor_for_plain_request() -> None:
+    """A greedy request with no built-in processing still runs a custom
+    processor that claims it in `add_request()`."""
+    proc = _RecordingProcessor()
+    sampler, idx_mapping = _make_sampler(
+        [SamplingParams(temperature=0.0)], custom_logits_processors=[proc]
+    )
+
+    out = _apply_sampling_params(sampler, idx_mapping, torch.zeros((1, VOCAB_SIZE)))
+
+    assert out[0, TARGET_TOKEN].item() == BOOST
+
+
+def test_custom_logits_proc_request_state_tracks_cpu_buffers() -> None:
+    """Custom processors read the live CPU request buffers through the
+    `.gpu`/`.cpu`/`.np` attributes of the Model Runner V2 interface."""
+    req_states = CPURequestState(
+        max_num_reqs=4,
+        max_model_len=64,
+        max_num_batched_tokens=16,
+        vocab_size=VOCAB_SIZE,
+        device=torch.device("cpu"),
+    )
+    lp_state = custom_logits_proc_request_state(req_states)
+    # Resumed request: one generated token is refilled with the prompt.
+    req_states.add_request("req", 2, [5, 6, 7], 3, 16)
+    req_idx = req_states.req_id_to_index["req"]
+
+    assert lp_state.max_num_reqs == 4
+    assert lp_state.vocab_size == VOCAB_SIZE
+    assert lp_state.all_token_ids.gpu[req_idx, :3].tolist() == [5, 6, 7]
+    assert lp_state.prompt_len.np[req_idx] == 2
+    assert lp_state.prompt_len.cpu[req_idx].item() == 2
+    assert lp_state.prefill_len.gpu[req_idx].item() == 3
+    assert lp_state.total_len.gpu[req_idx].item() == 3
 
 
 def test_cpu_sampler_greedy_returns_argmax() -> None:

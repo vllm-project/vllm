@@ -65,6 +65,7 @@ from vllm.v1.worker.cpu.kv_connector import (
     KVConnector,
     get_kv_connector,
 )
+from vllm.v1.worker.cpu.logits_processors import custom_logits_proc_request_state
 from vllm.v1.worker.cpu.logprob import CPUPromptLogprobsWorker
 from vllm.v1.worker.cpu.lora_utils import LoraState
 from vllm.v1.worker.cpu.model_states import init_model_state
@@ -79,6 +80,7 @@ from vllm.v1.worker.cpu.states import CPURequestState
 from vllm.v1.worker.cpu.structured_outputs import CPUStructuredOutputsWorker
 from vllm.v1.worker.cpu.utils import CPUKVBlockZeroer, free_before_shutdown
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
+from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_processors
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     clear_layer_kv_caches,
@@ -268,6 +270,12 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 "token per decode step."
             )
 
+        custom_logits_processors = build_custom_logits_processors(
+            self.vllm_config,
+            custom_logits_proc_request_state(self.req_states),
+            self.is_pooling_model,
+            self.model_config.logits_processors or (),
+        )
         if self.is_last_pp_rank and not self.is_pooling_model:
             sampler_kwargs: dict[str, Any] = {
                 "vllm_config": self.vllm_config,
@@ -279,6 +287,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 "use_fp64_gumbel": self.model_config.use_fp64_gumbel,
                 "enable_trace_replay": self.model_config.enable_trace_replay,
                 "return_sampling_mask": self.model_config.return_sampling_mask,
+                "custom_logits_processors": custom_logits_processors,
             }
             if self.vllm_config.watermark_config is None:
                 self.sampler = CPUSampler(**sampler_kwargs)
@@ -679,6 +688,9 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 self.prompt_logprobs_worker.add_request(
                     req_id, req_index, new_req_data.sampling_params
                 )
+
+        if scheduler_output.scheduled_new_reqs and self.sampler is not None:
+            self.sampler.apply_staged_writes()
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         # Add new blocks and update num_computed_tokens for the existing requests.

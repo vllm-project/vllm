@@ -31,6 +31,12 @@ from vllm.v1.worker.cpu.logits_processors import (
 )
 from vllm.v1.worker.cpu.logprob import LogprobTokenIdsState, compute_topk_scores
 from vllm.v1.worker.cpu.states import CPURequestState
+from vllm.v1.worker.gpu.sample.logits_processor import (
+    LogitsContext as CustomLogitsContext,
+)
+from vllm.v1.worker.gpu.sample.logits_processor import (
+    LogitsProcessor as CustomLogitsProcessor,
+)
 
 if TYPE_CHECKING:
     from vllm.config.reasoning import ReasoningConfig
@@ -552,6 +558,7 @@ class CPUSampler:
         use_fp64_gumbel: bool = False,
         enable_trace_replay: bool = False,
         return_sampling_mask: bool = False,
+        custom_logits_processors: Sequence[CustomLogitsProcessor] = (),
     ):
         self.logprobs_mode = logprobs_mode
         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
@@ -572,6 +579,8 @@ class CPUSampler:
             self.penalties_state,
             bad_words_state,
         ]
+        # Run after the built-in processors, as on the GPU sampler.
+        self.custom_logits_processors = list(custom_logits_processors)
 
         self.logprob_token_ids_state = LogprobTokenIdsState(max_num_reqs, device)
         self.thinking_budget_state = CPUThinkingBudgetState(
@@ -590,11 +599,18 @@ class CPUSampler:
         )
         for processor in self.logits_processors:
             needs_processing |= processor.add_request(req_idx, sampling_params)
+        for custom_processor in self.custom_logits_processors:
+            needs_processing |= custom_processor.add_request(req_idx, sampling_params)
         self.needs_logits_processing[req_idx] = needs_processing
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
             self.trace_replay_state.add_request(req_idx, sampling_params)
+
+    def apply_staged_writes(self) -> None:
+        # Built-in CPU states write in place; only custom processors stage.
+        for custom_processor in self.custom_logits_processors:
+            custom_processor.apply_staged_writes()
 
     def get_logprobs_dims(
         self, idx_mapping_np: np.ndarray, include_token_ids: bool = True
@@ -728,6 +744,18 @@ class CPUSampler:
         # Apply logits processors (native + any custom).
         for processor in self.logits_processors:
             logits = processor.apply(logits, ctx)
+        if self.custom_logits_processors:
+            custom_ctx = CustomLogitsContext(
+                expanded_idx_mapping=expanded_idx_mapping,
+                idx_mapping=idx_mapping,
+                idx_mapping_np=idx_mapping_np,
+                expanded_local_pos=expanded_local_pos,
+                input_ids=input_ids,
+                pos=pos,
+                seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+            )
+            for custom_processor in self.custom_logits_processors:
+                logits = custom_processor.apply(logits, custom_ctx)
 
         # Forcing runs last so no stage can overwrite the forced end marker
         # or weaken it by scaling.
