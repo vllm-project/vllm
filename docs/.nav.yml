@@ -15,7 +15,12 @@ nav:
       - serving/*
       - serving/integrations
     - Deployment:
-      - deployment/secure_deployment.md
+      - Secure deployment:
+        - deployment/secure_deployment.md
+        - deployment/secure_deployment_network.md
+        - deployment/secure_deployment_gateway.md
+        - deployment/secure_deployment_request_policy.md
+        - deployment/secure_deployment_monitoring.md
       - deployment/*
       - deployment/frameworks
       - deployment/integrations
