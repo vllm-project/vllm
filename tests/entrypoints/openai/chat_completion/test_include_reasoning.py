@@ -8,6 +8,8 @@ when `include_reasoning=False`, for both streaming and non-streaming
 Chat Completions, while reasoning tokens remain represented in usage.
 """
 
+import asyncio
+
 import httpx
 import openai
 import pytest
@@ -95,6 +97,75 @@ async def test_reasoning_tokens_in_usage(client: openai.AsyncOpenAI):
     details = response.usage.completion_tokens_details
     assert details is not None
     assert details.reasoning_tokens > 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_non_streaming_choices_preserve_reasoning(
+    client: openai.AsyncOpenAI,
+):
+    """Queued finalization preserves per-choice reasoning and request usage."""
+
+    async def complete(include_reasoning):
+        return await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=MESSAGES,
+            n=2,
+            max_tokens=64,
+            temperature=0.7,
+            seed=0,
+            extra_body={"include_reasoning": include_reasoning},
+        )
+
+    shown, hidden = await asyncio.gather(complete(True), complete(False))
+    for response, include_reasoning in ((shown, True), (hidden, False)):
+        assert [choice.index for choice in response.choices] == [0, 1]
+        for choice in response.choices:
+            reasoning = getattr(choice.message, "reasoning", None) or getattr(
+                choice.message, "reasoning_content", None
+            )
+            assert bool(reasoning) == include_reasoning
+            assert choice.finish_reason in ("stop", "length")
+        usage = response.usage
+        assert usage is not None
+        details = usage.completion_tokens_details
+        assert details is not None
+        assert 0 < details.reasoning_tokens <= usage.completion_tokens
+        assert usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
+
+
+@pytest.mark.asyncio
+async def test_chat_full_generator_gives_each_choice_parser_the_prompt(
+    client: openai.AsyncOpenAI,
+):
+    """A prompt-closed reasoning block must stay closed for every choice."""
+    response = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=[
+            {"role": "user", "content": "What is 1+1? Answer briefly."},
+            {
+                "role": "assistant",
+                "content": (
+                    "<think>\nOne plus one equals two.\n</think>\n\nThe answer is"
+                ),
+            },
+        ],
+        n=2,
+        max_tokens=32,
+        temperature=0.7,
+        seed=0,
+        extra_body={
+            "continue_final_message": True,
+            "add_generation_prompt": False,
+        },
+    )
+    assert [choice.index for choice in response.choices] == [0, 1]
+    for choice in response.choices:
+        assert choice.message.content
+        assert not getattr(choice.message, "reasoning", None)
+    assert response.usage is not None
+    details = response.usage.completion_tokens_details
+    assert details is not None
+    assert details.reasoning_tokens == 0
 
 
 @pytest.mark.asyncio
