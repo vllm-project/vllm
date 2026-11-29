@@ -59,7 +59,7 @@ include = ["vllm*"]
 "vllm/third_party/**" = ["ALL"]
 # CuTeDSL kernels: `and` and conditional expressions on dynamic values are not
 # allowed in device code.
-"vllm/models/qwen4_exp/nvidia/moe/{comm,gemm/fc1_kernel,gemm/fc2_kernel}.py" = ["SIM102", "SIM108"]
+"vllm/models/qwen4_exp/nvidia/moe/{comm,dispatch,combine,gemm/fc1_kernel,gemm/fc2_kernel}.py" = ["SIM102", "SIM108"]
 "vllm/version.py" = ["F401"]
 # packages re-export their submodules
 "vllm/**/__init__.py" = ["F403"]

@@ -24,7 +24,10 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass import Int32, Int64
 
-from .comm import Combine, DispatchPush, DispatchSort
+from vllm.utils.math_utils import round_up
+
+from .combine import Combine
+from .dispatch import DispatchPush, DispatchSort
 from .gemm import api as gemm_api
 from .layout import (
     EP_SIZES,
@@ -177,7 +180,7 @@ class Qwen4MegaMoEWorkspace:
         self.group = group
         self.rank = group.rank()
         self.device = device
-        self.cap = (cap + TILE_M - 1) // TILE_M * TILE_M
+        self.cap = round_up(cap, TILE_M)
         self.sl = SymmLayout(self.cap, geo)
         self.ll = LocalLayout(self.cap, geo)
         sl, ll = self.sl, self.ll

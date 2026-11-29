@@ -5,6 +5,8 @@
 from dataclasses import dataclass
 from functools import cached_property
 
+from vllm.utils.math_utils import round_up
+
 HIDDEN = 2560
 INTER = 640
 TOPK = 10
@@ -33,17 +35,13 @@ MAX_GROUPS = 64
 LINE = 128
 
 
-def _align(x: int, a: int) -> int:
-    return (x + a - 1) // a * a
-
-
 def _pack(*regions: tuple[str, int, int]) -> tuple[dict[str, int], int]:
     """Offsets of consecutive `(name, bytes, alignment)` regions, and the end
     of the last one."""
     offs: dict[str, int] = {}
     end = 0
     for name, size, align in regions:
-        offs[name] = _align(end, align)
+        offs[name] = round_up(end, align)
         end = offs[name] + size
     return offs, end
 
@@ -155,7 +153,7 @@ class SymmLayout:
     def ids_set(self) -> int:
         # the second set follows the Lamport landing rows
         lcomb_end = self.lcomb + self.geo.num_ranks * self.lrows * ROW_BYTES
-        return _align(lcomb_end, 4096) - self.ids
+        return round_up(lcomb_end, 4096) - self.ids
 
     @property
     def w(self) -> int:
@@ -163,7 +161,7 @@ class SymmLayout:
 
     @property
     def comb(self) -> int:
-        return _align(self.w + self.geo.num_ranks * self.cap * SLOTS * 4, 4096)
+        return round_up(self.w + self.geo.num_ranks * self.cap * SLOTS * 4, 4096)
 
     @property
     def meta(self) -> int:
@@ -222,7 +220,7 @@ class SymmLayout:
     def lcomb(self) -> int:
         # [expert_rank][lrows] Lamport combine landing rows, each 16 B armed
         # with -1 words until the expert rank's partial lands
-        return _align(self.meta + self._meta["nbytes"], 4096)
+        return round_up(self.meta + self._meta["nbytes"], 4096)
 
     @property
     def nbytes(self) -> int:
@@ -239,7 +237,7 @@ class LocalLayout:
     @property
     def max_tiles(self) -> int:
         # even: FC1's tile pairs write a row-less tile past an odd last one
-        return _align(self.geo.max_num_tiles(self.geo.num_ranks * self.cap), 2)
+        return round_up(self.geo.max_num_tiles(self.geo.num_ranks * self.cap), 2)
 
     @property
     def max_perm(self) -> int:
@@ -298,7 +296,7 @@ class LocalLayout:
             # DispatchSort CTAs whose pairs are in send_hist
             ("hist_arrive", 4, LINE),
         )
-        return {**offs, "nbytes": _align(end, LINE)}
+        return {**offs, "nbytes": round_up(end, LINE)}
 
     @property
     def epoch(self) -> int:

@@ -124,6 +124,18 @@ def st_b32(addr, v, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def st_b64(addr, v, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i64(v, loc, ip)],
+        "st.global.b64 [$0], $1;",
+        "l,l,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
 def st_v4(addr, a, b, c, d, *, loc=None, ip=None):
     _asm(
         None,
@@ -631,16 +643,4 @@ def f32x8_to_e2m1x8(v0, v1, v2, v3, v4, v5, v6, v7, *, loc=None, ip=None):
             loc,
             ip,
         )
-    )
-
-
-@dsl_user_op
-def st_b64(addr, v, *, loc=None, ip=None):
-    _asm(
-        None,
-        [_i64(addr, loc, ip), _i64(v, loc, ip)],
-        "st.global.b64 [$0], $1;",
-        "l,l,~{memory}",
-        loc,
-        ip,
     )

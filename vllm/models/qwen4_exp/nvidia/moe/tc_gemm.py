@@ -31,7 +31,10 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from vllm.utils.math_utils import round_up
+
 from . import ptx, umma
+from .comm import pick
 from .layout import (
     HIDDEN,
     INTER,
@@ -101,10 +104,6 @@ _SMEM = cute.AddressSpace.smem
 _GMEM = cute.AddressSpace.gmem
 
 
-def _align(x: int, a: int) -> int:
-    return (x + a - 1) // a * a
-
-
 def max_vexperts(geo: EpGeometry, max_recv: int, nb: int, own_hint: int = 0) -> int:
     """Virtual experts of up to `max_recv` received rows, or with `own_hint`
     of the own tables of up to that many tokens per source."""
@@ -156,7 +155,7 @@ class _Layout:
         # scale atoms of the B operand 16 * nb B apart: their rows nb.. (not
         # read by the UMMA) alias the next K chunk's
         self.sfb_pitch = 16 * nb
-        self.stage = _align(
+        self.stage = round_up(
             self.sfb_off + (CHUNKS - 1) * self.sfb_pitch + SF_ATOM, 1024
         )
         # FC1: gate exchange; FC2: per-warp bf16 transpose; two, by job parity
@@ -194,8 +193,8 @@ class _Layout:
         # token) by expert, then row
         self.pbase = self.wsum + WARPS * 4
         self.list = self.pbase + (self.local_experts * 4 if self.own_hint else 0)
-        self.queue = _align(self.list + self.pairs * 2, 16)
-        self.bar = _align(self.queue + QUEUE * 4, 8)
+        self.queue = round_up(self.list + self.pairs * 2, 16)
+        self.bar = round_up(self.queue + QUEUE * 4, 8)
         self.nbar = 2 * nstages + 2 * NACC
         self.misc = self.bar + self.nbar * 8
         self.misc_words = _M_STAGED + nstages
@@ -306,15 +305,6 @@ def _ldg(addr, dtype=Int32, **kw):
 def _atom_inc(addr):
     """Relaxed gpu-scope fetch-and-increment of the global word at `addr`."""
     return cute.arch.atomic_add(_gptr(addr), Int32(1), sem="relaxed", scope="gpu")
-
-
-@cute.jit
-def _pick(vals, q):
-    """`vals[q]` for a dynamic index `q` into a short list."""
-    res = vals[0] * Int32(q == 0)
-    for k in cutlass.range_constexpr(1, len(vals)):
-        res = res + vals[k] * Int32(q == k)
-    return res
 
 
 class TcGemm:
@@ -659,7 +649,7 @@ class TcGemm:
             r = cutlass.min(p, L.pairs - 1) // SLOTS
             q = r // hm
             le = ids[k] - lo_e
-            ok = Int32(p < L.pairs) * Int32(r - q * hm < _pick(ms, q))
+            ok = Int32(p < L.pairs) * Int32(r - q * hm < pick(ms, q))
             ok = ok * Int32(le >= 0) * Int32(le < self.geo.local_experts)
             le = le * ok - (1 - ok)
             les.append(le)
