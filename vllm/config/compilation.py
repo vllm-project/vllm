@@ -887,6 +887,12 @@ class CompilationConfig:
     capture ignores all partitioning.
     """
 
+    use_nested_compile_regions: bool = False
+    """Trace each decoder layer class once with
+    `torch.compiler.nested_compile_region` and reuse that trace for the other
+    layers of the class. This cuts Dynamo tracing time on a cold start and
+    keeps the compiled graph the same."""
+
     pass_config: PassConfig = field(default_factory=PassConfig)
     """Custom inductor passes, see PassConfig for more details"""
 

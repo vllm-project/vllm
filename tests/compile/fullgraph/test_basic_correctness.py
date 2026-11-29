@@ -87,6 +87,15 @@ def test_compile_correctness(
     ]:
         all_args.append(final_args + [f"-cc.mode={mode.name}", "-cc.backend=inductor"])
         all_envs.append(None)
+    all_args.append(
+        final_args
+        + [
+            "-cc.mode=VLLM_COMPILE",
+            "-cc.backend=inductor",
+            "-cc.use_nested_compile_regions=true",
+        ]
+    )
+    all_envs.append(None)
     # inductor will change the output, so we only compare if the output
     # is close, not exactly the same.
     compare_all_settings(
@@ -108,4 +117,13 @@ def test_compile_correctness(
     ]:
         all_args.append(final_args + [f"-cc.mode={mode.name}", "-cc.backend=eager"])
         all_envs.append(None)
+    all_args.append(
+        final_args
+        + [
+            "-cc.mode=VLLM_COMPILE",
+            "-cc.backend=eager",
+            "-cc.use_nested_compile_regions=true",
+        ]
+    )
+    all_envs.append(None)
     compare_all_settings(model, all_args, all_envs, method=method)
