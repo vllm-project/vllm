@@ -1,0 +1,20 @@
+
+=== mmlu_pro ===
+swift: n=210 acc=83.8% [78.2,88.2] trunc=0 med_ctok=458
+inkling: n=210 acc=76.7% [70.5,81.9] trunc=26 med_ctok=1021
+  apparié n=210 +swift=26 +inkling=11 McNemar exact p=0.0201 SIGNIFICATIF
+
+=== ifeval ===
+swift: n=200 acc=89.5% [84.5,93.0] trunc=3 med_ctok=815
+inkling: n=200 acc=93.5% [89.2,96.2] trunc=1 med_ctok=1333
+  apparié n=200 +swift=1 +inkling=9 McNemar exact p=0.0215 SIGNIFICATIF
+
+=== lcb ===
+swift: n=80 acc=31.2% [22.2,42.1] trunc=26 med_ctok=2464
+inkling: n=80 acc=31.2% [22.2,42.1] trunc=37 med_ctok=5392
+  apparié n=80 +swift=2 +inkling=2 McNemar exact p=1.0000 ns
+
+=== tools ===
+swift: n=32 acc=100.0% [89.3,100.0] trunc=0 med_ctok=75
+inkling: n=32 acc=81.2% [64.7,91.1] trunc=1 med_ctok=134
+  apparié n=32 +swift=6 +inkling=0 McNemar exact p=0.0312 SIGNIFICATIF

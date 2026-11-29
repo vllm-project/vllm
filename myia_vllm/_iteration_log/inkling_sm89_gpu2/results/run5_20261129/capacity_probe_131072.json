@@ -1,0 +1,1 @@
+{"probe_maxlen": 131072, "max_seqs": 1, "ok": true, "pool": "GPU KV cache size: 375,545 tokens", "concurrency": "Maximum concurrency for 131,072 tokens per request: 2.87x", "vllm_estimate": ""}

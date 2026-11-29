@@ -282,3 +282,77 @@ mandate: the guard's owner merges, we relaunch the window afterwards.
 **Relaunch**: blocked on that merge. The scripts are ready and unchanged (`launch_20261128.sh`,
 `bench_window_20261128.sh`), the 25 min preavis will be redone. Until the fix is merged, every
 guarded GPU window on this seat is refused the same way.
+
+**Merged**: `jsboige/CoursIA#28991` on 2026-11-28T18:49:24Z (REST `.merged == true`).
+
+## Window 3 on GPU 2 — the paired bench is complete (2026-11-29, 06:19:20Z → 07:22:56Z)
+
+Same slot (CoursIA-2, option a), 25 min preavis given at 05:53Z. Host commit 74 % at launch,
+GPU 2 isolated (pci 72:00.0), GPUs 0/1 untouched. Scripts `launch_20261129.sh` /
+`bench_window_20261129.sh` (derived from the 28/11 pair), container `inkling-eval-v4`, image
+`inkling-sm89-test:v2` (unchanged since 23/11, see above), TP=1, fp8 KV, tail-only, batch 1024,
+async off, extensible KV off, gpu-util 0.90.
+
+- **The guard published the hold in 40 s** (written 06:19:39Z, on `ops/gpu-ledger` at 06:20:19Z),
+  where it timed out after 300 s on 28/11: #28991's `--no-verify` is the difference. Release written
+  at 07:22:56Z (`obs-2c0aa494e0325a69`), **read back from the remote ledger** by REST together with
+  the hold (`obs-23e4518361a9d9fc`). Guard `rc=0` in 3756 s, minimum free RAM 11.3 GiB, GPU 2 at
+  46 MiB after teardown.
+- **What ran**: boot at `MAXLEN=16384`, 4 seqs (pool 227,429, same as 23/11), sanity `17*23 = 391`;
+  **LiveCodeBench 80/80** (06:27→06:59Z, 1921 s); **IFEval: the 83 items cut on 23/11** (06:59→07:12Z);
+  then the **capacity probe**, rebooting at 131,072 and at 262,144. MMLU-Pro and tools were complete
+  since 23/11 and were reused, not rerun. Same `max_tokens` 8192 as the Swift side (`budget.json`).
+- Artifacts: [`results/run5_20261129/`](results/run5_20261129/) (logs, KV facts, `compare.txt`,
+  `notrunc.txt` and its script). Raw per-item records stay in `D:/vllm/.tmp/inkling_bench/results/`.
+
+### Paired verdict (all four benches complete)
+
+`compare.py` (strict: a `length` finish counts as wrong) and `notrunc.py` (pairs where neither
+side was truncated), both sides at `max_tokens` 8192, frozen items, no sampling parameter sent:
+
+| Bench | Swift-1.5-27B | Inkling 2 Mini (INT4) | Strict | Neither truncated |
+| --- | --- | --- | --- | --- |
+| MMLU-Pro (n=210) | **83.8 %** (trunc 0) | 76.7 % (trunc 26) | p = 0.0201, Swift | 86.4 vs 87.5 % (n=184), **p = 0.82** |
+| IFEval (n=200) | 89.5 % (trunc 3) | **93.5 %** (trunc 1) | **p = 0.0215, Inkling** | 90.9 vs 93.9 % (n=197), p = 0.070 |
+| LiveCodeBench (n=80) | 31.2 % (trunc 26) | 31.2 % (trunc 37) | **p = 1.0** (2 vs 2 discordant) | 57.5 vs 57.5 % (n=40), 0 discordant |
+| Tools (n=32) | **100 %** | 81.2 % (trunc 1) | **p = 0.0312, Swift** | 100 vs 80.6 % (n=31), p = 0.0312 |
+
+- **Code is a tie, item for item**: easy 17/27, medium 7/27, hard 1/26 on both sides, and on the 40
+  items neither truncated the two models pass and fail **the same items**. Inkling writes **2.2×
+  more** (median 5,392 vs 2,464 completion tokens) and hits the 8,192 budget more often (hard 25/26
+  vs 19/26).
+- **Tools stay the one significant regression**, and they are what the haiku-role lanes do all day
+  (Claude Code agents through the hub). The six failures are behavioural (read on 24/11, above).
+- **Per-request decode**, `completion_tokens / latency_s`, median: Inkling **49.2** (LCB) / **45.5**
+  (IFEval) tok/s vs Swift 21.3 / 26.2. Inkling had a dedicated card at 4 streams, Swift was measured
+  on prod under real traffic, so this ratio favours Inkling and says nothing about TP=2 at 48 streams.
+
+**Verdict on G1: not conclusive.** The user's GO (22/11) reads « s'il est concluant … faisons la
+migration ». On this bench the INT4 Inkling ties Swift on knowledge and code, is marginally better at
+instruction-following (significant strict, not without truncations), and is significantly worse at
+tool use. **The migration does not proceed and G2 (prod window on GPUs 0/1) is not opened.**
+
+**Confound named, not resolved**: the model benched is `Ar4ikov/Inkling-2-Mini-AWQ-W4A16-ASYM-INT4`,
+dequantised from the NVFP4 release and re-quantised to AWQ (a double loss, its author reports no
+agentic benchmark). The community reports concern the original checkpoint. A **tools-only rerun on
+the original NVFP4/MXFP8 checkpoint** (32 items, it booted on SM89 on 22/11) would separate the
+quantisation from the model. It needs another short GPU 2 slot. It is not requested as of
+writing.
+
+### Capacity probe (one 4090, TP=1, gpu-util 0.90, dedicated card)
+
+| `MAXLEN` | `max-num-seqs` | GPU KV pool (fp8) | vLLM's concurrency |
+| --- | --- | --- | --- |
+| 16,384 | 4 | 227,429 tokens | 13.88× |
+| 131,072 | 1 | 375,545 tokens | 2.87× |
+| 262,144 | 1 | **393,611 tokens** | **1.50×** |
+
+- **Inkling serves the full 262,144-token window on a single 4090.** On 22/11 my calculation was
+  that it "does not even boot at 262K". That calculation did not include tail-only (#69181 widened)
+  and the 1024 batch, and the measurement falsifies it.
+- The pool grows when the probe goes from 4 sequences to 1. `MAXLEN` changed at the same time, so
+  the per-sequence share of that growth is **not established**. Between 131,072 and 262,144, both at
+  1 sequence, the pool moved +4.8 %.
+- Still **not measured**: TP=2 on GPUs 0/1 at gpu-util 0.71 (GPU 0 carries the desktop) with
+  48 streams, the deployment Swift holds today (793,516 tokens). With G1 not conclusive, that
+  measurement has no decision left to inform.
