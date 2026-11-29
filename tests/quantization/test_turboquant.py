@@ -673,6 +673,106 @@ class TestHadamardRotation:
 class TestStoreDecodeRoundTrip:
     """End-to-end: store KV into TQ cache, decode, compare vs fp16 ref."""
 
+    @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA BF16 prefill")
+    def test_bf16_continuation_prefill_casts_directly_into_kv_buffers(self, tmp_path):
+        """A partial cached page must not create separate BF16 K/V tensors."""
+        from torch.utils._python_dispatch import TorchDispatchMode
+        from transformers import Qwen2Config
+
+        from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+        from vllm.v1.attention.backends.turboquant_attn import (
+            TurboQuantAttentionImpl,
+            TurboQuantMetadata,
+        )
+        from vllm.v1.worker.workspace import (
+            init_workspace_manager,
+            reset_workspace_manager,
+        )
+
+        device = torch.device(DEVICE_TYPE)
+        dtype = torch.bfloat16
+        heads, kv_heads, dim = 4, 2, 128
+        cached, chunk, page_size = 17, 129, 16
+        length = cached + chunk
+        pages = math.ceil(length / page_size)
+        Qwen2Config().save_pretrained(tmp_path)
+        config = VllmConfig(
+            model_config=ModelConfig(
+                model=str(tmp_path),
+                skip_tokenizer_init=True,
+                mm_device_do_normalize=False,
+            )
+        )
+        with set_current_vllm_config(config):
+            impl = TurboQuantAttentionImpl(
+                heads,
+                dim,
+                dim**-0.5,
+                num_kv_heads=kv_heads,
+                kv_cache_dtype="turboquant_k8v4",
+            )
+
+        layer = torch.nn.Module()
+        generator = torch.Generator(device=device).manual_seed(123)
+        query = torch.randn(
+            chunk, heads, dim, device=device, dtype=dtype, generator=generator
+        )
+        key, value = (
+            torch.randn(
+                length, kv_heads, dim, device=device, dtype=dtype, generator=generator
+            )
+            for _ in range(2)
+        )
+        slots = torch.arange(length, device=device)
+        cache = torch.zeros(
+            pages,
+            kv_heads,
+            page_size,
+            impl.tq_config.slot_size_aligned,
+            device=device,
+            dtype=torch.uint8,
+        )
+        impl.do_kv_cache_update(layer, key, value, cache, slots)
+        lengths = torch.tensor([length], dtype=torch.int32, device="cpu")
+        offsets = torch.tensor([0, chunk], dtype=torch.int32, device="cpu")
+        metadata = TurboQuantMetadata(
+            seq_lens=lengths.to(device),
+            slot_mapping=slots[cached:],
+            block_table=torch.arange(
+                pages, device=device, dtype=torch.int32
+            ).unsqueeze(0),
+            query_start_loc=offsets.to(device),
+            num_actual_tokens=chunk,
+            max_query_len=chunk,
+            max_seq_len=length,
+            is_prefill=True,
+            seq_lens_cpu=lengths,
+            query_start_loc_cpu=offsets,
+        )
+
+        class RejectPrefixCast(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                kwargs = kwargs or {}
+                if func is torch.ops.aten._to_copy.default:
+                    tensor = args[0]
+                    assert not (
+                        tensor.shape == (cached, kv_heads, dim)
+                        and tensor.dtype == torch.float16
+                        and kwargs.get("dtype") == dtype
+                    ), "TurboQuant materialized a BF16 copy of the cached prefix"
+                return func(*args, **kwargs)
+
+        init_workspace_manager(device)
+        try:
+            with RejectPrefixCast():
+                output = impl.forward(
+                    layer, query, key[cached:], value[cached:], cache, metadata
+                )
+        finally:
+            reset_workspace_manager()
+        assert output.shape == (chunk, heads * dim)
+        assert torch.isfinite(output).all()
+
     @pytest.mark.parametrize(
         "preset",
         ["turboquant_k8v4", "turboquant_4bit_nc"],
