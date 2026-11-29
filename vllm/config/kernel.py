@@ -446,6 +446,7 @@ class KernelConfig:
     add names to the in-tree options:
 
     - "auto": Automatically select the best backend based on model and hardware
+      ("qwen4_mega_moe" for Qwen4Exp NVFP4 on DEP2/4/8 with SM100/SM103)
     - "triton": Use Triton-based fused MoE kernels
     - "batched_triton": Use batched Triton experts (moe_mmk) on the batched
       activation format ([E_local, max_num_tokens, K])
@@ -466,8 +467,11 @@ class KernelConfig:
     - "qwen4_mega_moe": Use vLLM's CuTeDSL MoE megakernel (dispatch, NVFP4
       experts and combine in one backend) for the routed experts of
       Qwen3.8-Flash-Next NVFP4 (hidden size 2560, intermediate size 640, 512
-      experts, top-10); requires SM100/SM103 and expert parallel size 4
-      (e.g. `-dp 4 -tp 1 --enable-expert-parallel`). Opt-in only
+      experts, top-10); requires SM100/SM103, data parallel size 2, 4 or 8
+      with expert parallelism and tensor and pipeline parallel size 1 (e.g.
+      `-dp 4 -tp 1 --enable-expert-parallel`). The default for Qwen4Exp on
+      such deployments; an explicit request on another deployment fails at
+      startup with every unmet requirement
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x

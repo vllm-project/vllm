@@ -72,13 +72,15 @@ optimization for comparisons.
 
 ## Qwen3.8-Flash-Next NVFP4 MoE megakernel
 
-`--moe-backend qwen4_mega_moe` runs the routed experts of `nvidia/Qwen3.8-Flash-Next-NVFP4` on vLLM's CuTeDSL MoE megakernel, which dispatches the tokens, computes the NVFP4 experts and combines the outputs in one backend instead of the framework all-gather/reduce-scatter. It is opt-in only and never selected by `--moe-backend auto`. It requires SM100/SM103 GPUs, expert parallel size 4 and the model's MoE geometry (hidden size 2560, intermediate size 640, 512 experts, top-10); other deployments are rejected at load time. The intended deployment is DEP4:
+The `qwen4_mega_moe` MoE backend runs the routed experts of `nvidia/Qwen3.8-Flash-Next-NVFP4` (architecture `Qwen4ExpForConditionalGeneration`, or `Qwen4ExpForCausalLM`) on vLLM's CuTeDSL MoE megakernel, which dispatches the tokens, computes the NVFP4 experts and combines the outputs in one backend instead of the framework all-gather/reduce-scatter. It is the default (`--moe-backend auto`) for these models on DEP2, DEP4 and DEP8 with SM100/SM103 GPUs, for example:
 
 ```bash
-vllm serve nvidia/Qwen3.8-Flash-Next-NVFP4 -dp 4 -tp 1 --enable-expert-parallel --moe-backend qwen4_mega_moe
+vllm serve nvidia/Qwen3.8-Flash-Next-NVFP4 -dp 4 -tp 1 --enable-expert-parallel
 ```
 
-Leave `--all2all-backend` unset: the backend binds the internal `passthrough` value. The shared expert still runs outside the kernel. An MTP draft (`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`) keeps the default MoE backend with `allgather_reducescatter` communication.
+`auto` picks it when all of these hold: data parallel size 2, 4 or 8 with `--enable-expert-parallel`; tensor, pipeline and prefill context parallel size 1; ModelOpt NVFP4 routed experts with the model's MoE geometry (hidden size 2560, intermediate size 640, 512 experts, top-10); bfloat16 activations; no LoRA, dual batch overlap, runtime weight transfer or redundant EPLB experts; linear expert placement; `--all2all-backend` unset or `allgather_reducescatter`. Otherwise `auto` keeps the regular backend and logs the unmet requirements at info level. Any other `--moe-backend`, for example `flashinfer_cutedsl`, opts out. `--moe-backend qwen4_mega_moe` requests it explicitly; on a deployment it cannot run, startup fails with one error that lists every unmet requirement.
+
+The backend binds the internal `passthrough` all2all value. The shared expert still runs outside the kernel. An MTP draft (`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`) keeps the regular MoE backend with `allgather_reducescatter` communication.
 
 ## Benchmarking with dummy weights
 
