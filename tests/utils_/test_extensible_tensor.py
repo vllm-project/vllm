@@ -234,7 +234,7 @@ def test_release_physical_keeps_addresses() -> None:
         et.free()
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA driver export")
+@pytest.mark.skipif(torch.version.cuda is None, reason="CUDA driver export")
 @pytest.mark.parametrize("posix_fd_importer", [False, True])
 @create_new_process_for_each_test("spawn")
 def test_only_posix_fd_importers_get_a_posix_fd(posix_fd_importer: bool) -> None:
