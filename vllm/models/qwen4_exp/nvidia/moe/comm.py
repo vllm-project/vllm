@@ -214,6 +214,9 @@ class DispatchSort:
         while i < self.geo.max_segs:
             ptx.sts_b32(s_seg + i * 4, 0)
             i += self.threads
+        if cutlass.const_expr(self.stream_group > 0):
+            # every warp counts its tokens into s_seg from its first token on
+            cute.arch.barrier()
 
         # ------------------------------------------------------------------
         # Phase 0: quantize and push local tokens
