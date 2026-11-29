@@ -1257,70 +1257,54 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
     assert restart_outputs == baseline_outputs
 
 
+def _parallel(*, tp=1, pp=1, dp=1, dp_local=1, dp_rank=0, nnodes=1, node_rank=0):
+    from vllm.config import ParallelConfig
+
+    return ParallelConfig(
+        distributed_executor_backend="mp",
+        tensor_parallel_size=tp,
+        pipeline_parallel_size=pp,
+        data_parallel_size=dp,
+        data_parallel_size_local=dp_local,
+        data_parallel_rank=dp_rank,
+        nnodes=nnodes,
+        node_rank=node_rank,
+    )
+
+
 @pytest.mark.parametrize(
     "placement,expected",
     [
-        (dict(tensor_parallel_size=8, nnodes=2, node_rank=1), range(4, 8)),
-        (
-            dict(
-                data_parallel_size=16, data_parallel_size_local=4, data_parallel_rank=8
-            ),
-            range(8, 12),
-        ),
-        (
-            dict(
-                tensor_parallel_size=2,
-                data_parallel_size=4,
-                data_parallel_size_local=2,
-                data_parallel_rank=2,
-            ),
-            range(4, 8),
-        ),
-        (dict(tensor_parallel_size=8, data_parallel_size=2, nnodes=2), range(8)),
-        (
-            dict(tensor_parallel_size=8, data_parallel_size=2, nnodes=2, node_rank=1),
-            range(8, 16),
-        ),
-        (
-            dict(tensor_parallel_size=8, data_parallel_size=2, nnodes=4, node_rank=1),
-            range(4, 8),
-        ),
-        (
-            dict(tensor_parallel_size=8, data_parallel_size=2, nnodes=4, node_rank=2),
-            range(8, 12),
-        ),
-        (dict(tensor_parallel_size=4, data_parallel_size=4, nnodes=2), range(8)),
-        (dict(tensor_parallel_size=2, pipeline_parallel_size=2), range(4)),
+        (dict(tp=8, nnodes=2, node_rank=1), range(4, 8)),
+        (dict(dp=16, dp_local=4, dp_rank=8), range(8, 12)),
+        (dict(tp=2, dp=4, dp_local=2, dp_rank=2), range(4, 8)),
+        (dict(tp=8, dp=2, nnodes=2), range(8)),
+        (dict(tp=8, dp=2, nnodes=2, node_rank=1), range(8, 16)),
+        (dict(tp=8, dp=2, nnodes=4, node_rank=1), range(4, 8)),
+        (dict(tp=8, dp=2, nnodes=4, node_rank=2), range(8, 12)),
+        (dict(tp=4, dp=4, nnodes=2), range(8)),
+        (dict(tp=2, pp=2), range(4)),
     ],
 )
 def test_daemon_places_tp_and_dp_ranks_on_local_gpus(placement, expected):
-    from vllm.config import ParallelConfig
     from vllm.model_executor.model_loader.weight_cache.daemon import plan_local_ranks
 
-    config = ParallelConfig(distributed_executor_backend="mp", **placement)
-    assert plan_local_ranks(config) == expected
+    assert plan_local_ranks(_parallel(**placement)) == expected
 
 
 @pytest.mark.parametrize(
     "placement,message",
     [
-        (dict(tensor_parallel_size=3, nnodes=2), "evenly divide"),
-        (dict(tensor_parallel_size=2, data_parallel_size=3, nnodes=4), "evenly divide"),
-        (
-            dict(
-                data_parallel_size=16, data_parallel_size_local=4, data_parallel_rank=13
-            ),
-            "exceeds",
-        ),
+        (dict(tp=3, nnodes=2), "evenly divide"),
+        (dict(tp=2, dp=3, nnodes=4), "evenly divide"),
+        (dict(dp=16, dp_local=4, dp_rank=13), "exceeds"),
     ],
 )
 def test_daemon_rejects_unmappable_parallelism(placement, message):
-    from vllm.config import ParallelConfig
     from vllm.model_executor.model_loader.weight_cache.daemon import plan_local_ranks
 
-    config = ParallelConfig(distributed_executor_backend="mp", **placement)
     with pytest.raises(ValueError, match=message):
-        plan_local_ranks(config)
+        plan_local_ranks(_parallel(**placement))
 
 
 def test_daemon_keys_dense_dp_ranks_like_the_engine():
@@ -1353,7 +1337,7 @@ def test_daemon_sets_its_rank_like_engine_workers(tmp_path):
     """Each DP replica spans two nodes. Its local DP index starts at zero on each."""
     from transformers import LlamaConfig
 
-    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
     from vllm.model_executor.model_loader.weight_cache.daemon import (
         WeightCacheDaemon,
         daemon_serves_model,
@@ -1363,14 +1347,7 @@ def test_daemon_sets_its_rank_like_engine_workers(tmp_path):
     LlamaConfig(
         architectures=["LlamaForCausalLM"], num_hidden_layers=4
     ).save_pretrained(tmp_path)
-    parallel = ParallelConfig(
-        tensor_parallel_size=1,
-        pipeline_parallel_size=4,
-        data_parallel_size=2,
-        nnodes=4,
-        node_rank=3,
-        distributed_executor_backend="mp",
-    )
+    parallel = _parallel(pp=4, dp=2, nnodes=4, node_rank=3)
     config = VllmConfig(
         model_config=ModelConfig(model=str(tmp_path)), parallel_config=parallel
     )
