@@ -868,6 +868,72 @@ def test_nvfp4_w4a16_forced_bf16_only_backend_rejects_fp16(monkeypatch) -> None:
         init_nvfp4_linear_kernel(use_a16=True, act_dtype=torch.float16)
 
 
+@pytest.mark.parametrize(
+    ("shape", "ok"),
+    [((4096, 1152), True), ((4304, 1152), False), ((4096, 1150), False)],
+)
+def test_b12x_nvfp4_w4a16_can_implement_checks_alignment(shape, ok) -> None:
+    from vllm.model_executor.kernels.linear.nvfp4.base import (
+        NvFp4LinearLayerConfig,
+    )
+
+    config = NvFp4LinearLayerConfig(
+        act_dtype=torch.bfloat16, partition_weight_shape=shape
+    )
+    can_implement, reason = B12xNvFp4W4A16LinearKernel.can_implement(config)
+
+    assert can_implement is ok
+    assert (reason is None) is ok
+
+
+def _force_b12x_w4a16(monkeypatch) -> None:
+    import vllm.model_executor.kernels.linear as linear_mod
+
+    monkeypatch.setattr(linear_mod.current_platform, "_enum", PlatformEnum.CUDA)
+    monkeypatch.setattr(
+        linear_mod, "_get_linear_backend", lambda *, quantization: "b12x"
+    )
+    monkeypatch.setitem(
+        linear_mod._POSSIBLE_NVFP4_KERNELS,
+        PlatformEnum.CUDA,
+        [B12xNvFp4LinearKernel, B12xNvFp4W4A16LinearKernel, MarlinNvFp4LinearKernel],
+    )
+    for kernel_cls in (B12xNvFp4W4A16LinearKernel, MarlinNvFp4LinearKernel):
+        monkeypatch.setattr(
+            kernel_cls,
+            "is_supported",
+            classmethod(lambda cls, compute_capability=None: (True, None)),
+        )
+
+
+def test_forced_b12x_w4a16_falls_back_for_unaligned_layer(monkeypatch) -> None:
+    """A vision MLP with in_features 4304 (not a multiple of 32) must not take
+    b12x when --linear-backend=b12x is set for the rest of the model."""
+    _force_b12x_w4a16(monkeypatch)
+
+    aligned = init_nvfp4_linear_kernel(
+        use_a16=True, partition_weight_shape=(4096, 1152)
+    )
+    unaligned = init_nvfp4_linear_kernel(
+        use_a16=True, partition_weight_shape=(4304, 1152)
+    )
+
+    assert isinstance(aligned, B12xNvFp4W4A16LinearKernel)
+    assert isinstance(unaligned, MarlinNvFp4LinearKernel)
+
+
+def test_forced_b12x_w4a16_still_rejects_fp16_with_shape(monkeypatch) -> None:
+    """The shape fallback must not hide a dtype mismatch on the forced backend."""
+    _force_b12x_w4a16(monkeypatch)
+
+    with pytest.raises(ValueError, match="requires BF16 activations"):
+        init_nvfp4_linear_kernel(
+            use_a16=True,
+            act_dtype=torch.float16,
+            partition_weight_shape=(4096, 1152),
+        )
+
+
 def test_b12x_nvfp4_apply_calls_native_blockscaled_gemm(monkeypatch) -> None:
     import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
 
