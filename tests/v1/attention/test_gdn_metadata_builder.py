@@ -681,8 +681,8 @@ def test_update_block_table_regathers_checkpoint(num_spec):
 def test_build_packs_flashinfer_checkpoint_plan(num_spec):
     """The builder uploads the plan's cu_starts, rows and slots intact.
 
-    Rows: a decode (spec when `num_spec`), two prefills checkpointing at
-    192 and 256 tokens (interval 64: 7 states, 2 used), a short prefill.
+    The first prefill resumes at 128 and exports at 192, with two more
+    aligned states in its chunk. The second prefill exports at 256.
     """
     vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B", block_size=64)
     if num_spec:
@@ -703,19 +703,20 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec):
     builder.plan_flashinfer_checkpoints = True  # FlashInfer may be unavailable
     vllm_config.cache_config.hash_block_size = 64
     vllm_config.cache_config.cache_hit_alignment_tokens = 64
+    # The padded row has no scheduler position.
     batch = BatchSpec(
-        seq_lens=[80, 200, 260, 50], query_lens=[1 + num_spec, 200, 260, 50]
+        seq_lens=[80, 328, 260, 50, 0], query_lens=[1 + num_spec, 200, 260, 50, 0]
     )
     common = create_common_attn_metadata(batch, 64, DEVICE, arange_block_indices=True)
     table = common.block_table_tensor + 1
     kwargs = {}
     if num_spec:
-        table = torch.cat([table, torch.zeros(4, num_spec, dtype=table.dtype)], dim=1)
+        table = torch.cat([table, torch.zeros(5, num_spec, dtype=table.dtype)], dim=1)
         kwargs = dict(
             num_decode_draft_tokens_cpu=torch.tensor(
-                [num_spec, -1, -1, -1], dtype=torch.int32
+                [num_spec, -1, -1, -1, -1], dtype=torch.int32
             ),
-            num_accepted_tokens=torch.ones(4, dtype=torch.int32),
+            num_accepted_tokens=torch.ones(5, dtype=torch.int32),
         )
     common = common.replace(
         block_table_tensor=table, mamba_ckpt_positions=[0, 192, 256, 0]
@@ -726,11 +727,11 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec):
     assert plan is not None
     assert plan.every_n_tokens == 64
     assert plan.num_checkpoints == 2
-    assert plan.cu_starts.tolist() == [0, 3, 7, 7]
+    assert plan.cu_starts.tolist() == [0, 3, 7, 7, 7]
     # The spec decode row is not a checkpoint row; a plain decode row is.
-    assert plan.rows.tolist() == ([0, 1, 0] if num_spec else [0, 0, 1, 0])
+    assert plan.rows.tolist() == ([0, 1, 0, 0] if num_spec else [0, 0, 1, 0, 0])
     assert plan.slots is not None
-    assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
+    assert plan.slots.tolist() == [0, -1, -1, -1, -1, -1, 1]
 
 
 def test_plan_flashinfer_checkpoints_writes_only_used_states():

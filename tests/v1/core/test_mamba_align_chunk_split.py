@@ -198,15 +198,14 @@ def test_internal_checkpoint_split(
     "budget, other_tokens, prompt_len, threshold, lookahead, mm, steps",
     [
         (256, 226, 600, 0, 0, None, (0, 256)),  # Retry with the full step budget.
-        (48, 18, 42, 0, 0, None, (30, 12)),  # Use the short budget near the tail.
-        (256, 226, 42, 0, 0, None, (30, 12)),  # Large budget, short prompt.
+        (256, 226, 42, 0, 0, None, (30, 12)),  # Remaining prompt is shorter than 64.
         (64, 34, 160, 0, 0, None, (30, 34)),  # Budget is exactly one alignment unit.
         (32, 0, 160, 0, 0, None, (32, 32)),  # A full step cannot reach 64.
         (256, 1, 160, 32, 0, None, (32, 32)),  # Per-request chunk limit.
-        (64, 0, 66, 0, 4, None, (62, 4)),  # MTP needs four trailing tokens.
+        (96, 32, 66, 0, 4, None, (62, 4)),  # Only the MTP lookahead prevents deferral.
         # MM requests advance even when the first image is in a later chunk.
-        (256, 226, 600, 0, 0, (False, [(400, 16)]), (30, 226)),
-        (256, 226, 600, 0, 0, (True, [(400, 16)]), (30, 226)),
+        (576, 546, 900, 0, 0, (False, [(400, 16)]), (30, 546)),
+        (576, 546, 900, 0, 0, (True, [(400, 16)]), (30, 546)),
         (576, 0, 880, 0, 0, (True, [(20, 576)]), (20, 576)),  # Indivisible image.
         # Both images fit separately. Deferring at 30 would retry the same pair.
         (576, 0, 880, 0, 0, (False, [(0, 20), (30, 576)]), (30, 546)),
@@ -219,7 +218,7 @@ def test_checkpoint_chunk_defers_only_with_alignment_headroom(
     disable_chunked_mm_input, images = mm or (False, [])
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf" if images else "facebook/opt-125m",
-        max_num_batched_tokens=max(576 if images else 64, budget),
+        max_num_batched_tokens=budget,
         max_model_len=1024,
         long_prefill_token_threshold=threshold,
         block_size=256,
@@ -233,7 +232,6 @@ def test_checkpoint_chunk_defers_only_with_alignment_headroom(
             prefill_checkpoint_alignment=64,
         ),
     )
-    scheduler.max_num_scheduled_tokens = budget
     scheduler.num_prefill_lookahead = lookahead
     if other_tokens:
         (other,) = create_requests(
@@ -275,7 +273,6 @@ def test_scheduler_sends_only_committed_checkpoint_positions():
     assert first.num_scheduled_tokens == {request.request_id: 640}
     assert first.mamba_ckpt_positions == {request.request_id: 512}
     assert first.get_mamba_ckpt_positions(["decode", request.request_id]) == [0, 512]
-    request.shared_prefix_boundary = 768
     last = scheduler.schedule()
     assert last.num_scheduled_tokens == {request.request_id: 520}
     assert last.mamba_ckpt_positions == {request.request_id: 1024}

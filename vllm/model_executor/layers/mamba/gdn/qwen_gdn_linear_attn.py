@@ -1015,7 +1015,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     @functools.cached_property
     def _exports_checkpoints(self) -> bool:
-        # Check support after every Mamba layer has registered its backend.
+        # Known only once every layer is built: a Mamba layer that cannot
+        # checkpoint keeps the scheduler splitting the prefill instead.
         return get_mamba_prefill_checkpoint_alignment(self.vllm_config) is not None
 
     @functools.cached_property

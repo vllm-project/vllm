@@ -105,7 +105,7 @@ def _create_mamba2_builder(
     return builder
 
 
-def _build(builder, seq_lens, query_lens, positions=None):
+def _build(builder, seq_lens, query_lens, positions):
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
         MAMBA_BLOCK_SIZE,

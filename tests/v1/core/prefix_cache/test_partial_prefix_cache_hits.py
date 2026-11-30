@@ -12,12 +12,15 @@ import pytest
 import torch
 
 from tests.v1.core.test_prefix_caching import (
-    build_worker_checkpoint,
+    make_kv_cache_config,
     make_kv_cache_manager,
     make_request,
 )
 from tests.v1.core.utils import create_scheduler, new_kv_cache_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
+from vllm.model_executor.layers.mamba.checkpoint import (
+    compute_mamba_prefill_checkpoints,
+)
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import (
@@ -109,7 +112,6 @@ def make_full_mamba_manager(
     num_prefill_checkpoint_blocks: int = 0,
     num_hash_lookahead_tokens: int = 0,
     checkpoint_alignment: int = 16,
-    min_checkpoint_offset: int = 1,
     shared_prefix_checkpoint: bool = False,
 ):
     mamba_group = new_kv_cache_group(
@@ -123,7 +125,6 @@ def make_full_mamba_manager(
             enable_prefix_caching=True,
             num_speculative_blocks=num_speculative_blocks,
             num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
-            min_prefill_checkpoint_offset=min_checkpoint_offset,
             prefill_checkpoint_alignment=(
                 checkpoint_alignment if num_prefill_checkpoint_blocks > 0 else None
             ),
@@ -932,8 +933,11 @@ def test_intermediate_chunk_checkpoint_reservation_and_retention(retention_inter
     assert manager.block_pool.get_cached_block(end_hash, [1]) is not None
 
 
-@pytest.mark.parametrize(("junction", "expected"), [(0, 512), (448, 448), (480, 512)])
-def test_non_final_chunk_exports_one_selected_checkpoint(junction, expected):
+@pytest.mark.parametrize(
+    ("enabled", "junction", "expected"),
+    [(True, 0, 512), (True, 448, 448), (False, 448, 512), (True, 480, 512)],
+)
+def test_non_final_chunk_exports_one_selected_checkpoint(enabled, junction, expected):
     manager = make_full_mamba_manager(
         dcp_world_size=1,
         hash_block_size=32,
@@ -942,7 +946,7 @@ def test_non_final_chunk_exports_one_selected_checkpoint(junction, expected):
         num_blocks=128,
         num_prefill_checkpoint_blocks=1,
         checkpoint_alignment=64,
-        shared_prefix_checkpoint=True,
+        shared_prefix_checkpoint=enabled,
     )
     tokens = list(range(1160))
     request = make_request("producer", tokens, 32, sha256)
@@ -955,28 +959,48 @@ def test_non_final_chunk_exports_one_selected_checkpoint(junction, expected):
         _, hit, _ = manager.get_computed_blocks(sibling)
         assert hit == junction
 
+    # The final chunk exports its reusable tail even with a writable junction.
     request.num_computed_tokens = 640
+    request.shared_prefix_boundary = 832
+    manager.new_step_starts()
     assert manager.allocate_slots(request, 520) is not None
     assert manager.get_mamba_ckpt_positions(["producer"]) == {"producer": 1152}
 
 
-@pytest.mark.parametrize(("junction", "expected"), [(3, 64), (4, 4), (5, 5)])
+@pytest.mark.parametrize(("junction", "expected"), [(35, 96), (36, 36), (37, 37)])
 def test_checkpoint_offset_must_cover_the_convolution_window(junction, expected):
-    manager = make_full_mamba_manager(
-        dcp_world_size=1,
+    """Both Mamba groups must be able to export the same relative offset."""
+    config = make_kv_cache_config(block_size=16, num_blocks=64)
+    for window in (1, 4):
+        config.kv_cache_groups.append(
+            new_kv_cache_group(
+                [f"mamba{window}"],
+                MambaSpec(
+                    block_size=32, shapes=((window, 1),), dtypes=(torch.float32,)
+                ),
+                MambaManager.config(
+                    enable_prefix_caching=True,
+                    num_prefill_checkpoint_blocks=1,
+                    prefill_checkpoint_alignment=1,
+                    min_prefill_checkpoint_offset=window,
+                ),
+            )
+        )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=256,
+        enable_caching=True,
         hash_block_size=1,
-        full_block_size=16,
-        mamba_block_size=32,
-        num_blocks=64,
-        num_prefill_checkpoint_blocks=1,
-        checkpoint_alignment=1,
-        min_checkpoint_offset=4,
-        shared_prefix_checkpoint=True,
+        enable_mamba_shared_prefix_checkpoint=True,
     )
     request = make_request("producer", list(range(240)), 1, sha256)
+    assert manager.allocate_slots(request, 32) is not None
+    request.num_computed_tokens = 32
+    manager.new_step_starts()
     request.shared_prefix_boundary = junction
     assert manager.allocate_slots(request, 80) is not None
-    assert manager.get_mamba_ckpt_positions(["producer"]) == {"producer": expected}
+    for group in manager.mamba_managers:
+        assert group.get_checkpoint_positions(["producer"]) == {"producer": expected}
 
 
 def test_internal_junction_takes_priority_over_running_prompt_tail():
@@ -2971,11 +2995,8 @@ def test_checkpoint_reservation_matches_worker(
     num_prompt_tokens,
     num_output_tokens,
     chunk_blocks,
-    default_vllm_config,
 ):
-    """The worker exports a checkpoint wherever `compute_mamba_prefill_checkpoints`
-    says, into whatever block sits at its column. Each chunk, the manager must
-    either reserve exactly that position and column, or omit the export."""
+    """Each chunk's worker offset and block column must match its reservation."""
     manager = make_full_mamba_manager(
         dcp_world_size=1,
         hash_block_size=hash_block_size,
@@ -3003,18 +3024,20 @@ def test_checkpoint_reservation_matches_worker(
     while start < num_tokens:
         end = min(start + chunk_blocks * mamba_block_size, num_tokens)
         assert manager.allocate_slots(request, end - start) is not None
-        checkpoint = build_worker_checkpoint(default_vllm_config, manager, request, end)
+        positions = manager.get_mamba_ckpt_positions([request.request_id])
+        offsets, cols = compute_mamba_prefill_checkpoints(
+            [end],
+            [end - start],
+            mamba_block_size=mamba_block_size,
+            positions=[positions.get(request.request_id, 0)],
+            request_rows=[0],
+        )
         reserved = mamba_manager._checkpoints.get(request.request_id)
         if reserved is not None:
-            position, col = reserved
-            assert checkpoint is not None
-            assert checkpoint.checkpoint_offsets.item() == position - start
-            assert (
-                checkpoint.state_indices.item()
-                == manager.get_block_ids(request.request_id)[1][col]
-            )
+            assert reserved == (start + offsets[0], cols[0])
+            assert not mamba_manager.req_to_blocks[request.request_id][cols[0]].is_null
         else:
-            assert checkpoint is None
+            assert (offsets, cols) == ([0], [-1])
         request.num_computed_tokens = end
         manager.new_step_starts()
         start = end

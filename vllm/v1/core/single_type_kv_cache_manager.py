@@ -2682,9 +2682,7 @@ class MambaManager(SingleTypeKVCacheManager):
         blocks = self.req_to_blocks[request.request_id]
         assert 0 <= checkpoint_idx < len(blocks)
         checkpoint_block = blocks[checkpoint_idx]
-        # The prompt's final chunk caches only up to its last full block,
-        # so ``num_tokens < num_prompt_tokens`` holds there too; its
-        # checkpoint is the prompt's reusable boundary, not a transient one.
+        # Sparse retention also keeps the prompt's reusable tail on the hash grid.
         is_prompt_checkpoint = checkpoint_position == get_reusable_prefix_length(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,

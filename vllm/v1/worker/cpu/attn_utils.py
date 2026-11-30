@@ -263,9 +263,9 @@ def build_attn_metadata(
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     causal: bool | torch.Tensor = True,
     rswa_prefix_lens: torch.Tensor | None = None,
-    mamba_ckpt_positions: list[int] | None = None,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    mamba_ckpt_positions: list[int] | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if seq_lens_cpu_upper_bound is not None:

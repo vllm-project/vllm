@@ -16,14 +16,6 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
 
-When all Mamba groups support internal prefill checkpoints, a non-final chunk can cross a block boundary and export one state within the same forward. With shared-prefix checkpointing enabled, a known junction takes priority when its offset satisfies the backend alignment. Other chunks can export at the last reusable Mamba block boundary. The usual prefix-cache retention policy determines which exported states remain available to later requests.
-
-If the remaining step budget cannot reach the next backend-aligned position, the scheduler can defer a text-only request when both the configured budget and the remaining prefill have more than one alignment unit available after accounting for lookahead. Multimodal requests use the available tokens. When multimodal chunking is enabled, the encoder can process an image one step before the decoder reaches it.
-
-With `--disable-chunked-mm-input`, a checkpoint-capable backend keeps the image whole even when that leaves the chunk end unaligned. The scheduler resumes alignment at the next eligible chunk end.
-
-The final prefill chunk runs to completion and uses its internal checkpoint for the last reusable prefix position. If the backend cannot export that state, the chunk finishes without an internal checkpoint. A shared-prefix junction in the final chunk does not add a scheduling step.
-
 This helps when many requests share a long system prompt and then diverge. It is off by default, and takes effect only when all of the following hold:
 
 - prefix caching enabled
@@ -38,6 +30,12 @@ vllm serve <hybrid-model> \
 `--prefix-match-unit` is required. It sets the granularity at which prefix-cache keys are computed. When unset it defaults to the greatest common divisor of the prefix-cacheable KV cache group block sizes. For hybrid Mamba models that is the block size itself, so no sub-block boundary exists and the flag has no effect.
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
+
+### Internal prefill checkpoints
+
+When all Mamba groups support internal checkpoints, a non-final prefill chunk can cross a Mamba block boundary and export one state during the same forward. With shared-prefix checkpointing enabled, a writable junction takes priority. The final chunk runs to the prompt end and can export the last reusable prefix state. The prefix-cache retention policy determines which states later requests can reuse.
+
+Non-final chunks normally end on the backend's checkpoint grid. With `--disable-chunked-mm-input`, the scheduler keeps an image whole and resumes alignment at the next eligible chunk end. A short prompt that fits in one Mamba block can finish with only its running state, leaving no intermediate state for a subsequent turn to reuse.
 
 ### Superseded Mamba state eviction
 
