@@ -1406,6 +1406,11 @@ class EngineCoreProc(EngineCore):
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
         self.reject_new_requests = False
+        # Restores suffix this id, which already has the DP rank.
+        kv_transfer_config = vllm_config.kv_transfer_config
+        self._startup_kv_engine_id = (
+            kv_transfer_config.engine_id if kv_transfer_config is not None else None
+        )
 
         # Receiver for tensor IPC
         self.tensor_ipc_receiver: TensorIpcReceiver | None = None
@@ -2613,7 +2618,8 @@ class EngineCoreProc(EngineCore):
             args: tuple[str, ...] = ()
             if (kv_transfer_config := self.vllm_config.kv_transfer_config) is not None:
                 # Peers cache what they learn by KV engine id, so take a new one.
-                engine_id = f"{kv_transfer_config.engine_id}_{random_uuid()}"
+                # Suffixing the startup id keeps repeated restores from growing it.
+                engine_id = f"{self._startup_kv_engine_id}_{random_uuid()}"
                 kv_transfer_config.engine_id = engine_id
                 args = (engine_id,)
             self.collective_rpc("checkpoint_restore", args=args)

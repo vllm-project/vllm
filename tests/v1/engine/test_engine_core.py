@@ -964,7 +964,8 @@ def _executor_calls(core: EngineCoreProc) -> list[str]:
 
 def test_checkpoint_prepare_then_restore_run_in_order():
     """Preparing drains and releases the KV cache and external state. Restoring
-    takes a new KV engine id, then brings them back. Repeating is a no-op."""
+    suffixes the startup KV engine id, then brings them back. Repeating is a
+    no-op."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
     core.model_executor.is_sleeping = False
@@ -974,6 +975,7 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     kv_connector.supports_checkpoint.return_value = True
     scheduler.get_kv_connector.return_value = kv_connector
     core.vllm_config.kv_transfer_config.engine_id = "source"
+    core._startup_kv_engine_id = "source"
     # Record the connector calls among the executor calls.
     core.model_executor.attach_mock(kv_connector, "kv_connector")
     core.model_executor.get_kv_connector_handshake_metadata.return_value = []
@@ -1008,6 +1010,13 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     )
     scheduler.set_pause_state.assert_called_with(PauseState.UNPAUSED)
     assert not core.reject_new_requests
+
+    # Another cycle replaces the suffix instead of adding one.
+    assert core.checkpoint_prepare("wait") is None
+    core.checkpoint_restore()
+    next_engine_id = core.vllm_config.kv_transfer_config.engine_id
+    assert next_engine_id.startswith("source_") and next_engine_id != engine_id
+    assert len(next_engine_id) == len(engine_id)
 
 
 def test_checkpoint_restore_without_kv_transfer_passes_no_engine_id():

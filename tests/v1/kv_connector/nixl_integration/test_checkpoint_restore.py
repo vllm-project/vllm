@@ -157,6 +157,8 @@ def test_checkpoint_restore():
         _restore(prefill)
         restored_engine_id = _check_pd(prefill, decode, "prefill restored")
         assert restored_engine_id != engine_id
+        # The new suffix replaces the old one.
+        assert len(restored_engine_id) == len(engine_id)
 
         # The decode replaces its agent and handshakes with the prefill again.
         _post(decode.url_for("checkpoint", "prepare"))
