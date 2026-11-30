@@ -3161,7 +3161,6 @@ def test_hybrid_cache_mamba_align_shared_prefix_detection():
         hash_block_size=block_size,
         mamba_partial_cache_hit=False,
         mamba_shared_prefix_checkpoint=False,
-        mamba_prefill_checkpoint_alignment=None,
     )
     req_2.shared_prefix_boundary = shared_prefix_boundary
     num_new_tokens_adjusted = Scheduler._mamba_block_aligned_split(
@@ -4968,10 +4967,7 @@ def test_lookahead_checkpoint_has_available_hash(
         assert manager.allocate_slots(request, expected_boundary) is not None
         request.num_computed_tokens = expected_boundary
         manager.new_step_starts()
-    allocated = manager.allocate_slots(
-        request, len(tokens) - request.num_computed_tokens
-    )
-    assert allocated is not None
+    assert manager.allocate_slots(request, len(tokens) - request.num_computed_tokens)
     checkpoint_hash = request.block_hashes[expected_boundary // 64 - 1]
     blocks = manager.block_pool.get_cached_block(checkpoint_hash, [1])
     assert blocks is not None

@@ -61,7 +61,6 @@ def _stub(manager, block_size, hash_block_size):
         max_num_scheduled_tokens=1 << 20,
         num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
         hash_block_size=hash_block_size,
-        mamba_prefill_checkpoint_alignment=None,
         mamba_partial_cache_hit=partial_hit,
         mamba_shared_prefix_checkpoint=(
             partial_hit and manager.mamba_shared_prefix_checkpoint

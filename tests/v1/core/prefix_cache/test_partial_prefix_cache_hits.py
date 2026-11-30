@@ -179,7 +179,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
     checkpoint_blocks,
     extension_tokens,
 ):
-    """Resends and extensions hit the hash-aligned tail when it can be saved."""
+    """Resends and extensions reuse the retained hash-aligned checkpoint."""
     manager = make_full_mamba_manager(
         dcp_world_size=dcp_world_size,
         hash_block_size=hash_block_size,
@@ -201,7 +201,6 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
         num_hash_lookahead_tokens=1,
         mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False,
-        num_prefill_lookahead=0,
         mamba_prefill_checkpoint_alignment=manager.mamba_checkpoint_alignment,
     )
     producer = make_request(
@@ -224,8 +223,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
             )
         assert scheduled > 0
         manager.new_step_starts()
-        allocation = manager.allocate_slots(producer, scheduled)
-        assert allocation is not None
+        assert manager.allocate_slots(producer, scheduled) is not None
         if checkpoint_blocks and prompt_tokens <= block_size:
             assert manager.get_mamba_ckpt_positions([producer.request_id]) == {}
         producer.num_computed_tokens += scheduled
@@ -280,7 +278,6 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
         scheduler_block_size=scheduler_block_size,
         mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False,
-        mamba_prefill_checkpoint_alignment=None,
     )
     split = Scheduler._mamba_block_aligned_split
 
@@ -328,7 +325,6 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
         hash_block_size=32,
         mamba_partial_cache_hit=False,
         mamba_shared_prefix_checkpoint=False,
-        mamba_prefill_checkpoint_alignment=None,
     )
     req = make_request("0", [0] * prompt_length, 32, sha256)
     split = Scheduler._mamba_block_aligned_split
@@ -369,7 +365,6 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
         hash_block_size=32,
         mamba_partial_cache_hit=False,
         mamba_shared_prefix_checkpoint=False,
-        mamba_prefill_checkpoint_alignment=None,
     )
     req = make_request("0", [0] * prompt_length, 32, sha256)
     split = Scheduler._mamba_block_aligned_split
@@ -851,8 +846,7 @@ def test_transient_checkpoint_evicts_retained_boundary_hash():
     # hashes it as a retained boundary.
     request.shared_prefix_boundary = 96
     computed_blocks, num_computed, _ = manager.get_computed_blocks(request)
-    allocation = manager.allocate_slots(request, 128, num_computed, computed_blocks)
-    assert allocation is not None
+    assert manager.allocate_slots(request, 128, num_computed, computed_blocks)
     assert manager.get_mamba_ckpt_positions(["producer"]) == {"producer": 64}
 
     # The same slot is the transient checkpoint block (state@64): both the
@@ -918,7 +912,8 @@ def test_intermediate_chunk_checkpoint_reservation_and_retention(retention_inter
     computed_blocks, num_computed, _ = manager.get_computed_blocks(request)
     free_before = manager.block_pool.get_num_free_blocks()
 
-    # Export the last full Mamba boundary strictly inside the chunk.
+    # Mid-prompt chunk: the chunk-keyed position (96) is inside it. Blocks:
+    # the attention blocks, the running mamba block, plus the checkpoint.
     assert manager.allocate_slots(request, 128, num_computed, computed_blocks)
     assert mamba_manager._checkpoints[request.request_id] == (96, 2)
     key = request.block_hashes[96 // hash_block_size - 1]
@@ -1134,14 +1129,16 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(
             request, start, len(prompt) - start
         )
         assert num_new == len(prompt) - start
-        allocation = manager.allocate_slots(
-            request,
-            num_new,
-            num_hit,
-            computed,
-            num_external_computed_tokens=num_external,
+        assert (
+            manager.allocate_slots(
+                request,
+                num_new,
+                num_hit,
+                computed,
+                num_external_computed_tokens=num_external,
+            )
+            is not None
         )
-        assert allocation is not None
         positions = manager.get_mamba_ckpt_positions([request_id])
         request.num_computed_tokens = start + num_new
         manager.new_step_starts()
@@ -2188,7 +2185,6 @@ def test_mamba_align_split_stops_at_hash_ready_boundary():
         hash_block_size=hash_block_size,
         mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False,
-        mamba_prefill_checkpoint_alignment=None,
     )
     split = Scheduler._mamba_block_aligned_split
 
@@ -2977,7 +2973,9 @@ def test_checkpoint_reservation_matches_worker(
     chunk_blocks,
     default_vllm_config,
 ):
-    """Only a committed position reaches the worker, in the reserved column."""
+    """The worker exports a checkpoint wherever `compute_mamba_prefill_checkpoints`
+    says, into whatever block sits at its column. Each chunk, the manager must
+    either reserve exactly that position and column, or omit the export."""
     manager = make_full_mamba_manager(
         dcp_world_size=1,
         hash_block_size=hash_block_size,
@@ -3004,8 +3002,7 @@ def test_checkpoint_reservation_matches_worker(
     start = 0
     while start < num_tokens:
         end = min(start + chunk_blocks * mamba_block_size, num_tokens)
-        allocation = manager.allocate_slots(request, end - start)
-        assert allocation is not None
+        assert manager.allocate_slots(request, end - start) is not None
         checkpoint = build_worker_checkpoint(default_vllm_config, manager, request, end)
         reserved = mamba_manager._checkpoints.get(request.request_id)
         if reserved is not None:

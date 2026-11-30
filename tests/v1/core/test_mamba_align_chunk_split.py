@@ -141,7 +141,7 @@ def _split(
     max_num_scheduled_tokens: int = 16384,
     num_hash_lookahead_tokens: int = 0,
 ) -> int:
-    """Exercise the chunk sizing policy for this backend."""
+    """Call the real scheduler split for this backend on a stub self."""
     stub = SimpleNamespace(
         block_size=MAMBA_BLOCK_SIZE,
         mamba_block_size=MAMBA_BLOCK_SIZE,
@@ -156,19 +156,17 @@ def _split(
         # `prefix_match_unit` finer than the block size (#46384).
         mamba_partial_cache_hit=partial_hit,
         mamba_shared_prefix_checkpoint=False,
-        mamba_prefill_checkpoint_alignment=(
-            16 if num_prefill_checkpoint_blocks else None
-        ),
         hash_block_size=ATTN_BLOCK_SIZE,
+        mamba_prefill_checkpoint_alignment=(
+            16 if num_prefill_checkpoint_blocks > 0 else None
+        ),
         num_prefill_lookahead=0,
     )
-    if not num_prefill_checkpoint_blocks:
-        num_new_tokens = Scheduler._mamba_block_aligned_split(
-            stub, request, num_new_tokens
+    if num_prefill_checkpoint_blocks:
+        return Scheduler._mamba_checkpoint_aligned_split(
+            stub, request, request.num_computed_tokens, num_new_tokens
         )
-    return Scheduler._mamba_checkpoint_aligned_split(
-        stub, request, request.num_computed_tokens, num_new_tokens
-    )
+    return Scheduler._mamba_block_aligned_split(stub, request, num_new_tokens)
 
 
 @pytest.mark.parametrize(
@@ -539,7 +537,12 @@ def test_unaligned_resume_final_chunk_with_and_without_checkpoint_support(
     num_prefill_checkpoint_blocks: int,
     lookahead: int,
 ) -> None:
-    """Backends without checkpoint export stop at a block boundary on resume."""
+    """Without checkpoint export, a mid-block resume must re-align at the boundary.
+
+    Reachable with a finer `prefix_match_unit` (its partial-tail stop ends a
+    chunk off-grid by design) and with unaligned external tokens from a KV
+    connector.
+    """
     prompt_len = 3602
     (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
     # The trailing hash boundary has finalized lookahead in this prompt.

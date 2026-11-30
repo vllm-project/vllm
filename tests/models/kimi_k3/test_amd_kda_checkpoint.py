@@ -157,7 +157,8 @@ def test_checkpoint_metadata_skips_chunk_without_boundary() -> None:
 
 
 def test_checkpoint_metadata_skips_null_reservation() -> None:
-    # A null destination must remain masked by the exporter.
+    # A missing reservation leaves the shared null block, which nothing hashes and
+    # writing it would corrupt every other request's scratch row.
     batch = BatchSpec(seq_lens=[200], query_lens=[200])
     common = create_common_attn_metadata(
         batch, BLOCK_SIZE, torch.device("cuda"), arange_block_indices=True

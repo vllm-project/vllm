@@ -212,12 +212,12 @@ def test_mamba_checkpoint_admission_matches_allocation(
                 request_id, total_computed_tokens, num_tokens, checkpoint
             )
         return manager.get_num_blocks_to_allocate(
-            request_id,
-            num_tokens,
-            [],
-            total_computed_tokens,
-            total_computed_tokens,
-            num_tokens,
+            request_id=request_id,
+            num_tokens=num_tokens,
+            new_computed_blocks=[],
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=total_computed_tokens,
+            num_tokens_main_model=num_tokens,
             apply_admission_cap=apply_admission_cap,
             mamba_ckpt_position=checkpoint,
         )
