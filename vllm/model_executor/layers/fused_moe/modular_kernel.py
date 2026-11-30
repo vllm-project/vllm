@@ -10,6 +10,7 @@ from typing import Any, final
 import torch
 
 import vllm.envs as envs
+from vllm.distributed.eplb.expert_weights import ExpertWeight
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
@@ -37,6 +38,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     check_activation_quant_fallback,
 )
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import PIN_MEMORY
@@ -567,6 +569,10 @@ class FusedMoEExperts(ABC):
     # expert_map. RoutedExperts.expert_map reads this flag to pick which to hand
     # the active experts kernel.
     consumes_expert_mask: bool = False
+    # Whether apply() reads the w1/w2 tensors it is passed. Experts that keep
+    # their own copy of the weights set this False, so the UVA offloader does
+    # not stage weights they never read.
+    reads_weight_args: bool = True
 
     # Called with the unweighted GEMM2 rows and the output to weight and reduce
     # into, replacing the experts' own top-k reduction.
@@ -620,6 +626,14 @@ class FusedMoEExperts(ABC):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
+
+    def eplb_expert_weights(self, layer: torch.nn.Module) -> list[ExpertWeight] | None:
+        """The layer's expert tensors as EPLB should address them, one row
+        per local slot, when the experts keep their slots somewhere other
+        than the layer's `[num_local_experts, ...]` parameters (for example
+        in tiers, as `TieredExpertWeight`). None (the default): EPLB uses
+        views of the parameters."""
+        return None
 
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()
@@ -1707,6 +1721,14 @@ class FusedMoEKernelModularImpl:
             expert_map,
             apply_router_weight_in_prepare,
         )
+
+        # Large steps may read UVA-offloaded experts from a device copy. After
+        # _prepare: it can yield to the other micro-batch under DBO.
+        if self.fused_experts.reads_weight_args:
+            offloader = get_offloader()
+            num_tokens = hidden_states.size(0)
+            w1 = offloader.maybe_stage(w1, num_tokens, "w1")
+            w2 = offloader.maybe_stage(w2, num_tokens, "w2")
 
         # Stash the original unquantized hidden states on the LoRA context
         # so apply_w13_lora sees correct-magnitude activations instead of

@@ -107,14 +107,19 @@ def test_platform_can_reject_eplb_even_on_cuda(monkeypatch):
         )
 
 
-def test_xpu_preserves_eplb_and_xccl_auto_selection():
+@pytest.mark.parametrize(
+    "use_async, communicator", [(False, "torch_xccl"), (True, "torch_gloo")]
+)
+def test_xpu_preserves_eplb_and_xccl_auto_selection(use_async, communicator):
     class XpuPlatform(Platform):
         _enum = PlatformEnum.XPU
 
-    config = ParallelConfig()
+    # Async EPLB transfers on XPU go through gloo: XCCL device P2P on the
+    # worker's stream can deadlock against the forward's collectives.
+    config = ParallelConfig(eplb_config=EPLBConfig(use_async=use_async))
     assert XpuPlatform.supports_eplb()
     XpuPlatform.check_and_update_eplb_config(config)
-    assert config.eplb_config.communicator == "torch_xccl"
+    assert config.eplb_config.communicator == communicator
     assert config.eplb_config.policy == "default"
 
 
@@ -122,7 +127,7 @@ def test_xpu_preserves_eplb_and_xccl_auto_selection():
     "communicator, use_async",
     [
         ("torch_gloo", True),
-        ("torch_xccl", True),
+        ("torch_xccl", False),
         ("nixl", True),
         ("torch_nccl", False),
         ("pynccl", False),
@@ -136,7 +141,7 @@ def test_explicit_builtin_communicator_is_preserved(communicator, use_async):
     assert config.eplb_config.communicator == communicator
 
 
-@pytest.mark.parametrize("communicator", ["torch_nccl", "pynccl"])
+@pytest.mark.parametrize("communicator", ["torch_nccl", "pynccl", "torch_xccl"])
 def test_async_nccl_restrictions_remain(communicator):
     config = ParallelConfig(eplb_config=EPLBConfig(communicator=communicator))
     with pytest.raises(ValueError, match="incompatible with async EPLB"):

@@ -145,6 +145,31 @@ class XPUPlatform(Platform):
     ]
 
     @classmethod
+    def supports_expert_slot_tiers(cls) -> bool:
+        return True
+
+    @classmethod
+    def get_expert_slot_tiers(
+        cls,
+        layer_name,
+        moe_config,
+        expert_map_manager,
+        quant_method,
+        moe_quant_params,
+        offload_config,
+    ):
+        from vllm.model_executor.layers.fused_moe.xpu_expert_tiers import maybe_tier
+
+        return maybe_tier(
+            layer_name,
+            moe_config,
+            expert_map_manager,
+            quant_method,
+            moe_quant_params,
+            offload_config,
+        )
+
+    @classmethod
     def import_kernels(cls) -> None:
         # Do not import vllm._C
         with contextlib.suppress(ImportError):
