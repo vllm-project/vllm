@@ -184,12 +184,18 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
     return out
 
 
-# First M for the fused kernel, from the decode chain (PDL span through the
-# next GEMM). B300: tcgen05 beats F.linear + hc_gate_mix from M=16 (1.02x)
-# through M=8192 (1.16-1.26x). H200: the Triton kernel runs at 0.98-1.03x of
-# it from M=48 to 8192.
-SM100_MIN_FUSED_UP_M = 16
-SM90_MIN_FUSED_UP_M = 48
+# HC up/gate-mix dispatch (GatedResidual._up_gate_mix_*), measured on the
+# decode chain: PDL span through the next GEMM, 3 processes per arm.
+# SM100 (B300): the CuTe-DSL kernel is ~5% faster than tcgen05 through M=32
+# and ties it to M=44; tcgen05 beats F.linear + hc_gate_mix from M=16 through
+# M=8192 (up to 1.27x), so it takes every M above.
+SM100_CUTEDSL_UP_MAX_M = 32
+# SM90 (H200): the CuTe-DSL kernel beats F.linear + hc_gate_mix through M=16
+# and ties it to M=32. The Triton kernel targets long prefill (#66791: 2-3%
+# TTFT on H20 from 512 rows); on H200 it is 1.5-2.4% slower at M=48-128.
+# Other SM80+ GPUs reuse SM90_CUTEDSL_UP_MAX_M, not validated yet.
+SM90_CUTEDSL_UP_MAX_M = 16
+SM90_MIN_FUSED_UP_M = 512
 
 
 # Benchmarked on the full PDL chain (not isolated kernels), so the crossover

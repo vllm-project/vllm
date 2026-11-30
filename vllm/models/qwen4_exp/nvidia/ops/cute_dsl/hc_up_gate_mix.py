@@ -31,17 +31,6 @@ MAX_ROWS = 64
 _DTYPES = {torch.bfloat16: BFloat16, torch.float16: Float16}
 
 
-def dispatch_max_m() -> int:
-    """Largest M dispatched here, from the decode chain (PDL span through the
-    next GEMM). B300: about 5% faster than tcgen05 hc_up_gate_mix through
-    M=32, tied to M=44. H200: faster than F.linear + hc_gate_mix through M=16,
-    tied to M=32. Ties go to the large-M path.
-
-    The kernel also runs on other SM80+ GPUs, which take H200's value; their
-    performance and this threshold are not validated yet (future work)."""
-    return 32 if current_platform.is_device_capability_family(100) else 16
-
-
 def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:
     """Warp MMAs over 32-wide K tiles, 16 hidden columns per CTA."""
     width, rank = w_up.shape
