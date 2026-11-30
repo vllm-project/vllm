@@ -124,6 +124,7 @@ def _make_runner(
         kv_block_zeroer=None,
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
         extensible_kv_cache=None,
+        block_tables=SimpleNamespace(redirect_writes_to_null_block=False),
     )
 
 
@@ -258,24 +259,28 @@ class _StubExtensibleCache:
         self.commits.append(num_blocks)
 
 
-def test_warmup_sizes_batches_by_the_rank_agreed_committable_count():
-    """Each rank measures its own free memory; the warmup batch and what it
-    commits must follow the smallest count across ranks, or ranks run
-    different shapes and can skip steps the others wait on."""
+def test_warmup_kernels_keeps_an_extensible_cache_in_the_null_block():
+    """Warmup requests' KV is garbage: with an extensible cache they write to
+    the null block, so warmup commits no blocks for them and runs max_num_seqs
+    requests however few blocks the ranks could commit."""
     runner = _make_runner(
         [_attention_group()], num_lookahead_tokens=0, num_spec_steps=0
     )
-    # The engine agreed on 3 blocks, whatever this rank alone could commit.
     cache = _StubExtensibleCache(3)
     runner.extensible_kv_cache = cache
     recorder = _StepRecorder()
+    redirected: list[bool] = []
 
-    warmup_kernels(runner, recorder.execute_model, recorder.sample_tokens)
+    def execute_model(scheduler_output: SchedulerOutput) -> None:
+        redirected.append(runner.block_tables.redirect_writes_to_null_block)
+        recorder.execute_model(scheduler_output)
 
-    # One block per request at this length: 3 blocks less the null block fit
-    # two requests, not the four `max_num_seqs` allows.
-    assert len(recorder._held) == 2
-    assert cache.commits[0] == 3
+    warmup_kernels(runner, execute_model, recorder.sample_tokens)
+
+    assert len(recorder._held) == runner.scheduler_config.max_num_seqs
+    assert cache.commits == []
+    assert redirected and all(redirected)
+    assert not runner.block_tables.redirect_writes_to_null_block
 
 
 def test_mixed_warmup_skips_when_ranks_agree_too_few_blocks():
