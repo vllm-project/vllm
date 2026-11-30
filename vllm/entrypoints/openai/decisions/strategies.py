@@ -863,7 +863,10 @@ class LiquidD1Strategy(LiquidStrategy):
     def __init__(self, context: ReadContext):
         super().__init__(context)
         model_config = context.engine_client.model_config
-        self.max_image_pixels = model_config.hf_config.d1_vision_max_pixels
+        self.max_image_pixels = (
+            getattr(model_config.hf_config, "d1_vision_max_pixels", None)
+            or LiquidStrategy.max_image_pixels
+        )
         calibration = (
             get_hf_file_to_dict(
                 "calibration.json", model_config.model, model_config.revision
