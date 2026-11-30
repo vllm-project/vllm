@@ -227,6 +227,23 @@ steps:
   commands:
     - pytest -v -s tests/kernels/moe/test_flashinfer_cutedsl_sm90_moe.py
 
+- label: ":nvidia: (H100) QuACK W4A16 Kernels"
+  key: kernels-quack-w4a16-h100
+  timeout_in_minutes: 30
+  device: h100
+  source_file_dependencies:
+  - vllm/model_executor/kernels/linear/mixed_precision/quack_w4a16.py
+  - vllm/model_executor/kernels/linear/mixed_precision/MPLinearKernel.py
+  - vllm/model_executor/kernels/linear/mixed_precision/__init__.py
+  - vllm/model_executor/kernels/linear/__init__.py
+  - vllm/model_executor/layers/quantization/utils/configs/
+  - vllm/config/kernel.py
+  - vllm/model_executor/layers/quantization/auto_awq.py
+  - vllm/model_executor/model_loader/reload/
+  - tests/kernels/quantization/test_quack_w4a16.py
+  commands:
+    - pytest -v -s kernels/quantization/test_quack_w4a16.py
+
 - label: ":nvidia: (B200) DeepSeek V4 Kernels"
   key: deepseek-v4-kernel-test-b200
   automatic_shard: true

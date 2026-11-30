@@ -286,6 +286,7 @@ LinearBackend = Literal[
     "torch",
     "aiter",
     "machete",
+    "quack",
     "fbgemm",
     "conch",
     "exllama",
@@ -466,6 +467,7 @@ class KernelConfig:
     - "torch": Use PyTorch native scaled_mm kernels
     - "aiter": Use AMD AITer kernels (ROCm only)
     - "machete": Use Machete kernels (mixed-precision)
+    - "quack": Use QuACK kernels (W4A16 AWQ on SM90)
     - "fbgemm": Use FBGEMM kernels
     - "conch": Use Conch mixed-precision kernels
     - "exllama": Use Exllama mixed-precision kernels
