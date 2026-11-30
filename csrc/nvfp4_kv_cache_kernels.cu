@@ -180,12 +180,13 @@ __global__ void reshape_and_cache_nvfp4_kernel(
     const int64_t key_stride,                  // key.stride(0) in elements
     const int64_t value_stride,                // value.stride(0) in elements
     const int num_heads, const int head_size, const int block_size,
-    const int64_t data_block_stride,         // data cache stride for dim 0
-    const int64_t data_head_stride,          // data cache stride for heads
-    const int64_t data_block_offset_stride,  // data cache stride for tokens
-    const int64_t scale_block_stride,        // scale cache stride for dim 0
-    const int64_t scale_head_stride,         // scale cache stride for heads
-    const int64_t scale_block_offset_stride  // scale cache stride for tokens
+    const int64_t data_block_stride,          // data cache stride for dim 0
+    const int64_t data_head_stride,           // data cache stride for heads
+    const int64_t data_block_offset_stride,   // data cache stride for tokens
+    const int64_t scale_block_stride,         // scale cache stride for dim 0
+    const int64_t scale_head_stride,          // scale cache stride for heads
+    const int64_t scale_block_offset_stride,  // scale cache stride for tokens
+    const int64_t num_slots                   // per-layer slot bound
 ) {
   using CudaType = typename CUDATypeConverter<scalar_t>::Type;
   using PVec = PackedVec<CudaType, CVT_FP4_PACK16>;
@@ -195,7 +196,7 @@ __global__ void reshape_and_cache_nvfp4_kernel(
 
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
-  if (slot_idx < 0) return;
+  if (slot_idx < 0 || slot_idx >= num_slots) return;
 
   const int64_t block_idx = slot_idx / block_size;
   const int block_offset = static_cast<int>(slot_idx % block_size);
@@ -329,6 +330,7 @@ void reshape_and_cache_nvfp4_dispatch(
                   key_cache.size(3), " expected ", full_dim);
 
   int block_size = key_cache.size(1);
+  const int64_t num_slots = key_cache.size(0) * block_size;
 
   STD_TORCH_CHECK(head_size % 16 == 0,
                   "head_size must be divisible by 16 for NVFP4 KV cache");
@@ -400,7 +402,7 @@ void reshape_and_cache_nvfp4_dispatch(
                   num_heads, head_size, block_size, data_block_stride,
                   data_head_stride, data_block_offset_stride,
                   scale_block_stride, scale_head_stride,
-                  scale_block_offset_stride);
+                  scale_block_offset_stride, num_slots);
         } else if (kv_cache_dtype == "nvfp4_4over6") {
           vllm::reshape_and_cache_nvfp4_kernel<
               scalar_t, vllm::NVFP4KVScaleSearch::FOUR_OVER_SIX>
@@ -414,7 +416,7 @@ void reshape_and_cache_nvfp4_dispatch(
                   num_heads, head_size, block_size, data_block_stride,
                   data_head_stride, data_block_offset_stride,
                   scale_block_stride, scale_head_stride,
-                  scale_block_offset_stride);
+                  scale_block_offset_stride, num_slots);
         } else {
           STD_TORCH_CHECK(false,
                           "Unsupported NVFP4 KV cache dtype: ", kv_cache_dtype);
