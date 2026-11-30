@@ -195,8 +195,8 @@ def replace_parameter(
     Custom attributes set on `new_tensor` (e.g. kernel dispatch flags such as
     `is_shuffled`) are carried over to the parameter, except `weight_loader`,
     which is always taken from the existing parameter, and the direct-reload
-    attributes `_ckpt` and `fill_on_reload`, which belong to the parameter they
-    were set on.
+    attributes `_ckpt`, `_ckpt_storage`, and `fill_on_reload`, which belong to
+    the parameter they were set on.
 
     Under direct reload, a `new_tensor` larger than the parameter at cold start
     may be written into the parameter's existing storage on a reload, so do not
@@ -302,13 +302,13 @@ def refill_derived(
 
 
 def retain_checkpoint_storage(param: torch.Tensor) -> None:
-    """Keep `param`'s current storage as its checkpoint storage, for post-load
-    processing that rebinds `.data` to a tensor which cannot be viewed back
-    (another physical format). Call before converting. Direct reload then
-    writes updates there. No-op unless a checkpoint layout was recorded.
+    """Retain a tensor's checkpoint storage before rebinding it for inference.
 
-    The caller still keeps the runtime address across reloads, e.g. with
-    `refill_derived`.
+    Call during post-load processing, while `param` still exposes checkpoint
+    bytes. Direct reload restores a writable view of this storage. The caller
+    restores the runtime tensor at its original address, e.g. with
+    `refill_derived`. Retention only applies to a recorded checkpoint layout
+    and preserves the first retained storage across subsequent calls.
     """
     ckpt = getattr(param, "_ckpt", None)
     if ckpt is None or hasattr(param, "_ckpt_storage"):

@@ -42,8 +42,11 @@ from vllm.model_executor.model_loader.reload.direct import (
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import replace_parameter, retire_parameter
-from vllm.platforms.interface import Platform
+from vllm.model_executor.utils import (
+    replace_parameter,
+    retain_checkpoint_storage,
+    retire_parameter,
+)
 
 _MODEL_CONFIG = SimpleNamespace(
     word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16
@@ -51,34 +54,25 @@ _MODEL_CONFIG = SimpleNamespace(
 _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-@pytest.mark.parametrize("invalid", [False, True])
-def test_platform_checkpoint_view(monkeypatch, invalid):
+def test_reload_writes_to_retained_checkpoint_storage():
     model = torch.nn.Linear(3, 2)
+    checkpoint = torch.zeros(9)[3:].view_as(model.weight)
+    model.weight.data = checkpoint
     record_checkpoint_layout(model)
-    runtime_ptr = model.weight.data_ptr()
+    retain_checkpoint_storage(model.weight)
+    # Same logical layout, including the offset, in a different allocation.
+    runtime = torch.zeros(9)[3:].view_as(model.weight)
+    model.weight.data = runtime
     bias_ptr = model.bias.data_ptr()
-    staging = torch.empty_like(model.weight)
 
-    class StagingPlatform(Platform):
-        @classmethod
-        def get_direct_reload_checkpoint_view(cls, tensor):
-            if tensor is model.weight:
-                return staging
-            if invalid and tensor is model.bias:
-                return staging  # wrong shape for bias
-            return None
+    begin_direct_reload(model)
 
-    monkeypatch.setattr(direct, "current_platform", StagingPlatform())
-    if invalid:
-        with pytest.raises(RuntimeError, match="bias.*incompatible"):
-            begin_direct_reload(model)
-        assert model.weight.data_ptr() == runtime_ptr
-    else:
-        begin_direct_reload(model)
-        assert model.weight.data_ptr() == staging.data_ptr()
-        assert model.bias.data_ptr() == bias_ptr
-        default_weight_loader(model.weight, torch.ones_like(staging))
-        torch.testing.assert_close(staging, torch.ones_like(staging))
+    assert model.weight.data_ptr() == checkpoint.data_ptr()
+    assert model.bias.data_ptr() == bias_ptr
+    updated = torch.ones_like(checkpoint)
+    default_weight_loader(model.weight, updated)
+    torch.testing.assert_close(checkpoint, updated)
+    torch.testing.assert_close(runtime, torch.zeros_like(runtime))
 
 
 def test_output_padding_reload_keeps_unpadded_parameters_and_addresses(dist_init):
