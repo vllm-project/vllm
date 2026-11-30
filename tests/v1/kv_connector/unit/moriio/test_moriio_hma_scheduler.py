@@ -17,11 +17,12 @@ from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import msgpack
 import pytest
 import torch
 
 from vllm import SamplingParams
-from vllm.config import CacheConfig, KVTransferConfig, VllmConfig
+from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
@@ -257,13 +258,19 @@ def _gate_vllm_config(
 # split_block_groups
 # --------------------------------------------------------------------------
 @pytest.mark.usefixtures("restore_moriio_role")
-@pytest.mark.parametrize("prompt", [8, 9, 11, 13, 16, 17])
+@pytest.mark.parametrize("prompt", [1, 8, 9, 11, 13, 16, 17])
 @pytest.mark.parametrize("extra_retained_tokens", [0, 3])
 @pytest.mark.parametrize("read_mode", [True, False])
+@pytest.mark.parametrize("dcp_size,dcp_sharded", [(1, False), (2, False), (2, True)])
 def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
-    prompt, extra_retained_tokens, read_mode
+    prompt, extra_retained_tokens, read_mode, dcp_size, dcp_sharded, monkeypatch
 ):
     """P and D must transfer the same logical SWA pages despite unequal tails."""
+    # Capture the external socket, exercising the real WRITE notification path.
+    notify_socket = Mock()
+    monkeypatch.setattr(
+        moriio_connector, "make_zmq_socket", Mock(return_value=notify_socket)
+    )
     draft = KVCacheGroup.from_layers(
         {
             "draft": SlidingWindowManager.layer_config(
@@ -272,6 +279,7 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
                     num_kv_heads=1,
                     head_size=8,
                     dtype=torch.float32,
+                    dcp_sharded=dcp_sharded,
                 ),
                 sliding_window=8,
                 extra_retained_tokens=extra_retained_tokens,
@@ -282,13 +290,19 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
         num_blocks=64,
         kv_cache_tensors=[],
         kv_cache_groups=[_mamba_group(), draft, _attn_group()],
+        hash_block_size=4,
     )
-    computed = prompt - 1
+    computed = max(1, prompt - 1)
+    draft_block_size = 4 * (dcp_size if dcp_sharded else 1)
     results = []
     remote_params = None
     for producer in (True, False):
         vconfig = VllmConfig(
-            cache_config=CacheConfig(block_size=16, mamba_cache_mode="align"),
+            cache_config=CacheConfig(block_size=16),
+            parallel_config=ParallelConfig(
+                tensor_parallel_size=dcp_size,
+                decode_context_parallel_size=dcp_size,
+            ),
             kv_transfer_config=KVTransferConfig(
                 kv_connector="MoRIIOConnector",
                 kv_role="kv_producer" if producer else "kv_consumer",
@@ -305,7 +319,7 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
         )
         request = Request(
             "test",
-            list(range(computed if producer else prompt)),
+            list(range(prompt)),
             SamplingParams(max_tokens=1),
             None,
         )
@@ -317,9 +331,11 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
         else:
             assert remote_params is not None
             request.kv_transfer_params = dict(remote_params)
+        connector.on_new_request(request)
+        assert request.num_prompt_tokens == (computed if producer else prompt)
         # D's speculative allocation crosses additional block boundaries.
         allocated = computed if producer else prompt + 7
-        draft_blocks = list(range(10, 10 + (allocated + 3) // 4))
+        draft_blocks = list(range(10, 10 + cdiv(allocated, draft_block_size)))
         try:
             block_ids = ([50], draft_blocks, [90, 91])
             if producer:
@@ -329,13 +345,6 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
                 )
                 assert delay_free and remote_params is not None
                 results.append(remote_params["remote_block_ids"])
-            elif not read_mode:
-                assert connector.connector_scheduler is not None
-                results.append(
-                    connector.connector_scheduler._clamp_to_prompt_blocks(
-                        request, block_ids
-                    )
-                )
             else:
                 connector.update_state_after_alloc(
                     request,
@@ -345,16 +354,29 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
                     computed,
                 )
                 assert connector.connector_scheduler is not None
-                results.append(connector.connector_scheduler._reqs_need_recv["test"][1])
+                if read_mode:
+                    results.append(
+                        connector.connector_scheduler._reqs_need_recv["test"][1]
+                    )
+                else:
+                    (payload,), _ = notify_socket.send.call_args
+                    notification = msgpack.loads(payload)
+                    assert notification["type"] == "remote_blocks"
+                    assert notification["transfer_id"] == "test"
+                    results.append(notification["block_notify_list"])
         finally:
             connector.shutdown()
-    start = max(0, computed - (7 + extra_retained_tokens)) // 4
-    end = (computed + 3) // 4
+    start = max(0, computed - (7 + extra_retained_tokens)) // draft_block_size
+    end = cdiv(computed, draft_block_size)
     expected = [[*range(10 + start, 10 + end)], [90, 91], [50]]
     if not read_mode:
         assert results == [
             [[50], expected[0], [90]],
-            [[50], expected[0], [90, 91] if prompt > 16 else [90]],
+            [
+                [50],
+                expected[0],
+                [90, 91] if prompt > 16 * dcp_size else [90],
+            ],
         ]
     else:
         assert results == [expected, expected]

@@ -1158,9 +1158,7 @@ class MoRIIOConnectorScheduler:
                                 # independently.
                                 block_ids = blocks.get_block_ids()
                                 attn_block_groups, mamba_block_groups = (
-                                    self.split_block_groups(
-                                        block_ids, request=request
-                                    )
+                                    self.split_block_groups(block_ids, request=request)
                                 )
                                 num_attn = len(attn_block_groups)
                                 if len(remote_block_ids) != num_attn + len(
@@ -1422,8 +1420,7 @@ class MoRIIOConnectorScheduler:
             params["do_remote_prefill"] = False
 
     def _clamp_to_prompt_blocks(self, req: "Request", block_ids: BlockIds) -> BlockIds:
-        """Drop trailing speculative-lookahead blocks the consumer never
-        allocated, keeping each full-attention group's prompt blocks.
+        """Select prompt blocks for WRITE, excluding speculative lookahead.
 
         Args:
             req: Request being saved.
@@ -1432,7 +1429,8 @@ class MoRIIOConnectorScheduler:
         Returns:
             `block_ids` with every full-attention group truncated to
             `ceil(num_prompt_tokens / block_size)` leading blocks;
-            sliding-window groups are left unchanged.
+            grouped Mamba transfers additionally select sliding-window groups
+            at the producer-computed prefix, including retained history.
 
         """
         if self._has_mamba:
