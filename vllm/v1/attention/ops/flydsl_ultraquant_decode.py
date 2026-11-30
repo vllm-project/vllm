@@ -408,12 +408,14 @@ def _get_kernel(
     fx = _FX
     # Width 1 is the single-wave kernel: 64 threads, no query_start_loc.
     # Widths 2..8 are the four-wave kernel: 256 threads, one KV read.
-    wide = int(num_verify_tokens) > 1
+    is_verify = int(num_verify_tokens) > 1
     block_threads = (
-        _ULTRAQUANT_MOD.VERIFY_BLOCK_THREADS if wide else _ULTRAQUANT_MOD.BLOCK_THREADS
+        _ULTRAQUANT_MOD.VERIFY_BLOCK_THREADS
+        if is_verify
+        else _ULTRAQUANT_MOD.BLOCK_THREADS
     )
 
-    if wide:
+    if is_verify:
 
         @flyc.jit
         def _launch(

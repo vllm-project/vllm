@@ -10,7 +10,7 @@ seams:
 
   * store         -> ultraquant_store (rotate K, pack FP4 + UE8M0 scales)
   * decode        -> FlyDSL D=256 scaled-MFMA kernel, Triton unified fallback
-  * spec verify   -> MTP verify stays a decode. Widths 2..8 use the verify decode
+  * spec verify   -> a verify stays a decode. Widths 2..8 use the verify decode
                      FlyDSL kernel: one cache read scores the verify.
                      Wider verifies split into one decode row per token.
   * continuation  -> small chunk: Triton unified; large chunk: dequant + FA
@@ -65,7 +65,7 @@ _CK_MAX_HEAD_DIM = 256
 
 
 class UltraQuantMetadataBuilder(TurboQuantMetadataBuilder):
-    """Keep MTP verify requests on the UltraQuant decode path.
+    """Keep verify decode requests on the UltraQuant decode path.
 
     The TurboQuant builder opts out of spec-as-decode, so a k-token verify
     is marked prefill and falls into the continuation. UltraQuant re-enables
@@ -78,7 +78,7 @@ class UltraQuantMetadataBuilder(TurboQuantMetadataBuilder):
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        """Keep a pure MTP verify batch on the decode path.
+        """Keep a pure verify batch on the decode path.
 
         The parent sets ``is_prefill`` from ``max_query_len > 1``. A batch of
         only verify requests has query length > 1 and no prefill requests, so
@@ -227,7 +227,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
             sliding_window=self.sliding_window,
             flydsl_loaded=self._use_ultraquant_flydsl,
         )
-        # Static part of MTP verify eligibility. The per-batch check is only
+        # Static part of verify decode eligibility. The per-batch check is only
         # the verify width (2..8).
         verify_gqa_ok = int(self.num_kv_groups) in (6, 8, 16)
         self._verify_decode_eligible = self._flydsl_decode_eligible and verify_gqa_ok
@@ -365,7 +365,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         if self._flydsl_decode_eligible:
             if verify:
                 logger.info_once(
-                    "UltraQuant MTP verify decode is enabled: one cache read "
+                    "UltraQuant verify decode is enabled: one cache read "
                     "scores up to %d tokens.",
                     max_q,
                 )
