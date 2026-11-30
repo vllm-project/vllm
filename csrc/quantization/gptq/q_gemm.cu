@@ -152,19 +152,21 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
   // Preload block_a
   __shared__ half block_a[m_count][BLOCK_KN_SIZE];
 
-  if (offset_k + t < end_k) {
-    for (int m = 0; m < m_count; ++m) {
-      const half* a_ptr = a_.item_ptr(offset_m + m, 0);
-      half* block_a_ptr = block_a[m];
-
-      block_a_ptr[t] = a_ptr[offset_k + t];
+  // Write every slot. The K loop below steps in packed groups, so an
+  // unwritten tail is uninitialized shared memory (and, when N is not a
+  // multiple of BLOCK_KN_SIZE * 4, some of those writers used to leave
+  // before __syncthreads).
+  for (int m = 0; m < m_count; ++m) {
+    if (offset_k + static_cast<int>(t) < end_k) {
+      block_a[m][t] = a_.item_ptr(offset_m + m, 0)[offset_k + t];
+    } else {
+      block_a[m][t] = __float2half(0.0f);
     }
   }
 
-  // Zero output
-  if (n >= size_n) return;
-
   __syncthreads();
+
+  if (n >= size_n) return;
 
   // Find initial group
   int groupsize = size_k / groups;
@@ -207,8 +209,13 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
       dequant_4bit_8_prep_zero(zeros[3] + zero_offset, z1z16[3], y1y16[3]);
     }
 
+    // Each iteration consumes 8 K rows. Stop on a short tail instead of
+    // always unrolling 32 rows past b_q_weight and block_a.
 #pragma unroll
     for (int j = 0; j < 4; j++) {
+      if (k >= end_k) {
+        break;
+      }
       const int4* b_ptr4 = (int4*)b_ptr;
       int4 load_int4 = *b_ptr4;
 
@@ -236,9 +243,8 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
 
       b_ptr += size_n;
       a_ptr += 8;
+      k += 8;
     }
-
-    k += 32;
   }
 
   for (int m = 0; m < m_count; m++) {
@@ -281,19 +287,21 @@ __global__ void gemm_half_q_half_gptq_2bit_kernel(
   // Preload block_a
   __shared__ half block_a[m_count][BLOCK_KN_SIZE];
 
-  if (offset_k + t < end_k) {
-    for (int m = 0; m < m_count; ++m) {
-      const half* a_ptr = a_.item_ptr(offset_m + m, 0);
-      half* block_a_ptr = block_a[m];
-
-      block_a_ptr[t] = a_ptr[offset_k + t];
+  // Write every slot. The K loop below steps in packed groups, so an
+  // unwritten tail is uninitialized shared memory (and, when N is not a
+  // multiple of BLOCK_KN_SIZE * 4, some of those writers used to leave
+  // before __syncthreads).
+  for (int m = 0; m < m_count; ++m) {
+    if (offset_k + static_cast<int>(t) < end_k) {
+      block_a[m][t] = a_.item_ptr(offset_m + m, 0)[offset_k + t];
+    } else {
+      block_a[m][t] = __float2half(0.0f);
     }
   }
 
-  // Zero output
-  if (n >= size_n) return;
-
   __syncthreads();
+
+  if (n >= size_n) return;
 
   // Find initial group
   int groupsize = size_k / groups;
@@ -325,6 +333,10 @@ __global__ void gemm_half_q_half_gptq_2bit_kernel(
       b_gptq_scales_.item4(scales, group, n);
     }
 
+    // 2-bit packs 16 rows. A shorter tail must not load b_q_weight.
+    if (end_k - k < 16) {
+      break;
+    }
 #pragma unroll
     for (int j = 0; j < 1; j++) {
       const int4* b_ptr4 = (int4*)b_ptr;
@@ -393,19 +405,21 @@ __global__ void gemm_half_q_half_gptq_3bit_kernel(
   // Preload block_a
   __shared__ half block_a[m_count][BLOCK_KN_SIZE];
 
-  if (offset_k + t < end_k) {
-    for (int m = 0; m < m_count; ++m) {
-      const half* a_ptr = a_.item_ptr(offset_m + m, 0);
-      half* block_a_ptr = block_a[m];
-
-      block_a_ptr[t] = a_ptr[offset_k + t];
+  // Write every slot. The K loop below steps in packed groups, so an
+  // unwritten tail is uninitialized shared memory (and, when N is not a
+  // multiple of BLOCK_KN_SIZE * 4, some of those writers used to leave
+  // before __syncthreads).
+  for (int m = 0; m < m_count; ++m) {
+    if (offset_k + static_cast<int>(t) < end_k) {
+      block_a[m][t] = a_.item_ptr(offset_m + m, 0)[offset_k + t];
+    } else {
+      block_a[m][t] = __float2half(0.0f);
     }
   }
 
-  // Zero output
-  if (n >= size_n) return;
-
   __syncthreads();
+
+  if (n >= size_n) return;
 
   // Find initial group
   int groupsize = size_k / groups;
@@ -437,6 +451,10 @@ __global__ void gemm_half_q_half_gptq_3bit_kernel(
       b_gptq_scales_.item4(scales, group, n);
     }
 
+    // 3-bit packs 32 rows across 3 words. Skip a short tail.
+    if (end_k - k < 32) {
+      break;
+    }
 #pragma unroll
     for (int j = 0; j < 1; j++) {
       int4 load_int4[3];
@@ -512,19 +530,21 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
   // Preload block_a
   __shared__ half block_a[m_count][BLOCK_KN_SIZE];
 
-  if (offset_k + t < end_k) {
-    for (int m = 0; m < m_count; ++m) {
-      const half* a_ptr = a_.item_ptr(offset_m + m, 0);
-      half* block_a_ptr = block_a[m];
-
-      block_a_ptr[t] = a_ptr[offset_k + t];
+  // Write every slot. The K loop below steps in packed groups, so an
+  // unwritten tail is uninitialized shared memory (and, when N is not a
+  // multiple of BLOCK_KN_SIZE * 4, some of those writers used to leave
+  // before __syncthreads).
+  for (int m = 0; m < m_count; ++m) {
+    if (offset_k + static_cast<int>(t) < end_k) {
+      block_a[m][t] = a_.item_ptr(offset_m + m, 0)[offset_k + t];
+    } else {
+      block_a[m][t] = __float2half(0.0f);
     }
   }
 
-  // Zero output
-  if (n >= size_n) return;
-
   __syncthreads();
+
+  if (n >= size_n) return;
 
   // Find initial group
   int groupsize = size_k / groups;
@@ -556,8 +576,12 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
       b_gptq_scales_.item4(scales, group, n);
     }
 
+    // Each iteration consumes 8 K rows (two packed 8-bit words).
 #pragma unroll
     for (int j = 0; j < 4; j++) {
+      if (k >= end_k) {
+        break;
+      }
       int4 load_int4[2];
       load_int4[0] = *((int4*)b_ptr);
       b_ptr += size_n;
@@ -585,8 +609,8 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
             dot22_8_h(dq[3], a_ptr + m * a_stride, block_c[m][3], scales[3]);
       }
       a_ptr += 8;
+      k += 8;
     }
-    k += 32;
   }
 
   for (int m = 0; m < m_count; m++) {
@@ -707,6 +731,10 @@ __global__ void reconstruct_exllama_8bit_kernel(
     }
 
     for (int p = 0; p < 4; p++) {
+      // Each step unpacks 8 rows. Do not write temp_dq past size_k.
+      if (k >= end_k) {
+        break;
+      }
       int4 load_int4[2];
       load_int4[0] = *((int4*)b_ptr);
       b_ptr += size_n;
@@ -731,8 +759,8 @@ __global__ void reconstruct_exllama_8bit_kernel(
                 __high2half(dq[1][j]), __high2half(dq[2][j]),
                 __high2half(dq[3][j]));
       }
+      k += 8;
     }
-    k += 32;
   }
 }
 
@@ -797,6 +825,10 @@ __global__ void reconstruct_exllama_4bit_kernel(
     }
 
     for (int p = 0; p < 4; p++) {
+      // Each step unpacks 8 rows. Do not write temp_dq past size_k.
+      if (k >= end_k) {
+        break;
+      }
       half2 dq[4][4];
       const int4* b_ptr4 = (int4*)b_ptr;
       int4 load_int4 = *b_ptr4;
@@ -819,8 +851,8 @@ __global__ void reconstruct_exllama_4bit_kernel(
                 __high2half(dq[1][j]), __high2half(dq[2][j]),
                 __high2half(dq[3][j]));
       }
+      k += 8;
     }
-    k += 32;
   }
 }
 
@@ -874,6 +906,10 @@ __global__ void reconstruct_exllama_3bit_kernel(
       b_gptq_scales_.item4_h2(scales, group, n);
     }
 
+    // 3-bit packs 32 rows. A short tail would write past temp_dq.
+    if (end_k - k < 32) {
+      break;
+    }
     for (int p = 0; p < 1; p++) {
       int4 load_int4[3];
       load_int4[0] = *((int4*)b_ptr);
@@ -957,6 +993,10 @@ __global__ void reconstruct_exllama_2bit_kernel(
     }
 
     for (int p = 0; p < 2; p++) {
+      // Each step unpacks 16 rows. Do not write temp_dq past size_k.
+      if (k >= end_k) {
+        break;
+      }
       const int4* b_ptr4 = (int4*)b_ptr;
       int4 load_int4 = *b_ptr4;
 
@@ -975,8 +1015,8 @@ __global__ void reconstruct_exllama_2bit_kernel(
                 __high2half(dq[1][j]), __high2half(dq[2][j]),
                 __high2half(dq[3][j]));
       }
+      k += 16;
     }
-    k += 32;
   }
 }
 
@@ -1040,6 +1080,11 @@ __global__ void gemm_half_q_half_alt_4bit_kernel(
   }
 
   __syncthreads();
+
+  // Partial N tiles otherwise read `mat` and atomicAdd past `width`.
+  if (w >= width) {
+    return;
+  }
 
   int i = width * h + w;
   int g_h = h * 8;
@@ -1134,6 +1179,11 @@ __global__ void gemm_half_q_half_alt_8bit_kernel(
 
   __syncthreads();
 
+  // Partial N tiles otherwise read `mat` and atomicAdd past `width`.
+  if (w >= width) {
+    return;
+  }
+
   int i = width * h + w;
   int g_h = h * 4;
   int group_size = vec_height * 2 / groups;
@@ -1214,9 +1264,11 @@ void gemm_half_q_half_alt(const half* a, const uint32_t* b_q_weight,
   }
 
   const cudaStream_t stream = get_current_cuda_stream();
+  // `size_k / 32 * bit` truncates a ragged K tail before the kernel sees it.
+  const int packed_rows = size_k * bit / 32;
   kernel<<<gridDim, blockDim, 0, stream>>>(
       (const half2*)a, b_q_weight, c, b_gptq_scales, b_gptq_qzeros, size_m,
-      size_k / 32 * bit, size_n, groups, use_v2_format);
+      packed_rows, size_n, groups, use_v2_format);
 }
 
 template <class T, int bit>
@@ -1467,6 +1519,14 @@ torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
                   "groups");
   STD_TORCH_CHECK(a.size(1) % num_groups == 0, "Input size K = ", a.size(1),
                   " is not divisible by the number of groups = ", num_groups);
+  // The alt kernel launches a zero grid when M is 0, which CUDA rejects.
+  if (a.size(0) == 0) {
+    return torch::stable::new_zeros(a, {a.size(0), b_q_weight.size(1)});
+  }
+  // Kernels index A as a dense row-major matrix.
+  if (!a.is_contiguous()) {
+    a = torch::stable::contiguous(a);
+  }
   auto c = torch::stable::new_zeros(a, {a.size(0), b_q_weight.size(1)});
   auto temp_dq =
       torch::stable::empty({b_q_weight.size(0) * 32 / bit, b_q_weight.size(1)},
