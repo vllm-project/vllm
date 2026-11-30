@@ -689,13 +689,16 @@ def _rel_mha_decode_reduce_fp16(
 
     # Global softmax max over all splits.
     m_i = max(part_lse, axis=0)
+    # A padding row (cache_seqlens 0) has no valid split, so m_i is -inf and
+    # exp2(-inf - -inf) would be NaN; store 0 for it instead.
+    m_i = gl.where(m_i > -float("inf"), m_i, 0.0)
     # Weighted sum of the split partials, normalized by the total softmax mass.
     beta = gl.exp2(part_lse - m_i)
     l_i = gl.sum(beta, axis=0)
     acc = gl.sum(part_o * beta[:, None], axis=0)
 
     out_base = (q_index * cfg.NUM_Q_HEADS + q_head) * cfg.HEAD_DIM
-    output = acc * (1.0 / l_i)
+    output = acc * gl.where(l_i > 0.0, 1.0 / l_i, 0.0)
     output = output.to(out_ptr.dtype.element_ty)
     cdna4.buffer_store(output, out_ptr, out_base + offs_d)
 
