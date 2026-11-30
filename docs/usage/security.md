@@ -657,7 +657,7 @@ An attacker sharing the same backend can measure differences in Time to First To
 
 ### Cache Salting
 
-vLLM accepts an optional `cache_salt` parameter on requests. The salt is mixed into the hash of the first KV cache block, so only requests carrying the same salt can share cached prefix blocks. See [Automatic Prefix Caching](../design/prefix_caching.md) for the implementation details.
+vLLM accepts an optional `cache_salt` parameter on requests. The salt is mixed into the hash of the first KV cache block, so only requests carrying the same salt can share cached prefix blocks. See [Automatic Prefix Caching](../design/prefix_caching.md) for the implementation details. The salt is also mixed into the cache identity of multimodal items; see [Isolation with `cache_salt`](#isolation-with-cache_salt).
 
 `cache_salt` is accepted by the OpenAI-compatible chat completions, completions, responses, and pooling (embeddings, classification, scoring) endpoints, the Anthropic `/v1/messages` endpoint, the structured decisions `/v1/systemone` endpoint, and the generative scoring `/generative_scoring` endpoint.
 
@@ -718,19 +718,21 @@ In multi-tenant deployments where multiple callers share the same vLLM server, t
 - **Integrity**: A later caller's media is silently discarded and replaced by the earlier caller's cached output.
 - **Confidentiality**: A caller who deliberately reuses another caller's UUID receives output derived from that caller's media.
 
-This applies to the multimodal processor cache, the encoder output cache, and the prefix cache block hashes. Clients must ensure UUID uniqueness across all callers on the same server.
+This applies to the multimodal processor cache, the encoder output cache, and the prefix cache block hashes, among requests that carry the same `cache_salt` or none. Unless each tenant's requests carry their own `cache_salt`, clients must ensure UUID uniqueness across all callers on the same server.
 
-### Extra Protection with `cache_salt`
+### Isolation with `cache_salt`
 
-For additional cross-tenant isolation, set `cache_salt` on each request (see [Prefix Cache Timing Side-Channel Mitigation](#prefix-cache-timing-side-channel-mitigation-cache-salting) above). The salt is mixed into the prefix cache block hashes, so requests with different salts cannot share cached prefix blocks even if UUIDs collide.
+When a request carries a `cache_salt` (see [Prefix Cache Timing Side-Channel Mitigation](#prefix-cache-timing-side-channel-mitigation-cache-salting) above), vLLM mixes it into the cache identity of each multimodal item, whether that identity comes from a `uuid` or from the media bytes. Requests with different salts share no multimodal processor cache entries, no encoder cache entries and no prefix cache blocks, even if their UUIDs collide or they send the same media. Requests with the same salt keep sharing all of them.
 
-`cache_salt` is opt-in and not passed by default.
+This also closes a timing side channel. Without the salt, a caller who sends a media item can tell from the latency whether its preprocessing and encoding were skipped, and so learn whether another caller recently sent exactly the same item.
+
+`cache_salt` is opt-in and not passed by default. To let requests with different salts share multimodal cache entries, start the server with `--no-mm-cache-salt-isolation`; the salt then scopes prefix cache blocks only.
 
 ### Recommendations
 
 - **Multi-tenant deployments**: Always generate cryptographically random UUIDs per media item. Additionally, set `cache_salt` to a per-tenant secret for defense in depth.
 - **Single-tenant deployments**: Ensure UUIDs are unique per distinct media content. `cache_salt` is unnecessary when there is no cross-tenant threat.
-- **Default behavior**: Omitting `uuid` uses a hash of the media bytes as the cache identity, which requires hashing the media on every request. This avoids accidental collisions between callers, but it does not isolate tenants from each other. See [Multi-Tenant Deployments](#multi-tenant-deployments).
+- **Default behavior**: Omitting `uuid` uses a hash of the media bytes as the cache identity, which requires hashing the media on every request. This avoids accidental collisions between callers, but it does not isolate tenants from each other unless their requests carry different `cache_salt` values. See [Multi-Tenant Deployments](#multi-tenant-deployments).
 
 ## Reporting Security Vulnerabilities
 

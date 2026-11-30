@@ -34,13 +34,14 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         preprocessing_context: VisionPreprocessingContext,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<PreparedMedia> {
         let support = self
             .image
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
 
-        let sources = super::keyed_sources(frames, uuids, |media| &media.hash);
+        let sources = super::keyed_sources(frames, uuids, cache_salt, |media| &media.hash);
         self.prepare_media(
             Modality::Image,
             &support.placeholder,
