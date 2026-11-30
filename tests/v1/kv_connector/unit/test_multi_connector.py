@@ -1424,6 +1424,7 @@ def test_handshake_metadata_of_every_pcp_rank_reaches_its_connector():
     scheduler = KVConnectorFactory.create_connector(
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
     )
+    assert isinstance(scheduler, MultiConnector)
     nixl = HandshakeTestMetadata(agent="nixl")
     store = HandshakeTestMetadata(agent="store")
 
@@ -1435,6 +1436,8 @@ def test_handshake_metadata_of_every_pcp_rank_reaches_its_connector():
     )
 
     nixl_connector, store_connector = scheduler.sub_connectors
+    assert isinstance(nixl_connector, HandshakeTestConnector)
+    assert isinstance(store_connector, HandshakeTestConnector)
     assert nixl_connector.received_handshake_metadata == {(0, 0): nixl}
     assert store_connector.received_handshake_metadata == {(0, 0): store}
 
