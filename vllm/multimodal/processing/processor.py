@@ -1796,11 +1796,86 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         def first_segment(start_idx: int) -> int:
             return max(bisect_left(seg_starts, start_idx) - 1, 0)
 
+        run_prefix_lens = defaultdict[int, dict[int, int]](lambda: {0: 0})
+
+        def run_prefix_len(seg_idx: int, num_tokens: int) -> int | None:
+            """Return the text length of the first `num_tokens` tokens of a
+            regular run, or `None` if they end inside a character.
+
+            Decodes from the closest known token boundary before it."""
+            seg_start, _, seg_ids = segments[seg_idx]
+            known = run_prefix_lens[seg_idx]
+            if num_tokens in known:
+                return known[num_tokens]
+            anchor = max(n for n in known if n < num_tokens)
+            if anchor:
+                context = [seg_ids[anchor - 1]]
+            else:
+                context = segments[seg_idx - 1][2] if seg_idx else []
+            context_text = decode_one(context[0]) if context else ""
+            text = tokenizer.decode(context + seg_ids[anchor:num_tokens])
+            piece = text[len(context_text) :]
+            if not text.startswith(context_text) or not prompt_text.startswith(
+                piece, seg_start + known[anchor]
+            ):
+                return None
+            known[num_tokens] = known[anchor] + len(piece)
+            return known[num_tokens]
+
+        def split_run(
+            seg_idx: int, start_idx: int, end_idx: int
+        ) -> Generator[tuple[int, int, list[int]], None, None]:
+            """Split the part `[start_idx, end_idx)` of a regular run into the
+            whole tokens it contains and the text of the tokens it cuts."""
+            seg_start, seg_end, seg_ids = segments[seg_idx]
+
+            def prefix_end(n: int) -> int:
+                length = run_prefix_len(seg_idx, n)
+                return -1 if length is None else seg_start + length
+
+            # First token starting at or after `start_idx`
+            lo, hi = 0, len(seg_ids)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if 0 <= prefix_end(mid) < start_idx:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            first, first_start = lo, prefix_end(lo)
+            # Last token ending at or before `end_idx`
+            lo, hi = first, len(seg_ids)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if 0 <= prefix_end(mid) <= end_idx:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            last, last_end = lo, prefix_end(lo)
+
+            if first_start < start_idx or last_end < 0 or first >= last:
+                yield start_idx, end_idx, []
+                return
+            if last_end < end_idx:
+                # Encoders that add a leading space would split the cut word
+                tail = seg_ids[last - 1]
+                fragment = prompt_text[last_end:end_idx]
+                fragment_ids = tokenizer.encode(fragment, add_special_tokens=False)
+                if tokenizer.decode([tail, *fragment_ids]) != (
+                    decode_one(tail) + fragment
+                ):
+                    yield start_idx, end_idx, []
+                    return
+            if start_idx < first_start:
+                yield start_idx, first_start, []
+            yield first_start, last_end, seg_ids[first:last]
+            if last_end < end_idx:
+                yield last_end, end_idx, []
+
         def iter_segments(
             start_idx: int, end_idx: int | None
         ) -> Generator[tuple[int, int, list[int]], None, None]:
-            """Yield the segments starting in `[start_idx, end_idx)`, and the
-            cut-out text span of a regular run that overlaps it partially."""
+            """Yield the segments starting in `[start_idx, end_idx)`, and split
+            a regular run that overlaps it partially."""
             if end_idx is not None and start_idx > end_idx:
                 raise mismatch_error
             for k in range(first_segment(start_idx), len(segments)):
@@ -1815,7 +1890,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                 if cut_start < cut_end:
                     if seg_ids[0] in added_tokens:
                         raise mismatch_error
-                    yield cut_start, cut_end, []
+                    yield from split_run(k, cut_start, cut_end)
 
         def get_added_ids(start_idx: int, end_idx: int) -> list[int] | None:
             """Return the added tokens in `[start_idx, end_idx)`, or `None` if

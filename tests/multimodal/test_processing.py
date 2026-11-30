@@ -1346,6 +1346,21 @@ def test_text_fallback_keeps_untouched_token_ids():
     assert new_token_ids == [*spelled, 7, 200, ord("d")]
 
 
+def test_text_fallback_keeps_whole_tokens_of_a_cut_run():
+    """Only the token a match cuts is encoded again, so a text spelling of
+    `<s>` in the same run stays plain text.
+    """
+    processor = _TextFallbackProcessor(_FakeSpecialTokenizer())
+    spelled = [ord(c) for c in "<s>"]
+
+    new_token_ids, _ = processor._apply_prompt_updates(
+        [*spelled, 1000],  # "<s>food" without special tokens
+        {"image": [[PromptReplacement("image", [101, 111, 111], [200]).resolve(0)]]},
+    )
+
+    assert new_token_ids == [*spelled, 200, ord("d")]
+
+
 class _TextProcessorKwargs(TypedDict, total=False):
     padding: bool
 
