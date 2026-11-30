@@ -186,7 +186,6 @@ pub(super) enum AssistantInputBlock {
         #[expect(dead_code, reason = "Thinking signatures are ignored on replay")]
         signature: Option<String>,
     },
-    // Opaque reasoning cannot be rendered, but clients replay the full response.
     RedactedThinking {
         #[expect(dead_code, reason = "Redacted thinking is ignored on replay")]
         data: String,
@@ -231,7 +230,6 @@ pub(super) enum ToolChoiceKind {
 pub(super) enum ThinkingConfig {
     Enabled {
         budget_tokens: i64,
-        // Like Python, always return reasoning and retain it in history.
         #[expect(dead_code, reason = "Display hints do not change reasoning output")]
         display: Option<ThinkingDisplay>,
     },

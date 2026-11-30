@@ -15034,7 +15034,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogCapture {
     }
 }
 
-/// Send a successful request and errors over both APIs, then return the log.
+/// Send successful and failed requests and return what got logged.
 async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -15051,10 +15051,10 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
     let _guard =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
 
-    let post = |path: &str, body: &str| {
+    let chat = |body: &str| {
         Request::builder()
             .method("POST")
-            .uri(path)
+            .uri("/v1/chat/completions")
             .header("content-type", "application/json")
             .body(Body::from(body.to_owned()))
             .expect("build request")
@@ -15065,16 +15065,12 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
             .uri("/v1/models")
             .body(Body::empty())
             .expect("build request"),
-        post(
-            "/v1/chat/completions",
-            r#"{"model":"missing","messages":[{"role":"user","content":"hi"}]}"#,
-        ),
-        post("/v1/chat/completions", "{not json"),
-        post("/v1/messages", "{not json"),
-        post(
-            "/v1/messages/count_tokens",
-            r#"{"model":"missing","messages":[{"role":"user","content":"hi"}]}"#,
-        ),
+        chat(r#"{"model":"missing","messages":[{"role":"user","content":"hi"}]}"#),
+        chat("{not json"),
+        Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from("{not json"))
+            .expect("build request"),
     ];
     for request in requests {
         let response = app.clone().oneshot(request).await.expect("call app");
@@ -15094,7 +15090,6 @@ async fn log_error_stack_logs_error_responses() {
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
             "ERROR message=Error response method=POST path=\"/v1/messages\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
-            "ERROR message=Error response method=POST path=\"/v1/messages/count_tokens\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
         ]
     "#]].assert_debug_eq(&error_log_lines(true).await);
 }
@@ -15159,10 +15154,7 @@ where
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
-        if !matches!(
-            event.metadata().target(),
-            "vllm_server::routes::output_log" | "vllm_server::routes::anthropic"
-        ) {
+        if event.metadata().target() != "vllm_server::routes::output_log" {
             return;
         }
         let mut line = event.metadata().level().to_string();

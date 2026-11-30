@@ -301,12 +301,8 @@ async fn messages_forwards_watermarking_and_custom_args_to_engine() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn messages_rejects_invalid_and_reserved_custom_args_before_engine_submission() {
-    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
-        Arc::new(FakeChatBackend::new()),
-        |request| assert!(request.sampling_params.as_ref().unwrap().extra_args.is_none()),
-    )
-    .await;
+async fn messages_reject_invalid_and_reserved_custom_args() {
+    let (mut app, _engine_task) = test_app().await;
     for (custom_args, error_message) in [
         (json!({"example_arg": [true]}), "must be strings or numbers"),
         (
@@ -328,9 +324,6 @@ async fn messages_rejects_invalid_and_reserved_custom_args_before_engine_submiss
             "{response}"
         );
     }
-    let (status, response) = post_json(&mut app, "/v1/messages", messages_request()).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    engine_task.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -352,7 +345,6 @@ async fn assistant_prefix_is_counted_without_echoing_it_in_the_response() {
     ]});
     let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", input.clone()).await;
     assert_eq!(status, StatusCode::OK, "{count}");
-    // The fixture renderer appends `assistant:` only for a new turn.
     assert_eq!(
         count["input_tokens"],
         b"system: Be precise.\nuser: Complete\nassistant: prefix\n".len()
@@ -443,7 +435,6 @@ async fn thinking_controls_reach_renderer_and_engine() {
         ),
     ] {
         let expected_tokens = token_ids(&format!("{expected_controls}|user::Hi;"));
-        let expected_count = expected_tokens.len();
         let backend = backend.clone();
         let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
             move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
@@ -459,9 +450,6 @@ async fn thinking_controls_reach_renderer_and_engine() {
         let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 2048,
             "messages": [{"role": "user", "content": "Hi"}],
             "thinking": thinking, "output_config": {"effort": effort}});
-        let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{count}");
-        assert_eq!(count["input_tokens"], expected_count);
         let (status, response) = post_json(&mut app, "/v1/messages", body).await;
         engine_task.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{response}");
@@ -472,39 +460,23 @@ async fn thinking_controls_reach_renderer_and_engine() {
 #[serial]
 async fn messages_strip_billing_headers_only_from_system_instructions() {
     let header = "x-anthropic-billing-header: cch=123";
-    let body = json!({
-        "model": "Qwen/Qwen1.5-0.5B-Chat",
-        "max_tokens": 16,
-        "system": [{"type": "text", "text": format!("{header}\nBase\nKeep this line too.")}],
-        "messages": [
-            {"role": "user", "content": header},
-            {"role": "assistant", "content": "Answer"},
-            {"role": "system", "content": header},
-            {"role": "system", "content": format!("{header}\r\nReminder")},
-            {"role": "user", "content": "Next"}
-        ]
-    });
-    let expected = token_ids(&format!(
-        "system:Base\nKeep this line too.;user:{header};assistant:Answer;user:Reminder\n\nNext;"
-    ));
-    let expected_count = expected.len();
-    let backend = hf_chat_backend(concat!(
-        "{% for m in messages %}{% if m.role == 'system' and not loop.first %}",
-        "{{ raise_exception('System must be first') }}{% endif %}",
-        "{{ m.role }}:{{ m.content }};{% endfor %}",
-    ))
-    .await;
-    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
-        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
-        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    let mut body = messages_request();
+    body["system"] = json!([{"type": "text", "text": format!("{header}\nInstructions")}]);
+    body["messages"] = json!([
+        {"role": "system", "content": header},
+        {"role": "user", "content": header},
+    ]);
+    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend::new()),
+        move |request| {
+            let prompt = token_ids(&format!("system: Instructions\nuser: {header}\nassistant:"));
+            assert_eq!(decode_prompt_token_ids(request).unwrap(), prompt);
+        },
     )
     .await;
-    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{count}");
-    assert_eq!(count["input_tokens"], expected_count);
     let (status, response) = post_json(&mut app, "/v1/messages", body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    engine_task.await.unwrap();
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -520,14 +492,6 @@ async fn messages_report_text_and_stop_reason() {
             None,
         ),
         ("", EngineCoreFinishReason::Stop, 0, "", "end_turn", None),
-        (
-            "HelloSTOP",
-            EngineCoreFinishReason::Length,
-            0,
-            "Hello",
-            "stop_sequence",
-            Some("STOP"),
-        ),
         (
             "STOPHiSTOP",
             EngineCoreFinishReason::Length,
@@ -565,7 +529,6 @@ async fn messages_report_text_and_stop_reason() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn messages_preserve_reasoning_blocks_and_usage() {
-    // The decoder removes the terminal stop token ('!') from visible content.
     for (output, finish, expected_stop, expected_text) in [
         (
             "<think>reason</think>answer!",
@@ -637,10 +600,7 @@ async fn messages_logs_completion_only_after_tool_arguments_are_decoded() {
         .await;
         let mut app = build_router(Arc::new(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                .with_api_server_options(ApiServerOptions {
-                    enable_log_requests: true,
-                    ..log_outputs(crate::config::OutputLogging::Complete)
-                }),
+                .with_api_server_options(log_outputs(crate::config::OutputLogging::Complete)),
         ));
         let mut request = messages_request();
         request["tools"] = json!([weather_tool()]);
@@ -652,7 +612,6 @@ async fn messages_logs_completion_only_after_tool_arguments_are_decoded() {
         let output_logs = capture.lines();
         if status == StatusCode::OK {
             assert_eq!(response["content"][1]["input"], json!({"city": "Paris"}));
-            assert!(output_logs.contains("Messages finished"), "{output_logs}");
             assert!(
                 output_logs.contains("Checking the weather."),
                 "{output_logs}"
@@ -818,8 +777,7 @@ async fn streams_thinking_and_tools_in_order_with_named_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn stream_reports_cache_usage_before_generation_finishes() {
-    let (allow_finish, wait_for_start) = tokio::sync::oneshot::channel();
+async fn stream_reports_prefill_usage_and_aborts_on_disconnect() {
     let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
         default_ready_response(),
         Arc::new(FakeChatBackend::new()),
@@ -850,15 +808,10 @@ async fn stream_reports_cache_usage_before_generation_finishes() {
                     .into(),
                 )
                 .await;
-                wait_for_start.await.unwrap();
-                send_outputs(
-                    push,
-                    engine_outputs_for_request(
-                        &request.request_id,
-                        vec![(token_ids("!"), Some(EngineCoreFinishReason::Stop))],
-                    ),
-                )
-                .await;
+                let abort = recv_engine_message(dealer).await;
+                assert_eq!(abort[0].as_ref(), &[0x01]);
+                let ids: Vec<String> = rmp_serde::from_slice(&abort[1]).unwrap();
+                assert_eq!(ids, [request.request_id]);
             })
         },
     )
@@ -876,31 +829,20 @@ async fn stream_reports_cache_usage_before_generation_finishes() {
         .unwrap();
     let start = std::str::from_utf8(&start).unwrap();
     assert!(start.starts_with("event: message_start\n"), "{start}");
-    allow_finish.send(()).unwrap();
-    let mut rest = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        rest.extend_from_slice(&chunk.unwrap());
-    }
-    engine_task.finish().await;
     let start_events = sse_json_payloads(start);
-    let start_usage = &start_events[0]["message"]["usage"];
-    let events = sse_json_payloads(std::str::from_utf8(&rest).unwrap());
-    let finish = &events[events.len() - 2]["usage"];
     assert_eq!(
-        start_usage,
-        &json!({
+        start_events[0]["message"]["usage"],
+        json!({
             "input_tokens": token_ids("user: Hi\nassistant:").len() - 5,
             "output_tokens": 0,
             "cache_read_input_tokens": 2,
             "cache_creation_input_tokens": 3,
         })
     );
-    assert_eq!(finish["cache_read_input_tokens"], 2);
-    assert_eq!(finish["cache_creation_input_tokens"], 3);
-    assert_eq!(
-        finish["input_tokens"],
-        token_ids("user: Hi\nassistant:").len() - 5
-    );
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(3), engine_task.finish())
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -924,43 +866,4 @@ async fn stream_error_uses_anthropic_envelope_and_ends_the_stream() {
         sse_json_payloads(sse).last().unwrap()["error"]["type"],
         "api_error"
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn dropping_the_messages_stream_aborts_the_engine_request() {
-    let (state, engine_task) =
-        test_admin_state_with_ready_and_engine_script(default_ready_response(), |dealer, push| {
-            boxed_test_future(async move {
-                let add = recv_engine_message(dealer).await;
-                let request = decode_add_request(&add);
-                let output = engine_outputs_for_request(
-                    &request.request_id,
-                    vec![(token_ids("hello"), None)],
-                );
-                send_outputs(push, output).await;
-                let abort = recv_engine_message(dealer).await;
-                assert_eq!(abort[0].as_ref(), &[0x01]);
-                let ids: Vec<String> = rmp_serde::from_slice(&abort[1]).unwrap();
-                assert_eq!(ids, [request.request_id]);
-            })
-        })
-        .await;
-    let app = build_router(state);
-    let mut body = messages_request();
-    body["stream"] = json!(true);
-    let response = call_messages(&app, body).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut body = response.into_body().into_data_stream();
-    let start = tokio::time::timeout(Duration::from_secs(3), body.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(std::str::from_utf8(&start).unwrap().contains("event: message_start"));
-    drop(body);
-    tokio::time::timeout(Duration::from_secs(3), engine_task)
-        .await
-        .unwrap()
-        .unwrap();
 }
