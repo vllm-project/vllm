@@ -9,6 +9,7 @@ members = [
     "src/llm",
     "src/managed-engine",
     "src/metrics",
+    "src/mm-cache",
     "src/mock-engine",
     "src/parser",
     "src/server",
@@ -145,7 +146,6 @@ tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 trait-set = "0.3.0"
 url = "2.5.7"
 uuid = { version = "1.22.0", features = ["v4"] }
-validator = { version = "0.20.0", features = ["derive"] }
 vllm-bench = { path = "src/bench" }
 vllm-build-info = { path = "src/build-info" }
 vllm-chat = { path = "src/chat" }
@@ -153,6 +153,7 @@ vllm-engine-core-client = { path = "src/engine-core-client" }
 vllm-llm = { path = "src/llm" }
 vllm-managed-engine = { path = "src/managed-engine" }
 vllm-metrics = { path = "src/metrics" }
+vllm-mm-cache = { path = "src/mm-cache" }
 vllm-parser = { path = "src/parser" }
 vllm-proto = { path = "proto" }
 vllm-server = { path = "src/server" }
