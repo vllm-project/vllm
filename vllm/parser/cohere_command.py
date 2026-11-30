@@ -470,6 +470,11 @@ def _melody_citations_to_vllm(
 
 
 class CohereCommandParser(DelegatingParser):
+    @property
+    def separates_reasoning(self) -> bool:
+        # Melody splits out thinking even when only the tool parser is set.
+        return True
+
     def __init__(
         self,
         tokenizer: TokenizerLike,

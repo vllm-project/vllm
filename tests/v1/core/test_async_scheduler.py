@@ -321,6 +321,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.dropped_streaming_updates = []
     scheduler.vllm_config = Mock()
     scheduler.aux_output_connector = None
+    scheduler.activation_sidecar = None
     scheduler.return_sampling_mask = False
     scheduler.recompute_kv_load_failures = False
     scheduler.defer_block_free = False

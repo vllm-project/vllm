@@ -18,6 +18,7 @@ from vllm.entrypoints.generate.base.protocol import (
 )
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
+    activation_scores_as_list,
     build_per_request_timing_metrics,
     build_spec_decoding_metrics,
     clamp_prompt_logprobs,
@@ -563,7 +564,11 @@ class OpenAIServingCompletion(GenerateBaseServing):
                                 delta=True,
                             )
 
-                    if delta_template is not None and finish_reason is None:
+                    if (
+                        delta_template is not None
+                        and finish_reason is None
+                        and output.activation_scores is None
+                    ):
                         prefix, infix, suffix = delta_template
                         yield (
                             f"{prefix}{i}{infix}"
@@ -572,31 +577,36 @@ class OpenAIServingCompletion(GenerateBaseServing):
                         )
                         continue
 
+                    choice = CompletionResponseStreamChoice(
+                        index=i,
+                        text=delta_text,
+                        logprobs=logprobs,
+                        finish_reason=finish_reason,
+                        stop_reason=stop_reason,
+                        prompt_token_ids=prompt_token_ids_to_return,
+                        token_ids=(
+                            as_list(output.token_ids)
+                            if request.return_token_ids
+                            else None
+                        ),
+                        weight_versions=(
+                            output.weight_versions
+                            if request.return_weight_versions
+                            else None
+                        ),
+                    )
+                    if output.activation_scores is not None:
+                        # Set only when present: chunks are serialized with
+                        # `exclude_unset`, so other streams keep their shape.
+                        choice.activation_scores = activation_scores_as_list(
+                            output.activation_scores
+                        )
                     chunk = CompletionStreamResponse(
                         id=request_id,
                         object="text_completion",
                         created=created_time,
                         model=model_name,
-                        choices=[
-                            CompletionResponseStreamChoice(
-                                index=i,
-                                text=delta_text,
-                                logprobs=logprobs,
-                                finish_reason=finish_reason,
-                                stop_reason=stop_reason,
-                                prompt_token_ids=prompt_token_ids_to_return,
-                                token_ids=(
-                                    as_list(output.token_ids)
-                                    if request.return_token_ids
-                                    else None
-                                ),
-                                weight_versions=(
-                                    output.weight_versions
-                                    if request.return_weight_versions
-                                    else None
-                                ),
-                            )
-                        ],
+                        choices=[choice],
                         kv_transfer_params=(
                             res.kv_transfer_params
                             if finish_reason is not None
@@ -791,6 +801,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     logprobs=logprobs,
                     finish_reason=output.finish_reason,
                     stop_reason=output.stop_reason,
+                    activation_scores=activation_scores_as_list(
+                        output.activation_scores
+                    ),
                     prompt_logprobs=final_res.prompt_logprobs,
                     prompt_token_ids=(
                         prompt_token_ids if request.return_token_ids else None

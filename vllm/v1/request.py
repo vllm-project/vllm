@@ -84,8 +84,14 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        external_req_id: str | None = None,
     ) -> None:
         self.request_id = request_id
+        # The request ID the client supplied, before randomization.
+        self.external_req_id = external_req_id
+        # Output tokens returned when the frontend stopped the request at a
+        # stop string; tokens generated after them were never returned.
+        self.stopped_output_len: int | None = None
         self.client_index = client_index
         self.priority = priority
         self.sampling_params = sampling_params
@@ -287,6 +293,7 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
+            external_req_id=request.external_req_id,
         )
 
     def append_output_token_ids(

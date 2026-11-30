@@ -373,7 +373,10 @@ class LLMEngine:
 
         # 3) Abort any reqs that finished due to stop strings.
         with record_function_or_nullcontext("llm_engine step: abort_requests"):
-            self.engine_core.abort_requests(processed_outputs.reqs_to_abort)
+            self.engine_core.abort_requests(
+                processed_outputs.reqs_to_abort,
+                processed_outputs.stopped_output_lengths,
+            )
 
         # 4) Record stats
         with record_function_or_nullcontext("llm_engine step: record_stats"):

@@ -17,8 +17,13 @@ logger = init_logger(__name__)
 
 
 def set_eagle3_aux_hidden_state_layers(
-    model: nn.Module, spec_config: SpeculativeConfig, use_pp: bool = False
-) -> None:
+    model: nn.Module,
+    spec_config: SpeculativeConfig,
+    use_pp: bool = False,
+    *,
+    additional_layers: tuple[int, ...] = (),
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Set the captured layers and, if shared, return drafter and extra indices."""
     if not supports_eagle3(model):
         raise RuntimeError("Model does not support EAGLE3 interface")
     if isinstance(model, type):
@@ -31,12 +36,22 @@ def set_eagle3_aux_hidden_state_layers(
     else:
         aux_layers = eagle3_model.get_eagle3_default_aux_hidden_state_layers()
         logger.info("Using Eagle3 auxiliary layers from model: %s", aux_layers)
+    indices = None
+    if additional_layers:
+        # Decoder aux outputs follow forward order, regardless of config order.
+        drafter_layers = sorted(set(aux_layers))
+        aux_layers = tuple(sorted(set(aux_layers).union(additional_layers)))
+        indices = (
+            tuple(aux_layers.index(layer) for layer in drafter_layers),
+            tuple(aux_layers.index(layer) for layer in additional_layers),
+        )
     eagle3_model.set_aux_hidden_state_layers(aux_layers)
     reserve_aux_intermediate_tensor_slots(model)
 
     if use_pp:
         assert spec_config.method is not None
         verify_supports_aux_hidden_states_over_pp(model, spec_config.method)
+    return indices
 
 
 def verify_supports_aux_hidden_states_over_pp(model: nn.Module, method: str) -> None:

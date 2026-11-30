@@ -151,6 +151,9 @@ steps:
   source_file_dependencies:
     - vllm/v1/
     - tests/v1/e2e/general/
+    - vllm/config/activation_monitor.py
+    - vllm/model_executor/layers/activation_monitor.py
+    - vllm/activation_monitors/
   commands:
     - >-
       pytest -v -s
