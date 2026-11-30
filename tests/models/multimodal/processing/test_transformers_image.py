@@ -302,3 +302,34 @@ def test_nested_image_fields_split_per_image():
         assert isinstance(pixel_values, torch.Tensor)
         assert isinstance(num_image_patches, torch.Tensor)
         assert pixel_values.shape[1] == int(num_image_patches)
+
+
+@pytest.mark.parametrize(
+    ("mm_processor_kwargs", "expected_image_tokens"),
+    [
+        ({"do_image_splitting": False}, 64),
+        ({"size": {"longest_edge": 1024}}, 64 * (2**2 + 1)),
+    ],
+)
+@pytest.mark.parametrize("kwargs_on_init", [True, False])
+def test_mm_processor_kwargs_change_image_expansion(
+    mm_processor_kwargs, expected_image_tokens, kwargs_on_init
+):
+    """Processor kwargs reach the HF processor whether they are set on the engine or
+    the request. Unchanged, this image would expand to 17 tiles of 64 tokens."""
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(
+            model="HuggingFaceTB/SmolVLM-256M-Instruct",
+            model_impl="transformers",
+            mm_processor_kwargs=mm_processor_kwargs if kwargs_on_init else None,
+        )
+    )
+    image = ImageAsset("cherry_blossom").pil_image.resize((1024, 1024))
+    result = mm_processor(
+        prompt="<image>What is this?",
+        mm_items=mm_processor.info.parse_mm_data({"image": image}),
+        hf_processor_mm_kwargs={} if kwargs_on_init else mm_processor_kwargs,
+    )
+
+    image_token_id = mm_processor.info.get_hf_processor().image_token_id
+    assert result["prompt_token_ids"].count(image_token_id) == expected_image_tokens
