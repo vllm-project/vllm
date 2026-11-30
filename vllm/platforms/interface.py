@@ -22,7 +22,11 @@ if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.config.offload import OffloadConfig
     from vllm.inputs import EngineInput
+    from vllm.model_executor.layers.fused_moe.expert_slot_tiers import (
+        ExpertSlotTiers,
+    )
     from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
@@ -1331,6 +1335,26 @@ class Platform:
         return cls._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM, PlatformEnum.XPU)
 
     @classmethod
+    def supports_expert_slot_tiers(cls) -> bool:
+        """Whether `--cpu-offload-per-expert` keeps routed expert slots in
+        tiers on this platform (`get_expert_slot_tiers`)."""
+        return False
+
+    @classmethod
+    def get_expert_slot_tiers(
+        cls,
+        layer_name: str,
+        moe_config: Any,
+        expert_map_manager: Any,
+        quant_method: Any,
+        moe_quant_params: dict[str, Any],
+        offload_config: "OffloadConfig",
+    ) -> "ExpertSlotTiers | None":
+        """The tiers of one MoE layer's expert slots, or None to keep them in
+        device memory. Called only when `supports_expert_slot_tiers()`."""
+        return None
+
+    @classmethod
     def check_and_update_eplb_config(cls, parallel_config: "ParallelConfig") -> None:
         """Choose and validate the platform's EPLB policy and communicator.
 
@@ -1354,8 +1378,11 @@ class Platform:
             from vllm.distributed.nixl_utils import is_nixl_available
 
             if cls._enum == PlatformEnum.XPU:
-                # On XPU, use the device-native XCCL P2P backend.
-                eplb_config.communicator = "torch_xccl"
+                # Async EPLB moves weights on a second stream, where XCCL device
+                # P2P can deadlock against the forward's collectives, as NCCL's.
+                eplb_config.communicator = (
+                    "torch_gloo" if eplb_config.use_async else "torch_xccl"
+                )
             elif is_nixl_available():
                 eplb_config.communicator = "nixl"
             elif parallel_config.enable_elastic_ep:
@@ -1369,12 +1396,13 @@ class Platform:
         if eplb_config.use_async and eplb_config.communicator in (
             "torch_nccl",
             "pynccl",
+            "torch_xccl",
         ):
             raise ValueError(
                 f"{eplb_config.communicator} communicator is incompatible with "
-                "async EPLB due to NCCL multi-stream conflicts. Use "
-                "'torch_gloo' or 'nixl' instead, or leave communicator "
-                "unset for automatic selection."
+                "async EPLB due to multi-stream conflicts between device "
+                "communicators. Use 'torch_gloo' or 'nixl' instead, or leave "
+                "communicator unset for automatic selection."
             )
 
     @classmethod
