@@ -12,8 +12,18 @@ padded ``[round_up(M, 128), round_up(d / 16, 4)]`` tile is written, so the
 scale buffer may come from ``torch.empty``.
 """
 
+import ctypes
+import functools
+import hashlib
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
 import torch
 
+import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
@@ -22,10 +32,116 @@ from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 
+logger = init_logger(__name__)
+
 FP8_DTYPE = current_platform.fp8_dtype()
 
-# Scale groups (16 values each) per program: 1024 activation values.
+# Scale groups (16 values each) per program: 1024 activation values (Triton fallback).
 _GROUPS_PER_PROGRAM = 64
+
+
+def _find_nvcc() -> str | None:
+    nvcc = shutil.which("nvcc")
+    if nvcc is not None:
+        return nvcc
+    cuda_home = os.environ.get("CUDA_HOME") or "/usr/local/cuda"
+    candidate = Path(cuda_home) / "bin" / "nvcc"
+    return str(candidate) if candidate.is_file() else None
+
+
+def _resolve_cuda_so(major: int, minor: int) -> Path | None:
+    """Return a prebuilt or cached SM100+ shared library for the CUDA kernel."""
+    prebuilt = Path(__file__).with_name("_gelu_tanh_nvfp4_cuda.so")
+    if prebuilt.is_file():
+        return prebuilt
+
+    cu_path = Path(__file__).with_name("gelu_tanh_nvfp4_quant.cu")
+    if not cu_path.is_file():
+        return None
+
+    digest = hashlib.sha256(cu_path.read_bytes()).hexdigest()[:16]
+    arch = f"sm_{major}{minor}a"
+    compute = f"compute_{major}{minor}a"
+    cache_dir = Path(envs.VLLM_CACHE_ROOT) / "mallow_kernels"
+    cached_so = cache_dir / f"gelu_tanh_nvfp4_{arch}_{digest}.so"
+    if cached_so.is_file():
+        return cached_so
+
+    nvcc = _find_nvcc()
+    if nvcc is None:
+        logger.warning(
+            "nvcc not found; falling back to Triton for gelu_tanh_and_mul_nvfp4_quant."
+        )
+        return None
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_so = cache_dir / f".{cached_so.name}.{os.getpid()}.tmp.so"
+    cmd = [
+        nvcc,
+        "-O3",
+        "-gencode",
+        f"arch={compute},code={arch}",
+        "--shared",
+        "-Xcompiler",
+        "-fPIC",
+        str(cu_path),
+        "-o",
+        str(tmp_so),
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        os.replace(tmp_so, cached_so)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        tmp_so.unlink(missing_ok=True)
+        detail = getattr(exc, "stderr", "") or str(exc)
+        logger.warning(
+            "Failed to compile %s for %s (%s); falling back to Triton.",
+            cu_path.name,
+            arch,
+            detail.strip(),
+        )
+        return None
+    return cached_so
+
+
+@functools.lru_cache(maxsize=1)
+def _load_cuda_launcher():
+    """Load the SM100+ CUDA launcher, compiling and caching it on first use."""
+    cap = current_platform.get_device_capability()
+    if cap is None or cap.major < 10:
+        return None
+    so_path = _resolve_cuda_so(cap.major, cap.minor)
+    if so_path is None:
+        return None
+    try:
+        lib = ctypes.CDLL(str(so_path))
+        fn = lib.launch_gelu_tanh_mul_nvfp4_quant
+    except (OSError, AttributeError) as exc:
+        logger.warning(
+            "Failed to load %s (%s); falling back to Triton.",
+            so_path,
+            exc,
+        )
+        return None
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    fn.restype = None
+    logger.info(
+        "Loaded SM%d%d CUDA GeGLU+NVFP4 kernel from %s",
+        cap.major,
+        cap.minor,
+        so_path,
+    )
+    return fn
 
 
 @triton.jit
@@ -143,6 +259,27 @@ def _gelu_tanh_and_mul_nvfp4_quant(
     )
     if num_rows == 0:
         return
+    if (
+        current_platform.has_device_capability(100)
+        and (input.data_ptr() & 15) == 0
+        and (result.data_ptr() & 7) == 0
+        and (result_block_scale.data_ptr() & 15) == 0
+    ):
+        cuda_fn = _load_cuda_launcher()
+        if cuda_fn is not None:
+            stream_ptr = torch.cuda.current_stream(input.device).cuda_stream
+            cuda_fn(
+                input.data_ptr(),
+                result.data_ptr(),
+                result_block_scale.data_ptr(),
+                input_global_scale.data_ptr(),
+                num_rows,
+                d,
+                num_k_tiles,
+                1,  # approx_tanh: SM100+ tanh.approx.f32
+                stream_ptr,
+            )
+            return
     grid = (padded_rows, triton.cdiv(num_k_tiles * 4, _GROUPS_PER_PROGRAM))
     _gelu_tanh_and_mul_nvfp4_quant_kernel[grid](
         input,
