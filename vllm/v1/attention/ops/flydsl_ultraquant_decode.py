@@ -73,7 +73,7 @@ def is_ultraquant_flydsl_available() -> bool:
     return _FLYDSL_AVAILABLE
 
 
-# GQA groups compiled for decode and packed verify. Packed verify is tested for
+# GQA groups compiled for decode and verify decode. Verify decode is tested for
 # these groups only. 8 is the per-rank group at TP=4 with 32 Q heads and 2 KV
 # heads (each rank 8 Q / 1 KV).
 _ULTRAQUANT_FLYDSL_GQA = (6, 8, 16)
