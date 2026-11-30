@@ -153,12 +153,13 @@ class AttentionConfig:
     the DCP group equal to the TP group), each rank attends a gathered copy of
     its tokens' context instead of the DCP-local cache. A mixed step's decode
     tokens stay sharded by head (on the DCP path under DCP). On ROCm, models
-    that opt in (HY4, DeepSeek-V3.2 and GLM-5, Kimi-K3 DSA, Mistral Large 4)
-    shard on `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
-    `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both gfx950 only), and only
-    with fewer than 16 local heads (e.g. HY4 at TP8). DeepSeek-V4.1 and
-    GLM-5.3-Flash on ROCm shard only their indexer prefill this way and
-    all-gather the top-k back, with their attention sharded by head."""
+    that opt in (HY4, DeepSeek-V3.2 and GLM-5, GLM-5.3-Flash, Kimi-K3 DSA,
+    Mistral Large 4) shard on `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV
+    cache or `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both gfx950 only), and
+    only with fewer than 16 local heads (e.g. HY4 at TP8). DeepSeek-V4.1, and
+    GLM-5.3-Flash where its attention does not shard, shard only their indexer
+    prefill this way on ROCm and all-gather the top-k back, with their
+    attention sharded by head."""
 
     sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most

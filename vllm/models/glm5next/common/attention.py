@@ -605,8 +605,6 @@ class Glm5NextMLAAttention(nn.Module):
                 topk_indices_buffer,
                 f"{prefix}.indexer",
             )
-            if current_platform.is_rocm():
-                self.indexer.indexer_op.enable_shardq(scores_split=shardq_eligible)
 
         else:
             self.indexer_rope_emb = None
@@ -649,6 +647,12 @@ class Glm5NextMLAAttention(nn.Module):
             fuse_qkv_rmsnorm=True,
             shardq_eligible=shardq_eligible,
         )
+        if (
+            current_platform.is_rocm()
+            and self.indexer is not None
+            and not self.mla_attn.mla_attn.use_shardq
+        ):
+            self.indexer.indexer_op.enable_shardq(scores_split=shardq_eligible)
 
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor

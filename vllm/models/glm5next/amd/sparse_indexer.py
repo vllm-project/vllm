@@ -43,6 +43,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _decode_logits_workspace,
+    _gathers_shardq_topk,
     _max_decode_logits_rows,
     exchange_shardq_topk,
     indexer_shardq_enabled,
@@ -353,13 +354,21 @@ def sparse_attn_indexer_kpool(
         # Under ShardQ the chunks index the shardq_gather_indices tokens; the
         # Indexer may have projected q and weights for those rows only.
         prefill_q, prefill_weights = q_quant, weights
+        prefill_positions = positions
         indices = prefill_metadata.shardq_gather_indices
-        if indices is not None and q_quant.shape[0] != indices.shape[0]:
-            prefill_q, prefill_weights = q_quant[indices], weights[indices]
+        if indices is not None:
+            if q_quant.shape[0] != indices.shape[0]:
+                prefill_q, prefill_weights = q_quant[indices], weights[indices]
+            if positions is not None:
+                prefill_positions = positions[indices]
         select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
         # Exchange pool ids, not tokens: a quarter of the top-k rows.
         pool_buf = None
-        if prefill_metadata.shardq_split is not None and not short_prefill:
+        if (
+            prefill_metadata.shardq_split is not None
+            and not short_prefill
+            and _gathers_shardq_topk(k_cache_prefix)
+        ):
             assert positions is not None
             pool_buf = torch.empty(
                 (num_tokens, select_k),
@@ -472,12 +481,12 @@ def sparse_attn_indexer_kpool(
                 )
 
             if index_kpool > 1 and pool_buf is None:
-                if positions is not None:
+                if prefill_positions is not None:
                     # Fused expand-pools + append-tail into one Triton kernel
                     # (replaces ~25 elementwise ops); seq_len = pos + 1.
                     kpool_ops.expand_pools_and_append_tail(
                         pool_topk,
-                        positions[chunk.token_start : chunk.token_end],
+                        prefill_positions[chunk.token_start : chunk.token_end],
                         index_kpool,
                         seq_len_offset=1,
                         out=topk_indices_buffer[chunk.token_start : chunk.token_end],

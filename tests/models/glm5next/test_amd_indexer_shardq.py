@@ -175,8 +175,11 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         seq_lens = [c + q for c, q in zip(context_lens, query_lens)]
         num_tokens = sum(query_lens)
         width = get_sparse_topk_buffer_width(text_cfg)
-        # A layer that opted in, one that did not (MTP), and a reference.
-        prefixes = [f"model.layers.{i}.self_attn.indexer.k_cache" for i in (3, 45, 7)]
+        # A layer that opted in, one that did not (MTP), a reference, and one
+        # whose attention runs ShardQ.
+        prefixes = [
+            f"model.layers.{i}.self_attn.indexer.k_cache" for i in (3, 45, 7, 11)
+        ]
         ops = []
         for prefix in prefixes:
             k_cache = Glm5NextIndexerCache(
@@ -203,6 +206,7 @@ def _shared_split_round_trip(rank, world, port, num_spec):
             )
         assert ops[0].enable_shardq()
         assert ops[1].enable_shardq(scores_split=False)
+        ops[3].k_cache.use_shardq = True
 
         # The same random keys on every rank, written per pool state.
         per_block = block_size // KPOOL
@@ -264,7 +268,8 @@ def _shared_split_round_trip(rank, world, port, num_spec):
             ).build(0, common)
 
         common = make_common(reqs, block_table, torch.cat(token_slots).to(device))
-        shared, replicated = build(prefixes[:2], common), build(prefixes[2:], common)
+        shared, replicated = build(prefixes[:2], common), build(prefixes[2:3], common)
+        attn_shardq = build(prefixes[3:], common)
         split = shared.prefill.shardq_split
         assert split is not None and replicated.prefill.shardq_split is None
         assert (split.num_decode_tokens > shared.num_decode_tokens) == bool(num_spec)
@@ -287,15 +292,25 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         positions = torch.cat(
             [torch.arange(c, s) for c, s in zip(context_lens, seq_lens)]
         ).to(device)
-        metadata = dict(zip(prefixes, (shared, shared, replicated)))
+        metadata = dict(zip(prefixes, (shared, shared, replicated, attn_shardq)))
         rows = shared.prefill.shardq_gather_indices
+        assert torch.equal(attn_shardq.prefill.shardq_gather_indices, rows)
         with set_forward_context(metadata, cfg):
             outs = [
                 op(
                     hidden, q, k, weights, index_kpool=KPOOL, positions=positions
                 ).clone()
-                for op in ops
+                for op in ops[:3]
             ]
+            # ShardQ attention reads this rank's rows compactly, ungathered.
+            attn_rows = ops[3](
+                hidden,
+                q[rows],
+                k,
+                weights[rows],
+                index_kpool=KPOOL,
+                positions=positions,
+            )[: rows.numel()].clone()
             # The Indexer projects only this rank's rows in a ShardQ step.
             compact = ops[0](
                 hidden,
@@ -308,11 +323,16 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         expected = outs[2].sort(dim=-1).values
         assert (expected[:, -1] >= 0).all()
         differing = [
-            int((out.sort(dim=-1).values != expected).any(dim=-1).sum())
-            for out in (outs[0], outs[1], compact)
+            int((out.sort(dim=-1).values != ref).any(dim=-1).sum())
+            for out, ref in (
+                (outs[0], expected),
+                (outs[1], expected),
+                (compact, expected),
+                (attn_rows, expected[rows]),
+            )
         ]
-        assert differing == [0, 0, 0], (
-            f"rows differing (opted in, not, compact q): {differing}"
+        assert differing == [0, 0, 0, 0], (
+            f"rows differing (opted in, not, compact q, ShardQ attention): {differing}"
         )
         destroy_model_parallel()
         destroy_distributed_environment()
@@ -322,7 +342,8 @@ def _shared_split_round_trip(rank, world, port, num_spec):
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm kpool indexer")
 @pytest.mark.parametrize("num_spec", [0, 1])
 def test_layer_reading_a_shared_split_restores_token_order(monkeypatch, num_spec):
-    """A layer that did not opt in, like MTP on draft prefill, still gathers."""
+    """A layer that did not opt in, like MTP on draft prefill, still gathers,
+    and a layer whose attention runs ShardQ gets its rows compactly."""
     world = 2
     if torch.accelerator.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
