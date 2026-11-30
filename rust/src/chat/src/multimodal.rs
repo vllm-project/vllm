@@ -1623,7 +1623,7 @@ mod tests {
         fn new_chat_output_processor(
             &self,
             _request: &mut ChatRequest,
-            _options: NewChatOutputProcessorOptions<'_>,
+            _options: NewChatOutputProcessorOptions,
         ) -> Result<DynChatOutputProcessor> {
             Err(Error::ChatTemplate(
                 "test backend has no output processor".to_string(),
