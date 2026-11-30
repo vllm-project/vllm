@@ -415,7 +415,9 @@ def test_rocm_shardq_matches_head_sharded_prefill(
             result = runner.llm.generate(prompts, sampling, use_tqdm=False)
             if not enforce_eager:
                 runner.llm.llm_engine.do_log_stats()
-                for mode in ("FULL", "PIECEWISE"):
+                # Unlike CUDA, ROCm does not default DeepSeek-V3.2 to breakable
+                # graphs and the model has no torch.compile, so prefill is eager.
+                for mode in ("FULL", "NONE"):
                     assert re.search(rf"\|\s+{mode}\s+\|", caplog_vllm.text)
             outputs.append(
                 [
