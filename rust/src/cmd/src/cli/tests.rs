@@ -22,6 +22,8 @@ use super::{
     parse_int_flag, parse_runtime_args_json,
 };
 
+use super::MmProcessorCacheType;
+
 impl FrontendConfig {
     /// Validate both halves, as the server does before starting.
     fn validate(&self) -> anyhow::Result<()> {
@@ -299,6 +301,9 @@ fn serve_args_forward_python_flags_with_separator() {
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
+                        mm_processor_cache_type: None,
+                        mm_processor_cache_gb: 4.0,
+                        mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
                         lora_modules: [],
                         default_mm_loras: {},
@@ -564,7 +569,7 @@ fn serve_args_merge_dotted_forms_of_frontend_flags() {
     );
     // Shared flags still reach the engine; dotted forms of engine-only flags
     // are left for Python to expand.
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
     let forwarded = |flag: &str| {
         let index = engine.python_args.iter().position(|arg| arg == flag).unwrap();
         serde_json::from_str::<serde_json::Value>(&engine.python_args[index + 1]).unwrap()
@@ -616,7 +621,7 @@ fn serve_args_forward_shutdown_timeout_to_managed_engine() {
     };
     assert_eq!(args.runtime.shutdown_timeout, 60);
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -653,7 +658,9 @@ fn skip_tokenizer_init_reaches_backends_and_managed_engine() {
             "qwen3",
         ]
     "#]]
-    .assert_debug_eq(&args.to_managed_engine_config(5555, &topology(&args), None).python_args);
+    .assert_debug_eq(
+        &args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
+    );
 
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -691,7 +698,7 @@ fn serve_args_forward_log_level_to_managed_engine() {
     };
 
     // Python's level choices are upper case only.
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--logging-config",
@@ -814,7 +821,7 @@ fn serve_forwards_logging_config_to_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--logging-config",
@@ -844,7 +851,7 @@ fn serve_logging_config_formatter() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--logging-config",
@@ -926,7 +933,7 @@ fn serve_args_forward_disable_log_stats_to_managed_engine() {
     };
     assert!(args.runtime.disable_log_stats);
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -953,7 +960,7 @@ fn serve_args_forward_profiler_config_to_managed_engine() {
     };
     assert_eq!(args.runtime.profiler().as_deref(), Some("torch"));
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     let profiler_flag_index = config
         .python_args
         .iter()
@@ -982,7 +989,7 @@ fn serve_args_select_structured_outputs_backend_and_forward_config() {
         let frontend = args.to_frontend_config("tcp://127.0.0.1:0".into(), &topology(&args));
         (
             frontend.server.structured_outputs_backend,
-            args.to_managed_engine_config(5555, &topology(&args), None).python_args,
+            args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
         )
     };
 
@@ -1488,7 +1495,7 @@ fn serve_args_forward_max_logprobs_to_frontend_and_managed_engine() {
         args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
     assert_eq!(frontend_config.server.max_logprobs, Some(-1));
 
-    let engine_config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine_config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--max-logprobs",
@@ -1509,7 +1516,7 @@ fn serve_args_resolve_auto_reasoning_parser_for_managed_engine() {
     };
     assert_eq!(args.runtime.reasoning_parser, ParserSelection::Auto);
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -1531,7 +1538,9 @@ fn serve_args_resolve_unified_reasoning_parser_for_managed_engine() {
             "kimi_k3",
         ]
     "#]]
-    .assert_debug_eq(&args.to_managed_engine_config(5555, &topology(&args), None).python_args);
+    .assert_debug_eq(
+        &args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
+    );
 }
 
 #[test]
@@ -1549,7 +1558,7 @@ fn serve_args_forward_explicit_reasoning_parser_to_managed_engine() {
         panic!("expected serve args");
     };
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -1574,7 +1583,7 @@ fn serve_args_do_not_forward_disabled_reasoning_parser_to_managed_engine() {
         panic!("expected serve args");
     };
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     assert!(config.python_args.is_empty());
 }
 
@@ -1594,7 +1603,7 @@ fn serve_args_forward_reasoning_parser_even_with_passthrough_reasoning_parser() 
         panic!("expected serve args");
     };
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -1660,7 +1669,7 @@ fn default_mm_loras_reach_config_and_managed_engine() {
         config.engine_core.default_mm_loras.get(&MmModality::Audio).map(String::as_str),
         Some("org/speech-lora")
     );
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
     let forwarded = engine.python_args.iter().position(|arg| arg == "--default-mm-loras");
     assert_eq!(
         forwarded.map(|index| engine.python_args[index + 1].as_str()),
@@ -2493,6 +2502,9 @@ fn frontend_args_accept_json() {
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
+                        mm_processor_cache_type: None,
+                        mm_processor_cache_gb: 4.0,
+                        mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
                         lora_modules: [],
                         default_mm_loras: {},
@@ -2668,7 +2680,9 @@ fn serve_args_resolve_model_sources_and_forward_them_to_managed_engine() {
             "org/config",
         ]
     "#]]
-    .assert_debug_eq(&args.to_managed_engine_config(1234, &topology(&args), None).python_args);
+    .assert_debug_eq(
+        &args.to_managed_engine_config(1234, &topology(&args), None, None).python_args,
+    );
 }
 
 #[test]
@@ -2725,7 +2739,8 @@ fn hf_token_reaches_model_files_and_managed_engine() {
             panic!("expected serve args")
         };
         let config = args.to_frontend_config("tcp://127.0.0.1:1234".to_string(), &topology(&args));
-        let python_args = args.to_managed_engine_config(1234, &topology(&args), None).python_args;
+        let python_args =
+            args.to_managed_engine_config(1234, &topology(&args), None, None).python_args;
         (config, python_args)
     };
 
@@ -2803,7 +2818,7 @@ fn hf_overrides_preserve_merge_patch_in_cli_and_python_bootstrap() {
         serde_json::to_value(&args.runtime.hf_overrides).unwrap(),
         expected
     );
-    let engine = args.to_managed_engine_config(1234, &topology(&args), None);
+    let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
     let index = engine.python_args.iter().position(|arg| arg == "--hf-overrides").unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&engine.python_args[index + 1]).unwrap(),
@@ -2870,7 +2885,7 @@ fn override_generation_config_reaches_frontend_and_engine() {
         panic!("expected serve args")
     };
     // The managed Python engine reads it too, so it is forwarded unchanged.
-    let engine = args.to_managed_engine_config(1234, &topology(&args), None);
+    let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
     let index = engine
         .python_args
         .iter()
@@ -2964,7 +2979,7 @@ fn serve_args_forward_auto_max_model_len_to_managed_engine() {
     };
     assert_eq!(args.managed_engine.max_model_len.as_deref(), Some("auto"));
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--max-model-len",
@@ -3450,6 +3465,256 @@ fn serve_args_accept_headless_mode() {
     assert!(args.headless);
 }
 
+fn parse_serve_flags(flags: &[&str]) -> Result<super::ServeArgs, clap::Error> {
+    let cli = Cli::try_parse_from(
+        ["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].into_iter().chain(flags.iter().copied()),
+    )?;
+    let Command::Serve(args) = cli.command else {
+        unreachable!()
+    };
+    Ok(args)
+}
+
+fn managed_mm_cache(
+    args: &super::ServeArgs,
+) -> (Option<vllm_mm_cache::MmCacheConfig>, Vec<String>) {
+    args.check_mm_shm_cache_support().unwrap();
+    let topology = topology(args);
+    let shm = args.runtime.mm_shm_cache_config(&topology);
+    let engine = args.to_managed_engine_config(5555, &topology, None, shm.as_ref());
+    (shm, engine.python_args)
+}
+
+/// Whether the engine is given any multi-modal cache argument, beyond the
+/// launcher's own `--mm-processor-cache-gb 0`.
+fn has_mm_cache_args(python_args: &[String]) -> bool {
+    (python_args.iter())
+        .any(|arg| arg.starts_with("--mm-processor-cache") || arg.starts_with("--mm-shm-cache"))
+}
+
+#[test]
+fn serve_args_accept_mm_processor_cache_shm() {
+    let args = parse_serve_flags(&[
+        "--mm-processor-cache-type",
+        "shm",
+        "--mm-processor-cache-gb",
+        "8",
+        "--mm-shm-cache-max-object-size-mb",
+        "64",
+    ])
+    .unwrap();
+
+    assert_eq!(
+        args.runtime.mm_processor_cache_type,
+        Some(MmProcessorCacheType::Shm)
+    );
+    assert_eq!(args.runtime.mm_processor_cache_gb, 8.0);
+    assert_eq!(args.runtime.mm_shm_cache_max_object_size_mb, 64);
+    let (shm_config, python_args) = managed_mm_cache(&args);
+    let shm_config = shm_config.unwrap();
+    assert_eq!(shm_config.data_buffer_size, 8 << 30);
+    assert_eq!(shm_config.max_object_size, 64 << 20);
+
+    assert_eq!(
+        python_args,
+        [
+            "--mm-processor-cache-type",
+            "shm",
+            "--mm-processor-cache-gb",
+            "8",
+            "--mm-shm-cache-max-object-size-mb",
+            "64",
+            "--mm-shm-cache-buffer-name",
+            shm_config.shm_name.as_str(),
+            "--reasoning-parser",
+            "qwen3",
+        ]
+    );
+}
+
+#[test]
+fn serve_args_mm_processor_cache_numeric_defaults_match_python() {
+    let args = parse_serve_flags(&[]).unwrap();
+
+    assert_eq!(args.runtime.mm_processor_cache_type, None);
+    assert_eq!(args.runtime.mm_processor_cache_gb, 4.0);
+    assert_eq!(args.runtime.mm_shm_cache_max_object_size_mb, 128);
+    assert!(managed_mm_cache(&args).0.is_none());
+}
+
+#[test]
+fn serve_args_mm_processor_cache_gb_zero_disables_cache() {
+    let args = parse_serve_flags(&[
+        "--mm-processor-cache-type",
+        "shm",
+        "--mm-processor-cache-gb",
+        "0",
+        "--data-parallel-size",
+        "2",
+    ])
+    .unwrap();
+
+    let (shm_config, python_args) = managed_mm_cache(&args);
+    assert!(shm_config.is_none());
+    assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
+}
+
+#[test]
+fn serve_args_reject_negative_mm_processor_cache_gb() {
+    let error = parse_serve_flags(&["--mm-processor-cache-gb", "-1"]).unwrap_err();
+
+    assert!(error.to_string().contains("unexpected argument '-1'"));
+}
+
+#[test]
+fn serve_args_reject_mm_shm_options_without_shm_cache() {
+    for (flag, value) in [
+        ("--mm-processor-cache-gb", "8"),
+        ("--mm-shm-cache-max-object-size-mb", "64"),
+    ] {
+        let args = parse_serve_flags(&[flag, value]).unwrap();
+        let error = args.check_mm_shm_cache_support().unwrap_err();
+        assert!(error.contains(flag), "{flag}: {error}");
+        assert!(error.contains("--mm-processor-cache-type shm"), "{error}");
+    }
+}
+
+#[test]
+fn serve_args_reject_mm_processor_cache_type_lru() {
+    let error = parse_serve_flags(&["--mm-processor-cache-type", "lru"]).unwrap_err();
+
+    expect![[r#"
+        error: invalid value 'lru' for '--mm-processor-cache-type <TYPE>': unsupported multi-modal processor cache type `lru`: only `shm` is implemented in the Rust frontend
+
+        For more information, try '--help'.
+    "#]]
+    .assert_eq(&error.to_string());
+}
+
+#[test]
+fn serve_args_mm_shm_cache_falls_back_when_frontend_serves_multiple_ranks() {
+    let base = [
+        "--mm-processor-cache-type",
+        "shm",
+        "--data-parallel-size",
+        "4",
+        "--data-parallel-rpc-port",
+        "5555",
+    ];
+    for extra in [
+        &[][..],
+        &["--data-parallel-size-local", "1"],
+        &[
+            "--data-parallel-hybrid-lb",
+            "--data-parallel-size-local",
+            "2",
+        ],
+    ] {
+        let args = parse_serve_flags(&[base.as_slice(), extra].concat()).unwrap();
+        let (shm_config, python_args) = managed_mm_cache(&args);
+        assert!(shm_config.is_none());
+        assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
+    }
+}
+
+#[test]
+fn serve_args_mm_shm_cache_accepts_external_data_parallel_lb() {
+    let args = parse_serve_flags(&[
+        "--mm-processor-cache-type",
+        "shm",
+        "--data-parallel-size",
+        "2",
+        "--data-parallel-external-lb",
+        "--data-parallel-rank",
+        "1",
+        "--data-parallel-rpc-port",
+        "5555",
+    ])
+    .unwrap();
+
+    let (shm, python_args) = managed_mm_cache(&args);
+    let shm_name = shm.unwrap().shm_name;
+    assert!(
+        python_args
+            .windows(2)
+            .any(|pair| pair == ["--mm-shm-cache-buffer-name", shm_name.as_str()]),
+        "{python_args:?}"
+    );
+}
+
+#[test]
+fn serve_args_mm_shm_cache_rejects_headless() {
+    let args = parse_serve_flags(&["--mm-processor-cache-type", "shm", "--headless"]).unwrap();
+
+    let error = args.check_mm_shm_cache_support().unwrap_err();
+    assert!(error.contains("--headless"), "{error}");
+}
+
+#[test]
+fn serve_args_mm_shm_cache_rejects_remote_only_engines() {
+    let args = parse_serve_flags(&[
+        "--mm-processor-cache-type",
+        "shm",
+        "--data-parallel-size-local",
+        "0",
+    ])
+    .unwrap();
+
+    let error = args.check_mm_shm_cache_support().unwrap_err();
+    assert!(error.contains("--data-parallel-size-local 0"), "{error}");
+}
+
+#[test]
+fn frontend_args_json_rejects_mm_processor_cache_type() {
+    let error = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "4",
+        "--output-listener-fd",
+        "5",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","mm_processor_cache_type":"shm"}"#,
+    ])
+    .unwrap_err();
+
+    expect![[r#"
+        error: `mm_processor_cache_type` is only supported by managed `vllm-rs serve` mode; the Python-supervised frontend cannot create the shm object-storage buffer
+    "#]]
+    .assert_eq(&error.to_string());
+}
+
+#[test]
+fn frontend_args_json_validates_mm_processor_cache_options() {
+    for (cache_args, expected) in [
+        (r#""mm_processor_cache_gb":-1"#, "must be non-negative"),
+        (r#""mm_processor_cache_gb":8"#, "--mm-processor-cache-gb"),
+        (
+            r#""mm_shm_cache_max_object_size_mb":64"#,
+            "--mm-shm-cache-max-object-size-mb",
+        ),
+    ] {
+        let args_json = format!(r#"{{"model_tag":"Qwen/Qwen3-0.6B",{cache_args}}}"#);
+        let error = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--listen-fd",
+            "3",
+            "--input-listener-fd",
+            "4",
+            "--output-listener-fd",
+            "5",
+            "--args-json",
+            &args_json,
+        ])
+        .unwrap_err();
+
+        assert!(error.to_string().contains(expected), "{args_json}: {error}");
+    }
+}
+
 #[test]
 fn serve_args_keep_python_passthrough_flags_after_separator() {
     let cli = Cli::try_parse_from([
@@ -3661,6 +3926,9 @@ fn serve_args_accept_handshake_aliases() {
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
+                        mm_processor_cache_type: None,
+                        mm_processor_cache_gb: 4.0,
+                        mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
                         lora_modules: [],
                         default_mm_loras: {},
@@ -3848,8 +4116,12 @@ fn serve_hybrid_lb_frontend_connects_only_its_ranks() {
     assert_eq!(config.engine_core.effective_coordinator_mode(true), None);
 
     // The engines dial the rank-0 handshake and this frontend's local one.
-    let engine =
-        args.to_managed_engine_config(13345, &topology, Some("ipc:///tmp/vllm-rs-h".to_string()));
+    let engine = args.to_managed_engine_config(
+        13345,
+        &topology,
+        Some("ipc:///tmp/vllm-rs-h".to_string()),
+        None,
+    );
     let command = engine.to_command();
     expect![[r#"
         [
@@ -4632,7 +4904,7 @@ fn serve_revision_reaches_frontend_and_managed_engine() {
             .as_deref(),
         Some("release")
     );
-    let engine = args.to_managed_engine_config(1234, &topology(&args), None);
+    let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
     assert!(engine.python_args.windows(2).any(|args| args == ["--revision", "release"]));
 }
 
@@ -4655,7 +4927,7 @@ fn tokens_only_implies_scale_out_and_skip_tokenizer_init() {
     let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
     assert!(config.server.api_server_options.enable_scale_out);
     assert!(config.server.skip_tokenizer_init);
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
     assert!(engine.python_args.iter().any(|arg| arg == "--skip-tokenizer-init"));
     assert!(!engine.python_args.iter().any(|arg| arg == "--tokens-only"));
 
@@ -4697,7 +4969,7 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args")
     };
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
     let forwarded = engine
         .python_args
         .windows(2)
