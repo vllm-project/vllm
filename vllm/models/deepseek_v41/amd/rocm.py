@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import functools
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
@@ -19,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
     RocmSparseAttnIndexer,
@@ -705,11 +707,21 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     backend_cls = DeepseekV41ROCMAiterMLASparseBackend
     swa_backend_cls = DeepseekV41ROCMAiterSparseSWABackend
 
-    def _wo_a_keeps_checkpoint_quant(self) -> bool:
+    def _wo_a_quant_config(
+        self, quant_config: QuantizationConfig | None
+    ) -> QuantizationConfig | None:
         # CDNA3's einsum path dequantizes the MXFP8 wo_a itself.
         from vllm.platforms.rocm import get_cdna_version
 
-        return get_cdna_version() == 3
+        if (
+            quant_config is None
+            or quant_config.online_quantization_config is None
+            or get_cdna_version() != 3
+        ):
+            return quant_config
+        narrowed = copy.copy(quant_config)
+        narrowed.online_quantization_config = None
+        return narrowed
 
     def _indexer_cls(
         self, k_cache: DeepseekV4IndexerCache | None

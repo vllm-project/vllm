@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepseekV4 MLA Attention Layer"""
 
-import copy
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -375,26 +374,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         backend. A platform subclass returns one with its own builder."""
         return DeepseekV4IndexerCache
 
-    def _wo_a_keeps_checkpoint_quant(self) -> bool:
-        """True when the subclass computes wo_a from its checkpoint weights
-        itself, so online quantization (`--quantization-config`) must leave
-        it alone."""
-        return False
-
     def _wo_a_quant_config(
         self, quant_config: QuantizationConfig | None
     ) -> QuantizationConfig | None:
-        """`quant_config` without its online quantization when
-        `_wo_a_keeps_checkpoint_quant`, else `quant_config` itself."""
-        if (
-            quant_config is None
-            or quant_config.online_quantization_config is None
-            or not self._wo_a_keeps_checkpoint_quant()
-        ):
-            return quant_config
-        wo_a_quant_config = copy.copy(quant_config)
-        wo_a_quant_config.online_quantization_config = None
-        return wo_a_quant_config
+        return quant_config
 
     def __init__(
         self,
