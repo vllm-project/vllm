@@ -142,9 +142,9 @@ def _build_kv_cache_layouts(
 ) -> tuple[list[HF3FSKVCacheLayout], int]:
     """Build page regions for the distinct KV-cache layouts.
 
-    KV caches with identical physical views share one region. Shared KV-cache
-    layers can therefore be registered more than once without duplicating
-    their data in the HF3FS page.
+    Each registered layer retains a page region, including layers that share
+    a physical cache view. This preserves the existing page format for
+    homogeneous KV-cache layouts and keeps old page indices valid.
     """
     if not kv_caches:
         raise ValueError("HF3FS requires at least one KV cache")
@@ -153,7 +153,6 @@ def _build_kv_cache_layouts(
         tuple[tuple[int, ...], tuple[int, ...], torch.dtype],
         list[tuple[str, torch.Tensor]],
     ] = {}
-    seen_caches: set[tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype]] = set()
     device = next(iter(kv_caches.values())).device
 
     for layer_name, cache in kv_caches.items():
@@ -170,10 +169,6 @@ def _build_kv_cache_layouts(
 
         shape = tuple(cache.shape)
         strides = tuple(cache.stride())
-        cache_key = (cache.data_ptr(), shape, strides, cache.dtype)
-        if cache_key in seen_caches:
-            continue
-        seen_caches.add(cache_key)
         grouped_caches.setdefault((shape, strides, cache.dtype), []).append(
             (layer_name, cache)
         )
