@@ -1137,8 +1137,6 @@ async def test_keep_sleep_keeps_shm_handles_of_queued_requests(is_async: bool):
     """Sleeping at level >= 1 with mode="keep" leaves requests queued with
     handles into the SHM sender cache, so neither AsyncLLM.sleep nor
     LLMEngine.sleep may clear that cache."""
-    from vllm.v1.engine.llm_engine import LLMEngine
-
     vllm_config = _small_shm_vllm_config()
     renderer = renderer_from_config(vllm_config)
     receiver_cache = ShmObjectStoreReceiverCache(vllm_config, mp.Lock())
@@ -1187,8 +1185,6 @@ async def test_keep_sleep_keeps_shm_handles_of_queued_requests(is_async: bool):
 @pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
 async def test_frontend_sleep_clears_mm_cache_only_for_non_keep(mode: str):
     """Non-keep level >= 1 sleeps still clear the frontend MM cache."""
-    from vllm.v1.engine.llm_engine import LLMEngine
-
     async_renderer = SimpleNamespace(clear_mm_cache_async=AsyncMock())
     async_core = SimpleNamespace(sleep_async=AsyncMock())
     async_engine = SimpleNamespace(
