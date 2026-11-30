@@ -29,6 +29,42 @@ PREFIX_LM_SALT = "prefix-lm:"
 """Start of the `cache_salt` of every PrefixLM request, and of no other."""
 
 
+PREFIX_LM_SET = "prefix_lm_set"
+"""`SamplingParams.extra_args` key of a whole-prompt PrefixLM request packed as
+a question set: `{"state_len": S, "questions": [[start, end], ...]}`, inclusive
+ranges that tile the prompt after its first S tokens."""
+
+
+def prefix_lm_set(
+    params: SamplingParams | None, prompt_token_ids: Sequence[int] | None
+) -> tuple[int, list[tuple[int, int]]] | None:
+    """The valid question set a request sends, as its state length and question
+    ranges, else None."""
+    extra_args = params.extra_args if params is not None else None
+    value = extra_args.get(PREFIX_LM_SET) if extra_args else None
+    if not isinstance(value, dict) or prompt_token_ids is None:
+        return None
+    state_len, questions = value.get("state_len"), value.get("questions")
+    if type(state_len) is not int or state_len <= 0 or not isinstance(questions, list):
+        return None
+    ranges: list[tuple[int, int]] = []
+    start = state_len
+    for question in questions:
+        if (
+            not isinstance(question, (list, tuple))
+            or len(question) != 2
+            or any(type(i) is not int for i in question)
+            or question[0] != start
+            or question[1] < start
+        ):
+            return None
+        ranges.append((question[0], question[1]))
+        start = question[1] + 1
+    if not ranges or start != len(prompt_token_ids):
+        return None
+    return state_len, ranges
+
+
 def prefix_lm_len(
     params: SamplingParams | None, prompt_token_ids: Sequence[int] | None
 ) -> int | None:
@@ -86,6 +122,7 @@ class PrefixLMScheduler(Scheduler):
             request.sampling_params = params = copy.copy(params)
             params.extra_args = dict(params.extra_args or {})
             del params.extra_args[PREFIX_LM_LEN]
+            params.extra_args.pop(PREFIX_LM_SET, None)
         # A streaming update re-adds an existing request.
         if request.request_id not in self.requests:
             self._salt_by_kind(request)

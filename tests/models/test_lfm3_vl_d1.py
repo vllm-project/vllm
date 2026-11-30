@@ -13,7 +13,7 @@ from vllm.model_executor.models.qwen3_5_slot import Qwen3_5SlotDecisionModelStat
 from vllm.sampling_params import SamplingParams
 from vllm.transformers_utils.configs.lfm3_vl import Lfm3VlConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN
+from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, PREFIX_LM_SET
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
@@ -82,13 +82,17 @@ def make_model_state(monkeypatch, state_cls):
     monkeypatch.setattr(MambaHybridModelState, "add_request", lambda *args: None)
     state = object.__new__(state_cls)
     state.blocks = {}
+    state.set_states = {}
 
-    def add(req_id, prefix_len, mm_features=()):
+    def add(req_id, prefix_len, mm_features=(), question_set=None):
+        extra_args = {PREFIX_LM_LEN: prefix_len}
+        if question_set is not None:
+            extra_args[PREFIX_LM_SET] = question_set
         state.add_request(
             0,
             SimpleNamespace(
                 req_id=req_id,
-                sampling_params=SamplingParams(extra_args={PREFIX_LM_LEN: prefix_len}),
+                sampling_params=SamplingParams(extra_args=extra_args),
                 prompt_token_ids=list(range(10)),
                 mm_features=mm_features,
             ),
@@ -157,3 +161,41 @@ def test_only_full_attention_reads_both_ways(monkeypatch, group, ranged):
     state = object.__new__(Lfm3VlD1ModelState)
     state.initialize_kv_cache(KVCacheConfig(1, [], [group]), None)
     assert state.full_groups == [ranged]
+
+
+PACK = {"state_len": 3, "questions": [[3, 5], [6, 9]]}
+
+
+def test_a_packed_prompt_reads_its_questions_as_a_set(monkeypatch):
+    state, add = make_model_state(monkeypatch, Lfm3VlD1ModelState)
+    add("pack", 10, question_set=PACK)
+    add("lone", 10)
+    batch = prefilling(["pack", "lone"], [10, 10])
+    assert state._block_ranges(batch) == {0: [(3, 5), (6, 9)], 1: [(0, 9)]}
+    assert state._set_state_lens(batch) == {0: 3}
+
+
+@pytest.mark.parametrize(
+    "question_set",
+    [
+        {"state_len": 3, "questions": [[4, 5], [6, 9]]},
+        {"state_len": 3, "questions": [[3, 6], [6, 9]]},
+        {"state_len": 3, "questions": [[3, 5], [6, 8]]},
+        {"state_len": 0, "questions": [[0, 9]]},
+        {"state_len": 3},
+        [3, [3, 9]],
+    ],
+)
+def test_a_malformed_pack_reads_as_one_question(monkeypatch, question_set):
+    state, add = make_model_state(monkeypatch, Lfm3VlD1ModelState)
+    add("pack", 10, question_set=question_set)
+    batch = prefilling(["pack"], [10])
+    assert state._block_ranges(batch) == {0: [(0, 9)]}
+    assert state._set_state_lens(batch) is None
+
+
+def test_a_packed_prompt_split_across_steps_is_refused(monkeypatch):
+    state, add = make_model_state(monkeypatch, Lfm3VlD1ModelState)
+    add("pack", 10, question_set=PACK)
+    with pytest.raises(RuntimeError, match="inside one of its blocks"):
+        state._block_ranges(prefilling(["pack"], [4]))
