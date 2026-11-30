@@ -514,6 +514,7 @@ _MULTIMODAL_MODELS = {
         "Lfm3OmniForConditionalGeneration",
     ),
     "Lfm3VlForConditionalGeneration": ("lfm3_vl", "Lfm3VlForConditionalGeneration"),
+    "Lfm3VlForD1Decision": ("lfm3_vl_d1", "Lfm3VlForD1Decision"),
     "Llama4ForConditionalGeneration": ("mllama4", "Llama4ForConditionalGeneration"),
     "Llama_Nemotron_Nano_VL": ("nemotron_vl", "LlamaNemotronVLChatModel"),
     "LlavaForConditionalGeneration": ("llava", "LlavaForConditionalGeneration"),
