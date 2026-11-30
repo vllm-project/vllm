@@ -75,6 +75,34 @@ Options in `speculator_options` have priority over the file. Module names in
 the folder (adapter, `skip_layers`) are those of the target's language
 model.
 
+### Fused draft kernels
+
+For one layer shape, the draft forward of a Nemotron-H target
+(`vllm/models/nemotron_h/nvidia/`) runs two layer types in CUDA kernels made
+for a draft block. vLLM builds them for SM100-family GPUs (CUDA 13 or later).
+When a kernel does not apply, the layers run their own path and the log names
+the reason.
+
+- MoE layers with `"moe_routing": "shared"`: one launch for the up projections
+  and one for the down projections of the block's routed experts and the
+  shared expert, in place of separate routed and shared passes. Conditions:
+  NVFP4 experts on the Marlin kernel, 6 experts for each block, hidden size
+  2688, routed width 1856, one shared expert of width 3712, ReLU² without a
+  gate projection, BF16 activations, blocks of at most 16 rows. When the target
+  uses another kernel for the shared expert, the draft pass keeps a copy of
+  that expert's weights in the Marlin layout (about 11 MB for each layer).
+- Mamba2 mixers: the convolution, the scan and the gated norm in one launch.
+  Conditions: 64 heads of 64 channels, state size 128, 8 groups, convolution
+  width 4, blocks of 8, 12 or 16 rows (`num_speculative_tokens` 7, 11 or 15),
+  and an FP32 scan state (`--mamba-ssm-cache-dtype float32`, which vLLM sets
+  for Nemotron-H models).
+
+These are the shapes of Nemotron-3.5-Lightning, and the kernels need an SM100
+family GPU. They read the target's weights, so a layer keeps its own path
+when the adapter changes its shared expert or its convolution. The kernels sum in FP32 where the layers' own kernels round to
+BF16 between their steps, so drafts can differ in their last bits. Verification
+runs the target's own kernels.
+
 ## Scope
 
 SoloSpec supports text-only targets whose attention backend supports non-causal

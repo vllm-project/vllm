@@ -3072,6 +3072,134 @@ def concat_and_cache_mla_grouped(
     )
 
 
+def solospec_fused_kernels_available() -> bool:
+    """Whether this build has the SoloSpec fused draft kernels (SM100 family)."""
+    return hasattr(torch.ops._C, "solospec_fused_moe")
+
+
+def solospec_fused_moe(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    block_len: int,
+    num_blocks: int,
+    weights: tuple[torch.Tensor, ...],
+    scratch: tuple[torch.Tensor, ...],
+    routed: torch.Tensor,
+    shared: torch.Tensor,
+    grid: int,
+    up_warps: int,
+    down_warps: int,
+) -> None:
+    """The MoE layer of a SoloSpec draft block with shared expert routing, in
+    an up and a down kernel launch on `grid` thread blocks.
+
+    Every row of a block of `block_len` rows uses the experts of the block's
+    first row in `topk_ids`, each row with its own `topk_weights`. `weights`
+    are the layer's Marlin NVFP4 tensors: weight, block scales and global scale
+    of the routed up projection, of the shared up projection, of the routed
+    down projection and of the shared down projection. `scratch` are the
+    activations between the launches, the partial sums of the up launch, of the
+    down launch and of its parts, and the counters, which are zero at rest.
+    `routed` receives the weighted sum of the routed experts, without the
+    routed scaling factor, and `shared` the shared expert's output.
+
+    Only hidden size 2688 with 6 experts of width 1856 for each block, ReLU^2
+    without a gate projection and blocks of at most 16 rows are supported.
+    """
+    torch.ops._C.solospec_fused_moe(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        block_len,
+        num_blocks,
+        *weights,
+        *scratch,
+        routed,
+        shared,
+        grid,
+        up_warps,
+        down_warps,
+    )
+
+
+def solospec_fused_mamba_mixer(
+    projected_states: torch.Tensor,
+    conv_state: torch.Tensor,
+    block_stride: int,
+    token_stride: int,
+    channel_stride: int,
+    state_len: int,
+    conv_weights: torch.Tensor,
+    conv_bias: torch.Tensor,
+    A: torch.Tensor,
+    D: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    output: torch.Tensor,
+    num_blocks: int,
+    block_len: int,
+    threads: int,
+) -> None:
+    """The causal convolution, the selective scan and the gated RMSNorm of the
+    Mamba-2 mixer of a SoloSpec draft block in one kernel launch, in fp32 up
+    to the BF16 `output`.
+
+    `projected_states` is the output of the mixer's input projection for
+    `num_blocks` blocks of `block_len` rows. The kernel reads the committed
+    convolution window and scan state of each request from `conv_state` (with
+    the element strides of a block, a token and a channel) and `ssm_state`, at
+    the state blocks `state_indices` and the offset `num_accepted_tokens`. It
+    stores no state. `threads` is the thread block size, 256 or 320.
+
+    Only 64 heads of 64 channels, state size 128, 8 groups, convolution width 4
+    and blocks of 8, 12 or 16 rows are supported.
+    """
+    torch.ops._C.solospec_fused_mamba_mixer(
+        projected_states,
+        conv_state,
+        block_stride,
+        token_stride,
+        channel_stride,
+        state_len,
+        conv_weights,
+        conv_bias,
+        A,
+        D,
+        dt_bias,
+        ssm_state,
+        state_indices,
+        num_accepted_tokens,
+        norm_weight,
+        norm_eps,
+        output,
+        num_blocks,
+        block_len,
+        threads,
+    )
+
+
+def solospec_fused_mamba_max_active_clusters(
+    num_heads: int,
+    head_dim: int,
+    state_size: int,
+    n_groups: int,
+    conv_width: int,
+    block_len: int,
+    threads: int,
+) -> int:
+    """How many clusters of `solospec_fused_mamba_mixer` (the heads of one norm
+    group) the current device holds at once for thread blocks of `threads`
+    threads."""
+    return torch.ops._C.solospec_fused_mamba_max_active_clusters(
+        num_heads, head_dim, state_size, n_groups, conv_width, block_len, threads
+    )
+
+
 def kimi_k3_attn_res(
     prefix: torch.Tensor,
     delta: torch.Tensor | None,

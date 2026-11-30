@@ -1286,6 +1286,29 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "${QWEN4_EXP_HC_UP_GATE_MIX_ARCHS}")
   endif()
 
+  # SoloSpec fused draft kernels (SM100 family). One unit for each variant;
+  # csrc/solospec/*_entry.h hold the variant lists.
+  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
+    cuda_archs_loose_intersection(SOLOSPEC_FUSED_ARCHS
+      "10.0f;10.7f;11.0f" "${CUDA_ARCHS}")
+  endif()
+  if(SOLOSPEC_FUSED_ARCHS)
+    set(SOLOSPEC_FUSED_SRCS
+      "csrc/solospec/fused_moe_nvfp4_api.cu"
+      "csrc/solospec/fused_moe_nvfp4_cg1.cu"
+      "csrc/solospec/fused_moe_nvfp4_cg2.cu"
+      "csrc/solospec/fused_mamba_api.cu"
+      "csrc/solospec/fused_mamba_rows8.cu"
+      "csrc/solospec/fused_mamba_rows12.cu"
+      "csrc/solospec/fused_mamba_rows16.cu")
+    set_gencode_flags_for_srcs(
+      SRCS "${SOLOSPEC_FUSED_SRCS}"
+      CUDA_ARCHS "${SOLOSPEC_FUSED_ARCHS}")
+    list(APPEND VLLM_STABLE_EXT_SRC "${SOLOSPEC_FUSED_SRCS}")
+    message(STATUS
+      "Building SoloSpec fused draft kernels for archs: ${SOLOSPEC_FUSED_ARCHS}")
+  endif()
+
   # Hadacore kernels
   cuda_archs_loose_intersection(HADACORE_ARCHS "8.0+PTX;9.0+PTX" "${CUDA_ARCHS}")
   if(HADACORE_ARCHS)
@@ -1403,6 +1426,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     if(INKLING2_KERNEL_ARCHS)
       target_compile_definitions(_C_stable_libtorch PRIVATE
         VLLM_ENABLE_INKLING2_KERNELS=1)
+    endif()
+    if(SOLOSPEC_FUSED_ARCHS)
+      target_compile_definitions(_C_stable_libtorch PRIVATE
+        VLLM_ENABLE_SOLOSPEC_FUSED_KERNELS=1)
     endif()
     # Needed by CUTLASS kernels
     target_compile_definitions(_C_stable_libtorch PRIVATE

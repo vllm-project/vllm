@@ -67,6 +67,12 @@ class DraftAdapter:
         self.nbytes = sum(draft.nbytes for _, _, draft in self._methods)
         """Bytes of the adapter's factors on the device."""
 
+    @property
+    def replaced_layers(self) -> list[Any]:
+        """The layers that the adapter changes: inside a draft pass they add
+        the adapter's product to their own."""
+        return [layer for layer, _, _ in self._methods]
+
     def install(self) -> None:
         """Gives each adapted layer its draft product, once, at load time: the
         layer's quant method becomes a `DraftLinearMethod`. No pass changes it."""

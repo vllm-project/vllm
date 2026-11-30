@@ -673,6 +673,31 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor w_down) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_SOLOSPEC_FUSED_KERNELS
+  // SM100 family only; impl registration is in csrc/solospec/*_api.cu.
+  // The MoE layer of a SoloSpec draft block with shared expert routing, in an
+  // up and a down launch.
+  ops.def(
+      "solospec_fused_moe(Tensor x, Tensor ids, Tensor w, int rows, int nb, "
+      "Tensor w13, Tensor s13, Tensor g13, Tensor wsu, Tensor ssu, "
+      "Tensor gsu, Tensor w2, Tensor s2, Tensor g2, Tensor wsd, Tensor ssd, "
+      "Tensor gsd, Tensor! act, Tensor! pu, Tensor! pd, Tensor! pp, "
+      "Tensor! ctrl, Tensor! out, Tensor! out_shared, int grid, int wu, "
+      "int wd) -> ()");
+  // The convolution, the scan and the gated norm of the Mamba-2 mixer of a
+  // SoloSpec draft block, in one launch.
+  ops.def(
+      "solospec_fused_mamba_mixer(Tensor proj, Tensor conv_state, int s_wblk, "
+      "int s_wtok, int s_wdim, int slen, Tensor conv_w, Tensor conv_b, "
+      "Tensor A, Tensor D, Tensor dt_bias, Tensor ssm, Tensor rows, "
+      "Tensor na, Tensor norm_w, float eps, Tensor! y, int b, "
+      "int rows_per_req, int threads) -> ()");
+  ops.def(
+      "solospec_fused_mamba_max_active_clusters(int num_heads, int head_dim, "
+      "int state_size, int n_groups, int conv_width, int rows_per_req, "
+      "int threads) -> int");
+#endif
+
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
   ops.def(
       "kimi_k3_attn_res("
