@@ -442,10 +442,7 @@ class FireRedASR2ForConditionalGeneration(
         if isinstance(speech, list):
             # Audios of different lengths are not stacked by the batched field.
             speech = nn.utils.rnn.pad_sequence(speech, batch_first=True)
-        speech_lengths = audio_input["speech_lengths"]
-        if isinstance(speech_lengths, list):
-            speech_lengths = torch.stack(speech_lengths)
-        speech_lengths = speech_lengths.to(torch.int32)
+        speech_lengths = audio_input["speech_lengths"].to(torch.int32)
         enc_output = self.model.get_encoder_outputs(
             speech=speech, speech_lengths=speech_lengths
         )
