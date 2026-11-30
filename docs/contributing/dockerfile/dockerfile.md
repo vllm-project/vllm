@@ -47,7 +47,7 @@ and DeepEP, so the per-commit wheel install has nothing left to change; the
 The `test` image adds four `COPY --link` layers to `test-deps`: the compiled
 extensions, the Rust frontend, the Python files of the vLLM wheel, and the
 source tree. The first three come from `test-wheel`, which installs the wheel
-and sorts its files with `tools/ci/split_vllm_install.sh`; the last comes from
+and sorts its files with `tools/ci/split_vllm_install.py`; the last comes from
 `test-src` (which branches from `toolchain` so it runs in parallel with
 `test-deps`). A host that has the previous commit's image pulls only the layers
 whose files changed.
