@@ -450,7 +450,7 @@ _FUNCTION_CALL_BEGINS = [
 _ANY_CONTENT = AnyTextFormat()
 
 
-def _json_message(begin: str, content: JSONSchemaFormat) -> Format:
+def _constrained_message(begin: str, content: Format) -> Format:
     # Match <|end|> by token ID: as a string it can also be spelled with
     # ordinary tokens, which the Harmony parser keeps as message text.
     end_token = get_encoding().encode("<|end|>", allowed_special="all")[0]
@@ -531,7 +531,7 @@ def get_harmony_structural_tag(
         )
     else:
         tags = [
-            _json_message(
+            _constrained_message(
                 begin=pattern.format(
                     name=tool.function.name, channel=channel, constrain=constrain
                 ),
@@ -575,12 +575,18 @@ def _adjust_output_format(
     if isinstance(final_content, JSONSchemaFormat):
         content = OrFormat(
             elements=[
-                _json_message(
+                _constrained_message(
                     begin=_FINAL_BEGIN.format(constrain=constrain),
                     content=final_content,
                 )
                 for constrain in _JSON_CONSTRAINS
             ]
+        )
+    elif any(
+        value is not None for value in (params.choice, params.regex, params.grammar)
+    ):
+        content = _constrained_message(
+            begin=_FINAL_BEGIN.format(constrain=""), content=final_content
         )
     else:
         content = TagFormat(

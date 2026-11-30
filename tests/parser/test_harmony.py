@@ -1354,8 +1354,16 @@ class TestAdjustRequest:
                 {"tool_choice": "required"},
                 tool_call(f"functions.{TOOL_2_NAME}", '{"city": "Tokyo"}'),
             ),
+            (
+                {
+                    "structured_outputs": StructuredOutputsParams(
+                        choice=["positive", "negative"]
+                    )
+                },
+                assistant("positive", "final"),
+            ),
         ],
-        ids=["response_format_json_schema", "tool_required"],
+        ids=["response_format_json_schema", "tool_required", "choice"],
     )
     def test_constrained_message_end_requires_special_token(
         self,
@@ -1368,7 +1376,7 @@ class TestAdjustRequest:
     ):
         """A constrained message ends with the <|end|> special token, not with
         "<|end|>" spelled with ordinary tokens, which the Harmony parser keeps
-        as message text after the JSON (#68264)."""
+        as message text after the constrained content (#68264)."""
         request = self._build_request(request_kind, **request_kwargs)
         adjusted_request = harmony_parser.adjust_request(request)
         grammar = xgrammar_backend.compile_grammar(
