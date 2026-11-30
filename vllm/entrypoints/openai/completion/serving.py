@@ -146,11 +146,35 @@ class _EchoFallback(NamedTuple):
 _PromptOffsets = list[int] | _EchoFallback | None
 
 
+def _match_reported_ascii_offsets(
+    tokenizer: TokenizerLike, token_ids: list[int], text: str, rows: PromptLogprobs
+) -> list[int] | None:
+    """Use reported token lengths only when their strings reproduce the echo."""
+    starts = [0]
+    for i, (token_id, row) in enumerate(zip(token_ids, rows)):
+        piece: str | None
+        if row is not None:
+            logprob = row.get(token_id)
+            if logprob is None:
+                return None
+            piece = logprob.decoded_token
+        elif i == 0:
+            # The formatter decodes the first token, which has no prompt logprob.
+            piece = tokenizer.decode(token_id)
+        else:
+            return None
+        if piece is None or not text.startswith(piece, starts[-1]):
+            return None
+        starts.append(starts[-1] + len(piece))
+    return starts if starts[-1] == len(text) else None
+
+
 def _get_prompt_text_offsets(
     tokenizer: TokenizerLike | None,
     token_ids: list[int],
     text: str,
     *,
+    prompt_logprobs: PromptLogprobs | None = None,
     prompt_input: EngineInput | None = None,
     source_text: str | None = None,
 ) -> _PromptOffsets:
@@ -158,6 +182,12 @@ def _get_prompt_text_offsets(
     if tokenizer is None or not token_ids:
         return None
     source_offsets = None
+    if (
+        not text.isascii()
+        or prompt_logprobs is None
+        or len(prompt_logprobs) != len(token_ids)
+    ):
+        prompt_logprobs = None
     if prompt_input is not None and prompt_input["type"] == "token":
         if source_text == text and prompt_input["prompt_token_ids"] == token_ids:
             source_offsets = prompt_input.get("prompt_token_offsets")
@@ -168,10 +198,18 @@ def _get_prompt_text_offsets(
                 i for i in range(len(token_ids)) if i >= len(echo_mask) or echo_mask[i]
             ]
             token_ids = [token_ids[i] for i in visible]
+            if prompt_logprobs is not None:
+                prompt_logprobs = [prompt_logprobs[i] for i in visible]
             if source_offsets is not None:
                 source_offsets = [source_offsets[i] for i in visible]
     if not token_ids:
         return None
+    if prompt_logprobs is not None:
+        matched = _match_reported_ascii_offsets(
+            tokenizer, token_ids, text, prompt_logprobs
+        )
+        if matched is not None:
+            return matched
     untrimmed_source = None
     if source_offsets is not None:
         untrimmed_source = _has_untrimmed_source_offsets(tokenizer)
@@ -237,7 +275,7 @@ def _get_prompt_text_offsets(
                     tokenizer,
                     text,
                     add_special_tokens=add_special_tokens,
-                    return_offsets_mapping=untrimmed_source,
+                    prefer_offsets=untrimmed_source,
                 )
             except (NotImplementedError, TypeError, ValueError):
                 return None
@@ -277,6 +315,7 @@ async def _get_prompt_text_offsets_async(
     token_ids: list[int],
     text: str,
     *,
+    prompt_logprobs: PromptLogprobs | None = None,
     prompt_input: EngineInput,
     source_text: str | None,
 ) -> _PromptOffsets:
@@ -284,6 +323,7 @@ async def _get_prompt_text_offsets_async(
         renderer.tokenizer,
         token_ids,
         text,
+        prompt_logprobs=prompt_logprobs,
         prompt_input=prompt_input,
         source_text=source_text,
     )
@@ -571,6 +611,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                         self.renderer,
                         final_res.prompt_token_ids,
                         final_res.prompt,
+                        prompt_logprobs=final_res.prompt_logprobs,
                         prompt_input=engine_inputs[i],
                         source_text=source if isinstance(source, str) else None,
                     )
@@ -790,6 +831,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                                     self.renderer,
                                     as_list(prompt_token_ids),
                                     prompt_text,
+                                    prompt_logprobs=prompt_logprobs,
                                     prompt_input=engine_inputs[prompt_idx],
                                     source_text=(
                                         source if isinstance(source, str) else None
