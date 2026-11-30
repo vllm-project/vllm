@@ -126,18 +126,21 @@ impl TemplateError {
     }
 }
 
+/// The variables a chat template renders with. A later field wins over an
+/// earlier one of the same name: template kwargs override special tokens, and
+/// the request's own fields override template kwargs, as in Python.
 #[serde_with::skip_serializing_none]
 #[derive(Default, Serialize)]
 pub(super) struct TemplateContext<'a> {
+    #[serde(flatten)]
+    pub(super) special_tokens: Option<&'a HfSpecialTokens>,
+    #[serde(flatten)]
+    pub(super) template_kwargs: Option<&'a HashMap<String, serde_json::Value>>,
     pub(super) messages: &'a [TemplateMessage<'a>],
     pub(super) add_generation_prompt: bool,
     pub(super) continue_final_message: bool,
     pub(super) tools: Option<&'a [TemplateTool]>,
     pub(super) documents: Option<&'a [serde_json::Value]>,
-    #[serde(flatten)]
-    pub(super) special_tokens: Option<&'a HfSpecialTokens>,
-    #[serde(flatten)]
-    pub(super) template_kwargs: Option<&'a HashMap<String, serde_json::Value>>,
 }
 
 /// Load chat template from a file (`.jinja` or `.json` containing Jinja).

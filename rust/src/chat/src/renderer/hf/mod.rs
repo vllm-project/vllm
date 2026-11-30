@@ -726,7 +726,7 @@ mod tests {
     use std::collections::HashMap;
 
     use expect_test::expect;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use thiserror_ext::AsReport as _;
     use vllm_text::Prompt;
     use vllm_text::backend::hf::{HfSpecialTokens, NamedSpecialToken};
@@ -1690,6 +1690,28 @@ mod tests {
         let rendered = renderer.render(&request).unwrap().prompt;
 
         assert_eq!(rendered, Prompt::Text("True|x".to_string()));
+    }
+
+    #[test]
+    fn chat_template_request_fields_override_template_kwargs() {
+        let renderer = HfChatRenderer::new(
+            Some("{{ documents[0].title }}|{{ add_generation_prompt }}".to_string()),
+            HashMap::new(),
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hello")]);
+        request.chat_options.template_kwargs = HashMap::from([
+            ("documents".to_string(), json!([{"title": "nested"}])),
+            ("add_generation_prompt".to_string(), json!(false)),
+        ]);
+        let render = |request: &ChatRequest| renderer.render(request).unwrap().prompt;
+
+        // Like Python's `merge_kwargs`, an unset request field leaves the kwarg.
+        assert_eq!(render(&request), Prompt::Text("nested|True".to_string()));
+        request.documents = Some(vec![json!({"title": "top"})]);
+        assert_eq!(render(&request), Prompt::Text("top|True".to_string()));
     }
 
     #[test]
