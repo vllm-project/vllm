@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
@@ -168,7 +169,7 @@ def test_quantize_to_fp4(
 
 @pytest.mark.parametrize(
     "shape",
-    [(32, 4096), (128, 4096), (1, 64), (127, 1024), (256, 16384)],
+    [(0, 64), (32, 4096), (128, 4096), (1, 64), (127, 1024), (256, 16384)],
 )
 @pytest.mark.parametrize("is_sf_swizzled_layout", [True, False])
 @torch.inference_mode()
@@ -191,6 +192,7 @@ def test_python_util_matches_cpp_allocation(
     cpp_out, cpp_scale = torch.ops._C.scaled_fp4_quant(
         input_tensor, input_scale, is_sf_swizzled_layout
     )
+    torch.accelerator.synchronize(input_tensor.device)
 
     # Python utility
     py_out, py_scale = create_fp4_output_tensors(
@@ -209,6 +211,29 @@ def test_python_util_matches_cpp_allocation(
     assert py_scale.dtype == cpp_scale.dtype, (
         f"Scale dtype mismatch: Python {py_scale.dtype} vs C++ {cpp_scale.dtype}"
     )
+
+
+@pytest.mark.parametrize("fake", [False, True])
+def test_scaled_fp4_quant_rejects_zero_width(fake: bool) -> None:
+    x = torch.empty((2, 0), dtype=torch.float16, device="cuda")
+    scale = torch.ones(1, dtype=torch.float32, device=x.device)
+    error = "last dimension of input must be positive"
+
+    if fake:
+        with FakeTensorMode() as mode, pytest.raises(RuntimeError, match=error):
+            torch.ops._C.scaled_fp4_quant(
+                mode.from_tensor(x), mode.from_tensor(scale), True
+            )
+    else:
+        out, out_scale = ops.create_fp4_output_tensors(2, 0, x.device, True)
+        with pytest.raises(RuntimeError, match=error):
+            torch.ops._C.scaled_fp4_quant(x, scale, True)
+        with pytest.raises(RuntimeError, match=error):
+            torch.ops._C.scaled_fp4_quant.out(
+                x, scale, True, output=out, output_scale=out_scale
+            )
+        with pytest.raises(RuntimeError, match=error):
+            ops.scaled_fp4_quant(x, scale)
 
 
 @pytest.mark.parametrize("shape", PADDED_OUTPUT_SHAPES)

@@ -93,6 +93,7 @@ if hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "scaled_fp4_quant"):
         is_sf_swizzled_layout: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         n = input.shape[-1]
+        torch._check(n > 0, lambda: "last dimension of input must be positive")
         m = input.numel() // n
         return create_fp4_output_tensors(m, n, input.device, is_sf_swizzled_layout)
 
@@ -1528,7 +1529,7 @@ def scaled_fp4_quant(
     https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-mma-scale-factor-b-layout-4x).
 
     Args:
-        input: The input tensor to be quantized to FP4
+        input: Tensor to quantize to FP4. Its last dimension must be positive.
         input_global_scale: A scalar scaling factor for the entire tensor.
         is_sf_swizzled_layout: Whether to store the scaling factors in the
             swizzled layout (default `True`).
@@ -1546,9 +1547,11 @@ def scaled_fp4_quant(
     """
     assert not current_platform.is_rocm()
     assert input.ndim >= 1, f"input.ndim needs to be >= 1, but got {input.ndim}."
+    n = input.shape[-1]
+    torch._check(n > 0, lambda: "last dimension of input must be positive")
     other_dims = 1 if input.ndim == 1 else -1
-    input = input.reshape(other_dims, input.shape[-1])
-    m, n = input.shape
+    input = input.reshape(other_dims, n)
+    m = input.shape[0]
     block_size = 16
 
     assert n % block_size == 0, f"last dim has to be multiple of 16, but got {n}."
@@ -1873,7 +1876,9 @@ def scaled_fp8_quant(
         num_token_padding: If specified, pad the first dimension
             of the output to at least this value.
         use_per_token_if_dynamic: Whether to do per_tensor or per_token
-            in the dynamic quantization case.
+            in the dynamic quantization case. On CUDA and ROCm, per-token
+            scaling requires a positive last dimension and per-tensor scaling
+            returns a zero scale for empty input.
         output: Optional tensor to write the quantized result into. A new
             tensor is allocated when omitted.
         group_shape: Optional tuple (group_m, group_n) specifying the group
@@ -1926,7 +1931,9 @@ def scaled_int8_quant(
     Args:
         input: The input tensor to be quantized to int8.
         scale: Optional scaling factor for the int8 quantization.
-            When not provided, we invoke dynamic-per-token quantization.
+            When absent, dynamic per-token quantization is used.
+            The native int8 quantizer requires a positive last dimension
+            for dynamic quantization.
         azp: Optional zero-point for the int8 quantization.
             Must be provided for asymmetric quantization if `scale` is provided.
         symmetric: Whether to use symmetric quantization (scale only, azp ignored).
@@ -1962,8 +1969,10 @@ def scaled_int8_quant(
         return output, scale, azp
 
     # dynamic-per-token quantization.
+    hidden_size = input.shape[-1]
+    torch._check(hidden_size > 0, lambda: "last dimension of input must be positive")
     input_scales = torch.empty(
-        (input.numel() // input.shape[-1], 1), device=input.device, dtype=torch.float32
+        (input.numel() // hidden_size, 1), device=input.device, dtype=torch.float32
     )
     input_azp = None if symmetric else torch.empty_like(input_scales, dtype=torch.int32)
     torch.ops._C.dynamic_scaled_int8_quant(

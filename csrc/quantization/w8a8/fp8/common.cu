@@ -272,6 +272,9 @@ void static_scaled_fp8_quant(
   STD_TORCH_CHECK(out.stride(-1) == 1,
                   "last dimension of output must be contiguous");
 
+  if (input.numel() == 0) {
+    return;
+  }
   const int hidden_size = input.size(-1);              // N (columns)
   const int num_tokens = input.numel() / hidden_size;  // M (rows)
 
@@ -422,12 +425,7 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
                   "last dimension of input must be contiguous");
   STD_TORCH_CHECK(out.stride(-1) == 1,
                   "last dimension of output must be contiguous");
-
-  const int hidden_size = input.size(-1);
-  const int num_tokens = input.numel() / hidden_size;
-  const int block_size = vllm::kFp8QuantBlockSize;
-  dim3 grid(num_tokens);
-  dim3 block(block_size);
+  STD_TORCH_CHECK(scale.numel() > 0, "scale must have at least one element");
 
   const int64_t in_row_stride = input.stride(-2);
   const int64_t out_row_stride = out.stride(-2);
@@ -440,6 +438,16 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
   STD_CUDA_CHECK(cudaMemsetAsync(scale.mutable_data_ptr<float>(), 0,
                                  sizeof(float), stream));
 
+  const int64_t numel = input.numel();
+  if (numel == 0) {
+    return;
+  }
+  const int hidden_size = input.size(-1);
+  const int num_tokens = numel / hidden_size;
+  const int block_size = vllm::kFp8QuantBlockSize;
+  dim3 grid(num_tokens);
+  dim3 block(block_size);
+
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "scaled_fp8_quant_kernel_scalar_type", [&] {
         VLLM_STABLE_DISPATCH_FP8_TYPES(
@@ -449,7 +457,7 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
                                 hidden_size % vllm::kFp8QuantVecSize == 0 &&
                                 vllm::ptr_vec_aligned(in_ptr);
               if (flat) {
-                const int64_t num_vecs = input.numel() / vllm::kFp8QuantVecSize;
+                const int64_t num_vecs = numel / vllm::kFp8QuantVecSize;
                 const int64_t max_blocks =
                     static_cast<int64_t>(
                         get_device_prop()->multiProcessorCount) *
@@ -489,7 +497,12 @@ void dynamic_per_token_scaled_fp8_quant(
                   "last dimension of output must be contiguous");
 
   const int hidden_size = input.size(-1);
-  const int num_tokens = input.numel() / hidden_size;
+  STD_TORCH_CHECK(hidden_size > 0, "last dimension of input must be positive");
+  const int64_t numel = input.numel();
+  if (numel == 0) {
+    return;
+  }
+  const int num_tokens = numel / hidden_size;
   const int block_size = 256;
   dim3 grid(num_tokens);
   dim3 block(std::min(hidden_size, block_size));

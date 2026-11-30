@@ -94,6 +94,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> scaled_fp4_quant_func(
     torch::stable::Tensor const& input, torch::stable::Tensor const& input_sf,
     bool is_sf_swizzled_layout) {
   int64_t n = input.size(-1);
+  STD_TORCH_CHECK(n > 0, "last dimension of input must be positive");
   int64_t m = input.numel() / n;
   auto device = input.device();
 

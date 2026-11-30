@@ -214,6 +214,9 @@ void rms_norm_static_fp8_quant(
     double epsilon) {
   STD_TORCH_CHECK(out.is_contiguous());
   int hidden_size = input.size(-1);
+  if (hidden_size == 0) {
+    return;
+  }
   int64_t input_stride = input.stride(-2);
   int num_tokens = input.numel() / hidden_size;
 
@@ -276,6 +279,9 @@ void fused_add_rms_norm_static_fp8_quant(
   STD_TORCH_CHECK(residual.scalar_type() == input.scalar_type());
   STD_TORCH_CHECK(weight.scalar_type() == input.scalar_type());
   int hidden_size = input.size(-1);
+  if (hidden_size == 0) {
+    return;
+  }
   int64_t input_stride = input.stride(-2);
   int num_tokens = input.numel() / hidden_size;
 
