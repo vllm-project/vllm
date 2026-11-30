@@ -1038,9 +1038,9 @@ def test_kv_cache_discard_resets_connector_unless_kept(entry, kwargs, expected):
 
 
 @pytest.mark.parametrize("reset_connector", [True, False])
-def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
-    """Keeping the connector's cache steps the in-process engine until its
-    pending work, such as connector stores, is done; a reset does not step."""
+def test_inproc_sleep_drains_before_clearing_caches(reset_connector):
+    """A sleep steps the in-process engine until its pending work, such as
+    connector stores, is done, whether or not it keeps the connector's cache."""
     core = object.__new__(EngineCore)
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
@@ -1065,8 +1065,7 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
 
     core.sleep(level=1, reset_connector=reset_connector)
 
-    steps = [] if reset_connector else ["step", "step"]
-    assert order == steps + ["reset_caches"]
+    assert order == ["step", "step", "reset_caches"]
     core.model_executor.sleep.assert_called_once_with(1)
 
 
