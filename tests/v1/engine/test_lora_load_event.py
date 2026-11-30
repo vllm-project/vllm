@@ -5,6 +5,7 @@ the same paths on a real engine."""
 
 import queue
 from collections import deque
+from typing import Any, TypeVar, cast, overload
 
 import msgspec
 
@@ -13,6 +14,16 @@ from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.utils import EngineZmqAddresses
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+_EngineCoreT = TypeVar("_EngineCoreT", bound=EngineCore)
+
+
+@overload
+def _engine_core() -> EngineCore: ...
+
+
+@overload
+def _engine_core(cls: type[_EngineCoreT]) -> _EngineCoreT: ...
 
 
 def _engine_core(cls: type[EngineCore] = EngineCore) -> EngineCore:
@@ -92,7 +103,7 @@ def test_rpc_snapshot_outlives_steps_queued_before_it():
     their snapshots before the RPC's. Their timings count; their adapters do
     not replace the RPC's. A step queued after the RPC reports normally."""
     engine_core = _engine_core()
-    engine_core.batch_queue.extend(["step-1", "step-2"])
+    engine_core.batch_queue = deque(cast(Any, ["step-1", "step-2"]))
 
     rpc = LoRALoadEvent(
         gpu_adapters=["beta"],
@@ -132,7 +143,7 @@ def test_unchanged_rpc_leaves_queued_steps_alone():
     """An adapter RPC that changed nothing has no snapshot, so the queued
     steps' snapshots are still the newest."""
     engine_core = _engine_core()
-    engine_core.batch_queue.append("step-1")
+    engine_core.batch_queue = deque(cast(Any, ["step-1"]))
     engine_core._publish_lora_rpc_load_event()
 
     step = LoRALoadEvent(gpu_adapters=["alpha"], cpu_adapters=["alpha"])
