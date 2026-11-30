@@ -2,19 +2,19 @@
 
 ## Overview
 
-<!-- Summarize the change in 1-2 lines. Link relevant issues and PRs. -->
+<!-- Summarize Details in 1-3 lines: the problem (for bug fixes, its cause) and how this change addresses it. Link relevant issues and PRs. -->
 
 ## Claims
 
 <!-- State the accomplishments in a few concrete bullets: speedups, feature support, bug fixes, etc. -->
 
-## Validation
-
-<!-- Show evidence that the claims are met by this change, and steps to reproduce validations. For added tests, paste the exact pytest summary (including the time of newly added tests and modified tests) and the commit SHA the tests were run on. -->
-
 ## Details
 
 <!-- Explain motivation, design decisions, root cause, tradeoffs, and limitations concisely. Link or collapse lengthy supporting material. -->
+
+## Validation
+
+<!-- Show evidence that the claims are met by this change, and steps to reproduce validations. For added tests, paste the exact pytest summary (including the time of newly added tests and modified tests) and the commit SHA the tests were run on. -->
 
 ---
 
