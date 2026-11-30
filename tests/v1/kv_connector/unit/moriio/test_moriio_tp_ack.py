@@ -269,6 +269,7 @@ def test_worker_get_finished_counts_structured_release_fan_in():
     worker.transfer_id_to_request_id = {"tx-fanin": "req-fanin"}
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
+    worker._completed_notification_owners = {}
     worker._pending_unmapped_acks = []
 
     assert worker.get_finished() == (set(), set())
@@ -788,7 +789,7 @@ def _consumer_worker(events: list[str], mode: MoRIIOMode) -> MoRIIOConnectorWork
     worker._ready_requests = queue.Queue()
     worker.load_ready_flag = {}
     worker._reqs_to_send = {}
-    worker._eager_handshake_all_dp_ranks = lambda metadata: None  # type: ignore[method-assign]
+    worker._eager_handshake_all_dp_ranks = lambda metadata: set()  # type: ignore[method-assign]
     worker._read_blocks_for_req = lambda req_id, meta: events.append(f"read:{req_id}")  # type: ignore[method-assign]
     worker._await_reads_issued_this_step = lambda: None  # type: ignore[method-assign]
     return worker
@@ -815,6 +816,7 @@ def test_producer_start_load_kv_posts_no_read(stream_events):
     worker._reads_issued_this_step = []
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
+    worker._completed_notification_owners = {}
     wrapper = RecordingWrapper()
     worker.moriio_wrapper = wrapper
 
