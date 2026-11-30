@@ -242,6 +242,10 @@ you can use the [official OpenAI Python client](https://github.com/openai/openai
 
 Code example: [examples/tool_calling/openai_responses_client_with_tools.py](../../../examples/tool_calling/openai_responses_client_with_tools.py)
 
+If the engine aborts a running request, the response has `status: "cancelled"`.
+For streaming requests, read this status from the `response` object inside
+the final `response.completed` event.
+
 To get prompt token IDs before generation, use
 [`/v1/responses/render`](renderer.md#get-responses-prompt-token-ids). It preprocesses
 a self-contained Responses request without inference and returns the prompt
