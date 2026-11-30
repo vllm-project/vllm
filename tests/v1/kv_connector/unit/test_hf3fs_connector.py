@@ -316,8 +316,8 @@ def test_build_layouts_supports_multiple_cache_shapes():
     assert page_bytes == indexer_layout.byte_offset + indexer_layout.byte_size
 
 
-def test_build_layouts_deduplicates_shared_cache_views():
-    """KV-sharing aliases are stored once and loaded through the same pointer."""
+def test_build_layouts_preserves_shared_cache_page_size():
+    """Shared cache views retain the legacy per-layer page size."""
     shared_cache = torch.empty((2, 1, 4, 8), dtype=torch.float16)
 
     layouts, page_bytes = _build_kv_cache_layouts(
@@ -328,8 +328,10 @@ def test_build_layouts_deduplicates_shared_cache_views():
     )
 
     assert len(layouts) == 1
-    assert layouts[0].layer_names == ("model.layers.0",)
-    assert page_bytes == layouts[0].byte_size
+    assert layouts[0].layer_names == ("model.layers.0", "model.layers.1")
+    assert layouts[0].shape_per_page == (2, 1, 4, 8)
+    assert layouts[0].byte_size == 2 * 1 * 4 * 8 * 2
+    assert page_bytes == 128
 
 
 def test_build_layouts_rejects_non_4d_cache():
