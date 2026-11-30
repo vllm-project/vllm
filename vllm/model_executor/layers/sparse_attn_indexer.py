@@ -1255,7 +1255,7 @@ def sparse_attn_indexer(
                         seq_lens,
                         decode_metadata.block_table,
                         decode_metadata.schedule_metadata,
-                        max_model_len=max_model_len,
+                        max_model_len=decode_width,
                         logits_dtype=logits_dtype,
                         indices=decode_metadata.indices,
                     )
