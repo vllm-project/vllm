@@ -78,6 +78,8 @@ pub enum Error {
         rank: u32,
         connected_ranks: Vec<u32>,
     },
+    #[error("the engine of data parallel rank {rank} does not publish KV cache events")]
+    KvEventsNotPublished { rank: u32 },
     #[error("engine-core output dispatcher closed: {message}")]
     DispatcherClosed { message: String },
     #[error("engine-core client is closed: {message}")]

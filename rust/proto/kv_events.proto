@@ -22,17 +22,11 @@ service KvEvents {
   // FAILED_PRECONDITION: the engine does not publish KV cache events.
   // UNAVAILABLE: the engine's publisher did not answer, or the server is
   //   shutting down.
-  rpc SubscribeKvEvents (SubscribeKvEventsRequest) returns (stream SubscribeKvEventsResponse) {}
+  rpc SubscribeKvEvents (SubscribeKvEventsRequest) returns (stream KvEventBatch) {}
 }
 
 message SubscribeKvEventsRequest {
   uint32 data_parallel_rank = 1;
-}
-
-message SubscribeKvEventsResponse {
-  oneof item {
-    KvEventBatch batch = 1;
-  }
 }
 
 // `KVEventBatch` (`[ts, events, data_parallel_rank]`) and its sequence number.

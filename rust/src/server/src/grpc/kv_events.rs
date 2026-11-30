@@ -1,26 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-mod relay;
-
-use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::Stream;
 use thiserror_ext::AsReport as _;
-use tokio::sync::OnceCell;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use tracing::warn;
-use vllm_engine_core_client::protocol::handshake::KvEventsConfig;
+use vllm_engine_core_client::Error as EngineCoreError;
+use vllm_engine_core_client::kv_events::SequencedKvEventBatch;
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
 };
 
-use self::relay::KvEventRelay;
 use super::{KvEventsServer, pb};
 use crate::state::AppState;
 
@@ -29,97 +25,62 @@ pub(crate) type KvEventsGrpcService = KvEventsServer<KvEventsServiceImpl>;
 /// gRPC KV event service: re-publishes each engine's ZMQ KV events as typed
 /// streams.
 pub struct KvEventsServiceImpl {
-    /// By data-parallel rank: the private address its engine publishes on for
-    /// this frontend, and its relay, started by its first subscriber.
-    ranks: BTreeMap<u32, (Option<PublisherAddress>, OnceCell<KvEventRelay>)>,
+    state: Arc<AppState>,
     /// Ends the streams, which would otherwise hold up a graceful shutdown.
     shutdown: CancellationToken,
 }
 
-/// Where an engine publishes its KV events for this frontend.
-pub(super) struct PublisherAddress {
-    endpoint: String,
-    topic: String,
-}
-
-impl PublisherAddress {
-    /// The private address of an engine that publishes KV events to this
-    /// frontend, as its ZMQ publisher reports it bound.
-    pub(super) fn of(config: Option<&KvEventsConfig>) -> Option<Self> {
-        let config =
-            config.filter(|config| config.enable_kv_cache_events && config.publisher == "zmq")?;
-        Some(Self {
-            endpoint: config.frontend_endpoint.clone()?,
-            topic: config.topic.clone(),
-        })
-    }
-}
-
 impl KvEventsServiceImpl {
     pub fn new(state: Arc<AppState>, shutdown: CancellationToken) -> Self {
-        let ranks = (state.engine_core_client().ready_responses().into_iter())
-            .map(|ready| {
-                let publisher = PublisherAddress::of(ready.kv_events_config.as_ref());
-                (ready.data_parallel_rank, (publisher, OnceCell::new()))
-            })
-            .collect();
-        Self { ranks, shutdown }
+        Self { state, shutdown }
     }
 }
 
 #[tonic::async_trait]
 impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
     type SubscribeKvEventsStream =
-        Pin<Box<dyn Stream<Item = Result<pb::SubscribeKvEventsResponse, Status>> + Send>>;
+        Pin<Box<dyn Stream<Item = Result<pb::KvEventBatch, Status>> + Send>>;
 
     async fn subscribe_kv_events(
         &self,
         request: Request<pb::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
-        let request = request.into_inner();
-        let rank = request.data_parallel_rank;
-        let (publisher, relay) = self.ranks.get(&rank).ok_or_else(|| {
-            Status::invalid_argument(format!(
-                "data parallel rank {rank} is not connected to this frontend; \
-                 connected ranks: {:?}",
-                self.ranks.keys().collect::<Vec<_>>()
-            ))
-        })?;
-        let publisher = publisher.as_ref().ok_or_else(|| {
-            Status::failed_precondition(format!(
-                "the engine of rank {rank} does not publish KV cache events; \
-                 enable them with --kv-events-config"
-            ))
-        })?;
-        // A failed connect is retried by the next subscriber.
-        let relay =
-            relay
-                .get_or_try_init(|| KvEventRelay::connect(publisher))
-                .await
-                .map_err(|error| {
-                    Status::unavailable(format!(
-                        "failed to connect to the KV event publisher of rank {rank}: {}",
-                        error.as_report()
-                    ))
-                })?;
+        let rank = request.into_inner().data_parallel_rank;
+        let live = (self.state.engine_core_client().subscribe_kv_events(rank).await)
+            .map_err(|error| subscribe_status(rank, error))?;
 
         Ok(Response::new(Box::pin(kv_event_responses(
-            relay.subscribe(),
+            live,
             rank,
             self.shutdown.clone(),
         ))))
     }
 }
 
+fn subscribe_status(rank: u32, error: EngineCoreError) -> Status {
+    match error {
+        EngineCoreError::InvalidDataParallelRank { .. } => {
+            Status::invalid_argument(error.to_report_string())
+        }
+        EngineCoreError::KvEventsNotPublished { .. } => Status::failed_precondition(format!(
+            "{}; enable them with --kv-events-config",
+            error.as_report()
+        )),
+        // A failed connect is retried by the next subscriber.
+        error => Status::unavailable(format!(
+            "failed to connect to the KV event publisher of rank {rank}: {}",
+            error.as_report()
+        )),
+    }
+}
+
 #[try_stream]
 async fn kv_event_responses(
-    mut live: broadcast::Receiver<Arc<pb::KvEventBatch>>,
+    mut live: broadcast::Receiver<Arc<SequencedKvEventBatch>>,
     data_parallel_rank: u32,
     shutdown: CancellationToken,
-    mut y: TryYielder<pb::SubscribeKvEventsResponse, Status>,
+    mut y: TryYielder<pb::KvEventBatch, Status>,
 ) -> Result<(), Status> {
-    use pb::subscribe_kv_events_response::Item;
-
     loop {
         let batch = tokio::select! {
             _ = shutdown.cancelled() => {
@@ -127,8 +88,11 @@ async fn kv_event_responses(
             }
             batch = live.recv() => batch,
         };
-        let batch = match batch {
-            Ok(batch) => batch,
+        let SequencedKvEventBatch {
+            sequence_number,
+            batch,
+        } = match batch {
+            Ok(batch) => Arc::unwrap_or_clone(batch),
             // The subscriber sees the skipped batches as a gap in sequence numbers.
             Err(RecvError::Lagged(skipped)) => {
                 warn!(data_parallel_rank, skipped, "KV event subscriber lagged");
@@ -138,10 +102,7 @@ async fn kv_event_responses(
                 return Err(Status::unavailable("the KV event relay stopped"));
             }
         };
-        y.yield_ok(pb::SubscribeKvEventsResponse {
-            item: Some(Item::Batch(Arc::unwrap_or_clone(batch))),
-        })
-        .await;
+        y.yield_ok(batch_to_proto(sequence_number, batch)).await;
     }
 }
 

@@ -4290,12 +4290,7 @@ async fn subscribe_kv_events(service: &KvEventsServiceImpl) -> Result<KvEventStr
 }
 
 async fn next_kv_event_batch(stream: &mut KvEventStream) -> Result<pb::KvEventBatch, Status> {
-    use pb::subscribe_kv_events_response::Item;
-
-    match stream.next().await.expect("the stream never ends on its own")?.item {
-        Some(Item::Batch(batch)) => Ok(batch),
-        other => panic!("expected a batch, got {other:?}"),
-    }
+    stream.next().await.expect("the stream never ends on its own")
 }
 
 fn kv_event_batch(events: Vec<KvCacheEvent>) -> KvEventBatch {
