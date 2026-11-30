@@ -52,6 +52,7 @@ from ..utils import reserve_tokens
 from .protocol import RerankRequest, ScoreRequest, ScoringRequest
 from .types import ScoreData, ScoreInput, ScoringData
 from .utils import (
+    apply_post_tokenization_to_token_type_ids,
     compress_token_type_ids,
     compute_maxsim_score,
     get_num_special_tokens_for_pair,
@@ -65,45 +66,6 @@ from .utils import (
 logger = init_logger(__name__)
 
 ScoringServeContext: TypeAlias = PoolingServeContext[ScoringRequest]
-
-
-def _apply_post_tokenization_to_token_type_ids(
-    tokenizer: Any,
-    tok_params: TokenizeParams,
-    token_type_ids: list[int],
-) -> list[int]:
-    # Must stay in the same order as `TokenizeParams._validate_tokens`, which
-    # truncates before padding. These ids are parallel to the prompt tokens
-    # and locate the query/document boundary for the cross-encoder; applying
-    # the two steps in a different order silently misplaces that boundary.
-    max_length = tok_params.truncate_prompt_tokens
-    if max_length is not None and max_length < 0:
-        max_length = tok_params.max_input_tokens
-
-    if max_length is not None and max_length < len(token_type_ids):
-        if max_length == 0:
-            token_type_ids = token_type_ids[:0]
-        else:
-            side = tok_params.truncation_side or (
-                tokenizer.truncation_side if tokenizer is not None else None
-            )
-            token_type_ids = (
-                token_type_ids[-max_length:]
-                if side == "left"
-                else token_type_ids[:max_length]
-            )
-
-    pad_length = tok_params.pad_prompt_tokens
-    if pad_length is not None and pad_length < 0:
-        pad_length = tok_params.max_input_tokens
-
-    if pad_length is not None and pad_length > len(token_type_ids):
-        pad_token_type_id = getattr(tokenizer, "pad_token_type_id", 0) or 0
-        token_type_ids = token_type_ids + [pad_token_type_id] * (
-            pad_length - len(token_type_ids)
-        )
-
-    return token_type_ids
 
 
 class ScoringIOProcessor(PoolingIOProcessor):
@@ -472,23 +434,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         self.supports_score_template = supports_score_template(model)
         self.model = model if self.supports_score_template else None
         self.use_sep_token = self.model_config.use_sep_token
-
-        self.saved_chat_template: str | None = None
-        self.saved_chat_template_kwargs: dict[str, Any] = {}
-        if not self.supports_score_template:
-            try:
-                self.saved_chat_template, self.saved_chat_template_kwargs = (
-                    self._get_saved_chat_template()
-                )
-            except ValueError:
-                # An explicit chat template takes precedence anyway.
-                if self.chat_template is None:
-                    raise
+        self.load_sentence_transformers_config()
 
         if (
             getattr(self.model_config.hf_config, "is_original_qwen3_reranker", False)
             and self.chat_template is None
-            and self.saved_chat_template is None
         ):
             suggested_template = (
                 "examples/pooling/score/template/qwen3_vl_reranker.jinja"
@@ -504,40 +454,49 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 suggested_template,
             )
 
-    def _get_saved_chat_template(self) -> tuple[str | None, dict[str, Any]]:
-        """Get the chat template and kwargs declared by the Sentence
-        Transformers config, if any."""
-        saved_kwargs = get_sentence_transformers_chat_template_kwargs(
+    def load_sentence_transformers_config(self) -> None:
+        """Adopt the Sentence Transformers config as a fallback for defaults."""
+        # Explicit defaults take precedence: only fields that are None are filled
+        # in from `load_sentence_transformers_config`.
+        if self.chat_template is not None and self.template_kwargs is not None:
+            # Both defaults already supplied; nothing to adopt.
+            return
+
+        st_kwargs = get_sentence_transformers_chat_template_kwargs(
             self.model_config.model, self.model_config.revision
         )
-        if saved_kwargs is None:
-            return None, {}
+        if st_kwargs is None:
+            return
 
-        saved_kwargs = dict(saved_kwargs)
-        name = saved_kwargs.pop("chat_template", None)
-        if name == "default":
-            name = None
-        template = resolve_chat_template(
-            self.tokenizer,
-            chat_template=name,
-            tools=None,
-            model_config=self.model_config,
-        )
-        # Hugging Face returns an unknown template name unchanged.
-        if template is None or template == name:
-            raise ValueError(
-                "The Sentence Transformers config declares message inputs, but "
-                f"the checkpoint has no {name or 'default'!r} chat template."
-            )
+        st_kwargs = dict(st_kwargs)
+        template_name = st_kwargs.pop("chat_template", None)
+        if template_name == "default":
+            template_name = None
 
         if self.chat_template is None:
+            template = resolve_chat_template(
+                self.tokenizer,
+                chat_template=template_name,
+                tools=None,
+                model_config=self.model_config,
+            )
+            # Hugging Face returns an unknown template name unchanged.
+            if template is None or template == template_name:
+                raise ValueError(
+                    "The Sentence Transformers config declares message inputs, "
+                    f"but the checkpoint has no {template_name or 'default'!r} "
+                    "chat template."
+                )
             logger.info_once(
                 "Scoring with the %r chat template declared by the Sentence "
                 "Transformers config. Its suffix is not restored after "
                 "truncation; use max_tokens_per_doc to truncate documents.",
-                name or "default",
+                template_name or "default",
             )
-        return template, saved_kwargs
+            self.chat_template = template
+
+        if self.template_kwargs is None:
+            self.template_kwargs = st_kwargs
 
     #######################################
     # online APIs
@@ -642,17 +601,6 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
 
         return request_factory, num_requests
 
-    #######################################
-    # helpers
-
-    @cached_property
-    def num_post_process_tokens(self) -> int:
-        if self.model is None:
-            return 0
-        probe = TokensPrompt(prompt_token_ids=[])
-        self.model.post_process_tokens(probe)
-        return len(probe["prompt_token_ids"])
-
     def render(
         self,
         render_params: EncodeCMPLRenderParams
@@ -666,15 +614,8 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         render_params = cast(ScoringRenderParams, render_params)
 
         arrival_time = time.time()
-
-        tok_params = render_params["tok_params"]
-        params = render_params["params"]
         prompt_extras = render_params["prompt_extras"]
-
-        # Leave room for the tokens that post_process_tokens appends after
-        # truncation (e.g. the JinaVL score token), so the limits count them.
-        if self.num_post_process_tokens:
-            tok_params = reserve_tokens(tok_params, self.num_post_process_tokens)
+        tok_params = self._reserve_post_process_tokens(render_params["tok_params"])
 
         _, engine_prompt = self.get_score_prompt(
             data_1=render_params["data_1"],
@@ -694,29 +635,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         if self.model is not None:
             self.model.post_process_tokens(engine_prompt)
 
-        if token_type_ids := engine_prompt.pop("token_type_ids", None):
-            params = params.clone()
-            compressed = compress_token_type_ids(
-                _apply_post_tokenization_to_token_type_ids(
-                    self.tokenizer, tok_params, token_type_ids
-                )
-            )
-            params.extra_kwargs = {
-                **(params.extra_kwargs or {}),
-                "compressed_token_type_ids": compressed,
-            }
-
-        engine_prompt_extras = (
-            {
-                k: v
-                for k in ("mm_processor_kwargs", "cache_salt")
-                if (v := prompt_extras.get(k)) is not None
-            }
-            if prompt_extras
-            else None
+        params = self._maybe_compress_token_type_ids(
+            engine_prompt, render_params["params"], tok_params
         )
 
-        if engine_prompt_extras:
+        if engine_prompt_extras := render_params["prompt_extras"]:
             target_prompt = extract_target_prompt(self.model_config, engine_prompt)
             target_prompt.update(engine_prompt_extras)
 
@@ -729,6 +652,220 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             priorities=render_params["priorities"],
         )
 
+    #######################################
+    # helpers
+
+    def _maybe_compress_token_type_ids(
+        self,
+        engine_prompt: TokensPrompt,
+        params: PoolingParams,
+        tok_params: TokenizeParams,
+    ) -> PoolingParams:
+        if token_type_ids := engine_prompt.pop("token_type_ids", None):
+            params = params.clone()
+            compressed = compress_token_type_ids(
+                apply_post_tokenization_to_token_type_ids(
+                    self.tokenizer, tok_params, token_type_ids
+                )
+            )
+            params.extra_kwargs = {
+                **(params.extra_kwargs or {}),
+                "compressed_token_type_ids": compressed,
+            }
+        return params
+
+    @cached_property
+    def num_post_process_tokens(self) -> int:
+        if self.model is None:
+            return 0
+        probe = TokensPrompt(prompt_token_ids=[])
+        self.model.post_process_tokens(probe)
+        return len(probe["prompt_token_ids"])
+
+    def _reserve_post_process_tokens(
+        self, tok_params: TokenizeParams
+    ) -> TokenizeParams:
+        # Leave room for the tokens that post_process_tokens appends after
+        # truncation (e.g. the JinaVL score token), so the limits count them.
+        if not self.num_post_process_tokens:
+            return tok_params
+        return reserve_tokens(tok_params, self.num_post_process_tokens)
+
+    def _resolve_chat_template_config(
+        self,
+        chat_template: str | None,
+        chat_template_kwargs: dict[str, Any] | None,
+        chat_template_content_format: ChatTemplateContentFormatOption | None,
+    ) -> tuple[str | None, dict[str, Any], ChatTemplateContentFormat]:
+        """Resolve the effective chat template, its kwargs, and content format.
+
+        ``self.chat_template`` and ``self.template_kwargs`` already include the
+        Sentence Transformers fallback applied at initialization, so this only
+        layers per-request kwargs on top. ``content_format`` falls back to
+        ``"string"`` when no template is in effect.
+        """
+        chat_template_kwargs = merge_kwargs(self.template_kwargs, chat_template_kwargs)
+
+        if chat_template is None:
+            return chat_template, chat_template_kwargs, "string"
+
+        given_format = chat_template_content_format or self.chat_template_content_format
+        content_format = (
+            resolve_chat_template_content_format(
+                chat_template,
+                tools=None,
+                given_format=given_format,
+                tokenizer=self.tokenizer,
+                model_config=self.model_config,
+            )
+            if given_format == "auto"
+            else given_format
+        )
+        return chat_template, chat_template_kwargs, content_format
+
+    def _prepare_conversation(
+        self,
+        data_1: ScoreData,
+        data_2: ScoreData,
+        content_format: ChatTemplateContentFormat,
+        max_tokens_per_query: int,
+        max_tokens_per_doc: int,
+    ):
+        """Parse the (query, doc) pair into a conversation and truncate text."""
+        conversation, mm_data, mm_uuids = parse_score_messages(
+            data_1, data_2, self.model_config, content_format
+        )
+
+        # Limit text before composing the pair, preserving image blocks.
+        for message, limit in zip(
+            conversation, (max_tokens_per_query, max_tokens_per_doc)
+        ):
+            if limit > 0:
+                assert message["content"] is not None
+                message["content"] = truncate_score_content(
+                    message["content"], self.tokenizer, limit
+                )
+        return conversation, mm_data, mm_uuids
+
+    def _encode_pair_default(
+        self,
+        prompt_1: str,
+        prompt_2: str,
+        encode_kwargs: dict[str, Any],
+        max_tokens_per_doc: int,
+    ) -> tuple[str, dict[str, Any]]:
+        """Encode the pair with the tokenizer, without a chat template."""
+        assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
+        tokenizer = self.tokenizer
+        local_kwargs = encode_kwargs.copy()
+
+        if self.supports_score_template:
+            assert self.model is not None
+            full_prompt = self.model.get_score_template(prompt_1, prompt_2)
+            if full_prompt is None:
+                raise ValueError("Get empty score template from model")
+            prompt_inputs = tokenizer(full_prompt, **local_kwargs)
+        elif self.use_sep_token:
+            # cross_encoder models defaults to using separating token.
+            if max_tokens_per_doc > 0 and isinstance(prompt_2, str):
+                query_tokens = tokenizer.encode(prompt_1, add_special_tokens=False)
+                num_special = (
+                    get_num_special_tokens_for_pair(tokenizer)
+                    if local_kwargs.get("add_special_tokens", True)
+                    else 0
+                )
+                doc_limit_max_length = (
+                    len(query_tokens) + max_tokens_per_doc + num_special
+                )
+                existing_max_length = local_kwargs.get("max_length")
+                if existing_max_length is not None:
+                    effective_max_length = min(
+                        doc_limit_max_length, existing_max_length
+                    )
+                else:
+                    effective_max_length = doc_limit_max_length
+                if len(query_tokens) + num_special < effective_max_length:
+                    local_kwargs["truncation"] = "only_second"
+                    local_kwargs["max_length"] = effective_max_length
+
+            prompt_inputs = tokenizer(text=prompt_1, text_pair=prompt_2, **local_kwargs)
+            full_prompt = tokenizer.decode(prompt_inputs["input_ids"])
+        else:
+            # `llm as reranker` defaults to not using separating token.
+            full_prompt = prompt_1 + prompt_2
+            prompt_inputs = tokenizer(text=full_prompt, **local_kwargs)
+        return full_prompt, prompt_inputs
+
+    def _encode_pair_with_chat_template(
+        self,
+        conversation,
+        mm_data,
+        mm_uuids,
+        chat_template: str,
+        chat_template_kwargs: dict[str, Any],
+        encode_kwargs: dict[str, Any],
+        data_1: ScoreData,
+        data_2: ScoreData,
+        max_tokens_per_query: int,
+        max_tokens_per_doc: int,
+    ):
+        """Encode the pair via a chat template, falling back to the default
+        (template-less) encoding when no template can be resolved."""
+        tokenizer = self.tokenizer
+        try:
+            _safe_kwargs = chat_template_kwargs or {}
+            _reserved = {"chat_template", "tools", "tokenize"}
+            _unexpected = _reserved & _safe_kwargs.keys()
+            if _unexpected:
+                raise ValueError(
+                    "chat_template_kwargs contains reserved keys that "
+                    f"conflict with fixed scorer arguments: {_unexpected}"
+                )
+            full_prompt = safe_apply_chat_template(
+                self.model_config,
+                tokenizer,
+                conversation,
+                chat_template=chat_template,
+                tools=None,
+                tokenize=False,
+                **_safe_kwargs,
+            )
+            prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
+            return full_prompt, prompt_inputs, mm_data, mm_uuids
+        except ChatTemplateResolutionError:
+            conversation, mm_data, mm_uuids = parse_score_messages(
+                data_1, data_2, self.model_config
+            )
+            prompt_1, prompt_2 = (message["content"] for message in conversation)
+            assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
+            if max_tokens_per_query > 0:
+                prompt_1 = truncate_text_to_tokens(
+                    prompt_1, tokenizer, max_tokens_per_query
+                )
+            if max_tokens_per_doc > 0:
+                prompt_2 = truncate_text_to_tokens(
+                    prompt_2, tokenizer, max_tokens_per_doc
+                )
+            full_prompt, prompt_inputs = self._encode_pair_default(
+                prompt_1, prompt_2, encode_kwargs, max_tokens_per_doc
+            )
+            return full_prompt, prompt_inputs, mm_data, mm_uuids
+
+    def _build_engine_prompt(
+        self,
+        prompt_inputs: dict[str, Any],
+        mm_data,
+        mm_uuids,
+    ) -> TokensPrompt:
+        engine_prompt = TokensPrompt(prompt_token_ids=prompt_inputs["input_ids"])
+        if (token_type_ids := prompt_inputs.get("token_type_ids")) is not None:
+            engine_prompt["token_type_ids"] = token_type_ids
+        if mm_data is not None:
+            engine_prompt["multi_modal_data"] = mm_data
+        if mm_uuids is not None:
+            engine_prompt["multi_modal_uuids"] = mm_uuids
+        return engine_prompt
+
     def get_score_prompt(
         self,
         data_1: ScoreData,
@@ -740,93 +877,21 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         chat_template_kwargs: dict[str, Any] | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption | None = None,
     ):
-        model_config = self.model_config
-        tokenizer = self.tokenizer
-
-        chat_template_kwargs = merge_kwargs(self.template_kwargs, chat_template_kwargs)
-        if chat_template is None and self.saved_chat_template is not None:
-            chat_template = self.saved_chat_template
-            chat_template_kwargs = merge_kwargs(
-                self.saved_chat_template_kwargs, chat_template_kwargs
+        chat_template, chat_template_kwargs, content_format = (
+            self._resolve_chat_template_config(
+                chat_template,
+                chat_template_kwargs,
+                chat_template_content_format,
             )
-
-        given_format = chat_template_content_format or self.chat_template_content_format
-        content_format: ChatTemplateContentFormat = "string"
-        if chat_template is not None:
-            content_format = (
-                resolve_chat_template_content_format(
-                    chat_template,
-                    tools=None,
-                    given_format=given_format,
-                    tokenizer=tokenizer,
-                    model_config=model_config,
-                )
-                if given_format == "auto"
-                else given_format
-            )
-
-        conversation, mm_data, mm_uuids = parse_score_messages(
-            data_1, data_2, model_config, content_format
         )
 
-        # Limit text before composing the pair, preserving image blocks.
-        for message, limit in zip(
-            conversation, (max_tokens_per_query, max_tokens_per_doc)
-        ):
-            if limit > 0:
-                assert message["content"] is not None
-                message["content"] = truncate_score_content(
-                    message["content"], tokenizer, limit
-                )
-
-        prompt_1, prompt_2 = (message["content"] for message in conversation)
-
-        def default_tokenizer_encode():
-            assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
-            local_kwargs = encode_kwargs.copy()
-
-            if self.supports_score_template:
-                assert self.model is not None
-                full_prompt = self.model.get_score_template(prompt_1, prompt_2)
-                if full_prompt is None:
-                    raise ValueError("Get empty score template from model")
-
-                prompt_inputs = tokenizer(full_prompt, **local_kwargs)
-            else:
-                if self.use_sep_token:
-                    # cross_encoder models defaults to using separating token.
-                    if max_tokens_per_doc > 0 and isinstance(prompt_2, str):
-                        query_tokens = tokenizer.encode(
-                            prompt_1, add_special_tokens=False
-                        )
-                        num_special = (
-                            get_num_special_tokens_for_pair(tokenizer)
-                            if local_kwargs.get("add_special_tokens", True)
-                            else 0
-                        )
-                        doc_limit_max_length = (
-                            len(query_tokens) + max_tokens_per_doc + num_special
-                        )
-                        existing_max_length = local_kwargs.get("max_length")
-                        if existing_max_length is not None:
-                            effective_max_length = min(
-                                doc_limit_max_length, existing_max_length
-                            )
-                        else:
-                            effective_max_length = doc_limit_max_length
-                        if len(query_tokens) + num_special < effective_max_length:
-                            local_kwargs["truncation"] = "only_second"
-                            local_kwargs["max_length"] = effective_max_length
-
-                    prompt_inputs = tokenizer(
-                        text=prompt_1, text_pair=prompt_2, **local_kwargs
-                    )
-                    full_prompt = tokenizer.decode(prompt_inputs["input_ids"])
-                else:
-                    # `llm as reranker` defaults to not using separating token.
-                    full_prompt = prompt_1 + prompt_2
-                    prompt_inputs = tokenizer(text=full_prompt, **local_kwargs)
-            return full_prompt, prompt_inputs
+        conversation, mm_data, mm_uuids = self._prepare_conversation(
+            data_1,
+            data_2,
+            content_format,
+            max_tokens_per_query,
+            max_tokens_per_doc,
+        )
 
         # FIXME: For now, we only apply a template when one is explicitly provided,
         # either directly or by the Sentence Transformers config.
@@ -834,57 +899,27 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         # inherit junk templates from their base LLM, which breaks both the models
         # and the tests that use them.
         if chat_template is None:
-            full_prompt, prompt_inputs = default_tokenizer_encode()
+            prompt_1, prompt_2 = (message["content"] for message in conversation)
+            full_prompt, prompt_inputs = self._encode_pair_default(
+                prompt_1, prompt_2, encode_kwargs, max_tokens_per_doc
+            )
         else:
-            # FIXME:
-            # Try applying a score template from the CLI arg or tokenizer_config.json
-            # If that fails because there is no such template,
-            # fall back to the default implementation.
-            try:
-                _safe_kwargs = chat_template_kwargs or {}
-                _reserved = {"chat_template", "tools", "tokenize"}
-                _unexpected = _reserved & _safe_kwargs.keys()
-                if _unexpected:
-                    raise ValueError(
-                        "chat_template_kwargs contains reserved keys that "
-                        f"conflict with fixed scorer arguments: {_unexpected}"
-                    )
-                full_prompt = safe_apply_chat_template(
-                    model_config,
-                    tokenizer,
+            full_prompt, prompt_inputs, mm_data, mm_uuids = (
+                self._encode_pair_with_chat_template(
                     conversation,
-                    chat_template=chat_template,
-                    tools=None,
-                    tokenize=False,
-                    **_safe_kwargs,
+                    mm_data,
+                    mm_uuids,
+                    chat_template,
+                    chat_template_kwargs,
+                    encode_kwargs,
+                    data_1,
+                    data_2,
+                    max_tokens_per_query,
+                    max_tokens_per_doc,
                 )
-                prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
-            except ChatTemplateResolutionError:
-                conversation, mm_data, mm_uuids = parse_score_messages(
-                    data_1, data_2, model_config
-                )
-                prompt_1, prompt_2 = (message["content"] for message in conversation)
-                assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
-                if max_tokens_per_query > 0:
-                    prompt_1 = truncate_text_to_tokens(
-                        prompt_1, tokenizer, max_tokens_per_query
-                    )
-                if max_tokens_per_doc > 0:
-                    prompt_2 = truncate_text_to_tokens(
-                        prompt_2, tokenizer, max_tokens_per_doc
-                    )
-                full_prompt, prompt_inputs = default_tokenizer_encode()
+            )
 
-        engine_prompt = TokensPrompt(prompt_token_ids=prompt_inputs["input_ids"])
-
-        if (token_type_ids := prompt_inputs.get("token_type_ids")) is not None:
-            engine_prompt["token_type_ids"] = token_type_ids
-
-        if mm_data is not None:
-            engine_prompt["multi_modal_data"] = mm_data
-        if mm_uuids is not None:
-            engine_prompt["multi_modal_uuids"] = mm_uuids
-
+        engine_prompt = self._build_engine_prompt(prompt_inputs, mm_data, mm_uuids)
         return full_prompt, engine_prompt
 
 
