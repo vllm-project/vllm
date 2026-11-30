@@ -1505,8 +1505,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         num_tokens: torch.Tensor,
         **kwargs,
     ) -> list[torch.Tensor]:
-        # Rows per item, counted on the CPU from the prompt so splitting needs no
-        # sync. They differ from the patch counts for e.g. LlavaOnevision's anyres
         split_sizes = num_tokens.flatten().tolist()
         if isinstance(pixel_values, torch.Tensor):
             vision_embeddings = self._get_features(modality, pixel_values, **kwargs)
@@ -1566,21 +1564,19 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             get_modality_features = self._get_modality_embeddings(modality)
             features = get_modality_features(pixel_values, return_dict=True, **kwargs)
         embeddings = features.pooler_output
-        if self.deepstack_num_levels:
-            # Carried alongside the embeddings so the encoder cache keeps them together
-            if not (deepstack := getattr(features, "deepstack_features", None)):
-                logger.warning_once(
-                    "The %s encoder returned no `deepstack_features`, so DeepStack "
-                    "features will be ignored and outputs may be degraded.",
-                    modality,
-                )
-            elif isinstance(embeddings, torch.Tensor):
-                embeddings = torch.cat([embeddings, *deepstack], dim=-1)
-            else:
-                embeddings = [
-                    torch.cat(item, dim=-1) for item in zip(embeddings, *deepstack)
-                ]
-        return embeddings
+        if not self.deepstack_num_levels:
+            return embeddings
+        # Carried alongside the embeddings so the encoder cache keeps them together
+        if not (deepstack := getattr(features, "deepstack_features", None)):
+            logger.warning_once(
+                "The %s encoder returned no `deepstack_features`, so DeepStack "
+                "features will be ignored and outputs may be degraded.",
+                modality,
+            )
+            return embeddings
+        if isinstance(embeddings, torch.Tensor):
+            return torch.cat([embeddings, *deepstack], dim=-1)
+        return [torch.cat(item, dim=-1) for item in zip(embeddings, *deepstack)]
 
     def embed_multimodal(self, **kwargs) -> MultiModalEmbeddings:
         # Each helper detects its own inputs. We are called once per modality, so the
