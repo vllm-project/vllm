@@ -907,6 +907,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and current_platform.is_cuda_alike()
             ):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
+            elif (
+                current_platform.is_cpu()
+                and self.model_config.dtype == torch.bfloat16
+                and not self.num_spec
+                and not self.cache_config.use_replayssm
+                and self.conv_kernel_size - 1 <= 64
+            ):
+                # The native CPU recurrence can save state after each 64-token chunk.
+                self._checkpoint_alignment = 64
             elif self.gdn_prefill_backend == "sycl":
                 from vllm._xpu_ops import SYCL_GDN_CHECKPOINT_ALIGNMENT
 

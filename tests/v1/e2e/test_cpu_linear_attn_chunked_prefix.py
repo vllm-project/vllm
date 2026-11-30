@@ -125,8 +125,15 @@ def test_prefix_cache_hit_reaches_last_full_block():
     num_tokens = block_size + block_size // 2
     assert num_tokens <= 2048
     prompt = TokensPrompt(prompt_token_ids=[1000 + i for i in range(num_tokens)])
-    sp = SamplingParams(max_tokens=1)
-    hits = [llm.generate(prompt, sp)[0].num_cached_tokens for _ in range(2)]
+    sp = SamplingParams(max_tokens=1, temperature=0, logprobs=NUM_LOGPROBS)
+    cold = llm.generate(prompt, sp)[0]
+    warm = llm.generate(prompt, sp)[0]
     del llm
 
-    assert hits == [0, block_size]
+    assert [cold.num_cached_tokens, warm.num_cached_tokens] == [0, block_size]
+    check_logprobs_close(
+        outputs_0_lst=_tuples([cold]),
+        outputs_1_lst=_tuples([warm]),
+        name_0="cold",
+        name_1="checkpoint",
+    )

@@ -14,6 +14,8 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 ## Hybrid Mamba models
 
+When serving Qwen3.5 with BF16 on CPU and speculative decoding disabled, vLLM can save the recurrent and convolution states during prefill. If the reusable prefix ends on a 64-token boundary within the current query, eligible requests can process the remaining prompt in the same forward pass.
+
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
 
 This helps when many requests share a long system prompt and then diverge. It is off by default, and takes effect only when all of the following hold:
