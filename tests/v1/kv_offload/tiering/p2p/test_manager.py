@@ -3562,9 +3562,11 @@ def _peer_hit(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("fetch", [False, True])
-def test_peer_lookup_counts_as_demand_only_after_fetch(fetch):
+def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
     key = OffloadKey(b"resident")
-    consumer, tiering = _producer_with_cpu_hit(key, tier_poll_interval_s=0)
+    consumer, tiering = _producer_with_cpu_hit(
+        key, tier_poll_interval_s=0, manager_lock=manager_lock
+    )
     try:
         ctx = _peer_hit(consumer, tiering, key, step_producer=True)
         if fetch:
@@ -3597,10 +3599,12 @@ def test_peer_lookup_counts_as_demand_only_after_fetch(fetch):
 
 
 @pytest.mark.cpu_test
-def test_pd_store_counts_only_fetched_keys_as_demand():
+def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
     """A prefiller job stores two keys and the decoder fetches one of them."""
     fetched, unfetched = OffloadKey(b"fetched"), OffloadKey(b"unfetched")
-    consumer, tiering = _producer_with_cpu_hit(fetched, tier_poll_interval_s=0)
+    consumer, tiering = _producer_with_cpu_hit(
+        fetched, tier_poll_interval_s=0, manager_lock=manager_lock
+    )
     (producer,) = tiering.secondary_tiers
     primary = tiering.primary_tier
     step_end = ScheduleEndContext([], ())
