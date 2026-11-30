@@ -136,7 +136,7 @@ def _image_pil_parts_to_urls(
     converted = []
     for message in messages:
         content = message.get("content")
-        if isinstance(content, list):
+        if isinstance(content, (list, tuple)):
             message = cast(
                 "ChatCompletionMessageParam",
                 {**message, "content": [convert(part) for part in content]},

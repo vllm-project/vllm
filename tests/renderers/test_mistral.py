@@ -204,14 +204,26 @@ def test_apply_mistral_chat_template_thinking_chunk():
 
 
 @pytest.mark.parametrize(
-    ("exif_orientation", "part_type"),
-    [(None, "image_pil"), (6, None)],
-    ids=["image_pil", "exif_rotated_untyped"],
+    ("exif_orientation", "part_type", "content_type"),
+    [
+        (None, "image_pil", list),
+        (6, None, list),
+        (None, "image_pil", tuple),
+        (None, None, tuple),
+    ],
+    ids=[
+        "image_pil_list",
+        "exif_rotated_untyped",
+        "image_pil_tuple",
+        "untyped_tuple",
+    ],
 )
 def test_render_chat_image_pil_matches_image_url(
-    exif_orientation: int | None, part_type: str | None
+    exif_orientation: int | None,
+    part_type: str | None,
+    content_type: type[list] | type[tuple],
 ) -> None:
-    """`LLM.chat` `image_pil` parts render like the same image as `image_url`."""
+    """`image_pil` parts render like the same image as `image_url`."""
     model_id = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
     model_config = ModelConfig(model=model_id, max_model_len=4096)
     renderer = MistralRenderer(
@@ -231,7 +243,7 @@ def test_render_chat_image_pil_matches_image_url(
     def render(image_part: dict[str, Any]) -> dict[str, Any]:
         message = {
             "role": "user",
-            "content": [{"type": "text", "text": "Describe"}, image_part],
+            "content": content_type([{"type": "text", "text": "Describe"}, image_part]),
         }
         _, prompts = renderer.render_chat([[message]], ChatParams())  # type: ignore[list-item]
         return prompts[0]
