@@ -10,6 +10,16 @@ image:
   # -- Container launch command
   command: ["vllm", "serve", "/data/", "--served-model-name", "opt-125m", "--enforce-eager", "--dtype", "bfloat16", "--block-size", "16", "--host", "0.0.0.0", "--port", "8000"]
 
+# -- Image pull secrets for private container registries (e.g. ACR, ECR, GAR)
+imagePullSecrets: []
+# - name: my-registry-secret
+
+# -- Existing ServiceAccount name (e.g. for AKS Workload Identity, EKS IRSA, or GKE Workload Identity)
+serviceAccountName: ""
+
+# -- RuntimeClass for GPU pods (set to "" on clusters without an `nvidia` RuntimeClass, e.g. AKS default GPU pools)
+runtimeClassName: "nvidia"
+
 # -- Container port
 containerPort: 8000
 # -- Service name
