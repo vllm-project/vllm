@@ -97,10 +97,22 @@ the noise floor of uniform routing.
 ```
 
 - A bare file name is a plan shipped in
-  `vllm/models/deepseek_v41/amd/configs/`; anything else is a path.
-  `expert_plan_S49.npz` (S = 49 backbone slots per rank, 17 for the DSpark
-  draft layers) was fitted on one agentic workload (InferenceX AgentX at
-  concurrency 1024), which is why it is not the default.
+  `vllm/models/deepseek_v41/amd/configs/`; anything else is a path. Both
+  shipped plans have S = 49 backbone slots per rank (17 for the DSpark draft
+  layers) and were fitted on InferenceX AgentX, which is why neither is the
+  default:
+
+  | Plan | Fitted at concurrency |
+  | --- | --- |
+  | `expert_plan_S49.npz` | 1024 |
+  | `expert_plan_S49_c512.npz` | 512 |
+
+- Use the plan fitted at the concurrency you serve. The expert popularity,
+  and with it the best placement, shifts with the batch mix: on the c512
+  counts, `expert_plan_S49.npz` leaves a decode rank load max/mean of 1.15
+  (draft layers 1.35), where the c512 plan reaches 1.00. Decode is where this
+  shows: at c512 the c512 plan improves p90 interactivity by 4.5% over
+  `expert_plan_S49.npz` (AgentX, 3600 s).
 - The routers keep choosing logical experts; right before dispatch each id is
   remapped to one of its replicas by a hash of the route (deterministic, CUDA
   graph safe, uniform over the replicas). Replicas hold the same weights; the
@@ -141,9 +153,10 @@ the noise floor of uniform routing.
    `--slots` must stay at or below 63 for `fused_ep8`.
 3. Serve with `--kernel-config '{"amd_kernels": {"expert_perm": "/abs/path/my_plan.npz"}}'`.
 
-The shipped plan is reproducible:
-`--counts tests/models/deepseek_v41/amd/data/expert_counts_agentx_c1024.npz
---slots 49` writes the same arrays.
+The shipped plans are reproducible: `--slots 49` with
+`--counts tests/models/deepseek_v41/amd/data/expert_counts_agentx_c1024.npz`
+(`expert_plan_S49.npz`) or `.../expert_counts_agentx_c512.npz`
+(`expert_plan_S49_c512.npz`) writes the same arrays.
 
 ### Plan file format
 

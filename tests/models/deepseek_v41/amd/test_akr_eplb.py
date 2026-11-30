@@ -21,6 +21,16 @@ SHIPPED = os.path.join(P.CONFIG_DIR, "expert_plan_S49.npz")
 COUNTS = os.path.join(
     os.path.dirname(__file__), "data", "expert_counts_agentx_c1024.npz"
 )
+# every shipped plan and the counts it was fitted on
+SHIPPED_PLANS = [
+    (SHIPPED, COUNTS),
+    (
+        os.path.join(P.CONFIG_DIR, "expert_plan_S49_c512.npz"),
+        os.path.join(
+            os.path.dirname(__file__), "data", "expert_counts_agentx_c512.npz"
+        ),
+    ),
+]
 
 
 def _cfg(path: str):
@@ -243,11 +253,13 @@ def test_aiter_profile_registration(monkeypatch):
     mc.build_mega_moe_bundle_plan.cache_clear()
 
 
-def test_shipped_plan_balances_measured_load():
+@pytest.mark.parametrize("shipped,counts", SHIPPED_PLANS, ids=["c1024", "c512"])
+def test_shipped_plan_balances_measured_load(shipped, counts):
     """Routes drawn from the measured per-layer expert popularity through the
     replica selection: the per-rank load max/mean drops well below identity."""
-    plan = P.Plan(SHIPPED)
-    with np.load(COUNTS) as z:
+    plan = P.Plan(shipped)
+    assert plan.slots == {384: 49, 128: 17} and plan.world == 8
+    with np.load(counts) as z:
         tot = (z["counts_decode"] + z["counts_prefill"]).astype(np.float64)
     rng = np.random.default_rng(0)
     lam_id, lam_pl = [], []
@@ -267,15 +279,16 @@ def test_shipped_plan_balances_measured_load():
     assert np.mean(lam_pl) < 1.12 and np.mean(lam_pl) < np.mean(lam_id) - 0.2
 
 
-def test_planner_reproduces_shipped_plan(tmp_path, capsys):
+@pytest.mark.parametrize("shipped,counts", SHIPPED_PLANS, ids=["c1024", "c512"])
+def test_planner_reproduces_shipped_plan(shipped, counts, tmp_path, capsys):
     """The planner CLI on the measured counts writes the shipped plan's
     arrays, bit for bit."""
     from vllm.models.deepseek_v41.amd import akr_eplb_plan
 
     out = str(tmp_path / "plan.npz")
-    akr_eplb_plan.main(["--counts", COUNTS, "--out", out, "--slots", "49"])
+    akr_eplb_plan.main(["--counts", counts, "--out", out, "--slots", "49"])
     assert "slots per rank {384: 49, 128: 17}" in capsys.readouterr().out
-    with np.load(out) as got, np.load(SHIPPED) as want:
+    with np.load(out) as got, np.load(shipped) as want:
         for k in ("phys2log", "layer_ids", "draft_phys2log", "draft_layer_ids"):
             assert got[k].dtype == want[k].dtype and np.array_equal(got[k], want[k])
         assert int(got["world_size"]) == int(want["world_size"]) == 8
