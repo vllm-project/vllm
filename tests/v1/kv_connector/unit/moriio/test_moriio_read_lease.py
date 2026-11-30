@@ -81,7 +81,7 @@ def _prefill_worker() -> MoRIIOConnectorWorker:
     wrapper.done_remote_allocate_req_dict = {}
     wrapper._terminal_transfer_ids = OrderedDict()
     wrapper.paths = {}
-    wrapper.async_wait_reqid = lambda: None
+    vars(wrapper).update(async_wait_reqid=lambda: None)
 
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker.is_producer = True
@@ -91,6 +91,7 @@ def _prefill_worker() -> MoRIIOConnectorWorker:
     worker.transfer_id_to_request_id = {}
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
+    worker._completed_notification_owners = {}
     worker._pending_unmapped_acks = []
     worker.moriio_config = SimpleNamespace(defer_timeout=LEASE)
     worker._reqs_to_send = {}
@@ -207,10 +208,10 @@ def test_prefill_advertises_its_lease_and_caps_renewals(clock):
     params = {"do_remote_decode": True, "transfer_id": "tx-1"}
 
     held, out = _request_finished(scheduler, _req("r1", dict(params)), [[1, 2]])
-    assert held and out["remote_lease_duration"] == LEASE
+    assert held and out is not None and out["remote_lease_duration"] == LEASE
     assert set(scheduler._reqs_need_send) == {"r1"}
     held, out = _request_finished(scheduler, _req("r2", dict(params)), [[]])
-    assert not held and "remote_lease_duration" not in out
+    assert not held and out is not None and "remote_lease_duration" not in out
 
     # The scheduler leaves expiry to the lease and only caps renewals.
     output = SimpleNamespace(finished_sending=set())
@@ -224,6 +225,7 @@ def test_prefill_advertises_its_lease_and_caps_renewals(clock):
 
 def _decode_scheduler():
     vllm_config = create_vllm_config(role="kv_consumer", read_mode=True)
+    assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_connector_extra_config["defer_timeout"] = LEASE
     return create_scheduler(vllm_config)
 

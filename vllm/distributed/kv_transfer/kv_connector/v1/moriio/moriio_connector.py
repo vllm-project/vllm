@@ -3403,7 +3403,10 @@ class MoRIIOConnectorWorker:
             resolved_transfer_ids: set[TransferId] = set()
             for ack in finished_acks:
                 transfer_id = ack if isinstance(ack, str) else ack.transfer_id
-                if transfer_id in self._expired_read_leases:
+                if (
+                    self.mode == MoRIIOMode.READ
+                    and transfer_id in self._expired_read_leases
+                ):
                     logger.warning(
                         "Decode released transfer %s after its READ lease "
                         "expired; unless it computed the request locally, it "
@@ -4066,7 +4069,7 @@ class MoRIIOConnectorWorker:
     ) -> None:
         """Renew READ leases on every TP rank of each prefill DP rank."""
         # One renewal per prefill rank is enough; decode TP rank 0 sends it.
-        if self.tp_rank != 0:
+        if not renewals or self.tp_rank != 0:
             return
         for target, transfer_ids in renewals.items():
             remote_tp_size = target.tp_size or self.world_size
