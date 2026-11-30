@@ -361,6 +361,42 @@ def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
 
 
 @pytest.mark.skipif(
+    not is_fp4_marlin_supported(), reason="No NVFP4 W4A16 kernel on this platform."
+)
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_online_nvfp4_weight_only_linear_matches_dequantized_weight(
+    default_vllm_config,
+) -> None:
+    """The W4A16 GEMM computes `x @ dequant(W).T` with the online NVFP4 weight."""
+    default_vllm_config.model_config = SimpleNamespace(
+        quantization_config=None, dtype=torch.bfloat16
+    )
+    config = OnlineQuantizationConfig(quant_config_args(linear="nvfp4_weight_only"))
+    torch.manual_seed(0)
+    weight = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(8, 512, device="cuda", dtype=torch.bfloat16)
+    with torch.device("cuda"):
+        layer = ReplicatedLinear(
+            512,
+            256,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=config,
+            prefix="linear",
+        )
+    layer.weight.weight_loader(layer.weight, weight)
+
+    packed, scales, global_scale = _quantize_nvfp4(weight, weight_amax(weight))
+    dequantized = dequantize_to_dtype(
+        packed, scales, global_scale, torch.bfloat16, swizzle=False
+    )
+    ref = x.float() @ dequantized.float().T
+    out = layer(x)[0].float()
+    assert ((out - ref).norm() / ref.norm()).item() < 1e-2
+
+
+@pytest.mark.skipif(
     current_platform.is_xpu(),
     reason="MXFP4 linear kernels on XPU only support dynamic activation.",
 )
@@ -401,7 +437,7 @@ def test_online_moe_stages_quantized_weights_for_humming(
     """Real online conversion and reload must match a fresh Humming layer."""
     from vllm.config import set_current_vllm_config
 
-    _write_minimal_llama_config(tmp_path)
+    write_minimal_llama_config(tmp_path)
     config = VllmConfig(
         model_config=ModelConfig(
             model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
@@ -502,7 +538,7 @@ def test_legacy_fp8_online_quantization_uses_per_tensor_shorthand(
     tmp_path, caplog, disable_log_dedup, overrides
 ) -> None:
     """The legacy alias preserves overrides and fills in per-tensor defaults."""
-    _write_minimal_llama_config(tmp_path)
+    write_minimal_llama_config(tmp_path)
     model_config = ModelConfig(
         model=str(tmp_path), quantization="fp8", quantization_config=overrides
     )
@@ -524,7 +560,7 @@ def test_legacy_fp8_online_quantization_uses_per_tensor_shorthand(
 )
 def test_online_activation_only_spec_raises(tmp_path, quantization_config) -> None:
     """Without a weight key, standalone online quantization would silently no-op."""
-    _write_minimal_llama_config(tmp_path)
+    write_minimal_llama_config(tmp_path)
     model_config = ModelConfig(
         model=str(tmp_path),
         quantization="online",
@@ -690,7 +726,7 @@ def _fully_quantized_modelopt_config() -> ModelOptFp8Config:
     )
 
 
-def _fully_quantized_modelopt_mxfp8_config() -> ModelOptMxFp8Config:
+def fully_quantized_modelopt_mxfp8_config() -> ModelOptMxFp8Config:
     return ModelOptMxFp8Config(
         is_checkpoint_mxfp8_serialized=True,
         kv_cache_quant_algo=None,
@@ -706,7 +742,7 @@ def _moe_only_compressed_tensors_config() -> CompressedTensorsConfig:
     )
 
 
-def _write_minimal_llama_config(
+def write_minimal_llama_config(
     model_path: Path, quantization_config: dict[str, Any] | None = None
 ) -> None:
     config: dict[str, Any] = {
@@ -734,7 +770,7 @@ def _write_minimal_llama_config(
             id="modelopt",
         ),
         pytest.param(
-            _fully_quantized_modelopt_mxfp8_config,
+            fully_quantized_modelopt_mxfp8_config,
             False,
             id="modelopt_mxfp8",
         ),
@@ -877,7 +913,7 @@ def _pack_e2m1(values: torch.Tensor) -> torch.Tensor:
     return codes[..., 0::2] | (codes[..., 1::2] << 4)
 
 
-def _serialize_nvfp4_experts(
+def serialize_nvfp4_experts(
     weights: torch.Tensor, global_scales: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     packed_weights = []
@@ -900,7 +936,7 @@ def _serialize_nvfp4_experts(
     )
 
 
-def _materialize_requantization_source(layer: torch.nn.Module) -> None:
+def materialize_requantization_source(layer: torch.nn.Module) -> None:
     """Materialize the serialized (meta) weights of an online MoE layer and drop its
     layerwise tracking, as the layerwise loader does once a layer is fully loaded,
     for tests that load or process the layer by hand."""
@@ -916,7 +952,7 @@ def _materialize_requantization_source(layer: torch.nn.Module) -> None:
     get_layerwise_info(layer).reset()
 
 
-def _make_nvfp4_moe_source(source_format: str, moe):
+def make_nvfp4_moe_source(source_format: str, moe):
     with skip_checkpoint_backend_selection():
         if source_format == "compressed_tensors":
             return CompressedTensorsW4A4Nvfp4MoEMethod(moe)
@@ -928,7 +964,7 @@ def _make_nvfp4_moe_source(source_format: str, moe):
         )
 
 
-def _nvfp4_moe_checkpoint_tensors(
+def nvfp4_moe_checkpoint_tensors(
     source_format: str,
     w1: torch.Tensor,
     w3: torch.Tensor | None,
@@ -937,16 +973,16 @@ def _nvfp4_moe_checkpoint_tensors(
     w3_global_scale: torch.Tensor,
     w2_global_scale: torch.Tensor,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
-    w13_shards = [_serialize_nvfp4_experts(w1, w1_global_scale)]
+    w13_shards = [serialize_nvfp4_experts(w1, w1_global_scale)]
     global_scales = [w1_global_scale]
     if w3 is not None:
-        w13_shards.append(_serialize_nvfp4_experts(w3, w3_global_scale))
+        w13_shards.append(serialize_nvfp4_experts(w3, w3_global_scale))
         global_scales.append(w3_global_scale)
     w13_packed, w13_scale, w13_reference = (
         torch.cat(parts, dim=1) for parts in zip(*w13_shards, strict=True)
     )
     w13_global_scale = torch.stack(global_scales, dim=1)
-    w2_packed, w2_scale, w2_reference = _serialize_nvfp4_experts(w2, w2_global_scale)
+    w2_packed, w2_scale, w2_reference = serialize_nvfp4_experts(w2, w2_global_scale)
     tensors = {"w13_weight_scale": w13_scale, "w2_weight_scale": w2_scale}
     if source_format == "compressed_tensors":
         tensors.update(
@@ -1003,7 +1039,7 @@ def test_weight_loading_requantization(
             "vllm.model_executor.layers.quantization.modelopt.init_mxfp8_linear_kernel",
             lambda **kwargs: Mock(),
         )
-        config = _fully_quantized_modelopt_mxfp8_config()
+        config = fully_quantized_modelopt_mxfp8_config()
     elif source_format == "modelopt_nvfp4":
         config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
     else:
@@ -1026,7 +1062,7 @@ def test_weight_loading_requantization(
         layer = RowParallelLinear(output_size=64, **kwargs)
     else:
         layer = ColumnParallelLinear(output_size=64, **kwargs)
-    _materialize_requantization_source(layer)
+    materialize_requantization_source(layer)
     target = layer.quant_method
     # Online processing must remain assigned to the requested target.
     assert isinstance(target, Fp8PtpcOnlineLinearMethod)
@@ -1125,7 +1161,7 @@ def test_weight_loading_requantization_moe(
         lambda **kwargs: (None, None),
     )
     config = make_dummy_moe_config(num_experts=2, hidden_dim=32, intermediate_size=64)
-    source = _make_nvfp4_moe_source(source_format, config)
+    source = make_nvfp4_moe_source(source_format, config)
     quant_config = Mock()
     quant_config.packed_modules_mapping = {}
     quant_config.get_name.return_value = source_format
@@ -1153,7 +1189,7 @@ def test_weight_loading_requantization_moe(
         )
 
     layer = make_layer()
-    _materialize_requantization_source(layer)
+    materialize_requantization_source(layer)
     target = layer.quant_method
     # Construction must select the override, not execute the checkpoint method.
     assert isinstance(target, Fp8PerTensorOnlineMoEMethod)
@@ -1165,7 +1201,7 @@ def test_weight_loading_requantization_moe(
     w1 = torch.randn(2, 64, 32, dtype=torch.bfloat16)
     w3 = torch.randn_like(w1)
     w2 = torch.randn(2, 32, 64, dtype=torch.bfloat16)
-    tensors, expected_w13, expected_w2 = _nvfp4_moe_checkpoint_tensors(
+    tensors, expected_w13, expected_w2 = nvfp4_moe_checkpoint_tensors(
         source_format,
         w1,
         w3,
@@ -1278,7 +1314,7 @@ def test_online_requantized_moe_reload(
         f"select_{module_name}_moe_backend",
         lambda **kwargs: (object(), object()),
     )
-    source = _make_nvfp4_moe_source(source_format, moe)
+    source = make_nvfp4_moe_source(source_format, moe)
 
     if module_name in ("fp8", "mxfp8"):
         kernel_module = "vllm.model_executor.layers.fused_moe.oracle.fp8"
@@ -1346,7 +1382,7 @@ def test_online_requantized_moe_reload(
             params_dtype=torch.bfloat16,
             weight_loader=default_weight_loader,
         )
-        _materialize_requantization_source(layer)
+        materialize_requantization_source(layer)
         record_metadata_for_reloading(layer)
         return layer, method
 
@@ -1381,7 +1417,7 @@ def test_online_requantized_moe_reload(
             w1_global_scale = torch.tensor([96.0, 160.0], device=device)
             w3_global_scale = torch.tensor([40.0, 72.0], device=device)
             w2_global_scale = torch.tensor([128.0, 56.0], device=device)
-            tensors, _, _ = _nvfp4_moe_checkpoint_tensors(
+            tensors, _, _ = nvfp4_moe_checkpoint_tensors(
                 source_format,
                 w1,
                 w3,
@@ -1532,7 +1568,7 @@ def test_activation_only_override_applies_to_checkpoint_method(
     default_vllm_config, tmp_path, monkeypatch, targets
 ) -> None:
     """Activation-only overrides remain available to the checkpoint method."""
-    _write_minimal_llama_config(tmp_path)
+    write_minimal_llama_config(tmp_path)
     model_config = ModelConfig(
         model=str(tmp_path),
         quantization="compressed-tensors",
@@ -1583,7 +1619,7 @@ def test_activation_only_override_applies_to_checkpoint_method(
 
 def test_online_overlay_requires_normalized_quantization_config(tmp_path) -> None:
     """The loader rejects a raw config dict instead of silently ignoring it."""
-    _write_minimal_llama_config(tmp_path)
+    write_minimal_llama_config(tmp_path)
     model_config = ModelConfig(
         model=str(tmp_path),
         quantization="compressed-tensors",
@@ -1605,7 +1641,7 @@ def test_online_overlay_requires_normalized_quantization_config(tmp_path) -> Non
 
 def test_online_overlay_loads_checkpoint_config_file(tmp_path) -> None:
     """An online overlay must not bypass checkpoint config file loading."""
-    _write_minimal_llama_config(tmp_path)
+    write_minimal_llama_config(tmp_path)
     (tmp_path / "quantize_config.json").write_text(
         '{"w_bit": 4, "q_group_size": 128, "zero_point": true}'
     )
@@ -1660,7 +1696,7 @@ def test_online_shorthand_selects_checkpoint_or_online_config(
             '{"quant_method": "mxfp8", "ignored_layers": []}'
         )
 
-    _write_minimal_llama_config(
+    write_minimal_llama_config(
         tmp_path,
         None if is_config_file else checkpoint_quantization_config,
     )
@@ -1692,7 +1728,7 @@ def test_modelopt_nvfp4_targets_preserve_checkpoint_and_selection(
     tmp_path, quantization, target
 ) -> None:
     """Targets keep the NVFP4 loader without quantizing untargeted linears."""
-    _write_minimal_llama_config(
+    write_minimal_llama_config(
         tmp_path, {"quant_method": "modelopt", "quant_algo": "NVFP4"}
     )
     model_config = ModelConfig(
@@ -1726,7 +1762,7 @@ def test_checkpoint_platform_validation_applies_to_untargeted_layers(
 ) -> None:
     """A converted layer cannot make an unsupported native layer valid."""
     monkeypatch.setattr(type(current_platform), "supported_quantization", ["online"])
-    _write_minimal_llama_config(
+    write_minimal_llama_config(
         tmp_path, {"quant_method": "modelopt", "quant_algo": "NVFP4"}
     )
     model_config = ModelConfig(
@@ -1776,7 +1812,7 @@ def test_log_online_quantization_for_composable_config(monkeypatch) -> None:
 
 def test_checkpoint_quantization_rejects_online_shorthand(tmp_path) -> None:
     """A checkpoint quant method cannot be replaced by an online shorthand."""
-    _write_minimal_llama_config(tmp_path, {"quant_method": "mxfp4"})
+    write_minimal_llama_config(tmp_path, {"quant_method": "mxfp4"})
 
     with pytest.raises(ValueError, match="does not match the quantization"):
         ModelConfig(model=str(tmp_path), quantization="fp8_per_channel")
@@ -3176,7 +3212,7 @@ def test_linear_dispatch_skipped_for_requantization_source(
         )
         config: QuantizationConfig
         if source_format == "modelopt":
-            config = _fully_quantized_modelopt_mxfp8_config()
+            config = fully_quantized_modelopt_mxfp8_config()
         else:
             weight = dict(
                 dtype="fp8_e4m3",
@@ -3275,7 +3311,7 @@ def test_registered_online_config_is_instantiated(
     """`get_quant_config` builds the class registered for the method name."""
     restore = _register_online_config(quantization)
     try:
-        _write_minimal_llama_config(tmp_path)
+        write_minimal_llama_config(tmp_path)
         model_config = ModelConfig(
             model=str(tmp_path),
             quantization=quantization,
@@ -3307,7 +3343,7 @@ def test_online_nvfp4_native_packing(dtype, staging_device):
         dim=(1, 2)
     )
     torch.testing.assert_close(decode, 1.0 / encode, rtol=0, atol=0)
-    ref_q, ref_s, ref_weights = _serialize_nvfp4_experts(weight, encode)
+    ref_q, ref_s, ref_weights = serialize_nvfp4_experts(weight, encode)
     for w, q, s, inv in zip(weight, packed, scales, encode, strict=True):
         native_q, native_s = scaled_fp4_quant(w, inv, is_sf_swizzled_layout=False)
         assert torch.equal(q, native_q)
@@ -3325,43 +3361,7 @@ def test_online_nvfp4_native_packing(dtype, staging_device):
     assert torch.all(native_weights[weight == 0] == 0)
 
 
-@pytest.mark.skipif(
-    not is_fp4_marlin_supported(), reason="No NVFP4 W4A16 kernel on this platform."
-)
-@pytest.mark.skip_global_cleanup
-@override_parallel_groups(SingleRankGroup())
-def test_online_nvfp4_weight_only_linear_matches_dequantized_weight(
-    default_vllm_config,
-) -> None:
-    """The W4A16 GEMM computes `x @ dequant(W).T` with the online NVFP4 weight."""
-    default_vllm_config.model_config = SimpleNamespace(
-        quantization_config=None, dtype=torch.bfloat16
-    )
-    config = OnlineQuantizationConfig(quant_config_args(linear="nvfp4_weight_only"))
-    torch.manual_seed(0)
-    weight = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
-    x = torch.randn(8, 512, device="cuda", dtype=torch.bfloat16)
-    with torch.device("cuda"):
-        layer = ReplicatedLinear(
-            512,
-            256,
-            bias=False,
-            params_dtype=torch.bfloat16,
-            quant_config=config,
-            prefix="linear",
-        )
-    layer.weight.weight_loader(layer.weight, weight)
-
-    packed, scales, global_scale = _quantize_nvfp4(weight, weight_amax(weight))
-    dequantized = dequantize_to_dtype(
-        packed, scales, global_scale, torch.bfloat16, swizzle=False
-    )
-    ref = x.float() @ dequantized.float().T
-    out = layer(x)[0].float()
-    assert ((out - ref).norm() / ref.norm()).item() < 1e-2
-
-
-def _naive_block_fp8_dequant(
+def naive_block_fp8_dequant(
     weight: torch.Tensor, scale_inv: torch.Tensor, block: list[int]
 ) -> torch.Tensor:
     """Reference `[E, N, K]` block-FP8 -> FP32, one block at a time."""
@@ -3429,12 +3429,12 @@ def test_fp8_moe_dequantization_layout(block, inter, hidden, static, monkeypatch
     assert block is not None
     expected_w13 = torch.cat(
         [
-            _naive_block_fp8_dequant(w, s, block)
+            naive_block_fp8_dequant(w, s, block)
             for w, s in zip(w13.chunk(2, dim=1), w13_scale.chunk(2, dim=1), strict=True)
         ],
         dim=1,
     )
-    expected_w2 = _naive_block_fp8_dequant(w2, w2_scale, block)
+    expected_w2 = naive_block_fp8_dequant(w2, w2_scale, block)
     indices, actual_w13, actual_w2 = zip(*chunks, strict=True)
     assert indices == tuple(slice(e, e + 1) for e in range(num_experts))
     torch.testing.assert_close(torch.cat(actual_w13), expected_w13, rtol=0, atol=0)

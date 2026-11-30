@@ -25,6 +25,13 @@ BFLOAT16_SIGN_EXPONENT_MASK = (
 ) << BFLOAT16_MANTISSA_BITS
 
 
+def vary_block_scales(weight: torch.Tensor) -> None:
+    """Vary the magnitudes of 32-wide input blocks in place."""
+    amplitudes = weight.new_tensor((2.3, 0.03, 7.3, 0.1, 0.004, 17.3, 1e4, 1e-4))
+    blocks = torch.arange(weight.shape[-1], device=weight.device) // 32
+    weight.mul_(amplitudes[blocks % len(amplitudes)])
+
+
 def fix_negative_zeros(tensor: torch.Tensor) -> torch.Tensor:
     """Normalize FP4 e2m1 negative-zero codewords (0b1000) to positive zero
     (0b0000) in a packed uint8 tensor (two e2m1 values per byte, low nibble

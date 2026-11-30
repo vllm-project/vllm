@@ -131,7 +131,7 @@ else:
         return False
 
 
-from .reference_mxfp4 import dq_mxfp4_torch, qdq_mxfp4_torch
+from .reference_mxfp4 import dq_mxfp4_torch, qdq_mxfp4_torch, vary_block_scales
 
 # Minimum amd-quark version for MXFP4/OCP_MX tests (single source of truth).
 QUARK_MXFP4_MIN_VERSION = "0.12"
@@ -139,6 +139,13 @@ QUARK_MXFP4_MIN_VERSION = "0.12"
 QUARK_MXFP4_AVAILABLE = find_spec("quark") is not None and version.parse(
     importlib.metadata.version("amd-quark")
 ) >= version.parse(QUARK_MXFP4_MIN_VERSION)
+
+try:
+    import quark.torch.kernel.mx  # noqa: F401
+except ImportError:
+    QUARK_MX_KERNEL_AVAILABLE = False
+else:
+    QUARK_MX_KERNEL_AVAILABLE = True
 
 AITER_AVAILABLE = is_aiter_found_and_supported()
 
@@ -2353,28 +2360,18 @@ def _skip_reason_if_unavailable(backend: str, dtype: torch.dtype) -> str | None:
             return "Triton MXFP4 kernel requires a CUDA or ROCm GPU."
         return None
     if backend == "aiter":
-        from vllm._aiter_ops import is_aiter_found_and_supported
-
-        if not is_aiter_found_and_supported():
+        if not AITER_AVAILABLE:
             return "aiter is not available/supported on this platform."
         if dtype != torch.bfloat16:
             return "aiter's dynamic_mxfp4_quant only supports bfloat16 input."
         return None
-    if backend == "xpu":
-        if not current_platform.is_xpu():
-            return "not on XPU platform."
-        return None
     if backend == "quark":
-        try:
-            import quark.torch.kernel.mx  # noqa: F401
-        except ImportError:
-            return "amd-quark is not installed."
-        return None
+        return None if QUARK_MX_KERNEL_AVAILABLE else "amd-quark MX is unavailable."
     raise ValueError(f"Unknown backend {backend}")
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("backend", ["triton", "aiter", "xpu", "quark"])
+@pytest.mark.parametrize("backend", ["triton", "aiter", "quark"])
 def test_mxfp4_quantization_correctness(backend: str, dtype: torch.dtype):
     """Tests that the different implementations of mxfp4_quantize
     in mxfp4_utils.py all match.
@@ -2390,24 +2387,12 @@ def test_mxfp4_quantization_correctness(backend: str, dtype: torch.dtype):
     device = current_platform.device_type
 
     x = (torch.rand(num_rows, hidden_size, dtype=dtype, device=device) - 0.5) * 2
-    # Vary the magnitude block-to-block so several scale exponents are
-    # exercised, rather than a single one for the whole tensor.
-    scalings = [2.3, 0.03, 7.3, 0.1, 0.004, 17.3, 1e4, 1e-4]
-    for i in range(hidden_size // 32):
-        x[:, i * 32 : (i + 1) * 32] *= scalings[i % len(scalings)]
+    vary_block_scales(x)
 
     if backend == "triton":
         x_fp4, x_scale, _ = downcast_to_mxfp(x, axis=-1)
     elif backend == "aiter":
         x_fp4, x_scale = quark_quantize_weight_to_mxfp4(x)
-    elif backend == "xpu":
-        # TODO: enable this test on XPU
-        pytest.skip("xpu mxfp4 quantization match to reference is untested")
-        # from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
-        #     xpu_mxfp4_quantize,
-        # )
-
-        # x_fp4, x_scale = xpu_mxfp4_quantize(x)
     elif backend == "quark":
         result = quant_dequant_mxfp4(x, scale_calculation_mode="even")
     else:

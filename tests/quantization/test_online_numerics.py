@@ -15,16 +15,15 @@ from compressed_tensors.quantization import (
     QuantizationType,
 )
 
+from tests.quantization.reference_mxfp4 import fix_negative_zeros, vary_block_scales
 from tests.quantization.test_online import (
-    DEVICE,
-    _fully_quantized_modelopt_mxfp8_config,
-    _make_nvfp4_moe_source,
-    _materialize_requantization_source,
-    _naive_block_fp8_dequant,
-    _nvfp4_moe_checkpoint_tensors,
-    _serialize_nvfp4_experts,
-    _write_minimal_llama_config,
-    on_gfx950,
+    fully_quantized_modelopt_mxfp8_config,
+    make_nvfp4_moe_source,
+    materialize_requantization_source,
+    naive_block_fp8_dequant,
+    nvfp4_moe_checkpoint_tensors,
+    serialize_nvfp4_experts,
+    write_minimal_llama_config,
 )
 from tests.quantization.utils import named_expert_checkpoint_entries, quant_config_args
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
@@ -86,6 +85,8 @@ from vllm.model_executor.layers.quantization.online.mxfp4 import (
 )
 from vllm.model_executor.layers.quantization.online.mxfp8 import Mxfp8OnlineMoEMethod
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
+    FLOAT4_E2M1_MAX,
+    FLOAT8_E4M3_MAX,
     Nvfp4OnlineMoEMethod,
     Nvfp4WeightOnlyOnlineLinearMethod,
     _quantize_moe_weight_to_nvfp4,
@@ -106,6 +107,7 @@ from vllm.model_executor.layers.quantization.quark.schemes.quark_ocp_mx import (
 from vllm.model_executor.layers.quantization.quark.schemes.quark_w8a8_fp8 import (
     QuarkW8A8Fp8,
 )
+from vllm.model_executor.layers.quantization.utils import fp8_utils
 from vllm.model_executor.layers.quantization.utils.lut_b_utils import (
     dequantize_lut_b,
     quantize_lut_b,
@@ -139,8 +141,18 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import PlatformEnum, current_platform
+from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.import_utils import has_quark
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
+
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx950
+else:
+
+    def on_gfx950() -> bool:
+        return False
+
 
 # The parametrized cases restore their emulated groups without initializing
 # torch.distributed. Run the expensive global cleanup once at module exit.
@@ -153,7 +165,7 @@ _ReferencePacker = Callable[[str, torch.Tensor], _ReferencePack]
 
 LINEAR_SOURCE_QUANT_METHODS: dict[str, Callable[[], QuantizationConfig] | None] = {
     "bf16": None,
-    "mxfp8": _fully_quantized_modelopt_mxfp8_config,
+    "mxfp8": fully_quantized_modelopt_mxfp8_config,
     "nvfp4": partial(ModelOptNvFp4Config, is_checkpoint_nvfp4_serialized=True),
 }
 LINEAR_ONLINE_QUANT_METHODS: dict[str, type[OnlineLinearBase]] = {
@@ -185,13 +197,11 @@ MOE_SOURCE_QUANT_METHODS: dict[
     "quark/channel": lambda layer: QuarkW8A8Fp8MoEMethod(
         layer.moe_config, kFp8StaticChannelSym, kFp8DynamicTokenSym
     ),
-    "compressed_tensors/nvfp4": lambda layer: _make_nvfp4_moe_source(
+    "compressed_tensors/nvfp4": lambda layer: make_nvfp4_moe_source(
         "compressed_tensors", layer.moe_config
     ),
-    "modelopt/nvfp4": lambda layer: _make_nvfp4_moe_source(
-        "modelopt", layer.moe_config
-    ),
-    "quark/nvfp4": lambda layer: _make_nvfp4_moe_source("quark", layer.moe_config),
+    "modelopt/nvfp4": lambda layer: make_nvfp4_moe_source("modelopt", layer.moe_config),
+    "quark/nvfp4": lambda layer: make_nvfp4_moe_source("quark", layer.moe_config),
 }
 MOE_ONLINE_QUANT_METHODS: dict[str, type[OnlineMoEMethodBase]] = {
     "mxfp4": Mxfp4OnlineMoEMethod,
@@ -210,15 +220,6 @@ _MOE_PADDING_TARGETS = (
     "nvfp4_per_token",
     "int8",
 )
-# Per-block amplitudes spanning many MXFP4 scale exponents.
-_BLOCK_AMPLITUDES = (2.3, 0.03, 7.3, 0.1, 0.004, 17.3, 1e4, 1e-4)
-
-
-def _vary_block_scales(weight: torch.Tensor) -> None:
-    """Scale each 32-wide input block of `weight` in place."""
-    amplitudes = torch.tensor(_BLOCK_AMPLITUDES, dtype=weight.dtype)
-    blocks = torch.arange(weight.shape[-1]) // 32
-    weight.mul_(amplitudes[blocks % len(amplitudes)].to(weight.device))
 
 
 @pytest.mark.skipif(
@@ -434,10 +435,6 @@ def test_online_moe_requantization_numerics(
       attempts to shrink weights are rejected, and NaNs in unloaded BF16
       padding do not change MXFP4 weights or scales.
     """
-    from vllm.model_executor.layers.quantization.utils import fp8_utils
-    from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
-    from vllm.utils.import_utils import has_quark
-
     poison_padding = case.startswith("nan-padding")
     check_padding = case.startswith("padding-")
     if not current_platform.is_cuda_alike():
@@ -509,7 +506,7 @@ def test_online_moe_requantization_numerics(
                 )
                 online_layer = online_rank.layer
                 checkpoint = _make_moe_checkpoint(
-                    source, online_rank, vary_block_scales=poison_padding
+                    source, online_rank, vary_scales=poison_padding
                 )
                 if check_padding:
                     _copy_checkpoint_shard(online_rank, checkpoint, source)
@@ -575,20 +572,34 @@ def test_online_moe_requantization_numerics(
                         padded_reference=padded_reference,
                     )
 
+                late_entries = []
                 if online_layer.moe_config.use_ep and source != "bf16":
                     nonlocal_experts = [
                         expert
                         for expert in range(online_rank.num_experts)
                         if expert not in online_rank.local_experts
                     ]
-                    assert (
-                        list(online_layer.load_weights(entries(nonlocal_experts))) == []
-                    )
+                    nonlocal_entries = list(entries(nonlocal_experts))
+                    if (source, target) == ("modelopt/nvfp4", "mxfp4"):
+                        # Reproduce #70018 by delivering these scales only after
+                        # requantization releases their destination parameter.
+                        early_entries = []
+                        for entry in nonlocal_entries:
+                            if entry[0].endswith(".down_proj.input_scale"):
+                                late_entries.append(entry)
+                            else:
+                                early_entries.append(entry)
+                        nonlocal_entries = early_entries
+                        assert len(late_entries) == len(nonlocal_experts)
+                    assert list(online_layer.load_weights(nonlocal_entries)) == []
                 with _emulate_max_reductions(
                     parallel_state.get_ep_group().device_group,
                     _moe_weight_maxima(online_rank, checkpoint, target),
                 ):
                     online_rank.method.process_weights_after_loading(online_layer)
+                if late_entries:
+                    assert getattr(online_layer, "w2_input_scale", None) is None
+                    assert list(online_layer.load_weights(late_entries)) == []
                 if intermediate_size == 192:
                     assert not hasattr(online_layer, "w13_weight_scale_inv")
                     assert not hasattr(online_layer, "w2_weight_scale_inv")
@@ -660,7 +671,7 @@ def numerics_model_config(
     parallelism: str, tmp_path_factory: pytest.TempPathFactory
 ) -> ModelConfig:
     path = tmp_path_factory.mktemp(f"online_numerics_{parallelism}")
-    _write_minimal_llama_config(path)
+    write_minimal_llama_config(path)
     return ModelConfig(model=str(path), dtype="bfloat16", skip_tokenizer_init=True)
 
 
@@ -691,7 +702,7 @@ def _emulate_rank(
         pytest.MonkeyPatch.context() as patch,
         set_current_vllm_config(config),
         set_default_torch_dtype(torch.bfloat16),
-        torch.device(f"{DEVICE}:0"),
+        torch.device(current_platform.device_type, 0),
     ):
         patch.setattr(parallel_state, "_TP", _EmulatedRankGroup(rank, world_size))
         # MoE weight MAX uses the EP communicator, even under TP.
@@ -760,8 +771,6 @@ def _assert_requantized_weights(
     target: str,
     *parameter_prefixes: str,
 ) -> None:
-    from tests.quantization.reference_mxfp4 import fix_negative_zeros
-
     for prefix in parameter_prefixes:
         expected = getattr(offline_layer, f"{prefix}weight")
         actual = getattr(online_layer, f"{prefix}weight")
@@ -804,10 +813,10 @@ def _load_linear_checkpoint(
 ) -> torch.Tensor:
     """Load the local source shard and return the full BF16 reference."""
     input_size, output_size = online_layer.input_size, online_layer.output_size
-    _materialize_requantization_source(online_layer)
+    materialize_requantization_source(online_layer)
     if source == "bf16":
         weight = torch.randn(output_size, input_size)
-        _vary_block_scales(weight)
+        vary_block_scales(weight)
         online_layer.weight.data.copy_(shard(weight))
         return weight
     if source == "mxfp8":
@@ -827,7 +836,7 @@ def _load_linear_checkpoint(
         weights[..., input_size // 2 :] *= 2
         weights[:, output_size // 2 :] *= 2
         weight, scale, reference = (
-            tensor[0] for tensor in _serialize_nvfp4_experts(weights, global_scale)
+            tensor[0] for tensor in serialize_nvfp4_experts(weights, global_scale)
         )
         online_layer.weight_scale_2.data.copy_(global_scale.reciprocal())
 
@@ -839,8 +848,10 @@ def _load_linear_checkpoint(
 def _pack_nvfp4_linear_reference(
     weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    global_scale = (weight.abs().amax().float() / (6 * 448)).clamp_min(1e-12)
-    packed, scales, _ = _serialize_nvfp4_experts(
+    global_scale = (
+        weight.abs().amax().float() / (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX)
+    ).clamp_min(1e-12)
+    packed, scales, _ = serialize_nvfp4_experts(
         weight[None], global_scale.reciprocal()[None]
     )
     return packed[0], scales[0], global_scale
@@ -936,6 +947,11 @@ def _make_ct_fp8_moe_source(
     )
 
 
+def _sample_fp8_scales(*shape: int) -> torch.Tensor:
+    exponents = torch.randint(-6, 3, shape, dtype=torch.float32)
+    return torch.exp2(exponents) * (1 + torch.rand(shape, dtype=torch.float32))
+
+
 def _fp8_moe_checkpoint_tensors(
     source_format: str,
     scheme: str,
@@ -963,18 +979,12 @@ def _fp8_moe_checkpoint_tensors(
             scale_rows = (
                 cdiv(output_size // num_projections, block_rows) * num_projections
             )
-            scales = (
-                torch.rand(
-                    num_experts,
-                    scale_rows,
-                    cdiv(input_size, block_columns),
-                    dtype=torch.float32,
-                )
-                + 0.5
+            scales = _sample_fp8_scales(
+                num_experts, scale_rows, cdiv(input_size, block_columns)
             )
             dequantized = torch.cat(
                 [
-                    _naive_block_fp8_dequant(weight_part, scale_part, block_size)
+                    naive_block_fp8_dequant(weight_part, scale_part, block_size)
                     for weight_part, scale_part in zip(
                         weight.chunk(num_projections, dim=1),
                         scales.chunk(num_projections, dim=1),
@@ -984,13 +994,10 @@ def _fp8_moe_checkpoint_tensors(
                 dim=1,
             )
         elif scheme == "channel":
-            scales = torch.rand(num_experts, output_size, 1, dtype=torch.float32) + 0.5
+            scales = _sample_fp8_scales(num_experts, output_size, 1)
             dequantized = weight.float() * scales
         elif projection == "w13":
-            scales = (
-                torch.rand(num_experts, num_gate_up_projections, dtype=torch.float32)
-                + 0.5
-            )
+            scales = _sample_fp8_scales(num_experts, num_gate_up_projections)
             dequantized = (
                 weight.float().unflatten(
                     1, (num_gate_up_projections, intermediate_size)
@@ -998,7 +1005,7 @@ def _fp8_moe_checkpoint_tensors(
                 * scales[:, :, None, None]
             ).flatten(1, 2)
         else:
-            scales = torch.rand(num_experts, dtype=torch.float32) + 0.5
+            scales = _sample_fp8_scales(num_experts)
             dequantized = weight.float() * scales[:, None, None]
 
         scale_name = (
@@ -1260,7 +1267,7 @@ def _create_online_moe(
     rank: int,
     world_size: int,
     case: str,
-    intermediate_size: int = 256,
+    intermediate_size: int,
 ) -> _OnlineMoERank:
     check_padding = case.startswith("padding-")
     poison_padding = case.startswith("nan-padding")
@@ -1323,7 +1330,7 @@ def _create_online_moe(
         weight_loader=online_layer.weight_loader,
     )
     if source_method is not None or not check_padding:
-        _materialize_requantization_source(online_layer)
+        materialize_requantization_source(online_layer)
     return _OnlineMoERank(
         layer=online_layer,
         method=online_method,
@@ -1337,7 +1344,7 @@ def _create_online_moe(
 
 
 def _make_moe_checkpoint(
-    source: str, online_rank: _OnlineMoERank, vary_block_scales: bool = False
+    source: str, online_rank: _OnlineMoERank, vary_scales: bool = False
 ) -> _MoECheckpoint:
     num_experts = online_rank.num_experts
     hidden_size = online_rank.hidden_size
@@ -1364,9 +1371,9 @@ def _make_moe_checkpoint(
         down = torch.randn(
             num_experts, hidden_size, intermediate_size, dtype=torch.bfloat16
         )
-        if vary_block_scales:
-            _vary_block_scales(gate_up)
-            _vary_block_scales(down)
+        if vary_scales:
+            vary_block_scales(gate_up)
+            vary_block_scales(down)
         return _MoECheckpoint(
             {"w13_weight": gate_up, "w2_weight": down}, (gate_up, down)
         )
@@ -1375,7 +1382,7 @@ def _make_moe_checkpoint(
         up = torch.randn_like(gate) if num_projections == 2 else None
         down = torch.randn(num_experts, hidden_size, intermediate_size)
         global_scales = torch.arange(num_experts, dtype=torch.float32) + 97
-        tensors, reference_gate_up, reference_down = _nvfp4_moe_checkpoint_tensors(
+        tensors, reference_gate_up, reference_down = nvfp4_moe_checkpoint_tensors(
             source_format,
             gate,
             up,
