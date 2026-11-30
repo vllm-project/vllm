@@ -1283,7 +1283,7 @@ class Lfm3VlForD1DecisionConfig(Lfm3VlForConditionalGenerationConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         vllm_config.cache_config.enable_prefix_caching = False
-        _verify_prefix_lm_serving(vllm_config)
+        _verify_prefix_lm_serving(vllm_config, media=True)
 
 
 class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
@@ -1806,6 +1806,7 @@ def _verify_prefix_lm_serving(
     vllm_config: "VllmConfig",
     model_unsupported: dict[str, object] | None = None,
     segments_backend: "AttentionBackendEnum | None" = None,
+    media: bool = False,
 ) -> None:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -1813,6 +1814,8 @@ def _verify_prefix_lm_serving(
     cache_config = vllm_config.cache_config
     scheduler_config = vllm_config.scheduler_config
     prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
+    if media:
+        prefix_lm += "Media"
     prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
     unsupported = {
         "KV transfer connectors": vllm_config.kv_transfer_config,

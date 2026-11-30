@@ -58,7 +58,7 @@ def test_prefills_each_prompt_in_one_step_without_prefix_caching(tmp_path, atten
     assert config.attention_config.backend == AttentionBackendEnum.TRITON_ATTN
     assert not config.scheduler_config.enable_chunked_prefill
     assert config.scheduler_config.scheduler_cls == (
-        "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLMScheduler"
+        "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLMMediaScheduler"
     )
     assert not config.cache_config.enable_prefix_caching
 
