@@ -166,23 +166,12 @@ _KVPair = tuple[torch.Tensor, torch.Tensor]
 
 
 def _nvfp4_kv_views(
-    kv_cache: torch.Tensor, num_kv_heads: int, layout: KVCacheLayout | None = None
+    kv_cache: torch.Tensor, num_kv_heads: int
 ) -> tuple[_KVPair, _KVPair, str]:
     """Views of NVFP4 pages laid out as [K data | K scale | V data | V scale]."""
     num_blocks, num_slots, block_size, full_dim = kv_cache.shape
-    hnd_strides = (block_size * full_dim, full_dim, 1)
-    nhd_strides = (full_dim, num_slots * full_dim, 1)
-    strides = kv_cache.stride()[1:]
-    hnd = (
-        strides == hnd_strides
-        if layout is None
-        else get_flashinfer_layout_string(layout) == "HND"
-    )
-    expected = hnd_strides if hnd else nhd_strides
-    if any(
-        n > 1 and stride != dense
-        for n, stride, dense in zip(kv_cache.shape[1:], strides, expected, strict=True)
-    ):
+    hnd = kv_cache.stride()[1:] == (block_size * full_dim, full_dim, 1)
+    if not hnd and kv_cache.stride()[1:] != (full_dim, num_slots * full_dim, 1):
         raise ValueError(f"NVFP4 KV pages must be dense, got {kv_cache.stride()}")
     dims = (num_kv_heads, block_size) if hnd else (block_size, num_kv_heads)
     side_size = num_kv_heads * block_size * full_dim
@@ -683,7 +672,7 @@ class FlashInferBackend(AttentionBackend):
     ) -> tuple[torch.Tensor, ...] | None:
         if not isinstance(spec, AttentionSpec) or not spec.kv_quant_mode.is_nvfp4:
             return None
-        (k, v), (ks, vs), _ = _nvfp4_kv_views(kv_cache, spec.num_kv_heads, layout)
+        (k, v), (ks, vs), _ = _nvfp4_kv_views(kv_cache, spec.num_kv_heads)
         return kv_cache, k, ks, v, vs
 
     @classmethod
@@ -2676,7 +2665,7 @@ class FlashInferImpl(AttentionImpl):
             nvfp4_kv_data, nvfp4_kv_block_scales = (k, v), (ks, vs)
         elif self.is_kvcache_nvfp4:
             nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
-                kv_cache, self.num_kv_heads, kv_cache_layout
+                kv_cache, self.num_kv_heads
             )
 
         # FlashInfer treats uint8 KV cache as NVFP4. vLLM stores FP8 KV cache

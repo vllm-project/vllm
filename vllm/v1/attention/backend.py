@@ -76,8 +76,7 @@ class AttentionBackend(ABC):
     ) -> tuple[torch.Tensor, ...] | None:
         """Return kernel-facing views, or None to use default binding.
 
-        For Attention, the first entry is the packed connector-facing tensor.
-        Mamba layers bind the returned state tuple directly.
+        For NVFP4 attention, the first entry is the packed cache tensor.
         """
         return None
 

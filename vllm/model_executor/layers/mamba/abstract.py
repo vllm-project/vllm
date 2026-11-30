@@ -16,8 +16,6 @@ from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
-    KVCacheLayout,
-    KVCacheSpec,
     MambaSpec,
 )
 
@@ -43,8 +41,7 @@ class MambaBase(AttentionLayerBase):
         self,
         kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
         *,
-        spec: KVCacheSpec | None = None,
-        layout: KVCacheLayout | None = None,
+        spec: MambaSpec | None = None,
     ) -> None:
         """Bind runtime state views or unpack a raw `[B, 1, 1, C]` int8 page.
 
@@ -54,15 +51,10 @@ class MambaBase(AttentionLayerBase):
         if isinstance(kv_cache, tuple):
             self.kv_cache = kv_cache
             return
-        if spec is not None and layout is not None:
-            views = self.get_attn_backend().get_runtime_views(kv_cache, spec, layout)
-            if views is not None:
-                self.kv_cache = views
-                return
         pages = kv_cache.squeeze(dim=(1, 2))
         states: list[torch.Tensor] = []
         offset = 0
-        if isinstance(spec, MambaSpec):
+        if spec is not None:
             shapes, dtypes, alignment = spec.shapes, spec.dtypes, spec.state_alignment
         else:
             shapes = tuple(self.get_state_shape())

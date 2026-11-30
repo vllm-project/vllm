@@ -771,6 +771,8 @@ class LMCacheConnectorV1Impl:
 
     @_lmcache_nvtx_annotate
     def _init_kv_caches_from_forward_context(self, forward_context: "ForwardContext"):
+        from vllm.model_executor.layers.attention import Attention
+
         for layer_name in forward_context.no_compile_layers:
             attn_layer = forward_context.no_compile_layers[layer_name]
             if not hasattr(attn_layer, "kv_cache"):
@@ -778,7 +780,10 @@ class LMCacheConnectorV1Impl:
                 continue
 
             if layer_name not in self.kv_caches:
-                self.kv_caches[layer_name] = attn_layer.kv_cache
+                cache = attn_layer.kv_cache
+                if isinstance(cache, tuple) and isinstance(attn_layer, Attention):
+                    cache = cache[0]
+                self.kv_caches[layer_name] = cache
 
     ####################
     # Worker side APIs

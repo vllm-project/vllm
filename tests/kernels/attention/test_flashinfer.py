@@ -769,15 +769,13 @@ def test_flashinfer_nvfp4_kv_cache_update(default_vllm_config, layout):
         config,
         attn_groups=[AttentionGroup(fi.FlashInferBackend, ["layer.1"], spec, 0)],
     )
-    assert layer.kv_cache is caches["layer.1"]
-    packed, k, ks, v, vs = layer.bound_kv_cache
+    assert isinstance(layer.kv_cache, tuple)
+    packed, k, ks, v, vs = layer.kv_cache
     assert packed is caches["layer.1"]
     one = torch.ones(())
     layer._k_scale = layer._v_scale = one
     kv = torch.randn(2, 96, 2, 128, dtype=torch.bfloat16)
-    layer.impl.do_kv_cache_update(
-        layer, kv[0], kv[1], layer.bound_kv_cache, torch.arange(96)
-    )
+    layer.impl.do_kv_cache_update(layer, kv[0], kv[1], layer.kv_cache, torch.arange(96))
 
     data, scales = (k, v), (ks, vs)
     kv_layout = get_flashinfer_layout_string(KVCacheLayout[layout])

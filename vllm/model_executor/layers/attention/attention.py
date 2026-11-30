@@ -505,7 +505,7 @@ class Attention(nn.Module, AttentionLayerBase):
         # use a placeholder kv cache tensor during init, which will be replaced
         # by bind_kv_cache
         # this variable will not be accessed if use_direct_call is True
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor | tuple[torch.Tensor, ...] = torch.tensor([])
 
         # Initialize KV cache quantization attributes
         _init_kv_cache_quant(self, quant_config, prefix)
@@ -653,16 +653,6 @@ class Attention(nn.Module, AttentionLayerBase):
         if not should_load_quant_weights(quant_method):
             set_default_quant_scales(self, register_buffer=False)
 
-    @property
-    def kv_cache(self) -> torch.Tensor:
-        """Packed tensor used by connectors and tensor-only cache consumers."""
-        bound = self.bound_kv_cache
-        return bound[0] if isinstance(bound, tuple) else bound
-
-    @kv_cache.setter
-    def kv_cache(self, cache: torch.Tensor) -> None:
-        self.bound_kv_cache: torch.Tensor | tuple[torch.Tensor, ...] = cache
-
     def bind_kv_cache(
         self,
         kv_cache: torch.Tensor,
@@ -670,11 +660,16 @@ class Attention(nn.Module, AttentionLayerBase):
         spec: KVCacheSpec | None = None,
         layout: KVCacheLayout | None = None,
     ) -> None:
-        self.kv_cache = kv_cache
-        if spec is not None and layout is not None:
+        if (
+            isinstance(spec, AttentionSpec)
+            and spec.kv_quant_mode.is_nvfp4
+            and layout is not None
+        ):
             views = self.get_attn_backend().get_runtime_views(kv_cache, spec, layout)
             if views is not None:
-                self.bound_kv_cache = views
+                self.kv_cache = views
+                return
+        self.kv_cache = kv_cache
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
@@ -810,6 +805,9 @@ def get_attention_context(
         attn_metadata = attn_metadata_raw
     attn_layer: Attention | MLAAttention = forward_context.no_compile_layers[layer_name]
     kv_cache = attn_layer.kv_cache
+    if isinstance(kv_cache, tuple) and isinstance(attn_layer, Attention):
+        # Transfer and fused ops consume the packed NVFP4 page.
+        kv_cache = kv_cache[0]
     slot_mapping = forward_context.slot_mapping
     assert isinstance(slot_mapping, dict), (
         f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
@@ -827,7 +825,7 @@ def unified_kv_cache_update(
     the data dependency between them to ensure torch.compile preserves ordering.
     """
     layer_name = _resolve_layer_name(layer_name)
-    _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
+    _, attn_layer, _, layer_slot_mapping = get_attention_context(layer_name)
     if layer_slot_mapping is not None:
         assert hasattr(attn_layer.impl, "do_kv_cache_update"), (
             f"{attn_layer.impl.__class__.__name__} does not support kv cache update"
@@ -836,7 +834,7 @@ def unified_kv_cache_update(
             attn_layer,
             key,
             value,
-            getattr(attn_layer, "bound_kv_cache", kv_cache),
+            attn_layer.kv_cache,
             layer_slot_mapping,
         )
 
@@ -876,14 +874,14 @@ def unified_attention_with_output(
     # attention forward.
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
-    attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
+    attn_metadata, self, _, _ = get_attention_context(layer_name)
 
     self.impl.forward(
         self,
         query,
         key,
         value,
-        getattr(self, "bound_kv_cache", kv_cache),
+        self.kv_cache,
         attn_metadata,
         output=output,
         output_scale=output_scale,

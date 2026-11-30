@@ -965,10 +965,10 @@ def bind_kv_cache_to_layers(
         bind = forward_context[name].bind_kv_cache
         spec = specs.get(name)
         # Custom layer binders may still accept only the cache tensor.
-        if spec is not None and getattr(bind, "__func__", None) in (
-            Attention.bind_kv_cache,
-            MambaBase.bind_kv_cache,
-        ):
+        binder = getattr(bind, "__func__", None)
+        if binder is MambaBase.bind_kv_cache:
+            bind(page, spec=spec)
+        elif binder is Attention.bind_kv_cache and spec is not None:
             assert cache_config is not None
             bind(page, spec=spec, layout=cache_config.get_resolved_kv_cache_layout())
         else:
