@@ -3,7 +3,7 @@
 
 import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers
-from transformers import TokenizersBackend
+from transformers import PythonBackend, TokenizersBackend
 
 from vllm.entrypoints.pooling.scoring.types import ScoreInput
 from vllm.entrypoints.pooling.scoring.utils import (
@@ -11,6 +11,7 @@ from vllm.entrypoints.pooling.scoring.utils import (
     validate_score_input,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 
 
@@ -96,3 +97,66 @@ def test_truncate_text_to_tokens_with_mistral_tokenizer(model_name: str):
 
     assert truncate_text_to_tokens(text, tokenizer, max_tokens=3) == "The quick brown"
     assert truncate_text_to_tokens(text, tokenizer, max_tokens=100) == text
+
+
+def test_truncate_text_to_tokens_with_siglip_slow_tokenizer():
+    """Slow HF tokenizers (`is_fast=False`) omit `offset_mapping`, so scoring
+    limits must truncate without requesting offsets."""
+    tokenizer = get_tokenizer("google/siglip-base-patch16-224", runner_type="pooling")
+    assert not tokenizer.is_fast
+
+    text = "The quick brown fox jumps over the lazy dog"
+    assert truncate_text_to_tokens(text, tokenizer, max_tokens=3) == "The quick brown"
+    assert truncate_text_to_tokens(text, tokenizer, max_tokens=100) == text
+
+    # SentencePiece collapses repeated spaces when decoding, so the cut point
+    # must still keep all 4 tokens rather than slicing mid-word.
+    spaced = "   a    photo    of    a    cat   "
+    truncated = truncate_text_to_tokens(spaced, tokenizer, max_tokens=4)
+    assert truncated == "   a    photo    of"
+    assert len(tokenizer.encode(truncated, add_special_tokens=False)) == 4
+
+
+def test_truncate_text_to_tokens_slow_tokenizer_handles_expanded_decode():
+    """When a slow tokenizer's `decode` expands length (e.g. inserting spaces
+    like `EsmTokenizer`), truncation must still find the exact cut in O(log N)
+    encodes rather than shrinking one character per iteration."""
+
+    class _CharSpaceTokenizer(PythonBackend):
+        def __init__(self) -> None:
+            self._vocab = {chr(ord("A") + i): i for i in range(26)}
+            self._ids = {v: k for k, v in self._vocab.items()}
+            self.encode_calls = 0
+            super().__init__()
+
+        @property
+        def vocab_size(self) -> int:
+            return len(self._vocab)
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._vocab)
+
+        def _tokenize(self, text: str, **kwargs) -> list[str]:
+            return list(text)
+
+        def _convert_token_to_id(self, token: str) -> int:
+            return self._vocab.get(token, 0)
+
+        def _convert_id_to_token(self, index: int) -> str:
+            return self._ids.get(index, "A")
+
+        def convert_tokens_to_string(self, tokens: list[str]) -> str:
+            return " ".join(tokens)
+
+        def encode(self, text, *args, **kwargs):
+            self.encode_calls += 1
+            return super().encode(text, *args, **kwargs)
+
+    tokenizer = _CharSpaceTokenizer()
+    assert not tokenizer.is_fast
+
+    text = "ABCDEFGHIJ" * 25 + "ABCDEF"  # 256 chars / tokens
+    truncated = truncate_text_to_tokens(text, tokenizer, max_tokens=128)
+    assert truncated == text[:128]
+    assert tokenizer.encode_calls <= 16
+    assert truncate_text_to_tokens("ABC", tokenizer, max_tokens=10) == "ABC"

@@ -53,7 +53,7 @@ from vllm.renderers.chat_utils.item_tracker import (
     use_media_request_budgets,
 )
 from vllm.renderers.hf import HfRenderer
-from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tokenizers.hf import get_cached_tokenizer
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -615,3 +615,35 @@ def test_scoring_detects_structured_content_with_saved_template(
         processor.get_score_prompt(
             query, document, {}, chat_template_content_format="auto"
         )
+
+
+def test_bi_encoder_scoring_token_limits_with_slow_tokenizer():
+    """BiEncoderIOProcessor must enforce pre-tokenization text bounds and
+    truncate token limits with slow HF tokenizers such as SigLIP
+    (`is_fast=False`) without `offset_mapping`."""
+    processor = BiEncoderIOProcessor.__new__(BiEncoderIOProcessor)
+    processor.tokenizer = get_tokenizer(
+        "google/siglip-base-patch16-224", runner_type="pooling"
+    )
+    processor.model_config = SimpleNamespace(max_model_len=64)
+    processor.is_multimodal_model = False
+    processor.architecture = "SiglipModel"
+
+    data = processor.valid_inputs(
+        "The quick brown fox jumps over the lazy dog",
+        "cat",
+    )
+    limited = processor._truncate_scoring_data(
+        data, max_tokens_per_query=3, max_tokens_per_doc=100
+    )
+
+    assert limited.data_1 == ["The quick brown"]
+    assert limited.data_2 == ["cat"]
+
+    max_chars = (
+        2
+        * processor.model_config.max_model_len
+        * processor.tokenizer.max_chars_per_token
+    )
+    with pytest.raises(VLLMValidationError, match="Scoring query contains"):
+        processor.valid_inputs("a" * (max_chars + 1), "cat")

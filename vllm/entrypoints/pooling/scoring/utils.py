@@ -51,6 +51,63 @@ def truncate_text_to_tokens(
     return _truncate_text_to_tokens(text, tokenizer, max_tokens)[0]
 
 
+def _truncate_text_without_offsets(
+    text: str,
+    tokenizer,
+    max_tokens: int,
+) -> tuple[str, int]:
+    """Truncate text without `offset_mapping`, returning `(prefix, num_tokens)`."""
+    token_ids = tokenizer.encode(text, add_special_tokens=False)
+    num_tokens = len(token_ids)
+    if num_tokens <= max_tokens:
+        return text, num_tokens
+
+    low = 0
+    low_tokens = 0
+    high = len(text)
+
+    # Probe the decoded prefix length first so tokenizers whose decoded text
+    # preserves source lengths (e.g. Mistral SentencePiece / Tekken) land on
+    # the exact cut in O(1) encodes. Do not use a miss to narrow `high`:
+    # whitespace-collapsing tokenizers can land mid-word where a partial word
+    # splits into more tokens than the full word. Skipping special tokens
+    # avoids raw SentencePiece pieces such as "▁" and "<0x0A>".
+    prefix = tokenizer.decode(token_ids[:max_tokens], skip_special_tokens=True)
+    guess = len(prefix)
+    if (
+        0 < guess < high
+        and (
+            guess_tokens := len(
+                tokenizer.encode(text[:guess], add_special_tokens=False)
+            )
+        )
+        == max_tokens
+        and len(tokenizer.encode(text[: guess + 1], add_special_tokens=False))
+        > max_tokens
+    ):
+        return text[:guess], guess_tokens
+
+    while low + 1 < high:
+        mid = (low + high) // 2
+        mid_tokens = len(tokenizer.encode(text[:mid], add_special_tokens=False))
+        if mid_tokens <= max_tokens:
+            low = mid
+            low_tokens = mid_tokens
+        else:
+            high = mid
+
+    # Drop trailing whitespace that contributed no tokens (e.g. SentencePiece
+    # or WordPiece tokenizers that ignore trailing spaces), matching the
+    # `offset_mapping` cut point.
+    trimmed = text[:low].rstrip()
+    if len(trimmed) < low:
+        trimmed_tokens = len(tokenizer.encode(trimmed, add_special_tokens=False))
+        if trimmed_tokens == low_tokens:
+            return trimmed, trimmed_tokens
+
+    return text[:low], low_tokens
+
+
 def _truncate_text_to_tokens(
     text: str,
     tokenizer,
@@ -58,39 +115,31 @@ def _truncate_text_to_tokens(
 ) -> tuple[str, int]:
     """Return truncated text and its validated content-token count.
 
-    Uses offset_mapping to slice the original text at the exact character
-    boundary, avoiding lossy encode→decode round-trips that can shift
-    the token count due to BPE merge boundary changes. MistralTokenizer has
-    no offset_mapping, so its boundary comes from the decoded token prefix;
-    the token count of the sliced text is re-checked either way.
+    Uses `offset_mapping` for fast HF tokenizers to slice the original text at
+    the exact character boundary, avoiding lossy encode→decode round-trips that
+    can shift the token count due to BPE merge boundary changes. Tokenizers
+    without `offset_mapping` (`MistralTokenizer` and slow tokenizers where
+    `not tokenizer.is_fast`) use a decoded-prefix probe with binary search; the
+    token count of the sliced text is validated either way.
     """
     if max_tokens <= 0:
         return "", 0
 
+    if is_mistral_tokenizer(tokenizer) or not getattr(tokenizer, "is_fast", False):
+        return _truncate_text_without_offsets(text, tokenizer, max_tokens)
+
     while text:
-        if is_mistral_tokenizer(tokenizer):
-            token_ids = tokenizer.encode(text, add_special_tokens=False)
-            num_tokens = len(token_ids)
-            if num_tokens <= max_tokens:
-                return text, num_tokens
+        encoding = tokenizer(
+            text,
+            add_special_tokens=False,
+            return_offsets_mapping=True,
+        )
+        offsets = encoding["offset_mapping"]
+        num_tokens = len(encoding["input_ids"])
+        if num_tokens <= max_tokens:
+            return text, num_tokens
 
-            # Unless special tokens are skipped, SentencePiece pieces such as
-            # "▁" and "<0x0A>" are decoded verbatim.
-            prefix = tokenizer.decode(token_ids[:max_tokens], skip_special_tokens=True)
-            char_end = len(prefix)
-        else:
-            encoding = tokenizer(
-                text,
-                add_special_tokens=False,
-                return_offsets_mapping=True,
-            )
-            offsets = encoding["offset_mapping"]
-            num_tokens = len(encoding["input_ids"])
-            if num_tokens <= max_tokens:
-                return text, num_tokens
-
-            char_end = min(offsets[max_tokens - 1][1], offsets[max_tokens][0])
-
+        char_end = min(offsets[max_tokens - 1][1], offsets[max_tokens][0])
         if char_end >= len(text):
             char_end = len(text) - 1
         text = text[:char_end]
