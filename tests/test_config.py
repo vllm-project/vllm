@@ -717,6 +717,47 @@ def test_kv_offloading_does_not_adjust_dcp_interleave_size():
     assert config.parallel_config.cp_kv_cache_interleave_size == 1
 
 
+@pytest.mark.parametrize(
+    ("explicit_interleave", "with_mtp", "expected"),
+    [
+        (None, False, 16),
+        (None, True, 1),
+        (1, False, 1),
+        (8, False, 8),
+        ("deprecated-8", False, 8),
+    ],
+)
+def test_moriio_dcp_interleave_size_defaults_to_block_size(
+    explicit_interleave, with_mtp, expected
+):
+    deprecated = explicit_interleave == "deprecated-8"
+    if deprecated:
+        explicit_interleave = None
+    config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MoRIIOConnector", kv_role="kv_consumer"
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            cp_kv_cache_interleave_size=explicit_interleave or 1,
+            _allow_auto_resolve_cp_interleave_size=explicit_interleave is None,
+            dcp_kv_cache_interleave_size=8 if deprecated else 1,
+            distributed_executor_backend="mp",
+        ),
+        speculative_config=fake_speculative_config(method="mtp") if with_mtp else None,
+    )
+
+    # A recurrent-state group is not DCP-sharded and does not set the size.
+    kv_cache_groups = [
+        SimpleNamespace(block_size=16, dcp_sharded=True),
+        SimpleNamespace(block_size=7, dcp_sharded=False),
+    ]
+    VllmConfig.adjust_dcp_kv_cache_interleave_size(config, kv_cache_groups)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == expected
+
+
 def test_empty_kv_cache_groups_preserve_dcp_interleave_size():
     config = VllmConfig(
         device_config=DeviceConfig(device="cpu"),
@@ -2738,6 +2779,16 @@ def test_data_parallel_rpc_port_accepts_valid_ports(port: int):
 def test_data_parallel_rpc_port_rejects_invalid_ports(port: int):
     with pytest.raises(ValidationError):
         ParallelConfig(data_parallel_rpc_port=port)
+
+
+def test_data_parallel_coordinator_startup_timeout_fits_poll_timeout():
+    config = ParallelConfig(data_parallel_coordinator_startup_timeout_seconds=2_147_483)
+    assert config.data_parallel_coordinator_startup_timeout_seconds == 2_147_483
+
+    with pytest.raises(
+        ValidationError, match="data_parallel_coordinator_startup_timeout_seconds"
+    ):
+        ParallelConfig(data_parallel_coordinator_startup_timeout_seconds=2_147_484)
 
 
 def test_reconfigure_for_independent_dp_rank_on_multinode_dense_model():
