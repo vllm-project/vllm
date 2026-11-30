@@ -160,9 +160,9 @@ def _supported_device() -> bool:
     """Tested on SM80, SM90, SM100, SM120, gfx942 (MI325X) and gfx950 (MI355X), and
     needs all programs of its grid resident at once."""
     if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx942, on_gfx950
+        from vllm.platforms.rocm import get_cdna_version
 
-        return on_gfx942() or on_gfx950()
+        return get_cdna_version() in (3, 4)
     if not current_platform.is_cuda():
         return False
     capability = current_platform.get_device_capability()
