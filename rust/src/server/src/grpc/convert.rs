@@ -345,10 +345,64 @@ pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb
     pb::StructuredOutput { kind: Some(kind) }
 }
 
+/// The `vllm_xargs` keys with a `GenerateRequest` field. `session_id` is read
+/// as the session ID when the request is lowered.
+const CARRIED_XARGS: [&str; 3] = ["kv_transfer_params", "ec_transfer_params", "session_id"];
+
+/// Reject, as unimplemented, the settings with no `GenerateRequest` field.
+/// They are known from the request alone, so a caller can check them before
+/// it renders the prompt or fetches media.
+pub(super) fn check_generation_settings(sampling_params: &SamplingParams) -> Result<(), Status> {
+    let params = sampling_params;
+    let has_logprob_token_ids =
+        params.logprob_token_ids.as_ref().is_some_and(|ids| !ids.is_empty());
+    let mut unsupported = [
+        (
+            "repetition_detection",
+            params.repetition_detection.is_some(),
+        ),
+        (
+            "routed_experts_prompt_start",
+            params.routed_experts_prompt_start.is_some(),
+        ),
+        ("stream_interval", params.stream_interval.is_some()),
+        (
+            "prompt_logprob_token_ids",
+            params.prompt_logprob_token_ids.is_some(),
+        ),
+        (
+            "prompt_logprob_start",
+            params.prompt_logprob_start.is_some(),
+        ),
+        (
+            "logprobs with logprob_token_ids",
+            params.logprobs.is_some() && has_logprob_token_ids,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, set)| *set)
+    .map(|(name, _)| name.to_owned())
+    .collect::<Vec<_>>();
+    unsupported.extend(
+        (params.vllm_xargs.iter().flatten())
+            .filter(|(key, _)| !CARRIED_XARGS.contains(&key.as_str()))
+            .map(|(key, _)| format!("vllm_xargs.{key}")),
+    );
+    if unsupported.is_empty() {
+        return Ok(());
+    }
+    unsupported.sort();
+    Err(Status::unimplemented(format!(
+        "Inference.Generate does not support: {}",
+        unsupported.join(", ")
+    )))
+}
+
 /// The inverse of [`to_text_request`] for the generation settings: a
 /// `GenerateRequest` with the returned fields lowers to the same sampling
 /// params and decode options. `bad_words_token_ids` holds the bad words
-/// already tokenized. A setting with no `GenerateRequest` field is rejected.
+/// already tokenized. A setting with no `GenerateRequest` field is rejected
+/// as by [`check_generation_settings`].
 pub(super) fn generation_to_proto(
     sampling_params: SamplingParams,
     decode_options: TextDecodeOptions,
@@ -356,6 +410,7 @@ pub(super) fn generation_to_proto(
     bad_words_token_ids: Option<Vec<Vec<u32>>>,
     structured_output: Option<pb::StructuredOutput>,
 ) -> Result<pb::GenerateRequest, Status> {
+    check_generation_settings(&sampling_params)?;
     let SamplingParams {
         temperature,
         watermarking,
@@ -367,13 +422,13 @@ pub(super) fn generation_to_proto(
         thinking_token_budget,
         logprobs,
         prompt_logprobs,
-        prompt_logprob_token_ids,
-        prompt_logprob_start,
+        prompt_logprob_token_ids: _,
+        prompt_logprob_start: _,
         min_p,
         frequency_penalty,
         presence_penalty,
         repetition_penalty,
-        repetition_detection,
+        repetition_detection: _,
         stop_token_ids,
         ignore_eos,
         logit_bias,
@@ -383,57 +438,24 @@ pub(super) fn generation_to_proto(
         logprob_token_ids,
         structured_outputs: _,
         skip_reading_prefix_cache,
-        routed_experts_prompt_start,
+        routed_experts_prompt_start: _,
         vllm_xargs,
-        stream_interval,
+        stream_interval: _,
     } = sampling_params;
     let logprob_token_ids = logprob_token_ids.filter(|ids| !ids.is_empty());
 
     let mut kv_transfer_params = None;
     let mut ec_transfer_params = None;
-    let mut unsupported = [
-        ("repetition_detection", repetition_detection.is_some()),
-        (
-            "routed_experts_prompt_start",
-            routed_experts_prompt_start.is_some(),
-        ),
-        ("stream_interval", stream_interval.is_some()),
-        (
-            "prompt_logprob_token_ids",
-            prompt_logprob_token_ids.is_some(),
-        ),
-        ("prompt_logprob_start", prompt_logprob_start.is_some()),
-        (
-            "logprobs with logprob_token_ids",
-            logprobs.is_some() && logprob_token_ids.is_some(),
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, set)| *set)
-    .map(|(name, _)| name.to_owned())
-    .collect::<Vec<_>>();
     for (key, value) in vllm_xargs.into_iter().flatten() {
         let params = match key.as_str() {
             "kv_transfer_params" => &mut kv_transfer_params,
             "ec_transfer_params" => &mut ec_transfer_params,
-            // Read as the session ID when the request is lowered.
-            "session_id" => continue,
-            _ => {
-                unsupported.push(format!("vllm_xargs.{key}"));
-                continue;
-            }
+            _ => continue,
         };
         *params = Some(
             json_to_proto_struct(&value)
                 .ok_or_else(|| Status::invalid_argument(format!("{key} must be an object")))?,
         );
-    }
-    if !unsupported.is_empty() {
-        unsupported.sort();
-        return Err(Status::invalid_argument(format!(
-            "Inference.Generate does not support: {}",
-            unsupported.join(", ")
-        )));
     }
 
     let sampling = pb::RandomSampling {
@@ -791,6 +813,26 @@ mod tests {
         ResponseOpts, json_to_proto_struct, pb, to_finish_info, to_sequence_output, to_text_request,
     };
     use crate::model_names::ServedModelNames;
+
+    /// The mapping does not rely on its caller having checked the settings
+    /// first: a setting with no field is rejected, never dropped.
+    #[test]
+    fn generation_to_proto_rejects_a_setting_without_a_field() {
+        let sampling_params = super::SamplingParams {
+            stream_interval: std::num::NonZeroU32::new(4),
+            ..Default::default()
+        };
+        let status = super::generation_to_proto(
+            sampling_params,
+            super::TextDecodeOptions::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
+    }
 
     fn served() -> ServedModelNames {
         ServedModelNames::new(vec!["test-model".to_string()])

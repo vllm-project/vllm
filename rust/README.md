@@ -219,6 +219,8 @@ output: unspecified and `MM_PAYLOAD_TENSORS` include inline tensors;
 `Render.Render` returns the `GenerateRequest` to send to `Inference.Generate`:
 prompt token IDs, the structured-output constraint, reasoning gate,
 preprocessed media, and the sampling and stopping settings of the body.
+With `MM_PAYLOAD_NONE`, the request of a body with media is for routing only:
+`Inference.Generate` rejects media without tensors.
 `Render.RenderChat` returns the first four as separate fields.
 See [the renderer documentation](../docs/serving/online_serving/renderer.md#rust-raw-json-grpc-rendering)
 and [`render.proto`](proto/render.proto) for the contract.

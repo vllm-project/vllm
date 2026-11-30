@@ -81,7 +81,8 @@ the sampling, decoding and stopping settings of the JSON body:
   above 1.
 - A body that sets a sampling, decoding or stopping setting with no
   `GenerateRequest` field, such as `repetition_detection` or a custom
-  `vllm_xargs` key, fails with `INVALID_ARGUMENT`.
+  `vllm_xargs` key, fails with `UNIMPLEMENTED`: the body is valid, and this path
+  cannot carry the setting. A malformed body fails with `INVALID_ARGUMENT`.
 
 ## Get Responses prompt token IDs
 

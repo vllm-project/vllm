@@ -126,6 +126,7 @@ async fn render(
     } = lower_chat_render_request(state, body, &HeaderMap::new())
         .await
         .map_err(api_error_to_status)?;
+    convert::check_generation_settings(&chat_request.sampling_params)?;
 
     let RenderedChat {
         prompt_token_ids,

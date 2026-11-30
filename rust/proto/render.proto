@@ -72,7 +72,9 @@ message RenderResponse {
   //   ranges in `token_ids`. Their inline kwargs total at most 16 MiB, the
   //   most Inference.Generate accepts; larger media fail with
   //   RESOURCE_EXHAUSTED. Such responses exceed the 4 MiB default receive
-  //   limit of many gRPC clients.
+  //   limit of many gRPC clients. With MM_PAYLOAD_NONE the items carry no
+  //   kwargs and Inference.Generate rejects them: for a multimodal request
+  //   that mode is for routing on the prompt layout only.
   // - `engine_reasoning_gate` carries the reasoning state of the prompt and
   //   the chat template kwargs that rendered it.
   // - The sampling, decoding and stopping settings are those of the body,
@@ -80,7 +82,9 @@ message RenderResponse {
   //   `decoding.bad_words_token_ids` and `n` as `sampling.num_sequences`. A
   //   setting the body omits stays unset, so Inference.Generate resolves it
   //   from the model defaults. A body that sets such a setting with no
-  //   GenerateRequest field fails with INVALID_ARGUMENT.
+  //   GenerateRequest field fails with UNIMPLEMENTED: the body is valid, and
+  //   this path cannot carry the setting. A malformed body fails with
+  //   INVALID_ARGUMENT.
   // - `kv.kv_transfer_params` and `kv.ec_transfer_params` are the body's own,
   //   unchanged. A caller that sets the transfer parameters of each stage
   //   itself replaces them.

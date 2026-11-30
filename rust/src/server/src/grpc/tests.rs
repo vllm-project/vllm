@@ -4048,7 +4048,15 @@ async fn render_raw_chat_returns_generation_settings_of_the_chat_route() {
             "ec_transfer_params": {"do_remote_encode": true}
         }),
     ] {
-        let state = Arc::new(render_state());
+        let state = Arc::new(render_state_with(FakeRenderBackend {
+            // The engine sampling params show `ignore_eos` only through the
+            // EOS token ID.
+            sampling_hints: SamplingHints {
+                primary_eos_token_id: Some(99),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
         let mut body = serde_json::json!({
             "model": "render-model",
             "messages": [{"role": "user", "content": "Weather in Paris?"}],
@@ -4212,9 +4220,33 @@ async fn render_raw_chat_rejects_settings_without_a_generate_request_field() {
         };
         let status = render_raw(&render_service(), request).await.expect_err(field);
 
-        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
         assert!(status.message().contains(field), "{status:?}");
     }
+}
+
+/// An unsupported setting is known from the body alone, so the request fails
+/// before its media is fetched and preprocessed.
+#[tokio::test]
+async fn render_raw_chat_rejects_unsupported_settings_before_processing_media() {
+    let body = serde_json::json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,bm90IGFuIGltYWdl"}}
+        ]}],
+        "repetition_detection": {"max_pattern_size": 4, "min_count": 2}
+    });
+    let request = pb::RenderRequest {
+        api: pb::Api::Chat as i32,
+        body: serde_json::to_vec(&body).unwrap(),
+        ..Default::default()
+    };
+    let status = render_raw(&multimodal_render_service(), request)
+        .await
+        .expect_err("unsupported setting");
+
+    // The undecodable image would fail as INVALID_ARGUMENT.
+    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
 }
 
 #[tokio::test]
