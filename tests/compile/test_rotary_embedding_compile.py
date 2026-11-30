@@ -202,7 +202,12 @@ def test_rotary_embedding_kernel_lowering_has_no_copies(monkeypatch):
             torch.accelerator.synchronize()
 
     kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
-    rope = [k for k in kernels if "rotary_embedding_out_kernel" in k]
+    rope = [
+        k
+        for k in kernels
+        if "rotary_embedding_out_kernel" in k
+        or "rotary_embedding_out_vec8_kernel" in k
+    ]
     # Anything else (e.g. a clone of q/k) is an extra copy; memsets are benign.
     others = [k for k in kernels if k not in rope and "memset" not in k.lower()]
     assert len(rope) == 1 and not others, kernels
