@@ -6,11 +6,25 @@ import torch
 import torch.nn as nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_ue8m0_gemm import (
+    shape_dynamic_skinny_fp8_ue8m0_gemm,
+    shape_dynamic_skinny_fp8_w8a16_ue8m0_gemm,
+)
+from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_ue8m0_plans import (
+    get_deepgemm_skinny_fp8_plan,
+)
+from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
+    FP8BlockParams,
+)
+from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
+    DeepGemmFp8BlockScaledMMKernel,
+)
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
@@ -20,6 +34,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
@@ -36,6 +51,7 @@ from vllm.model_executor.models.utils import (
     compute_skip_topk_layers,
     extract_layer_index,
 )
+from vllm.model_executor.utils import replace_parameter
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
@@ -50,6 +66,29 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
+    )
+
+
+def _supports_deepgemm_fp8_ue8m0(layer: nn.Module) -> bool:
+    """Return True if ``layer`` uses DeepGEMM 128-group UE8M0 block-FP8 GEMM."""
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
+    qm = getattr(layer, "quant_method", None)
+    if qm is None:
+        return False
+    kernel = (
+        getattr(qm, "kernel", None)
+        or getattr(qm, "fp8_linear", None)
+        or getattr(getattr(qm, "scheme", None), "fp8_linear", None)
+    )
+    if not isinstance(kernel, DeepGemmFp8BlockScaledMMKernel):
+        return False
+    return (
+        kernel.use_deep_gemm_e8m0
+        and kernel.config.out_dtype == torch.bfloat16
+        and kernel.quant_fp8.group_shape == GroupShape(1, 128)
+        and kernel.quant_fp8.tma_aligned_scales
+        and kernel.quant_fp8.column_major_scales
     )
 
 
@@ -283,6 +322,10 @@ class DeepseekV32Attention(MLAAttention):
             rope_parameters=config.rope_parameters,
             is_neox_style=not getattr(config, "indexer_rope_interleave", False),
         )
+        self._merged_qb_wqb_weight: torch.Tensor | None = None
+        self._merged_qb_wqb_scale: torch.Tensor | None = None
+        self._merged_qb_n: int = 0
+        self._merged_wqb_n: int = 0
 
     def _should_prepare_mqa_query(
         self,
@@ -296,12 +339,107 @@ class DeepseekV32Attention(MLAAttention):
             or torch.cuda.is_current_stream_capturing()
         )
 
+    def _maybe_merge_qb_wqb_fp8(self) -> None:
+        """Horizontally merge ``[q_b_proj; indexer.wq_b]`` for single-GEMM launch.
+
+        Both projections consume the exact same normalized ``q_c`` activation.
+        Merging their FP8 weights into a single ``(N_q + N_idx, K)`` buffer
+        (and replacing the originals with zero-copy contiguous views so net
+        weight memory overhead is 0 bytes) eliminates one QuantFP8 and one
+        DeepGEMM launch per layer across both decode and prefill.
+        """
+        self._merged_qb_wqb_weight = None
+        self._merged_qb_wqb_scale = None
+        self._merged_qb_n = 0
+        self._merged_wqb_n = 0
+
+        if self.indexer is None or self.q_lora_rank % 512 != 0:
+            return
+        if not (
+            _supports_deepgemm_fp8_ue8m0(self.q_b_proj)
+            and _supports_deepgemm_fp8_ue8m0(self.indexer.wq_b)
+        ):
+            return
+        if (
+            getattr(self.q_b_proj, "bias", None) is not None
+            or getattr(self.indexer.wq_b, "bias", None) is not None
+        ):
+            return
+
+        q_params = FP8BlockParams.from_layer(self.q_b_proj)
+        idx_params = FP8BlockParams.from_layer(self.indexer.wq_b)
+        w_q = q_params.weight
+        w_idx = idx_params.weight
+        s_q = q_params.block_scale
+        s_idx = idx_params.block_scale
+
+        expected_n_q = self.num_local_heads * self.qk_head_dim
+        expected_n_idx = self.indexer.n_head * self.indexer.head_dim
+        k_packs = (self.q_lora_rank // 128 + 3) // 4
+        if (
+            w_q.dtype != torch.float8_e4m3fn
+            or w_idx.dtype != torch.float8_e4m3fn
+            or w_q.ndim != 2
+            or w_idx.ndim != 2
+            or w_q.shape != (expected_n_q, self.q_lora_rank)
+            or w_idx.shape != (expected_n_idx, self.q_lora_rank)
+            or expected_n_q % 128 != 0
+            or expected_n_idx % 128 != 0
+            or w_q.device != w_idx.device
+            or s_q.dtype != torch.int32
+            or s_idx.dtype != torch.int32
+            or s_q.ndim != 2
+            or s_idx.ndim != 2
+            or s_q.shape != (expected_n_q, k_packs)
+            or s_idx.shape != (expected_n_idx, k_packs)
+            or s_q.stride(0) != 1
+            or s_idx.stride(0) != 1
+        ):
+            return
+
+        n_merged = expected_n_q + expected_n_idx
+        merged_weight = torch.cat((w_q, w_idx), dim=0).contiguous()
+        # Replace original weights with zero-copy contiguous views so old
+        # storages are freed immediately (0 extra weight bytes).
+        replace_parameter(self.q_b_proj, q_params.WEIGHT, merged_weight[:expected_n_q])
+        replace_parameter(
+            self.indexer.wq_b, idx_params.WEIGHT, merged_weight[expected_n_q:]
+        )
+
+        # Build MN-major TMA-aligned packed UE8M0 scale tensor (N_merged, k_packs).
+        aligned_n = ((n_merged + 3) // 4) * 4
+        merged_scale_backing = torch.empty(
+            (k_packs, aligned_n), dtype=torch.int32, device=w_q.device
+        )
+        merged_scale_backing[:, :expected_n_q].copy_(s_q.T)
+        merged_scale_backing[:, expected_n_q:n_merged].copy_(s_idx.T)
+        if n_merged < aligned_n:
+            merged_scale_backing[:, n_merged:].zero_()
+        merged_scale = merged_scale_backing.T[:n_merged, :]
+
+        self._merged_qb_wqb_weight = merged_weight
+        self._merged_qb_wqb_scale = merged_scale
+        self._merged_qb_n = expected_n_q
+        self._merged_wqb_n = expected_n_idx
+
+        if envs.VLLM_DEEPGEMM_SKINNY_FP8:
+            plan = get_deepgemm_skinny_fp8_plan(n_merged, self.q_lora_rank)
+            if plan:
+                configs = list(plan.values())
+                shape_dynamic_skinny_fp8_ue8m0_gemm.request_warmup_configs(
+                    torch.bfloat16, configs
+                )
+                shape_dynamic_skinny_fp8_w8a16_ue8m0_gemm.request_warmup_configs(
+                    torch.bfloat16, configs
+                )
+
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
         # `finalize_model_weights` skips the children of a layer with a quant
         # method (here a KV-cache one, e.g. ModelOpt), so fuse the indexer here
         if self.indexer is not None:
             self.indexer.process_weights_after_loading()
+        self._maybe_merge_qb_wqb_fp8()
 
     def forward(  # type: ignore[override]
         self,
@@ -393,8 +531,22 @@ class DeepseekV32Attention(MLAAttention):
             mla_kv_cache = None if hisparse_cache is not None else self.kv_cache
             mla_k_scale = self._k_scale
 
-        kv_c_out = torch.empty_like(kv_c)
-        k_pe_out = torch.empty_like(k_pe)
+        # Skip materializing kv_c_out / k_pe_out on non-PCP, non-HiSparse decode
+        # (FULL CUDA graph or non-dense-MHA eager): MLA decode reads directly
+        # from the KV cache written inside fused_norm_rope.
+        skip_kv_out = (
+            not self.use_pcp
+            and hisparse_cache is None
+            and (
+                forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+                or (
+                    layer_attn_metadata is not None
+                    and not self._use_sparse_mha(layer_attn_metadata)
+                )
+            )
+        )
+        kv_c_out = None if skip_kv_out else torch.empty_like(kv_c)
+        k_pe_out = None if skip_kv_out else torch.empty_like(k_pe)
         q_c = fused_norm_rope(
             positions,
             q_c,
@@ -427,6 +579,7 @@ class DeepseekV32Attention(MLAAttention):
         )
 
         if hisparse_cache is not None and mla_slot is not None:
+            assert kv_c_out is not None and k_pe_out is not None
             self.update_kv_cache(
                 kv_c_out,
                 k_pe_out,
@@ -437,18 +590,39 @@ class DeepseekV32Attention(MLAAttention):
                 self._k_scale,
             )
 
-        q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+        index_q: torch.Tensor | None = None
+        used_merged_qb_wqb = (
+            self._merged_qb_wqb_weight is not None
+            and self._merged_qb_wqb_scale is not None
+            and self.indexer is not None
+            and not self.skip_topk
+            and q_c.dtype == torch.bfloat16
+        )
+        if used_merged_qb_wqb:
+            assert self._merged_qb_wqb_weight is not None
+            assert self._merged_qb_wqb_scale is not None
+            assert self.indexer is not None
+            merged_out = torch.ops.vllm.deepgemm_bf16_fp8_block_mm_op(
+                q_c.view(-1, q_c.shape[-1]),
+                self._merged_qb_wqb_weight,
+                self._merged_qb_wqb_scale,
+            )
+            q_flat, index_q_flat = merged_out.split(
+                [self._merged_qb_n, self._merged_wqb_n], dim=-1
+            )
+            q = q_flat.view(-1, self.num_local_heads, self.qk_head_dim)
+            index_q = index_q_flat.view(-1, self.indexer.n_head, self.indexer.head_dim)
+        else:
+            q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if prepare_mqa_query:
             ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
         else:
             ql_nope = q_nope
 
-        if self.indexer is not None and not self.skip_topk:
+        if not used_merged_qb_wqb and self.indexer is not None and not self.skip_topk:
             index_q = self.indexer.wq_b(q_c)[0]
             index_q = index_q.view(-1, self.indexer.n_head, self.indexer.head_dim)
-        else:
-            index_q = None
 
         index_q_fp8, index_weights_out, mqa_q = fused_q(
             positions,

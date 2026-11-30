@@ -214,6 +214,7 @@ if TYPE_CHECKING:
     VLLM_MOE_USE_DEEP_GEMM: bool = True
     VLLM_USE_DEEP_GEMM_E8M0: bool = True
     VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES: bool = True
+    VLLM_DEEPGEMM_SKINNY_FP8: bool = True
     VLLM_DCP_Q_REPLICATE: bool = False
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
@@ -1714,6 +1715,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whether to create TMA-aligned scale tensor when DeepGEMM is used.
     "VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES": lambda: bool(
         int(os.getenv("VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES", "1"))
+    ),
+    # Whether to dispatch small-M DeepGEMM UE8M0 block-FP8 linears to the
+    # CuTe DSL skinny block-FP8 GEMM (W8A8 UE8M0 and W8A16 BF16->FP8) on
+    # Blackwell GPUs when a measured plan exists for the weight shape.
+    "VLLM_DEEPGEMM_SKINNY_FP8": lambda: bool(
+        int(os.getenv("VLLM_DEEPGEMM_SKINNY_FP8", "1"))
     ),
     # Opt-in MLA DCP query replication: skip the decode query all-gather.
     "VLLM_DCP_Q_REPLICATE": lambda: bool(int(os.getenv("VLLM_DCP_Q_REPLICATE", "0"))),
