@@ -199,6 +199,15 @@ class HYV4FlashModelMixin(nn.Module):
             # NVFP4 per-tensor scales (input_scale, weight_scale_2) also load for
             # experts another expert-parallel rank owns.
             per_tensor = leaf.endswith(("_input_scale", "_weight_scale_2"))
+            if (
+                leaf.startswith(("w13_", "w2_"))
+                and leaf.endswith("_input_scale")
+                and getattr(module.quant_method, "use_global_sf", False)
+            ):
+                # Global input scales: every expert's row feeds one amax reduction.
+                expected = {
+                    (i, s) for i in range(self.config.num_experts) for s in shards
+                }
             if not (expected <= parts if per_tensor else parts == expected):
                 raise ValueError(f"Incomplete Flash checkpoint shards: {name}")
 
