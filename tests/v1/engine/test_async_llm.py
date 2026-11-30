@@ -10,7 +10,9 @@ from http import HTTPStatus
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 import vllm.v1.engine.async_llm as async_llm_module
 from vllm import PoolingParams, SamplingParams
@@ -24,6 +26,9 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.serve.dev.sleep.api_router import (
+    attach_router as attach_sleep_router,
+)
 from vllm.exceptions import (
     ProfilerAlreadyActiveError,
     RetryableRequestError,
@@ -1449,6 +1454,69 @@ async def test_pause_keep_keeps_shm_mm_inputs_of_queued_requests():
         await engine.pause_generation(mode="keep")
         added = await add("added", image_prompt("cherry_blossom"), max_tokens=5)
         await engine.resume_generation()
+        await engine.abort("running")
+
+        for collector in (queued, added):
+            output = await asyncio.wait_for(collector.get(), timeout=60)
+            assert output.finished
+            assert len(output.outputs[0].token_ids) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="sleep mode regression requires a CUDA GPU",
+)
+async def test_sleep_keep_keeps_shm_mm_inputs_of_queued_requests():
+    """A level>=1 keep sleep leaves queued requests holding handles into the
+    SHM multimodal cache, so images added while sleeping must not overwrite
+    their inputs and queued requests must complete after wake-up."""
+    engine_args = replace(
+        VISION_ENGINE_ARGS,
+        max_num_seqs=1,
+        mm_processor_cache_type="shm",
+        enable_sleep_mode=True,
+        gpu_memory_utilization=0.5,
+        max_model_len=2048,
+    )
+    with ExitStack() as after:
+        with set_default_torch_num_threads(1):
+            engine = AsyncLLM.from_engine_args(engine_args)
+        after.callback(engine.shutdown)
+
+        app = FastAPI()
+        app.state.engine_client = engine
+        attach_sleep_router(app)
+
+        def add(request_id: str, prompt: PromptType, max_tokens: int):
+            params = SamplingParams(
+                max_tokens=max_tokens,
+                ignore_eos=True,
+                output_kind=RequestOutputKind.FINAL_ONLY,
+            )
+            return engine.add_request(request_id, prompt, params)
+
+        def image_prompt(name: ImageAssetName) -> PromptType:
+            image = ImageAsset(name).pil_image
+            return {
+                "prompt": VISION_PROMPT_TEMPLATE,
+                "multi_modal_data": {"image": image},
+            }
+
+        # Holds the only slot, so the image request waits in the queue.
+        await add("running", TEXT_PROMPT, max_tokens=1000)
+        queued = await add("queued", image_prompt("stop_sign"), max_tokens=5)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            sleep_resp = await client.post("/sleep?level=1&mode=keep")
+            assert sleep_resp.status_code == HTTPStatus.OK
+            added = await add("added", image_prompt("cherry_blossom"), max_tokens=5)
+            wake_resp = await client.post("/wake_up")
+            assert wake_resp.status_code == HTTPStatus.OK
+            assert wake_resp.json()["status"] == "awake"
+
         await engine.abort("running")
 
         for collector in (queued, added):
