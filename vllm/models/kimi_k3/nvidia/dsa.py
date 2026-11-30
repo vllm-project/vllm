@@ -851,7 +851,7 @@ class KimiK3DSAAttention(nn.Module):
         with torch.cuda.stream(side):
             indexer_overlap.request_deferred_topk()
             indexer.score_query(hidden_states, q_c, index_k, index_weights)
-        _, topk_inputs = indexer_overlap.take_deferred_topk()
+        topk_stream, topk_inputs = indexer_overlap.take_deferred_topk()
         # q_c is read on the top-k stream: keep it referenced until this
         # stream has waited for the top-k (through the conversion).
         topk_inputs = (topk_inputs, q_c, index_weights)
@@ -863,10 +863,11 @@ class KimiK3DSAAttention(nn.Module):
         if hasattr(self, "g_proj"):
             gate = self.g_proj(hidden_states)[0].sigmoid()
 
-        # The whole indexer ran on the top-k stream, so its top-k is ready there
-        # whether or not the op deferred it (the chunked decode path writes it
-        # inline on that stream and returns no deferred stream).
-        with torch.cuda.stream(side):
+        # Ready on the stream that writes the top-k: the one the op deferred it
+        # to (the die split merges on a domain stream that the top-k stream
+        # never joins), else the top-k stream, where the whole indexer ran (the
+        # chunked decode path writes the top-k inline there and defers nothing).
+        with torch.cuda.stream(side if topk_stream is None else topk_stream):
             attn.impl.record_logical_topk_ready()
         out_shape = (hidden_states.shape[0], self.num_local_heads * self.v_head_dim)
         attn_out = attn(q, kv_c_normed, k_pe, output_shape=out_shape)
