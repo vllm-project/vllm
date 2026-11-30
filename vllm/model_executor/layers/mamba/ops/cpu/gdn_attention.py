@@ -324,13 +324,14 @@ def _cpu_gdn_attention_nonspec(
         checkpoint = attn_metadata_i.checkpoint
         if checkpoint is not None:
             assert checkpoint.offsets is not None
-            checkpoint_slots = checkpoint.state_indices[num_decodes:]
+            prefill_rows = slice(num_decodes, num_decodes + num_prefills)
+            checkpoint_slots = checkpoint.state_indices[prefill_rows]
             # Non-final chunks can have an offset but no allocated checkpoint.
             checkpoint_offsets = checkpoint.checkpoint_offsets[
-                num_decodes:
+                prefill_rows
             ].masked_fill(checkpoint_slots == NULL_BLOCK_ID, 0)
             state_len = layer.conv_kernel_size - 1
-            for row, offset in enumerate(checkpoint.offsets[num_decodes:]):
+            for row, offset in enumerate(checkpoint.offsets[prefill_rows]):
                 if offset:
                     slot = int(checkpoint_slots[row])
                     if slot == NULL_BLOCK_ID:

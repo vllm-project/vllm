@@ -95,7 +95,7 @@ from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp 
     fused_gdn_decode_post_conv_mtp_triton,
 )
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -909,15 +909,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
             elif (
                 current_platform.is_cpu()
-                and self.model_config.dtype == torch.bfloat16
                 and not self.num_spec
                 and not self.cache_config.use_replayssm
             ):
-                # Native BF16 checkpoints need whole 64-token chunks and a full
-                # convolution window. FP16 uses the separate Triton/FLA path.
-                self._checkpoint_alignment = round_up(
-                    max(1, self.conv_kernel_size - 1), 64
-                )
+                # The native kernel saves states on its chunk boundaries.
+                self._checkpoint_alignment = FLA_CHUNK_SIZE
             elif self.gdn_prefill_backend == "sycl":
                 from vllm._xpu_ops import SYCL_GDN_CHECKPOINT_ALIGNMENT
 
