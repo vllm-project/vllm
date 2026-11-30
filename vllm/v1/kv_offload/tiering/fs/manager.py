@@ -89,6 +89,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        max_inflight_loads: int | None = None,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -107,6 +108,9 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        max_inflight_loads: Cap on load jobs read at once; further loads
+            start in submission order. `None` (default) lets every thread
+            read, so concurrent loads share the storage.
 
         """
         super().__init__(
@@ -191,6 +195,7 @@ class FileSystemTierManager(SecondaryTierManager):
             n_read_threads,
             n_write_threads,
             thread_name_prefix="vllm_kv_py_fs",
+            max_inflight_loads=max_inflight_loads,
         )
 
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
