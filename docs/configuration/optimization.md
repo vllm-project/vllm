@@ -139,6 +139,34 @@ llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 
 For models that are too large to fit on a single GPU (like 70B parameter models), tensor parallelism is essential.
 
+#### All-reduce latency on PCIe GPUs without peer access
+
+vLLM disables its custom all-reduce when tensor parallelism spans more than
+two PCIe-only NVIDIA GPUs on a single node. Use `nvidia-smi topo -p2p r` and
+`nvidia-smi topo -p2p w` to check peer access between the GPUs in the group.
+When peer access is unavailable and all-reduce runs through NCCL, small
+collectives can add substantial latency to each decode step.
+
+One TP=8 run on NVIDIA L4 GPUs with NCCL 2.30.7 measured 108 µs for an 8 KiB
+all-reduce with the default Tree/Simple selection and 33 µs when forcing
+Ring/LL. The measurements apply to that setup. See the
+[benchmark report](https://github.com/vllm-project/vllm/issues/70861).
+
+If profiling shows this bottleneck, compare NCCL's default selection with
+Ring scoped to all-reduce. NCCL 2.24 and later support this syntax. Set `MODEL`
+to the model ID or path used for the baseline run.
+
+```bash
+NCCL_ALGO=allreduce:ring vllm serve "$MODEL" --tensor-parallel-size 8
+```
+
+Keep `NCCL_PROTO` unset so NCCL can still select a protocol for each operation.
+Forcing `LL` can improve latency for small decode collectives at the cost of
+bandwidth for larger prefill collectives. Use the same model, tensor-parallel
+size, and workload in both runs, and compare time to first token and time per
+output token using [`vllm bench serve`](../benchmarking/cli.md). See the
+[NCCL environment variable reference](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-algo).
+
 ### Pipeline Parallelism (PP)
 
 Pipeline parallelism distributes model layers across multiple GPUs. Each GPU processes different parts of the model in sequence.
