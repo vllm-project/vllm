@@ -305,7 +305,6 @@ fn to_chat_request(chat: pb::ChatRequest) -> Result<ChatRequest, Status> {
             generation_prompt_mode,
             chat_template: chat.chat_template,
             reasoning_effort: chat.reasoning_effort.as_deref().map(Into::into),
-            disable_reasoning: false,
             response_format: None,
             template_kwargs: chat
                 .chat_template_kwargs

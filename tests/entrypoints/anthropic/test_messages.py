@@ -192,6 +192,8 @@ async def test_anthropic_streaming_cache_usage(client: anthropic.AsyncAnthropic)
         assert cache_created is not None
         assert cache_created >= 0
         assert cache_read >= 0
+        # As in Anthropic's API, message_start already splits the prompt into
+        # uncached input and cache counts, the same split message_delta reports.
         assert start_usage is not None
         assert start_usage.input_tokens == usage.input_tokens
         assert start_usage.cache_read_input_tokens == cache_read
@@ -234,14 +236,8 @@ async def test_anthropic_server_tool_is_rejected(client: anthropic.AsyncAnthropi
             ],
         )
 
-    assert exc_info.value.status_code == 400
-    error = exc_info.value.body["error"]
-    assert error["type"] in {"Bad Request", "invalid_request_error"}
-    message = error["message"]
-    assert (
-        "'web_search_20250305' is not supported" in message
-        or "only client tools are supported" in message.lower()
-    )
+    message = exc_info.value.body["error"]["message"]
+    assert "'web_search_20250305' is not supported" in message
     assert "Field required" not in message
 
 

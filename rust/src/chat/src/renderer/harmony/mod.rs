@@ -128,12 +128,8 @@ impl ChatRenderer for HarmonyChatRenderer {
     /// Render a chat request as [`Prompt::TokenIds`] with template kwargs echoed
     /// for downstream accounting/debugging.
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
-        let mut reasoning = ReasoningControl::resolve(request, &self.default_template_kwargs)?
+        let reasoning = ReasoningControl::resolve(request, &self.default_template_kwargs)?
             .fallback(ReasoningControl::enabled("medium"));
-        if request.chat_options.disable_reasoning && matches!(reasoning, ReasoningControl::Disabled)
-        {
-            reasoning = ReasoningControl::enabled("low");
-        }
         let effort = to_harmony_reasoning_effort(reasoning.effort())?;
         Ok(RenderedPrompt {
             prompt: Prompt::TokenIds(self.render_token_ids(request, effort)?),

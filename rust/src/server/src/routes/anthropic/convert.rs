@@ -11,10 +11,10 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use super::types::{
-    AssistantContent, AssistantInputBlock, ClientTool, ClientToolKind, CountTokensRequest,
-    ImageSource, InputMessage, MessagesInput, MessagesRequest, OutputConfig, OutputEffort,
-    OutputFormat, TextBlock, TextContent, ThinkingConfig, ToolChoice, ToolChoiceKind,
-    ToolResultBlock, ToolResultContent, UserContent, UserInputBlock,
+    AssistantContent, AssistantInputBlock, ClientTool, CountTokensRequest, ImageSource,
+    InputMessage, MessagesInput, MessagesRequest, OutputConfig, OutputEffort, OutputFormat,
+    TextBlock, TextContent, ThinkingConfig, ToolChoice, ToolChoiceKind, ToolResultBlock,
+    ToolResultContent, UserContent, UserInputBlock,
 };
 use super::validate::{validate_messages_input, validate_messages_request};
 use crate::error::{ApiError, chat_request_error, invalid_request};
@@ -78,12 +78,14 @@ fn prepare_chat_request(
         None => (None, None),
     };
     let reasoning_effort = effort.map(EffortValue::from);
-    let (disable_reasoning, reasoning_effort, thinking_token_budget) = match input.thinking {
-        Some(ThinkingConfig::Disabled | ThinkingConfig::BetweenTools) => (true, None, None),
-        Some(ThinkingConfig::Enabled { budget_tokens, .. }) => {
-            (false, reasoning_effort, Some(budget_tokens))
+    let (reasoning_effort, thinking_token_budget) = match input.thinking {
+        Some(ThinkingConfig::Disabled | ThinkingConfig::BetweenTools) => {
+            (Some("none".into()), None)
         }
-        Some(ThinkingConfig::Adaptive { .. }) | None => (false, reasoning_effort, None),
+        Some(ThinkingConfig::Enabled { budget_tokens, .. }) => {
+            (reasoning_effort, Some(budget_tokens))
+        }
+        Some(ThinkingConfig::Adaptive { .. }) | None => (reasoning_effort, None),
     };
     let mut messages = Vec::new();
     if let Some(system) = input.system {
@@ -111,7 +113,6 @@ fn prepare_chat_request(
             ..Default::default()
         },
         chat_options: ChatOptions {
-            disable_reasoning,
             reasoning_effort,
             response_format,
             template_kwargs: input.chat_template_kwargs.unwrap_or_default(),
@@ -178,7 +179,6 @@ impl MessagesInput {
 
 fn append_message(messages: &mut Vec<ChatMessage>, message: InputMessage) {
     match message {
-        // The renderer handles inline instructions without moving them to the front.
         InputMessage::System { content } => {
             messages.push(ChatMessage::developer(content.into_content(), None));
         }
@@ -311,10 +311,12 @@ impl TryFrom<ClientTool> for ChatTool {
     type Error = ApiError;
 
     fn try_from(tool: ClientTool) -> Result<Self, ApiError> {
-        if matches!(tool.kind, Some(ClientToolKind::Unsupported)) {
+        if let Some(kind) = tool.kind
+            && kind != "custom"
+        {
             return Err(invalid_request!(
                 param = "tools",
-                "Only client tools are supported"
+                "tool type '{kind}' is not supported; only custom tools are supported"
             ));
         }
         if tool.name.is_empty()

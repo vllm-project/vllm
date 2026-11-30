@@ -229,20 +229,12 @@ pub(super) enum AssistantInputBlock {
 #[derive(Debug, Deserialize)]
 pub(super) struct ClientTool {
     #[serde(rename = "type")]
-    pub(super) kind: Option<ClientToolKind>,
+    pub(super) kind: Option<String>,
     pub(super) name: String,
     pub(super) description: Option<String>,
     pub(super) input_schema: Option<Map<String, Value>>,
     pub(super) strict: Option<bool>,
     pub(super) defer_loading: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ClientToolKind {
-    Custom,
-    #[serde(other)]
-    Unsupported,
 }
 
 #[derive(Debug, Deserialize)]

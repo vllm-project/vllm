@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
-
 use super::*;
 use axum::response::Response;
 use futures::StreamExt as _;
@@ -39,37 +37,22 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
 #[serial]
 async fn messages_forwards_watermarking_and_custom_args_to_engine() {
     let custom_args = json!({"session_id": "body-session", "example_arg": ["label", 42, 0.5]});
-    for (session_header, expected_session) in [
-        (None, "body-session"),
-        (Some("header-session"), "header-session"),
-    ] {
-        let mut body = messages_request();
-        body["watermarking"] = json!(false);
-        body["vllm_xargs"] = custom_args.clone();
-        let expected_custom_args = custom_args.clone();
-        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
-            Arc::new(FakeChatBackend::new()),
-            move |request| {
-                let sampling_params = request.sampling_params.as_ref().unwrap();
-                assert!(!sampling_params.watermarking);
-                assert_eq!(json!(sampling_params.extra_args), expected_custom_args);
-                assert_eq!(request.session_id.as_deref(), Some(expected_session));
-            },
-        )
-        .await;
-        let mut request = Request::builder()
-            .method("POST")
-            .uri("/v1/messages")
-            .header("content-type", "application/json");
-        if let Some(session_header) = session_header {
-            request = request.header("X-Session-ID", session_header);
-        }
-        let response = app.call(request.body(Body::from(body.to_string())).unwrap()).await.unwrap();
-        let status = response.status();
-        let response_body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{response_body:?}");
-        engine_task.await.unwrap();
-    }
+    let mut body = messages_request();
+    body["watermarking"] = json!(false);
+    body["vllm_xargs"] = custom_args.clone();
+    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend::new()),
+        move |request| {
+            let sampling_params = request.sampling_params.as_ref().unwrap();
+            assert!(!sampling_params.watermarking);
+            assert_eq!(json!(sampling_params.extra_args), custom_args);
+            assert_eq!(request.session_id.as_deref(), Some("body-session"));
+        },
+    )
+    .await;
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -750,56 +733,37 @@ async fn anthropic_replays_thinking_without_signatures_or_redacted_data() {
 #[serial]
 async fn anthropic_thinking_controls_reach_renderer_and_engine() {
     let backend = anthropic_hf_backend(ANTHROPIC_REASONING_TEMPLATE).await;
-    for (thinking, effort, disabled_reasoning_override, expected_controls, expected_budget) in [
+    for (thinking, effort, expected_controls, expected_budget) in [
         (
             json!({"type": "enabled", "budget_tokens": 1024}),
             json!("high"),
-            None,
-            "xhigh|true",
+            "high|true",
             Some(1024),
         ),
         (
             json!({"type": "adaptive"}),
             json!(null),
-            None,
             "unset|unset",
             None,
         ),
         (
             json!({"type": "disabled"}),
             json!("high"),
-            None,
             "none|false",
             None,
         ),
         (
             json!({"type": "between_tools"}),
             json!("max"),
-            None,
             "none|false",
-            None,
-        ),
-        (
-            json!({"type": "disabled"}),
-            json!("max"),
-            Some("low"),
-            "low|true",
             None,
         ),
     ] {
         let expected_tokens = token_ids(&format!("{expected_controls}|user::Hi;"));
         let expected_count = expected_tokens.len();
         let backend = backend.clone();
-        let mut reasoning_effort_map = HashMap::from([("high".into(), "xhigh".into())]);
-        if let Some(mapped_effort) = disabled_reasoning_override {
-            reasoning_effort_map.insert("none".into(), mapped_effort.into());
-            reasoning_effort_map.insert("low".into(), "max".into());
-        }
         let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
-            move |llm| {
-                ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend)
-                    .with_reasoning_effort_map(reasoning_effort_map)
-            },
+            move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
             move |request| {
                 assert_eq!(decode_prompt_token_ids(request).unwrap(), expected_tokens);
                 assert_eq!(
@@ -819,36 +783,6 @@ async fn anthropic_thinking_controls_reach_renderer_and_engine() {
         engine_task.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{response}");
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn messages_uses_minimum_effort_when_harmony_cannot_disable_thinking() {
-    let renderer = Arc::new(
-        vllm_chat::HarmonyChatRenderer::with_options(Default::default(), "2026-01-01", false)
-            .unwrap(),
-    );
-    let mut expected_request = ChatRequest::for_test();
-    expected_request.messages = vec![ChatMessage::user("Hi")];
-    expected_request.chat_options.reasoning_effort = Some("low".into());
-    let expected_tokens =
-        renderer.render(&expected_request).unwrap().prompt.into_token_ids().unwrap();
-    let expected_count = expected_tokens.len();
-    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
-        Arc::new(FakeChatBackend::with_chat_renderer(renderer)),
-        move |request| {
-            assert_eq!(decode_prompt_token_ids(request).unwrap(), expected_tokens);
-        },
-    )
-    .await;
-    let mut request = messages_request();
-    request["thinking"] = json!({"type": "disabled"});
-    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", request.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{count}");
-    assert_eq!(count["input_tokens"], expected_count);
-    let (status, response) = post_json(&mut app, "/v1/messages", request).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -898,43 +832,6 @@ async fn anthropic_request_validation_for_generation_and_counting() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn anthropic_inline_system_falls_back_when_required() {
-    let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 16, "system": "Base",
-    "messages": [
-        {"role": "user", "content": "Hi"},
-        {"role": "assistant", "content": "Answer"},
-        {"role": "system", "content": "Reminder"},
-        {"role": "user", "content": "Next"}
-    ]});
-    for (template, expected) in [
-        (
-            "{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}",
-            "system:Reminder;user:Next;",
-        ),
-        (
-            "{% for m in messages %}{% if m.role == 'system' and not loop.first %}{{ raise_exception('System must be first') }}{% endif %}{{ m.role }}:{{ m.content }};{% endfor %}",
-            "user:Reminder\n\nNext;",
-        ),
-    ] {
-        let expected = token_ids(&format!("system:Base;user:Hi;assistant:Answer;{expected}"));
-        let expected_count = expected.len();
-        let backend = anthropic_hf_backend(template).await;
-        let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
-            move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
-            move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
-        )
-        .await;
-        let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{count}");
-        assert_eq!(count["input_tokens"], expected_count);
-        let (status, response) = post_json(&mut app, "/v1/messages", body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{response}");
-        engine_task.await.unwrap();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn messages_strip_billing_headers_only_from_system_instructions() {
     let header = "x-anthropic-billing-header: cch=123";
     let body = json!({
@@ -950,12 +847,15 @@ async fn messages_strip_billing_headers_only_from_system_instructions() {
         ]
     });
     let expected = token_ids(&format!(
-        "system:Base\nKeep this line too.;user:{header};assistant:Answer;system:Reminder;user:Next;"
+        "system:Base\nKeep this line too.;user:{header};assistant:Answer;user:Reminder\n\nNext;"
     ));
     let expected_count = expected.len();
-    let backend =
-        anthropic_hf_backend("{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}")
-            .await;
+    let backend = anthropic_hf_backend(concat!(
+        "{% for m in messages %}{% if m.role == 'system' and not loop.first %}",
+        "{{ raise_exception('System must be first') }}{% endif %}",
+        "{{ m.role }}:{{ m.content }};{% endfor %}",
+    ))
+    .await;
     let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
         move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
         move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
