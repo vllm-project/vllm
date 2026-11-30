@@ -389,7 +389,8 @@ class RefitCase:
     # level-2 sleep before each reload, waking weights before and the KV
     # cache after it, as RL colocated with training does
     sleep: bool = False
-    # online quantization reloads directly only when asked
+    # online quantization reloads directly only when asked; its fresh engine
+    # then loads directly too, as layerwise builds different modules
     mode: str = "auto"
 
     @property
@@ -454,7 +455,8 @@ REFIT_CASES = [
             "gpt-oss",
             f"bf16-online-{q}",
             GPT_OSS_BF16,
-            engine=dict(quantization=q),
+            # direct online quantization covers no MXFP4 linears
+            engine=dict(quantization="online", quantization_config={"moe": q}),
             mode="direct",
         )
         for q in ("mxfp4", "fp8_per_tensor")
@@ -526,7 +528,8 @@ async def test_refit_equals_fresh(
     folder_a, folder_b, unchanged = checkpoints(case)
 
     if case.reference_key not in references:
-        async with _engine(folder_b, case, "layerwise", monkeypatch) as fresh:
+        fresh_mode = "layerwise" if case.mode == "auto" else case.mode
+        async with _engine(folder_b, case, fresh_mode, monkeypatch) as fresh:
             # generate first: lazily cached attributes are then set everywhere
             fresh_tokens = await _generate(fresh, case)
             fresh_digests, _, _ = zip(*await _rpc(fresh, _inspect))
