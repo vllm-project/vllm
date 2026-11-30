@@ -268,6 +268,9 @@ _LATE_INTERACTION_MODELS = {
     "ColModernVBertForRetrieval": ("colmodernvbert", "ColModernVBertForRetrieval"),
     "ColUltraVBertForRetrieval": ("colultravbert", "ColUltraVBertForRetrieval"),
     "ColPaliForRetrieval": ("colpali", "ColPaliModel"),
+    "ColQwen2ForRetrieval": ("colqwen2", "ColQwen2Model"),
+    # Qwen2.5-VL backbone of `ColQwen2ForRetrieval` (see ColQwen2 arch convertor)
+    "ColQwen2_5ForRetrieval": ("colqwen2", "ColQwen2_5Model"),
     # Inferred by Transformers for ModernVBERT checkpoints without `architectures`
     "ModernVBertModel": ("colmodernvbert", "ColModernVBertForRetrieval"),
     # Declared by ColUltraVBERT checkpoints since native Transformers support

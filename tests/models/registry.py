@@ -690,6 +690,8 @@ _LATE_INTERACTION_EXAMPLE_MODELS = {
     ),
     "ColUltraVBertForRetrieval": _HfExamplesInfo("vllm/ColUltraVBERT"),
     "ColPaliForRetrieval": _HfExamplesInfo("vidore/colpali-v1.3-hf"),
+    "ColQwen2ForRetrieval": _HfExamplesInfo("vidore/colqwen2-v1.0-hf"),
+    "ColQwen2_5ForRetrieval": _HfExamplesInfo("Sahil-Kabir/colqwen2.5-v0.2-hf"),
     "ModernVBertModel": _HfExamplesInfo("ModernVBERT/colmodernvbert-merged"),
     "UltraVBertModel": _HfExamplesInfo("vllm/ColUltraVBERT"),
     "ColQwen3": _HfExamplesInfo("TomoroAI/tomoro-colqwen3-embed-4b"),

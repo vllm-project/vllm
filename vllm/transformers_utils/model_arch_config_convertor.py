@@ -608,6 +608,26 @@ class DeepseekV4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return getattr(self.hf_config, "vision_n_layers", 0) > 0
 
 
+class ColQwen2ModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def __init__(
+        self,
+        hf_config: PreTrainedConfig,
+        hf_text_config: PreTrainedConfig,
+        revision: str | None = None,
+    ):
+        # Transformers uses `ColQwen2ForRetrieval` for both Qwen2-VL and
+        # Qwen2.5-VL backbones; route the latter to its own vLLM class. Mutate
+        # (like the deepseek_v4 rewrite above) because model-class resolution
+        # reads hf_config.architectures.
+        vlm_config = getattr(hf_config, "vlm_config", None)
+        if (
+            getattr(hf_config, "architectures", None) == ["ColQwen2ForRetrieval"]
+            and getattr(vlm_config, "model_type", None) == "qwen2_5_vl"
+        ):
+            hf_config.architectures = ["ColQwen2_5ForRetrieval"]
+        super().__init__(hf_config, hf_text_config, revision)
+
+
 class MimoMTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def get_num_hidden_layers(self) -> int:
         return getattr(self.hf_text_config, "num_nextn_predict_layers", 0)
@@ -856,6 +876,7 @@ class MossAudioModelArchConfigConvertor(ModelArchConfigConvertorBase):
 MODEL_ARCH_CONFIG_CONVERTORS = {
     "bailing_hybrid_mtp": BailingHybridMTPModelArchConfigConvertor,
     "cohere_asr": CohereAsrModelArchConfigConvertor,
+    "colqwen2": ColQwen2ModelArchConfigConvertor,
     "deepseek_mtp": DeepSeekMTPModelArchConfigConvertor,
     "deepseek_v4": DeepseekV4ModelArchConfigConvertor,
     "diffusion_gemma": Gemma4ModelArchConfigConvertor,

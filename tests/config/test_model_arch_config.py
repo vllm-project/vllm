@@ -585,6 +585,28 @@ def test_deepseek_v4_convertor_splits_vision_architecture():
         assert draft_cfg.architectures == [draft_arch]
 
 
+def test_colqwen2_convertor_splits_qwen2_5_vl_backbone():
+    """Transformers uses `ColQwen2ForRetrieval` for both Qwen2-VL and Qwen2.5-VL
+    backbones; the convertor routes the latter to `ColQwen2_5ForRetrieval`."""
+    from transformers import ColQwen2Config
+
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ColQwen2ModelArchConfigConvertor,
+    )
+
+    for vlm_model_type, expected in (
+        ("qwen2_vl", "ColQwen2ForRetrieval"),
+        ("qwen2_5_vl", "ColQwen2_5ForRetrieval"),
+    ):
+        cfg = ColQwen2Config(
+            architectures=["ColQwen2ForRetrieval"],
+            vlm_config={"model_type": vlm_model_type},
+        )
+        conv = ColQwen2ModelArchConfigConvertor(cfg, cfg.get_text_config())
+        assert conv.get_architectures() == [expected]
+        assert cfg.architectures == [expected]
+
+
 def test_diffusion_gemma_head_dims_vary_by_layer_type():
     """Checkpoints carry model_type `diffusion_gemma` at the top level. Under
     the base convertor every layer reports the sliding head dim, Gemma4Config
