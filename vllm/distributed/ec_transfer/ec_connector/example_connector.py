@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import hashlib
 import os
+import sys
 import tempfile
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -104,6 +105,7 @@ class ECExampleConnector(ECConnectorBase):
         device = current_platform.device_type
         if current_platform.is_cuda_alike():
             device = f"{device}:{current_platform.current_device()}"
+        use_proc_fd = sys.platform == "linux" and os.path.isdir("/proc/self/fd")
         # Load the EC for each mm data
         for mm_data in metadata.mm_datas:
             if mm_data.mm_hash in encoder_cache:
@@ -114,8 +116,15 @@ class ECExampleConnector(ECConnectorBase):
             with gpu_sync_allowed():
                 fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW)
                 with os.fdopen(fd, "rb") as cache_file:
-                    ec_cache = safetensors.torch.load(cache_file.read())["ec_cache"]
-                ec_cache = ec_cache.to(device)
+                    if use_proc_fd:
+                        # Keep the fd alive while safetensors maps the opened file.
+                        fd_path = f"/proc/self/fd/{cache_file.fileno()}"
+                        ec_cache = safetensors.torch.load_file(fd_path, device=device)[
+                            "ec_cache"
+                        ]
+                    else:
+                        ec_cache = safetensors.torch.load(cache_file.read())["ec_cache"]
+                        ec_cache = ec_cache.to(device)
             encoder_cache[mm_data.mm_hash] = ec_cache
             logger.debug("Success load encoder cache for hash %s", mm_data.mm_hash)
 
