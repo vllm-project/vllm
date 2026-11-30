@@ -181,7 +181,7 @@ presets:
     strategy: single_node_tp
     variants: [mxfp4]
     workload: "Agentic (InferenceX AgentX)"
-    description: "The concurrency points of InferenceX's GLM-5.2 MXFP4 MI355X SGLang agentic lane on vLLM v0.34.0: TP8 on all eight GPUs up to concurrency 4, then one TP4 + EP4 engine on four GPUs with a 180 GB-per-rank host-DRAM KV tier. Five-token MTP with probabilistic draft sampling, FP8 KV cache, 1M context."
+    description: "The Pareto-optimal concurrency points of InferenceX's GLM-5.2 MXFP4 MI355X SGLang agentic lane on vLLM v0.34.0: TP8 on all eight GPUs at concurrency 1 and 2, then one TP4 + EP4 engine on four GPUs with a 180 GB-per-rank host-DRAM KV tier from 4 to 40. Five-token MTP with probabilistic draft sampling, FP8 KV cache, 1M context."
     image: "vllm/vllm-openai-rocm:v0.34.0@sha256:3cb773d23f063afa86291ef75773cdd486154ddea94c213300f4ed7cc42b7af1"
     tp: 4
     select:
@@ -196,9 +196,8 @@ presets:
     points:
       c1: { label: "1 (TP8)", concurrency: 1, tp: 8, args: ["--max-num-seqs", "2"] }
       c2: { label: "2 (TP8)", concurrency: 2, tp: 8, args: ["--max-num-seqs", "4"] }
-      c4_tp8: { label: "4 (TP8)", concurrency: 4, tp: 8, args: ["--max-num-seqs", "8"] }
       c4:
-        label: "4 (TP4, KV offload)"
+        label: "4 (KV offload)"
         concurrency: 4
         select: { kv_offload: simple }
         args: ["--enable-expert-parallel", "--max-num-seqs", "8"]
@@ -253,29 +252,81 @@ presets:
         args: ["--enable-expert-parallel", "--max-num-seqs", "80"]
         json_args:
           "--kv-transfer-config": { kv_connector_extra_config: { cpu_bytes_to_use_per_rank: 180000000000, lazy_offload: false } }
-      c48:
-        label: "48 (KV offload)"
-        concurrency: 48
-        select: { kv_offload: simple }
-        args: ["--enable-expert-parallel", "--max-num-seqs", "96"]
-        json_args:
-          "--kv-transfer-config": { kv_connector_extra_config: { cpu_bytes_to_use_per_rank: 180000000000, lazy_offload: false } }
     runbook: |
-      The concurrency points of the GLM-5.2 MXFP4 MI355X SGLang agentic lane in
-      [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/), translated to vLLM
-      v0.34.0 with `--max-num-seqs` at twice the concurrency. There is no vLLM InferenceX
-      config or run for GLM-5.2 yet, so these commands carry no benchmark results.
+      The Pareto-optimal concurrency points (per-GPU throughput vs. interactivity) of the
+      GLM-5.2 MXFP4 MI355X SGLang agentic lane in
+      [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (2026-11-18 sweep,
+      `lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113`), translated to vLLM v0.34.0
+      with `--max-num-seqs` at twice the concurrency. SGLang's off-frontier points (HiCache
+      at 16, `dcp4` at 48) are left out. There is no vLLM InferenceX config or run for
+      GLM-5.2 yet, so these commands carry no benchmark results.
 
-      - **Concurrency 1–4 (TP8)** use all eight GPUs, matching SGLang's `tp8` points.
-      - **Concurrency 4–48 (TP4 + EP4)** use four GPUs and add a host-DRAM KV tier through
+      - **Concurrency 1 and 2 (TP8)** use all eight GPUs, matching SGLang's `tp8` points.
+      - **Concurrency 4–40 (TP4 + EP4)** use four GPUs and add a host-DRAM KV tier through
         `SimpleCPUOffloadConnector` (180 GB per rank, `lazy_offload: false` writes through),
-        standing in for SGLang's HiCache `write_through`. SGLang's `dcp4` points at 16, 24,
-        40 and 48 also map here: vLLM v0.34.0's `ROCM_AITER_MLA_SPARSE` backend does not
-        support decode context parallelism, and the two SGLang points at concurrency 16
-        become the same vLLM command.
+        standing in for SGLang's HiCache `write_through` (`hicache-size 180`). SGLang's
+        `dcp4` points at 16, 24 and 40 also map here: vLLM v0.34.0's `ROCM_AITER_MLA_SPARSE`
+        backend does not support decode context parallelism.
       - **Every point** keeps the MI355X variant's `--gpu-memory-utilization 0.95` (KV
         capacity within about 1% of SGLang's `--mem-fraction-static 0.85`) and probabilistic MTP
         draft sampling, which matches SGLang's rejection sampling at temperature > 0.
+      - **Prefix caching** stays on, matching SGLang's RadixCache, and prefill chunks are
+        32768 tokens, matching `--chunked-prefill-size 32768`.
+
+  # MI355X AgentX, FP8: the Pareto-optimal points of InferenceX's GLM-5.2 FP8 MI355X
+  # SGLang agentic lane (TP8 / EP1 only), translated to vLLM.
+  mi355x_agentx_fp8:
+    label: "AgentX"
+    hardware: mi355x
+    strategy: single_node_tp
+    variants: [default]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "The Pareto-optimal concurrency points of InferenceX's GLM-5.2 FP8 MI355X SGLang agentic lane on vLLM v0.34.0: one TP8 engine on all eight GPUs without expert parallelism, GPU-resident KV up to concurrency 10 and a 230 GB-per-rank host-DRAM KV tier at 16. Five-token MTP with probabilistic draft sampling, FP8 KV cache, 1M context."
+    image: "vllm/vllm-openai-rocm:v0.34.0@sha256:3cb773d23f063afa86291ef75773cdd486154ddea94c213300f4ed7cc42b7af1"
+    tp: 8
+    select:
+      features: { tool_calling: true, reasoning: true, spec_decoding: true }
+    args:
+      - "--max-num-batched-tokens"
+      - "32768"
+      - "--max-model-len"
+      - "1048576"
+      - "--gpu-memory-utilization"
+      - "0.94"
+    env:
+      PYTHONNOUSERSITE: "1"
+    points:
+      c1: { label: "1", concurrency: 1, args: ["--max-num-seqs", "2"] }
+      c4: { label: "4", concurrency: 4, args: ["--max-num-seqs", "8"] }
+      c10: { label: "10", concurrency: 10, args: ["--max-num-seqs", "20"] }
+      c16:
+        label: "16 (KV offload)"
+        concurrency: 16
+        select: { kv_offload: simple }
+        args: ["--max-num-seqs", "32"]
+        json_args:
+          "--kv-transfer-config": { kv_connector_extra_config: { cpu_bytes_to_use_per_rank: 230000000000, lazy_offload: false } }
+    runbook: |
+      The Pareto-optimal concurrency points (per-GPU throughput vs. P90 interactivity) of the
+      GLM-5.2 FP8 MI355X SGLang agentic lane in
+      [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (2026-09-19 sweep,
+      `lmsysorg/sglang-rocm:v0.5.19-rocm720-mi35x-20260917`), translated to vLLM v0.34.0
+      with `--max-num-seqs` at twice the concurrency. SGLang's off-frontier points (2 without
+      offload, 8 and 12 with HiCache) are left out. There is no vLLM InferenceX config or run
+      for GLM-5.2 yet, so these commands carry no benchmark results.
+
+      - **Every point is TP8 without expert parallelism**, matching SGLang's FP8 lane
+        (`tp 8`, `ep 1`): the ~756 GB FP8 checkpoint takes ~94.5 GB per rank, too much for TP4.
+      - **Concurrency 1, 4 and 10** keep the KV cache on the GPU, like SGLang's points
+        without offload.
+      - **Concurrency 16** adds a host-DRAM KV tier through `SimpleCPUOffloadConnector`
+        (`lazy_offload: false` writes through) for SGLang's HiCache. SGLang sizes HiCache at
+        `hicache-ratio 1.5` of its 142.69 GiB-per-rank device pool, so the tier is 230 GB per rank.
+      - **`--gpu-memory-utilization 0.94`** gives a 3,229,440–3,233,088-token KV cache on
+        8x MI355X (32 and 20 running requests), 0.5–0.7% above SGLang's 3,212,032 at
+        `--mem-fraction-static 0.85` (InferenceX image, measured at 8, 20 and 32 running
+        requests). The MXFP4 variant's 0.95 would give FP8
+        about 2.7% more KV than SGLang.
       - **Prefix caching** stays on, matching SGLang's RadixCache, and prefill chunks are
         32768 tokens, matching `--chunked-prefill-size 32768`.
 
