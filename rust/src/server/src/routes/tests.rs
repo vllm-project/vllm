@@ -5940,10 +5940,9 @@ async fn openai_returns_activation_scores_cut_at_stop_string() {
             token_ids,
             json!([b'h', b'i', b'!']).as_array().unwrap().clone()
         );
-        // Widened from float32 like Python's `tolist()`.
         assert_eq!(
             serde_json::Value::Array(scores),
-            json!([[0.25, 0.30000001192092896], [-1.5, 2.0], [0.5, 0.75]]),
+            json!([[0.25, 0.3], [-1.5, 2.0], [0.5, 0.75]]),
             "{endpoint} stream={stream}"
         );
     }

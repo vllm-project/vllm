@@ -407,7 +407,7 @@ pub(super) struct ChatCompletionChoice {
     pub token_ids: Option<Vec<u32>>,
     /// `[num_tokens][num_outputs]` activation monitor scores, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub activation_scores: Option<Vec<Vec<f64>>>,
+    pub activation_scores: Option<Vec<Vec<f32>>>,
     /// The request's routed-expert rows as a base64 NumPy `.npy`, when
     /// `--enable-return-routed-experts` is set.
     pub routed_experts: Option<String>,
@@ -501,7 +501,7 @@ pub(super) struct ChatCompletionStreamChoice {
     pub token_ids: Option<Vec<u32>>,
     /// Activation monitor scores of this chunk's tokens, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub activation_scores: Option<Vec<Vec<f64>>>,
+    pub activation_scores: Option<Vec<Vec<f32>>>,
     /// Set on the final chunk only; covers the whole output.
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
 }

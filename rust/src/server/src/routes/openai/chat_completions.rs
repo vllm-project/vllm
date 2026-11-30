@@ -851,7 +851,7 @@ struct PendingChatChunk {
     /// Per-update output token IDs for the same decoded update.
     token_ids: Option<Vec<u32>>,
     /// Activation monitor scores for the same decoded update.
-    activation_scores: Option<Vec<Vec<f64>>>,
+    activation_scores: Option<Vec<Vec<f32>>>,
 }
 
 impl PendingChatChunk {
@@ -1043,7 +1043,7 @@ fn tool_call_arguments_chunk(
 fn metadata_only_chunk(
     envelope: &Arc<StreamResponseEnvelope>,
     logprobs: Option<ChatLogProbs>,
-    activation_scores: Option<Vec<Vec<f64>>>,
+    activation_scores: Option<Vec<Vec<f32>>>,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
     chunk.choices.push(ChatCompletionStreamChoice {
