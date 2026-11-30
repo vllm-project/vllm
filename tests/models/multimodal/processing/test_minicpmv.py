@@ -619,6 +619,49 @@ def test_minicpmv4_6_budget_follows_configured_kwargs(
 @pytest.mark.parametrize("kwargs_on_init", [True, False])
 @pytest.mark.parametrize(
     "mm_processor_kwargs",
+    [
+        {"slice_mode": False},
+        {"images_kwargs": {"slice_mode": False}},
+        {"scale_resolution": 224},
+        {"use_image_id": False},
+    ],
+)
+def test_minicpmv4_6_image_kwargs_match_hf(
+    mm_processor_kwargs: dict[str, object],
+    kwargs_on_init: bool,
+):
+    """Image options from `mm_processor_kwargs` must shape the placeholder the
+    same way they shape the HF processor's prompt."""
+    ctx = build_model_context(
+        "openbmb/MiniCPM-V-4_6",
+        mm_processor_kwargs=mm_processor_kwargs if kwargs_on_init else None,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+    image = np.zeros((1112, 1265, 3), dtype=np.uint8)
+    processed = processor(
+        info.image_pattern,
+        mm_items=info.parse_mm_data({"image": [image]}),
+        hf_processor_mm_kwargs={} if kwargs_on_init else mm_processor_kwargs,
+    )
+    reference = info.get_hf_processor()(
+        text=[info.image_pattern],
+        images=[image],
+        return_tensors="pt",
+        **mm_processor_kwargs,
+    )
+    tgt_sizes = processed["mm_kwargs"].get_data()["tgt_sizes"]
+    assert isinstance(tgt_sizes, torch.Tensor)
+
+    assert processed["prompt_token_ids"] == reference["input_ids"][0].tolist()
+    assert tgt_sizes.shape[1] == reference["target_sizes"].shape[0]
+
+
+@pytest.mark.parametrize("kwargs_on_init", [True, False])
+@pytest.mark.parametrize(
+    "mm_processor_kwargs",
     [{"max_slice_nums": 1}, {"videos_kwargs": {"max_slice_nums": 1}}],
 )
 def test_minicpmv4_6_video_slice_limit_matches_hf(
