@@ -163,6 +163,14 @@ class PrefixPin:
       while pinned. `KVCacheManager.pins_holding` finds the pins to revoke.
 
     Treat `blocks` as read-only.
+
+    After the run in `blocks`, a single-group pin can extend with `tail`:
+    blocks at the next positions, each either a GPU-cached block pinned in
+    place or a fresh unhashed `staged` block that the caller fills
+    (`KVCacheManager.extend_pin`). Block ids are per position and need not be
+    contiguous. Staged blocks are in flight, and are never freed back to the
+    pool while a copy may still write them, until the caller calls
+    `KVCacheManager.mark_staged_written`.
     """
 
     # Per KV cache group, the pinned blocks in prefix order.
@@ -170,13 +178,39 @@ class PrefixPin:
     num_tokens: int
     miss: PrefixPinMiss
     released: bool = field(default=False, init=False)
+    # Group 0 only: blocks after the run, in position order. Contains `staged`.
+    tail: list[KVCacheBlock] = field(default_factory=list, init=False)
+    # The unhashed blocks in `tail`, in order.
+    staged: list[KVCacheBlock] = field(default_factory=list, init=False)
+    # False while a copy may still be writing `staged`.
+    staged_written: bool = field(default=False, init=False)
 
     @property
     def num_blocks(self) -> int:
-        return sum(len(group) for group in self.blocks)
+        return sum(len(group) for group in self.blocks) + len(self.tail)
 
     def get_block_ids(self) -> list[list[int]]:
-        return [[block.block_id for block in group] for group in self.blocks]
+        ids = [[block.block_id for block in group] for group in self.blocks]
+        if self.tail:
+            ids[0].extend(block.block_id for block in self.tail)
+        return ids
+
+
+@dataclass(eq=False)
+class DetachedBlocks:
+    """Blocks that left a pin but are still allocated.
+
+    From `detach_staged`, or from `release_pin` for staged blocks still in
+    flight. The caller must drain them with `free_detached`, or they leak and
+    keep counting in `num_draining_blocks`.
+    """
+
+    # Staged blocks. Someone may still be writing them: free only once that
+    # write is done.
+    staged: list[KVCacheBlock]
+    # GPU-cached blocks that were pinned in place after the first staged one.
+    # Nothing writes them, so they can be freed at once.
+    in_place: list[KVCacheBlock]
 
 
 class KVCacheManager:
@@ -288,6 +322,7 @@ class KVCacheManager:
         # Live lookup_and_pin results, so they can be found and revoked.
         self._pins: set[PrefixPin] = set()
         self._num_pinned_blocks = 0
+        self._num_draining_blocks = 0
 
     @property
     def usage(self) -> float:
@@ -842,17 +877,184 @@ class KVCacheManager:
         self._num_pinned_blocks += pin.num_blocks
         return pin
 
-    def release_pin(self, pin: PrefixPin) -> None:
-        """Release the blocks of a `lookup_and_pin` result. Idempotent."""
+    @property
+    def num_draining_blocks(self) -> int:
+        """Blocks taken out of pins (`detach_staged`, `release_pin`) that are
+        still allocated until `free_detached`."""
+        return self._num_draining_blocks
+
+    @property
+    def num_peer_held_blocks(self) -> int:
+        """Pinned plus draining blocks: what peers hold, for budget checks."""
+        return self._num_pinned_blocks + self._num_draining_blocks
+
+    def _tail_block_size(self) -> int:
+        coordinator = self.coordinator
+        assert isinstance(coordinator, UnitaryKVCacheCoordinator)
+        return coordinator.group_block_size
+
+    def extend_pin(
+        self,
+        pin: PrefixPin,
+        entries: Sequence[BlockHash | None],
+        min_free_blocks: int = 0,
+        capped: bool = False,
+    ) -> int | None:
+        """Append blocks at the pin's next positions, all or nothing.
+
+        `entries[i]` is for position `pin.num_blocks + i`: a block hash pins
+        the GPU-cached block with that hash in place (a reference, no
+        allocation), and None allocates a fresh unhashed staged block for the
+        caller to fill. The walk stops at the first hash that is not cached
+        (staged entries before it are kept). References on the in-place
+        blocks are taken before the staged blocks are allocated, so staging
+        cannot evict a block meant to be pinned.
+
+        Staged blocks are allocated from the block pool directly, not through
+        a single-type manager: that would queue them for zeroing
+        (`take_new_block_ids`), and the copy that fills them may already be
+        queued when that zeroing runs, wiping the copied KV. They are never
+        hashed, so no request or event can match a block still being written.
+        They count as in flight until `mark_staged_written`.
+
+        `pin.miss` is updated: NONE if every entry was added, REFUSED if
+        `capped` (the caller cut `entries` short for a budget), else why the
+        walk stopped (NOT_CACHED or EVICTED).
+
+        Args:
+            pin: A live pin from `lookup_and_pin`.
+            entries: One per new position: a block hash, or None for a staged
+                block.
+            min_free_blocks: Refuse if the extension would leave fewer free
+                blocks than this. Blocks already held by someone else do not
+                count against it.
+            capped: The caller cut `entries` short for a budget.
+
+        Returns:
+            The number of positions added, or None, changing nothing, if the
+            pin cannot be extended (released or unsupported layout) or the
+            free-block floor, or the number of free blocks, does not allow it.
+
+        """
+        if not (
+            self._supports_prefix_pinning
+            and not pin.released
+            and pin in self._pins
+            and len(pin.blocks) == 1
+        ):
+            return None
+        pool = self.block_pool
+        in_place: dict[int, KVCacheBlock] = {}
+        stop: BlockHash | None = None
+        stopped = False
+        for i, block_hash in enumerate(entries):
+            if block_hash is None:
+                continue
+            cached = pool.get_cached_block(block_hash, [0])
+            if cached is None:
+                entries = entries[:i]
+                stop, stopped = block_hash, True
+                break
+            in_place[i] = cached[0]
+        num_staged = sum(h is None for h in entries)
+        # Blocks with no other holder leave the free queue when touched.
+        num_taken = sum(b.ref_cnt == 0 for b in in_place.values())
+        left = pool.get_num_free_blocks() - num_taken - num_staged
+        if left < max(min_free_blocks, 0):
+            return None
+
+        pool.touch(list(in_place.values()))
+        fresh = iter(pool.get_new_blocks(num_staged) if num_staged else [])
+        added = [
+            in_place[i] if i in in_place else next(fresh) for i in range(len(entries))
+        ]
+        pin.tail.extend(added)
+        staged = [b for i, b in enumerate(added) if i not in in_place]
+        if staged:
+            pin.staged.extend(staged)
+            pin.staged_written = False
+        pin.num_tokens += len(added) * self._tail_block_size()
+        self._num_pinned_blocks += len(added)
+        if not stopped:
+            pin.miss = PrefixPinMiss.REFUSED if capped else PrefixPinMiss.NONE
+        elif stop is not None and pool.was_evicted(stop, kv_cache_group_id=0):
+            pin.miss = PrefixPinMiss.EVICTED
+        else:
+            pin.miss = PrefixPinMiss.NOT_CACHED
+        return len(added)
+
+    def mark_staged_written(self, pin: PrefixPin) -> None:
+        """The copy into the pin's staged blocks is done (every worker
+        reported it). From now on `release_pin` frees them like any block."""
+        pin.staged_written = True
+
+    def detach_staged(self, pin: PrefixPin) -> DetachedBlocks:
+        """Cut the pin back to the positions before its first staged block.
+
+        Removes the staged blocks and every later in-place block from the pin
+        and from `num_pinned_blocks`, moving them to `num_draining_blocks`.
+        Nothing is freed; the caller drains the result with `free_detached`.
+        Returns both kinds apart because they are freed at different times
+        (see `DetachedBlocks`). In-place blocks before the first staged one
+        stay in the pin.
+        """
+        if pin.released or not pin.staged:
+            return DetachedBlocks([], [])
+        staged = list(pin.staged)
+        staged_ids = {b.block_id for b in staged}
+        first = next(i for i, b in enumerate(pin.tail) if b.block_id in staged_ids)
+        dropped = pin.tail[first:]
+        in_place = [b for b in dropped if b.block_id not in staged_ids]
+        del pin.tail[first:]
+        pin.staged.clear()
+        pin.num_tokens -= len(dropped) * self._tail_block_size()
+        self._num_pinned_blocks -= len(dropped)
+        self._num_draining_blocks += len(dropped)
+        return DetachedBlocks(staged, in_place)
+
+    def free_detached(
+        self, detached: DetachedBlocks, in_place_only: bool = False
+    ) -> None:
+        """Free what `detach_staged` or `release_pin` returned, and consume it.
+
+        With `in_place_only`, free just the in-place blocks (safe at once) and
+        keep the staged ones for later. A second call frees nothing.
+        """
+        blocks = list(reversed(detached.in_place))
+        detached.in_place.clear()
+        if not in_place_only:
+            blocks.extend(reversed(detached.staged))
+            detached.staged.clear()
+        assert all(b.ref_cnt > 0 for b in blocks), "detached block freed twice"
+        self._num_draining_blocks -= len(blocks)
+        self.block_pool.free_blocks(blocks)
+
+    def release_pin(self, pin: PrefixPin) -> DetachedBlocks:
+        """Release the blocks of a `lookup_and_pin` result. Idempotent.
+
+        Staged blocks whose copy is not marked written may still be written
+        to, so they are not freed. They are returned (and stay in `pin.staged`)
+        and count in `num_draining_blocks`; the caller must free them with
+        `free_detached` once the copy is done. Everything else is freed.
+        """
         if pin.released:
-            return
+            return DetachedBlocks([], [])
         pin.released = True
+        in_flight = [] if pin.staged_written else list(pin.staged)
+        in_flight_ids = {b.block_id for b in in_flight}
         if pin in self._pins:
             self._pins.discard(pin)
             self._num_pinned_blocks -= pin.num_blocks
+            self._num_draining_blocks += len(in_flight)
+        if pin.tail:
+            # Later positions first, so they are evicted first.
+            self.block_pool.free_blocks(
+                b for b in reversed(pin.tail) if b.block_id not in in_flight_ids
+            )
         for group in pin.blocks:
             # Tail blocks first, so they are evicted first, as in ``free``.
             self.block_pool.free_blocks(reversed(group))
+        return DetachedBlocks(in_flight, [])
 
     def pins_holding(self, block_ids: set[int]) -> list[PrefixPin]:
         """Live pins that hold any of `block_ids`, e.g. blocks whose KV load
@@ -860,13 +1062,18 @@ class KVCacheManager:
         return [
             pin
             for pin in self._pins
-            if any(b.block_id in block_ids for group in pin.blocks for b in group)
+            if any(
+                b.block_id in block_ids
+                for b in (*(b for group in pin.blocks for b in group), *pin.tail)
+            )
         ]
 
     def release_all_pins(self) -> list[PrefixPin]:
         """Release every live pin, e.g. before a prefix cache reset or sleep.
 
-        Returns the released pins so the caller can tell their readers.
+        Returns the released pins so the caller can tell their readers. No pin
+        may hold a staged block whose copy is still in flight (see
+        `release_pin`): there is nobody to drain it, so this asserts.
 
         Only safe when no peer can still be reading the pinned blocks: they go
         back to the free queue and can be overwritten under a NIXL read in
@@ -876,6 +1083,9 @@ class KVCacheManager:
         checkpoint prepare) raises; see docs/design/nixl_peer_lookup_pin.md.
         """
         pins = list(self._pins)
+        assert not any(pin.staged and not pin.staged_written for pin in pins), (
+            "release_all_pins with a staged copy in flight"
+        )
         for pin in pins:
             self.release_pin(pin)
         return pins
