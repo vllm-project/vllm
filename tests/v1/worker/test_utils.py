@@ -1609,11 +1609,11 @@ def test_gdn_runtime_states_alias_planned_pages(layout, runner, num_blocks):
 @pytest.mark.parametrize("layout", ["LBHNC", "BLHNC", "LBNHC", "BLNHC"])
 @pytest.mark.parametrize("num_blocks,num_heads", [(1, 1), (3, 2)])
 def test_flashinfer_nvfp4_components_alias_planned_pages(layout, num_blocks, num_heads):
+    pytest.importorskip("flashinfer")
     from vllm.utils.torch_utils import nvfp4_split_data_scale
-    from vllm.v1.attention.backends.utils import (
-        flashinfer_nvfp4_kv_views,
-        get_flashinfer_layout_string,
-    )
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    from vllm.v1.attention.backends.utils import get_flashinfer_layout_string
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
     layout = KVCacheLayout[layout]
     rows, width = 16, 72
@@ -1626,11 +1626,17 @@ def test_flashinfer_nvfp4_components_alias_planned_pages(layout, num_blocks, num
     cache = layers.permute(tuple(order.index(i) for i in range(5)))[1]
     pages = cache.permute(layout.layer_view_order)
     kv_layout = get_flashinfer_layout_string(layout)
-    (k_data, v_data), (k_scale, v_scale), actual_layout = flashinfer_nvfp4_kv_views(
-        cache, num_heads, layout
+    spec = AttentionSpec(
+        block_size=rows,
+        num_kv_heads=num_heads,
+        head_size=128,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
     )
-    assert actual_layout == kv_layout
-    actual = k_data, k_scale, v_data, v_scale
+    bound = FlashInferBackend.get_runtime_views(cache, spec, layout)
+    assert bound is not None
+    packed, *actual = bound
+    assert packed is cache
 
     dims = (num_heads, rows) if kv_layout == "HND" else (rows, num_heads)
     expected = []

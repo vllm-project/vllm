@@ -653,6 +653,16 @@ class Attention(nn.Module, AttentionLayerBase):
         if not should_load_quant_weights(quant_method):
             set_default_quant_scales(self, register_buffer=False)
 
+    @property
+    def kv_cache(self) -> torch.Tensor:
+        """Packed tensor used by connectors and tensor-only cache consumers."""
+        bound = self.bound_kv_cache
+        return bound[0] if isinstance(bound, tuple) else bound
+
+    @kv_cache.setter
+    def kv_cache(self, cache: torch.Tensor) -> None:
+        self.bound_kv_cache: torch.Tensor | tuple[torch.Tensor, ...] = cache
+
     def bind_kv_cache(
         self,
         kv_cache: torch.Tensor,
@@ -661,11 +671,10 @@ class Attention(nn.Module, AttentionLayerBase):
         layout: KVCacheLayout | None = None,
     ) -> None:
         self.kv_cache = kv_cache
-        self.impl.runtime_kv_cache_views = None
         if spec is not None and layout is not None:
             views = self.get_attn_backend().get_runtime_views(kv_cache, spec, layout)
             if views is not None:
-                self.impl.runtime_kv_cache_views = (kv_cache, layout, views)
+                self.bound_kv_cache = views
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
@@ -827,7 +836,7 @@ def unified_kv_cache_update(
             attn_layer,
             key,
             value,
-            kv_cache,
+            getattr(attn_layer, "bound_kv_cache", kv_cache),
             layer_slot_mapping,
         )
 
@@ -874,7 +883,7 @@ def unified_attention_with_output(
         query,
         key,
         value,
-        kv_cache,
+        getattr(self, "bound_kv_cache", kv_cache),
         attn_metadata,
         output=output,
         output_scale=output_scale,

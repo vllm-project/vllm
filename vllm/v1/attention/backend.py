@@ -74,7 +74,11 @@ class AttentionBackend(ABC):
     def get_runtime_views(
         cls, kv_cache: torch.Tensor, spec: "KVCacheSpec", layout: KVCacheLayout
     ) -> tuple[torch.Tensor, ...] | None:
-        """Return typed aliases of the page, or None to use default binding."""
+        """Return kernel-facing views, or None to use default binding.
+
+        For Attention, the first entry is the packed connector-facing tensor.
+        Mamba layers bind the returned state tuple directly.
+        """
         return None
 
     @staticmethod
@@ -791,11 +795,6 @@ class AttentionImplBase(ABC, Generic[T]):
     standard AttentionImpl and MLAAttentionImpl. Does not define a forward
     method - subclasses define their own forward interfaces.
     """
-
-    # Bound kernel views for backends that consume both packed pages and components.
-    runtime_kv_cache_views: (
-        tuple[torch.Tensor, KVCacheLayout, tuple[torch.Tensor, ...]] | None
-    ) = None
 
     # Whether this impl uses a sparse (top-k) attention path. Used by MLA to
     # route between the dense-MHA prefill and sparse-MQA paths.
