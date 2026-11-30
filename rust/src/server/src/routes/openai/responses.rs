@@ -45,7 +45,10 @@ use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, engine_error, server_error};
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::state::AppState;
-use crate::utils::{EventExt as _, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    EventExt as _, resolve_request_context, sse_response, unix_timestamp,
+    validate_max_output_tokens,
+};
 
 /// Create one response (`POST /v1/responses`).
 pub async fn create_responses(
@@ -61,6 +64,11 @@ pub async fn create_responses(
         .await;
 
     let prepared = prepare_responses_request(body, &lora_resolution, request_context)?;
+    validate_max_output_tokens(
+        "max_output_tokens",
+        prepared.chat_request.sampling_params.max_tokens,
+        state.llm().info().max_model_len,
+    )?;
     let request_span = tracing::info_span!(
         "responses",
         request_id = %prepared.request_id,
