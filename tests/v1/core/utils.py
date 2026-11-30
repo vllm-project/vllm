@@ -5,6 +5,7 @@ import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.config import (
+    ActivationMonitorConfig,
     CacheConfig,
     DiffusionConfig,
     ECTransferConfig,
@@ -100,6 +101,7 @@ def create_scheduler(
     speculative_config: SpeculativeConfig | None = None,
     encoder_cache_size: int | None = None,
     enable_logging_iteration_details: bool = False,
+    activation_monitor_config: ActivationMonitorConfig | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -229,6 +231,7 @@ def create_scheduler(
         diffusion_config=diffusion_config,
         ec_transfer_config=ec_transfer_config,
         lora_config=lora_config,
+        activation_monitor_config=activation_monitor_config,
         observability_config=ObservabilityConfig(
             per_request_spec_decode_metrics=per_request_spec_decode_metrics,
             enable_logging_iteration_details=enable_logging_iteration_details,

@@ -73,6 +73,7 @@ from vllm.entrypoints.generate.base.protocol import (
     PerRequestMetrics,
     StopParam,
     TopLogprobsParam,
+    reject_activation_scores,
     resolve_return_mm_kwargs_alias,
     validate_cache_salt,
 )
@@ -935,6 +936,12 @@ class ResponsesRequest(OpenAIBaseModel):
     @classmethod
     def apply_return_mm_kwargs_alias(cls, data: Any) -> Any:
         return resolve_return_mm_kwargs_alias(data)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_activation_scores(cls, data: Any) -> Any:
+        # TODO: return activation scores on the Responses API.
+        return reject_activation_scores(data, "Responses")
 
     @model_validator(mode="before")
     @classmethod

@@ -82,6 +82,17 @@ def resolve_return_mm_kwargs_alias(data: Any) -> Any:
     return data
 
 
+def reject_activation_scores(data: Any, api: str) -> Any:
+    """Reject `return_activation_scores` on an API that cannot return the
+    scores, rather than silently answering without them."""
+    if isinstance(data, dict) and data.get("return_activation_scores"):
+        raise VLLMValidationError(
+            f"`return_activation_scores` is not supported on the {api} API.",
+            parameter="return_activation_scores",
+        )
+    return data
+
+
 def validate_request_mm_kwargs(
     *,
     mm_processor_kwargs: dict[str, Any] | None,

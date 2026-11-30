@@ -68,7 +68,7 @@ class DraftBench:
                 self.context.attn_metadata,
                 self.context.slot_mapping,
                 draft_hidden,
-                aux,
+                runner.get_drafter_aux_hidden_states(aux),
                 self.num_sampled,
                 self.num_rejected,
                 self.last_sampled,

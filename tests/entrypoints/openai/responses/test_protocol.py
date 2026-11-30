@@ -607,3 +607,12 @@ def test_loaded_tools_never_shadow_declared_names() -> None:
         ("function", "jira_search"),
         ("function", "gh__open_pr"),
     ]
+
+
+def test_activation_scores_rejected() -> None:
+    """The Responses API cannot return activation scores yet, so asking for
+    them fails instead of silently returning none."""
+    body = {"model": "m", "input": "hi"}
+    ResponsesRequest.model_validate({**body, "return_activation_scores": False})
+    with pytest.raises(VLLMValidationError, match="return_activation_scores"):
+        ResponsesRequest.model_validate({**body, "return_activation_scores": True})

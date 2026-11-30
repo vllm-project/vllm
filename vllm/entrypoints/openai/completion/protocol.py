@@ -264,6 +264,13 @@ class CompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    return_activation_scores: bool = Field(
+        default=False,
+        description=(
+            "If true, return activation monitor scores for each generated token. "
+            "Requires the server to be started with --activation-monitor-config."
+        ),
+    )
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
         description=(
@@ -440,6 +447,7 @@ class CompletionRequest(OpenAIBaseModel):
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            return_activation_scores=self.return_activation_scores,
         )
 
     @model_validator(mode="before")
@@ -536,6 +544,11 @@ class CompletionRequest(OpenAIBaseModel):
                 "`logprob_token_ids` is not supported with beam search.",
                 parameter="logprob_token_ids",
             )
+        if data.get("return_activation_scores") and data.get("use_beam_search"):
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported with beam search.",
+                parameter="return_activation_scores",
+            )
 
         if (
             data.get("use_beam_search")
@@ -557,6 +570,19 @@ class CompletionRequest(OpenAIBaseModel):
                 "`logprob_token_ids` is not supported when `echo=True` and "
                 "`max_tokens=0` because no output tokens are generated.",
                 parameter="logprob_token_ids",
+            )
+
+        if (
+            data.get("return_activation_scores")
+            and data.get("echo")
+            and data.get("max_tokens") == 0
+        ):
+            # The engine samples one token to finish a prompt-only request; its
+            # score would describe a token that is never returned.
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported when `echo=True` "
+                "and `max_tokens=0` because no output tokens are generated.",
+                parameter="return_activation_scores",
             )
 
         if data.get("logprob_token_ids") and data.get("logprobs") is None:
@@ -709,6 +735,11 @@ class CompletionResponseChoice(OpenAIBaseModel):
         ),
     )
     token_ids: list[int] | None = None  # For response
+    # [num_tokens][num_outputs] activation monitor scores, when requested;
+    # omitted otherwise so responses keep their previous shape.
+    activation_scores: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     prompt_logprobs: list[dict[int, Logprob] | None] | None = None
     prompt_token_ids: list[int] | None = None  # For prompt
     # Per-token expert routing decisions, base64-encoded ``.npy`` bytes
@@ -762,6 +793,10 @@ class CompletionResponseStreamChoice(OpenAIBaseModel):
     # prompt tokens is put into choice to align with CompletionResponseChoice
     prompt_token_ids: list[int] | None = None
     token_ids: list[int] | None = None
+    # [num_tokens][num_outputs] activation monitor scores, when requested.
+    activation_scores: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Set on the final chunk only; covers the whole output.
     weight_versions: list[WeightVersionSpan] | None = None
 
