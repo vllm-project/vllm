@@ -150,9 +150,15 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
             zero_points=not self.symmetric,
         )
 
-        chosen = choose_mp_linear_kernel(mp_linear_kernel_config)
-        use_fallback = self.use_batch_invariant and not (
-            chosen.supports_batch_invariance()
+        chosen: type[MPLinearKernel] | None
+        try:
+            chosen = choose_mp_linear_kernel(mp_linear_kernel_config)
+        except ValueError:
+            if not self.use_batch_invariant:
+                raise
+            chosen = None
+        use_fallback = self.use_batch_invariant and (
+            chosen is None or not chosen.supports_batch_invariance()
         )
         kernel_type = None if use_fallback else chosen
         backend_name = (

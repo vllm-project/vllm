@@ -1065,14 +1065,6 @@ def choose_mp_linear_kernel(
 
         can_implement, failure_reason = kernel.can_implement(config)
         if can_implement:
-            if prefer_batch_invariant and not kernel.supports_batch_invariance():
-                logger.warning_once(
-                    "VLLM_BATCH_INVARIANT is set, but no batch-invariant "
-                    "mixed-precision linear kernel can implement this layer. "
-                    "Selected %s, whose output can depend on the batch size.",
-                    kernel.__name__,
-                )
-                return kernel
             logger.debug_once("Using %s for mixed-precision linear", kernel.__name__)
             return kernel
         else:
