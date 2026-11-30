@@ -550,3 +550,33 @@ class TestToolSearchStreaming:
         done = [e.item for e in events if e.type == "response.output_item.done"]
         assert [item.type for item in done] == ["function_call", "tool_search_call"]
         assert (done[0].namespace, done[0].name) == ("catalog", "tool_search")
+
+    def test_same_index_tail_after_content(self):
+        p = SimpleStreamingEventProcessor()
+        head = _make_tool_call(0, name="get_weather", arguments='{"city":')
+        head.id = "call_weather"
+        tail = _make_tool_call(0, arguments='"SF"}')
+        events = _run_through_processor(p, DeltaMessage(tool_calls=[head]))
+        opened = events[0].item
+        events += _run_through_processor(p, DeltaMessage(content="Checking."))
+        events += _run_through_processor(p, DeltaMessage(tool_calls=[tail]))
+        events += p.close_current()
+
+        args = [
+            e
+            for e in events
+            if e.type == "response.function_call_arguments.done"
+        ]
+        done = [
+            e.item
+            for e in events
+            if e.type == "response.output_item.done"
+            and e.item.type == "function_call"
+        ]
+        assert len(args) == len(done) == 1
+        assert done[0].id == args[0].item_id == opened.id
+        assert (done[0].call_id, done[0].name) == (
+            "call_weather",
+            "get_weather",
+        )
+        assert args[0].arguments == done[0].arguments == '{"city":"SF"}'
