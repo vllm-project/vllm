@@ -165,7 +165,7 @@ Start from `.github/PULL_REQUEST_TEMPLATE.md`, retaining its sections and checkl
 
 #### 4.1: Description and Context
 
-Ensure the PR description opens with a 1-3 line summary of Details: the problem (for bug fixes, its cause) and how the change addresses it, so reviewers understand the change before reading the evidence. This section should link relevant issues, predecessor/blocking PRs, and provide any necessary context for the changes.
+Ensure the PR description opens with a 1-2 line summary of Details: the problem (for bug fixes, its cause) and how the change addresses it, so reviewers understand the change before reading the evidence. This section should link relevant issues, predecessor/blocking PRs, and provide any necessary context for the changes.
 
 Keep Claims to a few concrete bullets and explain motivation briefly. Keep explanations in Details and Validation concise too, while retaining the evidence, root cause, tradeoffs, and limitations needed to assess the change. Link full logs or use collapsible HTML details for lengthy supporting material rather than polluting the main narrative.
 

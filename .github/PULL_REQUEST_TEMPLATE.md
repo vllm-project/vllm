@@ -2,7 +2,7 @@
 
 ## Overview
 
-<!-- Summarize Details in 1-3 lines: the problem (for bug fixes, its cause) and how this change addresses it. Link relevant issues and PRs. -->
+<!-- Summarize Details in 1-2 lines: the problem (for bug fixes, its cause) and how this change addresses it. Link relevant issues and PRs. -->
 
 ## Claims
 
