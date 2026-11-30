@@ -50,6 +50,11 @@ use crate::request_metrics::{
     resolve_request_metric_handles,
 };
 
+tokio::task_local! {
+    /// Routing headers for remote RPCs submitted by the current frontend request.
+    pub static FORWARDED_REQUEST_HEADERS: http::HeaderMap;
+}
+
 /// Boxed output stream returned by [`Llm::generate`].
 pub type BoxGenerateOutputStream = BoxStream<'static, Result<GenerateOutput>>;
 

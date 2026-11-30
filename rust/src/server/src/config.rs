@@ -345,12 +345,60 @@ impl FromStr for LoraModulePath {
 /// Python's `--default-mm-loras` (e.g. `{"audio": "org/speech-lora"}`).
 pub type DefaultMmLoras = IndexMap<MmModality, String>;
 
+/// An application metadata key explicitly allowed on remote generation calls.
+#[serde_with::serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct ForwardHeaderName(#[serde_as(as = "serde_with::DisplayFromStr")] pub(crate) HeaderName);
+
+impl FromStr for ForwardHeaderName {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let name = HeaderName::from_bytes(input.as_bytes()).map_err(|e| e.to_string())?;
+        let key = name.as_str();
+        if !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || key.starts_with("grpc-")
+            || key.ends_with("-bin")
+            || matches!(
+                key,
+                "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "set-cookie"
+                    | "x-api-key"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "host"
+                    | "content-length"
+                    | "content-encoding"
+                    | "accept-encoding"
+                    | "content-type"
+                    | "user-agent"
+                    | "proxy-authenticate"
+                    | "http2-settings"
+            )
+        {
+            return Err(format!("cannot forward request header {key}"));
+        }
+        Ok(Self(name))
+    }
+}
+
 /// Runtime configuration of the OpenAI-compatible server: model files,
 /// rendering and parsing, listeners, and API behavior. Settings that only apply
 /// when the server drives engine-core itself live in [`EngineCoreConfig`].
 #[derive(Educe, Clone, PartialEq, Eq, Serialize)]
 #[educe(Debug)]
 pub struct ServerConfig {
+    /// Request headers to relay to the generation backend.
+    pub forward_request_headers: Vec<ForwardHeaderName>,
     /// Backend model identifier used for engine-core loading.
     pub model: String,
     /// Model revision on the Hugging Face Hub (branch, tag, or commit SHA).

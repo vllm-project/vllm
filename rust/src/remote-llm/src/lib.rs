@@ -116,7 +116,11 @@ impl Llm for GrpcLlm {
         reject_unsupported_fields(&request)?;
         let external_request_id = std::mem::take(&mut request.request_id);
         let rpc_request_id = Uuid::new_v4();
-        let grpc_request = convert::to_grpc_request(rpc_request_id, request)?;
+        let mut grpc_request =
+            tonic::Request::new(convert::to_grpc_request(rpc_request_id, request)?);
+        if let Ok(headers) = vllm_llm::FORWARDED_REQUEST_HEADERS.try_with(Clone::clone) {
+            *grpc_request.metadata_mut() = tonic::metadata::MetadataMap::from_headers(headers);
+        }
         let mut client = InferenceClient::new(self.channel.clone());
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
         let frames = response.into_inner().map_err(status_to_llm_error);

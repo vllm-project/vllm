@@ -268,3 +268,5 @@ Set `--remote-generation-url` to the worker’s gRPC address. This requires `--m
 ```bash
 vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-model-len 512
 ```
+
+Use `--forward-request-header x-llm-d-inference-fairness-id` to forward a caller’s fairness ID as gRPC metadata on `GenerateStream`. Repeat the flag for each routing header the backend needs. By default, the frontend forwards no caller headers.

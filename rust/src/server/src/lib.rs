@@ -37,7 +37,8 @@ pub use config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
     DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
     DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
+    ForwardHeaderName, HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging,
+    ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
@@ -216,6 +217,7 @@ async fn build_state(
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
         .with_decisions(decisions);
+    state.forward_request_headers = config.forward_request_headers.clone();
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())

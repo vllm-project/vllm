@@ -129,6 +129,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         mm_processor_kwargs: HashMap::new(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
+        forward_request_headers: Vec::new(),
         api_server_options: ApiServerOptions {
             server_dev_mode: true,
             ..ApiServerOptions::default()
