@@ -78,6 +78,7 @@ def _key(x):
 def _threshold_kernel(
     logits_ptr,
     stride_row,
+    row_ends_ptr,
     idx_ptr,
     stride_idx,
     thresh_ptr,
@@ -90,7 +91,8 @@ def _threshold_kernel(
     row = tl.program_id(0)
     slots = tl.arange(0, K_POW2)
     idx = tl.load(idx_ptr + row * stride_idx + slots, mask=slots < K, other=-1)
-    valid = idx >= 0
+    # An index outside the row is an empty slot, so garbage never reaches a load.
+    valid = (idx >= 0) & (idx < tl.load(row_ends_ptr + row))
     x = tl.load(logits_ptr + row * stride_row + idx, mask=valid, other=0.0)
     key = tl.where(valid, _key(x), EMPTY)
     tl.store(thresh_ptr + row, tl.min(key, 0))
@@ -140,14 +142,6 @@ def _write_kernel(
     row = tl.program_id(0)
     blk = tl.program_id(1)
     num_valid = tl.load(num_valid_ptr + row)
-    if blk == 0:
-        # The kept candidates fill [0, num_valid); clear the rest.
-        slots = tl.arange(0, K_POW2)
-        tl.store(
-            out_ptr + row * stride_out + slots,
-            tl.full([K_POW2], -1, tl.int32),
-            mask=(slots >= num_valid) & (slots < K),
-        )
     # Counts of the whole row and of the blocks before this one.
     b = tl.arange(0, NB_POW2)
     in_range = b < num_blocks
@@ -155,6 +149,16 @@ def _write_kernel(
     above_b = tl.load(row_counts, mask=in_range, other=0)
     tied_b = tl.load(row_counts + 1, mask=in_range, other=0)
     need = num_valid - tl.sum(above_b, 0)
+    if blk == 0:
+        # The kept candidates fill [0, kept); clear the rest. kept == num_valid
+        # for an exact top-k; on other input (e.g. duplicates) no slot keeps it.
+        kept = tl.sum(above_b, 0) + tl.maximum(tl.minimum(need, tl.sum(tied_b, 0)), 0)
+        slots = tl.arange(0, K_POW2)
+        tl.store(
+            out_ptr + row * stride_out + slots,
+            tl.full([K_POW2], -1, tl.int32),
+            mask=(slots >= kept) & (slots < K),
+        )
     before = b < blk
     above_before = tl.sum(tl.where(before, above_b, 0), 0)
     tied_before = tl.sum(tl.where(before, tied_b, 0), 0)
@@ -192,7 +196,9 @@ def canonicalize_topk_(
 
     Each row keeps the same number of valid entries; only which tied candidates
     are kept and the order change. Assumes `indices` is an exact top-k of
-    `logits` (every selected score >= every unselected one).
+    `logits` (every selected score >= every unselected one). On any other input
+    the result is not a top-k, but every slot ends up a column in [0, row_end)
+    or -1 and no access leaves the row: an index outside the row counts as -1.
     """
     rows, k = indices.shape
     if rows == 0 or k == 0 or logits.shape[1] == 0:
@@ -208,6 +214,7 @@ def canonicalize_topk_(
     _threshold_kernel[(rows,)](
         logits,
         logits.stride(0),
+        row_ends,
         indices,
         indices.stride(0),
         thresh,
