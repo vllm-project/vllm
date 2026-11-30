@@ -52,6 +52,7 @@ from vllm.model_executor.layers.attention import (
 )
 from vllm.model_executor.layers.conv import Conv2dLayer
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
 )
@@ -63,6 +64,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import (
@@ -82,7 +84,13 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .interfaces import MultiModalEmbeddings, SupportsMRoPE, SupportsMultiModal
+from .interfaces import (
+    MultiModalEmbeddings,
+    SupportsLoRA,
+    SupportsMRoPE,
+    SupportsMultiModal,
+)
+from .module_mapping import MultiModelKeys
 from .siglip import SiglipMLP
 from .utils import (
     AutoWeightsLoader,
@@ -320,6 +328,7 @@ class Projector(nn.Module):
         self,
         text_config: PreTrainedConfig,
         vision_config: PreTrainedConfig,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
         super().__init__()
@@ -334,10 +343,21 @@ class Projector(nn.Module):
         )
 
         self.pre_norm = torch.nn.LayerNorm(self.vision_config.hidden_size, eps=1e-05)
-        self.linear_1 = nn.Linear(self.hidden_size, self.hidden_size, bias=True)
         self.act = GELUActivation()
-        self.linear_2 = nn.Linear(
-            self.hidden_size, self.text_config.hidden_size, bias=True
+        # Parallel linears (not nn.Linear) so tower/connector LoRA can attach.
+        self.linear_1 = ColumnParallelLinear(
+            self.hidden_size,
+            self.hidden_size,
+            bias=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.linear_1",
+        )
+        self.linear_2 = RowParallelLinear(
+            self.hidden_size,
+            self.text_config.hidden_size,
+            bias=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.linear_2",
         )
 
     def forward(
@@ -363,9 +383,9 @@ class Projector(nn.Module):
                 )
                 for image_feature, (t, h, w) in zip(normed_features, image_grid_thw)
             ]
-            hidden_states = self.linear_1(torch.cat(merged_features))
+            hidden_states, _ = self.linear_1(torch.cat(merged_features))
             hidden_states = self.act(hidden_states)
-            hidden_states = self.linear_2(hidden_states)
+            hidden_states, _ = self.linear_2(hidden_states)
 
             return hidden_states.split([f.shape[0] for f in merged_features])
 
@@ -373,9 +393,9 @@ class Projector(nn.Module):
         dim = image_features.shape[-1]
         image_features = image_features.view(np.prod(dims), dim)
         hidden_states = self.pre_norm(image_features).view(-1, self.hidden_size)
-        hidden_states = self.linear_1(hidden_states)
+        hidden_states, _ = self.linear_1(hidden_states)
         hidden_states = self.act(hidden_states)
-        hidden_states = self.linear_2(hidden_states)
+        hidden_states, _ = self.linear_2(hidden_states)
 
         return hidden_states.view(*dims, -1)
 
@@ -945,13 +965,36 @@ class SiglipVisionModel(nn.Module):
     info=PaddleOCRVLProcessingInfo,
     dummy_inputs=PaddleOCRVLDummyInputsBuilder,
 )
-class PaddleOCRVLForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsMRoPE):
+class PaddleOCRVLForConditionalGeneration(
+    nn.Module, SupportsMultiModal, SupportsMRoPE, SupportsLoRA
+):
+    # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
-            "model.": "language_model.model.",
+            # PEFT adapters trained against the native transformers class
+            # carry `model.language_model.` / `model.visual.` / `model.projector.`
+            # prefixes; prefix rules are applied sequentially, so these must
+            # precede the generic `model.` rule below.
+            "model.language_model.": "language_model.model.",
+            "model.visual.": "visual.",
+            "model.projector.": "mlp_AR.",
+            # mapping for original / HF language checkpoint prefixes
             "lm_head.": "language_model.lm_head.",
+            "model.": "language_model.model.",
         }
     )
+
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+
+    embedding_modules = {
+        "embed_tokens": "input_embeddings",
+        "lm_head": "output_embeddings",
+    }
+
+    supports_tower_connector_lora = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -973,7 +1016,12 @@ class PaddleOCRVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "visual"),
             )
-            self.mlp_AR = Projector(config.text_config, config.vision_config)
+            self.mlp_AR = Projector(
+                config.text_config,
+                config.vision_config,
+                quant_config=quant_config,
+                prefix=maybe_prefix(prefix, "mlp_AR"),
+            )
 
         with self._mark_language_model(vllm_config):
             # TODO: Remove this shim when PaddleOCR-VL is migrated after
@@ -1169,3 +1217,22 @@ class PaddleOCRVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
         loader = AutoWeightsLoader(self)
         autoloaded_weights = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
         return autoloaded_weights
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        """Get the module prefix in multimodal models."""
+        return MultiModelKeys.from_string_field(
+            language_model="language_model",
+            connector="mlp_AR.",
+            tower_model="visual.",
+        )
+
+    def get_mm_lora_token_counts(
+        self,
+        *,
+        modality: str,
+        mm_kwargs: MultiModalKwargsItem | None,
+        num_mm_embeds: int,
+    ) -> tuple[int, int | None]:
+        del modality, mm_kwargs
+        merge_size = self.config.vision_config.spatial_merge_size
+        return num_mm_embeds * merge_size**2, num_mm_embeds
