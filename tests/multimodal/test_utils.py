@@ -213,6 +213,7 @@ def test_group_and_batch_mm_items_split_by_fieldset():
         (torch.float16, torch.float32),
         (torch.float16, torch.bfloat16),
         (torch.int32, torch.int64),
+        (torch.uint8, torch.bfloat16),
         (torch.bfloat16, torch.bfloat16),
         (torch.float16, torch.float16),
         (torch.float32, torch.float32),
@@ -230,6 +231,8 @@ def test_group_and_batch_mm_items_promotes_dtype(layout, left_dtype, right_dtype
         right = torch.tensor([[2.0**-25]], dtype=right_dtype)  # Rounds to zero in FP16.
     elif (left_dtype, right_dtype) == (torch.int32, torch.int64):
         right = torch.tensor([[2**31]], dtype=right_dtype)  # Outside the int32 range.
+    elif left_dtype == torch.uint8:
+        right = torch.tensor([[127.5]], dtype=right_dtype)
     else:
         # Just above a BF16 midpoint: an intermediate FP16 cast changes rounding.
         right = torch.nextafter(torch.tensor([[1.00390625]]), torch.tensor(torch.inf))
