@@ -60,6 +60,10 @@ trainer = WeightTransferTrainerFactory.trainer_init(init_info, client=client, so
 trainer.send_weights()
 ```
 
+For `RayVLLMWeightSyncClient(actor_handles)`, bind the baseline the same way.
+Build it by merging the rank-qualified checksums from `compute_weight_checksums()`
+on all rollout actors in a known-good state.
+
 ## Limitations
 
 - Stay paused from `checksum` to `compare`: the weights are invalid between
