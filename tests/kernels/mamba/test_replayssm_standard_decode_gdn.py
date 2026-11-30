@@ -19,6 +19,7 @@ bf16 state is also supported. `g_cache` is always fp32.
 import pytest
 import torch
 
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 from vllm.third_party.flash_linear_attention.ops import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_gated_delta_rule_replayssm,
@@ -114,10 +115,24 @@ def _state_tolerances(
     if state_dtype == torch.bfloat16:
         # The baseline rounds state every token; ReplaySSM rounds at flushes.
         return 2e-2, 2e-2
-    # fp32 rings reconstruct with tf32x3 dots, so a TF32 regression fails here.
-    if act_dtype == torch.float32:
+    # An fp32 state gets fp32 rings and tf32x3 dots, so fp16 rings or a TF32
+    # regression fail here.
+    if state_dtype == torch.float32:
         return 1e-5, 1e-5
     return 1e-2, 2e-2
+
+
+_STATE_DTYPE_NAMES = {
+    torch.float32: "float32",
+    torch.bfloat16: "bfloat16",
+    torch.float16: "float16",
+}
+
+
+def _ring_dtype(state_dtype: torch.dtype, act_dtype: torch.dtype) -> torch.dtype:
+    return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        act_dtype, "auto", _STATE_DTYPE_NAMES[state_dtype], use_replayssm=True
+    )[2]
 
 
 def _run_gdn_standard_decode(
@@ -138,7 +153,7 @@ def _run_gdn_standard_decode(
 ) -> None:
     """Drive `num_steps` decode steps; check the ReplaySSM kernel matches the
     baseline packed decode each step (and the checkpoint state at flushes).
-    State follows `state_dtype`; BF16 activations use FP16 ring storage.
+    State follows `state_dtype`; the rings use the serving ring dtype.
 
     With `forced_flush_prob`, each row also flushes with that probability
     before its ring is full, as prefix caching forces on block completion."""
@@ -180,7 +195,7 @@ def _run_gdn_standard_decode(
     state_cached = state0.clone()
     state_before = state0.clone()
 
-    cache_dtype = torch.float16 if act_dtype == torch.bfloat16 else act_dtype
+    cache_dtype = _ring_dtype(state_dtype, act_dtype)
     d_cache = torch.zeros(
         num_state_slots,
         num_v_heads,
@@ -379,7 +394,7 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
     )
     state_packed = state0.clone()
     state_cached = state0.clone()
-    cache_dtype = torch.float16 if act_dtype == torch.bfloat16 else act_dtype
+    cache_dtype = _ring_dtype(state_dtype, act_dtype)
     d_cache = torch.zeros(
         num_state_slots,
         num_v_heads,
