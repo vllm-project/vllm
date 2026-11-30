@@ -176,6 +176,10 @@ impl ArgumentContext<'_> {
     /// whole parameters schema as a definition, and its references are
     /// rebased onto it.
     fn json(&self, mut schema: Value) -> Format {
+        // TODO: Once XGrammar resolves `$ref`s against embedded resources
+        // (`$id`), bundle the parameters schema verbatim under an `$id` and
+        // point the region's references at that URI, rather than rebasing
+        // both. See https://json-schema.org/draft/2020-12/json-schema-core#section-9.3.1
         if let Some(parameters) = &self.rebased_parameters
             && rebase_refs(&mut schema)
         {
