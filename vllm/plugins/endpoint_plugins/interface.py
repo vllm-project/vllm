@@ -28,7 +28,9 @@ either exclude `"render"` from `required_tasks` or check for `None` in
 `init_state`/their route handlers and degrade gracefully.
 """
 
+import importlib
 from argparse import Namespace
+from collections.abc import Iterable
 from copy import copy
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -44,6 +46,72 @@ if TYPE_CHECKING:
     from vllm.tasks import SupportedTask
 
 logger = init_logger(__name__)
+
+# Built-in endpoint plugins enabled by default for backward compatibility.
+# Resolved lazily by import path so disabled plugins are never imported.
+BUILTIN_ENDPOINT_PLUGINS: dict[str, str] = {
+    "sagemaker": "vllm.entrypoints.serve.sagemaker.plugin:SageMakerEndpointPlugin",
+}
+
+
+def _normalize_disabled_plugins(disabled_plugins: Iterable[str] | None) -> set[str]:
+    if not disabled_plugins:
+        return set()
+    normalized: set[str] = set()
+    for entry in disabled_plugins:
+        for name in entry.split(","):
+            name = name.strip()
+            if name:
+                normalized.add(name)
+    return normalized
+
+
+def load_builtin_endpoint_plugins(
+    supported_tasks: tuple["SupportedTask", ...] | None = None,
+    disabled_plugins: Iterable[str] | None = None,
+) -> list["EndpointPlugin"]:
+    """Load built-in endpoint plugins that are not disabled.
+
+    Built-in plugins are enabled by default to preserve compatibility with
+    existing integrations (such as AWS SageMaker) and can be disabled by name
+    or with `"all"` via `--disable-endpoint-plugins`. Disabled plugins are not
+    imported.
+    """
+    disabled = _normalize_disabled_plugins(disabled_plugins)
+    if "all" in disabled:
+        return []
+
+    plugins: list[EndpointPlugin] = []
+    for name, target in BUILTIN_ENDPOINT_PLUGINS.items():
+        if name in disabled:
+            logger.info("Skipping disabled built-in endpoint plugin %s", name)
+            continue
+
+        module_path, attr_name = target.split(":", 1)
+        try:
+            module = importlib.import_module(module_path)
+            factory = getattr(module, attr_name)
+            plugin = factory()
+        except Exception:
+            logger.exception("Failed to instantiate built-in endpoint plugin %s", name)
+            continue
+
+        required_tasks = plugin.required_tasks
+        if required_tasks is not None and (
+            supported_tasks is None or not set(required_tasks) & set(supported_tasks)
+        ):
+            logger.info(
+                "Skipping built-in endpoint plugin %s: requires one of tasks %s, "
+                "server supports %s",
+                name,
+                required_tasks,
+                supported_tasks,
+            )
+            continue
+
+        plugins.append(plugin)
+
+    return plugins
 
 
 @runtime_checkable
@@ -95,7 +163,10 @@ class EndpointPlugin(Protocol):
 
 
 def attach_endpoint_plugins(
-    app: FastAPI, supported_tasks: tuple["SupportedTask", ...]
+    app: FastAPI,
+    supported_tasks: tuple["SupportedTask", ...],
+    *,
+    include_builtins: bool = False,
 ) -> None:
     """Phase A of endpoint plugin wiring: discover, gate and attach routes.
 
@@ -105,7 +176,14 @@ def attach_endpoint_plugins(
     """
     from vllm.plugins import load_endpoint_plugins
 
-    endpoint_plugins = load_endpoint_plugins(supported_tasks)
+    endpoint_plugins: list[EndpointPlugin] = []
+    if include_builtins:
+        args = getattr(app.state, "args", None)
+        disabled = getattr(args, "disable_endpoint_plugins", None)
+        endpoint_plugins.extend(
+            load_builtin_endpoint_plugins(supported_tasks, disabled_plugins=disabled)
+        )
+    endpoint_plugins.extend(load_endpoint_plugins(supported_tasks))
     existing_routes = {id(route): route for route in app.routes}
     for plugin in endpoint_plugins:
         plugin.attach_router(app)
@@ -144,6 +222,16 @@ def attach_endpoint_plugins(
     if endpoint_plugins:
         app.openapi_schema = None
     app.state.endpoint_plugins = endpoint_plugins
+
+
+def configure_endpoint_plugins_app(app: FastAPI) -> FastAPI:
+    """Run optional post-middleware `configure_app(app)` hooks on attached
+    endpoint plugins."""
+    for plugin in getattr(app.state, "endpoint_plugins", []):
+        configure_app = getattr(plugin, "configure_app", None)
+        if callable(configure_app):
+            app = configure_app(app)
+    return app
 
 
 async def init_endpoint_plugins_state(

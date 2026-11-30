@@ -428,6 +428,14 @@ pub struct ServerUnsupportedArgs {
     )]
     pub disable_fastapi_docs: Option<Noop>,
 
+    /// Python frontend only. Names of built-in endpoint plugins to disable
+    /// (for example, `sagemaker` or `all`).
+    ///
+    /// Accepted as a no-op: the Rust frontend has no built-in Python endpoint
+    /// plugins to disable.
+    #[arg(long, hide = true)]
+    pub disable_endpoint_plugins: Option<Noop>,
+
     /// Maximum size (bytes) of an incomplete HTTP event (header or body) for
     /// h11 parser. Helps mitigate header abuse. Default: 4194304 (4 MB).
     #[arg(long)]

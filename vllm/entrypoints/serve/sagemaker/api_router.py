@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
+from vllm import envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.factories import get_generate_invocation_types
 from vllm.entrypoints.pooling.factories import get_pooling_invocation_types
@@ -188,6 +189,26 @@ def _attach_router(
         msg = f"Cannot find suitable handler for request. Expected one of: {type_names}"
         res = base(raw_request).create_error_response(message=msg)
         return JSONResponse(content=res.model_dump(), status_code=res.error.code)
+
+    if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+        from vllm.entrypoints.serve.lora.api_router import (
+            load_lora_adapter,
+            unload_lora_adapter,
+        )
+
+        sagemaker_standards.register_load_adapter_handler(
+            request_shape={
+                "lora_name": "body.name",
+                "lora_path": "body.src",
+                "load_inplace": "body.load_inplace || `false`",
+                "is_3d_lora_weight": "body.is_3d_lora_weight || `false`",
+            },
+        )(load_lora_adapter)
+        sagemaker_standards.register_unload_adapter_handler(
+            request_shape={
+                "lora_name": "path_params.adapter_name",
+            },
+        )(unload_lora_adapter)
 
     app.include_router(router)
 

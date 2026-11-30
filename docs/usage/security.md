@@ -233,7 +233,7 @@ The following endpoints **do not require authentication** even when `--api-key` 
 
 **Inference endpoints:**
 
-- `/invocations` - SageMaker-compatible endpoint (routes to the same inference functions as `/v1` endpoints)
+- `/invocations` - SageMaker-compatible endpoint (routes to the same inference functions as `/v1` endpoints), unless `--disable-endpoint-plugins sagemaker` (or `all`) is passed
 - `/generative_scoring` - Generative scoring API
 - `/pooling` - Pooling API
 - `/classify` - Classification API
@@ -266,7 +266,7 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/detokenize` - Detokenize tokens
 - `/health` - Health check
 - `/health_generate` - Generation readiness check (runs a GPU probe on idle engines)
-- `/ping` - SageMaker health check
+- `/ping` - SageMaker health check, unless `--disable-endpoint-plugins sagemaker` (or `all`) is passed
 - `/version` - Version information
 - `/load` - Server load metrics
 
@@ -298,6 +298,8 @@ These endpoints are only available when profiling is enabled and should only be 
 
 **Note:** The `/invocations` endpoint is particularly concerning as it provides unauthenticated access to the same inference capabilities as the protected `/v1` endpoints.
 
+**Note:** The built-in `sagemaker` endpoint plugin (which registers `/invocations`, `/ping`, the `/adapters` runtime LoRA aliases, and runs the SageMaker bootstrap) is enabled by default for compatibility with existing SageMaker deployments. Servers that do not run on SageMaker can disable it with `--disable-endpoint-plugins sagemaker` (or `--disable-endpoint-plugins all`); see [Minimize Exposed Endpoints](#1-minimize-exposed-endpoints).
+
 ### Security Implications
 
 An attacker who can reach the vLLM HTTP server can:
@@ -321,6 +323,8 @@ An attacker who can reach the vLLM HTTP server can:
 Similarly, never enable profiler endpoints in production.
 
 **Be cautious with `--enable-tokenizer-info-endpoint`:** Only enable the `/tokenizer_info` endpoint if you need to expose tokenizer configuration information. This endpoint reveals chat templates and tokenizer settings that may contain sensitive implementation details or prompt engineering strategies.
+
+**Disable unused built-in endpoint plugins:** On the Python frontend, the built-in `sagemaker` endpoint plugin is enabled by default for compatibility with existing SageMaker deployments. Besides `/ping`, `/invocations`, and the `/adapters` aliases, its bootstrap imports and runs `<SAGEMAKER_MODEL_PATH>/model.py` when that file exists (the directory defaults to `/opt/ml/model/`, the file name is set by `CUSTOM_SCRIPT_FILENAME`), and installs the handlers and middleware named by `CUSTOM_FASTAPI_PING_HANDLER`, `CUSTOM_FASTAPI_INVOCATION_HANDLER`, `CUSTOM_PRE_PROCESS`, `CUSTOM_POST_PROCESS` and `CUSTOM_FASTAPI_MIDDLEWARE_*`. Unless the server runs on SageMaker, pass `--disable-endpoint-plugins sagemaker` (or `--disable-endpoint-plugins all`) to skip loading the plugin, its routes, and that code loading.
 
 #### 2. Deploy Behind a Reverse Proxy
 
