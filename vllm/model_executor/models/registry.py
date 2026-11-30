@@ -1460,9 +1460,8 @@ class _ModelRegistry:
             if model_config.model_impl != "transformers":
                 return None
 
-            raise ValueError(
-                f"{model_module.__name__!r} is not a Transformers `PreTrainedModel`."
-            )
+            msg = f"{model_module.__name__!r} is not a Transformers `PreTrainedModel`."
+            raise ValueError(msg)
 
         transformers_model_cls: type[transformers.PreTrainedModel] = model_module
         if not (
