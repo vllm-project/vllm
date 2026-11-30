@@ -581,21 +581,6 @@ def resolve_finding_qualnames(
     return resolved
 
 
-def _create_isolated_stdlib_venv(base_dir: Path) -> Path:
-    """Create a minimal empty venv so `unref` sees only Python stdlib."""
-    venv_dir = base_dir / "stdlib_venv"
-    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    (venv_dir / "lib" / py_ver / "site-packages").mkdir(parents=True)
-    home = Path(sys.base_prefix) / "bin"
-    if not home.is_dir():
-        home = Path(sys.base_prefix)
-    (venv_dir / "pyvenv.cfg").write_text(
-        f"home = {home}\ninclude-system-site-packages = false\n",
-        encoding="utf-8",
-    )
-    return venv_dir
-
-
 def _build_unref_config(
     extra_decorators: set[str],
     rpc_names: set[str],
@@ -686,18 +671,19 @@ def run_unref(repo_root: Path) -> list[Finding]:
 
     with tempfile.TemporaryDirectory(prefix="vllm-unref-") as tmp:
         tmp_dir = Path(tmp)
-        venv_dir = _create_isolated_stdlib_venv(tmp_dir)
         cfg_path = tmp_dir / "unref.toml"
         cfg_path.write_text(
             _build_unref_config(extra_decorators, rpc_names),
             encoding="utf-8",
         )
+        # Point unref at `sys.base_prefix` (stdlib only, bypassing project
+        # `.venv` third-party packages) so local and CI runs stay identical.
         cmd = [
             unref_bin,
             "--config",
             str(cfg_path),
             "--python",
-            str(venv_dir),
+            sys.base_prefix,
             "--exit-zero",
             ".",
         ]
