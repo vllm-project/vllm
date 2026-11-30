@@ -32,10 +32,11 @@ def _fused_all_gathers(model) -> int:
 
 
 @pytest.mark.skipif(
-    not current_platform.is_xpu(), reason="Dense Qwen3.5 SP is XPU-only."
+    not (current_platform.is_cuda() or current_platform.is_xpu()),
+    reason="Dense Qwen3.5 SP requires CUDA or XPU.",
 )
 @create_new_process_for_each_test()
-def test_tp_sp_generation(vllm_runner, monkeypatch, num_gpus_available):
+def test_tp_sp_generation(vllm_runner, monkeypatch, num_gpus_available, enable_pickle):
     """SP generation matches the plain TP baseline on an odd-length prefill,
     long enough for the fused AG+GEMM, and on decode steps."""
     if num_gpus_available < 2:
@@ -61,12 +62,18 @@ def test_tp_sp_generation(vllm_runner, monkeypatch, num_gpus_available):
             tensor_parallel_size=2,
             distributed_executor_backend="mp",
         ) as llm:
-            if min_tokens == "1":
+            if current_platform.is_cuda():
+                enabled = llm.apply_model(
+                    lambda model: model.model.use_residual_sequence_parallel
+                )
+                assert enabled == [min_tokens == "1"] * 2
+            check_xpu_fusion = min_tokens == "1" and current_platform.is_xpu()
+            if check_xpu_fusion:
                 llm.apply_model(_count_fused_all_gathers)
             outputs.append(
                 llm.generate_greedy_logprobs(prompts, max_tokens=8, num_logprobs=5)
             )
-            if min_tokens == "1":
+            if check_xpu_fusion:
                 # SP and TP can round alike, so check the fused path ran.
                 fused_calls = llm.apply_model(_fused_all_gathers)
                 assert all(calls > 0 for calls in fused_calls), fused_calls
