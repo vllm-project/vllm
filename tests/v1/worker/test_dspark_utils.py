@@ -8,12 +8,15 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer
+from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
+from vllm.config.parallel import EPLBConfig
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm.v1.worker.gpu import model_runner
+from vllm.v1.worker.gpu import eplb_utils, model_runner
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import _get_dspark_parallel_config
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
@@ -109,9 +112,7 @@ def test_dspark_parallel_config_can_disable_draft_eplb():
 @pytest.mark.parametrize("pcp_size", [1, 4])
 @pytest.mark.parametrize("dcp_size", [1, 4])
 @pytest.mark.parametrize("use_mla", [False, True])
-def test_draft_context_parallelism_without_changing_target(
-    monkeypatch, pcp_size, dcp_size, use_mla
-):
+def test_draft_context_parallelism_without_changing_target(pcp_size, dcp_size, use_mla):
     target_parallel = ParallelConfig(
         tensor_parallel_size=4,
         prefill_context_parallel_size=pcp_size,
@@ -119,30 +120,156 @@ def test_draft_context_parallelism_without_changing_target(
         cp_kv_cache_interleave_size=16,
         distributed_executor_backend="mp",
     )
-    target_config = SimpleNamespace(
-        parallel_config=target_parallel,
-        speculative_config=SimpleNamespace(
-            draft_decode_context_parallel_size=dcp_size if use_mla else 1
-        ),
-    )
 
     class CapturedConfig(Exception):
         pass
 
-    def capture_init(self, config, device):
-        raise CapturedConfig(config)
+    class _TargetConfig:
+        def __init__(self, parallel_config, speculative_config):
+            self.parallel_config = parallel_config
+            self.speculative_config = speculative_config
 
-    monkeypatch.setattr(DraftModelSpeculator, "__init__", capture_init)
+        @property
+        def scheduler_config(self):
+            raise CapturedConfig(self)
+
+    target_config = _TargetConfig(
+        parallel_config=target_parallel,
+        speculative_config=SimpleNamespace(
+            method="dflash",
+            num_speculative_tokens=2,
+            draft_model_config=None,
+            draft_decode_context_parallel_size=dcp_size if use_mla else 1,
+        ),
+    )
+
     with pytest.raises(CapturedConfig) as captured:
         DFlashSpeculator(target_config, device=None)
     draft_parallel = captured.value.args[0].parallel_config
     assert draft_parallel.tensor_parallel_size == 4
-    assert draft_parallel.prefill_context_parallel_size == 1
+    assert draft_parallel.prefill_context_parallel_size == pcp_size
     assert draft_parallel.decode_context_parallel_size == (dcp_size if use_mla else 1)
     assert draft_parallel.cp_kv_cache_interleave_size == 16
     assert target_parallel.prefill_context_parallel_size == pcp_size
     assert target_parallel.decode_context_parallel_size == dcp_size
     assert target_parallel.cp_kv_cache_interleave_size == 16
+
+
+@pytest.mark.parametrize("draft_enable_eplb", [False, True])
+@pytest.mark.parametrize("target_redundant_experts", [0, 16])
+def test_dspark_pcp_only_eplb_respects_draft_enable_eplb(
+    monkeypatch, draft_enable_eplb: bool, target_redundant_experts: int
+):
+    """PCP-only EP + EPLB (#68282): DSpark preserves physical PCP topology so
+    initialization does not fail with TP=PCP=DP=1, draft EPLB config and
+    registration follow `draft_enable_eplb`, and target settings stay intact."""
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=16,
+        data_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(num_redundant_experts=target_redundant_experts),
+        distributed_executor_backend="mp",
+    )
+
+    class CapturedConfig(Exception):
+        pass
+
+    class _TargetConfig:
+        def __init__(self, parallel_config, speculative_config):
+            self.parallel_config = parallel_config
+            self.speculative_config = speculative_config
+
+        @property
+        def scheduler_config(self):
+            raise CapturedConfig(self)
+
+    draft_model_config = SimpleNamespace(
+        model="dspark-v41",
+        hf_config=SimpleNamespace(model_type="deepseek_v41"),
+        is_moe=True,
+    )
+    spec_config = fake_speculative_config(
+        method="dspark",
+        draft_model_config=draft_model_config,
+        draft_decode_context_parallel_size=1,
+        draft_enable_eplb=draft_enable_eplb,
+        num_speculative_tokens=2,
+    )
+    target_config = _TargetConfig(
+        parallel_config=target_parallel,
+        speculative_config=spec_config,
+    )
+
+    with pytest.raises(CapturedConfig) as captured:
+        DSparkSpeculator(target_config, device=None)
+    init_parallel = captured.value.args[0].parallel_config
+    assert init_parallel.prefill_context_parallel_size == 16
+    assert init_parallel.enable_eplb
+
+    draft_parallel = _get_dspark_parallel_config(
+        init_parallel,
+        tensor_parallel_size=1,
+        draft_model_config=draft_model_config,
+        draft_enable_eplb=draft_enable_eplb,
+    )
+    assert draft_parallel.prefill_context_parallel_size == 16
+    assert draft_parallel.enable_eplb is draft_enable_eplb
+    assert draft_parallel.eplb_config.num_redundant_experts == (
+        target_redundant_experts if draft_enable_eplb else 0
+    )
+
+    # Target topology, EPLB enablement, and redundant expert count stay intact.
+    assert target_parallel.prefill_context_parallel_size == 16
+    assert target_parallel.enable_eplb
+    assert target_parallel.eplb_config.num_redundant_experts == target_redundant_experts
+
+    # Draft EPLB registration follows `draft_enable_eplb`; target still registers.
+    add_model_calls: list[tuple[object, object, str | None]] = []
+    fake_state = SimpleNamespace(
+        add_model=lambda model, cfg, model_name=None: add_model_calls.append(
+            (model, cfg, model_name)
+        )
+    )
+    controller = eplb_utils.EPLBController(target_parallel, torch.device("cpu"))
+    controller.state = fake_state
+    draft_model = SimpleNamespace(is_moe=True)
+    target_model = SimpleNamespace(is_moe=True)
+    target_model_config = SimpleNamespace(model="deepseek-v41")
+    monkeypatch.setattr(
+        eplb_utils,
+        "get_mixture_of_experts_model",
+        lambda model: model if getattr(model, "is_moe", False) else None,
+    )
+    registered_state: list[object] = []
+    speculator = SimpleNamespace(
+        model=draft_model,
+        set_eplb_state=registered_state.append,
+    )
+
+    draft_added = controller.maybe_register_speculator(
+        speculator, spec_config, load_dummy_weights=False
+    )
+    target_added = controller.maybe_register_model(target_model, target_model_config)
+
+    assert draft_added is draft_enable_eplb
+    assert target_added is True
+    expected_calls: list[tuple[object, object, str | None]] = [
+        (target_model, target_model_config, None)
+    ]
+    if draft_enable_eplb:
+        expected_calls.insert(
+            0, (draft_model, draft_model_config, "dspark-v41 (draft)")
+        )
+        assert registered_state == [fake_state]
+    else:
+        assert registered_state == []
+    assert add_model_calls == expected_calls
 
 
 @pytest.mark.parametrize("dflash", [False, True])

@@ -558,7 +558,9 @@ class DeepseekV41ModelState(DefaultModelState):
         keeps_rows = self._keeps_rows_np[idx_mapping_np]
         pcp = input_batch.pcp
         num_padded: int | None = None
-        if pcp is not None:
+        if pcp is not None and pcp.global_query_lens_np is not None:
+            assert pcp.global_num_tokens is not None
+            assert pcp.global_seq_lens_cpu_upper_bound_np is not None
             # Every trimmed request spans all ranks, so each rank can derive
             # the same global kept count from its local request segments.
             global_dropped_lens = np.where(

@@ -295,6 +295,11 @@ def test_capture_uses_pcp_persistent_inputs():
     input_batch = manager.prepare_inputs_for_capture_or_profile(dummy_batch)
 
     assert input_batch is not dummy_batch
+    # Capture slot mappings cover every PCP rank, so the layout is partitioned;
+    # the caller's batch (e.g. reused by a replicated draft) stays rank-local.
+    assert input_batch.pcp is not None
+    assert input_batch.pcp.global_query_lens_np is None
+    assert dummy_batch.pcp is None
     assert input_batch.req_ids == dummy_batch.req_ids
     for name in ("input_ids", "positions", "is_padding", "query_start_loc", "seq_lens"):
         actual = getattr(input_batch, name)
@@ -516,8 +521,12 @@ def test_replicated_draft_cache_inputs_keep_unexpanded_slot_mapping(monkeypatch)
     kv = torch.tensor([[11.0], [22.0], [0.0]])
     slot_mapping = torch.tensor([123, 456])
 
-    (cache_kv,), cache_slot_mapping = attention_pcp._gather_prefill_cache_inputs(
-        (kv,), slot_mapping, num_decode_tokens=2, shard_decode_requests=True
+    cache_kv, cache_slot_mapping = attention_pcp.maybe_gather_indexer_k(
+        kv,
+        slot_mapping,
+        num_decode_tokens=2,
+        pcp_partitioned=False,
+        pcp_shard_decode_requests=True,
     )
 
     assert torch.equal(cache_kv, kv[:2])
@@ -757,6 +766,7 @@ def test_partition_defers_dcp_metadata_to_post_partition_batch():
     assert local_batch.dcp_local_seq_lens is None
     assert local_batch.seq_lens.tolist() == [17, 25, 0, 0]
     assert local_batch.pcp is not None
+    assert global_batch.pcp is None
     assert local_batch.pcp.dcp_local_seq_lens_cpu_upper_bound is not None
     expected_dcp_upper_bound = get_dcp_local_seq_lens(
         torch.tensor([17, 25], dtype=torch.int32), 2, 0, 1
@@ -841,3 +851,90 @@ def test_parallel_config_manages_decode_sharding(
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
+
+
+def test_dspark_speculator_preserves_physical_pcp_topology(tmp_path):
+    """DFlash/DSpark must not rewrite prefill_context_parallel_size to 1:
+    TP1/PCP4/DCP4 stays valid without creating an invalid TP1/PCP1/DCP4 config."""
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    from transformers import DeepseekV3Config
+
+    from vllm.config import ModelConfig, SchedulerConfig, SpeculativeConfig
+    from vllm.platforms.cpu import CpuPlatform
+    from vllm.transformers_utils.configs.k3_dspark import K3DSparkConfig
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    dims = dict(
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=8,
+        vocab_size=128,
+        q_lora_rank=64,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        max_position_embeddings=128,
+        n_routed_experts=0,
+        n_shared_experts=0,
+        num_experts_per_tok=0,
+    )
+    target_path, draft_path = tmp_path / "target", tmp_path / "draft"
+    DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"], **dims).save_pretrained(
+        target_path
+    )
+    K3DSparkConfig(
+        architectures=["K3DSparkModel"],
+        target_layer_ids=[0],
+        num_target_layers=1,
+        block_size=2,
+        mask_token_id=127,
+        **dims,
+    ).save_pretrained(draft_path)
+    platform_ctx = (
+        nullcontext()
+        if torch.cuda.is_available()
+        else patch("vllm.platforms.current_platform", CpuPlatform())
+    )
+    with platform_ctx:
+        model = ModelConfig(
+            model=str(target_path),
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            max_model_len=128,
+            enforce_eager=True,
+        )
+        parallel = ParallelConfig(
+            prefill_context_parallel_size=4,
+            decode_context_parallel_size=4,
+            distributed_executor_backend="mp",
+        )
+        spec = SpeculativeConfig(
+            model=str(draft_path),
+            method="dspark",
+            num_speculative_tokens=2,
+            target_model_config=model,
+            target_parallel_config=parallel,
+        )
+        config = VllmConfig(
+            model_config=model,
+            parallel_config=parallel,
+            speculative_config=spec,
+            scheduler_config=SchedulerConfig(
+                is_encoder_decoder=False,
+                max_model_len=128,
+                max_num_batched_tokens=128,
+                max_num_seqs=2,
+            ),
+        )
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        drafter = DSparkSpeculator(config, device)
+    draft_parallel = drafter.vllm_config.parallel_config
+    assert draft_parallel.world_size == parallel.world_size == 4
+    assert draft_parallel.prefill_context_parallel_size == 4
+    assert draft_parallel.decode_context_parallel_size == 4
+    assert draft_parallel == parallel

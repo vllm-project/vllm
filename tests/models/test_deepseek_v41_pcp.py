@@ -105,21 +105,27 @@ def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size):
             assert response.usage.completion_tokens == 8
 
 
-@pytest.mark.parametrize("pcp_size", [1, 2])
-def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
+@pytest.mark.parametrize(
+    "pcp_size,pcp_partitioned", [(1, False), (2, False), (2, True)]
+)
+def test_replay_kv_publishes_all_pcp_owners(pcp_size, pcp_partitioned, monkeypatch):
     """The KV-only source publishes the same rank-major payload as attention."""
+    effective_pcp = pcp_size if pcp_partitioned else 1
     kv, latent = torch.arange(6).view(2, 3).float(), torch.ones(2, 3)
     positions = torch.tensor([10, 11])
-    cache_kv = torch.cat([kv + 10 * rank for rank in range(pcp_size)])
-    cache_latent = torch.cat([latent + rank for rank in range(pcp_size)])
-    cache_positions = torch.cat([positions + 10 * rank for rank in range(pcp_size)])
-    slots = torch.arange(2 * pcp_size)
+    cache_kv = torch.cat([kv + 10 * rank for rank in range(effective_pcp)])
+    cache_latent = torch.cat([latent + rank for rank in range(effective_pcp)])
+    cache_positions = torch.cat(
+        [positions + 10 * rank for rank in range(effective_pcp)]
+    )
+    slots = torch.arange(2 * effective_pcp)
     slots[1] = -1  # APC replay rows must keep their PAD slots.
     metadata = SimpleNamespace(
         slot_mapping=slots[:2],
-        cache_slot_mapping=slots,
-        cache_positions=cache_positions,
+        cache_slot_mapping=slots if pcp_partitioned else None,
+        cache_positions=cache_positions if pcp_partitioned else None,
         block_size=64,
+        pcp_partitioned=pcp_partitioned,
     )
     gather = Mock(side_effect=[cache_kv, cache_latent])
     monkeypatch.setattr(
@@ -157,7 +163,7 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     for publish in (compressor.insert_cache, indexer._produce_k):
         torch.testing.assert_close(publish.call_args.args[0], cache_latent)
         torch.testing.assert_close(publish.call_args.args[1], cache_positions)
-    assert gather.call_count == (2 if pcp_size > 1 else 0)
+    assert gather.call_count == (2 if pcp_partitioned else 0)
 
 
 @pytest.mark.parametrize("model_module", [model_module, amd_model_module])

@@ -936,7 +936,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 k_pe,
                 slot_mapping,
                 attn_metadata.num_decode_tokens if attn_metadata is not None else None,
-                self.use_pcp,
+                attn_metadata is not None and attn_metadata.pcp_partitioned,
                 pcp_shard_decode_requests=self.pcp_shard_decode_requests,
             )
         assert slot_mapping is not None
@@ -991,7 +991,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             k_pe,
             slot_mapping,
             attn_metadata.num_decode_tokens,
-            self.use_pcp,
+            attn_metadata.pcp_partitioned,
             pcp_shard_decode_requests=self.pcp_shard_decode_requests,
         )
         num_rows = slot_mapping.shape[0]
@@ -1294,7 +1294,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 assert lse is not None
                 assert self.dcp_manager is not None
                 decode_metadata = attn_metadata.decode
-                if not use_mha and not self.use_pcp:
+                if not use_mha and not attn_metadata.pcp_partitioned:
                     seq_lens = cast(torch.Tensor, attn_metadata.seq_lens)  # type: ignore[attr-defined]
                     query_start_loc = attn_metadata.query_start_loc
                 else:
@@ -1386,7 +1386,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 raise ValueError(f"Unsupported quant_key: {quant_key}")
             return quant_output
 
-        if self.use_pcp and output_padded.shape[0] > num_actual_toks:
+        if attn_metadata.pcp_partitioned and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
         return output_padded
 
@@ -1424,7 +1424,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         Only the symmetric-memory gather is moved: an NCCL gather could race
         concurrent collectives on the same communicator."""
         attn_metadata = get_attention_context(self.layer_name)[0]
-        if self.use_pcp or self.hisparse_cache is not None or attn_metadata is None:
+        if (
+            attn_metadata is None
+            or attn_metadata.pcp_partitioned
+            or self.hisparse_cache is not None
+        ):
             return None
         if self.impl.dcp_world_size > 1:
             assert self.dcp_manager is not None
@@ -2124,6 +2128,8 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
     num_prefills: int
 
     causal: bool = True
+    # See CommonAttentionMetadata.pcp_partitioned.
+    pcp_partitioned: bool = False
 
     # The dimension of the attention heads
     head_dim: int | None = None
@@ -2903,7 +2909,9 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                     common_attn_metadata,
                     decode_threshold=self.reorder_batch_threshold,
                     require_uniform=(self.query_len_support != QueryLenSupport.VARLEN),
-                    treat_short_extends_as_decodes=not self.use_pcp,
+                    treat_short_extends_as_decodes=(
+                        not common_attn_metadata.pcp_partitioned
+                    ),
                 )
             )
 
@@ -3015,6 +3023,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             num_decode_tokens=num_decode_tokens,
             num_prefills=num_prefills,
             causal=not non_causal_decode,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
             prefill=prefill_metadata,
             decode=decode_metadata,
         )
