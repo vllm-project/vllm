@@ -96,7 +96,7 @@ _STRUCTURED_CONTENT = (
 """
 )
 
-# Exercises explicit ``openai`` content format with a template that the
+# Exercises explicit `openai` content format with a template that the
 # detector would otherwise classify as a string template.
 _EXPLICIT_STRUCTURED_CONTENT = (
     _RENDER_CONTENT
@@ -365,7 +365,7 @@ class TestScoreApiMixedDocument:
 @pytest.mark.parametrize("server", _SERVER_PARAMS, indirect=True)
 @pytest.mark.asyncio
 class TestScoreApiBatch:
-    """Contract: ``queries`` x ``documents`` are zipped, not cross-multiplied."""
+    """Contract: `queries` x `documents` are zipped, not cross-multiplied."""
 
     async def test_str_query_with_document_list_returns_ordered_scores(self, server):
         remote_server, backend = server
@@ -444,7 +444,7 @@ class TestScoreApiBatch:
 @pytest.mark.parametrize("server", _SERVER_PARAMS, indirect=True)
 @pytest.mark.asyncio
 class TestRerankApiBasics:
-    """Contract: ``/rerank`` returns the same scores as ``/score``."""
+    """Contract: `/rerank` returns the same scores as `/score`."""
 
     async def test_list_documents_returns_indexed_results(self, server):
         remote_server, backend = server
@@ -487,7 +487,7 @@ class TestRerankApiBasics:
 @pytest.mark.parametrize("server", _SERVER_PARAMS, indirect=True)
 @pytest.mark.asyncio
 class TestScoreApiInstruction:
-    """Contract: the top-level ``instruction`` field rewrites the template."""
+    """Contract: the top-level `instruction` field rewrites the template."""
 
     async def test_instruction_field_grows_prompt(self, server):
         remote_server, _ = server
