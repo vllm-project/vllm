@@ -325,10 +325,10 @@ impl WireNdArray {
 }
 
 impl WireNdArray {
-    /// Decode a 2-D float32 array into rows of `f64`, so values print like
-    /// Python's `tolist()`. Returns `None` when the array is not 2-D float32
-    /// with at least one column, or its data is not inline raw bytes.
-    pub fn f32_rows_as_f64(&self) -> Option<Vec<Vec<f64>>> {
+    /// Decode a 2-D float32 array into rows. Returns `None` when the array is
+    /// not 2-D float32 with at least one column, or its data is not inline raw
+    /// bytes.
+    pub fn f32_rows(&self) -> Option<Vec<Vec<f32>>> {
         let [_, num_cols] = self.shape[..] else {
             return None;
         };
@@ -345,9 +345,7 @@ impl WireNdArray {
             bytes
                 .chunks_exact(4 * num_cols)
                 .map(|row| {
-                    row.chunks_exact(4)
-                        .map(|value| f64::from(decode(value.try_into().unwrap())))
-                        .collect()
+                    row.chunks_exact(4).map(|value| decode(value.try_into().unwrap())).collect()
                 })
                 .collect(),
         )

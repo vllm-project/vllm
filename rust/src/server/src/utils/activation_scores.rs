@@ -5,17 +5,13 @@ use vllm_engine_core_client::protocol::tensor::WireNdArray;
 
 use crate::error::{ApiError, server_error};
 
-/// JSON rows of activation monitor scores, as Python's `ndarray.tolist()`
-/// returns them.
-///
-/// Widened to `f64` so each value prints like Python's float of the same
-/// float32 (e.g. `0.30000001192092896`), not as the shortest `f32` text.
+/// JSON rows of activation monitor scores.
 pub(crate) fn activation_scores_json(
     scores: Option<&WireNdArray>,
-) -> Result<Option<Vec<Vec<f64>>>, ApiError> {
+) -> Result<Option<Vec<Vec<f32>>>, ApiError> {
     scores
         .map(|scores| {
-            scores.f32_rows_as_f64().ok_or_else(|| {
+            scores.f32_rows().ok_or_else(|| {
                 server_error!(
                     "activation scores must be a float32 matrix, got {:?} {:?}",
                     scores.dtype,
@@ -31,11 +27,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activation_scores_print_like_python_floats() {
+    fn activation_scores_print_as_float32() {
         let scores = WireNdArray::from_f32(vec![2, 2], vec![0.25, 0.3, -1.5, 2.0]).unwrap();
         let json = serde_json::to_string(&activation_scores_json(Some(&scores)).unwrap()).unwrap();
-        // `np.array([[0.25, 0.3], [-1.5, 2.0]], np.float32).tolist()`
-        expect_test::expect![[r#"[[0.25,0.30000001192092896],[-1.5,2.0]]"#]].assert_eq(&json);
+        expect_test::expect![[r#"[[0.25,0.3],[-1.5,2.0]]"#]].assert_eq(&json);
     }
 
     #[test]
