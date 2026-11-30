@@ -9,12 +9,12 @@ import torch
 def test_staged_prefill_budget_falls_back_before_allocation():
     from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import maybe_staged_prefill
 
-    k = torch.empty(1, 2, 64, 128)
+    k = torch.empty(1, 2, 64, 128, dtype=torch.float8_e4m3fn)
     v, sf = torch.empty(1, 2, 64, 64), torch.empty(1, 2, 64, 8)
     table = torch.empty(1, 1, dtype=torch.int32).expand(32, 160)
     sentinel = torch.tensor(17.0)
     assert not maybe_staged_prefill(
-        sentinel,
+        torch.empty(0, dtype=k.dtype),
         k,
         v,
         sf,
@@ -125,7 +125,8 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
                 torch.testing.assert_close(out.float(), expected, rtol=0.006, atol=0.01)
 
 
-def test_staged_mixed_batch_graph():
+@pytest.mark.parametrize("page_stride", [2 * 64 * 128, 2 * 64 * 200])
+def test_staged_mixed_batch_graph(page_stride):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103a")
     pytest.importorskip("flashinfer.attention.mixed_kv")
@@ -133,7 +134,9 @@ def test_staged_mixed_batch_graph():
 
     dev, fp8 = "cuda", torch.float8_e4m3fn
     q = torch.ones(10, 8, 128, device=dev, dtype=fp8)
-    k = torch.zeros(3, 2, 64, 128, device=dev, dtype=fp8)
+    k = torch.empty_strided(
+        (3, 2, 64, 128), (page_stride, 64 * 128, 128, 1), device=dev, dtype=fp8
+    ).zero_()
     v = torch.empty(3, 2, 64, 64, device=dev, dtype=torch.uint8)
     for page, code in enumerate((0x11, 0x22, 0x44)):
         v[page].fill_(code)

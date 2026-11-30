@@ -24,8 +24,8 @@ def _unpack_v(
     vs: tl.constexpr,
     ss: tl.constexpr,
     table_stride: tl.constexpr,
+    out_page_stride: tl.constexpr,
     W: tl.constexpr,
-    H: tl.constexpr,
     P: tl.constexpr,
     D: tl.constexpr,
     X: tl.constexpr,
@@ -56,7 +56,8 @@ def _unpack_v(
         pack=1,
     )
     # PV MMA can read a whole physical page. Write zero in unwritten tail rows.
-    tl.store(OUT + ((ref.to(tl.int64) + 1) * H + head) * (P * D // 4) + x, v, t < P)
+    offset = (ref.to(tl.int64) + 1) * out_page_stride + head * (P * D // 4)
+    tl.store(OUT + offset + x, v, t < P)
 
 
 def maybe_staged_prefill(
@@ -85,13 +86,21 @@ def maybe_staged_prefill(
         not b
         or max_q_len <= 1
         or p != 64
+        or k.dtype != torch.float8_e4m3fn
+        or q.dtype != k.dtype
         or d not in (128, 256)
+        or k.stride(-1) != 1
         or k.stride(2) != d
+        or (h > 1 and k.stride(1) != p * d)
         or v.stride(2) != d // 2
         or sf.stride(2) != d // 16
     ):
         return False
-    page_bytes = h * p * d
+    # TRTLLM context uses K's physical page stride for both pools. The K
+    # view can span packed V/scales or padding between consecutive K pages.
+    page_bytes = k.stride(0)
+    if page_bytes < h * p * d or page_bytes % 16 or page_bytes >= _MAX_STAGING_BYTES:
+        return False
     budget_width = (_MAX_STAGING_BYTES - page_bytes) // (b * (page_bytes + 8))
     if w > budget_width:
         # Use the scheduler's host-side upper bound only for uncaptured calls.
@@ -132,7 +141,12 @@ def maybe_staged_prefill(
     kvptr = torch.empty(b + 1, device=q.device, dtype=torch.int32)
     kvptr[:1].zero_()
     torch.cumsum(lens, dim=0, dtype=torch.int32, out=kvptr[1:])
-    expanded = torch.empty((1 + b * w, h, p, d), device=q.device, dtype=q.dtype)
+    expanded = torch.empty_strided(
+        (1 + b * w, h, p, d),
+        (page_bytes, p * d, d, 1),
+        device=q.device,
+        dtype=q.dtype,
+    )
     expanded[0].zero_()
     maps = torch.empty((b, 2, w), device=q.device, dtype=torch.int32)
     v16 = v.view(torch.uint16)
@@ -146,8 +160,8 @@ def maybe_staged_prefill(
         v16.stride(),
         sf.stride(),
         tab.stride(0),
+        page_bytes // 4,
         w,
-        h,
         p,
         d,
         256,
