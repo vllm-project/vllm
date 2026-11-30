@@ -30,6 +30,7 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2MoE,
     finalize_mega_moe_weights,
     get_spec_layer_idx_from_weight_name,
+    load_mega_moe_expert_weight,
     mega_moe_routed_experts_prefix,
     reject_mega_moe_reload,
 )
@@ -390,12 +391,17 @@ class DeepseekV32Model(torch.nn.Module):
         )
 
         params_dict = dict(self.named_parameters())
+        modules = dict(self.named_modules())
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
             # MTP / nextn layers are loaded by the MTP model, not here.
             if get_spec_layer_idx_from_weight_name(self.config, name) is not None:
+                continue
+            mega_moe_params = load_mega_moe_expert_weight(modules, name, loaded_weight)
+            if mega_moe_params is not None:
+                loaded_params.update(mega_moe_params)
                 continue
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
@@ -426,12 +432,6 @@ class DeepseekV32Model(torch.nn.Module):
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
                     if is_pp_missing_parameter(name_mapped, self):
-                        continue
-                    if name_mapped not in params_dict and name_mapped.endswith(
-                        "w13_input_scale"
-                    ):
-                        # MegaMoE NVFP4 quantizes the dispatch per token and
-                        # keeps no w1/w3 input scale.
                         continue
                     param = params_dict[name_mapped]
                     weight_loader = typing.cast(

@@ -75,3 +75,78 @@ def test_mega_moe_weight_format():
     assert select(_FakeQuantConfig("fp8"), prefix) is None
     fp8_mixed = _FakeQuantConfig("modelopt_mixed", {f"{prefix}.experts": "FP8_PB"})
     assert select(fp8_mixed, prefix) is None
+
+
+def _ct_config(ignore):
+    from compressed_tensors.quantization import QuantizationArgs
+
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors as ct,
+    )
+
+    def args(**kwargs):
+        return QuantizationArgs(
+            num_bits=4, type="float", strategy="tensor_group", group_size=16, **kwargs
+        )
+
+    config = ct.CompressedTensorsConfig.__new__(ct.CompressedTensorsConfig)
+    config.ignore = ignore
+    config.packed_modules_mapping = {}
+    config.quant_format = "mixed-precision"
+    config.target_scheme_map = {
+        r"re:.*mlp\..*": {
+            "weights": args(symmetric=True),
+            "input_activations": args(symmetric=True, dynamic="local"),
+            "format": "nvfp4-pack-quantized",
+        }
+    }
+    return config
+
+
+def test_compressed_tensors_weight_format():
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MEGA_MOE_BF16,
+        MEGA_MOE_NVFP4,
+    )
+
+    mtp = "model.layers.78.mlp"
+    config = _ct_config(
+        [f"{mtp}.experts.0.{p}_proj" for p in ("gate", "up", "down")],
+    )
+    select = deepseek_v2.DeepseekV2MoE._mega_moe_weight_format
+    assert select(config, "model.layers.3.mlp") is MEGA_MOE_NVFP4
+    # Ignored by the recipe: a BF16 MTP layer.
+    assert select(config, mtp) is MEGA_MOE_BF16
+    # W4A16: the kernel has no unquantized activations.
+    for scheme in config.target_scheme_map.values():
+        scheme["input_activations"] = None
+    assert select(config, "model.layers.3.mlp") is None
+
+
+def test_load_mega_moe_expert_weight():
+    import torch
+
+    moe = _FakeMoE(True)
+    loaded = []
+
+    def load_weights(weights):
+        loaded.extend(name for name, _ in weights)
+        return [] if loaded[-1].endswith("w1.input_global_scale") else ["w2_weight"]
+
+    moe.experts = SimpleNamespace(load_weights=load_weights)
+    modules = {"layers.3.mlp": moe, "layers.4.mlp": _FakeMoE(False)}
+    load = deepseek_v2.load_mega_moe_expert_weight
+    t = torch.zeros(1)
+    prefix = "layers.3.mlp.experts.7"
+    assert load(modules, f"{prefix}.down_proj.weight_packed", t) == [
+        "layers.3.mlp.experts.w2_weight"
+    ]
+    assert load(modules, f"{prefix}.gate_proj.input_global_scale", t) == []
+    assert loaded == ["7.w2.weight_packed", "7.w1.input_global_scale"]
+    # Not MegaMoE, not an expert tensor, another pipeline stage's layer.
+    assert load(modules, "layers.4.mlp.experts.0.up_proj.weight", t) is None
+    assert load(modules, "layers.3.mlp.shared_experts.up_proj.weight", t) is None
+    assert load(modules, "layers.9.mlp.experts.0.up_proj.weight", t) is None
+    # Block-FP8 experts keep their own loader.
+    moe.experts.requantize_block_fp8 = lambda: None
+    assert load(modules, f"{prefix}.down_proj.weight", t) is None

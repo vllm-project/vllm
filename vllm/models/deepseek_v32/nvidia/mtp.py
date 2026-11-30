@@ -29,6 +29,7 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2MoE,
     finalize_mega_moe_weights,
     get_spec_layer_idx_from_weight_name,
+    load_mega_moe_expert_weight,
     mega_moe_routed_experts_prefix,
     reject_mega_moe_reload,
 )
@@ -386,6 +387,7 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
         )
 
         params_dict = dict(self.named_parameters())
+        modules = dict(self.named_modules())
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name or self.is_unused_checkpoint_weight(name):
@@ -403,6 +405,10 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
                     loaded_params.add(name)
                 continue
             name = self._rewrite_spec_layer_name(spec_layer, name)
+            mega_moe_params = load_mega_moe_expert_weight(modules, name, loaded_weight)
+            if mega_moe_params is not None:
+                loaded_params.update(mega_moe_params)
+                continue
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:

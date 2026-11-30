@@ -25,7 +25,7 @@
 """Inference-only DeepseekV2/DeepseekV3 model."""
 
 import typing
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from itertools import islice
 
 import torch
@@ -452,9 +452,9 @@ class DeepseekV2MoE(nn.Module):
         """DeepGEMM MegaMoE for the routed experts: one kernel dispatches
         across the EP group, runs the expert GEMMs and combines.
 
-        Block-FP8 experts are requantized to MXFP8 (FP8xFP8); ModelOpt NVFP4
-        experts load straight into the NVFP4 kernel layout and unquantized
-        experts (e.g. a BF16 MTP layer) run the BF16 kernel.
+        Block-FP8 experts are requantized to MXFP8 (FP8xFP8); NVFP4 experts
+        load straight into the NVFP4 kernel layout and unquantized experts
+        (e.g. a BF16 MTP layer) run the BF16 kernel.
 
         Routing (``scoring_func`` + ``e_score_correction_bias``, renormalized,
         times ``routed_scaling_factor``) runs before the kernel; the shared
@@ -490,8 +490,9 @@ class DeepseekV2MoE(nn.Module):
         weight_block_size = getattr(quant_config, "weight_block_size", None)
         if weight_format is None and weight_block_size is None:
             raise NotImplementedError(
-                "DeepGEMM MegaMoE requires block-FP8, ModelOpt NVFP4 or "
-                f"unquantized routed experts; {prefix}.experts is none of these."
+                "DeepGEMM MegaMoE requires block-FP8, NVFP4 (ModelOpt or "
+                "compressed-tensors) or unquantized routed experts; "
+                f"{prefix}.experts is none of these."
             )
         if self.gate.e_score_correction_bias is None:
             raise NotImplementedError(
@@ -561,6 +562,8 @@ class DeepseekV2MoE(nn.Module):
                 return MEGA_MOE_NVFP4
             if algo is None:
                 return MEGA_MOE_BF16
+        if name == "compressed-tensors":
+            return _compressed_tensors_mega_moe_format(quant_config, prefix)
         return None
 
     def finalize_mega_moe_weights(self) -> None:
@@ -1889,13 +1892,6 @@ class DeepseekV2Model(nn.Module):
 
                         if is_pp_missing_parameter(name_mapped, self):
                             continue
-                        if name_mapped not in params_dict and name_mapped.endswith(
-                            "w13_input_scale"
-                        ):
-                            # MegaMoE NVFP4 quantizes the dispatch per token
-                            # and keeps no w1/w3 input scale.
-                            continue
-
                         param = params_dict[name_mapped]
                         # We should ask the weight loader to return success or
                         # not here since otherwise we may skip experts with
@@ -2129,6 +2125,64 @@ class DeepseekV3ForCausalLM(DeepseekV2ForCausalLM):
 
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
     pass
+
+
+_MEGA_MOE_PROJ_TO_SHARD = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+
+
+def _compressed_tensors_mega_moe_format(
+    quant_config: typing.Any, prefix: str
+) -> "MegaMoEWeightFormat | None":
+    """MegaMoE format of a compressed-tensors MoE layer, None if unsupported."""
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MEGA_MOE_BF16,
+        MEGA_MOE_NVFP4,
+    )
+
+    # Schemes may target the class name; the expert projections are Linears.
+    linear = nn.Linear(1, 1, bias=False, device="meta")
+    schemes = [
+        quant_config.get_scheme_dict(linear, f"{prefix}.experts.0.{proj}")
+        for proj in _MEGA_MOE_PROJ_TO_SHARD
+    ]
+    if all(scheme is None for scheme in schemes):
+        return MEGA_MOE_BF16  # ignored, e.g. a BF16 MTP layer
+    # W4A16 NVFP4 has no input scales; the kernel quantizes activations.
+    if all(
+        scheme is not None
+        and quant_config._is_nvfp4_format(scheme.get("weights"))
+        and quant_config._is_nvfp4_format(scheme.get("input_activations"))
+        for scheme in schemes
+    ):
+        return MEGA_MOE_NVFP4
+    return None
+
+
+def load_mega_moe_expert_weight(
+    modules: Mapping[str, nn.Module], name: str, weight: torch.Tensor
+) -> list[str] | None:
+    """Load one per-expert checkpoint tensor into as-is MegaMoE experts.
+
+    Returns the names of the parameters it belongs to, which is empty for a
+    tensor the kernel does not take (`w1`/`w3` input scales), or None if `name`
+    is not such a tensor and the caller should load it.
+    """
+    prefix, sep, rest = name.partition(".mlp.experts.")
+    if not sep:
+        return None
+    moe = modules.get(f"{prefix}.mlp")
+    if not isinstance(moe, DeepseekV2MoE) or not moe.use_mega_moe:
+        return None
+    if hasattr(moe.experts, "requantize_block_fp8"):
+        return None
+    expert_id, proj, suffix = rest.split(".", 2)
+    shard = _MEGA_MOE_PROJ_TO_SHARD[proj]
+    return [
+        f"{prefix}.mlp.experts.{param}"
+        for param in moe.experts.load_weights(
+            [(f"{expert_id}.{shard}.{suffix}", weight)]
+        )
+    ]
 
 
 def mega_moe_routed_experts_prefix(mlps: Iterable[nn.Module]) -> str:
