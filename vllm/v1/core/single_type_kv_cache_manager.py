@@ -878,6 +878,12 @@ class SingleTypeKVCacheManager(ABC):
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    decode_resume_alignment_tokens: int | None = None
+    decode_resume_managers: tuple["MambaManager", ...] = ()
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._num_cached_tokens: dict[str, int] = {}
 
     @classmethod
     def find_longest_cache_hit(
@@ -978,7 +984,55 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         hash_block_size = self.block_pool.hash_block_size
         if self.block_size == hash_block_size:
             return
+        request_id = request.request_id
+        self._num_cached_tokens[request_id] = max(
+            self._num_cached_tokens.get(request_id, 0), num_tokens
+        )
         self._cache_partial_tail_block(request, num_tokens)
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._num_cached_tokens.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        if not self.enable_caching or not self.decode_resume_managers:
+            return
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        # External tokens count as computed before an async load completes.
+        num_tokens = min(
+            processed,
+            self._num_cached_tokens.get(request.request_id, 0),
+            len(request.block_hashes) * self.block_pool.hash_block_size,
+        )
+        align = self.decode_resume_alignment_tokens
+        assert align is not None
+        boundary = num_tokens // align * align
+        if boundary <= request.num_prompt_tokens or boundary % self.block_size == 0:
+            return
+        for manager in self.decode_resume_managers:
+            idx = manager._decode_resume_block_idx(
+                request.request_id, processed, request.num_prompt_tokens
+            )
+            states = manager.req_to_blocks.get(request.request_id, [])
+            if (
+                idx is None
+                or (idx + 1) * manager.block_size != boundary
+                or idx >= len(states)
+                or states[idx].is_null
+            ):
+                return
+        blocks = self.req_to_blocks.get(request.request_id, [])
+        block_idx = boundary // self.block_size
+        if block_idx >= len(blocks) or blocks[block_idx].is_null:
+            return
+        self.block_pool.cache_partial_block(
+            request=request,
+            block=blocks[block_idx],
+            num_tokens=boundary,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_size=self.block_size,
+            keep_shorter_hashes=True,
+        )
 
     def _cache_partial_tail_block(
         self,
@@ -3078,6 +3132,10 @@ class HiSparseSourceManager(FullAttentionManager):
         assert self.coordinator is not None
         self.coordinator.free(request_id)
         return super().pop_blocks_for_free(request_id)
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        # Source keys publish only after the host copy is durable.
+        return None
 
 
 class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):

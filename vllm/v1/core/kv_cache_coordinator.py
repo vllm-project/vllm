@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
@@ -371,6 +372,7 @@ class KVCacheCoordinator(ABC):
         """
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
+        for manager in self.single_type_managers:
             manager.free(request.request_id)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
@@ -390,6 +392,7 @@ class KVCacheCoordinator(ABC):
         blocks: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
+        for manager in self.single_type_managers:
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
 
@@ -634,8 +637,21 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             )
         )
         cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
+        mamba_managers = tuple(
+            manager
+            for manager in self.single_type_managers
+            if isinstance(manager, MambaManager) and manager.keep_decode_resume_state
+        )
+        decode_resume_alignment_tokens = math.lcm(
+            hash_block_size, *(manager.block_size for manager in mamba_managers)
+        )
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+            if self.enable_partial_hash_hits and isinstance(
+                manager, FullAttentionManager
+            ):
+                manager.decode_resume_alignment_tokens = decode_resume_alignment_tokens
+                manager.decode_resume_managers = mamba_managers
         self.verify_and_split_kv_cache_groups()
 
     @property

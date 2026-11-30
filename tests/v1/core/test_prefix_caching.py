@@ -6774,8 +6774,138 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     assert [len(blocks) for blocks in computed_blocks.blocks] == [6, 6]
 
 
+@pytest.mark.parametrize("lookahead", [0, 1])
+@pytest.mark.parametrize("generation_len", [17, 477])
+@pytest.mark.parametrize(
+    "fa_block_size,dcp,mamba_first",
+    [(16, 1, False), (16, 8, False), (128, 1, False), (16, 8, True)],
+)
+def test_attention_decode_key_matches_retained_mamba_state(
+    fa_block_size, dcp, mamba_first, generation_len, lookahead
+):
+    """A short or long answer resumes at its latest Mamba checkpoint, with
+    prompt fallback preserved even when both keys point to one FA block."""
+    hash_block_size, mamba_block_size = 4, 16
+    config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
+    _replace_group(config, 0, block_size=fa_block_size)
+    _replace_group(config, 1, num_speculative_blocks=lookahead)
+    mamba_group = 1
+    if mamba_first:
+        config.kv_cache_groups.reverse()
+        mamba_group = 0
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        scheduler_block_size=lcm(fa_block_size * dcp, mamba_block_size),
+        dcp_world_size=dcp,
+        retention_interval=0,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    req = make_request(
+        "producer",
+        list(range(52)),
+        hash_block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    for end in (16, 32, 48, 52):
+        assert (
+            manager.allocate_slots(
+                req, end - req.num_computed_tokens, num_lookahead_tokens=lookahead
+            )
+            is not None
+        )
+        req.num_computed_tokens = end
+    for token in range(1000, 1000 + generation_len):
+        req.append_output_token_ids(token)
+        assert manager.allocate_slots(req, 1, num_lookahead_tokens=lookahead)
+        req.num_computed_tokens += 1
+        held = manager.get_blocks(req.request_id).blocks[mamba_group]
+        assert sum(not block.is_null for block in held) <= 2 + lookahead
+    boundary = req.num_computed_tokens // mamba_block_size * mamba_block_size
+    manager.free(req)
+
+    def probe(name, tokens, salt=None):
+        return make_request(
+            name,
+            tokens + [7] * 20,
+            hash_block_size,
+            sha256,
+            cache_salt=salt,
+            num_hash_lookahead_tokens=lookahead,
+        )
+
+    tokens = list(req.all_token_ids)
+    assert manager.get_computed_blocks(probe("replay", tokens))[1] == boundary
+    changed = tokens + [7] * 20
+    changed[boundary + lookahead] = 8
+    assert manager.get_computed_blocks(probe("after-boundary", changed))[1] == boundary
+    changed = list(tokens)
+    changed[52] = 8
+    assert manager.get_computed_blocks(probe("answer-changed", changed))[1] == 48
+    assert manager.get_computed_blocks(probe("isolated", tokens, "new-salt"))[1] == 0
+    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+    assert manager.reset_prefix_cache()
+    assert manager.get_computed_blocks(probe("reset", tokens))[1] == 0
+
+
+def test_attention_decode_key_skips_unloaded_external_tokens():
+    config = _make_hybrid_kv_cache_config(16, 100, ["full", "mamba"])
+    _replace_group(config, 0, block_size=128)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=4,
+        retention_interval=0,
+    )
+    request = make_request("loading", list(range(52)), 4, sha256)
+    for token in range(1000, 1032):
+        request.append_output_token_ids(token)
+    assert (
+        manager.allocate_slots(
+            request, 0, num_external_computed_tokens=80, delay_cache_blocks=True
+        )
+        is not None
+    )
+    request.num_computed_tokens = 80
+    manager.free(request)
+    probe = make_request("probe", list(request.all_token_ids) + [7] * 20, 4, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 0
+    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+
+
+def test_attention_decode_key_skips_block_aligned_swa_lookup():
+    config = _make_hybrid_kv_cache_config(16, 100, ["full", "mamba", "sliding_window"])
+    _replace_group(config, 0, block_size=128)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=4,
+        retention_interval=0,
+    )
+    request = make_request("producer", list(range(52)), 4, sha256)
+    for end in (16, 32, 48, 52):
+        assert manager.allocate_slots(request, end - request.num_computed_tokens)
+        request.num_computed_tokens = end
+    for token in range(1000, 1017):
+        request.append_output_token_ids(token)
+        assert manager.allocate_slots(request, 1)
+        request.num_computed_tokens += 1
+    manager.free(request)
+    # This SWA group requires 16-token blocks, so 4-token partial lookup is
+    # disabled and an interior FA key at the Mamba checkpoint would be unused.
+    assert manager.block_pool.get_cached_block(request.block_hashes[15], [0]) is None
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_scheduling):
+@pytest.mark.parametrize("fa_block_size", [16, 128])
+def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(
+    async_scheduling, fa_block_size
+):
     """A resumed prefill over [0, 95) runs in one pass and exports its checkpoint
     at 80 into the Mamba block ending at 64. That block must not be cached on
     free as the decode state at 64, also after later steps were scheduled."""
@@ -6783,6 +6913,7 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_schedulin
     kv_cache_config = _make_hybrid_kv_cache_config(
         hash_block_size, 100, ["full", "mamba"]
     )
+    _replace_group(kv_cache_config, 0, block_size=fa_block_size)
     _replace_group(
         kv_cache_config,
         1,
@@ -6831,6 +6962,12 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_schedulin
     probe = make_request("probe", req.all_token_ids[:96], hash_block_size, sha256)
     _, num_hit_tokens, _ = manager.get_computed_blocks(probe)
     assert num_hit_tokens == 0
+    if fa_block_size == 128:
+        assert isinstance(manager.coordinator, HybridKVCacheCoordinator)
+        _, hits = manager.coordinator.find_longest_cache_hit_per_group(
+            probe.block_hashes, 95
+        )
+        assert hits[0] == 48
 
 
 @pytest.mark.skip_global_cleanup

@@ -31,6 +31,43 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
+### Decode checkpoints inside attention blocks
+
+Under sparse retention, Mamba keeps its latest full-block decode state until a
+newer boundary is crossed, and registers it when the request finishes. When all
+participating groups support fine-grained lookup, full-attention groups also
+register a partial key at that retained state. This can make a Mamba checkpoint
+inside a DCP-scaled attention block reachable without waiting for the attention
+block to fill. Existing prompt-tail keys remain available for a continuation that
+changes tokens before the decode checkpoint.
+
+For example, a 640-token Mamba grid with DCP8 attention blocks spanning 5,120 tokens
+can resume at the latest retained 640-token boundary. The key represents existing
+attention KV; it does not create another Mamba snapshot or retain older decode
+states. A matching continuation normally reprocesses less than one Mamba block,
+assuming the checkpoint's lookahead hash is ready and the cache remains available.
+If there are several Mamba groups, each must have retained a valid state at the
+same candidate boundary; alignment arithmetic alone does not make a state valid.
+A resumed prefill can leave a different state in a nominal checkpoint slot, and
+different Mamba block grids can retain different latest states. Until actual
+retained snapshots agree at a valid boundary, this option adds no decode key and
+reuse can fall back to the prompt even without eviction or token changes.
+
+This trades additional key metadata and partial-hit costs for less recomputation.
+An attention partial hit can need copy-on-write of a physical attention block,
+consuming a temporary GPU block and copy bandwidth. An eager CPU connector must
+copy the newly keyed tail block or refresh its aliases before the finer boundary
+is reusable from CPU; registering the GPU key alone does not supply that support.
+Lazy SimpleCPUOffload currently disables fine-grained CPU lookup.
+
+An alternative is to retain Mamba at the common full-block grid of all
+prefix-cacheable groups: that can reprocess up to one common block but avoids
+decode partial keys and their copy costs, at the cost of retaining an older Mamba
+state through intermediate crossings. Neither approach changes sliding-window
+retention; a SWA hybrid still needs its resume window retained, and its lookup
+constraints may disable partial hits altogether. This change adds no CPU offload
+behavior and does not change worker kernels or speculative checkpoint creation.
+
 ### Superseded Mamba state eviction
 
 With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads with no extra configuration:
