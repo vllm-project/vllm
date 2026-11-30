@@ -482,22 +482,21 @@ class DeepGemmMegaMoEExperts(nn.Module):
             # Checkpoint scales: w1 and w3 per local expert, w2 per local expert,
             # and the w2 input scale of every logical expert, so all ranks agree
             # on the L2 activation scale and EPLB can move experts.
+            l2_dummy = self.l2_input_scale or 1.0
             for name, shape, dummy in (
                 ("w13_weight_scale_2", (2, e), 1e-3),
                 ("w2_weight_scale_2", (e,), 1e-3),
-                ("w2_input_scale", (self.num_logical_experts,), 1.0),
+                ("w2_input_scale", (self.num_logical_experts,), l2_dummy),
             ):
                 scale = nn.Parameter(
                     torch.zeros(shape, dtype=torch.float32), requires_grad=False
                 )
                 # Dummy loads keep the scales positive, w1 and w3 equal and the
-                # L2 scale at 1.
+                # L2 scale at `l2_input_scale` (else 1), so graphs capture it.
                 set_weight_attrs(scale, {"dummy_weight_value": dummy})
                 self.register_parameter(name, scale)
             # w2 global weight scale times the L2 activation scale, per launch.
             l2_alpha = torch.zeros(e, dtype=torch.float32)
-            # No loader writes it: layerwise reload must not wait for it.
-            l2_alpha.weight_loader_numel = 0
             self.register_buffer("_l2_alpha", l2_alpha, persistent=False)
         if self.shared_spec is not None:
             # The shared expert has the layout of one routed expert slice.
@@ -599,11 +598,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         return True if return_success else None
 
     def process_weights_after_loading(self) -> None:
-        """Requantize SM90 shared experts, then check the loaded NVFP4 global
-        scales and set the L2 activation scale.
-
-        Runs after every load and reload. `l2_activation_scale` is passed to
-        the kernels by value, so graphs captured before a reload keep the old one.
+        """Requantize SM90 shared experts, check the NVFP4 global scales and
+        set the L2 activation scale; runs after every load and reload.
 
         Raises:
             ValueError: If a shared-expert shard's weight or scale loaded

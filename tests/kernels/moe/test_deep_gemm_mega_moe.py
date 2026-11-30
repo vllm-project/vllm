@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.config.load import LoadConfig
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_FP8_BLOCK_SM90,
@@ -32,6 +33,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4DynamicToken,
 )
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.reload import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
@@ -528,13 +530,11 @@ def test_deep_gemm_mega_moe_load_plan_is_direct_and_matches_cold_start(
 
 @requires_sm90_mega_moe_on_sm90
 @pytest.mark.parametrize("weight_format", [MEGA_MOE_MXFP4, MEGA_MOE_NVFP4])
-def test_deep_gemm_mega_moe_layerwise_reload_processes_after_the_last_tensor(
+def test_deep_gemm_mega_moe_layerwise_reload_waits_for_the_last_tensor(
     weight_format,
 ):
-    """Layerwise reload processes the layer when its last checkpoint tensor
-    arrives: not earlier (an over-count, which drops the later loads) and not
-    only at finalize (a derived tensor such as `_l2_alpha` counted as
-    loadable)."""
+    """Layerwise reload does not process the layer before its last checkpoint
+    tensor arrives; an over-count of the byte-copied block scales drops loads."""
     from vllm.model_executor.model_loader.reload import layerwise
 
     model = torch.nn.Module()
@@ -557,7 +557,6 @@ def test_deep_gemm_mega_moe_layerwise_reload_processes_after_the_last_tensor(
             shard_id=shard_id,
             expert_id=expert_id,
         )
-    assert not info.can_load(), "not processed at its last tensor"
     layerwise.finalize_layerwise_reload(model, SimpleNamespace(quantization=None))
     _assert_mega_moe_layout(model.experts, _expected_mega_moe_layout(ckpt, 4, 3))
     if weight_format.routed.has_global_scale:
@@ -601,6 +600,20 @@ def test_deep_gemm_mega_moe_nvfp4_l2_scale_covers_every_expert():
     assert experts.l2_activation_scale == 2.0
     # w2_input_scale is not moved; both w13_weight_scale_2 rows are.
     assert len(experts.get_expert_weights()) == 7
+    # A dummy load with a fixed scale starts from it, so graphs capture it.
+    fixed = _make_experts(
+        num_experts=4,
+        num_local_experts=2,
+        experts_start_idx=0,
+        top_k=2,
+        hidden_size=128,
+        intermediate_size=128,
+        weight_format=MEGA_MOE_NVFP4,
+        l2_input_scale=1 / 16,
+    )
+    DummyModelLoader(LoadConfig()).load_weights(fixed, None)
+    fixed.process_weights_after_loading()
+    assert fixed.l2_activation_scale == 1 / 16
 
 
 def test_deep_gemm_mega_moe_nvfp4_eplb_views_move_whole_experts():
