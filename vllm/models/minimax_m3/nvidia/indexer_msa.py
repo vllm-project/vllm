@@ -54,12 +54,32 @@ PAGE_SIZE = 128
 # only write causally-valid blocks).
 _SCORE_SENTINEL = float("-inf")
 
-# Tile (KV-block) dim of the unified score buffer, hardcoded as a cudagraph
-# capture-time constant so the decode score kernel's buffer shape is frozen
-# across replays. 8192 tiles == 1M tokens of context; -inf padding +
-# num_valid_pages bound each row to its causal range, so shorter replays reuse
-# the same buffer safely.
-MAX_K_TILES = 8192
+# The unified score buffer's tile (KV-block) dim is sized from max_model_len and
+# rounded up to the fmha plan's 128-tile alignment, so the plan's naturally
+# rounded value never exceeds the allocated dim for any reachable context.
+FMHA_MAX_K_TILES_ALIGN = 128
+
+# fmha_sm100's sparse_topk_select path requires fewer than 12288 tiles. Keep one
+# alignment step of headroom: 12160 tiles == 1,556,480 context tokens.
+MAX_SUPPORTED_K_TILES = 12288 - FMHA_MAX_K_TILES_ALIGN
+
+
+def _max_k_tiles_for_model_len(max_model_len: int) -> int:
+    """Tile dim needed to cover `max_model_len` at the fmha 128-tile rounding."""
+    if max_model_len <= 0:
+        raise ValueError(f"max_model_len must be positive, got {max_model_len}")
+    num_pages = (max_model_len + PAGE_SIZE - 1) // PAGE_SIZE
+    max_k_tiles = (
+        (num_pages + FMHA_MAX_K_TILES_ALIGN - 1) // FMHA_MAX_K_TILES_ALIGN
+    ) * FMHA_MAX_K_TILES_ALIGN
+    if max_k_tiles > MAX_SUPPORTED_K_TILES:
+        raise ValueError(
+            f"max_model_len={max_model_len} needs {max_k_tiles} score tiles; "
+            "fmha_sm100 sparse_topk_select supports at most "
+            f"{MAX_SUPPORTED_K_TILES} ({MAX_SUPPORTED_K_TILES * PAGE_SIZE} "
+            "context tokens)"
+        )
+    return max_k_tiles
 
 
 class MiniMaxM3IndexerMSABackend(MiniMaxM3IndexerBackend):
@@ -89,13 +109,13 @@ class MiniMaxM3IndexerMSAMetadata(MiniMaxM3IndexerMetadata):
 
     prefill_msa: MiniMaxM3IndexerMSAPrefillMetadata | None = None
     # Per-forward view (``[:num_tokens]``) of the builder's persistent unified
-    # score buffer ``[total_q, H, MAX_K_TILES]``, shared by decode and prefill
+    # score buffer ``[total_q, H, max_k_tiles]``, shared by decode and prefill
     # and reused across all layers. Pre-filled with the -inf sentinel in
     # ``build()``; each layer overwrites its valid tiles before its own top-k.
     unified_scores: torch.Tensor | None = None
-    # Tile (KV-block) dim of the unified score buffer (== ``MAX_K_TILES``).
-    # Forced as the fmha plan's ``max_k_tiles`` so prefill writes its max_score
-    # straight into the shared buffer.
+    # Tile (KV-block) dim of the unified score buffer (== the builder's
+    # ``max_k_tiles``). Forced as the fmha plan's ``max_k_tiles`` so prefill
+    # writes its max_score straight into the shared buffer.
     max_k_tiles: int = 0
     # Batch-wide inputs for the single top-k over the unified buffer (decode +
     # prefill in one call). ``cu_seqlens_q`` is the per-request query-start
@@ -123,7 +143,10 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # Persistent unified score buffer [T, H, MAX_K_TILES] shared by all
+        self.max_k_tiles = _max_k_tiles_for_model_len(
+            vllm_config.model_config.max_model_len
+        )
+        # Persistent unified score buffer [T, H, max_k_tiles] shared by all
         # indexer layers and reused across forwards. Stable address (required
         # for the captured decode path) + fixed tile dim so the decode score
         # kernel's shape is frozen at capture. Filled with -inf per forward in
@@ -132,7 +155,7 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         self.unified_scores_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             self.num_index_heads,
-            MAX_K_TILES,
+            self.max_k_tiles,
             dtype=torch.float32,
             device=device,
         )
@@ -173,8 +196,8 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
 
         # Unified score buffer: a per-forward view of the persistent buffer,
         # reset to the -inf sentinel once here and shared by every layer (the
-        # tile dim is the capture-time constant MAX_K_TILES).
-        max_k_tiles = MAX_K_TILES
+        # tile dim is the sized capture-time constant self.max_k_tiles).
+        max_k_tiles = self.max_k_tiles
         unified_scores = self.unified_scores_buffer[:num_tokens]
         unified_scores.fill_(_SCORE_SENTINEL)
 
@@ -221,8 +244,9 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             )
             # Force the plan's tile dim to the unified buffer's so prefill writes
             # its max_score straight into unified[:, :, nd:] (the stride-aware
-            # binding shape-matches the tile dim exactly). max_k_tiles >= the
-            # plan's natural value, so the extra tiles are simply never written.
+            # binding shape-matches the tile dim exactly). The allocated dim is
+            # at least the plan's natural value, so extra tiles are never written.
+            assert max_k_tiles >= plan["max_k_tiles"]
             plan["max_k_tiles"] = max_k_tiles
             cols = torch.arange(block_table.shape[1], device=block_table.device)
             valid = cols[None, :] < nvp[lo:hi].to(block_table.device)[:, None]
@@ -282,7 +306,7 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         buf = self.topk_indices_buffer
         assert buf is not None
 
-        # Unified token-major score buffer [total_q, H, MAX_K_TILES]: the tile
+        # Unified token-major score buffer [total_q, H, self.max_k_tiles]: the tile
         # dim is innermost/contiguous, so both fmha writes (native [T,H,K]) and
         # the block-iterating top-k reads hit contiguous tiles. Each side gets a
         # contiguous slice on dim 0: decode [:nd], prefill [nd:]; the kernels
