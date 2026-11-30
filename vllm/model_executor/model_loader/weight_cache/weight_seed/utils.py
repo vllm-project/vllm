@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Helpers for weight shard seeding (manifest format, fingerprint, launcher logic)."""
 
+import socket
 from collections.abc import Mapping
 from dataclasses import fields
 from typing import Any, TypedDict, cast
@@ -18,8 +19,8 @@ from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils imp
 )
 from vllm.model_executor.model_loader.weight_cache.protocol import (
     WeightCacheKey,
-    connect_local_socket,
     parse_seed_address,
+    verify_socket_owner,
 )
 from vllm.platforms import current_platform
 
@@ -177,7 +178,10 @@ def mirror_device_indices(addresses: list[SeedAddress], num_local: int) -> list[
     for path in addresses:
         # The launcher only calls this for the all-Unix-socket form.
         assert isinstance(path, str)
-        with connect_local_socket(path, _CONNECT_TIMEOUT_S) as sock:
+        verify_socket_owner(path, strict_perms=False)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(_CONNECT_TIMEOUT_S)
+            sock.connect(path)
             send_msg(sock, {"cmd": "get_memory"})
             response = recv_msg(sock)
         gpu_uuid = response.get("gpu_uuid") if isinstance(response, dict) else None

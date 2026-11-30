@@ -34,9 +34,9 @@ from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils imp
 )
 from vllm.model_executor.model_loader.weight_cache.protocol import (
     WeightCacheUnavailableError,
-    connect_local_socket,
     recv_json,
     send_json,
+    verify_socket_owner,
 )
 
 logger = init_logger(__name__)
@@ -219,7 +219,10 @@ class SeedTransport:
 
     def _request_local(self, path: str, payload: dict[str, Any]) -> Any:
         """Fetch over the source's owner-verified Unix socket (pickle)."""
-        with connect_local_socket(path, _REQUEST_TIMEOUT_S) as sock:
+        verify_socket_owner(path, strict_perms=False)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(_REQUEST_TIMEOUT_S)
+            sock.connect(path)
             # Authenticated by ownership: seed handlers may be slow.
             sock.settimeout(_AUTHENTICATED_TIMEOUT_S)
             send_msg(sock, {"cmd": "seed", **payload})
