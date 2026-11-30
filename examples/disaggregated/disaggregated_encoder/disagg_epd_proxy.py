@@ -402,6 +402,7 @@ encoder_rr_lock = asyncio.Lock()
 
 
 MM_TYPES = {"image_url", "audio_url", "input_audio", "video_url"}
+EPD_VIDEO_PARTITION_KEY = "_epd_video_partition"
 
 # The embeds content type each MM item is rewritten to once the encoder has
 # published its embedding out of band.
@@ -572,7 +573,9 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
     return rewritten_request
 
 
-def extract_mm_items(request_data: dict) -> list[dict]:
+def extract_mm_items(
+    request_data: dict, *, include_video_embeds: bool = False
+) -> list[dict]:
     """Return *all* image/audio/video items that appear anywhere in `messages`.
 
     Each returned dict looks like:
@@ -585,7 +588,10 @@ def extract_mm_items(request_data: dict) -> list[dict]:
             continue
 
         for item in content:
-            if item.get("type") in MM_TYPES:
+            item_type = item.get("type")
+            if item_type in MM_TYPES or (
+                include_video_embeds and item_type == "video_embeds"
+            ):
                 items.append(item)
     return items
 
@@ -628,32 +634,32 @@ def _validate_per_video_kwargs(mm_kwargs: Any, num_videos: int) -> None:
             )
 
 
-def _validate_per_video_request(req_data: dict) -> None:
-    num_videos = sum(item["type"] == "video_url" for item in extract_mm_items(req_data))
-    _validate_per_video_kwargs(req_data.get("mm_processor_kwargs"), num_videos)
+def _video_positions(req_data: dict) -> tuple[dict[int, int], int]:
+    """Map fan-out item indices to video positions in the parent request."""
+    positions: dict[int, int] = {}
+    num_videos = item_index = 0
+    for item in extract_mm_items(req_data, include_video_embeds=True):
+        item_type = item["type"]
+        if item_type == "video_url":
+            positions[item_index] = num_videos
+        if item_type in ("video_url", "video_embeds"):
+            num_videos += 1
+        if item_type != "video_embeds":
+            item_index += 1
+    return positions, num_videos
 
 
-def _slice_mm_processor_kwargs(mm_kwargs: Any, video_indices: list[int]) -> Any:
-    """Slice per-video list kwargs down to the videos a child carries.
+def _validate_proxy_request(req_data: dict, enable_slicing: bool) -> None:
+    mm_kwargs = req_data.get("mm_processor_kwargs")
+    if isinstance(mm_kwargs, dict) and EPD_VIDEO_PARTITION_KEY in mm_kwargs:
+        raise HTTPException(400, f"{EPD_VIDEO_PARTITION_KEY} is reserved by EPD")
+    if enable_slicing:
+        video_positions, num_videos = _video_positions(req_data)
+        if video_positions:
+            _validate_per_video_kwargs(mm_kwargs, num_videos)
 
-    `video_indices` are the positions of those videos among the original
-    request's videos. Scalars and unrelated kwargs pass through unchanged, in
-    whatever scope (flat or `videos_kwargs`) the request used. Children without
-    videos keep the original kwargs. The sliced value stays a list so both
-    sides of the transfer fold the same element into the cache hash.
-    """
-    if not isinstance(mm_kwargs, dict) or not video_indices:
-        return mm_kwargs
 
-    child = dict(mm_kwargs)
-    scoped = mm_kwargs.get("videos_kwargs")
-    if isinstance(scoped, dict):
-        child["videos_kwargs"] = dict(scoped)
-
-    # Keep shadowed values intact; the effective list alone is partitioned.
-    for scope, key, value in _per_video_list_options(child):
-        scope[key] = [value[i] for i in video_indices]
-    return child
+EncoderResult = tuple[dict[int, list[dict]], dict[str, Any]]
 
 
 async def fanout_encoder_primer(
@@ -663,7 +669,7 @@ async def fanout_encoder_primer(
     consumer_zmq: str | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
-) -> tuple[dict[int, list[dict]], dict[str, Any]]:
+) -> EncoderResult:
     """1. Group images by encoder, retaining per-item round-robin assignment.
     2. Send them concurrently to the encode cluster.
     3. Raise if any of them fails.
@@ -688,14 +694,12 @@ async def fanout_encoder_primer(
     mm_kwargs = orig_request.get("mm_processor_kwargs")
     load_audio = _loads_audio_from_video(mm_kwargs)
 
-    # Per-video kwargs index by position among the videos, not among all
-    # media items, so images interleaved with videos do not shift them.
     video_positions: dict[int, int] = {}
+    num_videos = 0
     if enable_per_video_kwargs_slicing:
-        for idx, item in enumerate(mm_items):
-            if item["type"] == "video_url":
-                video_positions[idx] = len(video_positions)
-        _validate_per_video_kwargs(mm_kwargs, len(video_positions))
+        video_positions, num_videos = _video_positions(orig_request)
+        if video_positions:
+            _validate_per_video_kwargs(mm_kwargs, num_videos)
 
     tasks = []
     item_uuids: dict[int, str] = {}
@@ -760,13 +764,12 @@ async def fanout_encoder_primer(
             "stream": False,
         }
         if "mm_processor_kwargs" in orig_request:
-            kwargs = mm_kwargs
-            if enable_per_video_kwargs_slicing:
-                kwargs = _slice_mm_processor_kwargs(
-                    kwargs,
-                    [video_positions[idx] for idx in indices if idx in video_positions],
-                )
-            encoder_req["mm_processor_kwargs"] = kwargs
+            encoder_req["mm_processor_kwargs"] = mm_kwargs
+        if indices[0] in video_positions and isinstance(mm_kwargs, dict) and mm_kwargs:
+            encoder_req["mm_processor_kwargs"] = {
+                **mm_kwargs,
+                EPD_VIDEO_PARTITION_KEY: [video_positions[indices[0]], num_videos],
+            }
         for key in (
             "media_io_kwargs",
             "priority",
@@ -1102,20 +1105,25 @@ async def prepare_for_decode(
     prefill_dp_rank: int | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
+    initial_encode: tuple[EncoderResult, float] | None = None,
 ) -> tuple[dict, float, float]:
     """Encode, rewrite and prefill, returning the body to send to decode.
 
     `req_data` is left untouched so a retry starts from the original media
     rather than from a body whose images are already metadata references.
     """
-    _t0 = time.perf_counter()
-    item_meta, ec_params = await fanout_encoder_primer(
-        req_data,
-        e_urls,
-        req_id,
-        consumer_zmq,
-        enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
-    )
+    if initial_encode is None:
+        _t0 = time.perf_counter()
+        item_meta, ec_params = await fanout_encoder_primer(
+            req_data,
+            e_urls,
+            req_id,
+            consumer_zmq,
+            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+        )
+        encode_s = time.perf_counter() - _t0
+    else:
+        (item_meta, ec_params), encode_s = initial_encode
     _t1 = time.perf_counter()
     prepared = req_data if NO_REWRITE else rewrite_for_decode(req_data, item_meta)
     if ec_params:
@@ -1127,7 +1135,7 @@ async def prepare_for_decode(
         prepared = {**prepared, "ec_transfer_params": handles}
     _t2 = time.perf_counter()
     prepared = await maybe_prefill(prepared, p_url, req_id, prefill_dp_rank)
-    return prepared, _t1 - _t0, _t2 - _t1
+    return prepared, encode_s, _t2 - _t1
 
 
 async def forward_non_stream(
@@ -1218,6 +1226,65 @@ async def forward_non_stream(
         raise HTTPException(status_code=500, detail=f"Proxy error: {str(e)}") from e
 
 
+async def start_streaming(
+    request: Request,
+    req_data: dict,
+    req_id: str,
+    e_urls: list[str],
+    p_url: str,
+    d_url: str,
+    consumer_zmq: str | None,
+    dp_rank: int | None = None,
+    prefill_dp_rank: int | None = None,
+    *,
+    enable_per_video_kwargs_slicing: bool = False,
+) -> Response:
+    async def wait_for_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    # The request body is already read. Listen for disconnects until the
+    # encoder finishes and StreamingResponse takes over.
+    start = time.perf_counter()
+    encode_task = asyncio.create_task(
+        fanout_encoder_primer(
+            req_data,
+            e_urls,
+            req_id,
+            consumer_zmq,
+            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+        )
+    )
+    disconnect_task = asyncio.create_task(wait_for_disconnect())
+    tasks = (encode_task, disconnect_task)
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if disconnect_task.done():
+            disconnect_task.result()
+            return Response(status_code=499)
+        encoded = encode_task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    return StreamingResponse(
+        forward_stream(
+            req_data,
+            req_id,
+            e_urls,
+            p_url,
+            d_url,
+            consumer_zmq,
+            dp_rank,
+            prefill_dp_rank,
+            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+            initial_encode=(encoded, time.perf_counter() - start),
+        ),
+        media_type="text/event-stream",
+    )
+
+
 async def forward_stream(
     req_data: dict,
     req_id: str,
@@ -1229,10 +1296,12 @@ async def forward_stream(
     prefill_dp_rank: int | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
+    initial_encode: tuple[EncoderResult, float] | None = None,
 ) -> AsyncIterator[bytes]:
     try:
         for attempt in range(DECODE_RETRIES + 1):
-            _t0 = time.perf_counter()
+            first_encode = initial_encode if attempt == 0 else None
+            _t0 = time.perf_counter() - (first_encode[1] if first_encode else 0)
             prepared, encode_s, rewrite_s = await prepare_for_decode(
                 req_data,
                 req_id,
@@ -1241,6 +1310,7 @@ async def forward_stream(
                 consumer_zmq,
                 prefill_dp_rank,
                 enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+                initial_encode=first_encode,
             )
             _t2 = time.perf_counter()
 
@@ -1310,8 +1380,7 @@ async def chat_completions(request: Request):
         req_data = msgspec.json.decode(await request.body())
         req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
         enable_slicing = app.state.enable_per_video_kwargs_slicing
-        if enable_slicing:
-            _validate_per_video_request(req_data)
+        _validate_proxy_request(req_data, enable_slicing)
 
         e_urls = app.state.e_urls  # we want the full list for fan-out
         p_url = random.choice(app.state.p_urls) if app.state.p_urls else None
@@ -1329,18 +1398,16 @@ async def chat_completions(request: Request):
         is_streaming = req_data.get("stream", False)
 
         if is_streaming:
-            return StreamingResponse(
-                forward_stream(
-                    req_data,
-                    req_id,
-                    e_urls,
-                    p_url,
-                    d_url,
-                    consumer_zmq,
-                    dp_rank,
-                    enable_per_video_kwargs_slicing=enable_slicing,
-                ),
-                media_type="text/event-stream",
+            return await start_streaming(
+                request,
+                req_data,
+                req_id,
+                e_urls,
+                p_url,
+                d_url,
+                consumer_zmq,
+                dp_rank,
+                enable_per_video_kwargs_slicing=enable_slicing,
             )
         return await forward_non_stream(
             req_data,
@@ -1553,8 +1620,7 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
         req_data = msgspec.json.decode(await request.body())
         req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
         enable_slicing = config.enable_per_video_kwargs_slicing
-        if enable_slicing:
-            _validate_per_video_request(req_data)
+        _validate_proxy_request(req_data, enable_slicing)
         route = proxy.route(len(extract_mm_items(req_data)))
         args = (
             req_data,
@@ -1569,13 +1635,11 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
             "prefill_dp_rank": route.dp_rank if route.prefill is not None else None,
         }
         if req_data.get("stream", False):
-            return StreamingResponse(
-                forward_stream(
-                    *args,
-                    **ranks,
-                    enable_per_video_kwargs_slicing=enable_slicing,
-                ),
-                media_type="text/event-stream",
+            return await start_streaming(
+                request,
+                *args,
+                **ranks,
+                enable_per_video_kwargs_slicing=enable_slicing,
             )
         return await forward_non_stream(
             *args,
@@ -1666,9 +1730,10 @@ if __name__ == "__main__":
         "--enable-per-video-kwargs-slicing",
         action="store_true",
         help=(
-            "Opt in to slicing per-video fps/num_frames lists. Only enable if "
-            "all encoder and consumer instances use compatible partition-invariant "
-            "per-video hashing (e.g. Qwen3-VL). For videos with audio, put "
+            "Opt in to processor-side slicing of request-level per-video kwargs. "
+            "Requests without overrides follow the existing trust policy. Only enable "
+            "with updated encoders and compatible consumer hashing. "
+            "For videos with audio, put "
             "per-video lists in mm_processor_kwargs.videos_kwargs. Off by default."
         ),
     )
