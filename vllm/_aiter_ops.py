@@ -986,41 +986,14 @@ def _rocm_aiter_mxfp4_gemm_dynamic_quant_impl(
                 x_q = x
                 x_s = x_scales
 
-            if envs.VLLM_BATCH_INVARIANT:
-                # TEMPORARY WORKAROUND for ROCm/aiter#8901: gemm_a4w4 picks its
-                # kernel by M, and not all kernels give the same result, so a row's
-                # output depends on the batch size. Pick the kernel here instead,
-                # from two that give the same result as each other. Remove once
-                # that issue has been addressed.
-                from aiter import gemm_a4w4_asm
-
-                kernel = (
-                    "_ZN5aiter41f4gemm_bf16_per1x32Fp4_BpreShuffle_32x128E"
-                    if M <= 256
-                    else "_ZN5aiter42f4gemm_bf16_per1x32Fp4_BpreShuffle_128x256E"
-                )
-                y = torch.empty(
-                    (M + 31) // 32 * 32, N, device=x_q.device, dtype=out_dtype
-                )
-                gemm_a4w4_asm(
-                    x_q,
-                    weight.view(x_q.dtype),
-                    x_s,
-                    weight_scale.view(x_s.dtype),
-                    y,
-                    kernel,
-                    bpreshuffle=True,
-                    log2_k_split=0,
-                )
-            else:
-                y = gemm_a4w4(
-                    x_q,
-                    weight.view(x_q.dtype),
-                    x_s,
-                    weight_scale.view(x_s.dtype),
-                    dtype=out_dtype,
-                    bpreshuffle=True,
-                )
+            y = gemm_a4w4(
+                x_q,
+                weight.view(x_q.dtype),
+                x_s,
+                weight_scale.view(x_s.dtype),
+                dtype=out_dtype,
+                bpreshuffle=True,
+            )
         return y[:M]
     else:
         assert not hadamard_rotate, "hadamard_rotate needs the ASM GEMM path"
