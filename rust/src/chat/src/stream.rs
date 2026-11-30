@@ -9,7 +9,7 @@ use futures::Stream;
 use trait_set::trait_set;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_llm::{RequestTimestamps, WeightVersionSpan};
+use vllm_llm::{AuxOutputRows, RequestTimestamps, WeightVersionSpan};
 use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs, EffectiveSampling};
 
 use crate::FinishReason;
@@ -109,7 +109,7 @@ impl ChatEventStream {
         // Kept when empty: a beam can stop at EOS before returning any token.
         let mut output_logprobs: Option<DecodedLogprobs> = None;
         let mut token_ids: Vec<u32> = Vec::new();
-        let mut activation_scores: Vec<WireNdArray> = Vec::new();
+        let mut activation_scores = AuxOutputRows::default();
         while let Some(event) = self.next().await.transpose()? {
             match event {
                 ChatEvent::Start {
@@ -133,7 +133,9 @@ impl ChatEventStream {
                             .extend(logprobs.positions);
                     }
                     token_ids.extend(delta_ids);
-                    activation_scores.extend(delta_scores);
+                    if let Some(rows) = delta_scores {
+                        activation_scores.append(rows.into());
+                    }
                 }
                 ChatEvent::Done {
                     message: done,
@@ -147,9 +149,8 @@ impl ChatEventStream {
                     weight_versions,
                     routed_experts,
                 } => {
-                    let activation_scores = WireNdArray::concat_rows(activation_scores)
-                        .map_err(vllm_llm::Error::from)
-                        .map_err(vllm_text::Error::from)?;
+                    let activation_scores =
+                        activation_scores.concat().map_err(vllm_text::Error::from)?;
                     return Ok(CollectedAssistantMessage {
                         message: done,
                         prompt_token_ids,
