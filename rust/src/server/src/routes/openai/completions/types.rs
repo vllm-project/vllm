@@ -14,8 +14,8 @@ use vllm_text::{Prompt, TruncationSide};
 
 use crate::routes::openai::utils::metrics::{PerRequestMetrics, StreamPerRequestMetrics};
 use crate::routes::openai::utils::types::{
-    LogProbs, PromptLogprobs, StreamOptions, StreamResponseEnvelope, StringOrArray, Usage,
-    VllmXargs, default_true, deserialize_request_top_k,
+    LogProbs, PromptLogprobs, StreamOptions, StreamResponseEnvelope, StreamUsage, StringOrArray,
+    Usage, VllmXargs, default_true, deserialize_request_top_k,
 };
 
 /// The `prompt` of a completions request: one prompt, or a batch of prompts
@@ -296,12 +296,14 @@ pub(super) struct CompletionStreamResponse {
     #[serde(flatten)]
     pub envelope: Arc<StreamResponseEnvelope>,
     pub choices: Vec<CompletionStreamChoice>,
-    pub usage: Option<Usage>,
+    pub usage: Option<StreamUsage>,
     pub metrics: Option<StreamPerRequestMetrics>,
     /// Set only on the last chunk.
     pub system_fingerprint: Option<String>,
-    /// Set only on the chunk carrying the finish reason.
-    pub kv_transfer_params: Option<Value>,
+    /// Python passes this field on every choice chunk, so it is sent as `null`
+    /// until the chunk carrying the finish reason reports the real params.
+    /// The terminal usage chunk leaves it unset and omits the field.
+    pub kv_transfer_params: Option<Option<Value>>,
 }
 
 impl CompletionStreamResponse {
@@ -324,14 +326,21 @@ impl CompletionStreamResponse {
 pub(super) struct CompletionStreamChoice {
     pub index: u32,
     pub text: String,
+    /// Python passes every choice field on every chunk, so unset values are
+    /// sent as `null` rather than omitted.
+    #[serialize_always]
     pub logprobs: Option<LogProbs>,
     /// Sent as `null` until the choice finishes, as Python and OpenAI do.
     #[serialize_always]
     pub finish_reason: Option<String>,
+    #[serialize_always]
     pub stop_reason: Option<Value>,
+    #[serialize_always]
     pub token_ids: Option<Vec<u32>>,
+    #[serialize_always]
     pub prompt_token_ids: Option<Vec<u32>>,
     /// Set on the final chunk only; covers the whole output.
+    #[serialize_always]
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
 }
 

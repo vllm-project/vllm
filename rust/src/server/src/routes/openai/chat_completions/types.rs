@@ -20,8 +20,8 @@ use crate::routes::openai::utils::metrics::{PerRequestMetrics, StreamPerRequestM
 use crate::routes::openai::utils::structured_outputs::ResponseFormat;
 use crate::routes::openai::utils::types::{
     ChatLogProbs, ChatMessage, ContentPart, FunctionCallResponse, PromptLogprobs, ReasoningEffort,
-    StreamOptions, StreamResponseEnvelope, StringOrArray, Tool, ToolCall, ToolCallDelta,
-    ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
+    StreamOptions, StreamResponseEnvelope, StreamUsage, StringOrArray, Tool, ToolCall,
+    ToolCallDelta, ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
 };
 
 /// vLLM-compatible request type for the Chat Completions API.
@@ -436,74 +436,6 @@ pub(super) struct ChatCompletionMessage {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     pub reasoning: Option<String>,
-}
-
-/// Usage attached to a streaming chat chunk.
-///
-/// Python serializes the choice-less terminal usage chunk with
-/// `exclude_none=True`, which recursively drops unset `*_details`, while usage
-/// attached to chunks that carry choices keeps them as explicit `null`
-/// (non-streaming responses do too).
-#[derive(Debug, Clone)]
-pub(super) enum StreamUsage {
-    /// Usage attached to a chunk that carries choices.
-    Full(Usage),
-    /// Terminal choice-less usage chunk, serialized like Python's
-    /// `exclude_none=True` path.
-    Final(Usage),
-}
-
-impl StreamUsage {
-    pub(super) fn usage(&self) -> &Usage {
-        match self {
-            Self::Full(usage) | Self::Final(usage) => usage,
-        }
-    }
-
-    pub(super) fn usage_mut(&mut self) -> &mut Usage {
-        match self {
-            Self::Full(usage) | Self::Final(usage) => usage,
-        }
-    }
-}
-
-impl std::ops::Deref for StreamUsage {
-    type Target = Usage;
-
-    fn deref(&self) -> &Usage {
-        self.usage()
-    }
-}
-
-impl Serialize for StreamUsage {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Full(usage) => usage.serialize(serializer),
-            Self::Final(usage) => {
-                let mut value = serde_json::to_value(usage).map_err(serde::ser::Error::custom)?;
-                strip_nulls(&mut value);
-                value.serialize(serializer)
-            }
-        }
-    }
-}
-
-/// Recursively drop `null` object entries, mirroring Python's `exclude_none`.
-fn strip_nulls(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.retain(|_, value| !value.is_null());
-            for value in map.values_mut() {
-                strip_nulls(value);
-            }
-        }
-        Value::Array(items) => {
-            for value in items {
-                strip_nulls(value);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Mirrors the Python vLLM `ChatCompletionStreamResponse` class.

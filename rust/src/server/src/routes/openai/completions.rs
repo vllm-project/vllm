@@ -34,7 +34,7 @@ use super::utils::logprobs::{
     prompt_logprobs_to_maps, text_end_offset, text_len,
 };
 use super::utils::metrics::PerRequestMetrics;
-use super::utils::types::{StreamResponseEnvelope, Usage};
+use super::utils::types::{StreamResponseEnvelope, StreamUsage, Usage};
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, bail_server_error, engine_error, server_error, text_request_error};
 use crate::lora::LoraModelResolution;
@@ -217,7 +217,7 @@ impl ChoiceChunk for CompletionSseChunk {
     fn final_usage_mut(&mut self) -> Option<&mut Usage> {
         match self {
             Self::Chunk(_) => None,
-            Self::Usage(chunk) => chunk.usage.as_mut(),
+            Self::Usage(chunk) => chunk.usage.as_mut().map(StreamUsage::usage_mut),
         }
     }
 
@@ -430,7 +430,7 @@ async fn completion_chunk_stream(
                 }
             }
             if include_continuous_usage {
-                chunk.usage = Some(continuous_usage.to_usage());
+                chunk.usage = Some(StreamUsage::Full(continuous_usage.to_usage()));
             }
             y.yield_ok(CompletionSseChunk::Chunk(chunk)).await;
         }};
@@ -689,6 +689,7 @@ fn delta_chunk(
     logprobs: Option<LogProbs>,
 ) -> CompletionStreamResponse {
     let mut chunk = CompletionStreamResponse::new(envelope);
+    chunk.kv_transfer_params = Some(None);
     chunk.choices.push(CompletionStreamChoice {
         text,
         logprobs,
@@ -715,7 +716,7 @@ fn final_chunk(
         weight_versions,
         ..Default::default()
     });
-    chunk.kv_transfer_params = kv_transfer_params;
+    chunk.kv_transfer_params = Some(kv_transfer_params);
     Ok(chunk)
 }
 
@@ -783,7 +784,7 @@ fn usage_chunk(
     system_fingerprint: Option<String>,
 ) -> CompletionStreamResponse {
     let mut chunk = CompletionStreamResponse::new(envelope);
-    chunk.usage = Some(usage);
+    chunk.usage = Some(StreamUsage::Final(usage));
     chunk.metrics = metrics.map(Into::into);
     chunk.system_fingerprint = system_fingerprint;
     chunk
@@ -1305,7 +1306,9 @@ mod tests {
             .map(|chunk| serde_json::to_value(chunk).expect("chunk should serialize"))
             .collect();
 
-        // Two text deltas, finish, usage.
+        // Two text deltas, finish, usage. Python passes the field on every
+        // choice chunk (`null` until the finish chunk) and omits it from the
+        // choice-less usage chunk.
         assert_eq!(payloads.len(), 4);
         assert_eq!(
             payloads[2]["choices"][0]["finish_reason"],
@@ -1315,8 +1318,89 @@ mod tests {
             payloads[2]["kv_transfer_params"],
             serde_json::json!({"remote_block_ids": [1, 2]})
         );
-        for index in [0, 1, 3] {
-            assert!(payloads[index].get("kv_transfer_params").is_none());
+        for index in [0, 1] {
+            assert_eq!(
+                payloads[index]["kv_transfer_params"],
+                serde_json::json!(null)
+            );
+        }
+        assert!(payloads[3].get("kv_transfer_params").is_none());
+    }
+
+    /// Python passes every choice field on every chunk, so unset values are
+    /// explicit `null`; the terminal usage chunk, dumped with
+    /// `exclude_none=True`, drops its unset details instead.
+    #[tokio::test]
+    async fn completion_stream_serializes_unset_fields_as_null_like_python() {
+        let stream = stream::iter(vec![
+            Ok(DecodedTextEvent::Start {
+                prompt_token_ids: vec![1, 2].into(),
+                prompt_logprobs: None,
+                prompt_token_id_logprobs: None,
+            }),
+            Ok(decoded_delta("a", vec![7], None, None)),
+            Ok(decoded_delta(
+                "b",
+                vec![8],
+                None,
+                Some(Finished {
+                    usage: vllm_llm::TokenUsage {
+                        prompt_token_count: 2,
+                        output_token_count: 2,
+                        prompt_cache_usage: Default::default(),
+                    },
+                    finish_reason: FinishReason::Length,
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    spec_decode_metrics: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                    timestamps: Default::default(),
+                }),
+            )),
+        ]);
+
+        let chunks = completion_chunk_stream(
+            stream,
+            None,
+            test_tokenizer(),
+            "cmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            ResponseOptions {
+                include_usage: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let chunks: Vec<_> = chunks.into_iter().try_collect().expect("stream should succeed");
+        let payloads: Vec<_> = chunks
+            .iter()
+            .map(|chunk| serde_json::to_value(chunk).expect("chunk should serialize"))
+            .collect();
+
+        let usage = payloads.last().expect("usage chunk");
+        assert!(usage["choices"].as_array().expect("choices").is_empty());
+        assert!(
+            usage["usage"].get("completion_tokens_details").is_none(),
+            "{usage}"
+        );
+
+        for chunk in &payloads[..payloads.len() - 1] {
+            let choice = &chunk["choices"][0];
+            for field in [
+                "logprobs",
+                "stop_reason",
+                "token_ids",
+                "prompt_token_ids",
+                "weight_versions",
+            ] {
+                assert_eq!(choice[field], serde_json::json!(null), "{field} in {chunk}");
+            }
         }
     }
 
@@ -1593,7 +1677,7 @@ mod tests {
                 assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("length"));
                 assert_eq!(
                     chunk.kv_transfer_params,
-                    Some(serde_json::json!({"remote_block_ids": [1, 2]}))
+                    Some(Some(serde_json::json!({"remote_block_ids": [1, 2]})))
                 );
             }
             CompletionSseChunk::Usage(_) => panic!("expected final chunk"),
