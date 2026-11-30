@@ -50,9 +50,12 @@ impl AnthropicError {
 
 pub(super) fn convert_output_blocks(
     blocks: Vec<AssistantContentBlock>,
-    reason: Option<MessagesStopReason>,
+    stop_reason: Option<MessagesStopReason>,
 ) -> Result<Vec<OutputContentBlock>, ApiError> {
-    let token_limit_reached = matches!(reason, Some(MessagesStopReason::MaxTokens));
+    let stop_reason_allows_truncated_tool_args = matches!(
+        stop_reason,
+        Some(MessagesStopReason::MaxTokens | MessagesStopReason::StopSequence)
+    );
     let mut blocks = blocks.into_iter().peekable();
     let mut content = Vec::with_capacity(blocks.len());
     while let Some(block) = blocks.next() {
@@ -63,10 +66,11 @@ pub(super) fn convert_output_blocks(
                 signature: thinking_signature(),
             },
             AssistantContentBlock::ToolCall(call) => {
-                let may_be_truncated = token_limit_reached && blocks.peek().is_none();
+                let recover_incomplete_arguments =
+                    stop_reason_allows_truncated_tool_args && blocks.peek().is_none();
                 let input = match parse_tool_input(&call.arguments) {
                     Ok(input) => input,
-                    Err(error) if may_be_truncated && error.is_eof() => Map::new(),
+                    Err(error) if recover_incomplete_arguments && error.is_eof() => Map::new(),
                     Err(_) => return Err(server_error!("Model returned invalid tool arguments")),
                 };
                 OutputContentBlock::ToolUse {

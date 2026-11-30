@@ -159,8 +159,8 @@ fn resolve_tool_context(
 
 impl MessagesInput {
     fn strip_system_billing_headers(&mut self) {
-        if let Some(system @ TextContent::Blocks(_)) = &mut self.system {
-            system.strip_billing_headers();
+        if let Some(system_content) = &mut self.system {
+            system_content.strip_billing_headers();
         }
         self.messages.retain_mut(|message| match message {
             InputMessage::System { content } => content.strip_billing_headers(),
@@ -349,16 +349,24 @@ impl From<OutputEffort> for EffortValue {
 }
 
 impl TextContent {
-    /// Filter system text blocks and return whether to keep the content.
+    /// Strip leading billing header lines and return whether content remains.
     fn strip_billing_headers(&mut self) -> bool {
-        fn keep_system_text(text: &str) -> bool {
-            !text.is_empty() && !text.starts_with("x-anthropic-billing-header")
+        fn strip_leading_billing_header(text: &mut String) -> bool {
+            if text.starts_with("x-anthropic-billing-header:") {
+                if let Some(header_line_end) = text.find('\n') {
+                    text.replace_range(..=header_line_end, "");
+                } else {
+                    text.clear();
+                }
+            }
+            !text.is_empty()
         }
 
         match self {
-            Self::Text(text) => keep_system_text(text),
+            Self::Text(text) => strip_leading_billing_header(text),
             Self::Blocks(blocks) => {
-                blocks.retain(|TextBlock::Text { text, .. }| keep_system_text(text));
+                blocks
+                    .retain_mut(|TextBlock::Text { text, .. }| strip_leading_billing_header(text));
                 !blocks.is_empty()
             }
         }

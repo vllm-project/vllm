@@ -141,20 +141,24 @@ async fn model_specific_parsers_produce_anthropic_thinking_and_tool_use() {
     }
 }
 
+const KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL: &str = concat!(
+    "<|tool_calls_section_begin|>",
+    "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
+    r#"{"city":"Paris"}"#,
+    "<|tool_call_end|>",
+    "<|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>",
+    r#"{"city":"#,
+);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn max_tokens_during_final_tool_call_preserves_both_calls() {
-    let output = concat!(
-        "<|tool_calls_section_begin|>",
-        "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
-        r#"{"city":"Paris"}"#,
-        "<|tool_call_end|>",
-        "<|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>",
-        r#"{"city":"#,
-    );
     let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
         Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
-        vec![(token_ids(output), Some(EngineCoreFinishReason::Length))],
+        vec![(
+            token_ids(KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL),
+            Some(EngineCoreFinishReason::Length),
+        )],
     )
     .await;
     let mut body = messages_request();
@@ -170,6 +174,73 @@ async fn max_tokens_during_final_tool_call_preserves_both_calls() {
             {"type": "tool_use", "id": "functions.get_weather:1", "name": "get_weather", "input": {}}
         ])
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn custom_stop_during_final_tool_call_preserves_both_calls() {
+    const STOP_SEQUENCE: &str = "CUT_HERE";
+    let scripted_output = format!("{KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL}{STOP_SEQUENCE}");
+    for streaming in [true, false] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
+            vec![(
+                token_ids(&scripted_output),
+                Some(EngineCoreFinishReason::Length),
+            )],
+        )
+        .await;
+        let mut request_body = messages_request();
+        request_body["tools"] = json!([weather_tool()]);
+        request_body["stop_sequences"] = json!([STOP_SEQUENCE]);
+        request_body["stream"] = json!(streaming);
+        let response = call_messages(&app, request_body).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        engine_task.await.unwrap();
+        let response_body = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "stream={streaming}: {response_body}"
+        );
+
+        if streaming {
+            let events = sse_json_payloads(response_body);
+            let tool_call_ids: Vec<_> = events
+                .iter()
+                .filter_map(|event| event["content_block"]["id"].as_str())
+                .collect();
+            assert_eq!(
+                tool_call_ids,
+                ["functions.get_weather:0", "functions.get_weather:1"]
+            );
+            let arguments_for_block = |block_index| {
+                events
+                    .iter()
+                    .filter(|event| event["index"] == block_index)
+                    .filter_map(|event| event["delta"]["partial_json"].as_str())
+                    .collect::<String>()
+            };
+            assert_eq!(arguments_for_block(0), r#"{"city":"Paris"}"#);
+            assert_eq!(arguments_for_block(1), r#"{"city":"#);
+            let terminal_delta = &events[events.len() - 2]["delta"];
+            assert_eq!(terminal_delta["stop_reason"], "stop_sequence");
+            assert_eq!(terminal_delta["stop_sequence"], STOP_SEQUENCE);
+            assert_eq!(events.last().unwrap()["type"], "message_stop");
+        } else {
+            let message: serde_json::Value = serde_json::from_str(response_body).unwrap();
+            assert_eq!(message["stop_reason"], "stop_sequence");
+            assert_eq!(message["stop_sequence"], STOP_SEQUENCE);
+            assert_eq!(
+                message["content"],
+                json!([
+                    {"type": "tool_use", "id": "functions.get_weather:0", "name": "get_weather", "input": {"city": "Paris"}},
+                    {"type": "tool_use", "id": "functions.get_weather:1", "name": "get_weather", "input": {}}
+                ])
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -792,6 +863,92 @@ async fn anthropic_inline_system_preserves_user_text_and_falls_back_when_require
         assert_eq!(count["input_tokens"], expected_count);
         let (status, response) = post_json(&mut app, "/v1/messages", body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{response}");
+        engine_task.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn billing_header_filter_preserves_system_text_for_generation_and_counting() {
+    let billing_header = "x-anthropic-billing-header: cc_version=1; cch=123";
+    let instructions = "Keep these instructions.\nKeep this line too.";
+    let system_with_header = format!("{billing_header}\n{instructions}");
+    let system_with_crlf_header = format!("{billing_header}\r\n{instructions}");
+    let header_like_prose = "x-anthropic-billing-header is the field to document.";
+    let text_block = |text: &str| json!({"type": "text", "text": text});
+    let chat_backend =
+        anthropic_hf_backend("{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}")
+            .await;
+
+    for (case_name, top_level, system_content, expected_system_text) in [
+        (
+            "top-level string",
+            true,
+            json!(system_with_header),
+            instructions,
+        ),
+        (
+            "top-level blocks",
+            true,
+            json!([text_block(&system_with_header)]),
+            instructions,
+        ),
+        (
+            "inline string",
+            false,
+            json!(system_with_header),
+            instructions,
+        ),
+        (
+            "inline blocks with CRLF",
+            false,
+            json!([text_block(&system_with_crlf_header)]),
+            instructions,
+        ),
+        ("header only", true, json!(billing_header), ""),
+        (
+            "similar prefix",
+            false,
+            json!(header_like_prose),
+            header_like_prose,
+        ),
+    ] {
+        let mut request_body = messages_request();
+        if top_level {
+            request_body["system"] = system_content;
+        } else {
+            request_body["messages"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, json!({"role": "system", "content": system_content}));
+        }
+        let expected_prompt_token_ids = if expected_system_text.is_empty() {
+            token_ids("user:Hi;")
+        } else {
+            token_ids(&format!("system:{expected_system_text};user:Hi;"))
+        };
+        let expected_input_tokens = expected_prompt_token_ids.len();
+        let backend = chat_backend.clone();
+        let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+            move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+            move |request| {
+                assert_eq!(
+                    decode_prompt_token_ids(request).unwrap(),
+                    expected_prompt_token_ids,
+                    "{case_name}"
+                )
+            },
+        )
+        .await;
+        let (status, count_response) =
+            post_json(&mut app, "/v1/messages/count_tokens", request_body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{case_name}: {count_response}");
+        assert_eq!(
+            count_response["input_tokens"], expected_input_tokens,
+            "{case_name}"
+        );
+        let (status, message_response) = post_json(&mut app, "/v1/messages", request_body).await;
+        assert_eq!(status, StatusCode::OK, "{case_name}: {message_response}");
         engine_task.await.unwrap();
     }
 }
