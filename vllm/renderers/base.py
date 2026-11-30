@@ -1371,26 +1371,6 @@ class BaseRenderer(ABC, Generic[_T]):
         mm_config = getattr(model_config, "multimodal_config", None)
         return getattr(mm_config, "media_io_kwargs", None)
 
-    def _apply_prompt_media_io_defaults(
-        self,
-        prompts: Sequence[DictPrompt],
-    ) -> None:
-        default_media_io_kwargs = self._get_default_media_io_kwargs()
-        if not default_media_io_kwargs:
-            return
-
-        for target in self._iter_media_io_targets(prompts):
-            if "multi_modal_data" in target or "multi_modal_uuids" in target:
-                target["media_io_kwargs"] = merge_media_io_kwargs(
-                    default_media_io_kwargs,
-                    target.get("media_io_kwargs"),
-                )
-
-    def _get_default_media_io_kwargs(self) -> dict[str, dict[str, Any]] | None:
-        model_config = getattr(self, "model_config", None)
-        mm_config = getattr(model_config, "multimodal_config", None)
-        return getattr(mm_config, "media_io_kwargs", None)
-
     def _apply_chat_media_io_kwargs(
         self,
         prompts: Sequence[DictPrompt],
