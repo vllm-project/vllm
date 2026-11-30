@@ -280,9 +280,7 @@ def test_conditional_compile_enable_if(use_inductor_graph_partition, monkeypatch
 
 
 def test_instance_built_before_decoration_keeps_plain_call():
-    # The Transformers modeling backend decorates the Transformers decoder class
-    # itself, so a model of that class built earlier in the same process (e.g. a
-    # colocated trainer's policy) must keep working as a plain nn.Module.
+    # e.g. a colocated trainer's model of a class the Transformers backend decorates
     class Decoder(nn.Module):
         def __init__(self) -> None:
             super().__init__()

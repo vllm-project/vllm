@@ -357,17 +357,13 @@ def _support_torch_compile(
         # support decorating multiple times
         return cls
 
-    # `cls` is patched in place, so an instance built before this point (e.g. a
-    # Transformers model a trainer shares the process with) must keep calling
-    # the undecorated `__call__`.
-    old_call = cls.__call__
-
     # take care of method resolution order
     # make sure super().__init__ is called on the base class
     #  other than TorchCompileWithNoGuardsWrapper
     cls.__bases__ = cls.__bases__ + (TorchCompileWithNoGuardsWrapper,)
 
     old_init = cls.__init__
+    old_call = cls.__call__
 
     setattr(cls, IGNORE_COMPILE_KEY, False)
 
