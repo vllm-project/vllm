@@ -16,6 +16,8 @@ import torch
 from PIL import Image
 
 from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.openai.decisions.adapters import make_read_question
+from vllm.entrypoints.openai.decisions.protocol import ScoreLevel, ScoreQuestion
 from vllm.entrypoints.openai.decisions.question_types import (
     StructuredDecisionError,
     build_question,
@@ -149,6 +151,15 @@ def test_structured_criteria_render_as_compact_json(tokenizer):
     assert '\n\nQuestion:\n{"ask":"Which?"}\n\n' in suffix
     score = question("score", None, [{"level": 0}, "high"])
     assert strategy._candidates(score) == ['{"level":0}', "high"]
+
+
+def test_decisions_score_levels_keep_their_labels(tokenizer):
+    strategy = make_strategy(tokenizer)
+    levels = [ScoreLevel(label="low"), ScoreLevel(label="high", description="furious")]
+    q = make_read_question(
+        0, ScoreQuestion(type="score", instructions="How angry?", levels=levels)
+    )
+    assert strategy._candidates(q) == ["low", "high - furious"]
 
 
 def test_placeholder_text_is_rejected(tokenizer):

@@ -1787,6 +1787,9 @@ class KananaVDecideStrategy(ReadStrategy):
         """Each option's description as the request gave it, so objects and
         lists render as compact JSON rather than Python reprs."""
         criteria = q.raw[1] if q.raw is not None else None
+        if q.raw is None and q.type.name == "score":
+            # /v1/decisions score levels: the label and its description.
+            return [o.text for o in q.options]
         if q.type.name == "noul":
             criteria = criteria or {}
             return [criteria.get("true"), criteria.get("false")]
