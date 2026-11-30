@@ -346,10 +346,15 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA path")
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_e4m3"])
 def test_rocm_shardq_matches_head_sharded_prefill(
-    vllm_runner, shardq_checkpoint, monkeypatch
+    vllm_runner, shardq_checkpoint, monkeypatch, kv_cache_dtype
 ):
-    """ROCM_AITER_MLA_SPARSE token-sharded prefill matches head-sharded TP."""
+    """ROCM_AITER_MLA_SPARSE token-sharded prefill matches head-sharded TP.
+
+    The long prompt chunks, so its second chunk runs ShardQ alongside the
+    short prompts' decode rows.
+    """
     from vllm.platforms.rocm import on_gfx950
 
     if not on_gfx950() or torch.accelerator.device_count() < 2:
@@ -358,7 +363,7 @@ def test_rocm_shardq_matches_head_sharded_prefill(
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
     prompts = [
-        {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (1537, 17, 3)
+        {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (3, 17, 1537)
     ]
     sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=16)
     outputs = []
@@ -372,9 +377,11 @@ def test_rocm_shardq_matches_head_sharded_prefill(
             dtype="bfloat16",
             enforce_eager=True,
             max_model_len=2048,
-            max_num_batched_tokens=2048,
+            max_num_batched_tokens=1024,
+            enable_chunked_prefill=True,
             max_num_seqs=4,
             block_size=64,
+            kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "ROCM_AITER_MLA_SPARSE",
                 "sparse_mla_shard_q": use_shardq,
