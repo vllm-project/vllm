@@ -1267,6 +1267,25 @@ class Lfm3VlForConditionalGenerationConfig(VerifyAndUpdateConfig):
             video_kwargs.setdefault("video_backend", "qwen3_vl")
 
 
+class Lfm3VlForD1DecisionConfig(Lfm3VlForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        Lfm3VlForConditionalGenerationConfig.verify_and_update_model_config(
+            model_config
+        )
+        attention = getattr(model_config.hf_config, "d1_attention", None)
+        if attention not in ("prompt", "set"):
+            raise ValueError(
+                f"unsupported d1_attention {attention!r}; vLLM serves 'prompt' "
+                "and 'set'"
+            )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        vllm_config.cache_config.enable_prefix_caching = False
+        _verify_prefix_lm_serving(vllm_config)
+
+
 class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -2029,6 +2048,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
     "KimiK31ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
     "Lfm3VlForConditionalGeneration": Lfm3VlForConditionalGenerationConfig,
+    "Lfm3VlForD1Decision": Lfm3VlForD1DecisionConfig,
     "LlamaBidirectionalForSequenceClassification": LlamaBidirectionalConfig,
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
     "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,
