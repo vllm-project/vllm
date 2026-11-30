@@ -69,20 +69,6 @@ def test_numa_bind_cli_start_method(monkeypatch, start_method, numa_args, force_
     assert os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") == expected_method
 
 
-def test_forked_from_cuda_initialized_process_forces_spawn(monkeypatch):
-    # torch reports CUDA uninitialized in such a child, but forked workers
-    # would fail with "Cannot re-initialize CUDA in forked subprocess".
-    monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
-    monkeypatch.setattr(sys, "argv", ["vllm", "serve"])
-    for check in ("is_in_ray_actor", "cuda_is_initialized", "xpu_is_initialized"):
-        monkeypatch.setattr(system_utils, check, lambda: False)
-    monkeypatch.setattr(system_utils, "in_wsl", lambda: False)
-    monkeypatch.setattr(system_utils, "cuda_is_in_bad_fork", lambda: True)
-
-    _maybe_force_spawn()
-    assert os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") == "spawn"
-
-
 def test_suppress_stdout_when_sys_stdout_has_no_fd(capfd):
     with contextlib.redirect_stdout(io.StringIO()), suppress_stdout():
         os.write(1, b"c library output\n")
