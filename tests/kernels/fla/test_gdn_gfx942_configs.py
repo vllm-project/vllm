@@ -65,7 +65,11 @@ PICKERS = {
 
 # Ragged and not a multiple of the 64-token chunk, so masked tails run.
 SEQ_LENS = [137, 64, 391, 432]
-SHAPES = {"16x48": (16, 48), "2x8": (2, 8)}
+SHAPES = {
+    "16x48": (16, 48, 128, 128),
+    "2x8": (2, 8, 128, 128),
+    "30x30_k96_v192": (30, 30, 96, 192),
+}
 HEAD_DIM = 128
 
 
@@ -103,25 +107,25 @@ def _pinned(name, configs):
         tuner.cache.update(saved_cache)
 
 
-def _inputs(hg, h, dtype, device="cuda"):
+def _inputs(hg, h, dk, dv, dtype, device="cuda"):
     set_random_seed(0)
     total = sum(SEQ_LENS)
     cu = torch.zeros(len(SEQ_LENS) + 1, dtype=torch.int32)
     cu[1:] = torch.tensor(SEQ_LENS, dtype=torch.int32).cumsum(0)
     return dict(
-        q=torch.randn(1, total, hg, HEAD_DIM, dtype=dtype, device=device),
+        q=torch.randn(1, total, hg, dk, dtype=dtype, device=device),
         k=torch.nn.functional.normalize(
-            torch.randn(1, total, hg, HEAD_DIM, dtype=dtype, device=device),
+            torch.randn(1, total, hg, dk, dtype=dtype, device=device),
             p=2,
             dim=-1,
         ),
-        v=torch.randn(1, total, h, HEAD_DIM, dtype=dtype, device=device),
+        v=torch.randn(1, total, h, dv, dtype=dtype, device=device),
         g=torch.nn.functional.logsigmoid(
             torch.rand(1, total, h, dtype=torch.float32, device=device)
         ),
         beta=torch.rand(1, total, h, dtype=dtype, device=device).sigmoid(),
         initial_state=torch.randn(
-            len(SEQ_LENS), h, HEAD_DIM, HEAD_DIM, dtype=torch.float32, device=device
+            len(SEQ_LENS), h, dv, dk, dtype=torch.float32, device=device
         )
         * 0.05,
         output_final_state=True,
@@ -170,8 +174,8 @@ DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
 @torch.inference_mode()
 def test_gfx942_config_matches_stock(kernel_name, shape, dtype):
     """Each gfx942 config, and every launch-time choice, reproduces stock output."""
-    hg, h = SHAPES[shape]
-    inputs = _inputs(hg, h, DTYPES[dtype])
+    hg, h, dk, dv = SHAPES[shape]
+    inputs = _inputs(hg, h, dk, dv, DTYPES[dtype])
     ref_out, ref_state = _run(inputs, _stock_pins(KERNELS))
     for i, pins in enumerate(_gfx_pin_sets(list(KERNELS), kernel_name)):
         out, state = _run(inputs, pins)
