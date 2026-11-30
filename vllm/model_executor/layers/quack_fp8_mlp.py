@@ -17,9 +17,13 @@ Contract:
   128x128 weight scales to powers of two at load time, so replicating each
   block scale into MXFP8 1x32 scales gives the same dequantized weight bit
   for bit. The FP8 weight bytes are shared with the DeepGEMM path; only an
-  MXFP8 scale tensor (1/32 of the weight bytes) is added per weight. QuACK
-  releases without `quack.blockscaled.interleave_gated_scale` also need an
-  interleaved copy of the gate_up weight.
+  MXFP8 scale tensor (1/32 of the weight bytes) is added per weight.
+  Exception: QuACK releases without
+  `quack.blockscaled.interleave_gated_scale` (quack-kernels 0.6.5) read a
+  gated weight only with gate and up rows interleaved, so one interleaved
+  copy of every gate_up weight is kept as well (the size of the FP8 gate_up
+  weights again: 3.4 GiB for Qwen3-8B-FP8, 15.6 GiB for Qwen3-32B-FP8).
+  That memory comes out of the KV cache budget.
   The derived tensors belong to layers named `gate_up_proj` / `down_proj`
   with weights on the GPU: built by the post-load hook
   (`refresh_fp8_mlp_weights`), refreshed in place on a reload into the same
@@ -210,7 +214,8 @@ def _build_operand(w: torch.Tensor, ws: torch.Tensor, gated: bool):
 
     n, k = w.shape
     sf = _mx_scale(w, ws, gated)
-    # Older QuACK reads a gated weight only with gate and up rows interleaved.
+    # Older QuACK reads a gated weight only with gate and up rows interleaved:
+    # a full copy of the gate_up weight, kept for the life of the layer.
     copy_values = gated and not _quack_has_concat_quant_postact()
     if copy_values:
         half = n // 2
@@ -322,16 +327,29 @@ def refresh_fp8_mlp_weights(model: torch.nn.Module) -> None:
     storage."""
     if not _fusion_enabled():
         return
-    before = len(_WEIGHTS)
+    before = set(_WEIGHTS)
     for layer in model.modules():
         kernel = _deepgemm_ue8m0_kernel(layer)
         if kernel is not None:
             w, ws = kernel.get_deep_gemm_warmup_weights(layer)
             prepare_fp8_mlp_weight(layer, w, ws)
-    if len(_WEIGHTS) > before:
+    new = [v for k, v in _WEIGHTS.items() if k not in before]
+    if new:
+        # MXFP8 scales; on QuACK releases without `interleave_gated_scale`
+        # also an interleaved copy of every gate_up weight.
+        nbytes = sum(
+            op.scale.nbytes
+            + (op.qdata.nbytes if op.qdata.data_ptr() != w.data_ptr() else 0)
+            for w, _, op, _ in new
+        )
         logger.info(
-            "QuACK FP8 MLP: built MXFP8 scales for %d block-FP8 linear layers.",
-            len(_WEIGHTS) - before,
+            "QuACK FP8 MLP: built MXFP8 weight operands for %d block-FP8 linear "
+            "layers (%.2f GiB%s).",
+            len(new),
+            nbytes / (1 << 30),
+            ""
+            if _quack_has_concat_quant_postact()
+            else ", incl. gate_up weight copies",
         )
 
 
