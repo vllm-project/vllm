@@ -9,7 +9,7 @@ use vllm_chat::{
     ResolvedToolContext, SamplingParams,
 };
 use vllm_engine_core_client::protocol::structured_outputs::{
-    StructuredOutputsParams, check_json_schema,
+    StructuredOutputsParams, check_json_schema_nesting,
 };
 
 use super::types::{
@@ -63,7 +63,7 @@ pub(super) fn prepare_chat_request(
     let response_format = match format {
         Some(OutputFormat::JsonSchema { schema }) => {
             let schema = Value::Object(schema);
-            check_json_schema(&schema).map_err(|error| {
+            check_json_schema_nesting(&schema).map_err(|error| {
                 ApiError::invalid_request(error.to_report_string(), Some("output_config.format"))
             })?;
             let mut format = json!({"type": "json_schema", "json_schema": {"name": "json_schema"}});
@@ -241,11 +241,8 @@ fn append_user_blocks(messages: &mut Vec<ChatMessage>, blocks: Vec<UserInputBloc
 }
 
 fn parts_to_content(mut parts: Vec<ChatContentPart>) -> ChatContent {
-    if matches!(parts.as_slice(), [ChatContentPart::Text { .. }]) {
-        let ChatContentPart::Text { text } = parts.pop().unwrap() else {
-            unreachable!()
-        };
-        ChatContent::Text(text)
+    if let [ChatContentPart::Text { text }] = parts.as_mut_slice() {
+        ChatContent::Text(std::mem::take(text))
     } else {
         ChatContent::Parts(parts)
     }

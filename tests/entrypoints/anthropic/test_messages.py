@@ -66,28 +66,16 @@ async def test_system_message(client: anthropic.AsyncAnthropic):
 
 @pytest.mark.asyncio
 async def test_anthropic_streaming(client: anthropic.AsyncAnthropic):
-    resp = await client.messages.create(
+    async with client.messages.stream(
         model="claude-3-7-sonnet-latest",
         max_tokens=1024,
         messages=[{"role": "user", "content": "how are you!"}],
-        stream=True,
-    )
+    ) as stream:
+        first_event = await anext(stream)
+        assert first_event.type == "message_start"
+        usage = first_event.message.usage
+        await stream.until_done()
 
-    first_chunk = None
-    chunk_count = 0
-    async for chunk in resp:
-        chunk_count += 1
-        if first_chunk is None and chunk.type == "message_start":
-            first_chunk = chunk
-        print(chunk.model_dump_json())
-
-    assert chunk_count > 0
-    assert first_chunk is not None, "message_start chunk was never observed"
-    assert first_chunk.message is not None, "first chunk should include message"
-    assert first_chunk.message.usage is not None, (
-        "first chunk should include usage stats"
-    )
-    usage = first_chunk.message.usage
     assert usage.output_tokens == 0
     assert (
         usage.input_tokens
@@ -96,10 +84,21 @@ async def test_anthropic_streaming(client: anthropic.AsyncAnthropic):
     ) > 5
 
 
+async def create_message(
+    client: anthropic.AsyncAnthropic, streaming: bool, **request
+) -> anthropic.types.Message:
+    if streaming:
+        async with client.messages.stream(**request) as stream:
+            return await stream.get_final_message()
+    return await client.messages.create(**request)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_anthropic_tool_call(client: anthropic.AsyncAnthropic, streaming: bool):
-    request = dict(
+    response = await create_message(
+        client,
+        streaming,
         model="claude-3-7-sonnet-latest",
         max_tokens=1024,
         temperature=0.0,
@@ -124,11 +123,6 @@ async def test_anthropic_tool_call(client: anthropic.AsyncAnthropic, streaming: 
             }
         ],
     )
-    if streaming:
-        async with client.messages.stream(**request) as stream:
-            response = await stream.get_final_message()
-    else:
-        response = await client.messages.create(**request)
     assert response.stop_reason == "tool_use"
     (tool_call,) = [block for block in response.content if block.type == "tool_use"]
     assert tool_call.name == "get_current_weather"
@@ -142,11 +136,13 @@ async def test_anthropic_tool_call(client: anthropic.AsyncAnthropic, streaming: 
 async def test_anthropic_structured_output(
     client: anthropic.AsyncAnthropic, streaming: bool
 ):
-    request = dict(
+    response = await create_message(
+        client,
+        streaming,
         model="claude-3-7-sonnet-latest",
         max_tokens=1024,
         messages=[{"role": "user", "content": "Say hello in plain text."}],
-        extra_body={"temperature": 0.0},
+        temperature=0.0,
         output_config={
             "format": {
                 "type": "json_schema",
@@ -159,11 +155,6 @@ async def test_anthropic_structured_output(
             }
         },
     )
-    if streaming:
-        async with client.messages.stream(**request) as stream:
-            response = await stream.get_final_message()
-    else:
-        response = await client.messages.create(**request)
     text = "".join(block.text for block in response.content if block.type == "text")
     assert json.loads(text) == {"answer": 42}
 

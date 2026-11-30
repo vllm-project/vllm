@@ -18,7 +18,7 @@ const MAX_JSON_NESTING: usize = 64;
 const STRUCTURAL_TAG_WRAPPER_NESTING: usize = 16;
 
 /// Reject a JSON schema that exceeds the supported nesting depth.
-pub fn check_json_schema(schema: &Value) -> Result<()> {
+pub fn check_json_schema_nesting(schema: &Value) -> Result<()> {
     ensure_within(exceeds(schema, MAX_JSON_NESTING))
 }
 

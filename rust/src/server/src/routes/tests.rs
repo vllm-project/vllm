@@ -2241,7 +2241,12 @@ async fn chat_and_messages_with_media_use_default_mm_lora() {
     let mut app = build_router_with_gates(state, RouteGates::default());
 
     for (uri, messages, expected_lora) in cases {
-        let body = json!({"model": model, "max_tokens": 8, "messages": messages});
+        let budget_field = if uri == "/v1/messages" {
+            "max_tokens"
+        } else {
+            "max_completion_tokens"
+        };
+        let body = json!({"model": model, budget_field: 8, "messages": messages});
         let (status, response) = post_json(&mut app, uri, body).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {response}");
         assert_eq!(response["model"], expected_lora.unwrap_or(model));

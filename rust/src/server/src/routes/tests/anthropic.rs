@@ -33,6 +33,210 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
         .unwrap()
 }
 
+async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({
+            "chat_template": chat_template
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    Arc::new(
+        vllm_chat::HfChatBackend::from_resolved_model_files(
+            files,
+            "test-model".into(),
+            vllm_chat::LoadModelBackendsOptions {
+                language_model_only: true,
+                ..Default::default()
+            },
+            Arc::new(fake_chat_tokenizer()),
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn invalid_requests_use_the_messages_error_envelope() {
+    let (mut app, _engine_task) = test_app().await;
+    for (uri, body, status, kind, detail) in [
+        (
+            "/v1/messages",
+            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "messages": [{"role": "user", "content": "Hi"}]}).to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "max_tokens",
+        ),
+        (
+            "/v1/messages",
+            "{".to_owned(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "JSON",
+        ),
+        (
+            "/v1/messages/count_tokens",
+            "{".to_owned(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "JSON",
+        ),
+        (
+            "/v1/messages/count_tokens",
+            json!({"model": "missing", "messages": [{"role":"user","content":"Hi"}]}).to_string(),
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "missing",
+        ),
+        (
+            "/v1/messages/count_tokens",
+            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "messages": [
+                {"role": "user", "content": [{"type": "document", "source": {}}]}
+            ]})
+            .to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "document",
+        ),
+    ] {
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["error"]["type"], kind);
+        assert!(value["error"]["message"].as_str().unwrap().contains(detail), "{value}");
+        assert!(value["error"].get("code").is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn count_tokens_validates_input_and_ignores_generation_options() {
+    let (mut app, _engine_task) = test_app().await;
+    for overrides in [
+        json!({"thinking": {"type": "enabled"}}),
+        json!({"thinking": {"type": "enabled", "budget_tokens": 1023}}),
+        json!({"output_config": {"effort": "none"}}),
+        json!({"context_management": {"edits": [{"type": "clear_thinking_20251015"}]}}),
+        json!({"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}}),
+        json!({"messages": [{"role": "user", "content": [{"type": "thinking", "thinking": "reason"}]}]}),
+    ] {
+        let mut body = messages_request();
+        body["max_tokens"] = json!(2048);
+        body.as_object_mut().unwrap().extend(overrides.as_object().unwrap().clone());
+        for endpoint in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let (status, response) = post_json(&mut app, endpoint, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {response}");
+            assert_eq!(response["error"]["type"], "invalid_request_error");
+        }
+    }
+    for (field, value) in [
+        (
+            "thinking",
+            json!({"type": "enabled", "budget_tokens": 1024}),
+        ),
+        ("max_tokens", json!(DEFAULT_MOCK_MAX_MODEL_LEN + 1)),
+        ("temperature", json!(1.5)),
+        ("top_p", json!(1.1)),
+        ("min_tokens", json!(1025)),
+        (
+            "output_format",
+            json!({"type": "json_schema", "schema": {}}),
+        ),
+    ] {
+        let mut body = messages_request();
+        body["max_tokens"] = json!(1024);
+        body[field] = value;
+        let (status, response) = post_json(&mut app, "/v1/messages", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {response}");
+        assert_eq!(response["error"]["type"], "invalid_request_error");
+        let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+        assert_eq!(status, StatusCode::OK, "{field}: {response}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_forwards_json_schema_to_engine() {
+    let schema =
+        json!({"type": "object", "properties": {"answer": {"const": 42}}, "required": ["answer"]});
+    let expected_schema = schema.clone();
+    let renderer = Arc::new(vllm_chat::KimiK3ChatRenderer::new(
+        Arc::new(fake_chat_tokenizer()),
+        Default::default(),
+        vllm_chat::KimiK3Variant::K3,
+    ));
+    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend::with_chat_renderer(renderer)),
+        move |request| {
+            let sampling_params = request.sampling_params.as_ref().unwrap();
+            let structured_outputs = sampling_params.structured_outputs.as_ref().unwrap();
+            assert_eq!(
+                structured_outputs.params,
+                vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams::json(expected_schema),
+            );
+            let tokens = decode_prompt_token_ids(request).unwrap();
+            let prompt = fake_chat_tokenizer().decode(&tokens, false).unwrap();
+            assert!(prompt.contains(r#""answer":{"const":42}"#), "{prompt}");
+        },
+    ).await;
+    let mut request = messages_request();
+    let (status, count_without_schema) =
+        post_json(&mut app, "/v1/messages/count_tokens", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count_without_schema}");
+    request["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert!(
+        count["input_tokens"].as_u64().unwrap()
+            > count_without_schema["input_tokens"].as_u64().unwrap()
+    );
+    let (status, response) = post_json(&mut app, "/v1/messages", request).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["usage"]["input_tokens"], count["input_tokens"]);
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_and_count_tokens_share_schema_validation() {
+    let (mut app, _engine_task) = test_app().await;
+    let mut request = messages_request();
+    let schema = (0..65).fold(
+        json!({"type": "string"}),
+        |items, _| json!({"type": "array", "items": items}),
+    );
+    request["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
+    let (generate_status, generate_error) =
+        post_json(&mut app, "/v1/messages", request.clone()).await;
+    let (count_status, count_error) =
+        post_json(&mut app, "/v1/messages/count_tokens", request).await;
+    assert_eq!(generate_status, StatusCode::BAD_REQUEST, "{generate_error}");
+    assert_eq!(count_status, StatusCode::BAD_REQUEST, "{count_error}");
+    assert_eq!(count_error, generate_error);
+    assert_eq!(count_error["error"]["type"], "invalid_request_error");
+    assert!(count_error["error"]["message"].as_str().unwrap().contains("nested too deeply"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn messages_forwards_watermarking_and_custom_args_to_engine() {
@@ -89,14 +293,286 @@ async fn messages_rejects_invalid_and_reserved_custom_args_before_engine_submiss
     engine_task.await.unwrap();
 }
 
-const KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL: &str = concat!(
-    "<|tool_calls_section_begin|>",
-    "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
-    r#"{"city":"Paris"}"#,
-    "<|tool_call_end|>",
-    "<|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>",
-    r#"{"city":"#,
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn assistant_prefix_is_counted_without_echoing_it_in_the_response() {
+    let (mut app, engine_task) = test_app_with_stream_output_specs(vec![(
+        bytes_to_token_ids(b"continuation"),
+        Some(EngineCoreFinishReason::Length),
+    )])
+    .await;
+    let input = json!({"model": "Qwen/Qwen1.5-0.5B-Chat",
+    "system": "Be precise.", "messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "Com"}, {"type": "text", "text": "plete"}
+        ]},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "pre"}, {"type": "text", "text": "fix"}
+        ]}
+    ]});
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", input.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    // The fixture renderer appends `assistant:` only for a new turn.
+    assert_eq!(
+        count["input_tokens"],
+        b"system: Be precise.\nuser: Complete\nassistant: prefix\n".len()
+    );
+    let mut generation = input;
+    generation["max_tokens"] = json!(20);
+    let (status, response) = post_json(&mut app, "/v1/messages", generation).await;
+    engine_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["usage"]["input_tokens"], count["input_tokens"]);
+    assert_eq!(
+        response["content"],
+        json!([{"type": "text", "text": "continuation"}])
+    );
+}
+
+const REASONING_TEMPLATE: &str = concat!(
+    "{{ prompt_prefix | default('') }}",
+    "{{ reasoning_effort | default('unset') }}|",
+    "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
+    "{% for message in messages %}{{ message.role }}:{{ message.reasoning or '' }}:{{ message.content }};",
+    "{% for call in message.tool_calls %}{{ call.function.name }}({{ call.id }});{% endfor %}",
+    "{% if message.tool_call_id %}{{ message.tool_call_id }};{% endif %}{% endfor %}",
 );
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn count_and_generation_render_the_same_reasoning_and_tool_history() {
+    let expected = token_ids(
+        "history:unset|unset|user::Hi;assistant:reason:answer;get_weather(call_1);tool::;call_1;user::Next;",
+    );
+    let expected_count = expected.len();
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    )
+    .await;
+    let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 64,
+        "chat_template_kwargs": {"prompt_prefix": "history:"},
+        "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+        "tools": [weather_tool()], "tool_choice": {"type": "none"},
+        "messages": [{"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "reason", "signature": "opaque-signature"},
+                {"type": "text", "text": "answer"},
+                {"type": "redacted_thinking", "data": "opaque-data"},
+                {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1"}]},
+            {"role": "user", "content": "Next"}]});
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], expected_count);
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn thinking_controls_reach_renderer_and_engine() {
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    for (thinking, effort, expected_controls, expected_budget) in [
+        (
+            json!({"type": "enabled", "budget_tokens": 1024}),
+            json!("high"),
+            "high|true",
+            Some(1024),
+        ),
+        (
+            json!({"type": "adaptive"}),
+            json!(null),
+            "unset|unset",
+            None,
+        ),
+        (
+            json!({"type": "disabled"}),
+            json!("high"),
+            "none|false",
+            None,
+        ),
+        (
+            json!({"type": "between_tools"}),
+            json!("max"),
+            "none|false",
+            None,
+        ),
+    ] {
+        let expected_tokens = token_ids(&format!("{expected_controls}|user::Hi;"));
+        let expected_count = expected_tokens.len();
+        let backend = backend.clone();
+        let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+            move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+            move |request| {
+                assert_eq!(decode_prompt_token_ids(request).unwrap(), expected_tokens);
+                assert_eq!(
+                    request.sampling_params.as_ref().unwrap().thinking_token_budget,
+                    expected_budget
+                );
+            },
+        )
+        .await;
+        let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 2048,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": thinking, "output_config": {"effort": effort}});
+        let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{count}");
+        assert_eq!(count["input_tokens"], expected_count);
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        engine_task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_strip_billing_headers_only_from_system_instructions() {
+    let header = "x-anthropic-billing-header: cch=123";
+    let body = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "max_tokens": 16,
+        "system": [{"type": "text", "text": format!("{header}\nBase\nKeep this line too.")}],
+        "messages": [
+            {"role": "user", "content": header},
+            {"role": "assistant", "content": "Answer"},
+            {"role": "system", "content": header},
+            {"role": "system", "content": format!("{header}\r\nReminder")},
+            {"role": "user", "content": "Next"}
+        ]
+    });
+    let expected = token_ids(&format!(
+        "system:Base\nKeep this line too.;user:{header};assistant:Answer;user:Reminder\n\nNext;"
+    ));
+    let expected_count = expected.len();
+    let backend = hf_chat_backend(concat!(
+        "{% for m in messages %}{% if m.role == 'system' and not loop.first %}",
+        "{{ raise_exception('System must be first') }}{% endif %}",
+        "{{ m.role }}:{{ m.content }};{% endfor %}",
+    ))
+    .await;
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    )
+    .await;
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], expected_count);
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_report_text_and_stop_reason() {
+    for (output, finish, min_tokens, text, expected, stop_sequence) in [
+        (
+            "Hello",
+            EngineCoreFinishReason::Length,
+            0,
+            "Hello",
+            "max_tokens",
+            None,
+        ),
+        ("", EngineCoreFinishReason::Stop, 0, "", "end_turn", None),
+        (
+            "HelloSTOP",
+            EngineCoreFinishReason::Length,
+            0,
+            "Hello",
+            "stop_sequence",
+            Some("STOP"),
+        ),
+        (
+            "STOPHiSTOP",
+            EngineCoreFinishReason::Length,
+            4,
+            "STOPHi",
+            "stop_sequence",
+            Some("STOP"),
+        ),
+    ] {
+        let (mut app, engine_task) = test_app_with_stream_output_specs(vec![(
+            bytes_to_token_ids(output.as_bytes()),
+            Some(finish),
+        )])
+        .await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 10, "min_tokens": min_tokens, "stop_sequences": ["STOP"],
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+        )
+        .await;
+        engine_task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["type"], "message");
+        assert_eq!(body["role"], "assistant");
+        assert_eq!(body["content"], json!([{"type": "text", "text": text}]));
+        assert_eq!(body["stop_reason"], expected);
+        assert_eq!(body.get("stop_sequence"), Some(&json!(stop_sequence)));
+        assert_eq!(body["usage"]["output_tokens"], output.len());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_preserve_reasoning_blocks_and_usage() {
+    // The decoder removes the terminal stop token ('!') from visible content.
+    for (output, finish, expected_stop, expected_text) in [
+        (
+            "<think>reason</think>answer!",
+            EngineCoreFinishReason::Stop,
+            "end_turn",
+            Some("answer"),
+        ),
+        (
+            "<think>unfinished",
+            EngineCoreFinishReason::Length,
+            "max_tokens",
+            None,
+        ),
+    ] {
+        let output_ids = token_ids(output);
+        let output_tokens = output_ids.len();
+        let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            vec![(output_ids, Some(finish))],
+        )
+        .await;
+        let (status, mut body) = post_json(
+            &mut app,
+            "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 64,
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+        )
+        .await;
+        engine_task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let signature = body["content"][0]["signature"].as_str().unwrap();
+        assert!(!signature.is_empty());
+        body["content"][0]["signature"] = json!("<signature>");
+        let mut expected = vec![json!({"type": "thinking",
+            "thinking": if expected_text.is_some() { "reason" } else { "unfinished" },
+            "signature": "<signature>"})];
+        if let Some(text) = expected_text {
+            expected.push(json!({"type": "text", "text": text}));
+        }
+        assert_eq!(body["content"], json!(expected));
+        assert_eq!(body["stop_reason"], expected_stop);
+        assert_eq!(body["stop_sequence"], json!(null));
+        assert_eq!(body["usage"]["output_tokens"], output_tokens);
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -152,6 +628,15 @@ async fn messages_logs_completion_only_after_tool_arguments_are_decoded() {
         }
     }
 }
+
+const KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL: &str = concat!(
+    "<|tool_calls_section_begin|>",
+    "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
+    r#"{"city":"Paris"}"#,
+    "<|tool_call_end|>",
+    "<|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>",
+    r#"{"city":"#,
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -293,7 +778,7 @@ async fn streams_thinking_and_tools_in_order_with_named_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn streamed_messages_reports_cache_usage_before_generation_finishes() {
+async fn stream_reports_cache_usage_before_generation_finishes() {
     let (allow_finish, wait_for_start) = tokio::sync::oneshot::channel();
     let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
         default_ready_response(),
@@ -380,85 +865,6 @@ async fn streamed_messages_reports_cache_usage_before_generation_finishes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn messages_forwards_json_schema_to_engine() {
-    let schema =
-        json!({"type": "object", "properties": {"answer": {"const": 42}}, "required": ["answer"]});
-    let expected_schema = schema.clone();
-    let renderer = Arc::new(vllm_chat::KimiK3ChatRenderer::new(
-        Arc::new(fake_chat_tokenizer()),
-        Default::default(),
-        vllm_chat::KimiK3Variant::K3,
-    ));
-    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
-        Arc::new(FakeChatBackend::with_chat_renderer(renderer)),
-        move |request| {
-            let sampling_params = request.sampling_params.as_ref().unwrap();
-            let structured_outputs = sampling_params.structured_outputs.as_ref().unwrap();
-            assert_eq!(
-                structured_outputs.params,
-                vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams::json(expected_schema),
-            );
-            let tokens = decode_prompt_token_ids(request).unwrap();
-            let prompt = fake_chat_tokenizer().decode(&tokens, false).unwrap();
-            assert!(prompt.contains(r#""answer":{"const":42}"#), "{prompt}");
-        },
-    ).await;
-    let mut request = messages_request();
-    let (status, count_without_schema) =
-        post_json(&mut app, "/v1/messages/count_tokens", request.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{count_without_schema}");
-    request["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
-    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", request.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{count}");
-    assert!(
-        count["input_tokens"].as_u64().unwrap()
-            > count_without_schema["input_tokens"].as_u64().unwrap()
-    );
-    let (status, response) = post_json(&mut app, "/v1/messages", request).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["usage"]["input_tokens"], count["input_tokens"]);
-    engine_task.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn messages_and_count_tokens_share_schema_validation() {
-    let (mut app, _engine_task) = test_app().await;
-    let mut request = messages_request();
-    let schema = (0..65).fold(
-        json!({"type": "string"}),
-        |items, _| json!({"type": "array", "items": items}),
-    );
-    request["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
-    let (generate_status, generate_error) =
-        post_json(&mut app, "/v1/messages", request.clone()).await;
-    let (count_status, count_error) =
-        post_json(&mut app, "/v1/messages/count_tokens", request).await;
-    assert_eq!(generate_status, StatusCode::BAD_REQUEST, "{generate_error}");
-    assert_eq!(count_status, StatusCode::BAD_REQUEST, "{count_error}");
-    assert_eq!(count_error, generate_error);
-    assert_eq!(count_error["error"]["type"], "invalid_request_error");
-    assert!(count_error["error"]["message"].as_str().unwrap().contains("nested too deeply"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn count_tokens_accepts_tool_call_history() {
-    let (mut app, _engine_task) = test_app().await;
-    let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "tools": [weather_tool()], "messages": [
-        {"role": "user", "content": "Weather in Paris?"},
-        {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}
-        ]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1"}]}
-    ]});
-    let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert!(response["input_tokens"].as_u64().unwrap() > 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn stream_error_uses_anthropic_envelope_and_ends_the_stream() {
     let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
         Arc::new(FakeChatBackend::new()),
@@ -517,410 +923,4 @@ async fn dropping_the_messages_stream_aborts_the_engine_request() {
         .await
         .unwrap()
         .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn anthropic_text_generation_reports_content_and_stop() {
-    for (output, finish, min_tokens, text, expected, stop_sequence) in [
-        (
-            "Hello",
-            EngineCoreFinishReason::Length,
-            0,
-            "Hello",
-            "max_tokens",
-            None,
-        ),
-        ("", EngineCoreFinishReason::Stop, 0, "", "end_turn", None),
-        (
-            "HelloSTOP",
-            EngineCoreFinishReason::Length,
-            0,
-            "Hello",
-            "stop_sequence",
-            Some("STOP"),
-        ),
-        (
-            "STOPHiSTOP",
-            EngineCoreFinishReason::Length,
-            4,
-            "STOPHi",
-            "stop_sequence",
-            Some("STOP"),
-        ),
-    ] {
-        let (mut app, engine_task) = test_app_with_stream_output_specs(vec![(
-            bytes_to_token_ids(output.as_bytes()),
-            Some(finish),
-        )])
-        .await;
-        let (status, body) = post_json(
-            &mut app,
-            "/v1/messages",
-            json!({
-                "model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 10, "min_tokens": min_tokens, "stop_sequences": ["STOP"],
-                "messages": [{"role": "user", "content": "Hi"}]
-            }),
-        )
-        .await;
-        engine_task.await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["type"], "message");
-        assert_eq!(body["role"], "assistant");
-        assert_eq!(body["content"], json!([{"type": "text", "text": text}]));
-        assert_eq!(body["stop_reason"], expected);
-        assert_eq!(body.get("stop_sequence"), Some(&json!(stop_sequence)));
-        assert_eq!(body["usage"]["output_tokens"], output.len());
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn anthropic_assistant_prefix_count_matches_generation_without_echo() {
-    let (mut app, engine_task) = test_app_with_stream_output_specs(vec![(
-        bytes_to_token_ids(b"continuation"),
-        Some(EngineCoreFinishReason::Length),
-    )])
-    .await;
-    let input = json!({"model": "Qwen/Qwen1.5-0.5B-Chat",
-    "system": "Be precise.", "messages": [
-        {"role": "user", "content": [
-            {"type": "text", "text": "Com"}, {"type": "text", "text": "plete"}
-        ]},
-        {"role": "assistant", "content": [
-            {"type": "text", "text": "pre"}, {"type": "text", "text": "fix"}
-        ]}
-    ]});
-    let (status, response) = post_json(&mut app, "/v1/messages", input.clone()).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
-    assert_eq!(response["error"]["type"], "invalid_request_error");
-    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", input.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{count}");
-    // The fixture renderer appends `assistant:` only for a new turn.
-    assert_eq!(
-        count["input_tokens"],
-        b"system: Be precise.\nuser: Complete\nassistant: prefix\n".len()
-    );
-    let mut generation = input;
-    generation["max_tokens"] = json!(20);
-    let (status, response) = post_json(&mut app, "/v1/messages", generation).await;
-    engine_task.await.unwrap();
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["usage"]["input_tokens"], count["input_tokens"]);
-    assert_eq!(
-        response["content"],
-        json!([{"type": "text", "text": "continuation"}])
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn anthropic_errors_cover_extraction_and_counting() {
-    let (mut app, _engine_task) = test_app().await;
-    for (uri, body, status, kind) in [
-        (
-            "/v1/messages",
-            "{".to_owned(),
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-        ),
-        (
-            "/v1/messages/count_tokens",
-            "{".to_owned(),
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-        ),
-        (
-            "/v1/messages/count_tokens",
-            json!({"model": "missing", "messages": [{"role":"user","content":"Hi"}]}).to_string(),
-            StatusCode::NOT_FOUND,
-            "not_found_error",
-        ),
-        (
-            "/v1/messages/count_tokens",
-            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "messages": [
-                {"role": "user", "content": [{"type": "document", "source": {}}]}
-            ]})
-            .to_string(),
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-        ),
-    ] {
-        let response = app
-            .call(
-                Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status);
-        let value: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        assert_eq!(value["type"], "error");
-        assert_eq!(value["error"]["type"], kind);
-        assert!(value["error"].get("code").is_none());
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn anthropic_reasoning_output_preserves_blocks_and_usage() {
-    // The decoder removes the terminal stop token ('!') from visible content.
-    for (output, finish, expected_stop, expected_text) in [
-        (
-            "<think>reason</think>answer!",
-            EngineCoreFinishReason::Stop,
-            "end_turn",
-            Some("answer"),
-        ),
-        (
-            "<think>unfinished",
-            EngineCoreFinishReason::Length,
-            "max_tokens",
-            None,
-        ),
-    ] {
-        let output_ids = token_ids(output);
-        let output_tokens = output_ids.len();
-        let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
-            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
-            vec![(output_ids, Some(finish))],
-        )
-        .await;
-        let (status, mut body) = post_json(
-            &mut app,
-            "/v1/messages",
-            json!({
-                "model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 64,
-                "messages": [{"role": "user", "content": "Hi"}]
-            }),
-        )
-        .await;
-        engine_task.await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let signature = body["content"][0]["signature"].as_str().unwrap();
-        assert!(!signature.is_empty());
-        body["content"][0]["signature"] = json!("<signature>");
-        let mut expected = vec![json!({"type": "thinking",
-            "thinking": if expected_text.is_some() { "reason" } else { "unfinished" },
-            "signature": "<signature>"})];
-        if let Some(text) = expected_text {
-            expected.push(json!({"type": "text", "text": text}));
-        }
-        assert_eq!(body["content"], json!(expected));
-        assert_eq!(body["stop_reason"], expected_stop);
-        assert_eq!(body["stop_sequence"], json!(null));
-        assert_eq!(body["usage"]["output_tokens"], output_tokens);
-    }
-}
-
-const ANTHROPIC_REASONING_TEMPLATE: &str = concat!(
-    "{{ prompt_prefix | default('') }}",
-    "{{ reasoning_effort | default('unset') }}|",
-    "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
-    "{% for message in messages %}{{ message.role }}:{{ message.reasoning or '' }}:{{ message.content }};{% endfor %}",
-);
-
-async fn anthropic_hf_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
-    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
-    fs::write(
-        dir.path().join("tokenizer_config.json"),
-        json!({
-            "chat_template": chat_template
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
-        .await
-        .unwrap();
-    Arc::new(
-        vllm_chat::HfChatBackend::from_resolved_model_files(
-            files,
-            "test-model".into(),
-            vllm_chat::LoadModelBackendsOptions {
-                language_model_only: true,
-                ..Default::default()
-            },
-            Arc::new(fake_chat_tokenizer()),
-        )
-        .unwrap(),
-    )
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn anthropic_replays_thinking_without_signatures_or_redacted_data() {
-    let expected = token_ids("history:unset|unset|user::Hi;assistant:reason:answer;user::Next;");
-    let expected_count = expected.len();
-    let backend = anthropic_hf_backend(ANTHROPIC_REASONING_TEMPLATE).await;
-    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
-        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
-        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
-    )
-    .await;
-    let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 64,
-        "chat_template_kwargs": {"prompt_prefix": "history:"},
-        "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
-        "messages": [{"role": "user", "content": "Hi"},
-            {"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "reason", "signature": "opaque-signature"},
-                {"type": "text", "text": "answer"},
-                {"type": "redacted_thinking", "data": "opaque-data"}
-            ]},
-            {"role": "user", "content": "Next"}]});
-    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{count}");
-    assert_eq!(count["input_tokens"], expected_count);
-    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
-    engine_task.await.unwrap();
-    assert_eq!(status, StatusCode::OK, "{response}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn anthropic_thinking_controls_reach_renderer_and_engine() {
-    let backend = anthropic_hf_backend(ANTHROPIC_REASONING_TEMPLATE).await;
-    for (thinking, effort, expected_controls, expected_budget) in [
-        (
-            json!({"type": "enabled", "budget_tokens": 1024}),
-            json!("high"),
-            "high|true",
-            Some(1024),
-        ),
-        (
-            json!({"type": "adaptive"}),
-            json!(null),
-            "unset|unset",
-            None,
-        ),
-        (
-            json!({"type": "disabled"}),
-            json!("high"),
-            "none|false",
-            None,
-        ),
-        (
-            json!({"type": "between_tools"}),
-            json!("max"),
-            "none|false",
-            None,
-        ),
-    ] {
-        let expected_tokens = token_ids(&format!("{expected_controls}|user::Hi;"));
-        let expected_count = expected_tokens.len();
-        let backend = backend.clone();
-        let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
-            move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
-            move |request| {
-                assert_eq!(decode_prompt_token_ids(request).unwrap(), expected_tokens);
-                assert_eq!(
-                    request.sampling_params.as_ref().unwrap().thinking_token_budget,
-                    expected_budget
-                );
-            },
-        )
-        .await;
-        let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 2048,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": thinking, "output_config": {"effort": effort}});
-        let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{count}");
-        assert_eq!(count["input_tokens"], expected_count);
-        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
-        engine_task.await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{response}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn anthropic_request_validation_for_generation_and_counting() {
-    let (mut app, _engine_task) = test_app().await;
-    for overrides in [
-        json!({"thinking": {"type": "enabled"}}),
-        json!({"thinking": {"type": "enabled", "budget_tokens": 1023}}),
-        json!({"output_config": {"effort": "none"}}),
-        json!({"context_management": {"edits": [{"type": "clear_thinking_20251015"}]}}),
-        json!({"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}}),
-        json!({"messages": [{"role": "user", "content": [{"type": "thinking", "thinking": "reason"}]}]}),
-    ] {
-        let mut body = messages_request();
-        body["max_tokens"] = json!(2048);
-        body.as_object_mut().unwrap().extend(overrides.as_object().unwrap().clone());
-        for endpoint in ["/v1/messages", "/v1/messages/count_tokens"] {
-            let (status, response) = post_json(&mut app, endpoint, body.clone()).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {response}");
-            assert_eq!(response["error"]["type"], "invalid_request_error");
-        }
-    }
-    for (field, value) in [
-        (
-            "thinking",
-            json!({"type": "enabled", "budget_tokens": 1024}),
-        ),
-        ("max_tokens", json!(DEFAULT_MOCK_MAX_MODEL_LEN + 1)),
-        ("temperature", json!(1.5)),
-        ("top_p", json!(1.1)),
-        ("min_tokens", json!(1025)),
-        (
-            "output_format",
-            json!({"type": "json_schema", "schema": {}}),
-        ),
-    ] {
-        let mut body = messages_request();
-        body["max_tokens"] = json!(1024);
-        body[field] = value;
-        let (status, response) = post_json(&mut app, "/v1/messages", body.clone()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {response}");
-        assert_eq!(response["error"]["type"], "invalid_request_error");
-        let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
-        assert_eq!(status, StatusCode::OK, "{field}: {response}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn messages_strip_billing_headers_only_from_system_instructions() {
-    let header = "x-anthropic-billing-header: cch=123";
-    let body = json!({
-        "model": "Qwen/Qwen1.5-0.5B-Chat",
-        "max_tokens": 16,
-        "system": [{"type": "text", "text": format!("{header}\nBase\nKeep this line too.")}],
-        "messages": [
-            {"role": "user", "content": header},
-            {"role": "assistant", "content": "Answer"},
-            {"role": "system", "content": header},
-            {"role": "system", "content": format!("{header}\r\nReminder")},
-            {"role": "user", "content": "Next"}
-        ]
-    });
-    let expected = token_ids(&format!(
-        "system:Base\nKeep this line too.;user:{header};assistant:Answer;user:Reminder\n\nNext;"
-    ));
-    let expected_count = expected.len();
-    let backend = anthropic_hf_backend(concat!(
-        "{% for m in messages %}{% if m.role == 'system' and not loop.first %}",
-        "{{ raise_exception('System must be first') }}{% endif %}",
-        "{{ m.role }}:{{ m.content }};{% endfor %}",
-    ))
-    .await;
-    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
-        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
-        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
-    )
-    .await;
-    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{count}");
-    assert_eq!(count["input_tokens"], expected_count);
-    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    engine_task.await.unwrap();
 }

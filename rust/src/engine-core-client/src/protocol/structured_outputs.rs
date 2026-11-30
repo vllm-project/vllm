@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 mod nesting;
 mod xgrammar;
 
-pub use nesting::check_json_schema;
+pub use nesting::check_json_schema_nesting;
 
 /// Structured-output backend selected for EngineCore grammar compilation.
 ///
@@ -181,9 +181,9 @@ impl StructuredOutputsParams {
                         message: "Invalid JSON grammar specification.".to_string(),
                     }
                 })?;
-                nesting::check_json_schema(&schema)
+                check_json_schema_nesting(&schema)
             }
-            StructuredOutputConstraint::Json(schema) => nesting::check_json_schema(schema),
+            StructuredOutputConstraint::Json(schema) => check_json_schema_nesting(schema),
             StructuredOutputConstraint::Choice(choice) if choice.is_empty() => {
                 Err(Error::InvalidStructuredOutputsParams {
                     message: "structured_outputs.choice cannot be empty".to_string(),
