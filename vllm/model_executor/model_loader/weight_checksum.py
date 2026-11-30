@@ -36,9 +36,16 @@ _CHUNK_BYTES = 16 << 20
 _local = threading.local()
 
 
+def _is_accelerator_tensor(weight: torch.Tensor) -> bool:
+    if not torch.accelerator.is_available():
+        return False
+    accel = torch.accelerator.current_accelerator()
+    return accel is not None and weight.device.type == accel.type
+
+
 def _digest(weight: torch.Tensor) -> str:
     weight = weight.detach()
-    if weight.device.type != "cuda" or not weight.is_contiguous():
+    if not _is_accelerator_tensor(weight) or not weight.is_contiguous():
         data = weight.cpu().contiguous().view(-1).view(torch.uint8).numpy()
         return hashlib.sha256(data).hexdigest()
     # Stream the bytes through two pinned buffers: copy chunk i+1 while hashing i.
@@ -47,8 +54,8 @@ def _digest(weight: torch.Tensor) -> str:
         or _local.bufs[0].numel() < _CHUNK_BYTES
     ):
         _local.device = weight.device
-        _local.stream = torch.cuda.Stream(weight.device)
-        _local.events = [torch.cuda.Event(), torch.cuda.Event()]
+        _local.stream = torch.Stream(device=weight.device)
+        _local.events = [torch.Event(device=weight.device) for _ in range(2)]
         _local.bufs = [
             torch.empty(_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True)
             for _ in range(2)
@@ -57,9 +64,9 @@ def _digest(weight: torch.Tensor) -> str:
     chunks = [data[i : i + _CHUNK_BYTES] for i in range(0, data.numel(), _CHUNK_BYTES)]
 
     def copy(i: int) -> None:
-        with torch.cuda.stream(_local.stream):
+        with _local.stream:
             _local.bufs[i % 2][: chunks[i].numel()].copy_(chunks[i], non_blocking=True)
-            _local.events[i % 2].record()
+            _local.events[i % 2].record(_local.stream)
 
     digest = hashlib.sha256()
     for i, chunk in enumerate(chunks):
@@ -76,8 +83,8 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
     # Same per-tensor sha256 as hashing each tensor's bytes serially; copies and
     # hashlib release the GIL, so tensors are hashed in parallel threads.
     weights = dict(_weights(model))
-    if torch.cuda.is_available() and torch.cuda.is_initialized():
-        torch.cuda.synchronize()  # the copies run on side streams
+    if any(_is_accelerator_tensor(w) for w in weights.values()):
+        torch.accelerator.synchronize()  # the copies run on side streams
     with ThreadPoolExecutor(max_workers=_NUM_THREADS) as pool:
         return dict(zip(weights, pool.map(_digest, weights.values())))
 

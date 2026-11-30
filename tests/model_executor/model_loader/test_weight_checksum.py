@@ -95,13 +95,21 @@ def test_dense_dp_replicas_get_distinct_key_prefixes(monkeypatch):
     assert prefixes == ["dp0:pp0:pcp0:tp0:", "dp1:pp0:pcp0:tp0:"]
 
 
+_ACCEL_TYPE = (
+    accel.type
+    if torch.accelerator.is_available()
+    and (accel := torch.accelerator.current_accelerator()) is not None
+    else None
+)
+
+
 @pytest.mark.parametrize(
     "device",
     [
         "cpu",
         pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU"),
+            _ACCEL_TYPE or "cuda",
+            marks=pytest.mark.skipif(_ACCEL_TYPE is None, reason="no accelerator"),
         ),
     ],
 )
