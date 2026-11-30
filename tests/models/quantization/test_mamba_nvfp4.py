@@ -178,8 +178,8 @@ def test_mamba_nvfp4_loaded_generation(
                 assert projection.weight.dtype == (
                     torch.uint8 if disable_marlin else torch.int32
                 )
-                rows = []
-                handles = []
+                rows: list[int] = []
+                handles: list[torch.utils.hooks.RemovableHandle] = []
 
                 def check_rows(module, args, rows=rows, handles=handles):
                     inputs = args[0]
