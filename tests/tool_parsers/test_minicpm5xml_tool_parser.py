@@ -899,7 +899,7 @@ def test_composed_parameter_types(parser: ToolParser, schema, raw, expected) -> 
     assert_tool_calls(calls, [make_tool_call("f", {"v": expected})])
 
 
-def test_stream_text_around_partial_openers(parser: ToolParser) -> None:
+def test_stream_text_around_partial_openers(parser: MiniCPM5XMLToolParser) -> None:
     request = make_request(make_tools_weather())
     call = '<function name="get_weather"><param name="city">Paris</param></function>'
     previous = ""
