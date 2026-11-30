@@ -126,7 +126,7 @@ def _decode_scheduler(*, send: bool = False) -> _DecodeScheduler:
     scheduler.paths = {}
     scheduler.notified = []
     scheduler.released = []
-    scheduler._write_recv_timeout = None
+    scheduler._write_recv_timer = None
     if not send:
         scheduler.send_notify_block = (  # type: ignore[method-assign]
             lambda **kwargs: scheduler.notified.append(kwargs)
