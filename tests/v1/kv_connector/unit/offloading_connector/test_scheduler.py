@@ -4951,7 +4951,10 @@ def test_async_load_fences_block_writes(
     spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
     if layout == "gdn-mtp":
         config.cache_config.prefix_match_unit = 4
-        config.cache_config.mamba_cache_mode = "align"
+        # Older CacheConfig selects Mamba align mode with this field.
+        cache_config = cast(Any, config.cache_config)
+        if hasattr(cache_config, "mamba_cache_mode"):
+            cache_config.mamba_cache_mode = "align"
         config.cache_config.prefix_cache_retention_interval = 4
         set_mtp_config(config)
         spec = replace(spec, dtype=torch.bfloat16)
@@ -7342,7 +7345,10 @@ def _make_lookahead_hybrid_engine(lookahead=1):
     config.scheduler_config.async_scheduling = False
     config.cache_config.prefix_match_unit = 4
     config.cache_config.prefix_cache_retention_interval = 16
-    config.cache_config.mamba_cache_mode = "align"
+    # Older CacheConfig selects Mamba align mode with this field.
+    cache_config = cast(Any, config.cache_config)
+    if hasattr(cache_config, "mamba_cache_mode"):
+        cache_config.mamba_cache_mode = "align"
     set_mtp_config(config, lookahead)
     caches = make_kv_cache_config(
         block_size=16,
