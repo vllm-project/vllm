@@ -795,7 +795,8 @@ void concat_and_cache_mla_grouped(
     torch::stable::Tensor& kv_cache_ptrs, torch::stable::Tensor& slot_mapping,
     int64_t block_size, int64_t block_stride, int64_t entry_stride,
     std::optional<torch::stable::Tensor> kv_scales,
-    const std::string& kv_cache_dtype);
+    const std::string& kv_cache_dtype,
+    int64_t num_slots = -1);  // per-layer slot bound; < 0 disables check
 
 #ifndef USE_ROCM
 // HiSparse kernels use raw PTX in zero_row_warp; CUDA-only.
