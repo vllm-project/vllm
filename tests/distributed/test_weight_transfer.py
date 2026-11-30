@@ -16,7 +16,7 @@ import runpy
 import threading
 import time
 from contextlib import ExitStack, nullcontext
-from functools import cached_property
+from functools import cached_property, partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock
@@ -2334,6 +2334,51 @@ class TestTrainerClients:
 
         client.shutdown_weight_transfer_engine()
         handle.shutdown_weight_transfer_engine.remote.assert_called_once_with()
+
+    def test_ray_client_finish_without_baseline(self, monkeypatch):
+        handles = [MagicMock(), MagicMock()]
+        wait = MagicMock()
+        monkeypatch.setattr(ray, "get", wait)
+
+        RayVLLMWeightSyncClient(handles).finish_weight_update()
+
+        wait.assert_called_once_with(
+            [h.finish_weight_update.remote.return_value for h in handles]
+        )
+        for handle in handles:
+            handle.compute_weight_checksums.remote.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("second_checksums", "outcome"),
+        [
+            ({"dp1:w": "b"}, nullcontext()),
+            ({"dp1:w": "c"}, pytest.raises(RuntimeError, match=r"\['dp1:w'\]")),
+            ({}, pytest.raises(RuntimeError, match=r"\['dp1:w'\]")),
+            ({"dp0:w": "a"}, pytest.raises(RuntimeError, match="Duplicate.*dp0:w")),
+        ],
+        ids=["match", "mismatch", "missing", "duplicate"],
+    )
+    def test_ray_client_finish_verifies_actor_checksums(
+        self, monkeypatch, second_checksums, outcome
+    ):
+        handles = [MagicMock(), MagicMock()]
+        finish_refs = [h.finish_weight_update.remote.return_value for h in handles]
+        wait = MagicMock(side_effect=lambda refs: refs)
+        monkeypatch.setattr(ray, "get", wait)
+
+        def read_checksums(shard):
+            wait.assert_called_once_with(finish_refs)
+            return [shard]
+
+        for handle, shard in zip(handles, [{"dp0:w": "a"}, second_checksums]):
+            handle.compute_weight_checksums.remote.side_effect = partial(
+                read_checksums, shard
+            )
+
+        with outcome:
+            RayVLLMWeightSyncClient(handles).finish_weight_update(
+                baseline={"dp0:w": "a", "dp1:w": "b"}
+            )
 
     def test_http_client_pickles_ipc_handles_for_json(self, monkeypatch):
         """HTTP update_weights must encode raw ipc_handles as a base64 pickle."""
