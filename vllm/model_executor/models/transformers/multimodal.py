@@ -21,7 +21,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -60,6 +60,7 @@ from vllm.multimodal.processing.processor import (
     PlaceholderFeaturesInfo,
 )
 from vllm.multimodal.utils import get_load_audio_from_video
+from vllm.renderers.hf import resolve_chat_template
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
 
@@ -108,6 +109,13 @@ def _count_embed_tokens(
         ids = torch.tensor(seq)
         counts.append(int(ids.eq(_get_embed_token_id(ids, placeholder_id)).sum()))
     return torch.tensor(counts)
+
+
+class _TemplatePlaceholder(NamedTuple):
+    text: str
+    """What the chat template writes for one item."""
+    target: str
+    """The part of `text` the HF processor replaces."""
 
 
 class MultiModalProcessingInfo(BaseProcessingInfo):
@@ -214,6 +222,77 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         """The placeholder token id, if the placeholder is a single token."""
         ids = self._get_placeholder_ids(modality)
         return ids[0] if len(ids) == 1 else None
+
+    @cached_property
+    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder]:
+        """For each modality, the text the chat template writes for one item and the
+        part of it the HF processor replaces. Both can be more than
+        `<modality>_token`: HunYuanVL requires its image start/end markers, and
+        Qwen3-VL replaces the whole `<|vision_start|><|video_pad|><|vision_end|>`."""
+        return {
+            modality: placeholder
+            for modality in self._get_supported_modalities()
+            if (placeholder := self._render_placeholder(modality))
+        }
+
+    def _render_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
+        processor = self.get_hf_processor()
+        model_config = self.ctx.model_config
+        chat_template = resolve_chat_template(
+            self.get_tokenizer(), None, None, model_config=model_config
+        )
+        if chat_template is None:
+            return None
+        before, after = "<vllm-before>", "<vllm-after>"
+        content = [
+            {"type": "text", "text": before},
+            {"type": modality},
+            {"type": "text", "text": after},
+        ]
+        message = {"role": "user", "content": content}
+        replacements_key = "audio" if modality == "audio" else f"{modality}s"
+        try:
+            text = processor.apply_chat_template(
+                [message], chat_template=chat_template, tokenize=False
+            )
+            _, offsets = processor.get_text_with_replacements(
+                [text], **{f"{replacements_key}_replacements": [""]}
+            )
+        # e.g. templates that only take string content (Granite Speech)
+        except Exception:
+            logger.debug("Failed to render a %s placeholder", modality, exc_info=True)
+            return None
+        matches = (o["text"] for o in offsets[0] if o["type"] == modality)
+        if (matched := next(matches, None)) is None:
+            return None
+        item, found, _ = text.partition(before)[2].partition(after)
+        # Templates that move media ahead of the text (e.g. LLaVA-OneVision)
+        if not found or matched not in item:
+            item = matched
+        item = self._trim_to_wrapper(item, matched)
+        return _TemplatePlaceholder(text=item, target=matched)
+
+    def _trim_to_wrapper(self, item: str, matched: str) -> str:
+        """`matched` with the added token, if any, directly on either side of it
+        in `item`, dropping other template text such as roles or item numbers."""
+        prefix, _, suffix = item.partition(matched)
+        added_tokens = self.get_tokenizer().get_added_vocab()
+        starts = [t for t in added_tokens if prefix.endswith(t)]
+        ends = [t for t in added_tokens if suffix.startswith(t)]
+        start = max(starts, key=len, default="")
+        end = max(ends, key=len, default="")
+        return f"{start}{matched}{end}"
+
+    def _get_placeholder_text(self, modality: str) -> str:
+        if placeholder := self._template_placeholders.get(modality):
+            return placeholder.text
+        return getattr(self.get_hf_processor(), f"{modality}_token", "")
+
+    def _get_prompt_target(self, modality: str) -> list[int]:
+        if placeholder := self._template_placeholders.get(modality):
+            tokenizer, target = self.get_tokenizer(), placeholder.target
+            return cached_encode(tokenizer, target, add_special_tokens=False)
+        return self._get_placeholder_ids(modality)
 
     def _get_audio_sampling_rate(self) -> float:
         sub = self._get_audio_processor()
@@ -444,28 +523,15 @@ class MultiModalDummyInputsBuilder(BaseDummyInputsBuilder[MultiModalProcessingIn
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         text = ""
         if self.info._is_audio_model and (num_audios := mm_counts.get("audio", 0)):
-            processor = self.info.get_hf_processor()
-            audio_token = getattr(processor, "audio_token", "")
+            audio_placeholder = self.info._get_placeholder_text("audio")
             # Separated so that adjacent placeholders stay distinguishable
-            text += " ".join([audio_token] * num_audios)
+            text += " ".join([audio_placeholder] * num_audios)
         if self.info._is_image_model and (num_images := mm_counts.get("image", 0)):
-            processor = self.info.get_hf_processor()
-            image_token = getattr(processor, "image_token", "")
-            # Some processors (e.g. HunYuanVL) reject a bare image token and
-            # require each one to be wrapped in its start/end markers.
-            start_token = getattr(processor, "image_start_token", "")
-            end_token = getattr(processor, "image_end_token", "")
-            text += f"{start_token}{image_token}{end_token}" * num_images
+            image_placeholder = self.info._get_placeholder_text("image")
+            text += image_placeholder * num_images
         if self.info._is_video_model and (num_videos := mm_counts.get("video", 0)):
-            processor = self.info.get_hf_processor()
-            video_token = getattr(processor, "video_token", "")
-            # Wrapped in the vision start/end markers if the processor has them,
-            # as the chat template does: some processors replace the whole
-            # wrapper (e.g. Qwen3-VL since huggingface/transformers#51229), and
-            # the placeholder text they report matching is the update target.
-            start_token = getattr(processor, "vision_start_token", None) or ""
-            end_token = getattr(processor, "vision_end_token", None) or ""
-            text += f"{start_token}{video_token}{end_token}" * num_videos
+            video_placeholder = self.info._get_placeholder_text("video")
+            text += video_placeholder * num_videos
         return text
 
     def get_dummy_mm_data(
@@ -658,9 +724,8 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
         # Keys we wrote ourselves, rather than ones a sub-processor produced
         own_keys = {*_MODALITY_SIZE_KEYS.values(), "num_video_tokens"} | {
-            f"{modality}_{kind}_{suffix}"
+            f"{modality}_replacement_{suffix}"
             for modality in modalities
-            for kind in ("replacement", "target")
             for suffix in ("ids", "sizes")
         }
         # Registered by name below, so no sub-processor has to claim them
@@ -692,14 +757,13 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             mm_fields[_MODALITY_SIZE_KEYS[modality]] = MultiModalFieldConfig.batched(
                 modality, keep_on_cpu=True
             )
-            for kind in ("replacement", "target"):
-                kind_sizes = hf_inputs.get(f"{modality}_{kind}_sizes")
-                if kind_sizes is not None:
-                    mm_fields[f"{modality}_{kind}_ids"] = (
-                        MultiModalFieldConfig.flat_from_sizes(
-                            modality, kind_sizes, keep_on_cpu=True
-                        )
+            replacement_sizes = hf_inputs.get(f"{modality}_replacement_sizes")
+            if replacement_sizes is not None:
+                mm_fields[f"{modality}_replacement_ids"] = (
+                    MultiModalFieldConfig.flat_from_sizes(
+                        modality, replacement_sizes, keep_on_cpu=True
                     )
+                )
 
         if "audio" in modalities:
             mm_fields["audio_feature_lengths"] = MultiModalFieldConfig.batched(
@@ -857,13 +921,16 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
     ) -> Sequence[PromptUpdate]:
         """Replace each modality's placeholder token with the token ids that item's
         replacement text encodes to, marking which of them hold embeddings."""
-        updates = []
+        updates = list[PromptUpdate]()
         for modality, items in out_mm_kwargs.items():
+            targets = [self.info._get_prompt_target(modality)]
+            # Tried after the template's, for prompts without its wrapper
+            if (bare := self.info._get_placeholder_ids(modality)) != targets[0]:
+                targets.append(bare)
             placeholder_id = self.info._get_placeholder_id(modality)
             # Popped so they are neither cached nor sent to the model; the updates
             # they produce are cached alongside the item instead
             replacements = []
-            targets = set()
             for item in items:
                 ids = item.pop(f"{modality}_replacement_ids").data
                 assert isinstance(ids, torch.Tensor)
@@ -872,25 +939,13 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                         ids.tolist(), _get_embed_token_id(ids, placeholder_id)
                     )
                 )
-                if f"{modality}_target_ids" in item:
-                    target_ids = item.pop(f"{modality}_target_ids").data
-                    assert isinstance(target_ids, torch.Tensor)
-                    targets.add(tuple(target_ids.tolist()))
-            # The placeholder the HF processor replaced, which can be more than the
-            # bare `<modality>_token`: e.g. Qwen3-VL replaces the chat template's
-            # whole `<|vision_start|><|video_pad|><|vision_end|>` for a video
-            # (huggingface/transformers#51229). One target per modality, so fall
-            # back to the bare token if the items matched different texts.
-            if len(targets) == 1:
-                target = list(next(iter(targets)))
-            else:
-                target = self.info._get_placeholder_ids(modality)
-            updates.append(
+            updates.extend(
                 PromptReplacement(
                     modality=modality,
                     target=target,
                     replacement=replacements.__getitem__,
                 )
+                for target in targets
             )
         return updates
 
@@ -1102,17 +1157,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
         tokenizer = self.info.get_tokenizer()
         replacements = defaultdict[str, list[list[int]]](list)
-        targets = defaultdict[str, list[list[int]]](list)
         for entry in offsets[0]:
             replacements[entry["type"]].append(
                 cached_encode(tokenizer, entry["replacement"], add_special_tokens=False)
             )
-            # The placeholder text the HF processor matched (older transformers
-            # versions may not report it)
-            if entry.get("text"):
-                targets[entry["type"]].append(
-                    cached_encode(tokenizer, entry["text"], add_special_tokens=False)
-                )
 
         if load_audio_from_video:
             audio_token_id = self.info._get_placeholder_id("audio")
@@ -1127,14 +1175,6 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             hf_inputs[f"{modality}_replacement_sizes"] = torch.tensor(
                 [len(seq) for seq in seqs]
             )
-            target_seqs = targets.get(modality, [])
-            if len(target_seqs) == len(seqs):
-                hf_inputs[f"{modality}_target_ids"] = torch.tensor(
-                    [token_id for seq in target_seqs for token_id in seq]
-                )
-                hf_inputs[f"{modality}_target_sizes"] = torch.tensor(
-                    [len(seq) for seq in target_seqs]
-                )
             if modality == "image":
                 hf_inputs["num_image_patches"] = self._get_num_image_patches(
                     hf_inputs, hf_data, len(seqs)

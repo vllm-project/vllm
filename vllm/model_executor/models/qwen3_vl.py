@@ -35,7 +35,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import BatchFeature, ProcessorMixin
+import transformers
+from packaging.version import Version
+from transformers import BatchFeature
 from transformers.models.qwen2_vl import Qwen2VLImageProcessor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     smart_resize as image_smart_resize,
@@ -1359,33 +1361,10 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             {"videos_kwargs": kwargs.get("videos_kwargs", {})}, num_videos
         )
 
-    @staticmethod
-    def _expands_only_video_token(hf_processor: ProcessorMixin) -> bool:
-        """Whether the HF processor expands only the bare video token, keeping
-        the prompt's outer `<|vision_start|>`/`<|vision_end|>` markers around
-        all the frames.
-
-        - transformers<5.10: the whole placeholder is replaced (no override of
-          `replace_video_token`).
-        - transformers>=5.10: processors override `replace_video_token`, and
-          the shared `ProcessorMixin.get_text_with_replacements` only matches
-          the bare video token, so the outer markers are kept.
-        - Processors that override `get_text_with_replacements` replace the
-          whole placeholder again: `Qwen3VLProcessor` since
-          huggingface/transformers#51229 (the pre-5.10 format, which Qwen3-VL
-          is trained with). Processors that keep the shared one (e.g. LFM3-VL,
-          Cohere Compass) still keep the outer markers.
-        """
-
-        def overrides(name: str) -> bool:
-            proc_impl = getattr(type(hf_processor), name, None)
-            return proc_impl is not None and proc_impl is not getattr(
-                ProcessorMixin, name, None
-            )
-
-        return overrides("replace_video_token") and not overrides(
-            "get_text_with_replacements"
-        )
+    # Whether the HF processor keeps the chat template's outer
+    # `<|vision_start|>`/`<|vision_end|>` around all the frames.
+    # TODO: remove once Transformers 5.25 is the minimum supported version.
+    _expands_only_video_token = Version(transformers.__version__).release < (5, 25)
 
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
@@ -1699,16 +1678,11 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 select_token_id=select_token_id,
             )
 
-        if self._expands_only_video_token(hf_processor):
-            # transformers>=5.10 expands only the bare video_token
-            video_target = [video_token_id]
-        else:
-            # Old-style processors expand the full placeholder
-            video_target = [
-                vision_start_token_id,
-                video_token_id,
-                vision_end_token_id,
-            ]
+        video_targets = [[video_token_id]]
+        if not self._expands_only_video_token:
+            # Tried first, the bare token remains for prompts without the wrapper
+            wrapper = [vision_start_token_id, video_token_id, vision_end_token_id]
+            video_targets.insert(0, wrapper)
 
         return [
             PromptReplacement(
@@ -1716,10 +1690,13 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 target=[hf_processor.image_token_id],
                 replacement=get_image_replacement_qwen3vl,
             ),
-            PromptReplacement(
-                modality="video",
-                target=video_target,
-                replacement=get_video_replacement_qwen3vl,
+            *(
+                PromptReplacement(
+                    modality="video",
+                    target=target,
+                    replacement=get_video_replacement_qwen3vl,
+                )
+                for target in video_targets
             ),
         ]
 
