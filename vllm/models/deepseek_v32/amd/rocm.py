@@ -342,7 +342,6 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
 
         q_for_attn = self._build_q_for_attn(ql_nope, mqa_q, num_actual)
         shardq = attn_metadata.shardq
-        mqa_metadata = attn_metadata
         if shardq is not None:
             decode_q, q_for_attn = shard_q(q_for_attn, shardq)
             decode_out = None
@@ -350,9 +349,11 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
                     decode_q, kv_cache, attn_metadata, self
                 )
-            mqa_metadata = shardq.attn_metadata
         attn_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            q_for_attn, kv_cache, mqa_metadata, self
+            q_for_attn,
+            kv_cache,
+            attn_metadata if shardq is None else shardq.attn_metadata,
+            self,
         )
         if shardq is not None:
             attn_out = unshard_out(attn_out, shardq, decode_out)
