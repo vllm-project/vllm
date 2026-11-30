@@ -79,6 +79,9 @@ from vllm.model_executor.kernels.linear.mxfp4.aiter import (
 from vllm.model_executor.kernels.linear.mxfp4.b12x import (
     B12xMxFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4.cpu import (
+    CPUMxFp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp4.emulation import (
     EmulationMxfp4LinearKernel,
 )
@@ -545,7 +548,9 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
     ],
 }
 
-_POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]]] = {
+_POSSIBLE_WFP8A16_KERNELS: dict[
+    PlatformEnum, list[type[FP8ScaledMMLinearKernel | Fp8BlockScaledMMLinearKernel]]
+] = {
     PlatformEnum.CUDA: [
         HummingFP8ScaledMMLinearKernel,
         MarlinFP8ScaledMMLinearKernel,
@@ -554,7 +559,8 @@ _POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]
         # To be added
     ],
     PlatformEnum.CPU: [
-        # To be added
+        CPUFp8BlockScaledMMKernel,
+        CPUFp8ChannelWiseScaledMMLinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUW8A16FP8LinearKernel,
@@ -665,6 +671,9 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         Rdna3W4A8MxFp4LinearKernel,
         AiterMxfp4LinearKernel,
         EmulationMxfp4LinearKernel,
+    ],
+    PlatformEnum.CPU: [
+        CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUMxFp4LinearKernel,
@@ -1274,7 +1283,7 @@ def init_wfp8_a16_linear_kernel(
     out_dtype: torch.dtype,
     force_kernel: type[FP8ScaledMMLinearKernel] | None = None,
     module_name: str | None = None,
-) -> FP8ScaledMMLinearKernel:
+) -> FP8ScaledMMLinearKernel | Fp8BlockScaledMMLinearKernel:
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeFp8LinearKernel()
@@ -1301,6 +1310,9 @@ def init_wfp8_a16_linear_kernel(
             module_name,
             scope="global",
         )
+
+    if issubclass(kernel_type, Fp8BlockScaledMMLinearKernel):
+        return kernel_type(config)
 
     return kernel_type(
         config,
