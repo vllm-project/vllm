@@ -268,7 +268,7 @@ def test_flex_attention_hybrid_vs_default_backend(vllm_runner):
         {"gpu_memory_utilization": 0.85},
     ):
         with vllm_runner(
-            "tiny-random/qwen3-next-moe",
+            "tiiuae/Falcon-H1-0.5B-Base",
             runner="generate",
             enable_chunked_prefill=True,
             **backend_kwargs,
