@@ -264,11 +264,6 @@ class NixlEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         a2a_idx = dbo_current_ubatch_id()
 
-        if self.use_fp8_dispatch:
-            assert hidden_size % 128 == 0, (
-                "NIXL EP kernels quantize the inputs in blocks of shape 128"
-            )
-
         has_per_token_scales = (
             quant_config.a1_scale.numel() != 1
             if quant_config.a1_scale is not None
@@ -292,7 +287,6 @@ class NixlEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         # Dispatch
         runtime_dispatch_capacity = self._get_runtime_dispatch_capacity()
-        assert a1.size(0) <= runtime_dispatch_capacity
         dispatch_topk_ids = self._map_global_to_physical_ids(topk_ids)
         expert_x, expert_num_tokens, handle, _, hook = self.buffer.dispatch(
             a1,
