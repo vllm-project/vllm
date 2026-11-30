@@ -394,6 +394,41 @@ def test_selector_repairs_rows_that_miss(
     fixture.run([spec], indexer_query=0 if pattern == "ties" else 6)
 
 
+@pytest.mark.parametrize("indexer_dtype", ["nvfp4", "bf16"])
+@torch.inference_mode()
+def test_fused_selector_gathers_one_panel_at_a_time(
+    indexer_dtype, monkeypatch, workspace_init
+) -> None:
+    """The fused selector gathers the threshold samples of one panel's requests
+    at a time, into an arena sized for one panel, not for every request a step
+    can hold. With panels of one tile, the decode and prefill requests after
+    the first read samples gathered at the arena's first slot."""
+    for module in (prefill, sdsa.attention):
+        monkeypatch.setattr(module, "PANEL_ROWS", 128)
+    requested = []
+    layout = prefill._arena_layout
+
+    def spy(num_requests, *args):
+        requested.append(num_requests)
+        return layout(num_requests, *args)
+
+    for module in (prefill, sdsa.attention):
+        monkeypatch.setattr(module, "_arena_layout", spy)
+    config = SdsaConfig(
+        indexer_dtype=indexer_dtype,
+        decode_fused=True,
+        prefill_fused=True,
+        prefill_core="union",
+    )
+    fixture = SdsaFixture(worker_config(20, 20480, 307), config)
+    steps = [
+        BatchSpec([4097, 8193, 20000], [1, 1, 1]),
+        BatchSpec([9000, 5000, 20000], [129, 7, 171]),
+    ]
+    fixture.run(steps)
+    assert requested and max(requested) == 1
+
+
 @pytest.mark.parametrize("top_k", [2048, 512])
 @pytest.mark.parametrize(
     ("heads", "drafts", "route"),

@@ -490,18 +490,21 @@ class SdsaAttention(nn.Module):
         query_tiles, scale_tiles = tiled
         assert query_tiles is not None
         panel = PANEL_ROWS // 128
+        # The arena holds one panel's requests (one tile each) at a time.
         layout = _arena_layout(
-            count,
+            min(count, panel),
             tiles.sample_capacity,
             128 * min(count, panel),
             self.sdsa_config,
             False,
         )
         arena = manager.get_simultaneous(*layout)
-        samples = tiles.gather_sample(key_cache, key_scales, arena[0], arena[1])
         for begin in range(0, count, panel):
             end = min(begin + panel, count)
             tile_rows = slice(128 * begin, 128 * end)
+            samples = tiles.gather_sample(
+                key_cache, key_scales, arena[0], arena[1], slice(begin, end)
+            )
             keys = tiles.select(
                 begin,
                 end,
@@ -513,6 +516,7 @@ class SdsaAttention(nn.Module):
                 arena[2:-1],
                 workspace,
                 self.sdsa_config,
+                first_request=begin,
             )
             keys = keys.view(end - begin, 128, self.sdsa_config.top_k)[:, :rows]
             requests = out.view(count, rows, self.sdsa_config.top_k)[begin:end]
