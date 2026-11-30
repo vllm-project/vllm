@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransfe
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
 
 
@@ -461,6 +462,38 @@ def test_consecutive_sync_load_failures_stay_with_their_steps(
     assert not (outputs[0].finished_recving or outputs[1].finished_recving)
 
 
+def test_connector_reads_old_kv_before_block_reuse(
+    vllm_runner, monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    """Reassigning a KV block must preserve a connector's pending read."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    result_path = tmp_path / "reuse_checked"
+    config = KVTransferConfig(
+        kv_connector="DeferredReadConnector",
+        kv_connector_module_path="tests.v1.kv_connector.unit.utils",
+        kv_role="kv_both",
+        kv_connector_extra_config={"result_path": str(result_path)},
+    )
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        language_model_only=True,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=1,
+        num_gpu_blocks_override=8,
+        gpu_memory_utilization=0.1,
+        enforce_eager=True,
+        async_scheduling=False,
+        enable_prefix_caching=False,
+        disable_hybrid_kv_cache_manager=False,
+        kv_transfer_config=config,
+    ) as runner:
+        # More sequential requests than blocks forces real allocator reuse.
+        runner.generate_greedy([[42] * 32] * 16, max_tokens=1)
+
+    assert result_path.exists(), "no pending read was checked during block reuse"
+
+
 @pytest.mark.parametrize(
     "runner_cls,dummy_run,num_tokens,disabled",
     [
@@ -502,34 +535,41 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
         output.kv_connector_metadata = None
     output.total_num_scheduled_tokens = num_tokens
     output.num_scheduled_tokens = {"new": num_tokens}
+    output.has_structured_output_spec_decode = False
+    output.skip_drafts = False
     runner = object.__new__(runner_cls)
     if isinstance(runner, MMEncoderModelRunner):
-        runner.input_tensor_semaphore = nullcontext
+        monkeypatch.setattr(runner, "input_tensor_semaphore", nullcontext)
     runner.kv_connector = connector
     runner.aux_output_connector = None
-    runner.update_pp_decode_requests = Mock()
-    runner.finish_requests = Mock()
-    runner.free_states = Mock()
-    runner.add_requests = Mock()
+    runner.encoder_cache = None
+    runner.draft_tokens_handler = DraftTokensHandler(torch.device("cpu"))
+    monkeypatch.setattr(runner, "update_pp_decode_requests", Mock())
+    monkeypatch.setattr(runner, "finish_requests", Mock())
+    monkeypatch.setattr(runner, "free_states", Mock())
+    monkeypatch.setattr(runner, "add_requests", Mock())
 
     def reuse_pages(_):
         assert events == ["handle"], "a pending save can still read reused pages"
         events.append("reuse")
 
-    runner.update_requests = reuse_pages
+    monkeypatch.setattr(runner, "update_requests", reuse_pages)
     runner.block_tables = SimpleNamespace(apply_staged_writes=lambda: None)
-    runner._merge_ec_connector_no_forward = lambda _, result: result
+    monkeypatch.setattr(
+        runner, "_merge_ec_connector_no_forward", lambda _, result: result
+    )
 
     class InputsReached(Exception):
         pass
 
-    runner.gather_batch_req_state = Mock(side_effect=InputsReached)
+    gather_batch_req_state = Mock(side_effect=InputsReached)
+    monkeypatch.setattr(runner, "gather_batch_req_state", gather_batch_req_state)
     expected_events = [] if disabled else ["handle"]
     if not dummy_run:
         expected_events.append("reuse")
     if dummy_run and not num_tokens:
-        runner.gather_batch_req_state.return_value = (None, None)
-        runner.gather_batch_req_state.side_effect = None
+        gather_batch_req_state.return_value = (None, None)
+        gather_batch_req_state.side_effect = None
         runner.lora_config = None
         runner.is_encoder_decoder = False
         runner.cudagraph_manager = None
@@ -552,4 +592,6 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     if not num_tokens and not disabled:
         expected_events.extend(["bind", "start", "wait", "results", "clear"])
     assert events == expected_events
-    assert connector.kv_connector.handle_preemptions.call_count == int(not disabled)
+    handle_preemptions = connector.kv_connector.handle_preemptions
+    assert isinstance(handle_preemptions, Mock)
+    assert handle_preemptions.call_count == int(not disabled)

@@ -58,8 +58,8 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
 class KVConnector:
     """KVConnector interface used by GPUModelRunner.
 
-    The runner calls handle_preemptions before updating request state, then
-    services the step through pre_forward/post_forward or no_forward.
+    The runner calls handle_preemptions before request-state updates can
+    overwrite KV cache blocks.
     """
 
     def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
