@@ -180,6 +180,27 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     def _fuses_audio_into_video(self) -> bool:
         return bool(get_load_audio_from_video(self.ctx.get_merged_mm_kwargs({})))
 
+    @cached_property
+    def _prompt_prefix_ids(self) -> list[int]:
+        """Tokens the HF processor puts before a prompt on top of what its tokenizer
+        adds, such as the BOS that the Emu3 and Molmo2 processors prepend."""
+        hf_processor = self.get_hf_processor()
+        ids: list[list[int]] = []
+        try:
+            for text in ("", "a"):
+                outputs = self.ctx.call_hf_processor(hf_processor, dict(text=text))
+                ids.append(outputs["input_ids"][0].tolist())
+        except (ValueError, KeyError, IndexError, AttributeError):
+            return []
+        empty, nonempty = ids
+        tokenizer_ids = cached_encode(self.get_tokenizer(), "")
+        split = len(empty) - len(tokenizer_ids)
+        prefix = empty[:split]
+        # Text tells a prefix apart from tokens added after it
+        if split > 0 and empty[split:] == tokenizer_ids and nonempty[:split] == prefix:
+            return prefix
+        return []
+
     def _get_placeholder_ids(self, modality: str) -> list[int]:
         token = getattr(self.get_hf_processor(), f"{modality}_token")
         if isinstance(token, str):
@@ -630,7 +651,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         modalities = [m for m, size in sizes.items() if size is not None]
 
         # Keys we wrote ourselves, rather than ones a sub-processor produced
-        own_keys = {*_MODALITY_SIZE_KEYS.values(), "num_video_tokens"} | {
+        own_keys = {
+            *_MODALITY_SIZE_KEYS.values(),
+            "num_image_tokens",
+            "num_video_tokens",
+        } | {
             f"{modality}_replacement_{suffix}"
             for modality in modalities
             for suffix in ("ids", "sizes")
@@ -681,8 +706,14 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             mm_fields["image_grid_thw"] = MultiModalFieldConfig.batched(
                 "image", keep_on_cpu=True
             )
+            mm_fields["num_image_tokens"] = MultiModalFieldConfig.batched(
+                "image", keep_on_cpu=True
+            )
         if "video" in modalities:
             mm_fields["video_grid_thw"] = MultiModalFieldConfig.batched(
+                "video", keep_on_cpu=True
+            )
+            mm_fields["num_video_tokens"] = MultiModalFieldConfig.batched(
                 "video", keep_on_cpu=True
             )
             mm_fields["use_audio_in_video"] = MultiModalFieldConfig.shared(
@@ -733,6 +764,12 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             f"`{key}` for {len(sizes)} video(s) with {total} patch(es), so the rows "
             "cannot be attributed to a video."
         )
+
+    def _postprocess_prompt(self, prompt: list[int]) -> list[int]:
+        prefix = self.info._prompt_prefix_ids
+        if not prefix or prompt[: len(prefix)] == prefix:
+            return prompt
+        return prefix + prompt
 
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         if self.info._fuses_audio_into_video and mm_counts.get("video"):
@@ -1076,6 +1113,9 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                 hf_inputs["num_image_patches"] = self._get_num_image_patches(
                     hf_inputs, hf_data, len(seqs)
                 )
+                hf_inputs["num_image_tokens"] = _count_embed_tokens(
+                    seqs, self.info._get_placeholder_id("image")
+                )
             elif modality == "audio":
                 hf_inputs["num_audio_tokens"] = _count_embed_tokens(
                     seqs, self.info._get_placeholder_id("audio")
@@ -1353,8 +1393,11 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         )
 
     def _split_embeddings(
-        self, embeddings: torch.Tensor, split_sizes: list[int]
+        self, embeddings: torch.Tensor | list[torch.Tensor], split_sizes: list[int]
     ) -> list[torch.Tensor]:
+        # `get_*_features` return one entry per item in Transformers >= 5.25
+        if not isinstance(embeddings, torch.Tensor):
+            embeddings = torch.cat(list(embeddings))
         total_expected = sum(split_sizes)
 
         # Flatten to 2D: [total_tokens, hidden_dim]
@@ -1399,6 +1442,12 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
         return list(torch.split(embeddings, token_split_sizes, dim=0))
 
+    def _get_modality_embeddings(self, modality: str) -> Callable[..., Any]:
+        # The flat `get_*_embeddings` return all items' rows in one tensor. Models
+        # without them (Transformers < 5.25) only have the `get_*_features`
+        names = (f"get_{modality}_embeddings", f"get_{modality}_features")
+        return getattr_iter(self.model, names)
+
     def _process_audio_input(self, **kwargs) -> list[torch.Tensor] | None:
         input_features: torch.Tensor | None = kwargs.pop("input_features", None)
         if input_features is None:
@@ -1424,7 +1473,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                     else value
                     for key, value in kwargs.items()
                 }
-                audio_output = self.model.get_audio_features(
+                audio_output = self._get_modality_embeddings("audio")(
                     input_features, return_dict=True, **kwargs
                 )
             return self._split_embeddings(audio_output.pooler_output, split_sizes)
@@ -1434,7 +1483,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         # padded to match another.
         embeddings: list[torch.Tensor] = []
         for index, features in enumerate(input_features):
-            audio_output = self.model.get_audio_features(
+            audio_output = self._get_modality_embeddings("audio")(
                 features.unsqueeze(0),
                 return_dict=True,
                 **self._select_item_kwargs(kwargs, index, len(input_features)),
@@ -1457,8 +1506,9 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         if pixel_values is None:
             return None
 
+        kwargs.pop("num_image_patches")
         return self._process_vision_input(
-            "image", pixel_values, kwargs.pop("num_image_patches"), **kwargs
+            "image", pixel_values, kwargs.pop("num_image_tokens"), **kwargs
         )
 
     def _process_video_input(self, **kwargs) -> list[torch.Tensor] | None:
@@ -1470,18 +1520,19 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
         kwargs.pop("second_per_grid_ts", None)
         kwargs.pop("use_audio_in_video", None)
+        kwargs.pop("num_video_patches")
         return self._process_vision_input(
-            "video", pixel_values_videos, kwargs.pop("num_video_patches"), **kwargs
+            "video", pixel_values_videos, kwargs.pop("num_video_tokens"), **kwargs
         )
 
     def _process_vision_input(
         self,
         modality: str,
         pixel_values: torch.Tensor,
-        num_patches: torch.Tensor,
+        num_tokens: torch.Tensor,
         **kwargs,
     ) -> list[torch.Tensor]:
-        split_sizes = num_patches.flatten().tolist()
+        split_sizes = num_tokens.flatten().tolist()
         if isinstance(pixel_values, torch.Tensor):
             vision_embeddings = self._get_features(modality, pixel_values, **kwargs)
             if isinstance(vision_embeddings, torch.Tensor):
@@ -1489,9 +1540,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             if len(vision_embeddings) == len(split_sizes):
                 return list(vision_embeddings)
             # Encoders which return one entry per batch row (Transformers >= 5.20.1)
-            return self._split_embeddings(
-                torch.cat(list(vision_embeddings)), split_sizes
-            )
+            return self._split_embeddings(vision_embeddings, split_sizes)
 
         # Items the processor left un-padded arrive as a list once their
         # shapes differ. Encode them one at a time so that none of them is
@@ -1503,9 +1552,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 item.unsqueeze(0),
                 **self._select_item_kwargs(kwargs, index, len(pixel_values)),
             )
-            # Encoders which return one entry per item return a single entry
-            if not isinstance(features, torch.Tensor):
-                features = torch.cat(list(features))
             embeddings.extend(self._split_embeddings(features, [split_sizes[index]]))
         return embeddings
 
@@ -1542,7 +1588,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         # padding images via boolean-mask indexing, LlavaOnevision
         # branches on per-sample batch counts).
         with gpu_sync_allowed():
-            get_modality_features = getattr(self.model, f"get_{modality}_features")
+            get_modality_features = self._get_modality_embeddings(modality)
             features = get_modality_features(pixel_values, return_dict=True, **kwargs)
         embeddings = features.pooler_output
         if not self.deepstack_num_levels:
@@ -1550,7 +1596,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         # Carried alongside the embeddings so the encoder cache keeps them together
         if not (deepstack := getattr(features, "deepstack_features", None)):
             logger.warning_once(
-                "`get_%s_features` returned no `deepstack_features`, so DeepStack "
+                "The %s encoder returned no `deepstack_features`, so DeepStack "
                 "features will be ignored and outputs may be degraded.",
                 modality,
             )
