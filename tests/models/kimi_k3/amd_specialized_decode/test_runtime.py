@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi-K3's specialized decode without running a model: the switch, its widths
 and layers, its refusals (config, loaded weights, caches) and plan() routing.
-Only the bf16-copy marking test needs a visible GPU (it uses dist_init)."""
+Only the bf16-copy marking tests need a visible GPU (they use dist_init)."""
 
 from types import SimpleNamespace
 
@@ -328,6 +328,36 @@ def test_bf16_copy_keeps_the_loaded_weight_beside_the_fp8_one(
     assert torch.equal(kept.unquantized_weight, loaded)
     assert runtime.dense_weight(kept) is kept.unquantized_weight
     assert not hasattr(load(keep=False), "unquantized_weight")
+
+
+class _QuantizedCheckpointMethod:
+    """Stands in for the linear method of a quantized checkpoint, the source of
+    an online linear's requantization."""
+
+
+def test_bf16_copies_refuse_linears_that_requantize_a_checkpoint(
+    default_vllm_config, dist_init
+):
+    """One requantized linear refuses the whole key, before any linear is marked,
+    and the message names the layer, the source and the key."""
+    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    config = _k3_text_config()
+    layers = [_k3_layer_before_load() for _ in range(93)]
+    layers[3].self_attn.o_proj.quant_method.set_requantization_source(
+        _QuantizedCheckpointMethod()
+    )
+    model = SimpleNamespace(config=config, layers=layers, start_layer=0, end_layer=47)
+
+    with pytest.raises(ValueError) as error:
+        runtime.mark_bf16_copies(model)
+
+    message = str(error.value)
+    assert "layer 3 self_attn.o_proj" in message
+    assert "_QuantizedCheckpointMethod" in message
+    assert runtime.BF16_COPIES in message
+    # layer 1 (KDA) precedes the refused layer: its linears were not marked
+    assert not _marked(layers[1].self_attn.o_proj)
+    assert not _marked(layers[3].mlp.shared_experts.down_proj)
 
 
 def test_supported_config_is_accepted(supported_vllm_config):

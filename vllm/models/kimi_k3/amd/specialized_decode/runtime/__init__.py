@@ -360,20 +360,22 @@ def layer_kinds(config) -> dict[int, str]:
     return out
 
 
-def kernel_linears(layer, kind: str) -> list[torch.nn.Module]:
-    """The linears of a kernel layer whose weights K1 / K2 read as bf16."""
+def kernel_linears(layer, kind: str) -> list[tuple[str, torch.nn.Module]]:
+    """The linears of a kernel layer whose weights K1 / K2 read as bf16, as
+    (name in the layer, linear)."""
     m, attn = layer.mlp, layer.self_attn
     shared = getattr(m, "shared_experts", None)
-    linears = [
-        attn.o_proj,
-        getattr(m, "routed_expert_down_proj", None),
-        getattr(m, "routed_expert_up_proj", None),
-        getattr(shared, "gate_up_proj", None),
-        getattr(shared, "down_proj", None),
-    ]
+    linears = {
+        "self_attn.o_proj": attn.o_proj,
+        "mlp.routed_expert_down_proj": getattr(m, "routed_expert_down_proj", None),
+        "mlp.routed_expert_up_proj": getattr(m, "routed_expert_up_proj", None),
+        "mlp.shared_experts.gate_up_proj": getattr(shared, "gate_up_proj", None),
+        "mlp.shared_experts.down_proj": getattr(shared, "down_proj", None),
+    }
     if kind == WHOLE:
-        linears += [attn.in_proj_qkvgfab, attn.f_b_proj]
-    return [linear for linear in linears if linear is not None]
+        linears["self_attn.in_proj_qkvgfab"] = attn.in_proj_qkvgfab
+        linears["self_attn.f_b_proj"] = attn.f_b_proj
+    return [(name, linear) for name, linear in linears.items() if linear is not None]
 
 
 def keep_bf16_copy(linear) -> None:
@@ -403,17 +405,39 @@ def has_bf16_copy(linear) -> bool:
 def mark_bf16_copies(model) -> int:
     """Before the weights load: every online-FP8 linear the kernels read keeps a
     bf16 copy of its loaded weight (`dense_weight`). `model`: the
-    `KimiLinearModel`. Returns the copies' bytes on this rank."""
+    `KimiLinearModel`. Returns the copies' bytes on this rank.
+
+    Refuses, before marking any linear, an online-FP8 linear that requantizes a
+    quantized checkpoint: its copy would be the dequantized weight, which the
+    bytes here (sized from the checkpoint's packed tensor) would undercount, and
+    no such path is tested."""
     from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 
-    nbytes = 0
+    kept, refused = [], []
     for i, kind in layer_kinds(model.config).items():
         if not model.start_layer <= i < model.end_layer:
             continue
-        for linear in kernel_linears(model.layers[i], kind):
-            if isinstance(getattr(linear, "quant_method", None), OnlineLinearBase):
-                keep_bf16_copy(linear)
-                nbytes += linear.weight.numel() * linear.weight.element_size()
+        for name, linear in kernel_linears(model.layers[i], kind):
+            method = getattr(linear, "quant_method", None)
+            if not isinstance(method, OnlineLinearBase):
+                continue
+            source = method.requantization_source
+            if source is None:
+                kept.append(linear)
+            else:
+                refused.append(
+                    f"layer {i} {name} (requantizes {type(source).__name__})"
+                )
+    if refused:
+        raise ValueError(
+            f"{BF16_COPIES} does not support online-FP8 linears that requantize a "
+            f"quantized checkpoint: {'; '.join(refused)}. Drop {BF16_COPIES}, or "
+            "serve a bf16 checkpoint."
+        )
+    nbytes = 0
+    for linear in kept:
+        keep_bf16_copy(linear)
+        nbytes += linear.weight.numel() * linear.weight.element_size()
     return nbytes
 
 
