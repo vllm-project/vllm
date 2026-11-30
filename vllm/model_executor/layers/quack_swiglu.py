@@ -15,11 +15,10 @@ Contract:
   decode GEMMs (below ~16 rows on SM100, ~128 on SM90). The compile pass only
   uses this op on compile ranges whose smallest batch is
   `PassConfig.quack_swiglu_min_tokens` or more.
-- No runtime autotuning: configs come from a fixed M-bucket table (per weight
-  shape on SM90), so a new row count never triggers benchmarking. QuACK
-  compiles one kernel per config (M is symbolic): at most four compiles per
-  table (on SM90, one table per gate_up weight shape), all before CUDA graph
-  capture.
+- No runtime autotuning: configs come from a fixed M-bucket table per gate_up
+  weight shape (a generic table for other shapes), so a new row count never
+  triggers benchmarking. QuACK compiles one kernel per config (M is symbolic):
+  at most eight compiles per table, all before CUDA graph capture.
 - CUDA-graph capturable: no host sync. Besides the output, the dynamic
   scheduler allocates a one-element semaphore, which is capture-safe.
 """
@@ -141,6 +140,121 @@ def _sm90_config(row: tuple[int, ...]):
     )
 
 
+# SM100 (B200) configs per gate_up weight shape (2 * I, K), measured on B200
+# against cuBLAS + SiLU-and-mul (8 weight copies, CUDA graph, candidates
+# interleaved in each timing round): rows of
+# (max_M, tile_m, tile_n, cluster_m, cluster_n, dynamic_persistent); the last
+# row covers all larger M. TP shards have their own entries. Other shapes, and
+# SM103, use the generic buckets below.
+_SM100_TABLES: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {
+    # Llama-3.1-8B (I = 14336, K = 4096)
+    (28672, 4096): (
+        (128, 128, 224, 2, 2, False),
+        (256, 256, 224, 2, 2, False),
+        (384, 128, 192, 2, 1, True),
+        (512, 128, 224, 2, 1, True),
+        (1024, 128, 192, 2, 1, True),
+        (1 << 31, 256, 256, 2, 1, True),
+    ),
+    # Llama-3.1-8B at TP2
+    (14336, 4096): (
+        (128, 128, 224, 2, 1, False),
+        (256, 256, 224, 2, 1, True),
+        (512, 128, 224, 2, 2, False),
+        (1024, 128, 224, 2, 1, True),
+        (2048, 256, 224, 2, 1, True),
+        (1 << 31, 256, 256, 2, 1, False),
+    ),
+    # Llama-3.x-70B (I = 28672, K = 8192)
+    (57344, 8192): (
+        (64, 128, 224, 2, 1, True),
+        (128, 128, 224, 2, 1, False),
+        (256, 256, 224, 2, 1, True),
+        (384, 128, 256, 2, 1, True),
+        (512, 256, 224, 2, 1, False),
+        (1 << 31, 256, 256, 2, 1, True),
+    ),
+    # Llama-3.x-70B at TP2
+    (28672, 8192): (
+        (128, 128, 224, 2, 1, False),
+        (256, 256, 224, 2, 1, True),
+        (384, 128, 224, 2, 1, True),
+        (512, 256, 224, 2, 1, True),
+        (1024, 256, 224, 2, 1, False),
+        (1 << 31, 256, 256, 2, 1, True),
+    ),
+    # Llama-3.x-70B at TP4
+    (14336, 8192): (
+        (128, 128, 224, 2, 1, False),
+        (384, 128, 224, 2, 2, False),
+        (512, 256, 224, 2, 2, False),
+        (1024, 128, 224, 2, 1, True),
+        (2048, 256, 224, 2, 1, False),
+        (1 << 31, 256, 256, 2, 1, True),
+    ),
+    # Llama-3.x-70B at TP8
+    (7168, 8192): (
+        (128, 128, 128, 2, 1, False),
+        (256, 128, 224, 2, 1, True),
+        (384, 128, 192, 2, 2, False),
+        (512, 256, 224, 2, 2, True),
+        (1024, 256, 224, 2, 1, True),
+        (2048, 128, 224, 2, 1, True),
+        (1 << 31, 256, 224, 2, 1, False),
+    ),
+    # Mistral-Small-24B (I = 32768, K = 5120)
+    (65536, 5120): (
+        (128, 128, 192, 2, 1, False),
+        (256, 256, 128, 2, 1, False),
+        (384, 128, 256, 2, 1, True),
+        (512, 256, 256, 2, 1, False),
+        (1024, 256, 128, 2, 1, False),
+        (1 << 31, 256, 256, 2, 1, True),
+    ),
+    # Qwen2.5-7B (I = 18944, K = 3584)
+    (37888, 3584): (
+        (64, 128, 192, 2, 1, True),
+        (128, 128, 192, 2, 1, False),
+        (256, 128, 256, 2, 1, True),
+        (384, 128, 256, 2, 1, False),
+        (1 << 31, 256, 256, 2, 1, True),
+    ),
+    # Qwen3-8B (I = 12288, K = 4096)
+    (24576, 4096): (
+        (128, 128, 192, 2, 1, False),
+        (256, 256, 192, 2, 1, False),
+        (512, 128, 192, 2, 1, True),
+        (1024, 128, 256, 2, 1, True),
+        (2048, 256, 256, 2, 1, True),
+        (1 << 31, 256, 256, 2, 1, False),
+    ),
+    # Qwen3-32B (I = 25600, K = 5120)
+    (51200, 5120): (
+        (128, 128, 192, 2, 1, False),
+        (256, 256, 192, 2, 1, False),
+        (384, 128, 160, 2, 1, False),
+        (1 << 31, 256, 256, 2, 1, True),
+    ),
+}
+
+
+@functools.cache
+def _sm100_config(row: tuple[int, ...]):
+    # Cached per table row for the same reason as _config below.
+    from quack.gemm_config import GemmConfig
+
+    _, tile_m, tile_n, cluster_m, cluster_n, dynamic = row
+    return GemmConfig(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        pingpong=False,
+        is_dynamic_persistent=bool(dynamic),
+        cluster_m=cluster_m,
+        cluster_n=cluster_n,
+        device_capacity=10,
+    )
+
+
 def _bucket(M: int) -> tuple[int, int, bool]:
     if M <= 128:
         return 128, 192, False
@@ -172,9 +286,12 @@ def _config(tile_m: int, tile_n: int, dynamic: bool):
 
 
 def _bucket_config(M: int, w: torch.Tensor | None = None):
+    shape = (w.shape[0], w.shape[1]) if w is not None else None
     if current_platform.is_device_capability(90):
-        shape = (w.shape[0], w.shape[1]) if w is not None else None
         return _sm90_config(_sm90_row(M, shape))
+    if current_platform.is_device_capability(100) and shape in _SM100_TABLES:
+        rows = _SM100_TABLES[shape]
+        return _sm100_config(next(r for r in rows if r[0] >= M))
     return _config(*_bucket(M))
 
 

@@ -206,3 +206,50 @@ def test_sm90_per_shape_table_and_fallback():
     assert _bucket_config(100, known) is not _bucket_config(1000, known)
     assert _bucket_config(200, unknown) is _bucket_config(250, unknown)
     assert _bucket_config(200) is _bucket_config(250, unknown)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(100), reason="SM100 tables only"
+)
+def test_sm100_per_shape_table_and_fallback():
+    from vllm.model_executor.layers.quack_swiglu import (
+        _SM100_TABLES,
+        _bucket,
+        _bucket_config,
+    )
+
+    for key, rows in _SM100_TABLES.items():
+        assert rows[-1][0] == 1 << 31, key
+        assert [r[0] for r in rows] == sorted(r[0] for r in rows), key
+        assert len(rows) <= 8, key
+    known = torch.empty(28672, 4096, device="cuda", dtype=torch.bfloat16)
+    unknown = torch.empty(6144, 1024, device="cuda", dtype=torch.bfloat16)
+    rows = _SM100_TABLES[(28672, 4096)]
+    for M in (16, 128, 129, 300, 1025, 4096):
+        row = next(r for r in rows if r[0] >= M)
+        cfg = _bucket_config(M, known)
+        assert (cfg.tile_m, cfg.tile_n, cfg.cluster_m, cfg.cluster_n) == row[1:5]
+        assert cfg.is_dynamic_persistent == row[5]
+        tile_m, tile_n, dynamic = _bucket(M)
+        cfg = _bucket_config(M, unknown)
+        assert (cfg.tile_m, cfg.tile_n, cfg.is_dynamic_persistent) == (
+            tile_m,
+            tile_n,
+            dynamic,
+        )
+    # QuACK caches launches for a pinned config by id(config): one object per row.
+    assert _bucket_config(129, known) is _bucket_config(256, known)
+    assert _bucket_config(16, known) is not _bucket_config(4096, known)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(100), reason="SM100 tables only"
+)
+@pytest.mark.parametrize("M", [16, 200, 300, 450, 600, 3000])
+def test_sm100_table_numerics(M):
+    # Every distinct row config of one per-shape table, against FP32.
+    torch.manual_seed(0)
+    x = torch.randn(M, 4096, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(28672, 4096, device="cuda", dtype=torch.bfloat16) * 0.02
+    out = torch.ops.vllm.quack_gemm_swiglu(x, w)
+    assert _rel(out, _ref_fp32(x, w)) < 1e-2
