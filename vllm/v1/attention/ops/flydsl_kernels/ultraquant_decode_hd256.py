@@ -5,7 +5,7 @@
 # Production path: scaled FP4×E4M3 QK MFMA, native V CVT, HW V-transpose,
 # Q hoist, strided tile-groups, and in-kernel Walsh-Hadamard for GQA 6/8/16.
 # num_verify_tokens=1 builds the single-wave kernel in this file. Widths 2..8
-# build the four-wave schedule (_build_wide_verify) as a separate compilation,
+# build the four-wave schedule (_build_verify_decode) as a separate compilation,
 # so the width-1 kernel does not contain it. Qwen3.8 MTP k=5 is width 6.
 #
 # AoS slot (D=256, group_size=32 → 8 groups, 272 B):
@@ -120,7 +120,7 @@ def build_ultraquant_decode_hd256_module(
     kernel below. 2..8 build the four-wave schedule, one compilation per width.
     """
     if int(num_verify_tokens) > 1:
-        return _build_wide_verify(
+        return _build_verify_decode(
             num_seqs=num_seqs,
             num_kv_heads=num_kv_heads,
             num_partitions=num_partitions,
@@ -690,10 +690,10 @@ def build_ultraquant_decode_hd256_module(
     return ultraquant_decode_hd256_kernel
 
 
-# --- Four-wave MTP verify schedule (widths 2..8) ---------------------------
+# --- Four-wave verify decode schedule (widths 2..8) ------------------------
 # Compiled only when num_verify_tokens > 1. The single-wave kernel above is
 # the width-1 compilation and does not include this body.
-def _build_wide_verify(
+def _build_verify_decode(
     num_seqs: int,
     num_kv_heads: int,
     num_partitions: int,
@@ -708,7 +708,7 @@ def _build_wide_verify(
     stride_q_head: int | None = None,
     num_verify_tokens: int = 1,
 ):
-    """Build the four-wave UltraQuant D=256 verify kernel.
+    """Build the four-wave UltraQuant D=256 verify decode kernel.
 
     `padded_slot` is the per-(token, head) slot stride in bytes
     (`kv_cache.shape[3]`, >= 272). Cache layout is
