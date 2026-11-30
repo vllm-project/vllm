@@ -2282,7 +2282,6 @@ class MoRIIOConnectorWorker:
         # Retried each step until the mapping is established.
         self._unmatched_write_completions: set[str] = set()
         self._unmatched_write_failures: OrderedDict[TransferId, None] = OrderedDict()
-        # None while the write_recv_timeout timer is off.
         self._write_recv_tracker = (
             _WriteRecvTimeoutTracker()
             if self.moriio_config.write_recv_timeout is not None
