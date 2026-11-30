@@ -753,7 +753,8 @@ class OutputProcessor:
                 if req_state.queue is not None:
                     if final_output is not None:
                         req_state.queue.put(final_output)
-                    req_state.queue.put(STREAM_FINISHED)
+                    else:
+                        req_state.queue.put(STREAM_FINISHED)
             elif req_state.input_chunk_queue:
                 req_state.input_chunk_queue[-1].final = True
             else:
