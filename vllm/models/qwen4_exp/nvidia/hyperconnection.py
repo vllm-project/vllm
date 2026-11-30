@@ -51,8 +51,10 @@ from .ops.hc import (
     hc_down_silu_sm100_supported,
     hc_gate_mix,
     hc_silu,
-    hc_up_gate_mix,
-    hc_up_gate_mix_supported,
+    hc_up_gate_mix_sm90,
+    hc_up_gate_mix_sm90_supported,
+    hc_up_gate_mix_sm100,
+    hc_up_gate_mix_sm100_supported,
 )
 
 
@@ -148,11 +150,15 @@ class GatedResidual(nn.Module):
             return_bias=False,
         )
         w_up = self.input_mix_weight_up.weight
-        self._use_hc_up_gate_mix = not envs.VLLM_BATCH_INVARIANT and (
-            hc_up_gate_mix_supported(w_up, self.hc_count)
-        )
-        self._use_hc_up_gate_mix_small_m = not envs.VLLM_BATCH_INVARIANT and (
+        batch_invariant = envs.VLLM_BATCH_INVARIANT
+        self._use_hc_up_gate_mix_small_m = not batch_invariant and (
             hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
+        )
+        self._use_hc_up_gate_mix_sm100 = not batch_invariant and (
+            hc_up_gate_mix_sm100_supported(w_up, self.hc_count)
+        )
+        self._use_hc_up_gate_mix_sm90 = not batch_invariant and (
+            hc_up_gate_mix_sm90_supported(w_up, self.hc_count)
         )
         if self._use_hc_up_gate_mix_small_m:
             # Covers M <= 32, the largest threshold in _up_gate_mix.
@@ -211,19 +217,18 @@ class GatedResidual(nn.Module):
 
         num_tokens = xn.shape[0]
         w_up = self.input_mix_weight_up.weight
-        sm100 = current_platform.is_device_capability_family(100)
-        if sm100 and self._use_hc_up_gate_mix:
+        if self._use_hc_up_gate_mix_sm100:
             # B300: the small-M kernel beats tcgen05 through M=32, ties to 44.
             if num_tokens <= 32:
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
-            return hc_up_gate_mix(lowrank, xn, w_up)
+            return hc_up_gate_mix_sm100(lowrank, xn, w_up)
 
         # H200: the small-M kernel wins through M=16 (unmeasured elsewhere).
         if num_tokens <= 16:
             return hc_up_gate_mix_small_m(lowrank, xn, w_up)
         # The SM90 Triton kernel targets long prefill (#66791).
-        if self._use_hc_up_gate_mix and num_tokens >= 512:
-            return hc_up_gate_mix(lowrank, xn, w_up)
+        if self._use_hc_up_gate_mix_sm90 and num_tokens >= 512:
+            return hc_up_gate_mix_sm90(lowrank, xn, w_up)
         return self._up_gate_mix_unfused(lowrank, xn)
 
     def _up_gate_mix_unfused(

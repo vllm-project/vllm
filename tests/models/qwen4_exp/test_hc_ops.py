@@ -16,7 +16,8 @@ from vllm.models.qwen4_exp.nvidia.ops.hc import (
     hc_down_silu_sm100,
     hc_gate_mix,
     hc_silu,
-    hc_up_gate_mix,
+    hc_up_gate_mix_sm90,
+    hc_up_gate_mix_sm100,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
@@ -37,15 +38,14 @@ requires_sm90 = pytest.mark.skipif(
     not current_platform.has_device_capability(90),
     reason="fused HC down+SiLU requires SM90+",
 )
-requires_hc_up_gate_mix = pytest.mark.skipif(
-    not (
-        current_platform.is_device_capability(90)
-        or (
-            current_platform.is_device_capability_family(100)
-            and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
-        )
-    ),
-    reason="fused HC up+gate mix requires SM90 or an SM100-family build",
+requires_hc_up_gate_mix_sm100 = pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100)
+    or not hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix"),
+    reason="hc_up_gate_mix_sm100 requires an SM100-family build",
+)
+requires_hc_up_gate_mix_sm90 = pytest.mark.skipif(
+    not current_platform.is_device_capability(90),
+    reason="hc_up_gate_mix_sm90 requires SM90",
 )
 
 
@@ -215,7 +215,11 @@ def test_hc_down_silu_sm100(num_tokens: int) -> None:
 @pytest.mark.parametrize(
     "kernel,num_tokens",
     [
-        pytest.param(hc_up_gate_mix, m, marks=requires_hc_up_gate_mix)
+        pytest.param(hc_up_gate_mix_sm100, m, marks=requires_hc_up_gate_mix_sm100)
+        for m in [1, 512, 1023, 1599, 1600, 4097]
+    ]
+    + [
+        pytest.param(hc_up_gate_mix_sm90, m, marks=requires_hc_up_gate_mix_sm90)
         for m in [1, 512, 1023, 1599, 1600, 4097]
     ]
     # Each small-M row-group count (1-4), with partial and full tiles.
