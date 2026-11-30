@@ -108,6 +108,14 @@ fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError>
         );
     }
 
+    // TODO: return activation scores on the Responses API.
+    if request.return_activation_scores {
+        bail_invalid_request!(
+            param = "return_activation_scores",
+            "`return_activation_scores` is not supported on the Responses API."
+        );
+    }
+
     Ok(())
 }
 
@@ -128,6 +136,15 @@ mod tests {
     fn background_true_is_rejected() {
         let mut request = base_request();
         request.background = Some(true);
+        let error = validate_request(&request).unwrap_err();
+        assert!(matches!(error, ApiError::InvalidRequest { .. }));
+    }
+
+    #[test]
+    fn return_activation_scores_is_rejected() {
+        let mut request = base_request();
+        validate_request(&request).unwrap();
+        request.return_activation_scores = true;
         let error = validate_request(&request).unwrap_err();
         assert!(matches!(error, ApiError::InvalidRequest { .. }));
     }

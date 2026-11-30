@@ -251,6 +251,9 @@ pub struct ChatCompletionRequest {
     /// Skip the first N prompt tokens from the returned routed-expert rows.
     pub routed_experts_prompt_start: Option<u32>,
 
+    /// Return activation monitor scores for each generated token.
+    pub return_activation_scores: Option<bool>,
+
     /// Salt for prefix cache isolation in multi-user environments
     pub cache_salt: Option<String>,
 
@@ -345,6 +348,7 @@ impl Default for ChatCompletionRequest {
             return_prompt_text: None,
             return_weight_versions: None,
             routed_experts_prompt_start: None,
+            return_activation_scores: None,
             cache_salt: None,
             kv_transfer_params: None,
             ec_transfer_params: None,
@@ -401,6 +405,9 @@ pub(super) struct ChatCompletionChoice {
     pub finish_reason: Option<String>,
     pub stop_reason: Option<Value>,
     pub token_ids: Option<Vec<u32>>,
+    /// `[num_tokens][num_outputs]` activation monitor scores, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_scores: Option<Vec<Vec<f64>>>,
     /// The request's routed-expert rows as a base64 NumPy `.npy`, when
     /// `--enable-return-routed-experts` is set.
     pub routed_experts: Option<String>,
@@ -492,6 +499,9 @@ pub(super) struct ChatCompletionStreamChoice {
     pub finish_reason: Option<String>,
     pub stop_reason: Option<Value>,
     pub token_ids: Option<Vec<u32>>,
+    /// Activation monitor scores of this chunk's tokens, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_scores: Option<Vec<Vec<f64>>>,
     /// Set on the final chunk only; covers the whole output.
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
 }

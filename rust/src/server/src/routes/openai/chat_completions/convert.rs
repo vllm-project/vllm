@@ -65,6 +65,11 @@ pub(super) struct ResponseOptions {
     pub return_weight_versions: bool,
     /// Whether the request forces one named function tool.
     pub is_named_tool_choice: bool,
+    /// Whether the caller asked for activation monitor scores.
+    pub return_activation_scores: bool,
+    /// Whether to drop activation scores from the whole response. Set by the
+    /// handler, which knows whether the model's output parser hides reasoning.
+    pub hide_activation_scores: bool,
 }
 
 /// Validate and lower one OpenAI chat completion request into the internal chat
@@ -126,6 +131,7 @@ pub(super) fn prepare_chat_request(
         &request.tool_choice,
         Some(ToolChoice::Object(ToolChoiceObject::Function { .. }))
     );
+    let return_activation_scores = request.return_activation_scores.unwrap_or(false);
 
     // Auto-enable prompt logprobs for non-streaming echo, matching Python vLLM's
     // behavior.
@@ -194,6 +200,7 @@ pub(super) fn prepare_chat_request(
             structured_outputs,
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: request.routed_experts_prompt_start,
+            return_activation_scores,
             vllm_xargs: merge_kv_transfer_params(
                 merge_ec_transfer_params(request.vllm_xargs, request.ec_transfer_params.as_ref()),
                 request.kv_transfer_params.as_ref(),
@@ -243,6 +250,8 @@ pub(super) fn prepare_chat_request(
             return_tokens_as_token_ids: request.return_tokens_as_token_ids,
             return_weight_versions: request.return_weight_versions.unwrap_or(false),
             is_named_tool_choice,
+            return_activation_scores,
+            hide_activation_scores: false,
         },
         chat_request,
     })

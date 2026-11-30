@@ -23,7 +23,9 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, bail_invalid_request};
 
+mod activation_scores;
 mod npy;
+pub(crate) use activation_scores::activation_scores_json;
 pub(crate) use npy::npy_base64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

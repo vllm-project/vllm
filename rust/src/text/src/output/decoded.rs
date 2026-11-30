@@ -141,6 +141,9 @@ pub struct SampledDelta {
     pub logprobs: Option<DecodedLogprobs>,
     /// Sampling support sets aligned with `token_ids`, when requested.
     pub sampling_mask: Option<SamplingMask>,
+    /// Activation monitor scores `[num_tokens, num_outputs]` aligned with
+    /// `token_ids`, when requested.
+    pub activation_scores: Option<WireNdArray>,
 }
 
 /// Internal decoded-text event emitted before higher-level assistant
@@ -231,6 +234,7 @@ pub async fn decoded_text_event_stream(
     // Rows received so far, checked against the token count at the end.
     let mut sampling_mask_row_count: Option<usize> = None;
     let mut routed_experts = AuxOutputRows::default();
+    let mut sampled_activation_scores = AuxOutputRows::default();
     let text_tokenizer = decode_options.detokenize.then_some(tokenizer.as_ref());
 
     while let Some(next) = raw_stream.next().await {
@@ -321,9 +325,11 @@ pub async fn decoded_text_event_stream(
         let mut new_sampling_mask = output.sampling_mask;
         let mut new_weight_versions = output.weight_versions;
         let mut new_routed_experts = output.routed_experts;
+        let mut new_activation_scores = output.activation_scores;
 
         // Trim tokens and logprobs if we matched stop string.
         if let Some(num_tokens) = truncate_tokens_to {
+            new_activation_scores.drop_trailing(new_token_ids.len() - num_tokens)?;
             // Like Python's `_trim_surplus_tokens`, drop the routed-expert
             // rows of the cut tokens from the end of this output's rows.
             new_routed_experts.drop_trailing(new_token_ids.len() - num_tokens)?;
@@ -360,7 +366,9 @@ pub async fn decoded_text_event_stream(
             if let Some(mut mask) = new_sampling_mask.take() {
                 sampled_sampling_mask.get_or_insert_default().rows.append(&mut mask.rows);
             }
+            sampled_activation_scores.append(std::mem::take(&mut new_activation_scores));
         }
+        let new_activation_scores = new_activation_scores.concat()?;
 
         if let Some(reason) = finish_reason {
             if let Some(row_count) = sampling_mask_row_count
@@ -390,6 +398,11 @@ pub async fn decoded_text_event_stream(
             } else {
                 full_decoded
             };
+            let sampled_activation_scores = if intermediate {
+                new_activation_scores
+            } else {
+                std::mem::take(&mut sampled_activation_scores).concat()?
+            };
 
             debug!(
                 finish_reason = ?reason,
@@ -415,6 +428,7 @@ pub async fn decoded_text_event_stream(
                     token_ids: sampled_token_ids,
                     logprobs: sampled_logprobs,
                     sampling_mask: sampled_sampling_mask,
+                    activation_scores: sampled_activation_scores,
                 },
                 finished: Some(Box::new(Finished {
                     usage: TokenUsage {
@@ -443,6 +457,7 @@ pub async fn decoded_text_event_stream(
                     token_ids: new_token_ids,
                     logprobs: decoded_logprobs,
                     sampling_mask: new_sampling_mask,
+                    activation_scores: new_activation_scores,
                 },
                 finished: None,
             })
@@ -622,6 +637,7 @@ mod tests {
                 token_ids: sampled_token_ids,
                 logprobs: None,
                 sampling_mask: None,
+                activation_scores: None,
             },
             finished: finished.map(Box::new),
         }
