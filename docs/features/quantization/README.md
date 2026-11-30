@@ -103,7 +103,6 @@ th:not(:first-child) {
 - ❌ indicates that the quantization method is not supported on the specified hardware.
 - All Intel Gaudi quantization support has been migrated to [vLLM-Gaudi](https://github.com/vllm-project/vllm-gaudi).
 - *Turing does not support Marlin MXFP4.
-- On x86 CPUs with AMX, llm-compressor weight-only FP8 (W8A16) and MXFP4 (W4A16) checkpoints are supported. FP8 MoE layers require 128x128 block-quantized weights.
 
 !!! note
     For information on quantization support on Google TPU, please refer to the [TPU-Inference Feature Matrix](https://docs.vllm.ai/projects/tpu/en/latest/features/#quantization-support) documentation.
