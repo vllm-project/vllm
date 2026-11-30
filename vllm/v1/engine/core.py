@@ -2893,7 +2893,7 @@ class DPEngineCoreProc(EngineCoreProc):
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
-        scheduler_state = self.scheduler.get_dp_state()
+        scheduler_state = self.scheduler.collect_dp_state()
         if (
             scheduler_state is None
             and self.step_counter != 1

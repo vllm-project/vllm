@@ -752,7 +752,7 @@ def _cadenced_dp_engine_core(
     core.step_counter = 0
     core.pending_pause = False
     core.ignore_start_dp_wave = False
-    core.scheduler = MagicMock(**{"get_dp_state.return_value": None})
+    core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
     synced: list[int] = []
 
     def scripted_sync(dp_group, local_state):
@@ -798,7 +798,7 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
     """A scheduler that provides DP state forces the all-reduce every step and
     receives the synced DP state back each time."""
     core, _ = _cadenced_dp_engine_core(monkeypatch, [], dp_sync_interval=32)
-    core.scheduler.get_dp_state.return_value = [1.0, 2.0, 3.0]
+    core.scheduler.collect_dp_state.return_value = [1.0, 2.0, 3.0]
     states = [[4.0] * 3, [1.0, 2.0, 3.0]]
     results = [True, True, False]
 

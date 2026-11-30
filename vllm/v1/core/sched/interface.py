@@ -272,11 +272,12 @@ class SchedulerInterface(ABC):
         """Shutdown the scheduler."""
         raise NotImplementedError
 
-    def get_dp_state(self) -> Sequence[float] | None:
-        """Optional per-rank scheduler state to all-gather across DP ranks
-        this step. Returning a non-None sequence forces a DP state sync on
-        every step, so a scheduler must return a fixed-length sequence on
-        every rank and step, or always None (the default)."""
+    def collect_dp_state(self) -> Sequence[float] | None:
+        """Collect optional per-rank scheduler state to all-gather across DP
+        ranks this step. Called once per step before the DP state sync and may
+        consume per-step state. Returning a non-None sequence forces a DP state
+        sync on every step, so a scheduler must return a fixed-length sequence
+        on every rank and step, or always None (the default)."""
         return None
 
     def update_dp_state(self, dp_state: "SyncedDPState") -> None:  # noqa: B027

@@ -567,7 +567,7 @@ def test_scans_waiting_queues_in_admission_order(policy):
 def test_sync_that_finds_every_rank_idle_releases():
     """A sync that finds every rank idle resets the hold; without the hold no
     DP state is shared."""
-    assert create_scheduler().get_dp_state() is None
+    assert create_scheduler().collect_dp_state() is None
     scheduler, hold = _hold_scheduler()
     _warm(hold, random.Random(0))
     scheduler.update_dp_state(

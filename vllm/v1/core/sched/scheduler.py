@@ -3259,7 +3259,7 @@ class Scheduler(SchedulerInterface):
             )
         return threshold
 
-    def get_dp_state(self) -> Sequence[float] | None:
+    def collect_dp_state(self) -> Sequence[float] | None:
         return None if self.prefill_hold is None else self.prefill_hold.local_row()
 
     def update_dp_state(self, dp_state: SyncedDPState) -> None:
