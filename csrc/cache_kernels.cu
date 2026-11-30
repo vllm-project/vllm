@@ -1,6 +1,8 @@
 #include "torch_utils.h"
 #include "dispatch_utils.h"
 
+#include <torch/csrc/stable/macros.h>
+
 #include "core/utils.hpp"
 #include "core/cuda_compat.h"
 
@@ -872,6 +874,9 @@ void reshape_and_cache(
     const std::string& kv_cache_dtype, torch::stable::Tensor& k_scale,
     torch::stable::Tensor& v_scale, bool interleaved_v) {
   int num_tokens = slot_mapping.size(0);
+  if (num_tokens == 0) {
+    return;
+  }
   int num_heads = key.size(1);
   int head_size = key.size(2);
   int block_size = key_cache.size(3);
@@ -889,6 +894,7 @@ void reshape_and_cache(
 
   DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
                              CALL_RESHAPE_AND_CACHE);
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // KV_T is the data type of key and value tensors.
@@ -943,6 +949,9 @@ void reshape_and_cache_flash(
   // For compatibility with both cases, we use slot_mapping.size(0) as the
   // number of tokens.
   int num_tokens = slot_mapping.size(0);
+  if (num_tokens == 0) {
+    return;
+  }
   int num_heads = key.size(1);
   int head_size = key.size(2);
   int v_head_size = value.size(2);
@@ -1013,6 +1022,7 @@ void reshape_and_cache_flash(
     DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
                                CALL_RESHAPE_AND_CACHE_FLASH_ASYM);
   }
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // KV_T is the data type of key and value tensors.
