@@ -149,22 +149,28 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
-        # Reduced draft vocab: probabilistic rejection sampling indexes draft
-        # logits by target id, so precompute the draft->target column map and a
-        # scratch buffer to scatter logits into target vocab before sampling.
+        # Sampling reads draft columns; verification still reads target columns.
         if self.use_draft_logits and model.draft_id_to_target_id is not None:
-            d2t = model.draft_id_to_target_id
+            d2t = model.draft_id_to_target_id.to(device=self.device, dtype=torch.int64)
             self._d2t_scatter_index = (
-                torch.arange(d2t.shape[0], device=d2t.device) + d2t
+                torch.arange(d2t.shape[0], device=self.device) + d2t
             )
-            # -inf once; the per-step scatter overwrites the draft->target
-            # columns. Kept separate from draft_logits to avoid aliasing.
-            self._draft_scatter_buf = torch.full(
-                (self.max_num_reqs, self.vocab_size),
-                float("-inf"),
-                dtype=self.draft_logits_spec(self.vllm_config)[0],
-                device=self.device,
-            )
+            mapping = self._d2t_scatter_index.cpu()
+            if (
+                not bool(((mapping >= 0) & (mapping < self.vocab_size)).all())
+                or mapping.unique().numel() != mapping.numel()
+            ):
+                raise ValueError(
+                    "DSpark draft vocabulary must map to unique target ids"
+                )
+            # Watermarking continues to consume full-vocabulary logits.
+            if self.draft_watermarker is not None:
+                self._draft_scatter_buf = torch.full(
+                    (self.max_num_reqs, self.vocab_size),
+                    float("-inf"),
+                    dtype=self.draft_logits_spec(self.vllm_config)[0],
+                    device=self.device,
+                )
         self.use_confidence_head = (
             self.enable_adaptive_verification
             and model.model.confidence_head is not None
@@ -178,6 +184,11 @@ class DSparkSpeculator(DFlashSpeculator):
     def supports_batch_sharded_draft_logits(self) -> bool:
         # A model's own sample_sequential kernels write the full-size cache.
         return not hasattr(self.model, "sample_sequential")
+
+    def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+        dtype, fill = super().draft_logits_spec(vllm_config)
+        # Mapped sampling only writes the supported target-vocabulary columns.
+        return dtype, float("-inf") if self._d2t_scatter_index is not None else fill
 
     def _sample_logits(
         self,
@@ -194,9 +205,10 @@ class DSparkSpeculator(DFlashSpeculator):
             draft_ids = greedy_argmax(logits)
             return self.model.map_draft_to_target(draft_ids)
 
-        # Probabilistic sampling and rejection operate in target-vocabulary
-        # space. A reduced draft vocabulary is scattered into its target rows.
-        if self._d2t_scatter_index is not None:
+        vocab_mapping = self._d2t_scatter_index
+        if vocab_mapping is not None:
+            logits = logits.to(self.draft_logits.values.dtype)
+        if vocab_mapping is not None and self.draft_watermarker is not None:
             assert self._draft_scatter_buf is not None
             buf = self._draft_scatter_buf[: logits.shape[0]]
             buf.index_copy_(1, self._d2t_scatter_index, logits.to(buf.dtype))
@@ -230,6 +242,7 @@ class DSparkSpeculator(DFlashSpeculator):
             use_fp64=self.use_fp64_gumbel,
             logits_cache_row_mapping=self.draft_logits.row_mapping,
             bias=bias,
+            vocab_mapping=vocab_mapping,
         )
 
     def _markov_step(
