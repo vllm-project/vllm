@@ -5,6 +5,7 @@ from collections.abc import Awaitable
 from http import HTTPStatus
 from typing import TypeVar
 
+import numpy as np
 from fastapi import Request
 
 from vllm import RequestOutput
@@ -118,6 +119,13 @@ def build_spec_decoding_metrics(
     if metrics is None:
         return None
     return SpeculativeDecodingMetrics(**metrics.to_dict())
+
+
+def activation_scores_as_list(
+    scores: np.ndarray | None,
+) -> list[list[float]] | None:
+    """JSON form of a `CompletionOutput.activation_scores` array."""
+    return scores.tolist() if scores is not None else None
 
 
 class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
