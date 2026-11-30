@@ -46,10 +46,6 @@ pub(super) fn validate_messages_request(request: &MessagesRequest) -> Result<(),
 
 fn reject_unsupported_fields(request: &MessagesRequest) -> Result<(), ApiError> {
     for (field, supplied) in [
-        (
-            "output_config.format",
-            request.output_config.as_ref().is_some_and(|config| config.format.is_some()),
-        ),
         ("output_format", request.output_format.is_some()),
         ("kv_transfer_params", request.kv_transfer_params.is_some()),
         ("ec_transfer_params", request.ec_transfer_params.is_some()),

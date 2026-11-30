@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use serde_json::{Value, json};
+use thiserror_ext::AsReport as _;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
     ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue, GenerationPromptMode,
     ResolvedToolContext, SamplingParams,
 };
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use super::types::{
     AssistantContent, AssistantInputBlock, ClientTool, ClientToolKind, CountTokensRequest,
@@ -27,8 +29,18 @@ pub(super) fn prepare_messages_request(
     validate_messages_request(&body)?;
     request_context.session_id =
         resolve_session_id(&request_context, None, body.vllm_xargs.as_ref());
-    let effort = body.output_config.and_then(|config| config.effort);
-    let mut request = prepare_chat_request(body.input, effort, model, request_context)?;
+    let output_config = body.output_config.unwrap_or_default();
+    let structured_outputs =
+        if let Some(OutputFormat::JsonSchema { schema }) = &output_config.format {
+            let params = StructuredOutputsParams::json(Value::Object(schema.clone()));
+            params.validate().map_err(|error| {
+                ApiError::invalid_request(error.to_report_string(), Some("output_config.format"))
+            })?;
+            Some(params)
+        } else {
+            None
+        };
+    let mut request = prepare_chat_request(body.input, output_config, model, request_context)?;
     request.sampling_params.max_tokens = Some(body.max_tokens);
     request.sampling_params.min_tokens = body.min_tokens;
     request.sampling_params.temperature = body.temperature;
@@ -36,6 +48,7 @@ pub(super) fn prepare_messages_request(
     request.sampling_params.top_k = body.top_k;
     request.sampling_params.watermarking = body.watermarking;
     request.sampling_params.vllm_xargs = body.vllm_xargs;
+    request.sampling_params.structured_outputs = structured_outputs;
     request.decode_options.stop_strings = body.stop_sequences;
     request.decode_options.min_tokens = body.min_tokens.unwrap_or(0);
     request.intermediate = body.stream == Some(true);
@@ -48,25 +61,23 @@ pub(super) fn prepare_count_tokens_request(
     model: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<ChatRequest, ApiError> {
-    let OutputConfig { effort, format } = body.output_config.unwrap_or_default();
-    let mut request = prepare_chat_request(body.input, effort, model, ctx)?;
-    if let Some(OutputFormat::JsonSchema { schema }) = format {
-        request.chat_options.response_format = Some(json!({
-            "type": "json_schema",
-            "json_schema": {"name": "json_schema", "schema": schema},
-        }));
-    }
-    Ok(request)
+    prepare_chat_request(
+        body.input,
+        body.output_config.unwrap_or_default(),
+        model,
+        ctx,
+    )
 }
 
 fn prepare_chat_request(
     mut body: MessagesInput,
-    effort: Option<OutputEffort>,
+    output_config: OutputConfig,
     model: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<ChatRequest, ApiError> {
     body.strip_system_billing_headers();
     validate_messages_input(&body, model)?;
+    let OutputConfig { effort, format } = output_config;
     let (reasoning_effort, thinking_token_budget) = resolve_thinking(body.thinking, effort);
     let mut messages = Vec::new();
     if let Some(system) = body.system {
@@ -95,6 +106,12 @@ fn prepare_chat_request(
         },
         chat_options: ChatOptions {
             reasoning_effort,
+            response_format: format.map(|OutputFormat::JsonSchema { schema }| {
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "json_schema", "schema": schema},
+                })
+            }),
             template_kwargs: body.chat_template_kwargs.unwrap_or_default(),
             generation_prompt_mode: if continuation {
                 GenerationPromptMode::ContinueFinalAssistant

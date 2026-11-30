@@ -8,9 +8,10 @@ use axum::response::sse::Event;
 use futures::{Stream, StreamExt as _};
 use serde::Serialize;
 use vllm_chat::{AssistantBlockKind, ChatEvent, ChatEventStream};
+use vllm_llm::TokenUsage;
 
 use super::finish_message;
-use super::response::{AnthropicError, thinking_signature};
+use super::response::{AnthropicError, convert_usage, thinking_signature};
 use super::types::{MessagesResponse, MessagesUsage, OutputContentBlock, StopDelta};
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, server_error};
@@ -47,14 +48,18 @@ async fn stream_events(
     while let Some(event) = stream.next().await {
         match event.map_err(|error| chat_request_error("Messages stream failed", error))? {
             ChatEvent::Start {
-                prompt_token_ids, ..
+                prompt_token_ids,
+                prompt_cache_usage,
+                ..
             } => {
-                // Report uncached input with the final cache breakdown when enabled.
-                let input_tokens = if options.enable_prompt_tokens_details {
-                    0
-                } else {
-                    prompt_token_ids.len()
-                };
+                let usage = convert_usage(
+                    TokenUsage {
+                        prompt_token_count: prompt_token_ids.len(),
+                        output_token_count: 0,
+                        prompt_cache_usage,
+                    },
+                    options.enable_prompt_tokens_details,
+                );
                 y.yield_ok(MessageStreamEvent::MessageStart {
                     message: Box::new(MessagesResponse {
                         id: request_id.clone(),
@@ -63,12 +68,7 @@ async fn stream_events(
                         model: model.clone(),
                         stop_reason: None,
                         stop_sequence: None,
-                        usage: MessagesUsage {
-                            input_tokens,
-                            output_tokens: 0,
-                            cache_read_input_tokens: None,
-                            cache_creation_input_tokens: None,
-                        },
+                        usage,
                         kv_transfer_params: None,
                         ec_transfer_params: None,
                     }),

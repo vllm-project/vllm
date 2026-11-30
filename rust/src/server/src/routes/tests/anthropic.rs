@@ -389,57 +389,115 @@ async fn streams_thinking_and_tools_in_order_with_named_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn streamed_messages_report_cache_usage_in_final_delta() {
-    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
-        b"engine-openai",
-        |request_id| {
-            RequestBatchOutputs {
-                outputs: vec![
-                    EngineCoreOutput {
-                        prefill_stats: Some(Box::new(PrefillStats {
-                            num_cached_tokens: 2,
-                            num_cache_creation_tokens: 3,
-                            ..Default::default()
-                        })),
-                        ..request_output(request_id, token_ids("a"), None)
-                    },
-                    request_output(
-                        request_id,
-                        token_ids("!"),
-                        Some(EngineCoreFinishReason::Stop),
-                    ),
-                ],
-                ..Default::default()
-            }
-            .into()
-        },
-        |_| {},
+async fn streamed_messages_reports_cache_usage_before_generation_finishes() {
+    let (allow_finish, wait_for_start) = tokio::sync::oneshot::channel();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
         Arc::new(FakeChatBackend::new()),
-    )
-    .await;
-    let app = build_router(Arc::new(
-        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_server_options(
-            ApiServerOptions {
+        |state| {
+            state.with_api_server_options(ApiServerOptions {
                 enable_prompt_tokens_details: true,
                 ..Default::default()
-            },
-        ),
-    ));
+            })
+        },
+        move |dealer, push| {
+            boxed_test_future(async move {
+                let add = recv_engine_message(dealer).await;
+                let request = decode_add_request(&add);
+                let prefill_output = EngineCoreOutput {
+                    prefill_stats: Some(Box::new(PrefillStats {
+                        num_cached_tokens: 2,
+                        num_cache_creation_tokens: 3,
+                        ..Default::default()
+                    })),
+                    ..request_output(&request.request_id, token_ids("a"), None)
+                };
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![prefill_output],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+                wait_for_start.await.unwrap();
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(
+                        &request.request_id,
+                        vec![(token_ids("!"), Some(EngineCoreFinishReason::Stop))],
+                    ),
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+    let app = build_router(state);
     let mut request = messages_request();
     request["stream"] = json!(true);
     let response = call_messages(&app, request).await;
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    engine_task.await.unwrap();
-    let events = sse_json_payloads(std::str::from_utf8(&body).unwrap());
-    let start = &events[0]["message"]["usage"];
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let start = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let start = std::str::from_utf8(&start).unwrap();
+    assert!(start.starts_with("event: message_start\n"), "{start}");
+    allow_finish.send(()).unwrap();
+    let mut rest = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        rest.extend_from_slice(&chunk.unwrap());
+    }
+    engine_task.finish().await;
+    let start_events = sse_json_payloads(start);
+    let start_usage = &start_events[0]["message"]["usage"];
+    let events = sse_json_payloads(std::str::from_utf8(&rest).unwrap());
     let finish = &events[events.len() - 2]["usage"];
-    assert_eq!(start, &json!({"input_tokens": 0, "output_tokens": 0}));
+    assert_eq!(
+        start_usage,
+        &json!({
+            "input_tokens": token_ids("user: Hi\nassistant:").len() - 5,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 2,
+            "cache_creation_input_tokens": 3,
+        })
+    );
     assert_eq!(finish["cache_read_input_tokens"], 2);
     assert_eq!(finish["cache_creation_input_tokens"], 3);
     assert_eq!(
         finish["input_tokens"],
         token_ids("user: Hi\nassistant:").len() - 5
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_forwards_json_schema_to_engine() {
+    let schema =
+        json!({"type": "object", "properties": {"answer": {"const": 42}}, "required": ["answer"]});
+    let expected_schema = schema.clone();
+    let (app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend::new()),
+        move |request| {
+            let sampling_params = request.sampling_params.as_ref().unwrap();
+            let structured_outputs = sampling_params.structured_outputs.as_ref().unwrap();
+            assert_eq!(
+                structured_outputs.params,
+                vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams::json(expected_schema),
+            );
+        },
+    ).await;
+    let mut request = messages_request();
+    request["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
+    let response = call_messages(&app, request).await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -889,8 +947,8 @@ async fn anthropic_request_validation_for_generation_and_counting() {
         ("top_p", json!(1.1)),
         ("min_tokens", json!(1025)),
         (
-            "output_config",
-            json!({"format": {"type": "json_schema", "schema": {}}}),
+            "output_format",
+            json!({"type": "json_schema", "schema": {}}),
         ),
     ] {
         let mut body = messages_request();

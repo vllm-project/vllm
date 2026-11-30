@@ -1239,6 +1239,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockStart {
@@ -1350,6 +1351,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockStart {
@@ -1423,6 +1425,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -1486,6 +1489,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -1548,6 +1552,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -1648,6 +1653,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockStart {
@@ -1795,6 +1801,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::ToolCallStart {
@@ -1871,6 +1878,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![7, 8, 9].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -1944,6 +1952,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![7, 8, 9].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -2034,6 +2043,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -2109,6 +2119,7 @@ mod tests {
             let stream = stream::iter(vec![
                 Ok(ChatEvent::Start {
                     prompt_token_ids: vec![].into(),
+                    prompt_cache_usage: Default::default(),
                     prompt_logprobs: None,
                 }),
                 Ok(ChatEvent::BlockDelta {

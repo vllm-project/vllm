@@ -27,6 +27,12 @@ drop the option to use the default. You can also select `xgrammar` or
 Python's `re`, so validate existing regex patterns and JSON schemas before
 migrating.
 
+## Anthropic Messages API
+
+The Anthropic-compatible `POST /v1/messages` endpoint accepts JSON schemas in
+`output_config.format`. Set `type` to `json_schema` and pass the JSON schema as
+`schema`. Both frontends support this for streaming and non-streaming responses.
+
 ## Online Serving (OpenAI API)
 
 You can generate structured outputs using the OpenAI's [Completions](https://platform.openai.com/docs/api-reference/completions) and [Chat](https://platform.openai.com/docs/api-reference/chat) API.

@@ -9,7 +9,6 @@ import pytest_asyncio
 import requests
 
 from tests.utils import RemoteOpenAIServer
-from vllm import envs
 
 MODEL_NAME = "Qwen/Qwen3-0.6B"
 
@@ -75,14 +74,11 @@ async def test_anthropic_streaming(client: anthropic.AsyncAnthropic):
     )
 
     first_chunk = None
-    final_usage = None
     chunk_count = 0
     async for chunk in resp:
         chunk_count += 1
         if first_chunk is None and chunk.type == "message_start":
             first_chunk = chunk
-        elif chunk.type == "message_delta":
-            final_usage = chunk.usage
         print(chunk.model_dump_json())
 
     assert chunk_count > 0
@@ -91,17 +87,13 @@ async def test_anthropic_streaming(client: anthropic.AsyncAnthropic):
     assert first_chunk.message.usage is not None, (
         "first chunk should include usage stats"
     )
-    assert first_chunk.message.usage.output_tokens == 0
-    if envs.VLLM_USE_RUST_FRONTEND:
-        assert first_chunk.message.usage.input_tokens == 0
-        assert final_usage is not None
-        assert (
-            final_usage.input_tokens
-            + (final_usage.cache_read_input_tokens or 0)
-            + (final_usage.cache_creation_input_tokens or 0)
-        ) > 5
-    else:
-        assert first_chunk.message.usage.input_tokens > 5
+    usage = first_chunk.message.usage
+    assert usage.output_tokens == 0
+    assert (
+        usage.input_tokens
+        + (usage.cache_read_input_tokens or 0)
+        + (usage.cache_creation_input_tokens or 0)
+    ) > 5
 
 
 @pytest.mark.asyncio
@@ -173,39 +165,34 @@ async def test_anthropic_tool_call_streaming(client: anthropic.AsyncAnthropic):
 
 
 @pytest.mark.asyncio
-async def test_anthropic_structured_output(client: anthropic.AsyncAnthropic):
-    response = await client.messages.create(
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_anthropic_structured_output(
+    client: anthropic.AsyncAnthropic, streaming: bool
+):
+    request = dict(
         model="claude-3-7-sonnet-latest",
         max_tokens=1024,
-        messages=[
-            {
-                "role": "user",
-                "content": "Extract the key information from this email:"
-                "John Smith (john@example.com) is interested in our "
-                "Enterprise plan and wants to schedule a demo for next Tuesday at 2pm.",
-            }
-        ],
+        messages=[{"role": "user", "content": "Say hello in plain text."}],
+        extra_body={"temperature": 0.0},
         output_config={
             "format": {
                 "type": "json_schema",
                 "schema": {
                     "type": "object",
-                    "properties": {
-                        "name": {"type": "string"},
-                        "email": {"type": "string"},
-                        "plan_interest": {"type": "string"},
-                        "demo_requested": {"type": "boolean"},
-                    },
-                    "required": ["name", "email", "plan_interest", "demo_requested"],
+                    "properties": {"answer": {"const": 42}},
+                    "required": ["answer"],
                     "additionalProperties": False,
                 },
             }
         },
     )
-    print(response.content[0].text)
-    json_obj = json.loads(response.content[0].text)
-    for key in ["name", "email", "plan_interest", "demo_requested"]:
-        assert key in json_obj, f"Missing key in output: {key}"
+    if streaming:
+        async with client.messages.stream(**request) as stream:
+            response = await stream.get_final_message()
+    else:
+        response = await client.messages.create(**request)
+    text = "".join(block.text for block in response.content if block.type == "text")
+    assert json.loads(text) == {"answer": 42}
 
 
 @pytest.mark.asyncio
@@ -233,15 +220,9 @@ async def test_anthropic_streaming_cache_usage(client: anthropic.AsyncAnthropic)
         assert cache_created >= 0
         assert cache_read >= 0
         assert start_usage is not None
-        if envs.VLLM_USE_RUST_FRONTEND:
-            # The Rust frontend reports the prompt split in message_delta.
-            assert start_usage.input_tokens == 0
-            assert start_usage.cache_read_input_tokens is None
-            assert start_usage.cache_creation_input_tokens is None
-        else:
-            assert start_usage.input_tokens == usage.input_tokens
-            assert start_usage.cache_read_input_tokens == cache_read
-            assert start_usage.cache_creation_input_tokens == cache_created
+        assert start_usage.input_tokens == usage.input_tokens
+        assert start_usage.cache_read_input_tokens == cache_read
+        assert start_usage.cache_creation_input_tokens == cache_created
         return usage
 
     request = dict(
@@ -280,8 +261,14 @@ async def test_anthropic_server_tool_is_rejected(client: anthropic.AsyncAnthropi
             ],
         )
 
-    message = exc_info.value.body["error"]["message"]
-    assert "'web_search_20250305' is not supported" in message
+    assert exc_info.value.status_code == 400
+    error = exc_info.value.body["error"]
+    assert error["type"] in {"Bad Request", "invalid_request_error"}
+    message = error["message"]
+    assert (
+        "'web_search_20250305' is not supported" in message
+        or "only client tools are supported" in message.lower()
+    )
     assert "Field required" not in message
 
 
