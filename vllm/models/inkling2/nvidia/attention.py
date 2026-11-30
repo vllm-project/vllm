@@ -54,6 +54,7 @@ from .lora import add_linear_lora
 from .ops import use_sm100_kernels
 from .ops.attention import (
     _INKLING2_FA4_REL_ATTENTION_KERNEL,
+    decode_kernel_max_query_len,
     gate_sink,
     plan_attention,
     plan_decode_attention,
@@ -370,6 +371,15 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
 
         vllm_config = get_current_vllm_config()
         self.max_decode_query_len = max_decode_query_len(vllm_config)
+        widest = decode_kernel_max_query_len(self.num_heads, self.num_kv_heads)
+        if _aligned_fa4_tiles() and self.max_decode_query_len > widest:
+            # The aligned FA4 tiles skip the decode requests, so the decode
+            # kernel must take them in every batch.
+            raise ValueError(
+                "VLLM_BATCH_INVARIANT on SM100 supports Inkling2 decode and "
+                f"verify requests of up to {widest} tokens for this layer; the "
+                f"speculative config makes them {self.max_decode_query_len}"
+            )
         cache_dtype = vllm_config.cache_config.cache_dtype
         supported: tuple[str, ...] = ("auto", "bfloat16")
         if current_platform.is_device_capability_family(120):
@@ -727,6 +737,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             # tml_fa4 picks a CTA's query tiles from max_seqlen_q times the q
             # heads per KV head, so every launch takes two-tile CTAs, each
             # request in a CTA's first tile.
+            assert num_decodes == md.num_decode_reqs
             cu_seqlens_q, cache_seqlens, block_table = md.fa4_tiles
             max_query_len = _FA4_TILE_ROWS
         _INKLING2_FA4_REL_ATTENTION_KERNEL(

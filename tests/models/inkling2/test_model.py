@@ -260,6 +260,38 @@ def test_tiny_looped_model_batch_invariant(
             assert steps(again[i]) == target, f"target {i} changed with a cache hit"
 
 
+def test_batch_invariant_rejects_verify_wider_than_decode_kernel(tmp_path, monkeypatch):
+    """Batch-invariant mode on SM100 hands FA4 only the requests after the
+    decodes (position-aligned tiles), so it refuses a speculative config
+    whose verify requests the decode kernel can't take (here 12 query heads
+    per KV head: at most 5 queries, 8 with 7 draft tokens)."""
+    from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
+
+    if not use_sm100_kernels():
+        pytest.skip("aligned FA4 tiles are SM100-only")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    # In-process engine, so the model's error reaches the caller.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    config = copy.deepcopy(TINY_CONFIG)
+    config["text_config"]["num_attention_heads"] = 24
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="requests of up to 5 tokens"):
+        LLM(
+            speculative_config={"method": "dspark", "num_speculative_tokens": 7},
+            model=str(tmp_path),
+            load_format="dummy",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            gpu_memory_utilization=0.035,
+            max_num_batched_tokens=256,
+            max_model_len=2048,
+            max_num_seqs=4,
+            limit_mm_per_prompt={"image": 0},
+        )
+    cleanup_dist_env_and_memory()
+
+
 def test_loop_serving_options_validation(tmp_path):
     """The pass-count and shared-cache options need a variable-loop
     checkpoint, and DSpark the checkpoint's pass count; looped checkpoints

@@ -389,6 +389,11 @@ def _fa4_order() -> bool:
     return envs.VLLM_BATCH_INVARIANT and use_sm100_kernels()
 
 
+def decode_kernel_max_query_len(num_heads: int, num_kv_heads: int) -> int:
+    """The widest request (in queries) `rel_decode_attention` takes."""
+    return _VERIFY_BLOCK_M // (num_heads // num_kv_heads)
+
+
 def plan_decode_attention(
     is_local: bool,
     num_reqs: int,
@@ -409,7 +414,7 @@ def plan_decode_attention(
     but never less than one CTA per SM. The count depends only on the batch,
     not the KV lengths, so it holds for every replay of a CUDA graph.
     """
-    if max_query_len > _VERIFY_BLOCK_M // (num_heads // num_kv_heads):
+    if max_query_len > decode_kernel_max_query_len(num_heads, num_kv_heads):
         return 0
     if envs.VLLM_BATCH_INVARIANT:
         # One split: every request reads its keys in one order, as in prefill
