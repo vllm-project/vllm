@@ -17,8 +17,8 @@ const MAX_JSON_NESTING: usize = 64;
 /// tag structure, such as the tool-call tags built by output parsers.
 const STRUCTURAL_TAG_WRAPPER_NESTING: usize = 16;
 
-/// Reject a JSON schema that exceeds the supported nesting depth.
-pub fn check_json_schema_nesting(schema: &Value) -> Result<()> {
+/// Reject a JSON schema nested more than [`MAX_JSON_NESTING`] levels deep.
+pub(super) fn check_json_schema(schema: &Value) -> Result<()> {
     ensure_within(exceeds(schema, MAX_JSON_NESTING))
 }
 

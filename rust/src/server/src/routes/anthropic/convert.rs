@@ -8,9 +8,7 @@ use vllm_chat::{
     ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue, GenerationPromptMode,
     ResolvedToolContext, SamplingParams,
 };
-use vllm_engine_core_client::protocol::structured_outputs::{
-    StructuredOutputsParams, check_json_schema_nesting,
-};
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use super::types::{
     AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage, MessagesInput,
@@ -31,11 +29,6 @@ pub(super) fn prepare_messages_request(
     validate_messages_request(&body)?;
     request_context.session_id =
         resolve_session_id(&request_context, None, body.vllm_xargs.as_ref());
-    let structured_outputs = body.input.output_config.as_ref().and_then(|config| {
-        config.format.as_ref().map(|OutputFormat::JsonSchema { schema }| {
-            StructuredOutputsParams::json(Value::Object(schema.clone()))
-        })
-    });
     let mut request = prepare_chat_request(body.input, model, request_context)?;
     request.sampling_params.max_tokens = Some(body.max_tokens);
     request.sampling_params.min_tokens = body.min_tokens;
@@ -44,7 +37,6 @@ pub(super) fn prepare_messages_request(
     request.sampling_params.top_k = body.top_k;
     request.sampling_params.watermarking = body.watermarking;
     request.sampling_params.vllm_xargs = body.vllm_xargs;
-    request.sampling_params.structured_outputs = structured_outputs;
     request.decode_options.stop_strings = body.stop_sequences;
     request.decode_options.min_tokens = body.min_tokens.unwrap_or(0);
     request.intermediate = body.stream == Some(true);
@@ -60,17 +52,20 @@ pub(super) fn prepare_chat_request(
     input.strip_system_billing_headers();
     validate_messages_input(&input, model)?;
     let OutputConfig { effort, format } = input.output_config.unwrap_or_default();
-    let response_format = match format {
+    let (response_format, structured_outputs) = match format {
         Some(OutputFormat::JsonSchema { schema }) => {
-            let schema = Value::Object(schema);
-            check_json_schema_nesting(&schema).map_err(|error| {
+            let params = StructuredOutputsParams::json(Value::Object(schema));
+            params.validate().map_err(|error| {
                 ApiError::invalid_request(error.to_report_string(), Some("output_config.format"))
             })?;
-            let mut format = json!({"type": "json_schema", "json_schema": {"name": "json_schema"}});
-            format["json_schema"]["schema"] = schema;
-            Some(format)
+            let schema = params.constraint.as_json().expect("constructed with a JSON schema");
+            let format = json!({
+                "type": "json_schema",
+                "json_schema": {"name": "json_schema", "schema": schema},
+            });
+            (Some(format), Some(params))
         }
-        None => None,
+        None => (None, None),
     };
     let reasoning_effort = effort.map(EffortValue::from);
     let (reasoning_effort, thinking_token_budget) = match input.thinking {
@@ -105,6 +100,7 @@ pub(super) fn prepare_chat_request(
         messages,
         sampling_params: SamplingParams {
             thinking_token_budget,
+            structured_outputs,
             ..Default::default()
         },
         chat_options: ChatOptions {
