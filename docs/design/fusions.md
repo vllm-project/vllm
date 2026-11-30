@@ -363,7 +363,9 @@ boundary there, and smaller batches compile exactly as without it. It is skipped
 with one QuACK gated GEMM that writes the packed FP4 values and block scales directly. It runs for batches of at least
 `quack_swiglu_nvfp4_min_tokens` tokens (default 128); smaller batches run the original two ops with bit-identical
 results. The dispatch is inside the op, so no compile range is added. With quack-kernels 0.6.5 the gate_up weight is
-also kept in an interleaved copy (about the size of gate_up); a later QuACK release removes it.
+also kept in an interleaved copy (about the size of gate_up); a later QuACK release removes it. Only
+SiLU MLPs whose down_proj is NVFP4 get this memory; other MLPs (for example GELU models such as Gemma 3) are left
+as they are.
 
 ```bash
 vllm serve Qwen/Qwen3-32B -cc.pass_config.fuse_gemm_swiglu_quack=True

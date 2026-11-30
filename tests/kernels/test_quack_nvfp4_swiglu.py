@@ -79,6 +79,29 @@ class _Layer(torch.nn.Module):
         self.output_partition_sizes = [inter, inter]
 
 
+class _Mlp(torch.nn.Module):
+    """gate_up + a down projection that consumes one half of it."""
+
+    def __init__(self, w, wsf, inter):
+        super().__init__()
+        self.gate_up_proj = _Layer(w, wsf, inter)
+        self.down_proj = torch.nn.Module()
+        self.down_proj.prefix = "model.layers.0.mlp.down_proj"
+        self.down_proj.weight, self.down_proj.weight_scale = w, wsf
+        self.down_proj.input_size_per_partition = inter
+
+
+def _as_cute_dsl(monkeypatch, *layers):
+    """Kernel discovery is covered by the real-model reload test."""
+    from vllm.model_executor.layers import quack_swiglu
+
+    monkeypatch.setattr(
+        quack_swiglu,
+        "_cute_dsl_nvfp4_kernel",
+        lambda m: m if any(m is x for x in layers) else None,
+    )
+
+
 def _quack(M, inter, xq, xsf, wq, wsf, alpha, gs, min_tokens=0):
     q, sf = ops.create_fp4_output_tensors(M, inter, xq.device, True)
     torch.ops.vllm.quack_nvfp4_gemm_swiglu(
@@ -218,11 +241,9 @@ def test_operands_built_only_by_the_post_load_hook(monkeypatch):
 
     M, K, inter = 128, 1024, 3072
     xq, xsf, wq, wsf, alpha, ref, gs = _setup(M, K, inter, seed=7, register=False)
-    model = torch.nn.Sequential(_Layer(wq, wsf, inter))
-    # Kernel discovery is covered by the real-model reload test.
-    monkeypatch.setattr(
-        quack_swiglu, "_cute_dsl_nvfp4_kernel", lambda m: m if m is model[0] else None
-    )
+    model = _Mlp(wq, wsf, inter)
+    _as_cute_dsl(monkeypatch, model.gate_up_proj, model.down_proj)
+    monkeypatch.setattr(quack_swiglu, "_model_activation", lambda: "silu")
     key = (wq.data_ptr(), wsf.data_ptr())
     off = VllmConfig(compilation_config=CompilationConfig())
     with set_current_vllm_config(off):
@@ -524,10 +545,9 @@ def test_no_operand_when_the_pass_cannot_run(monkeypatch):
     from vllm.model_executor.layers import quack_swiglu
 
     _, _, wq, wsf, _, _, _ = _setup(128, 1024, 3072, seed=13, register=False)
-    model = torch.nn.Sequential(_Layer(wq, wsf, 3072))
-    monkeypatch.setattr(
-        quack_swiglu, "_cute_dsl_nvfp4_kernel", lambda m: m if m is model[0] else None
-    )
+    model = _Mlp(wq, wsf, 3072)
+    _as_cute_dsl(monkeypatch, model.gate_up_proj, model.down_proj)
+    monkeypatch.setattr(quack_swiglu, "_model_activation", lambda: "silu")
     pass_config = PassConfig(fuse_gemm_swiglu_quack=True, fuse_act_quant=True)
 
     def build(mode, lora=False):
@@ -542,13 +562,55 @@ def test_no_operand_when_the_pass_cannot_run(monkeypatch):
             quack_swiglu.refresh_nvfp4_gate_up_weights(model)
         built = bool(quack_swiglu._NVFP4_WEIGHTS)
         quack_swiglu._NVFP4_WEIGHTS.clear()
-        model[0].__dict__.pop("_quack_nvfp4_key", None)
+        model.gate_up_proj.__dict__.pop("_quack_nvfp4_key", None)
         return built
 
     assert build(CompilationMode.VLLM_COMPILE)
     assert not build(CompilationMode.NONE)
     assert not build(CompilationMode.STOCK_TORCH_COMPILE)
     assert not build(CompilationMode.VLLM_COMPILE, lora=True)
+
+
+def test_no_operand_for_mlps_the_pass_cannot_rewrite(monkeypatch):
+    """The pattern needs silu_and_mul_nvfp4_quant: a GELU MLP (Gemma 3) or a
+    down projection without NVFP4 input is never rewritten, so the hook builds
+    nothing for it (on 0.6.5 the copy is about the gate_up size)."""
+    from transformers import Gemma3TextConfig, Qwen3Config
+
+    from vllm.config import (
+        CompilationConfig,
+        PassConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.model_executor.layers import quack_swiglu
+
+    gemma = quack_swiglu._gated_activation(Gemma3TextConfig())
+    assert gemma == "gelu_pytorch_tanh"
+    assert quack_swiglu._gated_activation(Qwen3Config()) == "silu"
+
+    _, _, wq, wsf, _, _, _ = _setup(128, 1024, 3072, seed=17, register=False)
+    model = _Mlp(wq, wsf, 3072)
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            pass_config=PassConfig(fuse_gemm_swiglu_quack=True, fuse_act_quant=True)
+        )
+    )
+
+    def built(act, *cute_dsl):
+        _as_cute_dsl(monkeypatch, *cute_dsl)
+        monkeypatch.setattr(quack_swiglu, "_model_activation", lambda: act)
+        with set_current_vllm_config(config):
+            quack_swiglu.refresh_nvfp4_gate_up_weights(model)
+        result = bool(quack_swiglu._NVFP4_WEIGHTS)
+        quack_swiglu._NVFP4_WEIGHTS.clear()
+        model.gate_up_proj.__dict__.pop("_quack_nvfp4_key", None)
+        return result
+
+    both = (model.gate_up_proj, model.down_proj)
+    assert not built(gemma, *both)
+    assert not built("silu", model.gate_up_proj)
+    assert built("silu", *both)
 
 
 def test_concat_output_scale_paths_agree(monkeypatch):

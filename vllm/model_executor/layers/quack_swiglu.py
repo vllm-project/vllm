@@ -342,12 +342,13 @@ def _nvfp4_fusion_enabled() -> bool:
     )
 
 
-def prepare_nvfp4_gate_up(layer: torch.nn.Module) -> None:
+def prepare_nvfp4_gate_up(layer: torch.nn.Module, fusable: bool = True) -> None:
     """Build, refresh or drop the QuACK weight operand of one NVFP4 linear
     whose weights are in their final storage.
 
     Only `gate_up_proj` layers with equal halves and GPU-resident weights get
-    an operand; the op runs the original two ops for everything else. The
+    an operand, and only when `fusable` (the pass can rewrite their MLP); the
+    op runs the original two ops for everything else. The
     operand (the interleaved block scales, or a full interleaved copy on older
     QuACK) is built here so that its memory is counted before the KV-cache
     budget is set, refreshed in place when the same storage is loaded again,
@@ -356,7 +357,8 @@ def prepare_nvfp4_gate_up(layer: torch.nn.Module) -> None:
     w, wsf = layer.weight, layer.weight_scale
     sizes = getattr(layer, "output_partition_sizes", None)
     ok = (
-        getattr(layer, "prefix", "").endswith("gate_up_proj")
+        fusable
+        and getattr(layer, "prefix", "").endswith("gate_up_proj")
         and sizes is not None
         and len(sizes) == 2
         and sizes[0] == sizes[1]
@@ -402,16 +404,71 @@ def _cute_dsl_nvfp4_kernel(layer: torch.nn.Module):
     return None
 
 
+def _gated_activation(hf_text_config) -> str | None:
+    """The MLP activation a model config names (Gemma: `hidden_activation`)."""
+    return getattr(hf_text_config, "hidden_activation", None) or getattr(
+        hf_text_config, "hidden_act", None
+    )
+
+
+def _model_activation() -> str | None:
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    if config is None or config.model_config is None:
+        return None
+    return _gated_activation(config.model_config.hf_text_config)
+
+
+def _unfusable_reason(
+    act: str | None, gate_up: torch.nn.Module, parent: torch.nn.Module | None
+) -> str | None:
+    """Why the pass cannot rewrite this gate_up layer's MLP, or None.
+
+    The pattern needs `silu_and_mul_nvfp4_quant`, which exists only for a SiLU
+    MLP whose down projection takes NVFP4 input. The down projection is found
+    by shape (it consumes one half of gate_up), not by name: the Transformers
+    backend keeps the model's own names."""
+    if act not in ("silu", "swish"):
+        return f"activation {act}, not SiLU"
+    half = (getattr(gate_up, "output_partition_sizes", None) or [None])[0]
+    if parent is None or not any(
+        m is not gate_up
+        and getattr(m, "input_size_per_partition", None) == half
+        and _cute_dsl_nvfp4_kernel(m) is not None
+        for m in parent.children()
+    ):
+        return "down projection is not a cute-dsl NVFP4 linear"
+    return None
+
+
 def refresh_nvfp4_gate_up_weights(model: torch.nn.Module) -> None:
     """Post-load hook, called by `finalize_model_weights` after every load
     and reload path (checkpoint, layerwise, in place), when each layer's
     weights are in their final storage."""
     if not _nvfp4_fusion_enabled():
         return
+    act = _model_activation()
+    modules = dict(model.named_modules())
+    skipped: dict[str, int] = {}
     before = set(_NVFP4_WEIGHTS)
-    for layer in model.modules():
-        if _cute_dsl_nvfp4_kernel(layer) is not None:
-            prepare_nvfp4_gate_up(layer)
+    for name, layer in modules.items():
+        if _cute_dsl_nvfp4_kernel(layer) is None:
+            continue
+        reason = None
+        if getattr(layer, "prefix", "").endswith("gate_up_proj"):
+            parent = modules.get(name.rpartition(".")[0])
+            reason = _unfusable_reason(act, layer, parent)
+            if reason is not None:
+                skipped[reason] = skipped.get(reason, 0) + 1
+        prepare_nvfp4_gate_up(layer, fusable=reason is None)
+    if skipped:
+        logger.info(
+            "QuACK NVFP4 SwiGLU: no weight operands for %d gate_up layers "
+            "(%s); the fusion pass cannot rewrite them.",
+            sum(skipped.values()),
+            "; ".join(skipped),
+        )
     new = [v for k, v in _NVFP4_WEIGHTS.items() if k not in before]
     if new:
         # Interleaved block scales; on QuACK releases without
