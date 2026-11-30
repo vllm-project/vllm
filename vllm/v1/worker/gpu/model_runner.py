@@ -1565,7 +1565,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get query_start_loc.
         # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
-        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        # Under PCP a FULL graph's num_reqs is rank-local; the global batch is
+        # partitioned after this, so it must still hold every request.
+        num_reqs_padded = max(batch_desc.num_reqs or num_reqs, num_reqs)
         query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
