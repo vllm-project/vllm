@@ -4,7 +4,7 @@
 
 import pickle
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, ClassVar, Self, cast
 
 import pybase64 as base64
 import torch
@@ -23,6 +23,7 @@ from vllm.distributed.weight_transfer.base import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.weight_transfer.base import VLLMLoRAWeightSyncClient
 from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     PackedIpcConsumer,
@@ -155,6 +156,11 @@ class IPCWeightTransferEngine(
         local_args[6] = self.device.index
         return rebuild_cuda_tensor(*local_args)
 
+    @property
+    def supports_lora_weight_updates(self) -> bool:
+        """Whether this engine can receive a complete adapter without reloading."""
+        return not self.packed
+
     def init_transfer_engine(self, init_info: IPCWeightTransferInitInfo) -> None:
         """Initialize the weight transfer mechanism. No data-plane rendezvous is
         needed for IPC; this just records the trainer-supplied wire params so the
@@ -202,11 +208,18 @@ class IPCWeightTransferEngine(
                         device key and its native reconstruction arguments.
 
         """
-        # Use the worker's assigned device rather than the ambient current
-        # device: the receive path is no longer wrapped in
-        # `with torch.device(self.device)` by the caller, so the current device
-        # is not guaranteed to match self.device. The IPC tensors must be
-        # rebuilt on the device the model lives on.
+        weights = self.receive_tensors(update_info)
+        if weights:
+            self.model.load_weights(weights)
+
+    def receive_tensors(
+        self, update_info: IPCWeightTransferUpdateInfo
+    ) -> list[tuple[str, torch.Tensor]]:
+        """Rebuild IPC tensors without applying them to the base model.
+
+        Unpacked tensors alias the trainer's storage. A consumer that retains
+        or transforms them must first copy them into its own storage.
+        """
         if self.packed:
             assert self._packed_consumer is not None, (
                 "packed IPC receive_weights called outside "
@@ -221,8 +234,6 @@ class IPCWeightTransferEngine(
                 chunk_capacity=update_info.chunk_capacity,
                 last=update_info.last,
             )
-            if not weights:  # a chunk may complete no tensor
-                return
         else:
             assert isinstance(update_info.ipc_handles, list)
             weights = []
@@ -241,7 +252,7 @@ class IPCWeightTransferEngine(
                 weight = self._rebuild_ipc_tensor(ipc_handle[physical_device_id])
                 weights.append((name, weight))
 
-        self.model.load_weights(weights)
+        return weights
 
     def shutdown(self) -> None:
         self._packed_consumer = None
@@ -279,6 +290,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         self.device_index = torch.accelerator.current_device_index()
         self.device = torch.device(current_platform.device_type, self.device_index)
         self.gpu_uuid = self._get_device_key()
+        self._pending_lora_exports: list[torch.Tensor] | None = None
 
     def _get_device_key(self) -> str:
         """Return the physical-device key used by the colocated worker."""
@@ -331,6 +343,139 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
             self.client.finish_weight_update()
         self._post_send_sync()
         del weight_refs
+
+    def send_lora_weights(self, request: dict) -> None:
+        """Send a complete, frozen adapter through the LoRA update APIs.
+
+        Call on every colocated trainer rank, with identical metadata. The
+        caller must keep the source unchanged while its snapshot is exported.
+        Packed transfers are not supported for LoRA updates yet.
+        """
+        from vllm.lora.weight_update import LoRAWeightUpdateRequest
+
+        if self.packed:
+            raise ValueError("LoRA IPC updates require packed=False")
+        if self._pending_lora_exports is not None:
+            raise RuntimeError("A previous IPC transfer was not acknowledged")
+        assert self.source is not None
+        spec = None
+        error = None
+        try:
+            spec = LoRAWeightUpdateRequest(**request)
+            metadata = self.source.metadata
+            if (
+                [m.name for m in metadata] != spec.names
+                or [str(m.dtype).removeprefix("torch.") for m in metadata]
+                != spec.dtype_names
+                or [list(m.shape) for m in metadata] != spec.shapes
+            ):
+                raise ValueError("LoRA source metadata differs from the manifest")
+        except Exception as exc:
+            error = str(exc)
+        identity = (
+            repr(
+                (
+                    spec.update_id,
+                    spec.lora_name,
+                    spec.lora_int_id,
+                    spec.version,
+                    spec.expected_version,
+                    spec.schema_key,
+                )
+            )
+            if spec is not None
+            else None
+        )
+        self._check_lora_export_status(error, identity)
+        assert spec is not None
+        weight_refs: list[torch.Tensor] = []
+        handles: list[dict[str, tuple]] = []
+        error = None
+        source_device = (
+            torch.device("cpu") if self.device.type == "cpu" else self.device
+        )
+        try:
+            for index, (name, tensor) in enumerate(self.source.iter_full()):
+                if index >= len(spec.names) or (
+                    name != spec.names[index]
+                    or list(tensor.shape) != spec.shapes[index]
+                    or str(tensor.dtype).removeprefix("torch.")
+                    != spec.dtype_names[index]
+                    or tensor.device != source_device
+                ):
+                    raise ValueError("LoRA source tensors differ from the manifest")
+                weight = tensor.detach().clone(memory_format=torch.contiguous_format)
+                if not torch.isfinite(weight).all().item():
+                    raise ValueError(f"LoRA tensor {name!r} contains non-finite values")
+                weight_refs.append(weight)
+                _, args = torch.multiprocessing.reductions.reduce_tensor(weight)
+                handles.append({self.gpu_uuid: args})
+            if len(weight_refs) != len(spec.names):
+                raise ValueError("LoRA source did not provide every declared tensor")
+            torch.accelerator.synchronize()
+        except Exception as exc:
+            error = str(exc)
+        self._check_lora_export_status(error, identity)
+        handles = self._all_gather_and_merge_handles(handles)
+        client = cast("VLLMLoRAWeightSyncClient", self.client)
+        self._pending_lora_exports = weight_refs
+        outcome: list[tuple[str | None, bool]] = [(None, True)]
+        try:
+            if self.is_sender:
+                started = False
+                try:
+                    client.start_lora_weight_update(request)
+                    started = True
+                    client.update_lora_weights(
+                        {
+                            **asdict(
+                                IPCWeightTransferUpdateInfo(
+                                    names=spec.names,
+                                    dtype_names=spec.dtype_names,
+                                    shapes=spec.shapes,
+                                    ipc_handles=handles,
+                                )
+                            ),
+                            "update_id": spec.update_id,
+                        }
+                    )
+                    client.finish_lora_weight_update(spec.update_id)
+                except Exception as exc:
+                    outcome[0] = (str(exc), not started)
+                    if started:
+                        try:
+                            client.abort_lora_weight_update(spec.update_id)
+                        except Exception:
+                            pass
+                        else:
+                            outcome[0] = (str(exc), True)
+            if torch.distributed.is_initialized():
+                torch.distributed.broadcast_object_list(outcome, src=0)
+            error, release_exports = outcome[0]
+            self._post_send_sync()
+            if release_exports:
+                self._pending_lora_exports = None
+            if error is not None:
+                raise RuntimeError(f"IPC LoRA update failed: {error}")
+        finally:
+            # Unacknowledged exports stay owned by this engine: a timeout does
+            # not prove the worker has finished opening or reading the handles.
+            del weight_refs
+
+    @staticmethod
+    def _check_lora_export_status(error: str | None, identity: str | None) -> None:
+        statuses = [(error, identity)]
+        if torch.distributed.is_initialized():
+            gathered: list[tuple[str | None, str | None] | None] = [
+                None
+            ] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(gathered, (error, identity))
+            statuses = [status for status in gathered if status is not None]
+        errors = [status[0] for status in statuses if status[0] is not None]
+        if errors:
+            raise ValueError(f"LoRA export validation failed: {errors}")
+        if len({status[1] for status in statuses}) != 1:
+            raise ValueError("All trainer ranks must use the same LoRA update manifest")
 
     # ---- data plane (runs on all ranks; only the sender ships) ----
 

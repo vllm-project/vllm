@@ -4,10 +4,15 @@
 import pytest
 import torch
 from safetensors.torch import save_file
+from transformers import Qwen3Config
 
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+from vllm.config.lora import LoRAConfig
 from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.utils import parse_fine_tuned_lora_name
+from vllm.lora.weight_update import LoRAWeightUpdateRequest, LoRAWeightUpdateSession
+from vllm.lora.worker_manager import WorkerLoRAManager
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
 from vllm.model_executor.models.utils import WeightsMapper
 
@@ -226,3 +231,149 @@ def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank):
             weights.lora_b, disk.loras[name].lora_b, rtol=0, atol=0
         )
         assert weights.scaling == disk.loras[name].scaling
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"names": []}, "nonempty and unique"),
+        ({"names": "not-a-tensor-list"}, "nonempty and unique"),
+        (
+            {"names": ["x.lora_A.weight", "x.lora_A.weight"]},
+            "nonempty and unique",
+        ),
+        (
+            {
+                "names": [
+                    "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
+                ],
+                "dtype_names": ["float32"],
+                "shapes": [[2, 4]],
+            },
+            "Missing LoRA A/B pair",
+        ),
+        ({"shapes": [[3, 4], [4, 2]]}, "does not match rank"),
+        ({"shapes": [[True, 4], [4, 2]]}, "positive 2D shape"),
+        ({"shapes": ["2x4", [4, 2]]}, "positive 2D shape"),
+        ({"dtype_names": ["int64", "int64"]}, "Unsupported LoRA tensor dtype"),
+        ({"version": 2, "expected_version": 2}, "newer than expected_version"),
+        (
+            {
+                "peft_config": {
+                    "r": 2,
+                    "lora_alpha": float("nan"),
+                    "target_modules": ["q_proj"],
+                }
+            },
+            "Invalid LoRA configuration",
+        ),
+        (
+            {
+                "peft_config": {
+                    "r": 2,
+                    "lora_alpha": 4,
+                    "target_modules": ["q_proj"],
+                    "use_dora": True,
+                }
+            },
+            "does not yet support DoRA",
+        ),
+    ],
+)
+def test_lora_weight_update_rejects_invalid_manifest(overrides, message):
+    """Reject incomplete or incompatible revisions before importing IPC storage."""
+    prefix = "base_model.model.model.layers.0.self_attn.q_proj"
+    fields = {
+        "update_id": "policy-1",
+        "lora_name": "policy",
+        "lora_int_id": 1,
+        "version": 1,
+        "expected_version": None,
+        "peft_config": {"r": 2, "lora_alpha": 4, "target_modules": ["q_proj"]},
+        "names": [f"{prefix}.lora_A.weight", f"{prefix}.lora_B.weight"],
+        "dtype_names": ["float32", "float32"],
+        "shapes": [[2, 4], [4, 2]],
+    }
+    with pytest.raises(ValueError, match=message):
+        LoRAWeightUpdateRequest(**(fields | overrides))
+
+
+@pytest.mark.parametrize(
+    "expert_path", ["experts.0", "routed_experts.0", "shared_expert", "shared_experts"]
+)
+def test_lora_weight_update_rejects_experts_before_loader_filtering(expert_path):
+    """Reject mixed revisions before an expert loader could drop their tensors."""
+    prefix = "base_model.model.model.layers.0"
+    modules = [f"{prefix}.linear_attn.o_proj", f"{prefix}.mlp.{expert_path}.down_proj"]
+    with pytest.raises(
+        ValueError, match="Expert LoRA weight updates are not supported"
+    ):
+        LoRAWeightUpdateRequest(
+            update_id="policy-1",
+            lora_name="policy",
+            lora_int_id=1,
+            version=1,
+            expected_version=None,
+            peft_config={
+                "r": 2,
+                "lora_alpha": 4,
+                "target_modules": ["o_proj", "down_proj"],
+            },
+            names=[
+                f"{module}.lora_{side}.weight"
+                for module in modules
+                for side in ("A", "B")
+            ],
+            dtype_names=["bfloat16"] * 4,
+            shapes=[[2, 4], [4, 2]] * 2,
+        )
+
+
+def test_lora_weight_update_staging_owns_tensors_and_rejects_nonfinite(tmp_path):
+    """The receive boundary must isolate storage before LoRA can scale B in place."""
+    Qwen3Config(
+        architectures=["Qwen3ForCausalLM"],
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=32,
+        max_position_embeddings=32,
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            max_model_len=16,
+            dtype="float32",
+        ),
+        device_config=DeviceConfig(device="cpu"),
+        lora_config=LoRAConfig(max_lora_rank=8, lora_dtype=torch.float32),
+    )
+    manager = WorkerLoRAManager(config, torch.device("cpu"), {})
+    prefix = "base_model.model.model.layers.0.self_attn.q_proj"
+    request = LoRAWeightUpdateRequest(
+        update_id="owned-1",
+        lora_name="policy",
+        lora_int_id=1,
+        version=1,
+        expected_version=None,
+        peft_config={"r": 2, "lora_alpha": 4, "target_modules": ["q_proj"]},
+        names=[f"{prefix}.lora_A.weight", f"{prefix}.lora_B.weight"],
+        dtype_names=["float32", "float32"],
+        shapes=[[2, 16], [16, 2]],
+    )
+    session = LoRAWeightUpdateSession(manager, request, torch.device("cpu"))
+    source = torch.arange(32, dtype=torch.float32).reshape(2, 16)
+    original = source.clone()
+    session.consume([(request.names[0], source)])
+    source.zero_()
+    torch.testing.assert_close(
+        session._tensors[request.names[0]], original, rtol=0, atol=0
+    )
+    with pytest.raises(ValueError, match="nonfinite"):
+        session.consume([(request.names[1], torch.full((16, 2), torch.nan))])
+    session.abort()
+    assert session.state == "aborted"
