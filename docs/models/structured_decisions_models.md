@@ -411,10 +411,12 @@ it, as `Lfm3VlForD1Decision`.
 vllm serve LiquidAI/d1-2B --logprobs-mode raw_logprobs
 ```
 
-- Each question is read in its own forward pass, with the whole prompt read
-  both ways, so answers match `model.system_one(..., set_size=1)`. The
-  reference's default reads up to 16 questions of a state in one pass, which
-  gives slightly different answers.
+- A request's questions are read in packs of `d1_set_size` (16 for d1-2B),
+  one forward pass a pack, as the checkpoint's own `pack_set` lays them out:
+  the state reads every question both ways and each question reads the state
+  and itself. Answers match `model.system_one()` at its default `set_size`.
+  A checkpoint with `d1_attention: prompt` reads each question in its own
+  pass.
 - Label scores are divided by the temperature in the checkpoint's
   `calibration.json`; without the file they are used as they are.
 - `noul`, `choice` and `score` are served. Multi-select choices and the
@@ -423,9 +425,11 @@ vllm serve LiquidAI/d1-2B --logprobs-mode raw_logprobs
   reference defaults to the median level. The per-level probabilities are
   returned, so either can be computed.
 - `images` are shrunk to at most `d1_vision_max_pixels` (1,638,400 for
-  d1-2B; 1024 x 1024 when the config has none). Each prompt is prefilled in one step on the Triton attention
-  backend, with prefix caching and chunked prefill off; speculative decoding
-  and KV transfer are not supported.
+  d1-2B; 1024 x 1024 when the config has none). Each prompt is prefilled in
+  one step on the Triton attention backend, with prefix caching and chunked
+  prefill off; speculative decoding and KV transfer are not supported.
+- `--max-logprobs` is raised to at least 52, so a pack can score a 26-option
+  choice at its question's last token.
 - A checkpoint whose `d1_attention` is anything but `prompt` or `set` fails to
   load, since reading it causally would give wrong answers.
 
