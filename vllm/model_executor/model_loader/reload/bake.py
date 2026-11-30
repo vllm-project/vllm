@@ -166,7 +166,17 @@ class _PlanSink:
         start = dest.storage_offset() * dest.dtype.itemsize
         shape, stride, size = tuple(dest.shape), tuple(dest.stride()), dest.itemsize
         stop = byte_span(start, shape, stride, size)[1] if dest.numel() else start
-        self.copies[name].append(Copy(src, key, start, shape, stride, dest.dtype, stop))
+        self.copies[name].append(
+            Copy(
+                src=src,
+                storage=key,
+                byte_offset=start,
+                shape=shape,
+                stride=stride,
+                dtype=dest.dtype,
+                byte_stop=stop,
+            )
+        )
         return dest
 
     def value_read(self, trace: TraceTensor) -> NoReturn:

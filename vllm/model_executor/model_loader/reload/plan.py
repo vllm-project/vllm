@@ -288,7 +288,10 @@ def _write(
         return None, ()
     containing = targets.containing(copy.storage, copy.byte_offset, copy.byte_stop)
     if not containing:
-        raise Fallback("copies into a tensor that is not a checkpoint tensor")
+        raise Fallback(
+            "copies outside the bytes of any one checkpoint tensor "
+            "(e.g. its loader re-viewed it in another dtype)"
+        )
     target = containing[0]
     if any(
         t.byte_offset > target.byte_offset or target.byte_stop > t.byte_stop
