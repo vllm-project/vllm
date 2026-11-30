@@ -705,6 +705,15 @@ class KVConnectorBase_V1(ABC):
         """
         return False, None
 
+    def get_num_finished_retained_tokens(self, request: "Request") -> int:
+        """Trailing computed tokens of a finished `request` whose attention
+        windows the scheduler keeps when it frees out-of-window blocks before
+        `request_finished`, e.g. for a prompt tail the consumer recomputes.
+
+        Only the freeing boundary moves; `request.num_computed_tokens` does not.
+        """
+        return 0
+
     def register_finished_partial_tail(
         self,
         request: "Request",

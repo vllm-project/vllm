@@ -1354,6 +1354,9 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
         def request_finished_all_groups(self, request, block_ids):
             return False, None
 
+        def get_num_finished_retained_tokens(self, request):
+            return 0
+
     scheduler = object.__new__(Scheduler)
     scheduler.connector = _Connector()
     scheduler.vllm_config = SimpleNamespace(
