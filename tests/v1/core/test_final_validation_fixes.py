@@ -228,7 +228,7 @@ def test_a5_async_evidence_waits_for_late_transfer_completion():
     (still_held,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
     assert set(still_held) == held_blocks
 
-    r2 = create_request(request_id=1, num_tokens=128)
+    r2 = create_request(request_id=2, num_tokens=128)
     scheduler.add_request(r2)
     outn = scheduler.schedule()
     (other_blocks,) = scheduler.kv_cache_manager.get_block_ids(r2.request_id)
