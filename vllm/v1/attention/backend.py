@@ -481,6 +481,11 @@ class CommonAttentionMetadata:
     where bidirectional attention should apply. None for text-only
     batches or non-PrefixLM models. A request's ranges must not overlap."""
 
+    mm_req_set_states: dict[int, int] | None = None
+    """PrefixLM question sets: request index to its state length. Such a
+    request's `mm_req_doc_ranges` are its questions; its state sees and is seen
+    by every token, and each question sees only the state and itself."""
+
     rswa_prefix_lens: torch.Tensor | None = None
     """(batch_size,) per-request prefix length (prompt/image token count) for
     Reference Sliding Window Attention (R-SWA). Tokens with logical index below

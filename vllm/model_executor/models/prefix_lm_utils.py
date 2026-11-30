@@ -9,7 +9,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.core.sched.prefix_lm_scheduler import prefix_lm_len
+from vllm.v1.core.sched.prefix_lm_scheduler import prefix_lm_len, prefix_lm_set
 from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpecKind
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -30,6 +30,7 @@ class PrefixLMMixin(DefaultModelState):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.blocks: dict[str, list[tuple[int, int]]] = {}
+        self.set_states: dict[str, int] = {}
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
         # A FULL graph applies no ranges, so only one-token decodes may run in one.
@@ -53,16 +54,23 @@ class PrefixLMMixin(DefaultModelState):
             return
         ids = new_req_data.prompt_token_ids
         prefix_len = prefix_lm_len(new_req_data.sampling_params, ids)
-        if prefix_len is not None:
-            assert ids is not None
-            blocks = [(0, prefix_len - 1)]
-            if prefix_len < len(ids):
-                blocks.append((prefix_len, len(ids) - 1))
-            self.blocks[new_req_data.req_id] = blocks
+        if prefix_len is None:
+            return
+        assert ids is not None
+        req_id = new_req_data.req_id
+        packed = prefix_lm_set(new_req_data.sampling_params, ids)
+        if packed is not None and prefix_len == len(ids):
+            self.set_states[req_id], self.blocks[req_id] = packed
+            return
+        blocks = [(0, prefix_len - 1)]
+        if prefix_len < len(ids):
+            blocks.append((prefix_len, len(ids) - 1))
+        self.blocks[req_id] = blocks
 
     def remove_request(self, req_id: str) -> None:
         super().remove_request(req_id)
         self.blocks.pop(req_id, None)
+        self.set_states.pop(req_id, None)
 
     def prepare_attn(
         self,
@@ -128,6 +136,11 @@ class PrefixLMMixin(DefaultModelState):
             is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
             # A FULL graph runs one-token queries, which the blocks leave causal.
             mm_req_doc_ranges=None if cudagraph_mode == CUDAGraphMode.FULL else ranges,
+            mm_req_set_states=(
+                None
+                if cudagraph_mode == CUDAGraphMode.FULL
+                else self._set_state_lens(input_batch)
+            ),
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
             req_idx=input_batch.idx_mapping_np,
@@ -155,10 +168,19 @@ class PrefixLMMixin(DefaultModelState):
                 input_batch.num_computed_prefill_tokens_np[i]
                 + input_batch.num_scheduled_tokens[i]
             )
-            if end <= blocks[-1][1] and end != blocks[0][1] + 1:
+            packed = req_id in self.set_states
+            if end <= blocks[-1][1] and (packed or end != blocks[0][1] + 1):
                 raise RuntimeError(
                     f"PrefixLM request {req_id} is scheduled up to token "
                     f"{end}, inside one of its blocks {blocks}"
                 )
             ranges[i] = blocks
         return ranges or None
+
+    def _set_state_lens(self, input_batch: InputBatch) -> dict[int, int] | None:
+        states = {
+            i: self.set_states[req_id]
+            for i, req_id in enumerate(input_batch.req_ids)
+            if input_batch.is_prefilling_np[i] and req_id in self.set_states
+        }
+        return states or None
