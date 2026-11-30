@@ -258,6 +258,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             self.prefix_lm_seqused_k = CpuGpuBuffer(n, dtype=torch.int32, device=device)
             self.prefix_lm_rows = CpuGpuBuffer(n, dtype=torch.int64, device=device)
             self.prefix_lm_block_table: torch.Tensor | None = None
+            # build() refills the page-locked staging arrays and copies them to
+            # the GPU asynchronously. With async scheduling or pipeline
+            # parallelism several steps are in flight, so wait for the previous
+            # step's copies before overwriting the arrays (as in #64165).
+            self.prefix_lm_copied = torch.cuda.Event(blocking=True)
         self.rswa_window = model_config.rswa_window
         # R-SWA restages prefix lengths in build(), which the no-op
         # update_draft_decode_metadata() does not refresh.
@@ -369,6 +374,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         if seq_lens is None:
             return None
         query_start_loc = common_attn_metadata.query_start_loc_cpu.tolist()
+        self.prefix_lm_copied.synchronize()
         cu_seqlens_q = self.prefix_lm_cu_seqlens_q.np
         seqused_k = self.prefix_lm_seqused_k.np
         rows = self.prefix_lm_rows.np
@@ -404,9 +410,12 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         torch.index_select(
             block_table, 0, self.prefix_lm_rows.copy_to_gpu(n), out=out[:n]
         )
+        cu_seqlens_q_gpu = self.prefix_lm_cu_seqlens_q.copy_to_gpu(n + 1)
+        seqused_k_gpu = self.prefix_lm_seqused_k.copy_to_gpu(n)
+        self.prefix_lm_copied.record()
         return PrefixLMFASegments(
-            cu_seqlens_q=self.prefix_lm_cu_seqlens_q.copy_to_gpu(n + 1),
-            seqused_k=self.prefix_lm_seqused_k.copy_to_gpu(n),
+            cu_seqlens_q=cu_seqlens_q_gpu,
+            seqused_k=seqused_k_gpu,
             block_table=out[:n],
             max_seqlen_q=max_q,
             max_seqlen_k=max_k,
