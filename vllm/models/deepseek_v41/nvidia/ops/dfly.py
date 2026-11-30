@@ -1,10 +1,130 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Gather the accepted target context without modifying its paged KV cache."""
+"""DFly2 context gathering and attentive correction."""
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
+
+
+@triton.jit
+def _block_attention(
+    query,
+    keys,
+    context,
+    gate,
+    gate_bias,
+    rel_bias,
+    sink,
+    output,
+    KEY_STRIDE: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    SLOT: tl.constexpr,
+    BIAS_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    batch = row // HEADS
+    head = row % HEADS
+    d = tl.arange(0, DIM)
+    k = tl.arange(0, BLOCK)
+    q = tl.load(query + row * DIM + d).to(tl.float32)
+    kv = tl.load(
+        keys + batch.to(tl.int64) * KEY_STRIDE + k[:, None] * DIM + d[None, :],
+        k[:, None] <= SLOT,
+        other=0,
+    ).to(tl.float32)
+    bias = tl.load(rel_bias + head * BIAS_STRIDE + SLOT - k, k <= SLOT, other=0)
+    logits = tl.sum(kv * q[None, :], 1) * DIM**-0.5 + bias
+    logits = tl.where(k <= SLOT, logits, float("-inf"))
+    sink_value = tl.load(sink + head)
+    maximum = tl.maximum(tl.max(logits, 0), sink_value)
+    p = tl.exp(logits - maximum)
+    p = p / (tl.sum(p, 0) + tl.exp(sink_value - maximum))
+    read = tl.sum(p[:, None] * kv, 0)
+    g = tl.load(gate + row).to(tl.float32)
+    g += tl.load(gate_bias + head * BIAS_STRIDE + SLOT)
+    g = tldevice.tanh(g)
+    ctx = tl.load(context + row * DIM + d).to(tl.float32)
+    tl.store(output + row * DIM + d, ctx + g * read)
+
+
+def dfly_block_attention(
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    context: torch.Tensor,
+    gate: torch.Tensor,
+    gate_bias: torch.Tensor,
+    rel_bias: torch.Tensor,
+    sink: torch.Tensor,
+    slot: int,
+) -> torch.Tensor:
+    """Read the causal block with its own sink, then gate it into the context."""
+    batch, heads, dim = query.shape
+    assert dim == 512 and 0 <= slot < keys.shape[1] <= gate_bias.shape[1]
+    assert query.is_contiguous() and context.is_contiguous() and gate.is_contiguous()
+    assert keys.stride(1) == dim and keys.stride(2) == 1
+    assert gate_bias.stride() == rel_bias.stride() and gate_bias.stride(1) == 1
+    output = torch.empty_like(query)
+    _block_attention[(batch * heads,)](
+        query,
+        keys,
+        context,
+        gate,
+        gate_bias,
+        rel_bias,
+        sink,
+        output,
+        KEY_STRIDE=keys.stride(0),
+        HEADS=heads,
+        DIM=dim,
+        SLOT=slot,
+        BIAS_STRIDE=gate_bias.stride(0),
+        BLOCK=triton.next_power_of_2(slot + 1),
+        enable_fp_fusion=False,
+    )
+    return output
+
+
+@triton.jit(do_not_specialize=["R"])
+def _map_replay_rows(
+    source,
+    replay,
+    output,
+    N: tl.constexpr,
+    R,
+    BLOCK: tl.constexpr,
+):
+    i = tl.arange(0, BLOCK)
+    row = tl.load(source + i, i < N, other=-1)
+    left = tl.full((BLOCK,), 0, tl.int32)
+    right = tl.full((BLOCK,), R, tl.int32)
+    while tl.max(right - left, 0) > 0:
+        mid = (left + right) // 2
+        value = tl.load(replay + mid, (i < N) & (mid < R), other=-1)
+        less = value < row
+        left = tl.where((left < right) & less, mid + 1, left)
+        right = tl.where((left < right) & ~less, mid, right)
+    value = tl.load(replay + left, (i < N) & (left < R), other=-1)
+    tl.store(output + i, tl.where((left < R) & (value == row), left, -1), i < N)
+
+
+def map_dfly_replay_rows(
+    source: torch.Tensor, replay: torch.Tensor, *, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Map target rows into the sorted decoder-replay snapshot, or -1 if absent."""
+    output = torch.empty_like(source) if out is None else out
+    if source.numel():
+        _map_replay_rows[(1,)](
+            source,
+            replay,
+            output,
+            N=source.numel(),
+            R=replay.numel(),
+            BLOCK=triton.next_power_of_2(source.numel()),
+        )
+    return output
 
 
 @triton.jit
@@ -22,18 +142,22 @@ def _gather_context(
     NUM_BLOCKS: tl.constexpr,
     RECORD: tl.constexpr,
     TABLE_STRIDE: tl.constexpr,
+    TABLE_ROWS: tl.constexpr,
     TABLE_COLS: tl.constexpr,
     TOPK_STRIDE: tl.constexpr,
     TOPK_ROWS: tl.constexpr,
     OUTPUT_STRIDE: tl.constexpr,
     INDEX_STRIDE: tl.constexpr,
     WIDTH: tl.constexpr,
+    QUERY_WIDTH: tl.constexpr,
+    TAIL: tl.constexpr,
+    TAIL_BLOCK: tl.constexpr,
     OFFSET: tl.constexpr,
     WINDOW: tl.constexpr,
 ):
     request = tl.program_id(0) // WIDTH
     column = tl.program_id(0) % WIDTH
-    enabled = tl.load(active + request)
+    enabled = tl.load(active + request) & (request < TABLE_ROWS)
     anchor = tl.load(anchors + request)
     if WINDOW:
         position = anchor - WIDTH + column
@@ -93,6 +217,15 @@ def _gather_context(
         indices + request.to(tl.int64) * INDEX_STRIDE + OFFSET + column,
         tl.where(valid, output_row, -1),
     )
+    if QUERY_WIDTH and column == 0:
+        padding = tl.arange(0, TAIL_BLOCK)
+        index = OFFSET + WIDTH + padding
+        query_index = request.to(tl.int64) * OUTPUT_STRIDE + index
+        tl.store(
+            indices + request.to(tl.int64) * INDEX_STRIDE + index,
+            tl.where(enabled & (padding < QUERY_WIDTH), query_index, -1),
+            padding < TAIL,
+        )
 
 
 def gather_dfly_context(
@@ -110,12 +243,15 @@ def gather_dfly_context(
     width: int,
     window: bool,
     replay_rows: torch.Tensor | None = None,
+    query_width: int = 0,
 ) -> None:
     """Gather top-k or the preceding SWA window into a request-local BF16 buffer.
 
-    The caller supplies only the current batch's block tables. Rejected target
-    tokens, inactive requests and invalid sparse indices produce zero KV and
-    an index of -1, including when the buffers held another request previously.
+    Rejected tokens, inactive requests, invalid sparse indices and rows without
+    a block table produce zero KV and an index of -1, including when the buffers
+    held another request previously.
+    With `query_width`, also initialize query indices and clear index padding;
+    the draft attention writes the query KV before reading it.
     """
     if cache.dtype != torch.uint8 or cache.shape[-1] not in (528, 584):
         raise ValueError("DFly2 requires the FP8 DeepSeek-V4/V4.1 KV record")
@@ -125,17 +261,11 @@ def gather_dfly_context(
     assert offset + width <= output.shape[1]
     assert offset + width <= indices.shape[1]
     batch = output.shape[0]
-    assert batch <= block_table.shape[0]
+    assert not query_width or window
+    assert offset + width + query_width <= output.shape[1]
     if not window and replay_rows is not None:
-        # Decoder replay snapshots use compact rows; proposal inputs use the
-        # original target batch rows. Replay keeps rows in ascending order.
-        if replay_rows.numel():
-            rows = torch.searchsorted(replay_rows, source_rows).clamp_max(
-                replay_rows.numel() - 1
-            )
-            source_rows = torch.where(replay_rows[rows] == source_rows, rows, -1)
-        else:
-            source_rows = torch.full_like(source_rows, -1)
+        source_rows = map_dfly_replay_rows(source_rows, replay_rows)
+    tail = indices.shape[1] - offset - width
     _gather_context[(batch * width,)](
         cache,
         block_table,
@@ -150,12 +280,16 @@ def gather_dfly_context(
         NUM_BLOCKS=cache.shape[0],
         RECORD=cache.shape[-1],
         TABLE_STRIDE=block_table.stride(0),
+        TABLE_ROWS=block_table.shape[0],
         TABLE_COLS=block_table.shape[1],
         TOPK_STRIDE=topk.stride(0),
         TOPK_ROWS=topk.shape[0],
         OUTPUT_STRIDE=output.stride(0) // 512,
         INDEX_STRIDE=indices.stride(0),
         WIDTH=width,
+        QUERY_WIDTH=query_width,
+        TAIL=tail,
+        TAIL_BLOCK=triton.next_power_of_2(max(tail, 1)),
         OFFSET=offset,
         WINDOW=window,
         num_warps=4,

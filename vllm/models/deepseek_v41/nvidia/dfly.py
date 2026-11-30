@@ -35,10 +35,17 @@ from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.models.deepseek_v41.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v41.dfly_config import DeepseekV41DFlySpeculatorConfig
 from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2, round_up
 from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
 
-from .model import DeepseekV4DecoderLayer
+from .model import DeepseekV4DecoderLayer, _use_sequence_parallel
+from .ops.dfly import dfly_block_attention
+from .ops.mhc import (
+    boundary_all_reduce,
+    mhc_all_reduce_ready,
+    supports_ampere_mhc_overlap,
+)
 
 
 class DFlyQuantConfig(DeepseekV4FP8Config):
@@ -204,7 +211,14 @@ class DFlyAttention(DFlyMLA):
 
 
 class DFlyDecoderLayer(DeepseekV4DecoderLayer):
-    def __init__(self, vllm_config: VllmConfig, prefix: str):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        *,
+        mhc_stream: torch.cuda.Stream | None = None,
+        fuse_mhc_all_reduce: bool = False,
+    ):
         hf = vllm_config.model_config.hf_config
         super().__init__(
             vllm_config,
@@ -214,6 +228,8 @@ class DFlyDecoderLayer(DeepseekV4DecoderLayer):
                 hf.index_topk,
                 dtype=torch.int32,
             ),
+            mhc_stream=mhc_stream,
+            fuse_mhc_all_reduce=fuse_mhc_all_reduce,
         )
         attn_prefix = f"{prefix}.attn"
         # The replacement reads target KV and owns no paged cache. Remove the
@@ -223,6 +239,7 @@ class DFlyDecoderLayer(DeepseekV4DecoderLayer):
             if name == attn_prefix or name.startswith(f"{attn_prefix}."):
                 del context[name]
         self.attn = DFlyAttention(vllm_config, attn_prefix)
+        self.attn.wo_b.reduce_results = not fuse_mhc_all_reduce
 
 
 class DFlyAttentiveCorrection(DFlyMLA):
@@ -255,20 +272,19 @@ class DFlyAttentiveCorrection(DFlyMLA):
         )
         q, _ = self.rotary_emb(positions.contiguous(), q)
         block_kv[:, slot].copy_(self.block_kv(combined, positions))
-        keys = block_kv[:, : slot + 1].float()
-        logits = torch.einsum("bhd,bkd->bhk", q.float(), keys) * self.head_dim**-0.5
-        logits = logits + self.block_rel_bias[:, : slot + 1].flip(-1)
-        total = torch.logaddexp(
-            torch.logsumexp(logits, dim=-1, keepdim=True),
-            self.block_sink[None, :, None],
-        )
-        block_read = torch.einsum("bhk,bkd->bhd", torch.exp(logits - total), keys)
-        gate = torch.tanh(
-            self.block_gate(combined).float() + self.block_gate_bias[:, slot]
-        )
+        gate = self.block_gate(combined)
         assert self.context is not None
         read = self.context.attend(q, self.attn_sink, block=False)
-        read = (read.float() + gate.unsqueeze(-1) * block_read).to(q.dtype)
+        read = dfly_block_attention(
+            q,
+            block_kv,
+            read,
+            gate,
+            self.block_gate_bias,
+            self.block_rel_bias,
+            self.block_sink,
+            slot,
+        )
         return self.project_output(read, positions)
 
 
@@ -334,9 +350,25 @@ class DFlyModel(nn.Module):
         self.hc_mult = hf.hc_mult
         self.query_width = hf.dfly_config["block_size"]
         self.embed_tokens = None
+        mhc_stream = (
+            torch.cuda.Stream()
+            if current_platform.is_device_capability(90)
+            and supports_ampere_mhc_overlap(config)
+            else None
+        )
+        self.fuse_mhc_all_reduce = (
+            mhc_stream is not None
+            and not _use_sequence_parallel(config)
+            and mhc_all_reduce_ready()
+        )
         self.layers = nn.ModuleList(
             [
-                DFlyDecoderLayer(config, prefix=f"{prefix}.layers.{i}")
+                DFlyDecoderLayer(
+                    config,
+                    prefix=f"{prefix}.layers.{i}",
+                    mhc_stream=mhc_stream,
+                    fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                )
                 for i in range(hf.num_hidden_layers)
             ]
         )
@@ -355,6 +387,8 @@ class DFlyModel(nn.Module):
             hidden, residual, post, res, pre, _ = layer(
                 hidden, positions, input_ids, pre, post, res, residual
             )
+        if self.fuse_mhc_all_reduce:
+            hidden = boundary_all_reduce(hidden)
         hidden = mhc_post_tilelang(hidden, residual, post, res)
         return self.final_norm(hc_collapse_triton(hidden, pre))
 
@@ -369,7 +403,17 @@ class DFlyDeepseekV41DraftModel(nn.Module):
         self.config = vllm_config.model_config.hf_config
         self.model = DFlyModel(vllm_config, f"{prefix}.model" if prefix else "model")
         self.lm_head = None
-        self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        from .specialized_decode.ampere.columns import (
+            AmpereLogitsProcessor,
+            column_gathers_ready,
+        )
+
+        logits_cls = (
+            AmpereLogitsProcessor
+            if current_platform.is_device_capability(90) and column_gathers_ready()
+            else LogitsProcessor
+        )
+        self.logits_processor = logits_cls(self.config.vocab_size)
         self.logits_processor.use_all_gather = True
 
     def embed_input_ids(self, input_ids):

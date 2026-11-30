@@ -305,3 +305,50 @@ def test_attentive_correction_matches_causal_block_reference(
             torch.testing.assert_close(
                 block[:, slot], expected_keys[-1], atol=0.016, rtol=0.016
             )
+
+
+@pytest.mark.parametrize(
+    "batch,heads,width,slot,scale",
+    [
+        (1, 8, 6, 1, 1.0),
+        (7, 16, 6, 3, 0.01),
+        (32, 8, 6, 5, 100.0),
+        (2, 64, 16, 15, 1.0),
+    ],
+)
+@torch.inference_mode()
+def test_fused_block_read_preserves_sinks_gates_and_causality(
+    batch, heads, width, slot, scale
+):
+    """Unread future slots must not affect correction, even with extreme logits."""
+    from vllm.models.deepseek_v41.nvidia.ops.dfly import dfly_block_attention
+
+    torch.manual_seed(17)
+    # Offset allocations exercise views used by sequential correction.
+    q = torch.randn(batch * heads * 512 + 1, device="cuda", dtype=torch.bfloat16)
+    q = q[1:].view(batch, heads, 512).mul_(scale)
+    keys = torch.randn(batch, width, 512, device="cuda", dtype=torch.bfloat16)
+    keys[:, slot + 1 :] = torch.nan
+    original_keys = keys.clone()
+    context = torch.randn_like(q)
+    context[0].zero_()
+    gate = torch.randn(batch, heads, device="cuda", dtype=torch.bfloat16)
+    gate_bias = torch.randn(heads, 16, device="cuda")
+    gate_bias[0, slot] = 20
+    gate_bias[-1, slot] = -20
+    rel_bias = torch.randn_like(gate_bias)
+    sink = torch.linspace(-80, 80, heads, device="cuda")
+    actual = dfly_block_attention(
+        q, keys, context, gate, gate_bias, rel_bias, sink, slot
+    )
+
+    kv = keys[:, : slot + 1].double()
+    scores = torch.einsum("bhd,bkd->bhk", q.double(), kv) / 512**0.5
+    scores += rel_bias[:, : slot + 1].flip(-1).double()
+    scores = torch.cat((scores, sink[None, :, None].expand(batch, -1, -1)), -1)
+    probs = scores.softmax(-1)[..., :-1]
+    block_read = torch.einsum("bhk,bkd->bhd", probs, kv)
+    g = (gate.double() + gate_bias[:, slot].double()).tanh()
+    expected = (context.double() + g[..., None] * block_read).bfloat16()
+    torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.008)
+    torch.testing.assert_close(keys, original_keys, atol=0, rtol=0, equal_nan=True)

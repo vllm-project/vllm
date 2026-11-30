@@ -22,7 +22,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
 )
 
 from .dfly import DFlyDeepseekV41DraftModel, DFlyQuantConfig
-from .ops.dfly import gather_dfly_context
+from .ops.dfly import gather_dfly_context, map_dfly_replay_rows
 
 logger = init_logger(__name__)
 
@@ -31,6 +31,7 @@ class DFlyTargetContext:
     def __init__(self, target, draft, config):
         self.draft = draft
         self.target_metadata = None
+        self.tables = None
         self.replay_layers = target.model.decoder_replay_layers
         self.sources = []
         self.indexers = []
@@ -52,11 +53,32 @@ class DFlyTargetContext:
             self.sources.append(source)
             self.indexers.append(indexer)
         context = draft.model.layers[0].attn.context
-        self.block_indices = torch.arange(
-            context.kv.shape[0] * context.kv.shape[1],
-            device=context.kv.device,
-            dtype=torch.int32,
-        ).view(context.kv.shape[:2])[:, context.context_width :]
+        self.source_rows = torch.full(
+            (context.kv.shape[0],), -1, device=context.kv.device, dtype=torch.int64
+        )
+
+    def bind_tables(self, config, block_tables, block_sizes):
+        groups = {
+            name: gid
+            for gid, group in enumerate(config.kv_cache_groups)
+            for name in group.layer_names
+        }
+        self.tables = [
+            [
+                (
+                    block_tables.input_block_tables[groups[name]],
+                    block_sizes[groups[name]],
+                )
+                for name in (
+                    source.compressed_cache_prefix,
+                    source.swa_cache_layer.prefix,
+                )
+            ]
+            for source in self.sources
+        ]
+        map_dfly_replay_rows(
+            self.source_rows, self.source_rows[:0], out=self.source_rows
+        )
 
     def validate_groups(self, config):
         names = {name for group in config.kv_cache_groups for name in group.layer_names}
@@ -79,41 +101,56 @@ class DFlyTargetContext:
                     raise ValueError("DFly2 requires FP8 DeepSeek-V4/V4.1 target KV")
 
     def update_indices(self, active, source_rows, anchors, padded_batch):
-        metadata = self.target_metadata
+        # Replay compacts target rows by a variable amount. Only this mapping
+        # stays eager; the fixed-shape gathers run inside the draft graph.
+        output = self.source_rows[:padded_batch]
+        if self.target_metadata is None:
+            output.fill_(-1)
+            return
         replay = self.replay_layers
         replay_rows = (
             replay.replay_batch.rows
             if replay is not None and replay.replay_batch is not None
             else None
         )
-        for layer, source, indexer in zip(
-            self.draft.model.layers, self.sources, self.indexers
+        if replay_rows is not None:
+            map_dfly_replay_rows(
+                source_rows[: self.source_rows.numel()],
+                replay_rows,
+                out=self.source_rows,
+            )
+        else:
+            output.copy_(source_rows[:padded_batch])
+
+    def gather(self, active, anchors, batch):
+        for i, (layer, source, indexer) in enumerate(
+            zip(self.draft.model.layers, self.sources, self.indexers)
         ):
             context = layer.attn.context
-            kv = context.kv[:padded_batch]
-            indices = context.indices[:padded_batch]
-            indices.fill_(-1)
-            if metadata is None:
+            kv = context.kv[:batch]
+            indices = context.indices[:batch]
+            # Memory profiling precedes allocation of the target KV caches.
+            if self.tables is None:
+                indices.fill_(-1)
                 kv.zero_()
                 continue
-            compressed = metadata[source.compressed_cache_prefix]
-            swa = metadata[source.swa_cache_layer.prefix]
-            # Graph padding has no corresponding target request/block-table row.
-            batch = min(padded_batch, compressed.block_table.shape[0])
+            (compressed_table, compressed_block), (swa_table, swa_block) = self.tables[
+                i
+            ]
             topk = self.draft.config.index_topk
             for cache, table, block_size, offset, width, window in (
                 (
                     source._compressed_kv_cache(),
-                    compressed.block_table,
-                    compressed.block_size,
+                    compressed_table,
+                    compressed_block,
                     0,
                     topk,
                     False,
                 ),
                 (
                     source.swa_cache_layer.kv_cache,
-                    swa.block_table,
-                    swa.block_size,
+                    swa_table,
+                    swa_block,
                     topk,
                     self.draft.config.sliding_window,
                     True,
@@ -124,59 +161,56 @@ class DFlyTargetContext:
                     table,
                     block_size,
                     indexer.topk_snapshot,
-                    source_rows,
+                    self.source_rows,
                     anchors,
                     active,
-                    kv[:batch],
-                    indices[:batch],
+                    kv,
+                    indices,
                     offset=offset,
                     width=width,
                     window=window,
-                    replay_rows=replay_rows,
+                    query_width=context.query_width if window else 0,
                 )
-            if batch < padded_batch:
-                kv[batch:].zero_()
-            start = context.context_width
-            indices[:, start : start + context.query_width] = torch.where(
-                active[:padded_batch, None], self.block_indices[:padded_batch], -1
-            )
 
 
 class DFlyQueryModel(nn.Module):
-    def __init__(self, model, draft_tokens, sample_fn):
+    def __init__(self, model, draft_tokens, sample_fn, context, anchors):
         super().__init__()
         self.model = model
         self.sample_fn = sample_fn
+        self.context = context
+        self.register_buffer("anchors", anchors, persistent=False)
         self.register_buffer("draft_tokens", draft_tokens, persistent=False)
         self.query_width = model.model.query_width
 
     def forward(self, input_ids, positions, target_hidden, active):
         batch = active.shape[0]
         width = self.query_width
+        self.context.gather(active, self.anchors, batch)
         embeddings = self.model.embed_input_ids(input_ids)
+        previous_embedding = embeddings[::width].clone()
         embeddings[::width] = self.model.model.mtp_fusion(
-            embeddings[::width], target_hidden
+            previous_embedding, target_hidden
         )
         hidden = self.model(input_ids, positions, embeddings).view(batch, width, -1)
-        previous = input_ids.view(batch, width)[:, 0].long()
         position = positions.view(batch, width)
         correction = self.model.model.hidden_correction
         block = hidden.new_empty((batch, width, correction.attention.head_dim))
         # Slot zero is part of the correction history even though it is not sampled.
-        combined = correction.combine(
-            hidden[:, 0], self.model.embed_input_ids(previous)
-        )
+        combined = correction.combine(hidden[:, 0], previous_embedding)
         block[:, 0] = correction.attention.block_kv(combined, position[:, 0])
         for slot in range(1, width):
             corrected = correction(
                 hidden[:, slot],
-                self.model.embed_input_ids(previous),
+                previous_embedding,
                 position[:, slot],
                 block,
                 slot,
             )
             previous = self.sample_fn(slot - 1, corrected)
             self.draft_tokens[:batch, slot - 1] = torch.where(active, previous, -1)
+            if slot + 1 < width:
+                previous_embedding = self.model.embed_input_ids(previous)
         return self.draft_tokens[:batch]
 
 
@@ -226,7 +260,9 @@ class DeepseekV41DFlySpeculator(HYV4DFlySpeculator):
             raise ValueError("DFly2 shared embedding and LM head must be BF16")
         draft.logits_processor.head_dtype = self.vllm_config.model_config.head_dtype
         self.reuse = DFlyTargetContext(target, draft, config)
-        self.query_model = DFlyQueryModel(draft, self.draft_tokens, self._sample_step)
+        self.query_model = DFlyQueryModel(
+            draft, self.draft_tokens, self._sample_step, self.reuse, self.anchors
+        )
         logger.info(
             "DeepSeek-V4.1 DFly2: %d layers, %d draft tokens, target KV/index %s/%s",
             len(draft.model.layers),
@@ -235,6 +271,26 @@ class DeepseekV41DFlySpeculator(HYV4DFlySpeculator):
             draft.config.target_index_layer,
         )
         return draft
+
+    def set_attn(
+        self,
+        model_state,
+        kv_cache_config,
+        block_tables,
+        target_input_buffers,
+        target_attn_groups,
+        kernel_block_sizes,
+    ):
+        super().set_attn(
+            model_state,
+            kv_cache_config,
+            block_tables,
+            target_input_buffers,
+            target_attn_groups,
+            kernel_block_sizes,
+        )
+        assert isinstance(self.reuse, DFlyTargetContext)
+        self.reuse.bind_tables(kv_cache_config, block_tables, kernel_block_sizes)
 
     def init_cudagraph_manager(self, cudagraph_mode):
         width = self.num_query_per_req

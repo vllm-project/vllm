@@ -426,3 +426,90 @@ def test_dsv41_context_excludes_rejected_and_inactive_tokens(
     torch.testing.assert_close(cache, before, rtol=0, atol=0)
     assert (output[:, 8:] == 17).all()
     assert (indices[:, 8:] == 17).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA DFly2 KV layout")
+@pytest.mark.parametrize("record", [528, 584])
+def test_dsv41_window_initializes_query_indices_and_graph_padding(record):
+    """The fused window setup clears stale indices without reading padded tables."""
+    from vllm.models.deepseek_v41.nvidia.ops.dfly import gather_dfly_context
+
+    device = "cuda"
+    cache = torch.zeros(2, 16, record, device=device, dtype=torch.uint8)
+    tables = torch.tensor([[0, 1], [0, 1], [0, 1]], device=device, dtype=torch.int32)
+    topk = torch.zeros(4, 4, device=device, dtype=torch.int32)
+    rows = torch.arange(4, device=device)
+    anchors = torch.tensor([18, 3, 16, 7], device=device)
+    active = torch.tensor([True, True, False, True], device=device)
+    output = torch.full((4, 10, 512), 17, device=device, dtype=torch.bfloat16)
+    indices = torch.full((4, 128), 17, device=device, dtype=torch.int32)
+    gather_dfly_context(
+        cache,
+        tables,
+        16,
+        topk,
+        rows,
+        anchors,
+        active,
+        output,
+        indices,
+        offset=0,
+        width=4,
+        window=True,
+        query_width=6,
+    )
+    expected = torch.full_like(indices, -1)
+    expected[0, :10] = torch.arange(10, device=device)
+    expected[1, 1:10] = torch.arange(11, 20, device=device)
+    torch.testing.assert_close(indices, expected, atol=0, rtol=0)
+    assert (output[:, :4] == 0).all()
+    assert (output[:, 4:] == 17).all()
+    assert (cache == 0).all()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gather_dfly_context(
+            cache,
+            tables,
+            16,
+            topk,
+            rows,
+            anchors,
+            active,
+            output,
+            indices,
+            offset=0,
+            width=4,
+            window=True,
+            query_width=6,
+        )
+    # A new batch reuses the captured addresses with a different active row,
+    # anchor and block table. Neither old indices nor invalid pages may survive.
+    active.copy_(torch.tensor([False, False, True, False], device=device))
+    anchors[2] = 3
+    tables[2, 0] = -1
+    indices.fill_(17)
+    output.fill_(17)
+    graph.replay()
+    expected.fill_(-1)
+    expected[2, 4:10] = torch.arange(24, 30, device=device)
+    torch.testing.assert_close(indices, expected, atol=0, rtol=0)
+    assert (output[:, :4] == 0).all()
+    assert (cache == 0).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA DFly2 replay")
+@pytest.mark.parametrize("count", [0, 1, 3, 2048])
+def test_dsv41_replay_mapping_rejects_missing_target_rows(count):
+    from vllm.models.deepseek_v41.nvidia.ops.dfly import map_dfly_replay_rows
+
+    replay = torch.arange(count * 3, device="cuda", dtype=torch.int64)[::3].contiguous()
+    source = torch.tensor(
+        [99, -1, 0, 0, 1, 2, 3, 6, count * 3 - 3, count * 3, count * 3 + 1],
+        device="cuda",
+    )[1:]
+    actual = map_dfly_replay_rows(source, replay)
+    expected = torch.where(
+        (source >= 0) & (source < count * 3) & (source % 3 == 0), source // 3, -1
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
