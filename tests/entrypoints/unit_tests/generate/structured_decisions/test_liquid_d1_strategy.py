@@ -197,3 +197,18 @@ async def test_image_prompt_ids_match_the_checkpoint(d1, case):
     await d1.decide(case)
     ((prompt, _),) = d1.requests
     assert prompt["prompt_token_ids"] == case["prompt_ids"]
+
+
+def test_a_checkpoint_without_a_pixel_cap_uses_the_references_default(tmp_path):
+    for f in Path(checkpoint_files()).iterdir():
+        if f.is_file():
+            shutil.copy(f, tmp_path / f.name)
+    config = json.loads((tmp_path / "config.json").read_text())
+    del config["d1_vision_max_pixels"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    serving = D1Serving(str(tmp_path))
+    try:
+        assert isinstance(serving.strategy, LiquidD1Strategy)
+        assert serving.strategy.max_image_pixels == 1024 * 1024
+    finally:
+        serving.renderer.shutdown()
