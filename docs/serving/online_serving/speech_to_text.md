@@ -192,6 +192,7 @@ The following extra parameters are supported:
 Our Translation API is compatible with [OpenAI's Translations API](https://platform.openai.com/docs/api-reference/audio/createTranslation);
 you can use the [official OpenAI Python client](https://github.com/openai/openai-python) to interact with it.
 Whisper models can translate audio from one of the 55 non-English supported languages into English.
+For Whisper, omit `to_language` or set it to `en`. Other targets return HTTP 400.
 Please mind that the popular `openai/whisper-large-v3-turbo` model does not support translating.
 `nvidia/canary-1b-v2` translates to or from English only and needs both `language` and `to_language`.
 Models that cannot translate, such as Voxtral and GLM-ASR, return a 400 error.

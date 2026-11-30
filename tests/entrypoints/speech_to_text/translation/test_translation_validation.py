@@ -203,6 +203,28 @@ async def test_transcription_only_model_rejects_translation(mary_had_lamb):
             )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server", ["openai/whisper-small"], indirect=True)
+async def test_whisper_translation_target(foscolo, client_and_model):
+    client, model_name = client_and_model
+    translation = await client.audio.translations.create(
+        model=model_name, file=foscolo, extra_body={"language": "it"}, temperature=0
+    )
+    assert "greek sea" in translation.text.lower()
+
+    foscolo.seek(0)
+    with pytest.raises(
+        openai.BadRequestError, match="only translate into English"
+    ) as exc:
+        await client.audio.translations.create(
+            model=model_name,
+            file=foscolo,
+            extra_body={"language": "it", "to_language": "de"},
+            temperature=0,
+        )
+    assert exc.value.param == "to_language"
+
+
 # NOTE: (NickLucche) the large-v3-turbo model was not trained on translation!
 @pytest.mark.asyncio
 async def test_basic_audio(foscolo, client_and_model):
