@@ -1608,8 +1608,9 @@ pub struct ServeArgs {
     /// the server drives engine-core. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
-    /// Send token generation to a vllm.Inference gRPC endpoint.
-    #[arg(long, conflicts_with = "headless")]
+    /// Send token generation to a vllm.Inference gRPC endpoint. Set
+    /// `--max-model-len` to the worker's effective context limit.
+    #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
     pub remote_generation_url: Option<String>,
 
     /// Flag to print debug information about CLI argument parsing and exit.
@@ -1683,20 +1684,14 @@ impl ServeArgs {
         self.runtime.server_config(listener_mode, grpc_listener_mode)
     }
 
-    pub(super) async fn resolve_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
-        if let Some(value) = self.managed_engine.max_model_len.as_deref() {
-            let max_model_len = parse_human_readable_int(value)
-                .and_then(|n| u32::try_from(n).ok())
-                .and_then(NonZeroU32::new)
-                .context("remote --max-model-len must be a positive token count")?;
-            return Ok(max_model_len);
-        }
-        let sources = self.runtime.model_args().file_sources();
-        sources
-            .model_config(&self.runtime.hf_overrides)
-            .await?
-            .max_model_len()?
-            .context("config.json has no context length; pass --max-model-len")
+    pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
+        self.managed_engine
+            .max_model_len
+            .as_deref()
+            .and_then(parse_human_readable_int)
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(NonZeroU32::new)
+            .context("remote --max-model-len must be a positive token count")
     }
 
     pub(super) fn to_engine_core_config(

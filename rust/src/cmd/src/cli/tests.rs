@@ -51,36 +51,32 @@ fn topology(args: &ServeArgs) -> DataParallelTopology {
     args.data_parallel_lb.resolve(&args.managed_engine, args.headless).unwrap()
 }
 
-#[tokio::test]
-async fn remote_context_limit_uses_config_source_and_honors_cli_override() {
-    let config = tempfile::tempdir().unwrap();
-    let path = config.path().join("config.json");
-    std::fs::write(&path, r#"{"text_config":{"max_position_embeddings":4096}}"#).unwrap();
+#[test]
+fn remote_generation_requires_the_worker_context_limit() {
     let args = [
         "vllm-rs",
         "serve",
         "org/model",
         "--remote-generation-url",
         "http://worker:50051",
-        "--hf-config-path",
-        config.path().to_str().unwrap(),
-        "--hf-overrides",
-        r#"{"text_config":{"model_max_length":2048}}"#,
     ];
-    let Command::Serve(serve) = Cli::try_parse_from(args).unwrap().command else {
-        panic!("expected serve");
-    };
-    assert_eq!(serve.resolve_max_model_len().await.unwrap().get(), 2048);
+    let error = Cli::try_parse_from(args).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    assert!(error.to_string().contains("--max-model-len"));
 
-    std::fs::remove_file(path).unwrap();
-    let Command::Serve(serve) =
-        Cli::try_parse_from(args.into_iter().chain(["--max-model-len", "512"]))
-            .unwrap()
-            .command
-    else {
-        panic!("expected serve");
-    };
-    assert_eq!(serve.resolve_max_model_len().await.unwrap().get(), 512);
+    for (value, expected) in [("2K", Some(2048)), ("auto", None), ("0", None)] {
+        let Command::Serve(serve) =
+            Cli::try_parse_from(args.into_iter().chain(["--max-model-len", value]))
+                .unwrap()
+                .command
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(serve.remote_max_model_len().ok().map(|n| n.get()), expected);
+    }
 }
 
 #[test]

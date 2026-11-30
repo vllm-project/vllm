@@ -263,8 +263,9 @@ With `--tokens-only`, the same handler is also served at `POST /abort_requests` 
 
 ## Rust frontend with a remote generation worker
 
-Set `--remote-generation-url` to the worker’s gRPC address and use the same
-model and context limit as the worker. The frontend and worker can use
+Set `--remote-generation-url` to the worker’s gRPC address. This requires
+`--max-model-len` to be the worker’s effective context limit in tokens.
+Use the same model on both sides. The frontend and worker can use
 different `--served-model-name` aliases for that model.
 
 ```bash
