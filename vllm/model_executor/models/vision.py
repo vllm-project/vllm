@@ -18,9 +18,12 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.kernels.triton.bicubic_pos_embed import (
+    can_use_triton_bicubic_aa,
+    interpolate_bicubic_aa_2d,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -605,260 +608,6 @@ def run_dp_sharded_mrope_vision_model(
 
 _MAX_POS_EMBED_CACHE_BYTES = 16 * 1024 * 1024  # 16 MiB per module instance
 _POS_EMBED_CACHE_ALIGN_BYTES = 256
-_TRITON_BICUBIC_AA_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-
-
-if HAS_TRITON:
-    from torch.library import triton_op, wrap_triton
-
-    @triton.jit
-    def _cubic_filter_aa(x):
-        """Catmull-Rom cubic filter (a = -0.5) matching PyTorch bicubic AA."""
-        ax = tl.abs(x)
-        w_lt1 = (1.5 * ax - 2.5) * ax * ax + 1.0
-        w_lt2 = ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
-        return tl.where(ax < 1.0, w_lt1, tl.where(ax < 2.0, w_lt2, 0.0))
-
-    @triton.jit
-    def _compute_bicubic_aa_bounds(out_idx, src_size, scale, support):
-        """Match ATen `_compute_index_ranges` for `align_corners=False`."""
-        scale_f = tl.cast(scale, tl.float32)
-        support_f = tl.cast(support, tl.float32)
-        center = scale_f * (out_idx.to(tl.float32) + 0.5)
-        lo_f = center - support_f + 0.5
-        hi_f = center + support_f + 0.5
-        xmin = tl.where(lo_f > 0.0, lo_f.to(tl.int32), 0)
-        xmax = tl.minimum(hi_f.to(tl.int32), src_size)
-        return center, xmin, xmax
-
-    @triton.jit(
-        do_not_specialize=[
-            "src_size",
-            "tgt_size",
-            "dim",
-            "in_stride_row",
-            "scale",
-            "invscale",
-            "support",
-        ]
-    )
-    def _bicubic_aa_horiz_kernel(
-        in_ptr,
-        tmp_ptr,
-        src_size,
-        tgt_size,
-        dim,
-        in_stride_row,
-        scale,
-        invscale,
-        support,
-        HAS_CLS: tl.constexpr,
-        BLOCK_C: tl.constexpr,
-    ):
-        """Horizontal pass of separable 2-D bicubic-AA interpolation in NHWC."""
-        pid_pix = tl.program_id(0).to(tl.int32)
-        pid_c = tl.program_id(1).to(tl.int64)
-
-        ih = pid_pix // tgt_size
-        ow = pid_pix % tgt_size
-
-        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-        c_mask = c_offs < dim
-
-        cx, xmin, xmax = _compute_bicubic_aa_bounds(ow, src_size, scale, support)
-        invscale_f = tl.cast(invscale, tl.float32)
-
-        acc = tl.zeros([BLOCK_C], dtype=tl.float32)
-        w_sum = 0.0
-        cls_offset = 1 if HAS_CLS else 0
-        src_i64 = tl.cast(src_size, tl.int64)
-        stride_i64 = tl.cast(in_stride_row, tl.int64)
-        base_row = cls_offset + ih.to(tl.int64) * src_i64
-        for ix in range(xmin, xmax):
-            dx = (tl.cast(ix, tl.float32) - cx + 0.5) * invscale_f
-            w = _cubic_filter_aa(dx)
-            w_sum += w
-            val = tl.load(
-                in_ptr + (base_row + tl.cast(ix, tl.int64)) * stride_i64 + c_offs,
-                mask=c_mask,
-                other=0.0,
-            ).to(tl.float32)
-            acc += w * val
-
-        inv_w_sum = tl.where(w_sum != 0.0, 1.0 / w_sum, 0.0)
-        out_row = pid_pix.to(tl.int64)
-        dim_i64 = tl.cast(dim, tl.int64)
-        tl.store(tmp_ptr + out_row * dim_i64 + c_offs, acc * inv_w_sum, mask=c_mask)
-
-    @triton.jit(
-        do_not_specialize=[
-            "src_size",
-            "tgt_size",
-            "dim",
-            "out_stride_row",
-            "scale",
-            "invscale",
-            "support",
-        ]
-    )
-    def _bicubic_aa_vert_kernel(
-        cls_ptr,
-        tmp_ptr,
-        out_ptr,
-        src_size,
-        tgt_size,
-        dim,
-        out_stride_row,
-        scale,
-        invscale,
-        support,
-        HAS_CLS: tl.constexpr,
-        BLOCK_C: tl.constexpr,
-    ):
-        """Vertical pass of separable 2-D bicubic-AA interpolation (+ optional CLS)."""
-        pid_tok = tl.program_id(0).to(tl.int64)
-        pid_c = tl.program_id(1).to(tl.int64)
-
-        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-        c_mask = c_offs < dim
-
-        if HAS_CLS:
-            if pid_tok == 0:
-                cls_val = tl.load(cls_ptr + c_offs, mask=c_mask, other=0.0)
-                tl.store(out_ptr + c_offs, cls_val, mask=c_mask)
-                return
-            patch_idx = (pid_tok - 1).to(tl.int32)
-        else:
-            patch_idx = pid_tok.to(tl.int32)
-
-        oh = patch_idx // tgt_size
-        ow = patch_idx % tgt_size
-
-        cy, ymin, ymax = _compute_bicubic_aa_bounds(oh, src_size, scale, support)
-        invscale_f = tl.cast(invscale, tl.float32)
-
-        acc = tl.zeros([BLOCK_C], dtype=tl.float32)
-        w_sum = 0.0
-        tgt_i64 = tl.cast(tgt_size, tl.int64)
-        dim_i64 = tl.cast(dim, tl.int64)
-        ow_i64 = ow.to(tl.int64)
-        for iy in range(ymin, ymax):
-            dy = (tl.cast(iy, tl.float32) - cy + 0.5) * invscale_f
-            w = _cubic_filter_aa(dy)
-            w_sum += w
-            tmp_row = tl.cast(iy, tl.int64) * tgt_i64 + ow_i64
-            val = tl.load(tmp_ptr + tmp_row * dim_i64 + c_offs, mask=c_mask, other=0.0)
-            acc += w * val
-
-        inv_w_sum = tl.where(w_sum != 0.0, 1.0 / w_sum, 0.0)
-        out_stride_i64 = tl.cast(out_stride_row, tl.int64)
-        tl.store(
-            out_ptr + pid_tok * out_stride_i64 + c_offs,
-            (acc * inv_w_sum).to(out_ptr.dtype.element_ty),
-            mask=c_mask,
-        )
-
-    def _select_bicubic_block_and_warps(dim: int, num_pixels: int) -> tuple[int, int]:
-        if num_pixels < 512:
-            block_c = max(64, min(256, triton.next_power_of_2(dim)))
-            return block_c, 4
-        block_c = max(128, min(1024, triton.next_power_of_2(dim)))
-        return block_c, 8 if block_c >= 512 else 4
-
-    def _bicubic_aa_params(src_size: int, tgt_grid: int) -> tuple[float, float, float]:
-        scale = float(src_size) / float(tgt_grid)
-        if scale >= 1.0:
-            return scale, 1.0 / scale, 2.0 * scale
-        return scale, 1.0, 2.0
-
-    def _launch_bicubic_aa_triton(
-        src_2d: torch.Tensor,
-        src_size: int,
-        tgt_grid: int,
-        has_cls: bool,
-        *,
-        use_wrap_triton: bool,
-    ) -> torch.Tensor:
-        if src_2d.stride(-1) != 1:
-            src_2d = src_2d.contiguous()
-        dim = src_2d.size(-1)
-        tmp = torch.empty(
-            (src_size, tgt_grid, dim), dtype=torch.float32, device=src_2d.device
-        )
-        out_tokens = tgt_grid * tgt_grid + (1 if has_cls else 0)
-        out_shape = (1, out_tokens, dim) if has_cls else (1, tgt_grid, tgt_grid, dim)
-        out = torch.empty(out_shape, dtype=src_2d.dtype, device=src_2d.device)
-
-        scale, invscale, support = _bicubic_aa_params(src_size, tgt_grid)
-        block_c_h, warps_h = _select_bicubic_block_and_warps(dim, src_size * tgt_grid)
-        block_c_v, warps_v = _select_bicubic_block_and_warps(dim, out_tokens)
-
-        horiz = (
-            wrap_triton(_bicubic_aa_horiz_kernel)
-            if use_wrap_triton
-            else _bicubic_aa_horiz_kernel
-        )
-        vert = (
-            wrap_triton(_bicubic_aa_vert_kernel)
-            if use_wrap_triton
-            else _bicubic_aa_vert_kernel
-        )
-
-        horiz[(src_size * tgt_grid, triton.cdiv(dim, block_c_h))](
-            src_2d,
-            tmp,
-            src_size,
-            tgt_grid,
-            dim,
-            src_2d.stride(0),
-            scale,
-            invscale,
-            support,
-            HAS_CLS=has_cls,
-            BLOCK_C=block_c_h,
-            num_warps=warps_h,
-        )
-        vert[(out_tokens, triton.cdiv(dim, block_c_v))](
-            src_2d,
-            tmp,
-            out,
-            src_size,
-            tgt_grid,
-            dim,
-            dim,
-            scale,
-            invscale,
-            support,
-            HAS_CLS=has_cls,
-            BLOCK_C=block_c_v,
-            num_warps=warps_v,
-        )
-        return out
-
-    @triton_op("vllm::interpolate_bicubic_aa_2d", mutates_args=())
-    def _interpolate_bicubic_aa_2d_triton_op(
-        src_2d: torch.Tensor,
-        src_size: int,
-        tgt_grid: int,
-        has_cls: bool,
-    ) -> torch.Tensor:
-        return _launch_bicubic_aa_triton(
-            src_2d, src_size, tgt_grid, has_cls, use_wrap_triton=True
-        )
-
-
-def _can_use_triton_bicubic_aa(
-    tensor: torch.Tensor, src_size: int, tgt_grid: int
-) -> bool:
-    return (
-        HAS_TRITON
-        and tensor.is_cuda
-        and tensor.dtype in _TRITON_BICUBIC_AA_DTYPES
-        and src_size > 0
-        and tgt_grid > 0
-        and tensor.size(-1) > 0
-        and not (torch.is_grad_enabled() and tensor.requires_grad)
-    )
 
 
 def _interpolate_cls_abs_pos_native(
@@ -896,16 +645,10 @@ def interpolate_cls_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tenso
     if abs_pos_2d.ndim == 2 and abs_pos_2d.shape[0] > 1:
         num_patches = abs_pos_2d.shape[0] - 1
         src_size = int(math.sqrt(num_patches))
-        if src_size * src_size == num_patches and _can_use_triton_bicubic_aa(
+        if src_size * src_size == num_patches and can_use_triton_bicubic_aa(
             abs_pos_2d, src_size, tgt_grid
         ):
-            if torch.compiler.is_compiling():
-                return _interpolate_bicubic_aa_2d_triton_op(
-                    abs_pos_2d, src_size, tgt_grid, True
-                )
-            return _launch_bicubic_aa_triton(
-                abs_pos_2d, src_size, tgt_grid, True, use_wrap_triton=False
-            )
+            return interpolate_bicubic_aa_2d(abs_pos_2d, src_size, tgt_grid, True)
     return _interpolate_cls_abs_pos_native(abs_pos, tgt_grid)
 
 
@@ -930,17 +673,11 @@ def interpolate_2d_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor
         abs_pos.ndim == 4
         and abs_pos.shape[0] == 1
         and abs_pos.shape[1] == abs_pos.shape[2]
+        and can_use_triton_bicubic_aa(abs_pos, abs_pos.shape[1], tgt_grid)
     ):
         src_size = abs_pos.shape[1]
-        if _can_use_triton_bicubic_aa(abs_pos, src_size, tgt_grid):
-            src_2d = abs_pos.reshape(src_size * src_size, abs_pos.shape[3])
-            if torch.compiler.is_compiling():
-                return _interpolate_bicubic_aa_2d_triton_op(
-                    src_2d, src_size, tgt_grid, False
-                )
-            return _launch_bicubic_aa_triton(
-                src_2d, src_size, tgt_grid, False, use_wrap_triton=False
-            )
+        src_2d = abs_pos.reshape(src_size * src_size, abs_pos.shape[3])
+        return interpolate_bicubic_aa_2d(src_2d, src_size, tgt_grid, False)
     return _interpolate_2d_abs_pos_native(abs_pos, tgt_grid)
 
 
