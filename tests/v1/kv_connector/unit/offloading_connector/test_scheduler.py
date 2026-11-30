@@ -388,6 +388,9 @@ def _make_partial_tail_request(
     request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(num_tokens // 4)]
     request.all_token_ids = list(range(num_tokens))
     request.lora_request = None
+    request.mm_features = []
+    request.cache_salt = None
+    request.prompt_embeds = None
     request.skip_reading_external_kv = False
     request.is_finished.return_value = False
     scheduler.on_new_request(request)
@@ -870,6 +873,9 @@ def _make_dcp_shaped_request(
     request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(num_tokens // 4)]
     request.all_token_ids = list(range(num_tokens))
     request.lora_request = None
+    request.mm_features = []
+    request.cache_salt = None
+    request.prompt_embeds = None
     request.skip_reading_external_kv = False
     request.is_finished.return_value = False
     scheduler.on_new_request(request)
@@ -7249,6 +7255,9 @@ class TestMambaHybridOffloadServing:
             ]
             request.all_token_ids = list(range(self.PROMPT_TOKENS))
             request.lora_request = None
+            request.mm_features = []
+            request.cache_salt = None
+            request.prompt_embeds = None
             request.is_finished.return_value = False
             request.status = None
             scheduler.on_new_request(request)

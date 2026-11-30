@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
 )
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -93,6 +94,9 @@ def _request(*, block_hashes: list[BlockHash], token_count: int, req_id: str = "
     req.block_hashes = block_hashes
     req.all_token_ids = list(range(1, token_count + 1))
     req.lora_request = None
+    req.mm_features = []
+    req.cache_salt = None
+    req.prompt_embeds = None
     return req
 
 
@@ -471,6 +475,53 @@ def test_take_events_publishes_routable_block_stored():
     assert batch2[0].parent_block_hash == batch1[-1].block_hashes[-1]
 
     assert len(tracker._pending_event_metadata) == 6
+
+
+@pytest.mark.parametrize("source", ["record_store", "request_context"])
+def test_store_event_carries_block_extra_keys(source):
+    # An image over tokens 5..10 spans blocks 1 and 2; the salt keys block 0.
+    block_hashes = [_hash(i) for i in range(4)]
+    request = Request(
+        request_id="request",
+        prompt_token_ids=list(range(1, 17)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier="img-a",
+                mm_position=PlaceholderRange(offset=5, length=6),
+            )
+        ],
+        cache_salt="salt-a",
+        block_hashes=block_hashes,
+    )
+    tracker = _tracker()
+    group_config = _group_config(block_size=4, blocks_per_chunk=2)
+    if source == "record_store":
+        keys = _record_chunks(tracker, request, group_config, num_chunks=2)
+        events = [_stored_event(keys)]
+    else:
+        context = ReqContext(req_id=request.request_id)
+        tracker.on_new_request(context, request, (group_config,))
+        keys = []
+        for chunk_idx in range(2):
+            key = make_offload_key(block_hashes[2 * chunk_idx + 1], 0)
+            context.set_offload_key_position(key, (chunk_idx + 1) * 8)
+            keys.append(key)
+        events = [
+            OffloadingEvent(
+                keys=keys, medium=Medium.CPU, removed=False, req_context=context
+            )
+        ]
+
+    first, second = tracker.take_events(events)
+
+    assert isinstance(first, BlockStored)
+    assert isinstance(second, BlockStored)
+    assert first.extra_keys == [("salt-a",), (("img-a", 1),)]
+    assert second.extra_keys == [(("img-a", -3),), None]
 
 
 def test_promotion_emits_full_cpu_stored_event():

@@ -21,8 +21,8 @@ Windowed attention groups keep the legacy placeholder payload.
 """
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import msgspec
 
@@ -36,6 +36,8 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    generate_block_hash_extra_keys,
+    generate_lookahead_block_hash_extra_keys,
     maybe_convert_block_hash,
     resolve_block_hashes,
     to_event_extra_keys,
@@ -57,10 +59,13 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
         GroupOffloadConfig,
     )
     from vllm.lora.request import LoRARequest
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
 
 logger = init_logger(__name__)
 
@@ -109,7 +114,7 @@ class _OffloadEventMetadata(
     block_size: int
     lora_id: int | None
     lora_name: str | None
-    # Deferred: needs the same incremental curr_mm_idx handling as GPU events.
+    # One entry per block, as `generate_block_hash_extra_keys` returns them.
     extra_keys: tuple[tuple[Any, ...] | None, ...] | None
     group_idx: int
     kv_cache_spec: OffloadingEventGroupSpec
@@ -119,7 +124,11 @@ class _OffloadEventMetadata(
 
 @dataclass(slots=True)
 class _RequestEventContext:
-    """Request data used to describe complete offloaded chunks."""
+    """Request data used to describe complete offloaded chunks.
+
+    The multimodal, cache salt and prompt embeds fields carry the same names as
+    on `Request`, so the block-hash extra-key helpers read them unchanged.
+    """
 
     block_hashes: list[BlockHash]
     all_token_ids: Sequence[int]
@@ -127,6 +136,10 @@ class _RequestEventContext:
     resumable: bool
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
+    mm_features: list["MultiModalFeatureSpec"]
+    cache_salt: str | None
+    prompt_embeds: "torch.Tensor | None"
+    _prompt_embeds_per_block_hashes: dict[tuple[int, int], bytes]
 
 
 def describes_group(group_config: "GroupOffloadConfig") -> bool:
@@ -159,6 +172,8 @@ def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
         meta.parent_block_hash = meta.block_hashes[-2]
     meta.block_hashes = meta.block_hashes[-1:]
     meta.token_ids = ()
+    if meta.extra_keys is not None:
+        meta.extra_keys = meta.extra_keys[-1:]
     return meta
 
 
@@ -210,6 +225,15 @@ class OffloadingEventsTracker:
                     group_configs={
                         config.group_idx: config for config in group_configs
                     },
+                    # Processed inputs are not needed for keys, only positions.
+                    mm_features=[
+                        replace(feature, data=None) for feature in request.mm_features
+                    ],
+                    cache_salt=request.cache_salt,
+                    prompt_embeds=request.prompt_embeds,
+                    _prompt_embeds_per_block_hashes=(
+                        request._prompt_embeds_per_block_hashes
+                    ),
                 )
             )
 
@@ -353,7 +377,9 @@ class OffloadingEventsTracker:
             block_size=tokens_per_hash,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=None,
+            extra_keys=self._extra_keys(
+                req, chunk_start, boundary_tokens, tokens_per_hash
+            ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
             active_residencies=_PRIMARY_RESIDENCY_BIT,
@@ -408,6 +434,37 @@ class OffloadingEventsTracker:
             tuple(all_token_ids[i : i + length])
             for i in range(start + block_size, end + 1, block_size)
         )
+
+    def _extra_keys(
+        self,
+        req: Request | _RequestEventContext,
+        start: int,
+        end: int,
+        block_size: int,
+    ) -> tuple[tuple[Any, ...] | None, ...] | None:
+        """Per-block extra keys over `[start, end)`, as `BlockPool` publishes
+        them for the same block hashes. None when no block has any."""
+        request = cast(Request, req)
+        mm_idx = 0
+        extra_keys: list[tuple[Any, ...] | None] = []
+        for block_start in range(start, end, block_size):
+            block_end = block_start + block_size
+            if self.num_hash_lookahead_tokens:
+                keys, mm_idx = generate_lookahead_block_hash_extra_keys(
+                    request,
+                    block_start,
+                    block_end,
+                    block_end + self.num_hash_lookahead_tokens,
+                    mm_idx,
+                )
+            else:
+                keys, mm_idx = generate_block_hash_extra_keys(
+                    request, block_start, block_end, mm_idx
+                )
+            extra_keys.append(keys)
+        if all(keys is None for keys in extra_keys):
+            return None
+        return tuple(extra_keys)
 
     def _build_event_metadata(
         self,
@@ -480,7 +537,9 @@ class OffloadingEventsTracker:
             block_size=group_config.tokens_per_block,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=None,
+            extra_keys=self._extra_keys(
+                req, tok_start, tok_end, group_config.tokens_per_block
+            ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
             active_residencies=_PRIMARY_RESIDENCY_BIT,
