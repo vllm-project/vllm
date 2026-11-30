@@ -152,6 +152,10 @@ pub async fn download_speed_bench(config: SpeedBenchConfig) -> Result<String> {
 ///
 /// Filters out masked entries and optionally filters by category.
 /// Requires an output length override since SPEED-Bench has no reference outputs.
+/// With `use_token_ids`, each request also carries the prompt's token IDs encoded
+/// with special tokens (e.g. BOS) and truncated to `max_input_len`, so the
+/// completions backend sends exactly the `prompt_len` tokens the server would
+/// have produced from the text.
 pub fn load_speed_bench_dataset(
     tokenizer: &TokenizerKind,
     dataset_path: &str,
@@ -163,6 +167,7 @@ pub fn load_speed_bench_dataset(
     no_oversample: bool,
     disable_shuffle: bool,
     max_input_len: Option<usize>,
+    use_token_ids: bool,
 ) -> Result<Vec<SampleRequest>> {
     let content = std::fs::read_to_string(dataset_path).map_err(|e| {
         BenchError::Config(format!(
@@ -242,23 +247,32 @@ pub fn load_speed_bench_dataset(
         }
 
         // Truncate if max_input_len is set
-        let (final_prompt, final_len) = if let Some(max_len) = max_input_len {
-            if prompt_len > max_len {
-                let truncated_ids = &prompt_ids[..max_len];
-                let truncated_text = tokenizer.decode(truncated_ids, true)?;
+        let (final_prompt, final_len) = match max_input_len {
+            Some(max_len) if prompt_len > max_len => {
+                let truncated_text = tokenizer.decode(&prompt_ids[..max_len], true)?;
                 (Arc::from(truncated_text.as_str()), max_len)
-            } else {
-                (Arc::from(prompt), prompt_len)
             }
+            _ => (Arc::from(prompt), prompt_len),
+        };
+
+        // Encode with special tokens, as vLLM's completions endpoint does for a
+        // text prompt, so the flag changes only the transport, not the model input.
+        let prompt_token_ids = if use_token_ids {
+            let mut ids = tokenizer.encode(prompt, true)?;
+            if let Some(max_len) = max_input_len {
+                ids.truncate(max_len);
+            }
+            Some(Arc::<[u32]>::from(ids))
         } else {
-            (Arc::from(prompt), prompt_len)
+            None
         };
 
         samples.push(SampleRequest {
             prompt: final_prompt,
-            prompt_len: final_len,
+            prompt_len: prompt_token_ids.as_ref().map_or(final_len, |ids| ids.len()),
             expected_output_len: output_len,
             request_id: Some(format!("{request_id_prefix}{idx}")),
+            prompt_token_ids,
             ..Default::default()
         });
         idx += 1;
@@ -307,4 +321,152 @@ pub fn load_speed_bench_dataset(
     tracing::info!(categories = %cat_str.join(", "), "computed SPEED-Bench category distribution");
 
     Ok(samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::super::test_support::{test_tokenizer, write_temp_jsonl};
+    use super::*;
+
+    const PROMPTS: [&str; 3] = [
+        "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+        "Explain the difference between a process and a thread in operating systems.",
+        "List five prime numbers greater than one hundred and explain how you checked them.",
+    ];
+    const BOS_ID: u32 = 0;
+
+    /// Word-level HF tokenizer whose post-processor prepends BOS, like Llama's.
+    fn bos_tokenizer() -> TokenizerKind {
+        let mut vocab = serde_json::Map::new();
+        for tok in ["<s>", "<unk>", "."]
+            .into_iter()
+            .chain(PROMPTS.iter().flat_map(|p| p.trim_end_matches('.').split(' ')))
+        {
+            let next_id = vocab.len();
+            vocab.entry(tok).or_insert(next_id.into());
+        }
+        let json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{
+                "id": BOS_ID, "content": "<s>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }],
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}
+                ],
+                "pair": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"Sequence": {"id": "B", "type_id": 1}}
+                ],
+                "special_tokens": {"<s>": {"id": "<s>", "ids": [BOS_ID], "tokens": ["<s>"]}}
+            },
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}
+        });
+        let tok = tokenizers::Tokenizer::from_str(&json.to_string()).unwrap();
+        TokenizerKind::Local(Box::new(tok))
+    }
+
+    fn fixture(name: &str) -> String {
+        let rows: Vec<serde_json::Value> = PROMPTS
+            .iter()
+            .map(|p| serde_json::json!({"turns": [p], "category": "writing", "multiturn": false}))
+            .collect();
+        write_temp_jsonl(name, &serde_json::to_string(&rows).unwrap())
+    }
+
+    fn load(
+        tokenizer: &TokenizerKind,
+        path: &str,
+        max_input_len: Option<usize>,
+        use_token_ids: bool,
+    ) -> Vec<SampleRequest> {
+        load_speed_bench_dataset(
+            tokenizer,
+            path,
+            PROMPTS.len(),
+            64,
+            0,
+            "sb-",
+            None,
+            true, // no_oversample
+            true, // disable_shuffle
+            max_input_len,
+            use_token_ids,
+        )
+        .unwrap()
+    }
+
+    /// Token IDs must be what the server's completions endpoint would produce from
+    /// the text (add_special_tokens=True), so the flag changes only the transport.
+    #[test]
+    fn test_token_ids_match_server_encoding_with_special_tokens() {
+        let path = fixture("speed-bench-token-ids");
+        let tokenizer = bos_tokenizer();
+        let reqs = load(&tokenizer, &path, None, true);
+        assert_eq!(reqs.len(), PROMPTS.len());
+        for (req, prompt) in reqs.iter().zip(PROMPTS) {
+            let ids = req.prompt_token_ids.as_ref().expect("token IDs should be set");
+            let expected = tokenizer.encode(prompt, true).unwrap();
+            assert_eq!(ids.as_ref(), expected.as_slice());
+            assert_eq!(ids[0], BOS_ID);
+            assert!(
+                !ids[1..].contains(&1),
+                "fixture vocab should cover every word"
+            );
+            assert_eq!(req.prompt_len, ids.len());
+            assert_eq!(
+                req.prompt_len,
+                tokenizer.encode(prompt, false).unwrap().len() + 1
+            );
+            // The text prompt stays populated for backends that only send text.
+            assert_eq!(req.prompt.as_ref(), prompt);
+        }
+    }
+
+    /// Tokenizers without BOS (tiktoken) get the plain encoding.
+    #[test]
+    fn test_token_ids_without_bos_tokenizer() {
+        let path = fixture("speed-bench-token-ids-tiktoken");
+        let tokenizer = test_tokenizer();
+        for (req, prompt) in load(&tokenizer, &path, None, true).iter().zip(PROMPTS) {
+            let ids = req.prompt_token_ids.as_ref().expect("token IDs should be set");
+            assert_eq!(
+                ids.as_ref(),
+                tokenizer.encode(prompt, false).unwrap().as_slice()
+            );
+            assert_eq!(req.prompt_len, ids.len());
+        }
+    }
+
+    #[test]
+    fn test_text_mode_unchanged() {
+        let path = fixture("speed-bench-no-token-ids");
+        let tokenizer = bos_tokenizer();
+        let with_ids = load(&tokenizer, &path, None, true);
+        let text_only = load(&tokenizer, &path, None, false);
+        assert_eq!(with_ids.len(), text_only.len());
+        for ((a, b), prompt) in with_ids.iter().zip(&text_only).zip(PROMPTS) {
+            assert!(b.prompt_token_ids.is_none());
+            assert_eq!(a.prompt, b.prompt);
+            assert_eq!(b.prompt_len, tokenizer.encode(prompt, false).unwrap().len());
+        }
+    }
+
+    #[test]
+    fn test_token_ids_truncated_to_max_input_len() {
+        let path = fixture("speed-bench-token-ids-truncated");
+        let tokenizer = bos_tokenizer();
+        for (req, prompt) in load(&tokenizer, &path, Some(8), true).iter().zip(PROMPTS) {
+            let ids = req.prompt_token_ids.as_ref().expect("token IDs should be set");
+            assert_eq!(req.prompt_len, 8);
+            assert_eq!(ids.as_ref(), &tokenizer.encode(prompt, true).unwrap()[..8]);
+        }
+    }
 }

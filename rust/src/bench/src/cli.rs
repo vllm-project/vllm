@@ -276,6 +276,8 @@ pub struct BenchServeArgs {
     /// By default, prompts are decoded to text for maximum
     /// compatibility. Enable this for pure vLLM deployments to skip server-side
     /// tokenization (faster, exact token counts).
+    /// Supported by the random and speed-bench datasets with the vllm, openai,
+    /// openai-embeddings and vllm-pooling backends; other combinations are rejected.
     #[arg(long, default_value_t = false)]
     pub prompt_token_ids: bool,
 
