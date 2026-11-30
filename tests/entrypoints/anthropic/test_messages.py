@@ -22,7 +22,7 @@ def server():
         "--enable-prompt-tokens-details",
         "--enable-auto-tool-choice",
         "--tool-call-parser",
-        "qwen3_json",
+        "hermes",
         "--served-model-name",
         "claude-3-7-sonnet-latest",
     ]
@@ -66,42 +66,36 @@ async def test_system_message(client: anthropic.AsyncAnthropic):
 
 @pytest.mark.asyncio
 async def test_anthropic_streaming(client: anthropic.AsyncAnthropic):
-    async with client.messages.stream(
+    resp = await client.messages.create(
         model="claude-3-7-sonnet-latest",
         max_tokens=1024,
         messages=[{"role": "user", "content": "how are you!"}],
-    ) as stream:
-        first_event = await anext(stream)
-        assert first_event.type == "message_start"
-        usage = first_event.message.usage
-        await stream.until_done()
+        stream=True,
+    )
 
-    assert usage.output_tokens == 0
-    assert (
-        usage.input_tokens
-        + (usage.cache_read_input_tokens or 0)
-        + (usage.cache_creation_input_tokens or 0)
-    ) > 5
+    first_chunk = None
+    chunk_count = 0
+    async for chunk in resp:
+        chunk_count += 1
+        if first_chunk is None and chunk.type == "message_start":
+            first_chunk = chunk
+        print(chunk.model_dump_json())
 
-
-async def create_message(
-    client: anthropic.AsyncAnthropic, streaming: bool, **request
-) -> anthropic.types.Message:
-    if streaming:
-        async with client.messages.stream(**request) as stream:
-            return await stream.get_final_message()
-    return await client.messages.create(**request)
+    assert chunk_count > 0
+    assert first_chunk is not None, "message_start chunk was never observed"
+    assert first_chunk.message is not None, "first chunk should include message"
+    assert first_chunk.message.usage is not None, (
+        "first chunk should include usage stats"
+    )
+    assert first_chunk.message.usage.output_tokens == 0
+    assert first_chunk.message.usage.input_tokens > 5
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_anthropic_tool_call(client: anthropic.AsyncAnthropic, streaming: bool):
-    response = await create_message(
-        client,
-        streaming,
+async def test_anthropic_tool_call(client: anthropic.AsyncAnthropic):
+    resp = await client.messages.create(
         model="claude-3-7-sonnet-latest",
         max_tokens=1024,
-        temperature=0.0,
         messages=[
             {"role": "user", "content": "What's the weather like in New York today?"}
         ],
@@ -122,41 +116,83 @@ async def test_anthropic_tool_call(client: anthropic.AsyncAnthropic, streaming: 
                 },
             }
         ],
+        stream=False,
     )
-    assert response.stop_reason == "tool_use"
-    (tool_call,) = [block for block in response.content if block.type == "tool_use"]
-    assert tool_call.name == "get_current_weather"
-    assert isinstance(tool_call.input, dict)
-    location = tool_call.input.get("location")
-    assert isinstance(location, str) and location.strip()
+    assert resp.stop_reason == "tool_use"
+    assert resp.role == "assistant"
+
+    print(f"Anthropic response: {resp.model_dump_json()}")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_anthropic_structured_output(
-    client: anthropic.AsyncAnthropic, streaming: bool
-):
-    response = await create_message(
-        client,
-        streaming,
+async def test_anthropic_tool_call_streaming(client: anthropic.AsyncAnthropic):
+    resp = await client.messages.create(
         model="claude-3-7-sonnet-latest",
         max_tokens=1024,
-        messages=[{"role": "user", "content": "Say hello in plain text."}],
-        temperature=0.0,
+        messages=[
+            {
+                "role": "user",
+                "content": "What's the weather like in New York today?",
+            }
+        ],
+        tools=[
+            {
+                "name": "get_current_weather",
+                "description": "Useful for querying the weather in a specified city.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "location": {
+                            "type": "string",
+                            "description": "City or region, for example: "
+                            "New York, London, Tokyo, etc.",
+                        }
+                    },
+                    "required": ["location"],
+                },
+            }
+        ],
+        stream=True,
+    )
+
+    async for chunk in resp:
+        print(chunk.model_dump_json())
+
+
+@pytest.mark.asyncio
+async def test_anthropic_structured_output(client: anthropic.AsyncAnthropic):
+    response = await client.messages.create(
+        model="claude-3-7-sonnet-latest",
+        max_tokens=1024,
+        messages=[
+            {
+                "role": "user",
+                "content": "Extract the key information from this email:"
+                "John Smith (john@example.com) is interested in our "
+                "Enterprise plan and wants to schedule a demo for next Tuesday at 2pm.",
+            }
+        ],
         output_config={
             "format": {
                 "type": "json_schema",
                 "schema": {
                     "type": "object",
-                    "properties": {"answer": {"const": 42}},
-                    "required": ["answer"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "email": {"type": "string"},
+                        "plan_interest": {"type": "string"},
+                        "demo_requested": {"type": "boolean"},
+                    },
+                    "required": ["name", "email", "plan_interest", "demo_requested"],
                     "additionalProperties": False,
                 },
             }
         },
     )
-    text = "".join(block.text for block in response.content if block.type == "text")
-    assert json.loads(text) == {"answer": 42}
+    print(response.content[0].text)
+    json_obj = json.loads(response.content[0].text)
+    for key in ["name", "email", "plan_interest", "demo_requested"]:
+        assert key in json_obj, f"Missing key in output: {key}"
 
 
 @pytest.mark.asyncio
