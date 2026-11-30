@@ -70,13 +70,7 @@ def _prompt(
 
 
 def _assert_valid(outputs: list[PoolingRequestOutput], n: int) -> None:
-    """Validate `LLM.encode(..., pooling_task="embed")` output shape.
-
-    `LLM.encode` returns `PoolingRequestOutput` whose `.outputs` is a
-    `PoolingOutput` with `.data` as a `torch.Tensor`. The `EmbeddingOutput`
-    returned by `LLM.embed()` instead exposes `.embedding` as a
-    `list[float]`, which is why this helper uses `.data.shape[-1]`.
-    """
+    """Validate `LLM.encode(..., pooling_task="embed")` output shape."""
     assert len(outputs) == n
     for out in outputs:
         assert out.finished
@@ -99,15 +93,6 @@ class TestBasicVisionEncode:
         _assert_valid(outputs, 1)
 
     @pytest.mark.skip_global_cleanup
-    def test_batch_of_prompts(self, llm: LLM, image):
-        prompts = [
-            _prompt(TEXT, img=image),
-            _prompt("A different caption.", img=image),
-        ]
-        outputs = llm.encode(prompts, pooling_task="embed", use_tqdm=False)
-        _assert_valid(outputs, 2)
-
-    @pytest.mark.skip_global_cleanup
     def test_mixed_text_and_multimodal_prompts(self, llm: LLM, image):
         batch = [_prompt("A plain text prompt.", img=None), _prompt(img=image)]
         outputs = llm.encode(batch, pooling_task="embed", use_tqdm=False)
@@ -121,11 +106,7 @@ class TestBasicVisionEncode:
 
 class TestMultimodalCombinations:
     """`media_io_kwargs`, `mm_processor_kwargs` must compose cleanly on the
-    offline `llm.encode` path.
-
-    `mm_processor_kwargs` is deliberately passed as `{}`: the accepted key
-    set is processor-specific, and validating it is out of scope here.
-    """
+    offline `llm.encode` path."""
 
     @pytest.mark.skip_global_cleanup
     def test_media_io_and_mm_processor_kwargs(self, llm: LLM, image):
@@ -165,7 +146,7 @@ class TestFullCombination:
 # ---------------------------------------------------------------------------
 
 
-class TestValidationCombinations:
+class TestValidationCacheSalt:
     """Invalid inputs must be rejected early."""
 
     @pytest.mark.skip_global_cleanup

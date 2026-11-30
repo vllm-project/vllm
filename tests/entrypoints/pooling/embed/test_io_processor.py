@@ -31,31 +31,6 @@ from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
 
 
-class TestChatMediaIOOptions:
-    """Pooling chat requests must preserve media IO options."""
-
-    def test_chat_embedding_preserves_media_io_kwargs(self):
-        rgba = Image.new("RGBA", (8, 8), (255, 0, 0, 128))
-        request = EmbeddingChatRequest(
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": encode_image_url(rgba)},
-                        }
-                    ],
-                }
-            ],
-            media_io_kwargs={"image": {"image_mode": None}},
-        )
-
-        assert request.build_prompt_extras()["media_io_kwargs"] == {
-            "image": {"image_mode": None}
-        }
-
-
 class TestEmbeddingRequestParsing:
     """Unit tests for OpenAI embedding request parsing."""
 
@@ -691,3 +666,28 @@ class TestEmbedRequestCacheSaltValidation:
             TypeAdapter(EmbeddingRequest).validate_python(
                 {"model": "test", "input": "hello", "cache_salt": bad_salt}
             )
+
+
+class TestChatMediaIOOptions:
+    """Pooling chat requests must preserve media IO options."""
+
+    def test_chat_embedding_preserves_media_io_kwargs(self):
+        rgba = Image.new("RGBA", (8, 8), (255, 0, 0, 128))
+        request = EmbeddingChatRequest(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": encode_image_url(rgba)},
+                        }
+                    ],
+                }
+            ],
+            media_io_kwargs={"image": {"image_mode": None}},
+        )
+
+        assert request.build_prompt_extras()["media_io_kwargs"] == {
+            "image": {"image_mode": None}
+        }
