@@ -152,8 +152,7 @@ async def init_app_state(
 
         init_scale_out_state(state, args, engine_client, request_logger)
 
-        has_tokenizer = engine_client.renderer.tokenizer is not None
-        if (args.enable_scale_out or args.tokens_only) and has_tokenizer:
+        if args.enable_scale_out:
             from vllm.entrypoints.scale_out.render.fingerprint import (
                 compute_render_fingerprint,
             )

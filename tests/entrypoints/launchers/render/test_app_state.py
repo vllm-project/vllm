@@ -56,6 +56,9 @@ async def test_render_app_state_uses_config_resolved_reasoning_parser(monkeypatc
     monkeypatch.setattr(app_state_mod, "OnlineDerenderer", _Derenderer)
     monkeypatch.setattr(app_state_mod, "ServingTokenization", lambda *a, **kw: object())
     monkeypatch.setattr(app_state_mod, "init_render_state", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        app_state_mod, "compute_render_fingerprint", lambda *a, **kw: None
+    )
     monkeypatch.setattr(app_state_mod, "init_endpoint_plugins_state", _noop_async)
 
     args = _render_cli_args("openai/gpt-oss-20b")

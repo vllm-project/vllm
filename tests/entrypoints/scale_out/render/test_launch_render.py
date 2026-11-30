@@ -559,3 +559,53 @@ def test_render_fingerprint_flags_match_the_shared_fixture(tmp_path):
         response = httpx.get(srv.url_for("inference/v1/render_fingerprint"))
 
     assert response.json()["manifest"]["flags"] == expected
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(
+            ["--default-chat-template-kwargs", json.dumps({"n": 2**53 + 1})],
+            id="flag value with no canonical encoding",
+        ),
+        pytest.param(["--skip-tokenizer-init"], id="no tokenizer"),
+    ],
+)
+def test_render_server_starts_without_a_fingerprint_it_cannot_compute(args):
+    """A fingerprint that cannot be computed must not stop the server: it
+    starts and reports that it has none."""
+    with RemoteLaunchRenderServer(MODEL_NAME, args, max_wait_seconds=120) as srv:
+        response = httpx.get(srv.url_for("inference/v1/render_fingerprint"))
+
+    assert response.status_code == 501
+
+
+def test_render_fingerprint_records_a_parser_from_structured_outputs_config():
+    """`--structured-outputs-config` sets the reasoning parser as
+    `--reasoning-parser` does, so the manifest must record it too."""
+    args = ["--structured-outputs-config", json.dumps({"reasoning_parser": "qwen3"})]
+
+    with RemoteLaunchRenderServer(MODEL_NAME, args, max_wait_seconds=120) as srv:
+        response = httpx.get(srv.url_for("inference/v1/render_fingerprint"))
+
+    assert response.json()["manifest"]["flags"]["reasoning_parser"] == "qwen3"
+
+
+def test_render_fingerprint_leaves_out_a_model_default_parser():
+    """A model can resolve its own default parser into the parsed arguments
+    (gpt-oss does). The manifest records what the operator configured, so a
+    frontend that derives the default differently still matches."""
+    from vllm.entrypoints.common.cli_args import (
+        make_arg_parser,
+        validate_parsed_serve_args,
+    )
+    from vllm.entrypoints.scale_out.render.fingerprint import (
+        _configured_reasoning_parser,
+    )
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args([])
+    validate_parsed_serve_args(args)
+    args.structured_outputs_config.reasoning_parser = "openai_gptoss"
+
+    assert _configured_reasoning_parser(args) is None

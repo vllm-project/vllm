@@ -16,9 +16,6 @@ from vllm.logger import init_logger
 from vllm.renderers import BaseRenderer
 from vllm.renderers.chat_utils import load_chat_template
 from vllm.renderers.fingerprint import (
-    CONFIG_FILES,
-    PROCESSOR_FILES,
-    TOKENIZER_FILES,
     build_manifest,
     collect_files,
     render_fingerprint,
@@ -28,19 +25,13 @@ from vllm.transformers_utils.chat_templates import (
     get_chat_template_fallback_path,
     get_chat_template_override_path,
 )
+from vllm.transformers_utils.repo_utils import get_non_weight_snapshot_path
 from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
 Presence = Literal["hub", "local"]
-
-_TOKENIZER_PATTERNS = [
-    *TOKENIZER_FILES,
-    "tokenizer.model.v*",
-    "*.tiktoken",
-    "*.jinja",
-]
 
 
 @dataclass(frozen=True)
@@ -51,24 +42,22 @@ class RenderFingerprint:
 
 
 def _resolve_snapshot(
-    source: str,
-    revision: str | None,
-    patterns: list[str],
-    token: bool | str | None,
+    source: str, revision: str | None, token: bool | str | None
 ) -> tuple[Path, Presence]:
-    """Fetch the listed files the Hub names, then hash what the snapshot holds."""
+    """Local directory of a source's non-weight files.
+
+    For a Hub repo this is the snapshot the tokenizer and processor loaders
+    use, so it costs no further download.
+    """
     if Path(source).exists():
         return Path(source), "local"
 
+    # Returns the repo ID when the files cannot be fetched.
+    path = Path(get_non_weight_snapshot_path(source, revision=revision, token=token))
+    if not path.is_dir():
+        raise OSError(f"no local snapshot of {source}")
     offline = huggingface_hub.constants.HF_HUB_OFFLINE
-    path = huggingface_hub.snapshot_download(
-        source,
-        revision=revision,
-        allow_patterns=patterns,
-        local_files_only=offline,
-        token=token,
-    )
-    return Path(path), "local" if offline else "hub"
+    return path, "local" if offline else "hub"
 
 
 def _renderer_name(model_config: ModelConfig, renderer: BaseRenderer) -> str:
@@ -123,6 +112,16 @@ def _configured_chat_template(args: Namespace, loaded: str | None) -> str | None
         return loaded
 
 
+def _configured_reasoning_parser(args: Namespace) -> str | None:
+    """The parser set by `--reasoning-parser` or `--structured-outputs-config`.
+
+    `validate_parsed_serve_args` keeps it, because a model's default parser is
+    later resolved into `args.structured_outputs_config` and must stay out.
+    """
+    configured = getattr(args, "configured_reasoning_parser", args.reasoning_parser)
+    return configured or None
+
+
 def _flags(
     model_config: ModelConfig,
     args: Namespace,
@@ -147,7 +146,7 @@ def _flags(
         ),
         "chat_template_content_format": args.chat_template_content_format,
         "default_chat_template_kwargs": default_chat_template_kwargs or None,
-        "reasoning_parser": args.reasoning_parser or None,
+        "reasoning_parser": _configured_reasoning_parser(args),
         "reasoning_effort_map": args.reasoning_effort_map or None,
         "exclude_tools_when_tool_choice_none": args.exclude_tools_when_tool_choice_none,
         "hf_overrides": args.hf_overrides or None,
@@ -182,29 +181,51 @@ def compute_render_fingerprint(
         default_chat_template_kwargs: The server's default template kwargs.
 
     Returns:
-        The fingerprint, or None when the sources are not on the Hugging Face
-        Hub or a local path.
+        The fingerprint, or None when it cannot be computed: the server has
+        no tokenizer, the sources are not on the Hugging Face Hub or a local
+        path, a source cannot be fetched, or a flag value has no canonical
+        encoding. The server then runs without one.
 
     """
     if envs.VLLM_USE_MODELSCOPE:
         logger.info("render_fingerprint is not computed with VLLM_USE_MODELSCOPE.")
         return None
+    if renderer.tokenizer is None:
+        logger.info("render_fingerprint is not computed without a tokenizer.")
+        return None
 
+    try:
+        return _compute(
+            model_config,
+            args,
+            renderer,
+            chat_template=chat_template,
+            default_chat_template_kwargs=default_chat_template_kwargs,
+        )
+    except (OSError, ValueError, TypeError) as e:
+        logger.warning("render_fingerprint is not available: %s", e)
+        return None
+
+
+def _compute(
+    model_config: ModelConfig,
+    args: Namespace,
+    renderer: BaseRenderer,
+    *,
+    chat_template: str | None,
+    default_chat_template_kwargs: dict[str, Any] | None,
+) -> RenderFingerprint:
     token = model_config.hf_token
     tokenizer_dir, tokenizer_presence = _resolve_snapshot(
-        model_config.tokenizer,
-        model_config.tokenizer_revision,
-        [*_TOKENIZER_PATTERNS, "additional_chat_templates/*.jinja"],
-        token,
+        model_config.tokenizer, model_config.tokenizer_revision, token
     )
     config_dir, config_presence = _resolve_snapshot(
         model_config.hf_config_path or model_config.model,
         model_config.hf_config_revision,
-        list(CONFIG_FILES),
         token,
     )
     model_dir, model_presence = _resolve_snapshot(
-        model_config.model, model_config.revision, list(PROCESSOR_FILES), token
+        model_config.model, model_config.revision, token
     )
 
     manifest = build_manifest(

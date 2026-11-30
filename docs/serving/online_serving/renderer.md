@@ -488,5 +488,10 @@ inputs. Like the other `/inference` routes, `--api-key` protects it:
 scale-out endpoints are enabled. To find why two servers differ, compare
 their manifests.
 
-The fingerprint is not computed when `VLLM_USE_MODELSCOPE` is set; the route
-then returns `501`.
+The route returns `501` when the server has no fingerprint:
+
+- `VLLM_USE_MODELSCOPE` is set.
+- The server has no tokenizer (`--skip-tokenizer-init`, `--tokens-only`).
+- A source cannot be fetched, or a flag value has no canonical encoding (an
+  integer above 2^53 in `--default-chat-template-kwargs`, for example). The
+  server logs a warning and starts without a fingerprint.
