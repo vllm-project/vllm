@@ -41,6 +41,95 @@ class SkinnySiluMul(LinearSiluMul):
         return self.act(torch.ops.vllm.cuda_skinny_unquantized_gemm(x, self.w))
 
 
+class FlattenedLinearSiluMul(LinearSiluMul):
+    """The form of the Transformers modeling backend: hidden states keep a
+    leading batch dimension, each linear flattens its input and restores the
+    shape of its output (`apply_flattened`)."""
+
+    gemm = staticmethod(torch.nn.functional.linear)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gemm(x.view(-1, x.shape[-1]), self.w)
+        out = self.act(gate_up.view(*x.shape[:-1], -1))
+        # down_proj flattens its input and restores the shape of its output.
+        return (out.view(-1, out.shape[-1]) * 2.0).view(*out.shape[:-1], -1)
+
+
+class FlattenedSkinnySiluMul(FlattenedLinearSiluMul):
+    @staticmethod
+    def gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return torch.ops.vllm.cuda_skinny_unquantized_gemm(x, w)
+
+
+class FlattenedGateUpUsedTwice(FlattenedLinearSiluMul):
+    """The reshaped gate_up output has another user: must not be fused."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gemm(x.view(-1, x.shape[-1]), self.w)
+        gate_up = gate_up.view(*x.shape[:-1], -1)
+        out = self.act(gate_up)
+        return out.view(-1, out.shape[-1]) + gate_up.sum()
+
+
+class FlattenedGateSliceUsedTwice(FlattenedLinearSiluMul):
+    """A half of the reshaped gate_up output has another user: no rewrite."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gemm(x.view(-1, x.shape[-1]), self.w)
+        gate_up = gate_up.view(*x.shape[:-1], -1)
+        d = gate_up.shape[-1] // 2
+        gate = gate_up[..., :d]
+        return torch.nn.functional.silu(gate) * gate_up[..., d:] + gate
+
+
+class FlattenedNarrowSlices(FlattenedLinearSiluMul):
+    """Slices that are not the two halves: no rewrite."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gemm(x.view(-1, x.shape[-1]), self.w)
+        gate_up = gate_up.view(*x.shape[:-1], -1)
+        q = gate_up.shape[-1] // 4
+        return torch.nn.functional.silu(gate_up[..., :q]) * gate_up[..., q : 2 * q]
+
+
+class FlattenedOddWidth(torch.nn.Module):
+    """An odd GEMM width, split 1 + 2 and broadcast: no rewrite."""
+
+    def __init__(self, hidden: int, inter: int, dtype: torch.dtype):
+        super().__init__()
+        self.w = torch.nn.Parameter(
+            torch.randn(3, hidden, dtype=dtype) * 0.02, requires_grad=False
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = torch.nn.functional.linear(x.view(-1, x.shape[-1]), self.w)
+        gate_up = gate_up.view(*x.shape[:-1], -1)
+        return torch.nn.functional.silu(gate_up[..., :1]) * gate_up[..., 1:]
+
+
+class FlattenedSymbolicSlice(FlattenedLinearSiluMul):
+    """A slice bound that depends on the batch size: no rewrite."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gemm(x.view(-1, x.shape[-1]), self.w)
+        gate_up = gate_up.view(*x.shape[:-1], -1)
+        d = gate_up.shape[-1] // 2
+        s = x.shape[1] // 64  # 1 for the 64 tokens of the test
+        return torch.nn.functional.silu(gate_up[..., :d]) * gate_up[..., s : s + d]
+
+
+class FlattenedHalvesMul(FlattenedLinearSiluMul):
+    """The two halves multiplied without SiLU: the reshape may move below the
+    mul, but nothing is fused and the output keeps its shape."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gemm(x.view(-1, x.shape[-1]), self.w)
+        gate_up = gate_up.view(*x.shape[:-1], -1)
+        d = gate_up.shape[-1] // 2
+        out = gate_up[..., :d] * gate_up[..., d:]
+        return out.view(-1, d).view(*x.shape[:-1], -1)
+
+
 @pytest.fixture
 def restore_torch_defaults():
     device, dtype = torch.get_default_device(), torch.get_default_dtype()
@@ -90,6 +179,96 @@ def test_quack_swiglu_fusion(
         # The fused op rounds once after SiLU in FP32; the reference rounds the
         # GEMM output to BF16 first. Differences are within a few BF16 ulps.
         torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+def _compile_with_fusion(model_cls, x_shape, enable_silu_mul_custom_op, dtype):
+    import vllm.model_executor.layers.utils  # noqa: F401  (registers the skinny op)
+    from vllm.compilation.passes.fusion.quack_swiglu_fusion import (
+        QuackSwigluFusionPass,
+    )
+
+    torch.set_default_device("cuda")
+    torch.set_default_dtype(dtype)
+    hidden, inter = 1024, 3072
+    custom_ops = ["none"] + (["+silu_and_mul"] if enable_silu_mul_custom_op else [])
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            custom_ops=custom_ops,
+            backend="eager",
+            pass_config=PassConfig(fuse_gemm_swiglu_quack=True, eliminate_noops=True),
+        ),
+    )
+    with set_current_vllm_config(config):
+        fusion = QuackSwigluFusionPass(config)
+        backend = TestBackend(
+            NoOpEliminationPass(config),
+            fusion,
+            NoOpEliminationPass(config),
+            PostCleanupPass(config),
+        )
+        model = model_cls(hidden, inter, dtype)
+        x = torch.randn(*x_shape, hidden)
+        torch._dynamo.mark_dynamic(x, len(x_shape) - 1)
+        ref = model(x)
+        out = torch.compile(model, backend=backend)(x)
+    return fusion, backend, out, ref
+
+
+@requires_quack
+@pytest.mark.parametrize("num_tokens", [16, 300])
+@pytest.mark.parametrize("enable_silu_mul_custom_op", [True, False])
+@pytest.mark.parametrize("model_cls", [FlattenedLinearSiluMul, FlattenedSkinnySiluMul])
+def test_quack_swiglu_fusion_flattened_form(
+    num_tokens, enable_silu_mul_custom_op, model_cls, restore_torch_defaults
+):
+    """Transformers modeling backend: a reshape sits between the GEMM and
+    SiLU-and-mul, and the output is flattened again for down_proj."""
+    fusion, backend, out, ref = _compile_with_fusion(
+        model_cls, (1, num_tokens), enable_silu_mul_custom_op, torch.bfloat16
+    )
+    assert fusion.matched_count == 1
+    backend.check_after_ops([torch.ops.vllm.quack_gemm_swiglu.default])
+    assert out.shape == ref.shape == (1, num_tokens, 3072)
+    torch.testing.assert_close(out, ref, atol=4e-2, rtol=2e-2)
+
+
+@requires_quack
+@pytest.mark.parametrize("enable_silu_mul_custom_op", [True, False])
+def test_no_fusion_when_flattened_gate_up_is_used_elsewhere(
+    enable_silu_mul_custom_op, restore_torch_defaults
+):
+    fusion, _, out, ref = _compile_with_fusion(
+        FlattenedGateUpUsedTwice, (1, 64), enable_silu_mul_custom_op, torch.bfloat16
+    )
+    assert fusion.matched_count == 0
+    torch.testing.assert_close(out, ref)
+
+
+@requires_quack
+@pytest.mark.parametrize(
+    "model_cls",
+    [
+        FlattenedGateSliceUsedTwice,
+        FlattenedNarrowSlices,
+        FlattenedHalvesMul,
+        FlattenedOddWidth,
+        FlattenedSymbolicSlice,
+    ],
+)
+def test_no_fusion_on_other_uses_of_a_flattened_gate_up(
+    model_cls, restore_torch_defaults
+):
+    """Graphs that look like the flattened form but are not SiLU-and-mul of
+    the two halves: not fused, same values and the same output shape (also
+    after the no-op elimination that follows the pass)."""
+    fusion, _, out, ref = _compile_with_fusion(
+        model_cls, (1, 64), False, torch.bfloat16
+    )
+    assert fusion.matched_count == 0
+    assert out.shape == ref.shape
+    # Compiled SiLU is evaluated in FP32, eager in BF16: a BF16 ulp apart.
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
 
 @requires_quack
