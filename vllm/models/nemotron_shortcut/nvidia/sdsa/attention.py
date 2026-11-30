@@ -85,6 +85,10 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
 # core reads the selections through its impl, so nothing in one Inductor graph
 # orders the core after the indexer; only a split does (a default splitting op).
 SDSA_INDEXER_OP = "vllm::nemotron_shortcut_sdsa_indexer"
+# The dense decode selector scores a rank's decode rows in chunks whose scores
+# fit this budget: one FP32 row of max_model_len scores per decode row of every
+# request a step can hold would take GiBs at long max_model_len.
+_DECODE_SCORE_BYTES = 2 << 30
 
 
 @eager_break_during_capture
@@ -212,13 +216,14 @@ class SdsaAttention(nn.Module):
             persistent=False,
         )
         self.mask = buffers.mask
-        # A TP rank's decode score rows, each padded to a multiple of 4 floats
-        # because gvr_2 loads them as float4.
-        self.decode_scores = (
-            (cdiv(scheduler.max_num_seqs, tp) * self.decode_rows,
-             round_up(self.max_model_len, 4)),
-            torch.float32,
-        )  # fmt: skip
+        # A chunk of a TP rank's decode score rows, each padded to a multiple of
+        # 4 floats because gvr_2 loads them as float4: whole requests' rows, at
+        # most _DECODE_SCORE_BYTES and at most the rank's rows of a step.
+        width = round_up(self.max_model_len, 4)
+        rows = cdiv(scheduler.max_num_seqs, tp) * self.decode_rows
+        chunk = min(rows, _DECODE_SCORE_BYTES // (4 * width))
+        chunk = max(self.decode_rows, chunk - chunk % self.decode_rows)
+        self.decode_scores = ((chunk, width), torch.float32)
         self.layer_name = f"{prefix}{SDSA_INDEXER_SUFFIX}"
         context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in context:
@@ -418,19 +423,35 @@ class SdsaAttention(nn.Module):
             out = self.topk_indices[rows]
             count = mine.stop - first
             if count > 0 and metadata.dense_lens is not None:
-                scores = manager.get_simultaneous(self.decode_scores)[0][: len(out)]
-                lengths = metadata.dense_lens[mine]
-                indexer_scores(
-                    packed_query[rows],
-                    key_cache,
-                    block_table[mine],
-                    lengths,
-                    requests=self.decode_requests[:count],
-                    scores=scores,
-                    query_scales=_rows(query_scales, rows),
-                    key_scales=key_scales,
-                )
-                _top_k(scores, lengths, out, topk_workspace, rows_per_decode)
+                # Score and select whole requests' rows, a chunk at a time.
+                buffer = manager.get_simultaneous(self.decode_scores)[0]
+                per_chunk = max(1, len(buffer) // rows_per_decode)
+                for begin in range(0, count, per_chunk):
+                    end = min(begin + per_chunk, count)
+                    requests = slice(first + begin, first + end)
+                    chunk = slice(
+                        rows.start + begin * rows_per_decode,
+                        rows.start + end * rows_per_decode,
+                    )
+                    scores = buffer[: chunk.stop - chunk.start]
+                    lengths = metadata.dense_lens[requests]
+                    indexer_scores(
+                        packed_query[chunk],
+                        key_cache,
+                        block_table[requests],
+                        lengths,
+                        requests=self.decode_requests[: end - begin],
+                        scores=scores,
+                        query_scales=_rows(query_scales, chunk),
+                        key_scales=key_scales,
+                    )
+                    _top_k(
+                        scores,
+                        lengths,
+                        self.topk_indices[chunk],
+                        topk_workspace,
+                        rows_per_decode,
+                    )
             if count > 0 and metadata.fused_lens is not None:
                 query_rows = packed_query[rows], _rows(query_scales, rows)
                 keys = key_cache, key_scales

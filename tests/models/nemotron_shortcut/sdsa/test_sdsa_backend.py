@@ -429,6 +429,29 @@ def test_fused_selector_gathers_one_panel_at_a_time(
     assert requested and max(requested) == 1
 
 
+@pytest.mark.parametrize("drafts", [0, 3])
+@torch.inference_mode()
+def test_dense_decode_scores_in_chunks(drafts, monkeypatch, workspace_init) -> None:
+    """The dense decode selector scores a rank's decode rows a chunk of whole
+    requests at a time when the workspace budget holds fewer rows than a step
+    has: here one request's rows, so each decode step runs one chunk per
+    request, and still matches the reference."""
+    context = 20480
+    monkeypatch.setattr(
+        sdsa.attention, "_DECODE_SCORE_BYTES", 4 * (1 + drafts) * context
+    )
+    config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=False)
+    rows = 1 + drafts
+    worker = worker_config(20, context, 3 * rows + 300, drafts=drafts)
+    fixture = SdsaFixture(worker, config, slack=drafts)
+    assert fixture.layer.decode_scores[0][0] == rows
+    steps = [
+        BatchSpec([4097, 8193, 20000], [rows, rows, rows]),
+        BatchSpec([9000, 5000, 20000], [rows, rows, 300]),
+    ]
+    fixture.run(steps)
+
+
 @pytest.mark.parametrize("top_k", [2048, 512])
 @pytest.mark.parametrize(
     ("heads", "drafts", "route"),
