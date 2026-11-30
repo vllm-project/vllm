@@ -6,7 +6,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -19,7 +19,10 @@ from tests.v1.kv_connector.unit.utils import (
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1 import (
+    KVConnectorRole,
+    multi_connector,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
@@ -288,6 +291,59 @@ def test_loaded_groups_follow_the_connector_serving_the_request(mc, chosen):
     assert mc.get_num_new_matched_tokens(request, 0) == (16, True)
     assert mc.get_loaded_kv_cache_group_ids(request) == (chosen,)
     mc._connectors[1 - chosen].get_loaded_kv_cache_group_ids.assert_not_called()
+
+
+STAGE_SOURCE = object()
+
+
+class StageSourceConnector(ExampleConnector):
+    """Stands in for the offloading connector: can copy blocks out of a CPU tier."""
+
+    def get_peer_stage_source(self):
+        return STAGE_SOURCE
+
+
+class StageTakerConnector(ExampleConnector):
+    """Stands in for the NIXL connector: serves lookups with a source."""
+
+    stage_source = None
+
+    def set_peer_stage_source(self, source) -> None:
+        self.stage_source = source
+
+    def get_peer_lookup_info(self):
+        return "info"
+
+
+def test_peer_stage_source_goes_to_every_child():
+    """The first child that can copy blocks out of a CPU tier hands its source
+    to every child that takes one. Without such a child nothing is wired."""
+    mc = _make_multi_connector(["StageTakerConnector", "StageSourceConnector"])
+    taker = mc.sub_connectors[0]
+    assert isinstance(taker, StageTakerConnector)
+    assert mc.get_peer_stage_source() is STAGE_SOURCE
+    assert taker.stage_source is STAGE_SOURCE
+    # The NIXL record reaches the frontend through the MultiConnector.
+    assert mc.get_peer_lookup_info() == "info"
+
+    # NIXL alone: no child offers a source, so nobody is wired.
+    alone = _make_multi_connector(["StageTakerConnector"])
+    assert alone.get_peer_stage_source() is None
+    (alone_taker,) = alone.sub_connectors
+    assert isinstance(alone_taker, StageTakerConnector)
+    assert alone_taker.stage_source is None
+
+
+def test_peer_stage_source_listed_before_its_user_warns():
+    with patch.object(multi_connector.logger, "warning") as warning:
+        _make_multi_connector(["StageTakerConnector", "StageSourceConnector"])
+    warning.assert_not_called()
+    with patch.object(multi_connector.logger, "warning") as warning:
+        mc = _make_multi_connector(["StageSourceConnector", "StageTakerConnector"])
+    warning.assert_called_once()
+    taker = mc.sub_connectors[1]
+    assert isinstance(taker, StageTakerConnector)
+    assert taker.stage_source is STAGE_SOURCE
 
 
 def test_multi_connector_mem_pool_context_none(mc: MultiConnector):

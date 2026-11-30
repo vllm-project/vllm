@@ -36,9 +36,13 @@ from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_stage import (
+        PeerStageSource,
+    )
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.engine import PeerLookupInfo
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -139,6 +143,12 @@ class MultiKVConnectorPromMetrics(KVConnectorPromMetrics):
                 prom_metrics.observe(stats_data, engine_idx)
 
 
+def _overrides(connector: KVConnectorBase_V1, name: str) -> bool:
+    """Whether a child implements an optional peer-lookup hook. Children that
+    keep the base default are not called, so their call sequence is unchanged."""
+    return getattr(type(connector), name, None) is not getattr(KVConnectorBase_V1, name)
+
+
 class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     """A wrapper for using multiple KVConnectors at the same time.
 
@@ -196,6 +206,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
+        self._peer_stage_source: PeerStageSource | None = None
+        self._wire_peer_stage_source()
+
         assert vllm_config.kv_transfer_config is not None
         self._all_support_hma = MultiConnector.all_children_support_hma(
             vllm_config.kv_transfer_config
@@ -214,6 +227,52 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # a single connector to load.
         # Propagated from scheduler to worker side via the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+
+    def _wire_peer_stage_source(self) -> None:
+        """CPU staging for peer lookups: the first child that can copy blocks
+        out of a CPU tier serves every child that takes a source."""
+        source_idx, source = next(
+            (
+                (i, source)
+                for i, c in enumerate(self._connectors)
+                if _overrides(c, "get_peer_stage_source")
+                and (source := c.get_peer_stage_source()) is not None
+            ),
+            (0, None),
+        )
+        if source is None:
+            return
+        self.set_peer_stage_source(source)
+        if any(
+            _overrides(c, "set_peer_stage_source")
+            for c in self._connectors[source_idx + 1 :]
+        ):
+            logger.warning(
+                "The peer-stage source (%s) is listed before the connector that "
+                "uses it: a staged copy then leaves one step later. List the "
+                "NIXL connector before the offloading connector.",
+                type(self._connectors[source_idx]).__name__,
+            )
+
+    def get_peer_lookup_info(self) -> "PeerLookupInfo | None":
+        return next(
+            (
+                info
+                for c in self._connectors
+                if _overrides(c, "get_peer_lookup_info")
+                and (info := c.get_peer_lookup_info()) is not None
+            ),
+            None,
+        )
+
+    def get_peer_stage_source(self) -> "PeerStageSource | None":
+        return self._peer_stage_source
+
+    def set_peer_stage_source(self, source: "PeerStageSource") -> None:
+        self._peer_stage_source = source
+        for c in self._connectors:
+            if _overrides(c, "set_peer_stage_source"):
+                c.set_peer_stage_source(source)
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:

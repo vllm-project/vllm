@@ -65,6 +65,9 @@ if TYPE_CHECKING:
         PromMetric,
         PromMetricT,
     )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_stage import (
+        PeerStageSource,
+    )
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -563,6 +566,17 @@ class KVConnectorBase_V1(ABC):
 
         Default: no-op.
         """
+        return None
+
+    def get_peer_stage_source(self) -> "PeerStageSource | None":
+        """The scheduler-side source of CPU staging for peer lookups, if this
+        connector can copy blocks out of a CPU offload tier. Default: None."""
+        return None
+
+    def set_peer_stage_source(self, source: "PeerStageSource") -> None:
+        """Receive a `PeerStageSource` from a sibling connector (via
+        `MultiConnector`). Connectors that serve peer lookups use it. Default:
+        no-op."""
         return None
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
