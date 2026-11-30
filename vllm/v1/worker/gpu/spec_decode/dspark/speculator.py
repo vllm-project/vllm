@@ -38,6 +38,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.utils.func_utils import supports_kw
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
@@ -163,8 +164,17 @@ class DSparkSpeculator(DFlashSpeculator):
                 raise ValueError(
                     "DSpark draft vocabulary must map to unique target ids"
                 )
-            # Watermarking continues to consume full-vocabulary logits.
-            if self.draft_watermarker is not None:
+            # Replaced samplers must explicitly accept the mapped-cache contract.
+            try:
+                mapped_sampling = supports_kw(
+                    gumbel_sample,
+                    "vocab_mapping",
+                    requires_kw_only=True,
+                    allow_var_kwargs=False,
+                )
+            except (TypeError, ValueError):
+                mapped_sampling = False
+            if self.draft_watermarker is not None or not mapped_sampling:
                 self._draft_scatter_buf = torch.full(
                     (self.max_num_reqs, self.vocab_size),
                     float("-inf"),
@@ -188,7 +198,9 @@ class DSparkSpeculator(DFlashSpeculator):
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         dtype, fill = super().draft_logits_spec(vllm_config)
         # Mapped sampling only writes the supported target-vocabulary columns.
-        return dtype, float("-inf") if self._d2t_scatter_index is not None else fill
+        if self._d2t_scatter_index is not None and self._draft_scatter_buf is None:
+            fill = float("-inf")
+        return dtype, fill
 
     def _sample_logits(
         self,
@@ -208,11 +220,11 @@ class DSparkSpeculator(DFlashSpeculator):
         vocab_mapping = self._d2t_scatter_index
         if vocab_mapping is not None:
             logits = logits.to(self.draft_logits.values.dtype)
-        if vocab_mapping is not None and self.draft_watermarker is not None:
-            assert self._draft_scatter_buf is not None
+        if vocab_mapping is not None and self._draft_scatter_buf is not None:
             buf = self._draft_scatter_buf[: logits.shape[0]]
-            buf.index_copy_(1, self._d2t_scatter_index, logits.to(buf.dtype))
+            buf.index_copy_(1, vocab_mapping, logits.to(buf.dtype))
             logits = buf
+            vocab_mapping = None
 
         # sample_pos is the predicted token's position P. Sampling keys a draw
         # by the position before the sampled token, P-1.
@@ -229,6 +241,9 @@ class DSparkSpeculator(DFlashSpeculator):
                 logits_cache_col=self._step_cols[step],
                 use_fp64=self.use_fp64_gumbel,
             )
+        mapping_kwargs = (
+            {} if vocab_mapping is None else {"vocab_mapping": vocab_mapping}
+        )
         return gumbel_sample(
             logits,
             idx_map,
@@ -242,7 +257,7 @@ class DSparkSpeculator(DFlashSpeculator):
             use_fp64=self.use_fp64_gumbel,
             logits_cache_row_mapping=self.draft_logits.row_mapping,
             bias=bias,
-            vocab_mapping=vocab_mapping,
+            **mapping_kwargs,
         )
 
     def _markov_step(

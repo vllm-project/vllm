@@ -432,6 +432,7 @@ def gumbel_sample(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,  # [max_num_reqs]
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
+    *,
     vocab_mapping: torch.Tensor | None = None,  # [vocab_size], target token ids
 ) -> torch.Tensor:
     """Sample logits, optionally mapping their columns to target token ids.
