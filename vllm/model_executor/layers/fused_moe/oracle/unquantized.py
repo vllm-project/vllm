@@ -210,9 +210,12 @@ def map_unquantized_backend(runner_backend: MoEBackend) -> UnquantizedMoeBackend
     }
     if backend := mapping.get(runner_backend):
         return backend
+    oot_backends = UnquantizedMoEKernelOracle.get_oot_backends()
+    if runner_backend in oot_backends:
+        return UnquantizedMoeBackend.OOT
     raise ValueError(
         f"moe_backend='{runner_backend}' is not supported for unquantized MoE. "
-        f"Expected one of {list(mapping.keys())}."
+        f"Expected one of {[*mapping, *oot_backends]}."
     )
 
 
@@ -257,6 +260,11 @@ def select_unquantized_moe_backend(
     if current_platform.is_tpu():
         return UnquantizedMoeBackend.TPU, None
 
+    oracle = UnquantizedMoEKernelOracle(moe_config, None, None)
+    oot_selection = oracle.select_oot_backend()
+    if oot_selection is not None:
+        return oot_selection
+
     if current_platform.is_out_of_tree():
         return UnquantizedMoeBackend.OOT, None
 
@@ -291,13 +299,12 @@ def select_unquantized_moe_backend(
         # forced by --moe-backend triton.
         if current_platform.is_xpu() and moe_config.moe_backend != "triton":
             backend = UnquantizedMoeBackend.XPU
-            oracle = UnquantizedMoEKernelOracle(moe_config, None, None)
             kernel_cls, _ = oracle.try_backend(backend)
             if kernel_cls is not None:
                 logger.debug_once(oracle.make_log_backend(backend, is_lora=True))
                 return backend, kernel_cls
 
-        return UnquantizedMoEKernelOracle(moe_config, None, None).return_or_raise(
+        return oracle.return_or_raise(
             UnquantizedMoeBackend.TRITON,
             [UnquantizedMoeBackend.TRITON],
             is_lora=True,
@@ -309,7 +316,6 @@ def select_unquantized_moe_backend(
     # NOTE(rob): We need to peak into the P/F selection to determine
     # if we are using the batched or standard expert format, which
     # if not ideal. Once we unify TP + DP/EP, we can select P/F first.
-    oracle = UnquantizedMoEKernelOracle(moe_config, None, None)
 
     # MoonEP owns the expert layout (expert-grouped [NvS, H] + cu_seqlens),
     # so it is not interchangeable with the token-major experts backends.
@@ -510,6 +516,9 @@ def convert_to_unquantized_kernel_format(
         # BlockMajorK views at dispatch without changing the underlying storage.
         return w13_weight, w2_weight
 
+    if unquantized_backend == UnquantizedMoeBackend.OOT:
+        return w13_weight, w2_weight
+
     if (
         unquantized_backend == UnquantizedMoeBackend.TRITON
         and current_platform.is_rocm()
@@ -561,6 +570,7 @@ class UnquantizedMoEKernelOracle(MoEKernelOracle[UnquantizedMoeBackend]):
 
     name = "Unquantized"
     placeholder_backend = UnquantizedMoeBackend.NONE
+    oot_backend = UnquantizedMoeBackend.OOT
 
     def backend_enum_cls(self) -> type[UnquantizedMoeBackend]:
         return UnquantizedMoeBackend

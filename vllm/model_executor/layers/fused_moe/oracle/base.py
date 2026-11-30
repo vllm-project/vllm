@@ -110,7 +110,7 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         raise NotImplementedError
 
     @classmethod
-    def get_oot_backends(cls) -> dict[str, type[mk.FusedMoEExperts]]:
+    def get_oot_backends(cls) -> dict[str, list[type[mk.FusedMoEExperts]]]:
         """Return platform registrations for an oracle that supports them."""
         if cls.oot_backend is None:
             return {}
@@ -119,7 +119,15 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
             raise ValueError(
                 f"Platform MoE backends use reserved names: {sorted(collisions)}"
             )
-        return backends
+        normalized: dict[str, list[type[mk.FusedMoEExperts]]] = {}
+        for name, entry in backends.items():
+            classes = [entry] if isinstance(entry, type) else list(entry)
+            if not classes:
+                raise ValueError(
+                    f"Platform MoE backend {name!r} registered no experts classes."
+                )
+            normalized[name] = classes
+        return normalized
 
     def select_oot_backend(self) -> tuple[BackendT, type[mk.FusedMoEExperts]] | None:
         """Select a registered backend, or let the caller try in-tree selection.
@@ -136,17 +144,17 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
 
         backends = self.get_oot_backends()
         if requested != "auto":
-            experts_cls = backends.get(requested)
-            if experts_cls is None:
+            experts_classes = backends.get(requested)
+            if experts_classes is None:
                 return None
             return self.return_or_raise(
-                backend, kernel_classes=[experts_cls], backend_name=requested
+                backend, kernel_classes=experts_classes, backend_name=requested
             )
 
         rejections = []
-        for name, experts_cls in backends.items():
+        for name, experts_classes in backends.items():
             kernel_cls, rejected = self.try_backend(
-                backend, [experts_cls], backend_name=name
+                backend, experts_classes, backend_name=name
             )
             if kernel_cls is not None:
                 logger.debug_once(self.make_log_backend(backend, backend_name=name))

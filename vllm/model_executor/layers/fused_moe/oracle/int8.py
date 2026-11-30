@@ -30,6 +30,8 @@ logger = init_logger(__name__)
 
 
 class Int8MoeBackend(Enum):
+    # A registered platform backend; the selected experts class carries behavior.
+    OOT = "OOT"
     TRITON = "TRITON"
     HUMMING = "HUMMING"
     CPU = "CPU"
@@ -96,9 +98,12 @@ def map_int8_backend(runner_backend: MoEBackend) -> Int8MoeBackend:
     }
     if backend := mapping.get(runner_backend):
         return backend
+    oot_backends = Int8MoEKernelOracle.get_oot_backends()
+    if runner_backend in oot_backends:
+        return Int8MoeBackend.OOT
     raise ValueError(
         f"moe_backend='{runner_backend}' is not supported for Int8 MoE. "
-        f"Expected one of {list(mapping.keys())}."
+        f"Expected one of {[*mapping, *oot_backends]}."
     )
 
 
@@ -107,6 +112,7 @@ class Int8MoEKernelOracle(MoEKernelOracle[Int8MoeBackend]):
 
     name = "Int8"
     placeholder_backend = Int8MoeBackend.NONE
+    oot_backend = Int8MoeBackend.OOT
 
     def backend_to_kernel_cls(
         self, backend: Int8MoeBackend
@@ -128,9 +134,13 @@ def select_int8_moe_backend(
     if source is not None:
         return source
 
-    AVAILABLE_BACKENDS = _get_priority_backends(config)
-
     oracle = Int8MoEKernelOracle(config, weight_key, activation_key)
+
+    oot_selection = oracle.select_oot_backend()
+    if oot_selection is not None:
+        return oot_selection
+
+    AVAILABLE_BACKENDS = _get_priority_backends(config)
 
     # Handle explicit moe_backend from user.
     runner_backend = config.moe_backend
@@ -256,7 +266,11 @@ def convert_to_int8_moe_kernel_format(
             quant_config=_humming_int8_weight_schema(w13, layer.w13_weight_scale),
         )
         return layer.w13_weight, layer.w2_weight
-    elif int8_backend not in (Int8MoeBackend.TRITON, Int8MoeBackend.CPU):
+    elif int8_backend not in (
+        Int8MoeBackend.TRITON,
+        Int8MoeBackend.CPU,
+        Int8MoeBackend.OOT,
+    ):
         raise ValueError(f"Unsupported Int8 MoE backend: {int8_backend.value}")
 
     return w13, w2
