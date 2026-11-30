@@ -179,7 +179,14 @@ def _sm8x_kv_loop(
     return m_i, l_i, acc
 
 
-@triton.jit(do_not_specialize_on_alignment=["SeqLens", "num_tokens", "stride_lse_h"])
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "SeqLens",
+        "num_tokens",
+        "num_splits",
+        "stride_lse_h",
+    ]
+)
 def _rel_attention_kernel(
     Q,
     K,

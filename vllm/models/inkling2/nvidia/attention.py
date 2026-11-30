@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -500,7 +501,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 num_decodes,
             )
         if num_decode_tokens < num_tokens:
-            if not current_platform.has_device_capability(90):
+            if (
+                not current_platform.has_device_capability(90)
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
                 if md is None:
                     output[num_decode_tokens:].zero_()
                     return

@@ -625,5 +625,5 @@ def test_rel_prefill_split_kv(is_local, num_splits, cache_dtype):
         * torch.sigmoid(gate[:actual].float())
         * torch.sigmoid(ref_lse - sinks[:actual].float()).repeat_interleave(dim, dim=-1)
     ).to(torch.bfloat16)
-    torch.testing.assert_close(out[:actual], ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out[:actual], ref, atol=1e-3, rtol=1e-2)
     assert (out[actual:] == 0).all()
