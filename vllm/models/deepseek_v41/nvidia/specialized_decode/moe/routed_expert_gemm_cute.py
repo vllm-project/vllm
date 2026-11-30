@@ -58,7 +58,9 @@ record uses:
   TRT-LLM-gen `t128x8` tactics, so every output is bitwise theirs. Their
   instruction is that of the tactics on the device: `m128x8x32` on
   Blackwell (sm100f), the K = 64 `kind::mxf8f6f4` MMA on Rubin (sm107a,
-  `m128x8x64`), whose 64-term products round differently from two K = 32 ones;
+  `m128x8x64`), whose 64-term products round differently from two K = 32 ones
+  and which reads E2M1 A packed from shared memory (Blackwell's reads it
+  unpacked, one byte per element);
 * the accumulator has two tensor-memory stages, so the epilogue of one item
   overlaps the MMAs of the next.
 
@@ -70,20 +72,22 @@ all its warps wait for the kernel before it first; it then triggers its
 dependents at once. GEMM2 never waits for the GEMM1 grid. It reads the record
 without waiting (the record comes from the kernel before GEMM1, and GEMM1
 triggers only after its own wait for that kernel). Its CTAs take the SMs that
-GEMM1's CTAs leave (one CTA of either fills an SM's shared memory) and stream
-their weights at once. Its B load warp waits for each item's token tile
-alone: GEMM1 counts a tile's finished items in the record's ready words
-(`record[ready + c]`, zeroed with the record). After an item's epilogue
-stores, GEMM1's four epilogue warps meet at a barrier and one thread adds 1
-with release semantics at GPU scope. GEMM2's B load warp spins with acquire
-loads until tile `c` counts all of GEMM1's m tiles, then fences the async
-proxy before its TMA loads of H and HS. So GEMM2 works on the tiles of
-GEMM1's first waves while GEMM1's last, partial wave runs. A record serves
-one GEMM1 and GEMM2 pair: the ready words are zeroed only when the record is
-built. GEMM2 completes only after every GEMM1 item's epilogue, after which
-GEMM1 reads and writes no global memory (its CTAs read the record's tile
-count before triggering, and a release fence precedes the trigger); so a
-kernel that waits for GEMM2 also sees GEMM1's work done.
+GEMM1's CTAs leave (on Blackwell one CTA of either fills an SM's shared
+memory; on Rubin the packed E2M1 stages halve A's share, so a GEMM1 and a
+GEMM2 CTA can share an SM) and stream their weights at once. Its B load
+warp waits for each item's token tile alone: GEMM1 counts a tile's finished
+items in the record's ready words (`record[ready + c]`, zeroed with the
+record). After an item's epilogue stores, GEMM1's four epilogue warps meet
+at a barrier and one thread adds 1 with release semantics at GPU scope.
+GEMM2's B load warp spins with acquire loads until tile `c` counts all of
+GEMM1's m tiles, then fences the async proxy before its TMA loads of H and
+HS. So GEMM2 works on the tiles of GEMM1's first waves while GEMM1's last,
+partial wave runs. A record serves one GEMM1 and GEMM2 pair: the ready words
+are zeroed only when the record is built. GEMM2 completes only after every
+GEMM1 item's epilogue, after which GEMM1 reads and writes no global memory
+(its CTAs read the record's tile count before triggering, and a release
+fence precedes the trigger); so a kernel that waits for GEMM2 also sees
+GEMM1's work done.
 
 The weights are those vLLM prepares for the TRT-LLM-gen backend, whose rows are
 shuffled for 128-row epilogue tiles: in each block of 32, shuffled row
@@ -193,9 +197,9 @@ class RoutedExpertGemm:
         # K = 32 instructions also when Rubin's K = 64 one runs.
         sf_tile_k = self.cta_k // 32
         self.num_sfa_tmem_cols = (self.cta_m // 32) * sf_tile_k
-        num_sfb_tmem_cols = sf_tile_k * 4
+        self.num_sfb_tmem_cols = sf_tile_k * 4
         assert (
-            self.num_acc_tmem_cols + self.num_sfa_tmem_cols + num_sfb_tmem_cols
+            self.num_acc_tmem_cols + self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
             <= TMEM_COLUMNS
         )
         self.cluster_layout_vmnk = cute.tiled_divide(
@@ -750,6 +754,11 @@ class RoutedExpertGemm:
                 cute.slice_(sfb_smem_layout_staged, (None, None, None, 0)),
             ),
         )
+        # The S2T copies fill each scale tensor's whole tensor-memory span:
+        # it must fit the columns `_setup_attributes` budgets for it, or the
+        # scales of A would overlap those of B (checked at compile time).
+        assert tcgen05.find_tmem_tensor_col_offset(tCtSFA) <= self.num_sfa_tmem_cols
+        assert tcgen05.find_tmem_tensor_col_offset(tCtSFB) <= self.num_sfb_tmem_cols
         copy_sfa, tCsSFA_s2t, tCtSFA_s2t = self._s2t_copy(sSFA, tCtSFA)
         copy_sfb, tCsSFB_s2t, tCtSFB_s2t = self._s2t_copy(sSFB, tCtSFB)
 
@@ -1439,7 +1448,14 @@ class RoutedExpertGemm1(RoutedExpertGemm):
         waits for a copy it has just issued: each stage is published two
         stages late (after issuing a stage's copies, the warp waits for those
         of two stages before, fences them to the async proxy and arrives on
-        that stage's full barrier)."""
+        that stage's full barrier).
+
+        The addresses are computed here, not taken from `sB` and `sSFB`'s
+        layouts: they assume B is the K-major MXFP8 operand (one byte per
+        element) in the 128-byte-swizzled layout `make_smem_layout_b` gives,
+        and B's scales in the 128x4 atoms of `make_smem_layout_sfb`. Both
+        hold on Blackwell and on Rubin (only A's E2M1 storage differs between
+        their MMAs); recheck them when changing the MMA or B's type."""
         x, b_scale = b_side
         bid, _, _ = cute.arch.block_idx()
         grid, _, _ = cute.arch.grid_dim()
