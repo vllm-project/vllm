@@ -55,6 +55,7 @@ use tonic::transport::Server as TonicServer;
 use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
 use tracing::{info, trace, warn};
+use vllm_chat::multimodal::MmProcessorCache;
 use vllm_chat::{ChatLlm, LoadModelBackendsOptions, load_model_backends};
 pub use vllm_chat::{
     ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
@@ -116,7 +117,11 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
 /// Build the shared application state for one configured model and its
 /// [`Llm`]. When the server drives engine-core itself, connect to it here and
 /// load any static LoRA adapters from `--lora-modules`.
-async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppState>> {
+async fn build_state(
+    config: &ServerConfig,
+    llm: LlmSource,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
+) -> Result<Arc<AppState>> {
     // If no served names are specified, fall back to the backend model path so
     // that the API always has at least one valid model ID. Use the same primary
     // public name for frontend-side metrics labels.
@@ -160,6 +165,7 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
             let (llm, server_info) = connect_engine_core(
                 config,
                 &engine_core,
+                mm_processor_cache.as_deref(),
                 text_backend.is_moe(),
                 metrics_model_name.clone(),
             )
@@ -169,7 +175,13 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
                 Some((engine_core, server_info)),
             )
         }
-        LlmSource::Provided(llm) => (llm, None),
+        LlmSource::Provided(llm) => {
+            // Its reader count comes from the engine-core handshake.
+            if mm_processor_cache.is_some() {
+                bail!("the shm multimodal processor cache requires an engine-core `Llm`");
+            }
+            (llm, None)
+        }
     };
     let system_fingerprint = config.fingerprint_mode.fingerprint(&llm.info().fingerprint);
     let text = TextLlm::from_boxed(llm, text_backend)
@@ -186,7 +198,8 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
                 .map(|(effort, value)| (effort.as_str().to_owned(), value.clone()))
                 .collect(),
         )
-        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none);
+        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
+        .with_mm_processor_cache(mm_processor_cache);
 
     let decisions = match config.decisions_read_strategy {
         Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
@@ -232,6 +245,7 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
 async fn connect_engine_core(
     config: &ServerConfig,
     engine_core: &EngineCoreConfig,
+    mm_processor_cache: Option<&MmProcessorCache>,
     model_is_moe: bool,
     metrics_model_name: String,
 ) -> Result<(EngineCoreLlm, ServerInfoSnapshot)> {
@@ -256,6 +270,24 @@ async fn connect_engine_core(
     .await
     .context("failed to connect to engine core")?;
     let server_info = ServerInfoSnapshot::new(config, engine_core, &client);
+
+    // The handshake is complete, so the engine world size (TP * PP) is known:
+    // teach the shm cache its reader count before serving traffic. Until this
+    // runs, all cache operations safely fall back to sending items inline.
+    if let Some(cache) = mm_processor_cache {
+        // A dense headless rank reports DP=1. Coordinated ranks keep the
+        // deployment DP size and their workers have no shared cache receiver.
+        let engine = client.ready_response();
+        if engine.effective_data_parallel_size == 1 {
+            let n_readers = engine.world_size as u32;
+            info!(shm_name = %cache.shm_name(), n_readers, "shm mm processor cache reader count set");
+            cache.set_n_readers(n_readers);
+        } else {
+            warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
+        }
+        // Any workers using the segment have opened it by now.
+        cache.unlink_name();
+    }
 
     let llm = EngineCoreLlm::new(client)
         .with_log_stats(engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats))
@@ -296,6 +328,7 @@ pub struct Server {
     config: ServerConfig,
     llm: LlmSource,
     extend_router: RouterExtension,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
 }
 
 impl Server {
@@ -305,6 +338,7 @@ impl Server {
             config,
             llm,
             extend_router: Box::new(|router| router),
+            mm_processor_cache: None,
         }
     }
 
@@ -320,15 +354,34 @@ impl Server {
         self
     }
 
+    /// Share a shm multimodal processor cache with the engine's workers, which
+    /// must have opened its segment by the end of the engine-core handshake.
+    /// Requires [`LlmSource::EngineCore`].
+    pub fn with_mm_processor_cache(
+        mut self,
+        mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    ) -> Self {
+        self.mm_processor_cache = mm_processor_cache;
+        self
+    }
+
     /// Run the server until the supplied shutdown token is cancelled.
     pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
-        serve(self.config, self.llm, shutdown, self.extend_router).await
+        serve(
+            self.config,
+            self.llm,
+            self.mm_processor_cache,
+            shutdown,
+            self.extend_router,
+        )
+        .await
     }
 }
 
 async fn serve(
     config: ServerConfig,
     llm: LlmSource,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
@@ -351,7 +404,7 @@ async fn serve(
     // Also check shutdown during the (potentially long) startup handshake and
     // static LoRA loading.
     let state = tokio::select! {
-        result = build_state(&config, llm) => result?,
+        result = build_state(&config, llm, mm_processor_cache) => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
