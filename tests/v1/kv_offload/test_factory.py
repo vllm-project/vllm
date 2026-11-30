@@ -496,6 +496,26 @@ def test_tiering_spec_warns_when_secondary_tiers_are_topology_bound(
     assert len(warnings) == int(warns)
 
 
+@pytest.mark.parametrize(
+    ("cuda", "xpu", "expected"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["cuda", "xpu", "other"],
+)
+def test_cpu_spec_async_init_platform_gate(
+    monkeypatch, cuda: bool, xpu: bool, expected: bool
+):
+    # async_init is honored on CUDA and XPU, and falls back to a synchronous
+    # setup elsewhere.
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: xpu)
+    spec = _create_spec(extra_config={"async_init": True})
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.async_init is expected
+
+
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 def test_cpu_spec_replicated_sizing_on_shared_region(monkeypatch, world_size: int):
     # On CUDA the default spec honors
