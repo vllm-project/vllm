@@ -218,7 +218,11 @@ def test_hc_down_silu_sm100(num_tokens: int) -> None:
         pytest.param(hc_up_gate_mix, m, marks=requires_hc_up_gate_mix)
         for m in [1, 512, 1023, 1599, 1600, 4097]
     ]
-    + [pytest.param(cutedsl_hc_up_gate_mix, 17, marks=requires_sm80)],
+    # Each CuTe-DSL row-group count (1-4), with partial and full tiles.
+    + [
+        pytest.param(cutedsl_hc_up_gate_mix, m, marks=requires_sm80)
+        for m in [1, 9, 17, 32, 64]
+    ],
 )
 def test_hc_up_gate_mix(kernel, num_tokens: int) -> None:
     # lowrank is a column slice of the merged down+inject output, as in the model.

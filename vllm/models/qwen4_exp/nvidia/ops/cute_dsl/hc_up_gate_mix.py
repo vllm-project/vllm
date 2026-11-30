@@ -132,7 +132,7 @@ class HcUpGateMix:
             cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=128
         )
         # MMA A alternates BF16 pairs from the two hidden rows.
-        copy_bf16_pair = cute.make_copy_atom(
+        copy_pair = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=32
         )
         mma_weights = cute.make_tensor(
@@ -199,7 +199,7 @@ class HcUpGateMix:
                 for k_half in cutlass.range_constexpr(2):
                     weight_fragment = cute.make_rmem_tensor(8, dtype)
                     pairs = mma_weights[None, k_half, k_tile]
-                    cute.copy(copy_bf16_pair, pairs, weight_fragment)
+                    cute.copy(copy_pair, pairs, weight_fragment)
                     low_fragment = cute.make_tensor(low_vector.iterator + 4 * k_half, 4)
                     acc = accumulators[row_group]
                     cute.mma_atom_call(mma, acc, weight_fragment, low_fragment, acc)
@@ -271,13 +271,15 @@ class HcUpGateMixKernel(VllmCuTeDSLJitKernel[CompileKey]):
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         """`mean_s(sigmoid(low @ w_up_s.T) * xn_s)` over the four streams.
 
-        low: `[M, rank]` with unit column stride and a row stride that is a
-        multiple of 8 (a column view of the down projection's output);
-        xn: contiguous `[M, 4 * hidden]`; w_up: contiguous `[4 * hidden, rank]`.
+        low: `[M, rank]`, 16-byte aligned, with unit column stride and a row
+        stride that is a multiple of 8 (a column view of the down projection's
+        output); xn: contiguous `[M, 4 * hidden]`; w_up: contiguous
+        `[4 * hidden, rank]`, a static weight: it is loaded before the PDL wait.
         """
         rows, rank = low.shape
         assert 1 <= rows <= MAX_ROWS
         assert low.stride(1) == 1 and low.stride(0) % 8 == 0
+        assert low.data_ptr() % 16 == 0
         assert xn.is_contiguous() and w_up.is_contiguous()
         hidden = xn.shape[1] // STREAMS
         out = xn.new_empty(rows, hidden)

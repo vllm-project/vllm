@@ -170,7 +170,8 @@ class GatedResidual(nn.Module):
                 self.hc_lowrank,
                 cutedsl_max_m,
                 w_up.dtype,
-                w_up.get_device(),
+                # Not w_up's device: processed-weight loading builds on meta.
+                torch.accelerator.current_device_index(),
             )
 
     def _down_and_inject(
