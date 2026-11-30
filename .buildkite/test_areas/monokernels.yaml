@@ -87,6 +87,7 @@ steps:
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
   - tests/kernels/models/amd/dsv41_largestep_reference.py
+  - tests/models/common/specialized_decode/reference.py
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py

@@ -18,6 +18,8 @@ Two kinds of reference:
 
 import torch
 
+from tests.models.common.specialized_decode import reference as SD
+
 # DeepSeek-V4.1-Flash's MoE (config.json of deepseek-ai/DeepSeek-V4.1-Flash).
 EXPERTS = 384
 TOPK = 6
@@ -28,34 +30,24 @@ GROUP = 16  # picks a group in the kernels' table
 # 8-value chunk order of the kernels' MXFP8 bytes: even K first, then odd.
 EVEN_ODD = [0, 2, 4, 6, 1, 3, 5, 7]
 
-E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0) + tuple(
-    -v for v in (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-)
-
-
 # ---------------------------------------------------------------- weights
 
 
 def dequant_fp4(w: torch.Tensor, codes: torch.Tensor) -> torch.Tensor:
     """Packed e2m1 rows [..., K / 2] (low nibble the lower K) and E8M0 codes
-    [..., K / 32] -> float64 [..., K]. Exact."""
-    lut = torch.tensor(E2M1, dtype=torch.float64, device=w.device)
-    lo = (w & 0x0F).long()
-    hi = (w >> 4).long()
-    vals = lut[torch.stack([lo, hi], -1).flatten(-2)]
-    k = vals.shape[-1]
-    sc = torch.exp2(codes.double() - 127.0).repeat_interleave(32, -1)[..., :k]
-    return vals * sc
+    [..., K / 32] -> float64 [..., K]. Exact. The shared MXFP4 rule of the
+    specialized decode tests (`specialized_decode.reference.dequant_mxfp4`),
+    which also accepts codes viewed as int8."""
+    return SD.dequant_mxfp4(w, codes.view(torch.uint8))
 
 
 def dequant_fp8_blocks(w: torch.Tensor, codes: torch.Tensor) -> torch.Tensor:
     """FP8 weight [N, K] with E8M0 codes per 32 x 32 block ([N / 32, K / 32],
     or [N, K / 32] with each row's block code) -> float64 [N, K]. Exact."""
     n, k = w.shape
-    c = codes.double()
-    if c.shape[0] != n:
-        c = c.repeat_interleave(32, 0)[:n]
-    return w.double() * torch.exp2(c - 127.0).repeat_interleave(32, -1)[:, :k]
+    c = codes.view(torch.uint8)
+    block = (32, 32) if c.shape[0] != n else (1, 32)
+    return SD.dequant_fp8(w, c, block, fnuz=False)[:n, :k]
 
 
 # ------------------------------------------------------------ fp64 model
@@ -189,12 +181,14 @@ def pick_groups(topk_ids: torch.Tensor, experts: int) -> tuple[torch.Tensor, int
 
 
 def code_ceil(amax: torch.Tensor) -> torch.Tensor:
-    """The smallest E8M0 code whose power of two is >= amax / 448, clamped to
-    [1, 254]."""
-    q = amax.float() / 448.0
-    bits = q.view(torch.int32)
-    e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
-    return e.clamp(1, 254)
+    """The smallest E8M0 code whose power of two is >= amax / 448 in float32,
+    clamped to [1, 254]: the shared round-up rule
+    (`specialized_decode.reference.ceil_code`) on the float32 quotient."""
+    q = (amax.float() / 448.0).double()
+    # ceil_code reads the exponent of a finite value. An infinite quotient
+    # (only from an infinite input) takes the largest code, as the kernel does.
+    code = torch.where(q.isinf(), 254, SD.ceil_code(q))
+    return code.clamp(1, 254).to(torch.int32)
 
 
 def quant_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

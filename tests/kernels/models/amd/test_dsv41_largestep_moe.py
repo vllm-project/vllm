@@ -487,3 +487,79 @@ def test_takes_decode_only_steps(rows, prefills, decodes, decode_tokens, takes):
     # No forward context (a profile or dummy run): the original path.
     with override_forward_context(None):
         assert hook.takes(x) is False
+
+
+def _gate_layer(**ffn_overrides):
+    """A decoder layer as `gate.build` reads it: bf16 norm weight, an FFN with
+    the model's shapes, a shared expert and the gfx942 copies."""
+    import types
+
+    experts = types.SimpleNamespace(
+        routed_experts=types.SimpleNamespace(mono942=("w13", "w13_s", "w2", "w2_s"))
+    )
+    ffn = dict(
+        n_routed_experts=E,
+        n_activated_experts=TOPK,
+        hidden_size=HID,
+        shared_experts=object(),
+        experts=experts,
+    )
+    ffn.update(ffn_overrides)
+    return types.SimpleNamespace(
+        attn_norm=types.SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+        ffn=types.SimpleNamespace(**ffn),
+    )
+
+
+@needs_gfx942
+@pytest.mark.parametrize(
+    ("change", "built"),
+    [
+        pytest.param({}, True, id="all-checks-pass"),
+        pytest.param({"tp": 8}, True, id="TP8"),
+        pytest.param({"tp": 2}, False, id="TP2"),
+        pytest.param({"cdna": 4}, False, id="gfx950"),
+        pytest.param({"cus": 228}, False, id="228-CUs"),
+        pytest.param({"batch_invariant": True}, False, id="batch-invariant"),
+        pytest.param({"dtype": torch.float16}, False, id="fp16-model"),
+        pytest.param({"ffn": {"n_routed_experts": 256}}, False, id="256-experts"),
+        pytest.param({"ffn": {"n_activated_experts": 8}}, False, id="top-8"),
+        pytest.param({"ffn": {"hidden_size": 7168}}, False, id="hidden-7168"),
+        pytest.param({"ffn": {"shared_experts": None}}, False, id="no-shared-expert"),
+        pytest.param({"no_copies": True}, False, id="no-monokernel-copies"),
+    ],
+)
+def test_gate_builds_only_for_the_measured_setup(monkeypatch, change, built):
+    """`gate.build` gives a hook only on gfx942 with 304 CUs, bf16, TP4 or
+    TP8, batch invariance off, the model's shapes, a shared expert and the
+    mono decode layer's copies. The platform probes and the hook are
+    replaced, so it builds no kernels. It needs a gfx942 GPU only because
+    importing `vllm.platforms.rocm` initializes the device."""
+    import types
+
+    import vllm.envs as envs
+    import vllm.platforms.rocm as rocm
+    from vllm.models.deepseek_v41.amd.largestep import gate
+    from vllm.models.deepseek_v41.amd.largestep import moe as lsmoe
+    from vllm.models.deepseek_v41.amd.largestep.moe_ug import BLOCKS
+
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: change.get("cdna", 3))
+    monkeypatch.setattr(
+        current_platform,
+        "num_compute_units",
+        lambda device_id=0: change.get("cus", BLOCKS),
+        raising=False,
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        gate, "get_tensor_model_parallel_world_size", lambda: change.get("tp", 4)
+    )
+    monkeypatch.setattr(
+        envs, "VLLM_BATCH_INVARIANT", change.get("batch_invariant", False)
+    )
+    monkeypatch.setattr(lsmoe, "LargeStepHook", lambda *a: "hook")
+    layer = _gate_layer(**change.get("ffn", {}))
+    layer.attn_norm.weight = torch.empty(1, dtype=change.get("dtype", torch.bfloat16))
+    if change.get("no_copies"):
+        layer.ffn.experts = types.SimpleNamespace(routed_experts=None)
+    assert (gate.build(layer) == "hook") is built
