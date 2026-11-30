@@ -243,6 +243,27 @@ def test_hc_up_gate_mix(kernel, num_tokens: int) -> None:
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize(
+    "kernel,num_tokens",
+    [
+        pytest.param(hc_up_gate_mix_small_m, 17, marks=requires_sm80),
+        pytest.param(hc_up_gate_mix_sm90, 600, marks=requires_hc_up_gate_mix_sm90),
+    ],
+)
+def test_hc_up_gate_mix_other_shapes(kernel, num_tokens: int) -> None:
+    hidden, rank = 1024, 64
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    kwargs = dict(dtype=torch.float16, device="cuda", generator=gen)
+    lowrank = torch.randn(num_tokens, rank, **kwargs)
+    xn = torch.randn(num_tokens, HC * hidden, **kwargs)
+    w_up = torch.randn(HC * hidden, rank, **kwargs) * rank**-0.5
+
+    actual = kernel(lowrank, xn, w_up)
+    expected = hc_gate_mix(xn, F.linear(lowrank, w_up), HC)
+
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
 def test_hc_padding_shard_is_not_expected_from_checkpoints(dist_init) -> None:
     """Checkpoints carry only the down and block-inject rows, not the padding."""
     from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig

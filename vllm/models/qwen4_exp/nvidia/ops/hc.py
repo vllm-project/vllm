@@ -233,13 +233,13 @@ def _hc_up_gate_mix_sm90_kernel(
     stride_weight_k: tl.constexpr,
     stride_xn_m: tl.constexpr,
     stride_xn_n: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    RANK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     # Each output tile needs matching features from all four HC streams.
-    HIDDEN: tl.constexpr = 2560
-    RANK: tl.constexpr = 320
     HC: tl.constexpr = 4
     GROUP_M: tl.constexpr = 8
     tile = tl.program_id(0)
@@ -273,8 +273,8 @@ def _hc_up_gate_mix_sm90_kernel(
         )
         acc = tl.dot(a, tl.trans(w), acc)
 
-    # Match F.linear's bf16 output and the original stream accumulation order.
-    gate = tl.sigmoid(acc.to(tl.bfloat16).to(tl.float32))
+    # Match F.linear's rounded output and the original stream accumulation order.
+    gate = tl.sigmoid(acc.to(output.dtype.element_ty).to(tl.float32))
     x = tl.load(
         xn + rows[:, None] * stride_xn_m + gate_cols[None, :] * stride_xn_n,
         rows[:, None] < num_tokens,
@@ -321,27 +321,27 @@ def hc_up_gate_mix_sm100(
 
 
 def hc_up_gate_mix_sm90_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    """32-wide K tiles and 32 hidden columns per stream per tile."""
+    width, rank = w_up.shape
     return (
         current_platform.is_device_capability(90)
         and hc_count == 4
-        and w_up.dtype == torch.bfloat16
-        and tuple(w_up.shape) == (4 * 2560, 320)
+        and w_up.dtype in (torch.bfloat16, torch.float16)
+        and rank % 32 == 0
+        and width % 128 == 0
     )
 
 
 def hc_up_gate_mix_sm90(
     lowrank: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
 ) -> torch.Tensor:
-    """Triton up projection + gate mix for four streams, H=2560, K=320.
+    """Triton up projection + gate mix for four streams.
 
-    Rounds the gate to BF16 before the sigmoid, as F.linear does.
+    Rounds the gate to the input dtype before the sigmoid, as F.linear does.
     """
-    assert lowrank.shape == (xn.shape[0], 320)
-    assert xn.ndim == 2 and xn.shape[1] == 10240
-    assert w_up.shape == (10240, 320)
-    assert lowrank.dtype == xn.dtype == w_up.dtype == torch.bfloat16
-    assert lowrank.device == xn.device == w_up.device
-    out = xn.new_empty(xn.shape[0], 2560)
+    hidden = xn.shape[1] // 4
+    rank = lowrank.shape[1]
+    out = xn.new_empty(xn.shape[0], hidden)
     block_m, block_n, block_k = 64, 128, 32
     grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
     _hc_up_gate_mix_sm90_kernel[grid](
@@ -353,6 +353,8 @@ def hc_up_gate_mix_sm90(
         *lowrank.stride(),
         *w_up.stride(),
         *xn.stride(),
+        hidden,
+        rank,
         block_m,
         block_n,
         block_k,
