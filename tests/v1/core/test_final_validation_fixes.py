@@ -20,9 +20,8 @@ evidence/agent_a/ or evidence/agent_b/).
 - A-4 a consumer that matched a published claim is rewound when the
       same attempt's failure report is finally judged (was: r2 kept
       attending over the corrupt block, ref_cnt blocking eviction).
-- A-5 async transfer evidence deferred beyond the liveness bound fails
-      the request closed and releases the claim (was: unbounded
-      WAITING_FOR_REMOTE_KVS holding blocks).
+- A-5 partial async evidence cannot release a transfer's destinations before
+      completion; a delayed rank may still write them after many idle steps.
 - B-1 a stale receive-thread crash drops only the crashed attempt's
       buffer entry (was: identity-blind drop destroyed the current
       attempt's terminal evidence).
@@ -200,9 +199,8 @@ def test_a4_consumer_of_published_claim_rewound_on_late_failure():
     assert scheduler.kv_cache_manager.block_pool.blocks[corrupt].block_hash is None
 
 
-def test_a5_async_deferral_bound_fails_closed():
-    """A-5: an async attempt whose report stays deferred beyond the
-    liveness bound fails the request closed and releases the claim."""
+def test_a5_async_evidence_waits_for_late_transfer_completion():
+    """Idle polls cannot authorize recycling buffers still owned by a load."""
     from tests.v1.core.test_scheduler_repair_budget import (
         admit_async_external_hit,
     )
@@ -220,29 +218,27 @@ def test_a5_async_deferral_bound_fails_closed():
     )
     deliver(scheduler, out1, [], reports=[report], attestations=[attestation])
     assert scheduler._req_pending_async_reports.get(r1.request_id) is not None
-    # Beyond the bound (32): silent steps with no connector output.
-    bound = scheduler.ASYNC_REPORT_MAX_DEFERRAL_STEPS
-    for _ in range(bound + 1):
+    (held_blocks,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    held_blocks = set(held_blocks)
+    # More than the former 32-step deadline, with the transfer still pending.
+    for _ in range(64):
         outn = scheduler.schedule()
         deliver(scheduler, outn, [])
-    # Pre-fix: still WAITING_FOR_REMOTE_KS holding blocks forever.
-    assert scheduler._req_pending_async_reports.get(r1.request_id) is None
-    assert r1.num_computed_tokens == 0
-    (bids,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
-    assert len(bids) == 0
-    # Post-review regression: expiry must also RESCHEDULE the request
-    # (the attempt can never deliver finished_recving -- that is the
-    # shape the bound exists for), release the inflight-KV-load slot,
-    # and let the local recompute finish it; pre-fix the request stayed
-    # WAITING_FOR_REMOTE_KS forever and leaked the fetch slot.
-    assert r1.status == RequestStatus.WAITING
-    assert sum(scheduler._kv_fetch_counts.values()) == 0
-    for _ in range(20):
-        outn = scheduler.schedule()
-        deliver(scheduler, outn, [r1])
-        if r1.is_finished():
-            break
-    assert r1.is_finished()
+        assert r1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    (still_held,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    assert set(still_held) == held_blocks
+
+    r2 = create_request(request_id=1, num_tokens=128)
+    scheduler.add_request(r2)
+    outn = scheduler.schedule()
+    (other_blocks,) = scheduler.kv_cache_manager.get_block_ids(r2.request_id)
+    assert not held_blocks.intersection(other_blocks)
+    # The late final rank must complete the same live claim, without the
+    # RUNNING-request assertion caused by premature recomputation.
+    deliver(scheduler, outn, [r2], finished_recving={r1.request_id})
+    assert r1.request_id in scheduler.recovery_plans
+    assert r1.request_id not in scheduler._req_pending_async_reports
+    assert r1.request_id in scheduler.schedule().repair_works
 
 
 def test_b4_mixed_hit_report_accepted_against_absolute_extent():

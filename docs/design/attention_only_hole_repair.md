@@ -60,6 +60,11 @@ A rank-local preflight refusal prevents all ranks from entering the shared model
 forward. This remains an engine integrity error for a mixed batch, rather than
 publishing outputs from ordinary rows that did not execute.
 
+Partial transfer evidence stays parked until all ranks report receive completion.
+Scheduler poll counts cannot expire an in-flight transfer or release its write
+destinations. Stalled transfers retain the connector's existing timeout and
+cancellation behavior; recovery does not add a separate transfer timeout policy.
+
 With LMCache-MP, the companion adapter must enable TP coverage and rank-specific
 write-back. Only ranks whose external objects failed submit regenerated blocks
 through ordinary STORE; source pins remain until all targeted STOREs settle.

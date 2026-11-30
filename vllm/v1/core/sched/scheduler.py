@@ -342,9 +342,8 @@ class Scheduler(SchedulerInterface):
         # at the attempt's terminal pass instead (update_from_output
         # re-injects them once finished_recving arrives).
         self._req_pending_async_reports: dict[str, list[KVLoadFailureReport]] = {}
-        # Update steps each deferred async report has remained
-        # deferred (liveness bound; reset on each fresh deferral).
-        self._req_async_report_deferrals: dict[str, int] = {}
+        # Receive completion owns the destination lifetime. Idle poll counts
+        # cannot end a transfer; connector timeout/cancellation must drain it.
         # Requests whose external transfer evidence failed closed at
         # least once: the connector is not re-consulted
         # for them -- the retry is a local recompute, never an unbounded
@@ -2613,7 +2612,6 @@ class Scheduler(SchedulerInterface):
             self._req_transfer_claim_extent.pop(request.request_id, None)
             self._req_transfer_attestations.pop(request.request_id, None)
             self._req_pending_async_reports.pop(request.request_id, None)
-            self._req_async_report_deferrals.pop(request.request_id, None)
         if self.collect_stats:
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
@@ -3175,61 +3173,7 @@ class Scheduler(SchedulerInterface):
             if retrigger:
                 step_reports = list(step_reports or [])
                 for req_id in retrigger:
-                    self._req_async_report_deferrals.pop(req_id, None)
                     step_reports.extend(self._req_pending_async_reports.pop(req_id))
-            # Liveness: age every still-deferred attempt one update
-            # step; past the bound the request is failed closed (the
-            # recompute fallback, the claim released) instead of
-            # stranding in WAITING_FOR_REMOTE_KVS holding blocks with
-            # its failure evidence never judged.
-            expired: list[str] = []
-            for req_id in list(self._req_pending_async_reports):
-                if req_id in terminal_async_req_ids:
-                    continue
-                deferrals = self._req_async_report_deferrals.get(req_id, 0) + 1
-                self._req_async_report_deferrals[req_id] = deferrals
-                if deferrals > self.ASYNC_REPORT_MAX_DEFERRAL_STEPS:
-                    expired.append(req_id)
-            for req_id in expired:
-                request = self.requests.get(req_id)
-                deferred_reports = self._req_pending_async_reports.pop(req_id, [])
-                self._req_async_report_deferrals.pop(req_id, None)
-                if request is None or request.is_finished():
-                    continue
-                logger.warning(
-                    "Async transfer evidence for req=%s remained deferred "
-                    "beyond %d steps; failing the request closed to the "
-                    "recompute fallback",
-                    req_id,
-                    self.ASYNC_REPORT_MAX_DEFERRAL_STEPS,
-                )
-                self._reject_uninterpretable_reports(
-                    request,
-                    deferred_reports,
-                    "async transfer evidence remained deferred beyond the "
-                    "liveness bound (the transfer attempt never reached "
-                    "terminality)",
-                    set(),
-                    trusted_rollback=0,
-                    mark_external_untrusted=True,
-                )
-                self._req_transfer_attestations.pop(req_id, None)
-                self._release_failed_async_claim(request)
-                # The attempt can never deliver finished_recving (that is
-                # the shape the bound exists for), so the request cannot
-                # leave WAITING_FOR_REMOTE_KS through the promotion path:
-                # transition it here exactly as the promotion would, or
-                # the local recompute could never own it -- and clear the
-                # fetch-stage accounting so the inflight-KV-load slot is
-                # released instead of leaking.
-                request.status = (
-                    RequestStatus.PREEMPTED
-                    if request.num_preemptions
-                    else RequestStatus.WAITING
-                )
-                self._set_kv_fetch_stage(request, None)
-                self._reserve_parked(request)
-                failed_kv_load_req_ids.add(req_id)
         if kv_connector_output and (
             step_reports or kv_connector_output.load_attestations
         ):
@@ -4278,7 +4222,6 @@ class Scheduler(SchedulerInterface):
             self._req_transfer_claim_extent.pop(request_id, None)
             self._req_transfer_attestations.pop(request_id, None)
             self._req_pending_async_reports.pop(request_id, None)
-            self._req_async_report_deferrals.pop(request_id, None)
             self._consumed_report_evidence.pop(request_id, None)
             self._untrusted_external_reqs.discard(request_id)
         self.finished_req_ids.add(request_id)
@@ -5099,12 +5042,6 @@ class Scheduler(SchedulerInterface):
     # within a few scheduling rounds. Not a public knob: the fallback it
     # arms (full recompute) is always correct, only more expensive.
     REPAIR_MAX_ADMISSION_DEFERRALS = 32
-    # Liveness bound: async transfer evidence may stay deferred (the
-    # attempt not yet terminal) for at most this many update steps before
-    # the request is failed closed to the recompute fallback -- a
-    # connector whose receive thread never returns the request must not
-    # strand it in WAITING_FOR_REMOTE_KVS holding blocks indefinitely.
-    ASYNC_REPORT_MAX_DEFERRAL_STEPS = 32
 
     def _repair_estimate(self, n_eff: int, layer_end: int) -> int:
         n_layers = self.vllm_config.model_config.hf_config.num_hidden_layers
@@ -5266,10 +5203,6 @@ class Scheduler(SchedulerInterface):
                 and request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
                 and req_id not in terminal_async_req_ids
             ):
-                if req_id not in self._req_pending_async_reports:
-                    # A fresh deferral epoch: a stale counter of an
-                    # earlier (judged) deferral must not age this one.
-                    self._req_async_report_deferrals[req_id] = 0
                 self._req_pending_async_reports.setdefault(req_id, []).extend(
                     reports_by_request.pop(req_id)
                 )
