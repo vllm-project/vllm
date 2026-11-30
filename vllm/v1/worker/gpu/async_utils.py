@@ -12,6 +12,8 @@ import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.platforms import current_platform
 from vllm.v1.outputs import (
+    ActivationFeatures,
+    ActivationScores,
     AsyncModelRunnerOutput,
     KVConnectorOutput,
     LogprobsTensors,
@@ -23,6 +25,7 @@ from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
+    from vllm.v1.worker.gpu.activation_monitor import CapturedFeatures
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -126,6 +129,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: "PendingAuxOutput | None",
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
+        activation_scores: torch.Tensor | None = None,
+        activation_cu_num_logits: torch.Tensor | None = None,
+        activation_features: "CapturedFeatures | None" = None,
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -136,6 +142,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        self.activation_scores = activation_scores
+        self.activation_cu_num_logits = activation_cu_num_logits
+        self.activation_features = activation_features
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
@@ -171,6 +180,22 @@ class AsyncOutput(AsyncModelRunnerOutput):
             if sampler_output.sampling_mask_tensors is not None:
                 self.sampling_mask_tensors = (
                     sampler_output.sampling_mask_tensors.to_cpu_nonblocking()
+                )
+            self.activation_scores_np: np.ndarray | None = None
+            self.activation_cu_num_logits_np: np.ndarray | None = None
+            if activation_scores is not None:
+                assert activation_cu_num_logits is not None
+                self.activation_scores_np = async_copy_to_np(activation_scores)
+                self.activation_cu_num_logits_np = async_copy_to_np(
+                    activation_cu_num_logits
+                )
+            self.activation_features_np: ActivationFeatures | None = None
+            if activation_features is not None:
+                rows = activation_features.rows
+                self.activation_features_np = ActivationFeatures(
+                    async_copy_to_np(rows.view(torch.uint8)),
+                    async_copy_to_np(activation_features.token_starts),
+                    activation_features.query_start_loc,
                 )
             self.prompt_logprobs_dict = {
                 k: v.to_cpu_nonblocking() if v is not None else None
@@ -212,6 +237,14 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.sampling_masks = (
                 self.sampling_mask_tensors.tolists(self.num_sampled_tokens_np)
             )
+
+        if self.activation_scores_np is not None:
+            assert self.activation_cu_num_logits_np is not None
+            self.model_runner_output.activation_scores = ActivationScores(
+                self.activation_scores_np, self.activation_cu_num_logits_np
+            )
+
+        self.model_runner_output.activation_features = self.activation_features_np
 
         if self.num_nans is not None:
             self.model_runner_output.num_nans_in_logits = dict(

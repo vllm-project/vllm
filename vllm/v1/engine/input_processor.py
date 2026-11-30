@@ -205,6 +205,27 @@ class InputProcessor:
                     vocab_size=self.model_config.get_vocab_size(),
                 )
 
+            if (
+                params.return_activation_scores
+                and self.vllm_config.activation_monitor_config is None
+            ):
+                raise VLLMValidationError(
+                    "return_activation_scores requires the server to be started "
+                    "with --activation-monitor-config",
+                    parameter="return_activation_scores",
+                )
+            monitor_config = self.vllm_config.activation_monitor_config
+            if (
+                params.return_activation_scores
+                and monitor_config is not None
+                and monitor_config.stateful
+            ):
+                # The sidecar scorer serves these scores; the engine has none.
+                raise VLLMValidationError(
+                    "return_activation_scores is not supported with a sidecar "
+                    "activation monitor; read the scores from its scorer",
+                    parameter="return_activation_scores",
+                )
             if self.model_config.return_sampling_mask:
                 if params.temperature <= 0:
                     raise ValueError(
@@ -409,6 +430,13 @@ class InputProcessor:
     ) -> EngineCoreRequest:
         watermarking = self._validate_params(params, supported_tasks)
         self._validate_lora(lora_request)
+        monitor_config = self.vllm_config.activation_monitor_config
+        if resumable and monitor_config is not None and monitor_config.stateful:
+            # The scorer's state would have to survive between input chunks.
+            raise VLLMValidationError(
+                "Streaming-input requests are not supported with a sidecar "
+                "activation monitor"
+            )
 
         parallel_config = self.vllm_config.parallel_config
         dp_size = parallel_config.data_parallel_size

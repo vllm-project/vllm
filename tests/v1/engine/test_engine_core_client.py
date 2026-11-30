@@ -448,6 +448,33 @@ def test_dplb_streaming_session_abort_goes_to_all_engines(final_sent: bool):
     assert not client.streaming_reqs
 
 
+def test_dplb_abort_reports_stopped_output_lengths():
+    """A stop-string abort carries the output length the client got. A request
+    its engine already finished, on tokens past the stop string, still goes
+    to one engine, so the activation monitor scorer can trim it."""
+    client = _make_dplb_client(num_engines=3)
+    client.resources = SimpleNamespace(engine_dead=False)
+    sent: dict[bytes, object] = {}
+
+    async def abort_requests(request_ids, engine):
+        sent[engine] = request_ids
+
+    client._abort_requests = abort_requests
+    client.reqs_in_flight["live"] = client.core_engines[1]
+    client.reqs_in_flight["other"] = client.core_engines[1]
+
+    asyncio.run(
+        client.abort_requests_async(
+            ["live", "other", "finished"], {"live": 3, "finished": 5}
+        )
+    )
+
+    assert sent == {
+        client.core_engines[1]: {"live": 3, "other": None},
+        client.core_engines[0]: {"finished": 5},
+    }
+
+
 @pytest.mark.parametrize(
     ("effective_size", "other_size"),
     [(None, None), (4224, 4224), (4224, 1056), (4224, None)],
