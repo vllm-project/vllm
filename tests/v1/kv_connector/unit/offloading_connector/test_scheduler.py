@@ -4918,26 +4918,34 @@ def test_full_attention_pending_store_with_bounded_replay(prefix_tokens):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("async_scheduling", [True, False])
 @pytest.mark.parametrize(
-    ("layout", "store_finishes_during_load"),
+    ("layout", "store_finishes_during_load", "sync_load"),
     [
-        pytest.param("swa", False, id="swa-store-pending"),
-        pytest.param("swa", True, id="swa-store-finished"),
-        pytest.param("mixed-swa", True, id="mixed-swa-zeroing"),
-        pytest.param("gdn-mtp", False, id="gdn-mtp-reservation"),
+        pytest.param("swa", False, False, id="swa-store-pending"),
+        pytest.param("swa", True, False, id="swa-store-finished"),
+        pytest.param("mixed-swa", True, False, id="mixed-swa-zeroing"),
+        pytest.param("gdn-mtp", False, False, id="gdn-mtp-reservation"),
+        pytest.param("gdn-mtp", False, True, id="gdn-mtp-sync-reservation"),
     ],
 )
 def test_async_load_fences_block_writes(
-    async_scheduling, layout, store_finishes_during_load, request
+    async_scheduling, layout, store_finishes_during_load, sync_load, request
 ):
-    """Fence a pending store in the step that can overwrite its source."""
+    """Fence a pending store from blocks this step can overwrite.
+
+    A sync load shares its step with the forward, so the block-table scan
+    still fences an untouched MTP reservation.
+    """
+    extra_config: dict = {
+        "cpu_bytes_to_use": 8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+        "offload_prompt_only": False,
+    }
+    if sync_load:
+        extra_config["sync_load_budget_bytes"] = 1 << 30
     config = create_vllm_config(
         block_size=4,
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={
-            "cpu_bytes_to_use": 8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
-            "offload_prompt_only": False,
-        },
+        kv_connector_extra_config=extra_config,
     )
     config.scheduler_config.async_scheduling = async_scheduling
     spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -5037,9 +5045,6 @@ def test_async_load_fences_block_writes(
     metadata = output.kv_connector_metadata
     assert isinstance(metadata, OffloadingConnectorMetadata)
     ((load_id, load),) = metadata.load_jobs.items()
-    assert not load.sync
-    assert not output.num_scheduled_tokens
-    assert not output.kv_cache_block_copies
     assert isinstance(load.dst_spec, GPULoadStoreSpec)
     _, reserved_group_blocks = scheduler.kv_cache_manager.get_block_ids(
         consumer.request_id
@@ -5055,6 +5060,15 @@ def test_async_load_fences_block_writes(
     assert all(
         sources.isdisjoint(load_destinations) for sources in sources_by_job.values()
     )
+    if sync_load:
+        assert layout == "gdn-mtp"
+        assert load.sync
+        assert consumer.request_id in output.num_scheduled_tokens
+        assert metadata.jobs_to_flush == overlapping_stores
+        return
+    assert not load.sync
+    assert not output.num_scheduled_tokens
+    assert not output.kv_cache_block_copies
     if layout == "mixed-swa":
         assert reserved_blocks <= set(output.new_block_ids_to_zero or ())
         assert metadata.jobs_to_flush == overlapping_stores

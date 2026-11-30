@@ -291,7 +291,10 @@ class OffloadingConnectorScheduler:
         self._current_batch_sync_loads: set[ReqId] = set()
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush: set[int] = set()
-        # GPU block IDs that may be written in the current engine step.
+        # Blocks that may be written in the current engine step.
+        # A load-only step records transfer destinations, zeroing, and CoW.
+        # A scheduled forward, including a same-step sync load, still
+        # contributes every post-prefix block, including MTP reservations.
         self._current_batch_write_candidate_block_ids: set[int] = set()
         # if GPU prefix caching is enabled,
         # Track loaded chunks to avoid redundant loads.
