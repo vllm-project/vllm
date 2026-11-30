@@ -98,9 +98,11 @@ async def _run_fault_recovery(
 
 
 @router.get("/v1/fault_tolerance/status")
-async def get_status(raw_request: Request):
+async def get_status(raw_request: Request, include_traceback: bool = False):
     client: EngineClient = raw_request.app.state.engine_client
-    return JSONResponse(content=await client.get_status())
+    return JSONResponse(
+        content=await client.get_status(include_traceback=include_traceback)
+    )
 
 
 def register_fault_tolerance_api_router(app: FastAPI):

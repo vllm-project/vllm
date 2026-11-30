@@ -4,6 +4,7 @@
 
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
@@ -51,6 +52,33 @@ FT_UTILITY_METHOD = "handle_fault_tolerance"
 # apply POSTs are fired concurrently),.
 _ROUND_CHECKIN_TIMEOUT_SEC = 10
 
+_MAX_FAULT_INFO_MSG_LEN = 256
+_MAX_FAULT_TRACEBACK_LEN = 16384
+
+
+def _format_fault_info(exc: Exception) -> str:
+    """Return a concise single-line summary '<ExcType>: <first-line msg>'."""
+    exc_type = type(exc).__name__
+    raw_msg = str(exc).strip()
+    if not raw_msg:
+        return exc_type
+    first_line = next(
+        (line.strip() for line in raw_msg.splitlines() if line.strip()), ""
+    )
+    if not first_line:
+        return exc_type
+    if len(first_line) > _MAX_FAULT_INFO_MSG_LEN:
+        first_line = first_line[: _MAX_FAULT_INFO_MSG_LEN - 3] + "..."
+    return f"{exc_type}: {first_line}"
+
+
+def _format_fault_traceback(exc: Exception) -> str:
+    """Format an exception traceback, truncating if it exceeds the size cap."""
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    if len(tb) > _MAX_FAULT_TRACEBACK_LEN:
+        tb = tb[: _MAX_FAULT_TRACEBACK_LEN - 15] + "\n... [truncated]"
+    return tb
+
 
 class EngineCoreSentinel:
     """Manages fault tolerance state for a single engine core."""
@@ -66,6 +94,7 @@ class EngineCoreSentinel:
         self.resumed.set()
         self.status_type = EngineStatusType.HEALTHY
         self.fault_info: str | None = None
+        self.fault_traceback: str | None = None
         self._initial_dp_size = parallel_config.data_parallel_size
         self._dead_dp_ranks: set[int] = set()
         self._recovery_store: TCPStore | None = None
@@ -184,7 +213,8 @@ class EngineCoreSentinel:
             # on_executor_failed may have set DEAD concurrently.
             if self.status_type == EngineStatusType.DIAGNOSING:
                 self.status_type = EngineStatusType.UNHEALTHY
-        self.fault_info = f"{type(exc).__name__}"
+        self.fault_info = _format_fault_info(exc)
+        self.fault_traceback = _format_fault_traceback(exc)
         logger.info(
             "[FT] Engine %d status -> %s:",
             self.engine_index,
@@ -280,9 +310,12 @@ class EngineCoreSentinel:
     def _push_status(self, mask: list[int] | None = None):
         """Push current health to the client so it can refresh its cache."""
         payload = {"id": self.engine_index, "status": self.status_type.name.lower()}
-        if self.status_type == EngineStatusType.UNHEALTHY:
-            payload["fault_info"] = self.fault_info
-            if mask is not None:
+        if self.status_type in (EngineStatusType.UNHEALTHY, EngineStatusType.DEAD):
+            if self.fault_info is not None:
+                payload["fault_info"] = self.fault_info
+            if self.fault_traceback is not None:
+                payload["fault_traceback"] = self.fault_traceback
+            if self.status_type == EngineStatusType.UNHEALTHY and mask is not None:
                 payload["mask"] = mask
         outputs = EngineCoreOutputs(
             utility_output=UtilityOutput(
@@ -505,6 +538,11 @@ class EngineCoreSentinel:
         if terminal:
             self.status_type = EngineStatusType.DEAD
             self.fault_info = "Recovery failed; full restart required"
+            self.fault_traceback = (
+                _format_fault_traceback(local_error)
+                if local_error is not None
+                else None
+            )
             self._push_status()
         if local_error is not None:
             raise local_error
@@ -512,6 +550,8 @@ class EngineCoreSentinel:
 
     def _mark_healthy(self, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
         self.status_type = EngineStatusType.HEALTHY
+        self.fault_info = None
+        self.fault_traceback = None
         logger.info("[FT] Engine %d status -> HEALTHY", self.engine_index)
         self.resumed.set()
         self._push_status()
