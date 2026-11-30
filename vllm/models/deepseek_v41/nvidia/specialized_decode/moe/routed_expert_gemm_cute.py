@@ -55,7 +55,10 @@ record uses:
   CTA works on a token tile the call does not use;
 * the warp that loads A loads it at the item's expert `record[4 + c]`;
 * the MMAs run in ascending K order without split-K, the order of the
-  TRT-LLM-gen `t128x8` tactics, so every output is bitwise theirs;
+  TRT-LLM-gen `t128x8` tactics, so every output is bitwise theirs. Their
+  instruction is that of the tactics on the device: `m128x8x32` on
+  Blackwell (sm100f), the K = 64 `kind::mxf8f6f4` MMA on Rubin (sm107a,
+  `m128x8x64`), whose 64-term products round differently from two K = 32 ones;
 * the accumulator has two tensor-memory stages, so the epilogue of one item
   overlaps the MMAs of the next.
 
@@ -113,7 +116,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.cutlass_dsl import Arch, BaseDSL, T, dsl_user_op
 from cutlass.pipeline import (
     Agent,
     CooperativeGroup,
@@ -135,6 +138,12 @@ def tile_scale_bytes(k: int) -> int:
     """Bytes of one 8-row tile's block scales over `k` columns in the
     per-tile layout B's scales use (one 512-byte atom per 128 columns)."""
     return k // 128 * 512
+
+
+def _rubin_target() -> bool:
+    """Whether the kernel being compiled targets the SM107 (Rubin) family,
+    whose TRT-LLM-gen tactics use the K = 64 block-scaled MMA."""
+    return BaseDSL._get_dsl().get_arch_enum().is_family_of(Arch.sm_107)
 
 
 class RoutedExpertGemm:
@@ -179,8 +188,12 @@ class RoutedExpertGemm:
         mma_inst_shape_k = cute.size(tiled_mma.shape_mnk, mode=[2])
         self.mma_inst_tile_k = self.cta_k // mma_inst_shape_k
         self.num_acc_tmem_cols = self.cta_n * self.num_acc_stage
-        self.num_sfa_tmem_cols = (self.cta_m // 32) * self.mma_inst_tile_k
-        num_sfb_tmem_cols = self.mma_inst_tile_k * 4
+        # The scales' tensor-memory layout follows their per-stage shared
+        # layout, not the instruction's K, so their columns are budgeted for
+        # K = 32 instructions also when Rubin's K = 64 one runs.
+        sf_tile_k = self.cta_k // 32
+        self.num_sfa_tmem_cols = (self.cta_m // 32) * sf_tile_k
+        num_sfb_tmem_cols = sf_tile_k * 4
         assert (
             self.num_acc_tmem_cols + self.num_sfa_tmem_cols + num_sfb_tmem_cols
             <= TMEM_COLUMNS
@@ -207,7 +220,21 @@ class RoutedExpertGemm:
         )
 
     def _tiled_mma(self, mn: tuple) -> cute.TiledMma:
-        """The block-scaled MMA of an (M, N) tile."""
+        """The block-scaled MMA of an (M, N) tile: the instruction of the
+        TRT-LLM-gen tactics on the compile target (module docstring)."""
+        if _rubin_target():
+            op = tcgen05.SM107BlockScaledMmaMXF8F6F4Op(
+                self.a_dtype,
+                self.b_dtype,
+                self.sf_dtype,
+                self.sf_vec_size,
+                (*mn, 64),
+                self.cta_group,
+                tcgen05.OperandSource.SMEM,
+                self.a_major_mode,
+                self.b_major_mode,
+            )
+            return cute.make_tiled_mma(cute.make_mma_atom(op))
         return sm100_utils.make_blockscaled_trivial_tiled_mma(
             self.a_dtype,
             self.b_dtype,
@@ -237,7 +264,10 @@ class RoutedExpertGemm:
         """Build the TMA atoms and launch `ctas` persistent CTAs. `sfb`
         None: the B load warp writes B's scales itself (`b_side`).
         `ready`: the record's first ready word."""
-        self.mxf8f6f4 = self.a_dtype.width != self.b_dtype.width
+        # Blackwell's `kind::mxf8f6f4` MMA reads a sub-byte operand of a
+        # mixed-width pair unpacked to one byte per element (TMA unpacks it);
+        # Rubin's K = 64 one reads it packed, as it is in global memory.
+        self.mxf8f6f4 = self.a_dtype.width != self.b_dtype.width and not _rubin_target()
         self.smem_alloc_a_dtype = (
             cutlass.Int8 if self.mxf8f6f4 and self.a_dtype.width < 8 else self.a_dtype
         )
