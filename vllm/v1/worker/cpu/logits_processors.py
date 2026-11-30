@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 MAX_NUM_ALLOWED_TOKEN_IDS = 1024
 MAX_NUM_LOGIT_BIAS_TOKENS = 1024
 MAX_NUM_STOP_TOKEN_IDS = 128
+_BadWords = tuple[tuple[tuple[int, ...], int], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,17 +234,28 @@ class _CPULogitsProcessor(LogitsProcessor):
                 yield row, req_idx
 
     def _output_tokens(
-        self, req_idx: int, row: int, ctx: LogitsContext
+        self,
+        req_idx: int,
+        row: int,
+        ctx: LogitsContext,
+        max_tokens: int | None = None,
     ) -> torch.Tensor:
         prompt_len = int(self.req_states.prompt_len_np[req_idx])
         total_len = int(self.req_states.total_len[req_idx])
         first_row = row - int(ctx.expanded_local_pos[row])
-        return torch.cat(
-            (
-                self.req_states.all_token_ids[req_idx, prompt_len:total_len],
-                ctx.input_ids[first_row + 1 : row + 1].to(torch.int32),
+        output_tokens = self.req_states.all_token_ids[req_idx, prompt_len:total_len]
+        context_tokens = ctx.input_ids[first_row + 1 : row + 1].to(torch.int32)
+        if max_tokens is not None:
+            context_tokens = (
+                context_tokens[-max_tokens:] if max_tokens else context_tokens[:0]
             )
-        )
+            committed_limit = max_tokens - len(context_tokens)
+            output_tokens = (
+                output_tokens[-committed_limit:]
+                if committed_limit
+                else output_tokens[:0]
+            )
+        return torch.cat((output_tokens, context_tokens))
 
 
 class CPUPenalties(_CPULogitsProcessor):
@@ -315,9 +327,8 @@ class CPUPenalties(_CPULogitsProcessor):
 class CPUBadWords(_CPULogitsProcessor):
     def __init__(self, vllm_config: VllmConfig, req_states: LogitsProcRequestState):
         super().__init__(vllm_config, req_states)
-        self.bad_words: list[tuple[tuple[int, ...], ...] | None] = [
-            None
-        ] * req_states.max_num_reqs
+        self.bad_words: list[_BadWords | None] = [None] * req_states.max_num_reqs
+        self.max_prefix_len = [0] * req_states.max_num_reqs
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         bad_words = sampling_params.bad_words_token_ids
@@ -337,7 +348,11 @@ class CPUBadWords(_CPULogitsProcessor):
                 f"The max is {envs.VLLM_MAX_BAD_WORDS_TOTAL_TOKENS}."
             )
 
-        self.bad_words[req_idx] = tuple(tuple(word) for word in bad_words)
+        prefixes = tuple((tuple(word[:-1]), word[-1]) for word in bad_words)
+        self.bad_words[req_idx] = prefixes
+        self.max_prefix_len[req_idx] = max(
+            (len(prefix) for prefix, _ in prefixes), default=0
+        )
         return True
 
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
@@ -345,11 +360,13 @@ class CPUBadWords(_CPULogitsProcessor):
             bad_words = self.bad_words[req_idx]
             if bad_words is None:
                 continue
-            history = self._output_tokens(req_idx, row, ctx).tolist()
-            for bad_word in bad_words:
-                prefix = bad_word[:-1]
+            max_prefix_len = self.max_prefix_len[req_idx]
+            history = tuple(
+                self._output_tokens(req_idx, row, ctx, max_prefix_len).tolist()
+            )
+            for prefix, token_id in bad_words:
                 if len(prefix) <= len(history) and (
-                    not prefix or history[-len(prefix) :] == list(prefix)
+                    not prefix or history[-len(prefix) :] == prefix
                 ):
-                    logits[row, bad_word[-1]] = -torch.inf
+                    logits[row, token_id] = -torch.inf
         return logits
