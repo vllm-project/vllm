@@ -7,7 +7,6 @@ import torch
 import torch.nn.functional as F
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -38,8 +37,6 @@ from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-
-logger = init_logger(__name__)
 
 
 # --8<-- [start:unquantized_fused_moe]

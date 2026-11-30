@@ -14,7 +14,6 @@ from vllm.config import (
     get_layers_from_vllm_config,
 )
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
@@ -346,9 +345,6 @@ if current_platform.is_rocm():
             BLOCK_SIZE=head_size,
             QUANT=QUANT,
         )
-
-
-logger = init_logger(__name__)
 
 
 @dataclass(slots=True)

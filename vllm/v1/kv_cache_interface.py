@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, NamedTuple, Self
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -25,7 +24,6 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
-logger = init_logger(__name__)
 
 # ds_mla layouts pack NoPE + RoPE + scales into one opaque per-token blob,
 # so the page size is not derivable from head_size.

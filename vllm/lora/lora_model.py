@@ -8,7 +8,6 @@ from dataclasses import dataclass
 import safetensors
 import torch
 
-from vllm.logger import init_logger
 from vllm.lora.lora_weights import LoRAFullModuleWeights, LoRALayerWeights
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.utils import (
@@ -18,8 +17,6 @@ from vllm.lora.utils import (
 )
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.utils.torch_utils import PIN_MEMORY
-
-logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,7 +10,6 @@ from typing import Any, final
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -47,8 +46,6 @@ from vllm.v1.worker.ubatching import (
     dbo_yield,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
-
-logger = init_logger(__name__)
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
