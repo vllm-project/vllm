@@ -174,3 +174,19 @@ Install this commit in a CUDA-capable vLLM environment. Run the added real
 streaming benchmark against baseline and opt-in servers on identical hardware,
 model, token budgets and arrival traces; repeat and sweep targets, then execute
 the original reported configuration only after adding its missing support.
+
+## Local CUDA validation on November 30, 2026
+
+On source head `0143d24a`, all six scheduler end-to-end cases passed on a single
+RTX PRO 500 Blackwell Laptop GPU under WSL2. The local mixed-graph fixture
+covered concurrent partial prefill, prefix-cache reporting, and completion of
+mixed-length requests with adaptive scheduling disabled and enabled. The runtime
+used FlashInfer and pinned WSL memory for those tests.
+
+Separate Qwen2.5-0.5B-Instruct streaming benchmarks compared adaptive at 200 ms
+with the fixed per-request cap off against fixed-1024. Local scheduler
+experiments lowered short first-token latency. Long latency, completion time,
+and throughput depended on the arrival pattern and GPU power conditions.
+The experimental patches discussed on the PR are separate from the published
+scheduler. The original reported workload, multi-GPU performance, and model
+quality still need validation.

@@ -144,10 +144,11 @@ Initial scope is text-only chunked generation, FCFS, one KV group, PP=DP=CP=1,
 without microbatching, speculation or KV connectors. Unsupported combinations
 are rejected. Tensor parallelism is permitted but not GPU-validated.
 
-The real-scheduler CPU regressions use synthetic worker timing. Real GPU
-execution, model-quality checks and latency/throughput validation remain
-pending. Do not infer GPU improvements from these tests or the declared policy
-simulation in `benchmarks/adaptive_prefill/`.
+The real-scheduler CPU regressions use synthetic worker timing. Local single-GPU
+tests also exercised concurrent partial prefill, prefix-cache reporting, and
+mixed-length completion. See `benchmarks/adaptive_prefill/RESULTS.md` for the
+tested configuration and current performance evidence. Model quality and
+performance on the original reported workloads remain to be validated.
 
 ## Parallelism Strategies
 
