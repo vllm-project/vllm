@@ -77,14 +77,14 @@ def _spec_class(spec: type[KVCacheSpec] | KVCacheSpec) -> type[KVCacheSpec]:
 def _class_transfer_class(spec_cls: type[KVCacheSpec]) -> TransferClass:
     """Return the transfer class of one spec class.
 
-    The spec hierarchy decides: SSM state is a ``MambaSpec``, attention state
-    is an ``AttentionSpec``, and any other spec moves as opaque state.
+    The spec hierarchy decides: SSM state is a `MambaSpec`, attention state
+    is an `AttentionSpec`, and any other spec moves as opaque state.
 
     Args:
         spec_cls: a concrete spec class.
 
     Returns:
-        The matching ``TransferClass``.
+        The matching `TransferClass`.
 
     """
     if issubclass(spec_cls, MambaSpec):
@@ -99,15 +99,15 @@ def transfer_class(
 ) -> TransferClass:
     """Return the transfer class of a spec, a spec class or a cache group.
 
-    A group moves as one unit, so every distinct spec of a ``KVCacheGroup`` has
+    A group moves as one unit, so every distinct spec of a `KVCacheGroup` has
     to agree.
 
     Args:
         spec: a spec instance, a spec class, or a cache group.
 
     Returns:
-        ``TransferClass.ATTENTION``, ``TransferClass.SSM`` or
-        ``TransferClass.OTHER``.
+        `TransferClass.ATTENTION`, `TransferClass.SSM` or
+        `TransferClass.OTHER`.
 
     Raises:
         ValueError: If a group's layers do not share one transfer class.

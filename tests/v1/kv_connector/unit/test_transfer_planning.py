@@ -65,8 +65,8 @@ ALL_SPEC_CLASSES = _all_spec_classes()
 def test_transfer_class_agrees_with_spec_hierarchy(spec_cls: type[KVCacheSpec]):
     """The classification matches the spec hierarchy for every spec class.
 
-    ``ATTENTION`` is ``issubclass(spec_cls, AttentionSpec)``, ``SSM`` is
-    ``issubclass(spec_cls, MambaSpec)`` and everything else is ``OTHER``, which
+    `ATTENTION` is `issubclass(spec_cls, AttentionSpec)`, `SSM` is
+    `issubclass(spec_cls, MambaSpec)` and everything else is `OTHER`, which
     is what makes it safe to replace the per-connector predicates.
     """
     if issubclass(spec_cls, AttentionSpec):
