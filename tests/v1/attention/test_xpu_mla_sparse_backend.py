@@ -11,14 +11,25 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_xpu_sparse_impl_implements_logical_topk_hook():
-    """`MLAAttention.forward` calls `impl.record_logical_topk_ready()`
-    unconditionally for sparse layers, so every sparse MLA impl must define it.
-    Without it DeepSeek-V3.2 / GLM-5 crash on the first forward on XPU."""
-    from vllm.v1.attention.backends.mla.xpu_mla_sparse import XPUMLASparseImpl
+def test_xpu_sparse_backend_uses_common_sparse_mla():
+    """The XPU backend builds on the shared sparse-MLA classes, so it inherits
+    `record_logical_topk_ready` (called unconditionally by `MLAAttention.forward`
+    for sparse layers), index-group conversion and the HiSparse path."""
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonImpl,
+        SparseMLACommonMetadata,
+        SparseMLACommonMetadataBuilder,
+    )
+    from vllm.v1.attention.backends.mla.xpu_mla_sparse import (
+        XPUMLASparseBackend,
+        XPUMLASparseImpl,
+    )
 
-    hook = getattr(XPUMLASparseImpl, "record_logical_topk_ready", None)
-    assert callable(hook)
-    # The XPU impl does not use sparse-MLA index groups: the hook is a no-op.
-    impl = object.__new__(XPUMLASparseImpl)
-    impl.record_logical_topk_ready()
+    assert issubclass(XPUMLASparseBackend.get_impl_cls(), SparseMLACommonImpl)
+    assert issubclass(
+        XPUMLASparseBackend.get_builder_cls(), SparseMLACommonMetadataBuilder
+    )
+    assert issubclass(XPUMLASparseBackend.get_metadata_cls(), SparseMLACommonMetadata)
+    assert callable(XPUMLASparseImpl.record_logical_topk_ready)
+    # No dense-MHA prefill on XPU: all tokens take the sparse MQA path.
+    assert XPUMLASparseImpl.supports_dense_mha_prefill is False
