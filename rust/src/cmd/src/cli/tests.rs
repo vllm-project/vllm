@@ -25,19 +25,6 @@ use super::{
 
 use super::MmProcessorCacheType;
 
-impl ServeArgs {
-    fn to_frontend_config(
-        &self,
-        handshake_address: String,
-        topology: &DataParallelTopology,
-    ) -> FrontendConfig {
-        FrontendConfig {
-            server: self.to_server_config(),
-            engine_core: self.to_engine_core_config(handshake_address, topology),
-        }
-    }
-}
-
 impl FrontendConfig {
     /// Validate both halves, as the server does before starting.
     fn validate(&self) -> anyhow::Result<()> {
@@ -49,6 +36,35 @@ impl FrontendConfig {
 /// Resolve the data parallel topology the way `vllm-rs serve` does at startup.
 fn topology(args: &ServeArgs) -> DataParallelTopology {
     args.data_parallel_lb.resolve(&args.managed_engine, args.headless).unwrap()
+}
+
+/// Build both halves of the config `vllm-rs serve` starts with.
+fn frontend_config(
+    args: &ServeArgs,
+    handshake_address: String,
+    topology: &DataParallelTopology,
+) -> FrontendConfig {
+    FrontendConfig {
+        server: args.to_server_config(),
+        engine_core: args.to_engine_core_config(handshake_address, topology),
+    }
+}
+
+#[test]
+fn remote_generation_requires_the_worker_context_limit() {
+    let args = [
+        "vllm-rs",
+        "serve",
+        "org/model",
+        "--remote-generation-url",
+        "http://worker:50051",
+    ];
+    let error = Cli::try_parse_from(args).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    assert!(error.to_string().contains("--max-model-len"));
 }
 
 #[test]
@@ -281,6 +297,7 @@ fn serve_args_forward_python_flags_with_separator() {
                     port: 8000,
                     uds: None,
                     grpc_port: None,
+                    remote_generation_url: None,
                     runtime: SharedRuntimeArgs {
                         model: ModelArgs {
                             id: "Qwen/Qwen3-0.6B",
@@ -660,11 +677,7 @@ fn skip_tokenizer_init_reaches_backends_and_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert!(
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
-            .server
-            .skip_tokenizer_init
-    );
+    assert!(args.to_server_config().skip_tokenizer_init);
     // The engine must not load a tokenizer for structured outputs either.
     expect![[r#"
         [
@@ -1001,9 +1014,9 @@ fn serve_args_select_structured_outputs_backend_and_forward_config() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
         };
-        let frontend = args.to_frontend_config("tcp://127.0.0.1:0".into(), &topology(&args));
+        let server = args.to_server_config();
         (
-            frontend.server.structured_outputs_backend,
+            server.structured_outputs_backend,
             args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
         )
     };
@@ -1102,7 +1115,7 @@ fn serve_args_tool_strict_level_requires_xgrammar() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
         };
-        args.to_frontend_config("tcp://127.0.0.1:0".into(), &topology(&args)).validate()
+        frontend_config(&args, "tcp://127.0.0.1:0".into(), &topology(&args)).validate()
     };
 
     assert!(validate("function", "xgrammar").is_ok());
@@ -1128,9 +1141,9 @@ fn serve_args_forward_stream_interval_to_frontend_config() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let frontend_config =
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-    assert_eq!(frontend_config.engine_core.stream_interval.get(), 4);
+    let engine_core =
+        args.to_engine_core_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    assert_eq!(engine_core.stream_interval.get(), 4);
 
     let error = Cli::try_parse_from([
         "vllm-rs",
@@ -1158,10 +1171,10 @@ fn queue_limits_reach_frontend_config() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let frontend_config =
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    let engine_core =
+        args.to_engine_core_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
     assert_eq!(
-        frontend_config.engine_core.admission_limits,
+        engine_core.admission_limits,
         AdmissionLimits {
             max_num_queued_reqs: Some(64),
             max_num_queued_tokens: Some(32_000),
@@ -1241,7 +1254,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
         };
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
+        frontend_config(&args, "tcp://127.0.0.1:62100".to_string(), &topology(&args))
     };
 
     let config = parse(&[]);
@@ -1399,10 +1412,7 @@ fn log_error_stack_defaults_to_server_dev_mode() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
         };
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
-            .server
-            .api_server_options
-            .log_error_stack
+        args.to_server_config().api_server_options.log_error_stack
     };
     // `--server-dev-mode` is the hidden flag bound to `VLLM_SERVER_DEV_MODE`.
     assert!(!serve(&[]));
@@ -1439,10 +1449,7 @@ fn enable_scale_out_defaults_to_server_dev_mode() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
         };
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
-            .server
-            .api_server_options
-            .enable_scale_out
+        args.to_server_config().api_server_options.enable_scale_out
     };
     assert!(!serve(&[]));
     assert!(serve(&["--enable-scale-out"]));
@@ -1518,9 +1525,8 @@ fn serve_args_forward_max_logprobs_to_frontend_and_managed_engine() {
     };
     assert_eq!(args.runtime.max_logprobs, Some(-1));
 
-    let frontend_config =
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-    assert_eq!(frontend_config.server.max_logprobs, Some(-1));
+    let server = args.to_server_config();
+    assert_eq!(server.max_logprobs, Some(-1));
 
     let engine_config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
@@ -1691,7 +1697,7 @@ fn default_mm_loras_reach_config_and_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    let config = frontend_config(&args, "tcp://127.0.0.1:62100".to_string(), &topology(&args));
     assert_eq!(
         config.engine_core.default_mm_loras.get(&MmModality::Audio).map(String::as_str),
         Some("org/speech-lora")
@@ -1743,8 +1749,8 @@ fn serve_passes_enable_request_id_headers_into_config() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-    assert!(config.server.api_server_options.enable_request_id_headers);
+    let config = args.to_server_config();
+    assert!(config.api_server_options.enable_request_id_headers);
 }
 
 #[test]
@@ -1760,8 +1766,8 @@ fn serve_passes_enable_prompt_tokens_details_into_config() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-    assert!(config.server.api_server_options.enable_prompt_tokens_details);
+    let config = args.to_server_config();
+    assert!(config.api_server_options.enable_prompt_tokens_details);
 }
 
 #[test]
@@ -1777,8 +1783,8 @@ fn serve_passes_return_tokens_as_token_ids_into_config() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-    assert!(config.server.api_server_options.default_return_tokens_as_token_ids);
+    let config = args.to_server_config();
+    assert!(config.api_server_options.default_return_tokens_as_token_ids);
 }
 
 #[test]
@@ -1794,8 +1800,8 @@ fn serve_passes_enable_force_include_usage_into_config() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-    assert!(config.server.api_server_options.force_include_usage);
+    let config = args.to_server_config();
+    assert!(config.api_server_options.force_include_usage);
 }
 
 #[test]
@@ -1806,7 +1812,7 @@ fn serve_rejects_log_outputs_without_log_requests() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
         };
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
+        frontend_config(&args, "tcp://127.0.0.1:62100".to_string(), &topology(&args))
     };
 
     let error = config(&["--enable-log-outputs"]).validate().unwrap_err();
@@ -1822,11 +1828,7 @@ fn serve_resolves_output_logging_from_log_flags() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
         };
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
-            .server
-            .api_server_options
-            .log_outputs
-            .outputs
+        args.to_server_config().api_server_options.log_outputs.outputs
     };
 
     assert_eq!(
@@ -1880,9 +1882,7 @@ fn fingerprint_flags_select_system_fingerprint_mode() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
         };
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
-            .server
-            .fingerprint_mode
+        args.to_server_config().fingerprint_mode
     };
     let frontend = |args_json: &str| {
         let cli = Cli::try_parse_from([
@@ -1991,8 +1991,8 @@ fn serve_disable_access_log_accepts_python_flag_name() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
         };
-        let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-        config.server.access_log.enabled
+        let config = args.to_server_config();
+        config.access_log.enabled
     };
 
     assert!(!enabled_for("--disable-access-log"));
@@ -2020,8 +2020,8 @@ fn serve_passes_tls_into_config() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-    let tls = config.server.tls.expect("tls configured");
+    let config = args.to_server_config();
+    let tls = config.tls.expect("tls configured");
     assert_eq!(tls.cert_file.as_deref(), Some("/tmp/cert.pem"));
     assert_eq!(tls.key_file.as_deref(), Some("/tmp/key.pem"));
     assert_eq!(tls.ca_certs.as_deref(), Some("/tmp/ca.pem"));
@@ -2035,8 +2035,8 @@ fn serve_without_ssl_flags_has_no_tls() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-    assert!(config.server.tls.is_none());
+    let config = args.to_server_config();
+    assert!(config.tls.is_none());
 }
 
 #[test]
@@ -2053,7 +2053,7 @@ fn serve_ssl_keyfile_without_certfile_fails_validation() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    let config = frontend_config(&args, "tcp://127.0.0.1:62100".to_string(), &topology(&args));
     // TLS is requested (a key was given) but there is no certificate, so
     // validation fails loud rather than silently serving plaintext.
     assert_eq!(
@@ -2080,7 +2080,7 @@ fn serve_mtls_without_ca_certs_fails_validation() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    let config = frontend_config(&args, "tcp://127.0.0.1:62100".to_string(), &topology(&args));
     // Client-cert verification without a CA bundle has nothing to verify
     // against, so it fails loud at startup.
     let err = config.validate().unwrap_err().to_string();
@@ -2180,7 +2180,7 @@ fn serve_args_parse_lora_modules_in_both_forms() {
     };
     // Frontend-only flag: the managed Python engine must not see it.
     assert_eq!(args.managed_engine.python_args, vec!["--enable-lora"]);
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    let config = args.to_engine_core_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
     expect![[r#"
         [
             LoraModulePath {
@@ -2205,7 +2205,7 @@ fn serve_args_parse_lora_modules_in_both_forms() {
             },
         ]
     "#]]
-    .assert_debug_eq(&config.engine_core.lora_modules);
+    .assert_debug_eq(&config.lora_modules);
 }
 
 #[test]
@@ -2315,7 +2315,7 @@ fn serve_passes_api_keys_into_config() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    let config = frontend_config(&args, "tcp://127.0.0.1:62100".to_string(), &topology(&args));
     assert_eq!(config.server.api_keys, vec!["secret-a", "secret-b"]);
     let debug = format!("{config:#?}");
     assert!(debug.contains("api_keys: [<redacted>; 2]"));
@@ -2420,7 +2420,7 @@ fn serve_args_enable_per_request_metrics_requires_engine_stats() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:0".into(), &topology(&args));
+    let config = frontend_config(&args, "tcp://127.0.0.1:0".into(), &topology(&args));
     assert!(config.server.api_server_options.enable_per_request_metrics);
     assert!(config.validate().is_ok());
 
@@ -2435,8 +2435,7 @@ fn serve_args_enable_per_request_metrics_requires_engine_stats() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let error = args
-        .to_frontend_config("tcp://127.0.0.1:0".into(), &topology(&args))
+    let error = frontend_config(&args, "tcp://127.0.0.1:0".into(), &topology(&args))
         .validate()
         .unwrap_err();
     assert!(
@@ -2676,7 +2675,7 @@ fn serve_args_resolve_model_sources_and_forward_them_to_managed_engine() {
         panic!("expected serve args")
     };
 
-    let config = args.to_frontend_config("tcp://127.0.0.1:1234".to_string(), &topology(&args));
+    let config = frontend_config(&args, "tcp://127.0.0.1:1234".to_string(), &topology(&args));
     expect![[r#"
         (
             Some(
@@ -2766,7 +2765,7 @@ fn hf_token_reaches_model_files_and_managed_engine() {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args")
         };
-        let config = args.to_frontend_config("tcp://127.0.0.1:1234".to_string(), &topology(&args));
+        let config = frontend_config(&args, "tcp://127.0.0.1:1234".to_string(), &topology(&args));
         let python_args =
             args.to_managed_engine_config(1234, &topology(&args), None, None).python_args;
         (config, python_args)
@@ -2853,11 +2852,8 @@ fn hf_overrides_preserve_merge_patch_in_cli_and_python_bootstrap() {
         expected
     );
     assert!(!engine.python_args.iter().any(|arg| arg == "--hf-config-path"));
-    let config = args.to_frontend_config("tcp://127.0.0.1:1234".to_string(), &topology(&args));
-    assert_eq!(
-        serde_json::to_value(config.server.hf_overrides).unwrap(),
-        expected
-    );
+    let config = args.to_server_config();
+    assert_eq!(serde_json::to_value(config.hf_overrides).unwrap(), expected);
 
     let payload = serde_json::json!({"model_tag":"Qwen/Qwen3-0.6B", "hf_overrides":expected});
     let cli = Cli::try_parse_from([
@@ -2923,9 +2919,9 @@ fn override_generation_config_reaches_frontend_and_engine() {
         serde_json::from_str::<serde_json::Value>(&engine.python_args[index + 1]).unwrap(),
         expected
     );
-    let config = args.to_frontend_config("tcp://127.0.0.1:1234".to_string(), &topology(&args));
+    let config = args.to_server_config();
     assert_eq!(
-        serde_json::Value::Object(config.server.override_generation_config),
+        serde_json::Value::Object(config.override_generation_config),
         expected
     );
 
@@ -3269,7 +3265,7 @@ fn custom_histogram_buckets_reach_frontend_config() {
         panic!("expected serve args");
     };
     let serve_config =
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+        args.to_engine_core_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
 
     let args_json =
         format!(r#"{{"model_tag":"Qwen/Qwen3-0.6B","custom_histogram_buckets":{buckets}}}"#);
@@ -3292,7 +3288,7 @@ fn custom_histogram_buckets_reach_frontend_config() {
     let frontend_config = args.into_config();
 
     assert_eq!(
-        serve_config.engine_core.custom_histogram_buckets,
+        serve_config.custom_histogram_buckets,
         frontend_config.engine_core.custom_histogram_buckets
     );
     expect![[r#"
@@ -3305,7 +3301,7 @@ fn custom_histogram_buckets_reach_frontend_config() {
             },
         )
     "#]]
-    .assert_debug_eq(&serve_config.engine_core.custom_histogram_buckets);
+    .assert_debug_eq(&serve_config.custom_histogram_buckets);
 
     let error = Cli::try_parse_from([
         "vllm-rs",
@@ -3920,6 +3916,7 @@ fn serve_args_accept_handshake_aliases() {
                     port: 8000,
                     uds: None,
                     grpc_port: None,
+                    remote_generation_url: None,
                     runtime: SharedRuntimeArgs {
                         model: ModelArgs {
                             id: "Qwen/Qwen3-0.6B",
@@ -4087,12 +4084,12 @@ fn serve_rank_zero_frontend_hosts_the_coordinator_for_its_single_rank() {
     };
 
     // Coordinated DP spans both ranks even though this frontend connects to one.
-    let config = args.to_frontend_config("tcp://127.0.0.1:13345".to_string(), &topology(&args));
+    let config = args.to_engine_core_config("tcp://127.0.0.1:13345".to_string(), &topology(&args));
     assert_eq!(
-        config.engine_core.effective_coordinator_mode(true),
+        config.effective_coordinator_mode(true),
         Some(EngineCoreCoordinatorMode::InProc)
     );
-    assert_eq!(config.engine_core.effective_coordinator_mode(false), None);
+    assert_eq!(config.effective_coordinator_mode(false), None);
 }
 
 #[test]
@@ -4120,7 +4117,7 @@ fn serve_hybrid_lb_frontend_connects_only_its_ranks() {
 
     // A non-zero rank's frontend serves only its own engines' second handshake,
     // over local IPC, and runs no coordinator.
-    let config = args.to_frontend_config("ipc:///tmp/vllm-rs-h".to_string(), &topology);
+    let config = frontend_config(&args, "ipc:///tmp/vllm-rs-h".to_string(), &topology);
     let TransportMode::HandshakeOwner {
         handshake_address,
         engine_start_index,
@@ -4196,7 +4193,11 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://10.99.48.128:29550".to_string(), &topology(&args));
+    let config = frontend_config(
+        &args,
+        "tcp://10.99.48.128:29550".to_string(),
+        &topology(&args),
+    );
 
     let TransportMode::HandshakeOwner {
         handshake_address,
@@ -4382,7 +4383,11 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://10.99.48.128:29550".to_string(), &topology(&args));
+    let config = frontend_config(
+        &args,
+        "tcp://10.99.48.128:29550".to_string(),
+        &topology(&args),
+    );
 
     expect![[r#"
         FrontendConfig {
@@ -4539,9 +4544,10 @@ fn serve_frontend_config_does_not_manage_engine_without_local_engines() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://10.99.48.128:29550".to_string(), &topology(&args));
+    let config =
+        args.to_engine_core_config("tcp://10.99.48.128:29550".to_string(), &topology(&args));
 
-    assert!(!config.engine_core.manages_engine);
+    assert!(!config.manages_engine);
 }
 
 #[test]
@@ -4573,8 +4579,8 @@ fn root_path_reaches_config_from_serve_args_and_args_json() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
-    assert_eq!(config.server.root_path.as_deref(), Some("/llm"));
+    let config = args.to_server_config();
+    assert_eq!(config.root_path.as_deref(), Some("/llm"));
 
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -4777,16 +4783,16 @@ fn serve_frontend_config_uses_unix_listener_when_uds_is_present() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:29550".to_string(), &topology(&args));
+    let config = args.to_server_config();
 
     assert_eq!(
-        config.server.listener_mode,
+        config.listener_mode,
         HttpListenerMode::BindUnix {
             path: "/tmp/vllm.sock".to_string(),
         }
     );
     assert_eq!(
-        config.server.grpc_listener_mode,
+        config.grpc_listener_mode,
         Some(HttpListenerMode::BindTcp {
             host: "127.0.0.1".to_string(),
             port: 50051,
@@ -4810,10 +4816,10 @@ fn serve_frontend_config_binds_grpc_on_http_host() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:29550".to_string(), &topology(&args));
+    let config = args.to_server_config();
 
     assert_eq!(
-        config.server.grpc_listener_mode,
+        config.grpc_listener_mode,
         Some(HttpListenerMode::BindTcp {
             host: "0.0.0.0".to_string(),
             port: 50051,
@@ -4929,13 +4935,7 @@ fn serve_revision_reaches_frontend_and_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert_eq!(
-        args.to_frontend_config("tcp://localhost:1234".into(), &topology(&args))
-            .server
-            .revision
-            .as_deref(),
-        Some("release")
-    );
+    assert_eq!(args.to_server_config().revision.as_deref(), Some("release"));
     let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
     assert!(engine.python_args.windows(2).any(|args| args == ["--revision", "release"]));
 }
@@ -4956,7 +4956,7 @@ fn tokens_only_implies_scale_out_and_skip_tokenizer_init() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    let config = frontend_config(&args, "tcp://127.0.0.1:62100".to_string(), &topology(&args));
     assert!(config.server.api_server_options.enable_scale_out);
     assert!(config.server.skip_tokenizer_init);
     let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
@@ -5011,12 +5011,7 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         serde_json::from_str::<HashMap<String, serde_json::Value>>(&forwarded[1]).unwrap(),
         expected
     );
-    assert_eq!(
-        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
-            .server
-            .mm_processor_kwargs,
-        expected
-    );
+    assert_eq!(args.to_server_config().mm_processor_kwargs, expected);
 
     let cli = Cli::try_parse_from([
         "vllm-rs",

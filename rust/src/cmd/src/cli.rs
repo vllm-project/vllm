@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use educe::Educe;
 use serde::de::DeserializeOwned;
@@ -1612,10 +1613,14 @@ pub struct ServeArgs {
     /// Unix domain socket path. If set, host and port arguments are ignored.
     #[arg(long)]
     pub uds: Option<String>,
-    /// TCP port for the gRPC Inference, Control, and Render services. When not
-    /// set, no gRPC server is started.
+    /// TCP port for the gRPC Inference and Render services, and Control when
+    /// the server drives engine-core. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
+    /// Send token generation to a vllm.Inference gRPC endpoint. Set
+    /// `--max-model-len` to the worker's effective context limit.
+    #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
+    pub remote_generation_url: Option<String>,
 
     /// Flag to print debug information about CLI argument parsing and exit.
     #[educe(Debug(ignore))]
@@ -1649,6 +1654,13 @@ impl ServeArgs {
                     .to_string(),
             );
         }
+        if self.remote_generation_url.is_some() {
+            return Err(
+                "`--mm-processor-cache-type shm` requires a colocated managed engine, which \
+                 is disabled by `--remote-generation-url`"
+                    .to_string(),
+            );
+        }
         if self.managed_engine.data_parallel_size_local == Some(0) {
             return Err(
                 "`--mm-processor-cache-type shm` requires a colocated managed engine, which \
@@ -1679,6 +1691,19 @@ impl ServeArgs {
         });
 
         self.runtime.server_config(listener_mode, grpc_listener_mode)
+    }
+
+    /// The context limit for `--remote-generation-url`. Without an engine to
+    /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
+    /// rejected.
+    pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
+        self.managed_engine
+            .max_model_len
+            .as_deref()
+            .and_then(parse_human_readable_int)
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(NonZeroU32::new)
+            .context("remote --max-model-len must be a positive token count")
     }
 
     pub(super) fn to_engine_core_config(
