@@ -190,10 +190,7 @@ pub fn resolve_session_id(
         })
 }
 
-/// Reject an output budget larger than the whole context window, like
-/// Python's `TokenizeParams` check for chat and completions. A budget that
-/// fits the window is still clamped to the room the prompt leaves when the
-/// request is lowered; `/inference/v1/generate` only clamps, as in Python.
+/// Check the total context limit before lowering clamps to the remaining space.
 pub(crate) fn validate_max_output_tokens(
     param: &'static str,
     max_tokens: Option<u32>,

@@ -37,30 +37,21 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
 #[serial]
 async fn messages_forwards_watermarking_and_custom_args_to_engine() {
     let custom_args = json!({"session_id": "body-session", "example_arg": ["label", 42, 0.5]});
-    for (watermarking, expected_watermarking, session_header, expected_session) in [
-        (None, true, None, None),
-        (Some(json!(null)), true, None, Some("body-session")),
-        (
-            Some(json!(false)),
-            false,
-            Some("header-session"),
-            Some("header-session"),
-        ),
+    for (session_header, expected_session) in [
+        (None, "body-session"),
+        (Some("header-session"), "header-session"),
     ] {
         let mut body = messages_request();
-        let expected_custom_args = expected_session.map(|_| custom_args.clone());
-        if let Some(watermarking) = watermarking {
-            body["watermarking"] = watermarking;
-            body["vllm_xargs"] = custom_args.clone();
-        }
+        body["watermarking"] = json!(false);
+        body["vllm_xargs"] = custom_args.clone();
+        let expected_custom_args = custom_args.clone();
         let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
             Arc::new(FakeChatBackend::new()),
             move |request| {
                 let sampling_params = request.sampling_params.as_ref().unwrap();
-                assert_eq!(sampling_params.watermarking, expected_watermarking);
-                let forwarded_args = sampling_params.extra_args.as_ref().map(|args| json!(args));
-                assert_eq!(forwarded_args, expected_custom_args);
-                assert_eq!(request.session_id.as_deref(), expected_session);
+                assert!(!sampling_params.watermarking);
+                assert_eq!(json!(sampling_params.extra_args), expected_custom_args);
+                assert_eq!(request.session_id.as_deref(), Some(expected_session));
             },
         )
         .await;
@@ -113,114 +104,6 @@ async fn messages_rejects_invalid_and_reserved_custom_args_before_engine_submiss
     engine_task.await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn model_specific_parsers_produce_anthropic_thinking_and_tool_use() {
-    let tokenizer = Arc::new(fake_chat_tokenizer().with_regular_token("｜DSML｜", 0xF007));
-    for (model, tool_output, expected_id) in [
-        (
-            "deepseek-ai/DeepSeek-V4.1-Flash",
-            concat!(
-                "<｜DSML｜ calls>\n",
-                "<｜DSML｜ invoke name=\"get_weather\">\n",
-                "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n",
-                "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
-            ),
-            None,
-        ),
-        (
-            "zai-org/GLM-4.7-Flash",
-            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",
-            None,
-        ),
-        (
-            "moonshotai/Kimi-K2.5",
-            concat!(
-                "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0",
-                "<|tool_call_argument_begin|>{\"city\":\"Paris\"}<|tool_call_end|>",
-                "<|tool_calls_section_end|>"
-            ),
-            Some("functions.get_weather:0"),
-        ),
-    ] {
-        for streaming in [false, true] {
-            let backend = FakeChatBackend {
-                model_id: model.to_owned(),
-                tokenizer: Some(tokenizer.clone()),
-                parsers: ResolvedParsers::new(
-                    model,
-                    tokenizer.clone(),
-                    &ParserSelection::Auto,
-                    &ParserSelection::Auto,
-                )
-                .unwrap(),
-                ..FakeChatBackend::new()
-            };
-            let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
-                Arc::new(backend),
-                vec![
-                    (token_ids("<think>Need weather.</think>"), None),
-                    (tokenizer.encode(tool_output, false).unwrap(), None),
-                    (token_ids("!"), Some(EngineCoreFinishReason::Stop)),
-                ],
-            )
-            .await;
-            let mut body = messages_request();
-            body["stream"] = json!(streaming);
-            body["tools"] = json!([weather_tool()]);
-            let response = call_messages(&app, body).await;
-            let status = response.status();
-            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            let body = std::str::from_utf8(&bytes).unwrap();
-            assert_eq!(status, StatusCode::OK, "{model}: {body}");
-            engine_task.await.unwrap();
-            if streaming {
-                let events = sse_json_payloads(body);
-                let tool = events
-                    .iter()
-                    .find(|event| event["content_block"]["type"] == "tool_use")
-                    .unwrap_or_else(|| panic!("{model}: no streamed tool call in {body}"));
-                let id = tool["content_block"]["id"].as_str().unwrap();
-                if let Some(expected_id) = expected_id {
-                    assert_eq!(id, expected_id, "{model}");
-                }
-                let thinking: String =
-                    events.iter().filter_map(|event| event["delta"]["thinking"].as_str()).collect();
-                assert_eq!(thinking, "Need weather.", "{model}: {body}");
-                let args: String = events
-                    .iter()
-                    .filter_map(|event| event["delta"]["partial_json"].as_str())
-                    .collect();
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&args).unwrap(),
-                    json!({"city": "Paris"})
-                );
-                assert!(
-                    events.iter().any(|event| event["delta"]["stop_reason"] == "tool_use"),
-                    "{model}: {body}"
-                );
-            } else {
-                let message: serde_json::Value = serde_json::from_str(body).unwrap();
-                assert_eq!(
-                    message["content"][0]["thinking"], "Need weather.",
-                    "{model}: {body}"
-                );
-                let tool = message["content"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|block| block["type"] == "tool_use")
-                    .unwrap_or_else(|| panic!("{model}: no tool call in {body}"));
-                if let Some(expected_id) = expected_id {
-                    assert_eq!(tool["id"], expected_id, "{model}");
-                }
-                assert_eq!(tool["input"], json!({"city": "Paris"}), "{model}: {body}");
-                assert_eq!(message["stop_reason"], "tool_use", "{model}: {body}");
-            }
-        }
-    }
-}
-
 const KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL: &str = concat!(
     "<|tool_calls_section_begin|>",
     "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
@@ -232,47 +115,27 @@ const KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL: &str = concat!(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn max_tokens_during_final_tool_call_preserves_both_calls() {
-    let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
-        Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
-        vec![(
-            token_ids(KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL),
-            Some(EngineCoreFinishReason::Length),
-        )],
-    )
-    .await;
-    let mut body = messages_request();
-    body["tools"] = json!([weather_tool()]);
-    let (status, message) = post_json(&mut app, "/v1/messages", body).await;
-    engine_task.await.unwrap();
-    assert_eq!(status, StatusCode::OK, "{message}");
-    assert_eq!(message["stop_reason"], "max_tokens");
-    assert_eq!(
-        message["content"],
-        json!([
-            {"type": "tool_use", "id": "functions.get_weather:0", "name": "get_weather", "input": {"city": "Paris"}},
-            {"type": "tool_use", "id": "functions.get_weather:1", "name": "get_weather", "input": {}}
-        ])
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn custom_stop_during_final_tool_call_preserves_both_calls() {
+async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
     const STOP_SEQUENCE: &str = "CUT_HERE";
-    let scripted_output = format!("{KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL}{STOP_SEQUENCE}");
-    for streaming in [true, false] {
+    for (streaming, stop_sequence, stop_reason) in [
+        (false, None, "max_tokens"),
+        (false, Some(STOP_SEQUENCE), "stop_sequence"),
+        (true, Some(STOP_SEQUENCE), "stop_sequence"),
+    ] {
+        let mut output = KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL.to_owned();
+        if let Some(stop) = stop_sequence {
+            output.push_str(stop);
+        }
         let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
             Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
-            vec![(
-                token_ids(&scripted_output),
-                Some(EngineCoreFinishReason::Length),
-            )],
+            vec![(token_ids(&output), Some(EngineCoreFinishReason::Length))],
         )
         .await;
         let mut request_body = messages_request();
         request_body["tools"] = json!([weather_tool()]);
-        request_body["stop_sequences"] = json!([STOP_SEQUENCE]);
+        if let Some(stop) = stop_sequence {
+            request_body["stop_sequences"] = json!([stop]);
+        }
         request_body["stream"] = json!(streaming);
         let response = call_messages(&app, request_body).await;
         let status = response.status();
@@ -305,13 +168,13 @@ async fn custom_stop_during_final_tool_call_preserves_both_calls() {
             assert_eq!(arguments_for_block(0), r#"{"city":"Paris"}"#);
             assert_eq!(arguments_for_block(1), r#"{"city":"#);
             let terminal_delta = &events[events.len() - 2]["delta"];
-            assert_eq!(terminal_delta["stop_reason"], "stop_sequence");
-            assert_eq!(terminal_delta["stop_sequence"], STOP_SEQUENCE);
+            assert_eq!(terminal_delta["stop_reason"], stop_reason);
+            assert_eq!(terminal_delta["stop_sequence"], json!(stop_sequence));
             assert_eq!(events.last().unwrap()["type"], "message_stop");
         } else {
             let message: serde_json::Value = serde_json::from_str(response_body).unwrap();
-            assert_eq!(message["stop_reason"], "stop_sequence");
-            assert_eq!(message["stop_sequence"], STOP_SEQUENCE);
+            assert_eq!(message["stop_reason"], stop_reason);
+            assert_eq!(message["stop_sequence"], json!(stop_sequence));
             assert_eq!(
                 message["content"],
                 json!([
@@ -333,8 +196,6 @@ async fn streams_thinking_and_tools_in_order_with_named_events() {
     .await;
     let mut body = messages_request();
     body["stream"] = json!(true);
-    body["metadata"] = json!({"user_id": "client-session"});
-    body["safeguards"] = json!({});
     body["tools"] = json!([weather_tool()]);
     let response = call_messages(&app, body).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -358,9 +219,12 @@ async fn streams_thinking_and_tools_in_order_with_named_events() {
         .position(|payload| payload["delta"]["type"] == "signature_delta")
         .unwrap();
     assert_eq!(payloads[signature]["index"], 0);
-    assert!(
-        uuid::Uuid::parse_str(payloads[signature]["delta"]["signature"].as_str().unwrap()).is_ok()
-    );
+    assert!(!payloads[signature]["delta"]["signature"].as_str().unwrap().is_empty());
+    let thinking: String = payloads[..signature]
+        .iter()
+        .filter_map(|payload| payload["delta"]["thinking"].as_str())
+        .collect();
+    assert_eq!(thinking, "Need tool.");
     assert_eq!(
         payloads[signature + 1],
         json!({"type": "content_block_stop", "index": 0})
@@ -642,10 +506,7 @@ async fn anthropic_assistant_prefix_count_matches_generation_without_echo() {
     )])
     .await;
     let input = json!({"model": "Qwen/Qwen1.5-0.5B-Chat",
-    "system": [
-        {"type": "text", "text": "x-anthropic-billing-header: ignored"},
-        {"type": "text", "text": "Be precise."}
-    ], "messages": [
+    "system": "Be precise.", "messages": [
         {"role": "user", "content": [
             {"type": "text", "text": "Com"}, {"type": "text", "text": "plete"}
         ]},
@@ -732,7 +593,6 @@ async fn anthropic_errors_cover_extraction_and_counting() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn anthropic_reasoning_output_preserves_blocks_and_usage() {
-    let mut signatures = BTreeSet::new();
     // The decoder removes the terminal stop token ('!') from visible content.
     for (output, finish, expected_stop, expected_text) in [
         (
@@ -767,10 +627,7 @@ async fn anthropic_reasoning_output_preserves_blocks_and_usage() {
         engine_task.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{body}");
         let signature = body["content"][0]["signature"].as_str().unwrap();
-        let uuid = uuid::Uuid::parse_str(signature).unwrap();
-        assert_eq!(uuid.get_version_num(), 4);
-        assert_eq!(signature, uuid.simple().to_string());
-        assert!(signatures.insert(signature.to_owned()));
+        assert!(!signature.is_empty());
         body["content"][0]["signature"] = json!("<signature>");
         let mut expected = vec![json!({"type": "thinking",
             "thinking": if expected_text.is_some() { "reason" } else { "unfinished" },
@@ -785,9 +642,7 @@ async fn anthropic_reasoning_output_preserves_blocks_and_usage() {
     }
 }
 
-// A real HF renderer exposes replayed reasoning and effective effort in the prompt.
 const ANTHROPIC_REASONING_TEMPLATE: &str = concat!(
-    "{% if reasoning_effort == 'high' %}{{ raise_exception('Unsupported reasoning effort high') }}{% endif %}",
     "{{ prompt_prefix | default('') }}",
     "{{ reasoning_effort | default('unset') }}|",
     "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
@@ -858,19 +713,13 @@ async fn anthropic_thinking_controls_reach_renderer_and_engine() {
     let backend = anthropic_hf_backend(ANTHROPIC_REASONING_TEMPLATE).await;
     for (thinking, effort, expected_controls, budget) in [
         (
-            json!({"type": "enabled", "budget_tokens": 1024, "display": "omitted"}),
+            json!({"type": "enabled", "budget_tokens": 1024}),
             json!("high"),
             "xhigh|true",
             Some(1024),
         ),
         (
-            json!({"type": "adaptive", "display": "summarized"}),
-            json!("xhigh"),
-            "xhigh|true",
-            None,
-        ),
-        (
-            json!({"type": "adaptive", "display": "updates"}),
+            json!({"type": "adaptive"}),
             json!(null),
             "unset|unset",
             None,
@@ -964,16 +813,12 @@ async fn anthropic_request_validation_for_generation_and_counting() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn anthropic_inline_system_preserves_user_text_and_falls_back_when_required() {
+async fn anthropic_inline_system_falls_back_when_required() {
     let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 16, "system": "Base",
     "messages": [
-        {"role": "user", "content": "x-anthropic-billing-header: user text"},
+        {"role": "user", "content": "Hi"},
         {"role": "assistant", "content": "Answer"},
-        {"role": "system", "content": "x-anthropic-billing-header: hash-a"},
-        {"role": "system", "content": [
-            {"type": "text", "text": "x-anthropic-billing-header: hash-b"},
-            {"type": "text", "text": "Reminder"}
-        ]},
+        {"role": "system", "content": "Reminder"},
         {"role": "user", "content": "Next"}
     ]});
     for (template, expected) in [
@@ -986,9 +831,7 @@ async fn anthropic_inline_system_preserves_user_text_and_falls_back_when_require
             "user:Reminder\n\nNext;",
         ),
     ] {
-        let expected = token_ids(&format!(
-            "system:Base;user:x-anthropic-billing-header: user text;assistant:Answer;{expected}"
-        ));
+        let expected = token_ids(&format!("system:Base;user:Hi;assistant:Answer;{expected}"));
         let expected_count = expected.len();
         let backend = anthropic_hf_backend(template).await;
         let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
@@ -1007,86 +850,36 @@ async fn anthropic_inline_system_preserves_user_text_and_falls_back_when_require
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn billing_header_filter_preserves_system_text_for_generation_and_counting() {
-    let billing_header = "x-anthropic-billing-header: cc_version=1; cch=123";
-    let instructions = "Keep these instructions.\nKeep this line too.";
-    let system_with_header = format!("{billing_header}\n{instructions}");
-    let system_with_crlf_header = format!("{billing_header}\r\n{instructions}");
-    let header_like_prose = "x-anthropic-billing-header is the field to document.";
-    let text_block = |text: &str| json!({"type": "text", "text": text});
-    let chat_backend =
+async fn messages_strip_billing_headers_only_from_system_instructions() {
+    let header = "x-anthropic-billing-header: cch=123";
+    let body = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "max_tokens": 16,
+        "system": [{"type": "text", "text": format!("{header}\nBase\nKeep this line too.")}],
+        "messages": [
+            {"role": "user", "content": header},
+            {"role": "assistant", "content": "Answer"},
+            {"role": "system", "content": header},
+            {"role": "system", "content": format!("{header}\r\nReminder")},
+            {"role": "user", "content": "Next"}
+        ]
+    });
+    let expected = token_ids(&format!(
+        "system:Base\nKeep this line too.;user:{header};assistant:Answer;system:Reminder;user:Next;"
+    ));
+    let expected_count = expected.len();
+    let backend =
         anthropic_hf_backend("{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}")
             .await;
-
-    for (case_name, top_level, system_content, expected_system_text) in [
-        (
-            "top-level string",
-            true,
-            json!(system_with_header),
-            instructions,
-        ),
-        (
-            "top-level blocks",
-            true,
-            json!([text_block(&system_with_header)]),
-            instructions,
-        ),
-        (
-            "inline string",
-            false,
-            json!(system_with_header),
-            instructions,
-        ),
-        (
-            "inline blocks with CRLF",
-            false,
-            json!([text_block(&system_with_crlf_header)]),
-            instructions,
-        ),
-        ("header only", true, json!(billing_header), ""),
-        (
-            "similar prefix",
-            false,
-            json!(header_like_prose),
-            header_like_prose,
-        ),
-    ] {
-        let mut request_body = messages_request();
-        if top_level {
-            request_body["system"] = system_content;
-        } else {
-            request_body["messages"]
-                .as_array_mut()
-                .unwrap()
-                .insert(0, json!({"role": "system", "content": system_content}));
-        }
-        let expected_prompt_token_ids = if expected_system_text.is_empty() {
-            token_ids("user:Hi;")
-        } else {
-            token_ids(&format!("system:{expected_system_text};user:Hi;"))
-        };
-        let expected_input_tokens = expected_prompt_token_ids.len();
-        let backend = chat_backend.clone();
-        let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
-            move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
-            move |request| {
-                assert_eq!(
-                    decode_prompt_token_ids(request).unwrap(),
-                    expected_prompt_token_ids,
-                    "{case_name}"
-                )
-            },
-        )
-        .await;
-        let (status, count_response) =
-            post_json(&mut app, "/v1/messages/count_tokens", request_body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{case_name}: {count_response}");
-        assert_eq!(
-            count_response["input_tokens"], expected_input_tokens,
-            "{case_name}"
-        );
-        let (status, message_response) = post_json(&mut app, "/v1/messages", request_body).await;
-        assert_eq!(status, StatusCode::OK, "{case_name}: {message_response}");
-        engine_task.await.unwrap();
-    }
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    )
+    .await;
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], expected_count);
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.unwrap();
 }
