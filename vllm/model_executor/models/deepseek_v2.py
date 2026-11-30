@@ -508,6 +508,11 @@ class DeepseekV2MoE(nn.Module):
         self.mega_scoring_func = getattr(config, "scoring_func", "softmax")
         ep_rank = get_ep_group().rank_in_group
         if weight_format is not None:
+            # Unquantized experts quantized to NVFP4 while loading have no
+            # calibrated L2 input scale.
+            online_nvfp4 = weight_format.uses_nvfp4_api and _online_nvfp4_experts(
+                quant_config, prefix
+            )
             self.experts = DeepGemmMegaMoEExperts(
                 vllm_config,
                 num_experts=self.n_physical_experts,
@@ -520,8 +525,12 @@ class DeepseekV2MoE(nn.Module):
                 activation=MegaMoEActivation("swiglu"),
                 weight_format=weight_format,
                 shared_experts=None,
+                l2_input_scale=_ONLINE_L2_INPUT_AMAX / _NVFP4_MAX
+                if online_nvfp4
+                else None,
                 prefix=f"{prefix}.experts",
             )
+            self.experts.online_nvfp4 = online_nvfp4
             return
         assert weight_block_size is not None
         self.experts = Glm5NextMegaMoEExperts(
@@ -567,6 +576,12 @@ class DeepseekV2MoE(nn.Module):
         return None
 
     def finalize_mega_moe_weights(self) -> None:
+        if self.use_mega_moe and getattr(self.experts, "_pending_online", None):
+            experts = sorted(self.experts._pending_online)
+            raise RuntimeError(
+                f"{self.experts.prefix}: experts {experts} got only one of "
+                "gate_proj/up_proj; NVFP4 quantization needs both."
+            )
         if self.use_mega_moe and hasattr(self.experts, "requantize_block_fp8"):
             self.experts.requantize_block_fp8()
 
@@ -2146,7 +2161,9 @@ def _compressed_tensors_mega_moe_format(
         for proj in _MEGA_MOE_PROJ_TO_SHARD
     ]
     if all(scheme is None for scheme in schemes):
-        return MEGA_MOE_BF16  # ignored, e.g. a BF16 MTP layer
+        # Ignored by the recipe, e.g. a BF16 MTP layer.
+        online = _online_nvfp4_experts(quant_config, prefix)
+        return MEGA_MOE_NVFP4 if online else MEGA_MOE_BF16
     # W4A16 NVFP4 has no input scales; the kernel quantizes activations.
     if all(
         scheme is not None
@@ -2156,6 +2173,74 @@ def _compressed_tensors_mega_moe_format(
     ):
         return MEGA_MOE_NVFP4
     return None
+
+
+# E2M1 max times E4M3 max: largest value over its NVFP4 global scale.
+_NVFP4_MAX = 6.0 * 448.0
+# Largest L2 input the fixed scale of online-quantized experts represents.
+# GLM-5.3's MTP layer accepts drafts alike from 16 to 2048.
+_ONLINE_L2_INPUT_AMAX = 256.0
+
+
+def _online_nvfp4_experts(quant_config: typing.Any, prefix: str) -> bool:
+    """Whether `--quantization-config` selects NVFP4 with per-token activation
+    scales for the routed experts of `prefix`."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4DynamicToken,
+        kNvfp4Static,
+    )
+
+    online = getattr(quant_config, "online_quantization_config", None)
+    if online is None:
+        return False
+    target = online.resolve_quant_method_cls(RoutedExperts, f"{prefix}.experts")
+    if target is None:
+        return False
+    spec = target[3]
+    if spec.weight != kNvfp4Static or spec.activation != kNvfp4DynamicToken:
+        raise NotImplementedError(
+            "DeepGEMM MegaMoE quantizes experts online to nvfp4_per_token only, "
+            f"got {spec} for {prefix}.experts."
+        )
+    return True
+
+
+def _quantize_mega_moe_shard(
+    experts: typing.Any, expert_id: int, shard: str, weight: torch.Tensor
+) -> list[tuple[str, torch.Tensor]]:
+    """NVFP4 checkpoint tensors of one unquantized expert shard.
+
+    w1 and w3 take one global scale, so the first of the two waits.
+    """
+    from vllm.model_executor.layers.quantization.online.nvfp4 import (
+        _quantize_moe_weight_to_nvfp4,
+    )
+
+    if not experts._map_global_expert_id(expert_id):
+        return []
+    weight = weight.to(experts.w13_weight.device, torch.bfloat16)
+    shards = [(shard, weight)]
+    if shard != "w2":
+        pending = experts.__dict__.setdefault("_pending_online", {})
+        first = pending.pop(expert_id, None)
+        if first is None or first[0] == shard:
+            pending[expert_id] = (shard, weight.clone())
+            return []
+        shards.insert(0, first)
+    stacked = torch.cat([w for _, w in shards])[None]
+    values, scales, scale_2 = _quantize_moe_weight_to_nvfp4(stacked)
+    n, out = len(shards), []
+    for (name, _), v, s in zip(shards, values[0].chunk(n), scales[0].chunk(n)):
+        prefix = f"{expert_id}.{name}"
+        out += [
+            (f"{prefix}.weight", v),
+            (f"{prefix}.weight_scale", s),
+            (f"{prefix}.weight_scale_2", scale_2),
+        ]
+    if shard == "w2":
+        out.append((f"{expert_id}.w2.input_scale", torch.ones(1)))
+    return out
 
 
 def load_mega_moe_expert_weight(
@@ -2177,11 +2262,12 @@ def load_mega_moe_expert_weight(
         return None
     expert_id, proj, suffix = rest.split(".", 2)
     shard = _MEGA_MOE_PROJ_TO_SHARD[proj]
+    tensors = [(f"{expert_id}.{shard}.{suffix}", weight)]
+    if getattr(moe.experts, "online_nvfp4", False):
+        assert suffix == "weight", name
+        tensors = _quantize_mega_moe_shard(moe.experts, int(expert_id), shard, weight)
     return [
-        f"{prefix}.mlp.experts.{param}"
-        for param in moe.experts.load_weights(
-            [(f"{expert_id}.{shard}.{suffix}", weight)]
-        )
+        f"{prefix}.mlp.experts.{param}" for param in moe.experts.load_weights(tensors)
     ]
 
 

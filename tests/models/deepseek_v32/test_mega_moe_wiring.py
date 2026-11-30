@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 from torch import nn
 
 from vllm.model_executor.models import deepseek_v2
@@ -150,3 +151,45 @@ def test_load_mega_moe_expert_weight():
     # Block-FP8 experts keep their own loader.
     moe.experts.requantize_block_fp8 = lambda: None
     assert load(modules, f"{prefix}.down_proj.weight", t) is None
+
+
+def test_online_nvfp4_selects_weight_format():
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MEGA_MOE_BF16,
+        MEGA_MOE_NVFP4,
+    )
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    mtp = "model.layers.78.mlp"
+    ignore = [
+        f"model.layers.{i}.mlp.experts.0.{p}_proj"
+        for i in (77, 78)
+        for p in ("gate", "up", "down")
+    ]
+    config = _ct_config(ignore)
+    select = deepseek_v2.DeepseekV2MoE._mega_moe_weight_format
+
+    def online(target):
+        args = QuantizationConfigArgs(
+            targets={r"re:.*layers\.78\.mlp\.experts.*": target}
+        )
+        config.online_quantization_config = OnlineQuantizationConfig(args)
+
+    online("nvfp4_per_token")
+    assert select(config, mtp) is MEGA_MOE_NVFP4
+    assert select(config, "model.layers.77.mlp") is MEGA_MOE_BF16
+    online("fp8_per_block")
+    with pytest.raises(NotImplementedError, match="nvfp4_per_token only"):
+        select(config, mtp)
+
+
+def test_finalize_rejects_half_loaded_online_experts():
+    moe = _FakeMoE(True)
+    moe.experts = SimpleNamespace(
+        prefix="model.layers.78.mlp.experts", _pending_online={3: ("w1", None)}
+    )
+    with pytest.raises(RuntimeError, match=r"experts \[3\] got only one"):
+        finalize_mega_moe_weights([moe])
