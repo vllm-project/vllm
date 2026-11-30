@@ -97,6 +97,7 @@ class BeamDecoderLayer(nn.Module):
             quant_config,
             prefix=f"{prefix}.self_attn",
             reduce_results=not fuse_attention_reduce,
+            lora_enabled=vllm_config.lora_config is not None,
         )
 
         if config.mlp_layer_types[self.layer_id] == "dense":
@@ -356,14 +357,6 @@ class BeamForCausalLM(
     }
     fall_back_to_pt_during_load = False
 
-    def process_weights_after_loading(self) -> None:
-        # The low-latency GEMM reads `qkv_gate_proj.weight` directly, which
-        # skips the LoRA wrapper installed after loading.
-        if self.lora_config is None:
-            for module in self.model.modules():
-                if isinstance(module, BeamAttention):
-                    module.warmup_projection()
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -383,7 +376,6 @@ class BeamForCausalLM(
             )
         self.config = config
         self.quant_config = quant_config
-        self.lora_config = vllm_config.lora_config
 
         self.model = BeamModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")

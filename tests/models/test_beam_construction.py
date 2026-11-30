@@ -16,9 +16,13 @@ import torch
 from torch import nn
 
 from vllm import LLM, SamplingParams
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    UnquantizedLinearMethod,
+)
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.models.beam import model as beam
 from vllm.models.beam.nvidia import attention as nvidia_attention
-from vllm.models.beam.nvidia import model as nvidia_beam
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.beam import BeamConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
@@ -158,7 +162,6 @@ def test_dense_only_pipeline_stage_initializes(monkeypatch):
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=BeamConfig()),
         quant_config=None,
-        lora_config=None,
         parallel_config=SimpleNamespace(
             enable_eplb=False, use_sequence_parallel_moe=False
         ),
@@ -173,25 +176,46 @@ def test_dense_only_pipeline_stage_initializes(monkeypatch):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("lora_config", [None, object()])
-def test_low_latency_projection_is_not_warmed_up_with_lora(monkeypatch, lora_config):
+@pytest.mark.parametrize(
+    "lora_enabled,wrapped,expect_low_latency",
+    [
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+    ],
+)
+def test_low_latency_projection_is_not_warmed_up_with_lora(
+    monkeypatch, lora_enabled, wrapped, expect_low_latency
+):
     """The low-latency `qkv_gate_proj` GEMM reads the base weight directly, so
-    it is only warmed up (and enabled) without LoRA."""
+    `BeamAttention.process_weights_after_loading` only enables and warms it up
+    when LoRA is disabled and the projection is not wrapped."""
     warmed_up = []
-    BeamAttention = nvidia_attention.BeamAttention
+    monkeypatch.setattr(nvidia_attention, "use_low_latency_gemm", lambda w: True)
     monkeypatch.setattr(
-        BeamAttention, "warmup_projection", lambda self: warmed_up.append(self)
+        nvidia_attention, "warmup_packed_projection", lambda w: warmed_up.append(w)
     )
-    layer = BeamAttention.__new__(BeamAttention)
+
+    layer = nvidia_attention.BeamAttention.__new__(nvidia_attention.BeamAttention)
     nn.Module.__init__(layer)
-    model = nvidia_beam.BeamForCausalLM.__new__(nvidia_beam.BeamForCausalLM)
-    nn.Module.__init__(model)
-    model.model = nn.ModuleList([layer])
-    model.lora_config = lora_config
+    layer.merged_qkv_gate = True
+    layer.lora_enabled = lora_enabled
+    layer.low_latency_projection = False
 
-    model.process_weights_after_loading()
+    if wrapped:
+        # Simulate a LoRA-wrapped layer during reload (no `.weight` attribute).
+        layer.qkv_gate_proj = nn.Identity()
+    else:
+        proj = MergedColumnParallelLinear.__new__(MergedColumnParallelLinear)
+        nn.Module.__init__(proj)
+        proj.quant_method = UnquantizedLinearMethod()
+        proj.weight = nn.Parameter(torch.empty(4, 4))
+        layer.qkv_gate_proj = proj
 
-    assert warmed_up == ([] if lora_config is not None else [layer])
+    finalize_model_weights(nn.ModuleList([layer]))
+
+    assert layer.low_latency_projection is expect_low_latency
+    assert len(warmed_up) == (1 if expect_low_latency else 0)
 
 
 class _AddOneLayer(nn.Module):
