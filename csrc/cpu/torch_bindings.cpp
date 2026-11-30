@@ -936,7 +936,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor initial_state, bool output_final_state, Tensor cu_seqlens, bool "
       "head_first, "
       "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float "
-      "eps=1e-5, Tensor? checkpoint_offsets=None, Tensor? checkpoint_slots=None) "
+      "eps=1e-5, Tensor? checkpoint_offsets=None, Tensor? "
+      "checkpoint_slots=None) "
       "-> (Tensor, Tensor)");
   ops.impl("chunk_gated_delta_rule_cpu", torch::kCPU,
            &chunk_gated_delta_rule_cpu);

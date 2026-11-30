@@ -2246,8 +2246,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_intra(
       q.stride(2),                                                        \
       k.stride(1),                                                        \
       k.stride(2),                                                        \
-      initial_state.stride(0),                                               \
-      checkpoint_offsets, checkpoint_slots);
+      initial_state.stride(0),                                            \
+      checkpoint_offsets,                                                 \
+      checkpoint_slots);
 
 template <typename state_t, int CHUNK_SIZE>
 std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_inter(
@@ -2389,7 +2390,9 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
                        initial_state,
                        output_final_state,
                        cu_seqlens,
-                       initial_state_indices, &checkpoint_offsets, &checkpoint_slots](auto state_tag) {
+                       initial_state_indices,
+                       &checkpoint_offsets,
+                       &checkpoint_slots](auto state_tag) {
     using state_t = decltype(state_tag);
     return chunk_gated_delta_rule_fwd_inter<state_t, CHUNK_SIZE>(
         local_query,
