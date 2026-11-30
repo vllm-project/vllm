@@ -25,7 +25,9 @@
 //! - `minProperties` and `maxProperties` are not enforced.
 //! - `allOf` with more than one schema accepts any value.
 
-use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{Map, Value, json};
 use xgrammar_structural_tag::format::{EndBoundary, Format, JsonSchemaFormat, TokenFormat};
 
 pub use crate::schema::JsonType;
@@ -33,6 +35,10 @@ use crate::schema::{self, OptionSource, SchemaOption, SchemaRoot};
 
 /// The schema accepting any value.
 static ANY_SCHEMA: Value = Value::Bool(true);
+
+/// The definition under which an embedded schema carries the whole parameters
+/// schema, see [`ArgumentContext::json`].
+const PARAMETERS_DEFINITION: &str = "__parameters";
 
 /// How one protocol renders the parameters of a call.
 pub trait ArgumentSyntax {
@@ -156,13 +162,94 @@ pub struct ArgumentOptions {
 struct ArgumentContext<'a> {
     options: &'a ArgumentOptions,
     root: SchemaRoot<'a>,
+    /// The parameters schema as a definition of embedded regions, when it has
+    /// references into its property tree or to itself.
+    embedded_parameters: Option<EmbeddedParameters>,
+}
+
+/// The parameters schema as a definition of embedded regions.
+struct EmbeddedParameters {
+    /// The parameters schema with its JSON-pointer `$ref`s rebased under
+    /// [`PARAMETERS_DEFINITION`].
+    schema: Value,
+    /// The JSON-pointer `$ref`s in each root definition, keyed by the
+    /// definition's pointer (`#/$defs/NAME`), before rebasing.
+    definition_refs: HashMap<String, Vec<String>>,
+}
+
+impl EmbeddedParameters {
+    /// `None` when every JSON-pointer `$ref` of `schema` points into the root
+    /// `$defs` or `definitions`, which embedded regions keep anyway, or when a
+    /// subschema is its own resource (`$id`): its pointers resolve against it,
+    /// which relocation cannot preserve once option expansion unwraps it.
+    fn new(schema: &Value) -> Option<Self> {
+        let mut schema = schema.clone();
+        if has_nested_resource(&mut schema) || !leaves_definitions(&mut schema) {
+            return None;
+        }
+        let mut definition_refs = HashMap::new();
+        for key in ["$defs", "definitions"] {
+            let Some(definitions) = schema.get_mut(key).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for (name, definition) in definitions {
+                let pointer = format!("#/{key}/{}", name.replace('~', "~0").replace('/', "~1"));
+                definition_refs.insert(pointer, pointer_refs(definition));
+            }
+        }
+        for_each_ref(&mut schema, &mut rebase);
+        Some(Self {
+            schema,
+            definition_refs,
+        })
+    }
+
+    /// Whether `region` needs the whole parameters schema to resolve its
+    /// references once embedded on its own: a pointer reachable from it,
+    /// directly or through the root definitions it uses, leaves them. A
+    /// pointer into part of a definition counts as using all of it.
+    fn needed_by(&self, region: &mut Value) -> bool {
+        let mut pending = pointer_refs(region);
+        let mut used = HashSet::new();
+        while let Some(reference) = pending.pop() {
+            let Some(definition) = definition_of(&reference) else {
+                return true;
+            };
+            if used.insert(definition.to_string())
+                && let Some(refs) = self.definition_refs.get(definition)
+            {
+                pending.extend(refs.iter().cloned());
+            }
+        }
+        false
+    }
 }
 
 impl ArgumentContext<'_> {
-    /// A JSON value under `schema`, which keeps the root's definitions so its
-    /// local `$ref`s still resolve.
+    /// A JSON value under `schema`, a region of the parameters schema, with
+    /// its local `$ref`s kept resolvable once embedded on its own.
+    ///
+    /// The region keeps the root's definitions. When its references reach
+    /// into the parameters' property tree (`#/properties/...`) or to the
+    /// parameters themselves (`#`), the region instead carries the whole
+    /// parameters schema as a definition, and its JSON-pointer references are
+    /// rebased onto it.
     fn json(&self, mut schema: Value) -> Format {
-        if let (Some(schema), Some(root)) = (schema.as_object_mut(), self.root.schema().as_object())
+        let embedded = self
+            .embedded_parameters
+            .as_ref()
+            .filter(|parameters| parameters.needed_by(&mut schema));
+        if let Some(parameters) = embedded {
+            for_each_ref(&mut schema, &mut rebase);
+            if let Some(schema) = schema.as_object_mut() {
+                let definitions = schema.entry("$defs").or_insert_with(|| json!({}));
+                if let Some(definitions) = definitions.as_object_mut() {
+                    definitions
+                        .insert(PARAMETERS_DEFINITION.to_string(), parameters.schema.clone());
+                }
+            }
+        } else if let (Some(schema), Some(root)) =
+            (schema.as_object_mut(), self.root.schema().as_object())
         {
             for key in ["$defs", "definitions"] {
                 if let Some(definitions) = root.get(key) {
@@ -228,6 +315,7 @@ pub fn parameters(
     let cx = ArgumentContext {
         options,
         root: SchemaRoot::new(schema),
+        embedded_parameters: EmbeddedParameters::new(schema),
     };
     let parameter =
         |key: ParameterKey<'_>, schema: &Value| syntax.parameter(key, &cx.value_options(schema));
@@ -273,6 +361,88 @@ pub fn parameters(
             declared: vec![],
             additional: parameter(ParameterKey::Free, &ANY_SCHEMA),
         },
+    }
+}
+
+/// Whether `reference` is a JSON pointer (`#` or `#/...`) rather than an
+/// anchor (`#name`) or an external reference.
+fn is_pointer(reference: &str) -> bool {
+    reference == "#" || reference.starts_with("#/")
+}
+
+/// The root definition `reference` points into (`#/$defs/NAME`), or `None`
+/// when it points elsewhere.
+fn definition_of(reference: &str) -> Option<&str> {
+    ["#/$defs/", "#/definitions/"].into_iter().find_map(|prefix| {
+        let name = reference.strip_prefix(prefix)?;
+        Some(&reference[..prefix.len() + name.find('/').unwrap_or(name.len())])
+    })
+}
+
+/// The JSON-pointer `$ref`s in `schema`.
+fn pointer_refs(schema: &mut Value) -> Vec<String> {
+    let mut refs = Vec::new();
+    for_each_ref(schema, &mut |reference| {
+        if is_pointer(reference) {
+            refs.push(reference.clone());
+        }
+    });
+    refs
+}
+
+/// Whether a JSON-pointer `$ref` in `schema` points outside the root `$defs`
+/// and `definitions`.
+fn leaves_definitions(schema: &mut Value) -> bool {
+    pointer_refs(schema).iter().any(|reference| definition_of(reference).is_none())
+}
+
+/// Whether a subschema below the root of `schema` declares its own resource
+/// (`$id`).
+fn has_nested_resource(schema: &mut Value) -> bool {
+    let mut resources = 0;
+    for_each_schema(schema, &mut |schema| {
+        resources += usize::from(schema.contains_key("$id"));
+    });
+    resources > usize::from(schema.get("$id").is_some())
+}
+
+/// Rebase `reference` under [`PARAMETERS_DEFINITION`] if it is a JSON pointer.
+fn rebase(reference: &mut String) {
+    if is_pointer(reference) {
+        reference.replace_range(..1, &format!("#/$defs/{PARAMETERS_DEFINITION}"));
+    }
+}
+
+/// Call `f` on every schema `$ref` in `schema`.
+fn for_each_ref(schema: &mut Value, f: &mut impl FnMut(&mut String)) {
+    for_each_schema(schema, &mut |schema| {
+        if let Some(Value::String(reference)) = schema.get_mut("$ref") {
+            f(reference);
+        }
+    });
+}
+
+/// Call `f` on `schema` and every subschema in it, skipping instance data
+/// (`const`, `enum`, `default`, `examples`) and the keys of subschema maps.
+/// One mutable walk serves both rebasing and the checks that decide on it.
+fn for_each_schema(schema: &mut Value, f: &mut impl FnMut(&mut Map<String, Value>)) {
+    match schema {
+        Value::Array(schemas) => schemas.iter_mut().for_each(|schema| for_each_schema(schema, f)),
+        Value::Object(schema) => {
+            f(schema);
+            for (keyword, value) in schema.iter_mut() {
+                match (keyword.as_str(), value) {
+                    ("const" | "enum" | "default" | "examples", _) => {}
+                    (
+                        "properties" | "patternProperties" | "$defs" | "definitions"
+                        | "dependentSchemas",
+                        Value::Object(schemas),
+                    ) => schemas.values_mut().for_each(|schema| for_each_schema(schema, f)),
+                    (_, value) => for_each_schema(value, f),
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -547,6 +717,129 @@ mod tests {
             serialized["elements"][0]["content"]["json_schema"]["$defs"],
             schema["$defs"]
         );
+    }
+
+    #[test]
+    fn references_into_the_property_tree_resolve_in_embedded_schemas() {
+        // zod-to-json-schema's default `$refStrategy: "root"` points repeated
+        // subschemas into the property tree, next to root definitions and
+        // anchors.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "$anchor": "limit", "type": "integer" },
+                        "same": { "$ref": "#/properties/config/properties/limit" },
+                        "tag": { "$ref": "#/$defs/tag" },
+                        "alias": { "$ref": "#limit" },
+                        "root": { "$ref": "#" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "required": ["config"],
+            "$defs": { "tag": { "type": "string" } }
+        });
+        let config = embedded_schema(&schema);
+        let resolve = |config: &Value, property: &str| {
+            let reference = config["properties"][property]["$ref"].as_str().unwrap();
+            config.pointer(reference.strip_prefix('#').unwrap()).cloned()
+        };
+        let limit = json!({ "$anchor": "limit", "type": "integer" });
+
+        assert_eq!(resolve(&config, "same"), Some(limit.clone()));
+        assert_eq!(resolve(&config, "tag"), Some(json!({ "type": "string" })));
+        // Anchors are kept as written.
+        assert_eq!(config["properties"]["alias"], json!({ "$ref": "#limit" }));
+        // `#` is the parameters schema, whose own references resolve too.
+        let root = resolve(&config, "root").unwrap();
+        let reference =
+            root["properties"]["config"]["properties"]["same"]["$ref"].as_str().unwrap();
+        assert_eq!(config.pointer(&reference[1..]), Some(&limit));
+    }
+
+    #[test]
+    fn resource_keywords_outside_schemas_keep_rebasing() {
+        // A property named `$id` and an `$id` in instance data declare no
+        // resource.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer" },
+                        "same": { "$ref": "#/properties/config/properties/limit" }
+                    }
+                },
+                "$id": { "type": "string" }
+            },
+            "required": ["config"],
+            "examples": [{ "$id": "1" }]
+        });
+        let config = embedded_schema(&schema);
+        assert_eq!(
+            config["properties"]["same"],
+            json!({ "$ref": "#/$defs/__parameters/properties/config/properties/limit" })
+        );
+    }
+
+    #[test]
+    fn nested_resources_keep_their_references() {
+        // Pointers inside a parameter with its own `$id` resolve against it,
+        // even where option expansion unwraps the `allOf` below the `$id`.
+        let object = json!({
+            "type": "object",
+            "properties": {
+                "v": { "type": "integer" },
+                "child": { "$ref": "#" }
+            }
+        });
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "config": { "$id": "https://example.com/config", "allOf": [object] },
+                "alias": { "$ref": "#/properties/config" }
+            },
+            "required": ["config"]
+        });
+        assert_eq!(embedded_schema(&schema), object);
+    }
+
+    #[test]
+    fn regions_within_the_root_definitions_keep_only_them() {
+        // The property-tree references resolve before embedding or sit in a
+        // definition `items` does not use, so it needs only the root
+        // definitions.
+        let schema = json!({
+            "$defs": {
+                "item": { "type": "string" },
+                "unused": { "$ref": "#/properties/items" }
+            },
+            "type": "object",
+            "properties": {
+                "items": { "type": "array", "items": { "$ref": "#/$defs/item" } },
+                "alias": { "$ref": "#/properties/items" }
+            },
+            "required": ["items"]
+        });
+        let items = embedded_schema(&schema);
+        assert_eq!(items["$defs"], schema["$defs"]);
+        assert_eq!(items["items"], json!({ "$ref": "#/$defs/item" }));
+    }
+
+    /// The embedded JSON schema of the first parameter of `schema`, which must
+    /// be required.
+    fn embedded_schema(schema: &Value) -> Value {
+        let arguments = arguments(schema, &Typed, &ArgumentOptions::default());
+        let serialized = serde_json::to_value(&arguments).unwrap();
+        let first = match serialized["type"].as_str() {
+            Some("sequence") => &serialized["elements"][0],
+            _ => &serialized,
+        };
+        first["content"]["json_schema"].clone()
     }
 
     #[test]
