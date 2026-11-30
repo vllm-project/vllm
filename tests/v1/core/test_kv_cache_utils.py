@@ -114,6 +114,7 @@ def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
         model_config=SimpleNamespace(max_model_len=10 * block_size),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         max_in_flight_tokens=10 * block_size,
+        num_lookahead_tokens=0,
     )
     attn_spec = AttentionSpec(
         block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
