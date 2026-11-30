@@ -12,10 +12,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
-from vllm.model_executor.layers.mamba.abstract import (
-    MambaBase,
-    get_mamba_prefill_checkpoint_alignment,
-)
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
 )
@@ -197,13 +194,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             num_spec=self.num_spec_tokens,
         )
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        return 1 if self.cache_config.enable_prefix_caching else None
-
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
-        if self.get_prefill_checkpoint_alignment() is None:
-            return None
-        return get_mamba_prefill_checkpoint_alignment(vllm_config)
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return 1
 
     def _short_conv_dilated_dispatch(
         self,

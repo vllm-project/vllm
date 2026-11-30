@@ -37,6 +37,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.abstract import (
+    get_kv_cache_checkpoint_alignment,
     get_mamba_prefill_checkpoint_alignment,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -138,7 +139,7 @@ if GDN_AITER_FUSED_DECODE_AVAILABLE:
 
 logger = init_logger(__name__)
 
-MAX_FUSED_GDN_MTP_TOKENS = 9  # kMaxMtpTokens in fused_gdn_decode_kernel.cu
+MAX_FUSED_GDN_MTP_TOKENS = 16  # kMaxMtpTokens in csrc/gdn/fused_gdn_decode.h
 # Below this conservative threshold, overlap in_proj_ba with in_proj_qkvz on the aux
 # stream. On GB300, across Qwen3.5/3.8 shapes, quant formats and TP 1-8, the first
 # regression was at 272 tokens (27B BF16 TP8).
@@ -1009,18 +1010,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         return None
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
+    def get_cache_checkpoint_alignment(self) -> int | None:
         return self._checkpoint_alignment
-
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
-        if self._checkpoint_alignment is None:
-            return None
-        return get_mamba_prefill_checkpoint_alignment(vllm_config)
 
     @functools.cached_property
     def _exports_checkpoints(self) -> bool:
         # Check support after every Mamba layer has registered its backend.
-        return self.get_kv_cache_checkpoint_alignment(self.vllm_config) is not None
+        return get_mamba_prefill_checkpoint_alignment(self.vllm_config) is not None
 
     @functools.cached_property
     def _checkpoint_buffer_spec(self) -> tuple[tuple[int, ...], torch.dtype]:
@@ -1036,7 +1032,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.get_state_dtype()[1],
             )
         # Each exported state requires at least one aligned stride of inputs.
-        alignment = self.get_kv_cache_checkpoint_alignment(self.vllm_config)
+        alignment = get_kv_cache_checkpoint_alignment(self.vllm_config)
         assert alignment is not None
         return (
             (cdiv(self._max_num_batched_tokens, alignment), *state_shape),
