@@ -254,8 +254,9 @@ Invariants enforced when pairing:
 * every worker advertises the layers of every stage of its engine
   (`pipeline_stage_layers`). The first handshake fails unless both engines
   hold the same layers, each on one stage, so no layer keeps stale KV;
-* regions pair only through the local layers the remote stage holds, which
-  must match the layers in its regions;
+* each worker checks at registration that its regions hold exactly the layers
+  of its stage, so regions pair only through the local layers the remote stage
+  holds;
 * a remote that does not advertise its layers fails the handshake
   instead of falling back to pairing by index;
 * a layer must span the same number of regions on both sides;

@@ -2056,6 +2056,12 @@ class NixlBaseConnectorWorker:
             self.region_num_blocks = [self.num_blocks] * self.num_regions
 
         self._set_region_layers(region_layers)
+        # Peers pair by the advertised stage layers, so the regions must hold
+        # exactly the layers of one stage.
+        if set(self._regions_by_layer) not in map(set, self._pipeline_stage_layers):
+            raise RuntimeError(
+                "This worker's KV layers are not one pipeline stage of its engine."
+            )
         self._packed_member_layouts = packed_member_layouts
 
         # Total local FA descriptors (boundary between FA and mamba descs).
@@ -2881,18 +2887,6 @@ class NixlBaseConnectorWorker:
             raise RuntimeError(
                 f"Engine {engine_id} advertised {len(remote_stages)} pipeline "
                 f"stages, expected {pp_size}."
-            )
-        advertised = {
-            name for members in nixl_agent_meta.region_members for name in members
-        }
-        if advertised != set(remote_stages[pp_rank]):
-            raise RuntimeError(
-                f"The KV regions of PP stage {pp_rank} of engine {engine_id} do "
-                "not hold the layers it advertises for that stage."
-            )
-        if set(self._regions_by_layer) not in map(set, self._pipeline_stage_layers):
-            raise RuntimeError(
-                "This worker's KV layers are not one pipeline stage of its engine."
             )
         try:
             remote_rank = pair_pipeline_stages(
