@@ -55,6 +55,7 @@ from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
+from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
     copy_rows,
@@ -74,63 +75,38 @@ def _compute_eplb_load_stats(
 
 
 def _rank_load_imbalance(
-    mapping: torch.Tensor, logical_loads: torch.Tensor, ep_size: int
+    logical_loads: torch.Tensor,
+    physical_to_logical_map: torch.Tensor,
+    ep_size: int,
 ) -> float:
-    """Max / mean of the per-rank load under a physical-to-logical mapping.
+    """Per-layer rank load imbalance of a placement: the sum over layers of the
+    busiest rank's load divided by the sum over layers of the mean rank load.
 
-    `logical_loads` is the load window summed per logical expert
-    (`[num_layers, num_logical_experts]`), and `mapping` is
-    `[num_layers, num_physical_experts]`. A logical expert's load is split
-    evenly over its replicas, and the per-rank loads are summed over layers.
+    Each MoE layer waits for its busiest rank, so the sum of per-layer maxima
+    tracks MoE time. Summing the load over layers before taking the max would
+    let hot spots on different ranks in different layers cancel out.
+
+    Args:
+        logical_loads: Load per logical expert, [num_layers, num_logical].
+        physical_to_logical_map: [num_layers, num_physical], all entries valid.
+        ep_size: Number of EP ranks; the physical slots split evenly over them.
+
     """
-    mapping = mapping.to(device=logical_loads.device, dtype=torch.long)
-    replica_counts = torch.zeros_like(logical_loads)
+    loads = logical_loads.float()
+    mapping = physical_to_logical_map.to(device=loads.device, dtype=torch.long)
+    replica_counts = torch.zeros_like(loads)
     replica_counts.scatter_add_(
-        dim=1,
-        index=mapping,
-        src=torch.ones_like(mapping, dtype=logical_loads.dtype),
+        dim=1, index=mapping, src=torch.ones_like(mapping, dtype=loads.dtype)
     )
     loads_per_replica = torch.gather(
-        logical_loads / replica_counts.clamp_min(1),
-        dim=1,
-        index=mapping,
+        loads / replica_counts.clamp_min(1), dim=1, index=mapping
     )
-    loads_per_rank = loads_per_replica.reshape(logical_loads.shape[0], ep_size, -1).sum(
-        dim=(0, 2)
-    )
-    mean_load = loads_per_rank.mean()
+    loads_per_rank = loads_per_replica.reshape(loads.shape[0], ep_size, -1).sum(-1)
+    mean_load = loads_per_rank.mean(dim=1).sum()
     if mean_load == 0:
         return 1.0
-    return (loads_per_rank.max() / mean_load).item()
 
-
-def _should_skip_rearrange(
-    old_physical_to_logical_map: torch.Tensor,
-    new_physical_to_logical_map: torch.Tensor,
-    logical_loads: torch.Tensor,
-    ep_size: int,
-    min_rearrange_gain: float,
-) -> tuple[bool, float, float]:
-    """Decide whether a proposed placement is worth applying.
-
-    Returns `(skip, current_imbalance, proposed_imbalance)`. The rearrangement
-    is skipped when it lowers the rank load imbalance by less than
-    `min_rearrange_gain` (a fraction). `min_rearrange_gain <= 0` never skips.
-    """
-    current_imbalance = _rank_load_imbalance(
-        old_physical_to_logical_map, logical_loads, ep_size
-    )
-    proposed_imbalance = _rank_load_imbalance(
-        new_physical_to_logical_map, logical_loads, ep_size
-    )
-    if min_rearrange_gain <= 0:
-        return False, current_imbalance, proposed_imbalance
-    relative_improvement = (current_imbalance - proposed_imbalance) / current_imbalance
-    return (
-        relative_improvement < min_rearrange_gain,
-        current_imbalance,
-        proposed_imbalance,
-    )
+    return (loads_per_rank.max(dim=1).values.sum() / mean_load).item()
 
 
 @dataclass(slots=True)
@@ -391,6 +367,7 @@ class EplbState:
         """
         Selected EPLB algorithm
         """
+        self.policy_process: EplbPolicyProcess | None = None
         self.expert_load_window_step: int = 0
         """
         Current step in the sliding window.
@@ -501,8 +478,8 @@ class EplbState:
     def create_policy(self) -> AbstractEplbPolicy:
         """Create the policy shared by every model in this EPLB state.
 
-        `rebalance_experts` runs on the background worker thread for asynchronous
-        planning and on the main thread for synchronous planning and profiling.
+        Async planning runs a serialized copy in a persistent CPU subprocess.
+        Synchronous planning and profiling use this instance on the main thread.
         """
         policy = self.parallel_config.eplb_config.policy
         return EPLB_POLICIES["default" if policy is None else policy]()
@@ -1120,15 +1097,16 @@ class EplbState:
                     and rank_mapping is None
                     and bool((old_physical_to_logical_map >= 0).all())
                 ):
-                    skip_rearrange, current_imbalance, proposed_imbalance = (
-                        _should_skip_rearrange(
-                            old_physical_to_logical_map,
-                            new_physical_to_logical_map,
-                            load_window_cpu.float(),
-                            ep_group.size(),
-                            min_rearrange_gain,
-                        )
+                    current_imbalance = _rank_load_imbalance(
+                        load_window_cpu, old_physical_to_logical_map, ep_group.size()
                     )
+                    proposed_imbalance = _rank_load_imbalance(
+                        load_window_cpu, new_physical_to_logical_map, ep_group.size()
+                    )
+                    relative_improvement = (
+                        current_imbalance - proposed_imbalance
+                    ) / current_imbalance
+                    skip_rearrange = relative_improvement < min_rearrange_gain
                     if skip_rearrange and is_main_rank:
                         logger.info(
                             "[EPLB] Skip rearrange: imbalance %.4f -> "
@@ -1199,20 +1177,26 @@ class EplbState:
                 is_profile=is_profile,
             )
 
-    def stop_async_loop(self) -> None:
-        """Drain and stop the worker before releasing its resources."""
-        if self.async_worker is None:
-            return
-        self.drain_async()
+    def stop_async_loop(self, timeout: float = 5) -> None:
+        """Cancel and stop the async worker before releasing model resources."""
+        worker = self.async_worker
         self.async_worker_stop.set()
-        self.rearrange_event.record()
-        self.async_worker.join(timeout=5)
-        if self.async_worker.is_alive():
-            logger.warning(
-                "Async EPLB worker did not stop within 5 seconds; "
-                "continuing shutdown while the worker is still running."
-            )
-        self.async_worker = None
+        if self.policy_process is not None:
+            self.policy_process.close()
+        if worker is not None:
+            worker.join(timeout=timeout)
+            if worker.is_alive():
+                logger.warning(
+                    "Async EPLB worker did not stop within %s seconds; "
+                    "continuing shutdown while the worker is still running.",
+                    timeout,
+                )
+            else:
+                for ms in self.model_states.values():
+                    ms.rebalanced = False
+                    ms.pending_result = None
+            self.async_worker = None
+        self.policy_process = None
 
     def drain_async(self) -> None:
         """Drain in-flight async EPLB by consuming all remaining layer results.
