@@ -963,13 +963,13 @@ def _executor_calls(core: EngineCoreProc) -> list[str]:
 
 
 def _idle_snapshot_engine_core_proc() -> EngineCoreProc:
-    core = _pausable_engine_core_proc()
+    core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
     core.vllm_config.model_config.enable_sleep_mode = True
     core.model_executor.is_sleeping = False
     core.model_executor.collective_rpc.return_value = [False]
-    core.scheduler.pause_state = PauseState.PAUSED_NEW
-    core.scheduler.get_kv_connector.return_value = None
+    scheduler.pause_state = PauseState.PAUSED_NEW
+    scheduler.get_kv_connector.return_value = None
     return core
 
 
@@ -1014,8 +1014,8 @@ def test_release_kv_cache_memory_rejects_prepared_snapshot_resources():
 
 
 def test_inference_readiness_requires_completed_weights_and_unpaused_engine():
-    core = _pausable_engine_core_proc()
-    core.scheduler.pause_state = PauseState.UNPAUSED
+    core, scheduler = _pausable_engine_core_proc()
+    scheduler.pause_state = PauseState.UNPAUSED
     core.model_executor.is_sleeping = False
     core.model_executor.collective_rpc.return_value = [False]
     assert core.is_inference_ready()
@@ -1023,7 +1023,7 @@ def test_inference_readiness_requires_completed_weights_and_unpaused_engine():
     core.model_executor.collective_rpc.return_value = [True]
     assert not core.is_inference_ready()
 
-    core.scheduler.pause_state = PauseState.PAUSED_ALL
+    scheduler.pause_state = PauseState.PAUSED_ALL
     core.model_executor.collective_rpc.return_value = [False]
     assert not core.is_inference_ready()
 
