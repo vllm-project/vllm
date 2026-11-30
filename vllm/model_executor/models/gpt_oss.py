@@ -507,7 +507,8 @@ class GptOssModel(nn.Module, EagleModelMixin):
             self.norm = PPMissingLayer()
         # its loader skips the 128 -> 64 scale-grid refinement of FP8 blocks
         if any(
-            getattr(m, "quantizes_on_load", False)
+            isinstance(m, GptOssRoutedExperts)
+            and getattr(m, "quantizes_on_load", False)
             and getattr(m.quant_method, "block_quant", False)
             for m in self.modules()
         ):
