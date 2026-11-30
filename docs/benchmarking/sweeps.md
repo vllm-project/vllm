@@ -98,6 +98,9 @@ marked by `.failure.json` are retried even if an older result file exists;
 successful retries clear that marker. Partial summaries do not prevent retries.
 
 Both options are also supported by `vllm bench sweep serve_workload`.
+In either sweep mode, an unrecovered built-in reset failure stops measurements
+on the current server. With `--continue-on-error`, the sweep then starts the next
+server configuration; without it, the error stops the sweep.
 
 When a sweep stops its server, it terminates workers in the same process group,
 even if the server process has already exited, and waits for the server process
@@ -113,6 +116,8 @@ cleanup scope.
     The sweep adds `--enable-cache-reset` to `vllm` server commands without enabling developer mode.
     When `vllm bench serve` targets the server started by the sweep, cache resets use its explicit
     `Authorization` header if provided. Otherwise, cache resets use `OPENAI_API_KEY` when set.
+    The selected credential takes precedence over matching `.netrc` credentials
+    for Python cache-reset requests.
     At the same scheme and port, `localhost` is recognized as an alias for
     `127.0.0.1` or `::1`. Credentials from other benchmark hosts are not forwarded.
     This also applies when `VLLM_USE_RUST_BENCH=1` delegates the benchmark to Rust.

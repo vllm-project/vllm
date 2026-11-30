@@ -63,7 +63,7 @@ async def test_no_api_token(server: RemoteOpenAIServer):
     indirect=["server"],
 )
 def test_cache_reset_without_developer_mode(
-    server: RemoteOpenAIServer, enabled, monkeypatch
+    server: RemoteOpenAIServer, enabled, monkeypatch, tmp_path
 ):
     headers = {"Authorization": "Bearer test"}
     if not enabled:
@@ -101,6 +101,13 @@ def test_cache_reset_without_developer_mode(
     # A Rust-delegated command may contain options absent from the Python CLI.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("VLLM_USE_RUST_BENCH", "1")
+    netrc = tmp_path / "netrc"
+    netrc.write_text(
+        "machine 127.0.0.1 login netrc password wrong\n"
+        "machine localhost login netrc password wrong\n"
+    )
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))
     responses = []
 
     def record_reset(response, **kwargs):
@@ -124,7 +131,11 @@ def test_cache_reset_without_developer_mode(
         )
         for base_url in (server.url_root, f"http://localhost:{server.port}"):
             assert (
-                requests.get(base_url + "/v1/models", headers=headers).status_code
+                requests.get(
+                    base_url + "/v1/models",
+                    headers=headers,
+                    auth=lambda request: request,
+                ).status_code
                 == 200
             )
             sweep_server.after_bench(

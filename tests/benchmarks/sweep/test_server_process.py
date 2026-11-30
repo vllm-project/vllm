@@ -8,18 +8,198 @@ import signal
 import socket
 import sys
 
+import pybase64 as base64
 import pytest
+import requests
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
 from vllm.benchmarks.sweep.serve import _comb_needs_server, run_comb
+from vllm.benchmarks.sweep.serve_workload import explore_combs_workloads
 from vllm.benchmarks.sweep.server import ServerProcess
+from vllm.utils.network_utils import get_open_ports_list
 
 pytestmark = [
     pytest.mark.skip_global_cleanup,
     pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX process groups"),
 ]
+
+
+@pytest.mark.parametrize("use_session", [False, True])
+@pytest.mark.parametrize("credential", ["explicit", "environment", "none"])
+def test_reset_authorization_overrides_netrc(
+    tmp_path, monkeypatch, use_session, credential
+):
+    """Selected reset credentials outrank netrc and an injected session's auth."""
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine 127.0.0.1 login netrc password secret\n")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    if credential != "none":
+        monkeypatch.setenv("OPENAI_API_KEY", "environment-key")
+    if credential == "none":
+        user = "session" if use_session else "netrc"
+        expected = "Basic " + base64.b64encode(f"{user}:secret".encode()).decode()
+    else:
+        expected = "Bearer " + (
+            "explicit-key" if credential == "explicit" else "environment-key"
+        )
+    calls = []
+
+    async def reset(request):
+        calls.append((request.path, request.headers.getall("Authorization", [])))
+        if request.headers.getall("Authorization", []) != [expected]:
+            return web.Response(status=401)
+        return web.json_response({"success": True})
+
+    async def run(session):
+        app = web.Application()
+        for endpoint in ServerProcess.VLLM_RESET_CACHE_ENDPOINTS:
+            app.router.add_post(endpoint, reset)
+        async with TestServer(app) as target:
+            server = ServerProcess(
+                ["vllm", "--port", str(target.port)],
+                [],
+                show_stdout=True,
+                session=session,
+            )
+            bench_cmd = (
+                [
+                    "vllm",
+                    "bench",
+                    "serve",
+                    "--port",
+                    str(target.port),
+                    "--header",
+                    "Authorization=Bearer explicit-key",
+                ]
+                if credential == "explicit"
+                else None
+            )
+            await asyncio.to_thread(server.after_bench, bench_cmd)
+
+    with requests.Session() as session:
+        session.auth = ("session", "secret")
+        asyncio.run(run(session if use_session else None))
+        assert session.trust_env is True
+    assert calls == [
+        (path, [expected]) for path in ServerProcess.VLLM_RESET_CACHE_ENDPOINTS
+    ]
+
+
+@pytest.mark.parametrize("continue_on_error", [False, True])
+def test_workload_reset_failure_stops_only_its_server(tmp_path, continue_on_error):
+    """A failed reset stops that listener; continuation launches the next one."""
+    script = tmp_path / "vllm"
+    events = tmp_path / "events.jsonl"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        """
+import argparse
+import json
+import sys
+import socket
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("mode")
+parser.add_argument("--port", type=int)
+parser.add_argument("--events")
+parser.add_argument("--previous-port", type=int)
+parser.add_argument("--reset-result", default="true")
+parser.add_argument("--result-dir")
+parser.add_argument("--result-filename")
+args, _ = parser.parse_known_args()
+if args.mode == "serve":
+    def record(kind):
+        with Path(args.events).open("a") as f:
+            f.write(json.dumps([kind, args.reset_result]) + "\\n")
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+        def do_POST(self):
+            record("inference" if self.path == "/inference" else "reset")
+            body = json.dumps({"success": args.reset_result == "true"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    if args.reset_result == "true":
+        with socket.socket() as previous:
+            assert previous.connect_ex(("127.0.0.1", args.previous_port)) != 0
+    server = HTTPServer(("127.0.0.1", args.port), Handler)
+    record("start")
+    server.serve_forever()
+else:
+    with urllib.request.urlopen(urllib.request.Request(
+        f"http://127.0.0.1:{args.port}/inference", method="POST"
+    )) as response:
+        assert response.status == 200
+    result = {"completed": 1, "request_throughput": 1, "mean_e2el_ms": 1000}
+    (Path(args.result_dir) / args.result_filename).write_text(json.dumps(result))
+"""
+    )
+    script.chmod(0o755)
+    ports = get_open_ports_list(2)
+    kwargs = dict(
+        serve_cmd=[
+            str(script),
+            "serve",
+            "--events",
+            str(events),
+            "--previous-port",
+            str(ports[0]),
+        ],
+        bench_cmd=[str(script), "bench", "--num-prompts", "2"],
+        after_bench_cmd=[],
+        show_stdout=True,
+        server_ready_timeout=10,
+        serve_params=ParameterSweep.from_records(
+            [
+                {"_benchmark_name": "bad", "port": ports[0], "reset_result": "false"},
+                {"_benchmark_name": "good", "port": ports[1], "reset_result": "true"},
+            ]
+        ),
+        bench_params=ParameterSweep.from_records([{"port": port} for port in ports]),
+        link_vars=[("port", "port")],
+        workload_var="max_concurrency",
+        workload_iters=2,
+        experiment_dir=tmp_path / "results",
+        num_runs=1,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=continue_on_error,
+    )
+    if continue_on_error:
+        results = explore_combs_workloads(**kwargs)
+        assert len(results) == 2
+        assert set(results["reset_result"]) == {"true"}
+        failure = json.loads(
+            (tmp_path / "results" / "SERVE-bad-failure.json").read_text()
+        )
+        assert failure["error_type"] == "RuntimeError"
+        assert "Prefix cache reset did not succeed" in failure["error"]
+    else:
+        with pytest.raises(RuntimeError, match="Prefix cache reset did not succeed"):
+            explore_combs_workloads(**kwargs)
+    recorded = [json.loads(line) for line in events.read_text().splitlines()]
+    expected_bad = [["start", "false"], ["inference", "false"], ["reset", "false"]]
+    if continue_on_error:
+        expected_bad.append(["reset", "false"])
+    assert [event for event in recorded if event[1] == "false"] == expected_bad
+    assert [event for event in recorded if event[0] == "start"] == [
+        ["start", "false"]
+    ] + ([["start", "true"]] if continue_on_error else [])
+    for port in ports:
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=1)
 
 
 @pytest.mark.parametrize(
