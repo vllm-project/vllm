@@ -774,12 +774,6 @@ def _mqa_profile(rows: int) -> tuple[int, int, int, int, int]:
     return (16, 32, 4, 2, 1) if rows >= 2048 else (16, 32, 2, 2, 2)
 
 
-def _use_prefill_topk(rows: int, columns: int) -> bool:
-    # gfx950's length-aware decode top-k takes at most 384 rows; past that the
-    # decode kernel's radix path loses to the prefill kernel on wide rows.
-    return get_cdna_version() == 4 and rows > 384 and columns >= 12288
-
-
 def _validate_mqa(q: torch.Tensor) -> None:
     if q.ndim != 3 or q.shape[1] <= 0 or q.shape[2] <= 0:
         raise ValueError("QSA query must be [rows, heads, head_dim]")
@@ -1062,7 +1056,9 @@ def qsa_select_paged_tokens(
                 block_topk,
                 columns,
             )
-        elif _use_prefill_topk(blocks.shape[0], columns):
+        # gfx950's length-aware decode top-k takes at most 384 rows; past that the
+        # decode kernel's radix path loses to the prefill kernel on wide rows.
+        elif get_cdna_version() == 4 and blocks.shape[0] > 384 and columns >= 12288:
             ops.top_k_per_row_prefill(
                 logits,
                 torch.zeros_like(visible_blocks),
