@@ -108,13 +108,29 @@ def test_truncate_text_to_tokens_with_siglip_slow_tokenizer():
     text = "The quick brown fox jumps over the lazy dog"
     assert truncate_text_to_tokens(text, tokenizer, max_tokens=3) == "The quick brown"
     assert truncate_text_to_tokens(text, tokenizer, max_tokens=100) == text
+    assert truncate_text_to_tokens(text, tokenizer, max_tokens=0) == ""
+    assert truncate_text_to_tokens("   \t\n  ", tokenizer, max_tokens=1) == "   \t\n  "
 
-    # SentencePiece collapses repeated spaces when decoding, so the cut point
-    # must still keep all 4 tokens rather than slicing mid-word.
-    spaced = "   a    photo    of    a    cat   "
-    truncated = truncate_text_to_tokens(spaced, tokenizer, max_tokens=4)
-    assert truncated == "   a    photo    of"
-    assert len(tokenizer.encode(truncated, add_special_tokens=False)) == 4
+    # Leading/repeated spaces, newlines, case folding, and Unicode/UTF-8
+    # sequences must still align to an exact prefix within the token limit,
+    # even when mid-word prefixes tokenize into more tokens than the full word
+    # (e.g. `"   breakf"` = 2 tokens vs `"   breakfast"` = 1 token).
+    cases = [
+        ("   breakfast today", 1, "   breakfast"),
+        ("Breakfast today", 1, "Breakfast"),
+        ("   breakfast today now", 2, "   breakfast today"),
+        ("\n\n   breakfast   today is great", 1, "\n\n   breakfast"),
+        ("\n\n   breakfast   today is great", 2, "\n\n   breakfast   today"),
+        ("\n\n   breakfast   today is great", 3, "\n\n   breakfast   today is"),
+        ("   a    photo    of    a    cat   ", 4, "   a    photo    of"),
+        ("   日本語テスト", 5, "   日"),
+        ("   😀🎉   breakfast", 5, "   😀"),
+    ]
+    for sample, limit, expected in cases:
+        truncated = truncate_text_to_tokens(sample, tokenizer, max_tokens=limit)
+        assert truncated == expected
+        assert sample.startswith(truncated)
+        assert len(tokenizer.encode(truncated, add_special_tokens=False)) <= limit
 
 
 def test_truncate_text_to_tokens_slow_tokenizer_handles_expanded_decode():
@@ -160,3 +176,82 @@ def test_truncate_text_to_tokens_slow_tokenizer_handles_expanded_decode():
     assert truncated == text[:128]
     assert tokenizer.encode_calls <= 16
     assert truncate_text_to_tokens("ABC", tokenizer, max_tokens=10) == "ABC"
+
+
+def test_truncate_text_to_tokens_slow_tokenizer_non_monotonic_fallback():
+    """When decoded-prefix alignment misses, binary search must still find a
+    valid whole-word cut despite non-monotonic mid-word token spikes and stay
+    O(log N) in `encode` calls on long inputs."""
+
+    class _NonMonotonicSlowTokenizer(PythonBackend):
+        def __init__(self) -> None:
+            self._vocab = {
+                "breakfast": 0,
+                "today": 1,
+                "sub": 2,
+                "x": 3,
+            }
+            self._ids = {v: k for k, v in self._vocab.items()}
+            self.encode_calls = 0
+            super().__init__()
+
+        @property
+        def vocab_size(self) -> int:
+            return len(self._vocab)
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._vocab)
+
+        def _tokenize(self, text: str, **kwargs) -> list[str]:
+            tokens: list[str] = []
+            for word in text.split():
+                if word in ("breakfast", "today"):
+                    tokens.append(word)
+                elif len(word) >= 2 and word.startswith("breakf"):
+                    # Mid-word prefix takes 2 tokens while "breakfast" takes 1.
+                    tokens.extend(["sub", "sub"])
+                else:
+                    tokens.extend(["x"] * len(word))
+            return tokens
+
+        def _convert_token_to_id(self, token: str) -> int:
+            return self._vocab.get(token, 3)
+
+        def _convert_id_to_token(self, index: int) -> str:
+            return self._ids.get(index, "x")
+
+        def convert_tokens_to_string(self, tokens: list[str]) -> str:
+            # Force decoded-prefix alignment to miss so fallback search runs.
+            return "<unaligned>"
+
+        def encode(self, text, *args, **kwargs):
+            self.encode_calls += 1
+            return super().encode(text, *args, **kwargs)
+
+    tokenizer = _NonMonotonicSlowTokenizer()
+    assert not tokenizer.is_fast
+    assert len(tokenizer.encode("   breakf", add_special_tokens=False)) == 2
+    assert len(tokenizer.encode("   breakfast", add_special_tokens=False)) == 1
+
+    # Mid-word cut `"   breakf"` spikes to 2 tokens, but word-boundary search
+    # must still land on `"   breakfast"` (1 token) instead of returning `""`.
+    truncated = truncate_text_to_tokens("   breakfast today", tokenizer, max_tokens=1)
+    assert truncated == "   breakfast"
+    assert len(tokenizer.encode(truncated, add_special_tokens=False)) == 1
+
+    # Single long unspaced word stays O(log N) in encode calls.
+    long_unspaced = "a" * 50_000
+    tokenizer.encode_calls = 0
+    truncated_unspaced = truncate_text_to_tokens(
+        long_unspaced, tokenizer, max_tokens=12_345
+    )
+    assert truncated_unspaced == long_unspaced[:12_345]
+    assert tokenizer.encode_calls <= 24
+
+    # Large multi-word input with unaligned decode stays O(log N) in encodes.
+    long_spaced = ("   breakfast   today" * 2_500).strip()
+    tokenizer.encode_calls = 0
+    truncated_spaced = truncate_text_to_tokens(long_spaced, tokenizer, max_tokens=1_000)
+    assert tokenizer.encode_calls <= 30
+    assert long_spaced.startswith(truncated_spaced)
+    assert len(tokenizer.encode(truncated_spaced, add_special_tokens=False)) == 1_000

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import re
+import unicodedata
 from collections.abc import Iterable
 from itertools import groupby
 from typing import cast
@@ -51,6 +53,61 @@ def truncate_text_to_tokens(
     return _truncate_text_to_tokens(text, tokenizer, max_tokens)[0]
 
 
+_NON_WHITESPACE_RE = re.compile(r"\S+")
+
+
+def _normalize_for_alignment(text: str) -> str:
+    if text.isascii():
+        return "".join(text.lower().split())
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text).casefold() if not ch.isspace()
+    )
+
+
+def _align_decoded_prefix(text: str, prefix: str) -> int | None:
+    """Map a decoded prefix back to an end index in `text`, tolerating
+    whitespace folding, case folding, and Unicode NFKD normalization."""
+    if not prefix:
+        return None
+    if text.startswith(prefix):
+        return len(prefix)
+
+    target = _normalize_for_alignment(prefix)
+    if not target:
+        return None
+
+    pos = 0
+    target_len = len(target)
+    for idx, ch in enumerate(text):
+        if ch.isspace():
+            continue
+        norm = ch.lower() if ch.isascii() else _normalize_for_alignment(ch)
+        if not norm:
+            continue
+        if not target.startswith(norm, pos):
+            return None
+        pos += len(norm)
+        if pos == target_len:
+            return idx + 1
+
+    return None
+
+
+def _trim_zero_token_trailing_whitespace(
+    text: str,
+    num_tokens: int,
+    tokenizer,
+) -> tuple[str, int]:
+    """Drop trailing whitespace that contributes no tokens, matching
+    `offset_mapping` cut points while preserving meaningful space tokens."""
+    trimmed = text.rstrip()
+    if len(trimmed) < len(text):
+        trimmed_tokens = len(tokenizer.encode(trimmed, add_special_tokens=False))
+        if trimmed_tokens == num_tokens:
+            return trimmed, trimmed_tokens
+    return text, num_tokens
+
+
 def _truncate_text_without_offsets(
     text: str,
     tokenizer,
@@ -66,26 +123,46 @@ def _truncate_text_without_offsets(
     low_tokens = 0
     high = len(text)
 
-    # Probe the decoded prefix length first so tokenizers whose decoded text
-    # preserves source lengths (e.g. Mistral SentencePiece / Tekken) land on
-    # the exact cut in O(1) encodes. Do not use a miss to narrow `high`:
-    # whitespace-collapsing tokenizers can land mid-word where a partial word
-    # splits into more tokens than the full word. Skipping special tokens
-    # avoids raw SentencePiece pieces such as "▁" and "<0x0A>".
+    # First align the decoded prefix back to `text` (handling exact matches as
+    # well as whitespace/case/NFKD folding from slow tokenizers like SigLIP and
+    # ESM) so most inputs land on the exact cut in O(1) encodes. On a miss
+    # (`guess_tokens > max_tokens`), do not narrow `high`: token counts can be
+    # non-monotonic when a partial word splits into more tokens than the full
+    # word.
     prefix = tokenizer.decode(token_ids[:max_tokens], skip_special_tokens=True)
-    guess = len(prefix)
-    if (
-        0 < guess < high
-        and (
-            guess_tokens := len(
-                tokenizer.encode(text[:guess], add_special_tokens=False)
+    guess = _align_decoded_prefix(text, prefix)
+    if guess is not None and 0 < guess < high:
+        guess_tokens = len(tokenizer.encode(text[:guess], add_special_tokens=False))
+        if guess_tokens == max_tokens:
+            return _trim_zero_token_trailing_whitespace(
+                text[:guess], guess_tokens, tokenizer
             )
-        )
-        == max_tokens
-        and len(tokenizer.encode(text[: guess + 1], add_special_tokens=False))
-        > max_tokens
-    ):
-        return text[:guess], guess_tokens
+        if guess_tokens < max_tokens:
+            low = guess
+            low_tokens = guess_tokens
+
+    # Binary search over word-end boundaries before character-level refinement
+    # so mid-word token spikes (e.g. `"   breakf"` taking 2 tokens while
+    # `"   breakfast"` takes 1) do not shrink `high` past a valid whole-word cut.
+    word_ends = [
+        m.end()
+        for m in _NON_WHITESPACE_RE.finditer(text, low, high)
+        if low < m.end() < high
+    ]
+    if word_ends:
+        w_low = -1
+        w_high = len(word_ends)
+        while w_low + 1 < w_high:
+            w_mid = (w_low + w_high) // 2
+            pos = word_ends[w_mid]
+            pos_tokens = len(tokenizer.encode(text[:pos], add_special_tokens=False))
+            if pos_tokens <= max_tokens:
+                w_low = w_mid
+                low = pos
+                low_tokens = pos_tokens
+            else:
+                w_high = w_mid
+                high = pos
 
     while low + 1 < high:
         mid = (low + high) // 2
@@ -96,16 +173,7 @@ def _truncate_text_without_offsets(
         else:
             high = mid
 
-    # Drop trailing whitespace that contributed no tokens (e.g. SentencePiece
-    # or WordPiece tokenizers that ignore trailing spaces), matching the
-    # `offset_mapping` cut point.
-    trimmed = text[:low].rstrip()
-    if len(trimmed) < low:
-        trimmed_tokens = len(tokenizer.encode(trimmed, add_special_tokens=False))
-        if trimmed_tokens == low_tokens:
-            return trimmed, trimmed_tokens
-
-    return text[:low], low_tokens
+    return _trim_zero_token_trailing_whitespace(text[:low], low_tokens, tokenizer)
 
 
 def _truncate_text_to_tokens(
