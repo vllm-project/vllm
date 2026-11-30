@@ -565,8 +565,9 @@ class CopyEngineBroadcast(PPBroadcast):
       `empty >= N - 1`, peer-copy into its region and write its `full = N`.
     - receiver: wait `full >= N`, copy the region out and write `empty = N`.
 
-    A receiver queues its wait at step N, long before the last rank samples
-    step N. Unlike a pending NCCL receive, the wait holds no SM meanwhile.
+    Receivers enqueue the wait at step N, well before the last rank samples
+    that step; as a stream memory op it occupies no SM, unlike an NCCL receive
+    kernel.
     """
 
     def __init__(self, setup: _ChainSetup, specs: dict[str, BroadcastSpec]) -> None:

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PP communication: a stage's intermediate tensors to the next stage (NCCL or
-an alternative selected by `VLLM_PP_TRANSPORT`), and the last stage's per-step
-broadcast to the earlier ones."""
+"""PP communication backends: the transport of a stage's intermediate tensors to
+the next stage (NCCL, or an alternative selected by `VLLM_PP_TRANSPORT`), and the
+last stage's per-step broadcasts to the earlier stages."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -45,9 +45,9 @@ def check_intermediate_tensors(
 
 
 class PPTransport(ABC):
-    """One rank's side of its PP stage boundaries, and of the last stage's
-    broadcasts to the other stages, by name, that it carries (others go over
-    NCCL)."""
+    """One rank's side of its PP stage boundaries. `broadcasts` holds, by name,
+    the last stage's per-step broadcasts this transport carries; the others use
+    NCCL."""
 
     broadcasts: dict[str, "PPBroadcast"]
 
