@@ -215,7 +215,6 @@ void scaled_fp4_quant_sm1xxa(torch::stable::Tensor const& output,
   int32_t n = input.size(1);
   int32_t output_n = output.size(1) * 2;
 
-  STD_TORCH_CHECK(n > 0, "last dimension of input must be positive");
   STD_TORCH_CHECK(n % 16 == 0, "The N dimension must be multiple of 16.");
   STD_TORCH_CHECK(output_n % 16 == 0,
                   "The output tensor width must be a multiple of 16.");

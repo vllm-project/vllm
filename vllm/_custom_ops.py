@@ -1884,7 +1884,8 @@ def scaled_fp8_quant(
         group_shape: Optional tuple (group_m, group_n) specifying the group
             shape for static quantization. Use -1 for "full extent" (e.g.,
             (-1, -1) for per-tensor, (-1, 1) for per-channel, etc.)
-            Required for 1D scales; optional for 2D scales.
+            Required for 1D scales; optional for 2D scales. On CUDA and ROCm,
+            static quantization requires a per-tensor scale for zero-width input.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: The output tensor in FP8 and

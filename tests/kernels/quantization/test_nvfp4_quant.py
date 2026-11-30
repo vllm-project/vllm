@@ -192,7 +192,8 @@ def test_python_util_matches_cpp_allocation(
     cpp_out, cpp_scale = torch.ops._C.scaled_fp4_quant(
         input_tensor, input_scale, is_sf_swizzled_layout
     )
-    torch.accelerator.synchronize(input_tensor.device)
+    if m == 0:
+        assert (input_scale + 1).item() == 2
 
     # Python utility
     py_out, py_scale = create_fp4_output_tensors(

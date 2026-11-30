@@ -80,9 +80,32 @@ def test_per_tensor_fp8_quant_empty_input(
 def test_dynamic_per_token_fp8_quant_zero_tokens() -> None:
     x = torch.empty((0, 16), device="cuda", dtype=torch.float16)
     out, scales = ops.scaled_fp8_quant(x, use_per_token_if_dynamic=True)
-    torch.accelerator.synchronize(x.device)
     assert out.shape == x.shape
     assert scales.shape == (0, 1)
+    assert torch.ones((), device=x.device).item() == 1
+
+
+def test_static_fp8_quant_empty_batch_validates_scale() -> None:
+    x = torch.empty((0, 16), device="cuda", dtype=torch.float16)
+    scale = torch.ones((2, 3), device=x.device, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="hidden_size .* must be divisible"):
+        ops.scaled_fp8_quant(x, scale=scale)
+
+
+def test_static_fp8_quant_empty_batch_per_channel_scale() -> None:
+    x = torch.empty((0, 16), device="cuda", dtype=torch.float16)
+    scale = torch.ones(16, device=x.device, dtype=torch.float32)
+    out, out_scale = ops.scaled_fp8_quant(x, scale=scale, group_shape=(-1, 1))
+    assert out.shape == x.shape
+    assert torch.all(out_scale == 1)
+
+
+def test_dynamic_per_tensor_fp8_quant_empty_input_requires_scale_storage() -> None:
+    x = torch.empty((2, 0), device="cuda", dtype=torch.float16)
+    out = torch.empty_like(x, dtype=FP8_DTYPE)
+    scale = torch.empty(0, device=x.device, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="scale must have at least one element"):
+        torch.ops._C.dynamic_scaled_fp8_quant(out, x, scale)
 
 
 def test_dynamic_per_token_fp8_quant_rejects_zero_width() -> None:

@@ -77,6 +77,8 @@ void scaled_fp4_quant_out(torch::stable::Tensor const& input,
                           bool is_sf_swizzled_layout,
                           torch::stable::Tensor& output,
                           torch::stable::Tensor& output_sf) {
+  STD_TORCH_CHECK(input.size(1) > 0,
+                  "last dimension of input must be positive");
 #if (defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100) || \
     (defined(ENABLE_NVFP4_SM120) && ENABLE_NVFP4_SM120)
   STD_TORCH_CHECK(nvfp4_quant_sm_supported(),

@@ -57,7 +57,6 @@ def test_rms_norm_zero_width(add_residual: bool, quantized: bool) -> None:
     else:
         torch.ops._C.rms_norm(out, x, weight, 1e-6)
 
-    torch.accelerator.synchronize(x.device)
     assert torch.all(x_storage == 1)
     assert torch.all(residual_storage == 2)
     assert torch.all(out_storage.float() == 3)

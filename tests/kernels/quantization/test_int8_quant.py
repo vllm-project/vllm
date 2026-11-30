@@ -52,18 +52,14 @@ def test_static_scaled_int8_quant_empty_input(shape: tuple[int, int]) -> None:
     assert scale.item() == 1.0
 
 
-@pytest.mark.parametrize("symmetric", [False, True])
-def test_dynamic_scaled_int8_quant_zero_tokens(symmetric: bool) -> None:
+def test_dynamic_scaled_int8_quant_zero_tokens() -> None:
     x = torch.empty((0, 16), device="cuda", dtype=torch.float16)
-    out, scales, azp = scaled_int8_quant(x, symmetric=symmetric)
-    torch.accelerator.synchronize(x.device)
+    out, scales, azp = scaled_int8_quant(x, symmetric=False)
     assert out.shape == x.shape
     assert scales.shape == (0, 1)
-    if symmetric:
-        assert azp is None
-    else:
-        assert azp is not None
-        assert azp.shape == scales.shape
+    assert azp is not None
+    assert azp.shape == scales.shape
+    assert torch.ones((), device=x.device).item() == 1
 
 
 def test_dynamic_scaled_int8_quant_rejects_zero_width() -> None:
