@@ -15,7 +15,7 @@ The Recipes catalog and the supported-model tables below serve different
 purposes: a model listed here does not necessarily have a published B70 recipe.
 
 For one-step serving with an XPU container that includes the Recipes tool, see
-[Serve with vLLM Recipes](../../getting_started/installation/gpu.md#serve-with-vllm-recipes).
+[Serve with vLLM Recipes](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/#serve-with-vllm-recipes).
 The tool selects the published configuration, checks visible XPU devices,
 and starts `vllm serve`. It can also generate optional GPU-aware sweeps for
 parallel layout, concurrency, and scheduler settings. See the
