@@ -73,3 +73,31 @@ def test_probabilities_match_the_checkpoint(server, case):
 )
 def test_pick_matches_the_checkpoint(server, case):
     assert decide(server, case)["choice"] == case["answer"]["choice"]
+
+
+SET_REFERENCE = json.loads((FIXTURES / "d1_2b_set_reference.json").read_text())
+SET_CASES = SET_REFERENCE["cases"]
+
+
+@pytest.mark.parametrize("case", SET_CASES, ids=[c["name"] for c in SET_CASES])
+def test_packed_probabilities_match_the_checkpoint(server, case):
+    """Packs of up to d1_set_size questions, against `system_one()` at its
+    default set_size."""
+    images = None
+    if case["image"] is not None:
+        data = base64.b64encode((FIXTURES / case["image"]).read_bytes()).decode()
+        images = [f"data:image/png;base64,{data}"]
+    response = requests.post(
+        server.url_for("v1/systemone"),
+        json={
+            "model": REFERENCE["model"],
+            "state": case["state"],
+            "questions": case["questions"],
+            "images": images,
+        },
+    )
+    assert response.status_code == 200, response.text
+    answers = response.json()["answers"]
+    for name, expected in zip(case["questions"], case["probabilities"]):
+        got = list(answers[name]["probabilities"].values())
+        assert got == pytest.approx(expected, abs=TOLERANCE), name
