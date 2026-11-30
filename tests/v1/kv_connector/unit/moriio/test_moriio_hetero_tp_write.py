@@ -682,13 +682,16 @@ def test_hybrid_write_into_dcp_splits_mla_tokens_but_not_the_state(
             dcp_size=2,
             cp_kv_cache_interleave_size=interleave,
         )
-        info = RemoteAllocInfo(block_ids=[DECODE_BLOCKS[g] for g in groups])
+        info = RemoteAllocInfo(
+            block_ids=[DECODE_BLOCKS[g] for g in groups], num_prompt_tokens=8
+        )
         producer.wrapper.done_remote_allocate_req_dict["t"] = info
         writer = make_moriio_writer(producer.worker)
         for layer in layers:
             writer._execute_write_task(
                 WriteTask(
                     request_id="req",
+                    num_prompt_tokens=8,
                     transfer_id="t",
                     dst_engine_id="decode",
                     local_block_ids=[PREFILL_BLOCKS[g] for g in groups],

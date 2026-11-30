@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio import (
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
     LayerTransferPlan,
+    MoRIIOAgentMetadata,
     MoRIIOConfig,
     MoRIIOConnectorMetadata,
     MoRIIOError,
@@ -303,7 +304,7 @@ def test_execute_write_task_writes_every_fanout_target():
 
     def _get_built_session(engine_id: str):
         session_engine_ids.append(engine_id)
-        return [engine_id], f"metadata-{engine_id}"
+        return [engine_id], MoRIIOAgentMetadata(engine_id, b"", [], 2, 8, "test")
 
     worker._get_built_session = _get_built_session
     worker._has_mamba = False

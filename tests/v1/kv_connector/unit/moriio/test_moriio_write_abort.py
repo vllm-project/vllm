@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
     LayerTransferPlan,
+    MoRIIOAgentMetadata,
     MoRIIOConnectorMetadata,
     MoRIIOMode,
     RemoteAllocInfo,
@@ -72,7 +73,10 @@ def _setup(*, mamba=False, empty=False):
         _has_mamba=mamba,
         layer_to_group={"layer": 0},
         _is_mamba_layer=lambda layer: mamba,
-        _get_built_session=lambda engine: ([SimpleNamespace(batch_write=submit)], None),
+        _get_built_session=lambda engine: (
+            [SimpleNamespace(batch_write=submit)],
+            MoRIIOAgentMetadata(engine, b"", [], 1, 8, "test"),
+        ),
     )
     vars(wrapper).update(async_wait_reqid=lambda: None)
     writer = worker._writer = MoRIIOWriter(worker)

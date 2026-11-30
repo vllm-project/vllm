@@ -112,6 +112,7 @@ def validate_write_allocation(
     allocation: RemoteAllocInfo,
     has_mamba: bool,
     mamba_groups: frozenset[int] = frozenset(),
+    dcp_groups: dict[int, int] | None = None,
 ) -> None:
     """Reject incomplete WRITE coverage before any layer submits a transfer."""
     local_tokens = task.num_prompt_tokens
@@ -145,7 +146,18 @@ def validate_write_allocation(
                     "WRITE requires one Mamba state slot per group"
                 )
         else:
-            _validate_write_block_counts(local, remote, has_mamba)
+            dcp_size = (dcp_groups or {}).get(group, 1)
+            if dcp_size > 1:
+                # DCP packs several producer blocks into each consumer block;
+                # unused destination capacity can include lookahead slots.
+                needed = (len(local) + dcp_size - 1) // dcp_size
+                if len(remote) < needed:
+                    raise WriteCoverageError(
+                        f"WRITE DCP destination needs {needed} blocks, "
+                        f"but allocated {len(remote)}"
+                    )
+            else:
+                _validate_write_block_counts(local, remote, has_mamba)
 
 
 class MoRIIOWriter:
@@ -583,10 +595,6 @@ class MoRIIOWriter:
             if self.worker._has_mamba
             else frozenset()
         )
-        validate_write_allocation(
-            task, request_info, self.worker._has_mamba, mamba_groups
-        )
-
         is_mamba = self.worker._is_mamba_layer(task.layer_name)
         layer_mapping = task.tp_mapping
         if task.tp_mapping is not None and not is_mamba:
@@ -625,6 +633,27 @@ class MoRIIOWriter:
             self._send_write_failed(task, request_info.decode_dp_rank)
             return
 
+        # Validate every target before submitting any layer's transfer.
+        prepared_targets = []
+        for target, target_engine_id in zip(targets, engine_ids):
+            sessions, remote_moriio_meta = self.worker._get_built_session(
+                target_engine_id
+            )
+            dcp_groups = {}
+            dcp_size = remote_moriio_meta.dcp_size or 1
+            if dcp_size > 1 and self.worker.dcp_size == 1:
+                dcp_groups = {
+                    self.worker.layer_to_group[layer]: dcp_size
+                    for layer, spec in self.worker.layer_to_spec.items()
+                    if spec.dcp_sharded
+                }
+            validate_write_allocation(
+                task, request_info, self.worker._has_mamba, mamba_groups, dcp_groups
+            )
+            prepared_targets.append(
+                (target, target_engine_id, sessions, remote_moriio_meta)
+            )
+
         # Wait for CUDA event
         # The attention computation of the current layer cannot
         # overlap with the kv transfer task,
@@ -632,11 +661,7 @@ class MoRIIOWriter:
         # This event is used to synchronize the kv transfer and computation tasks.
         task.event.synchronize()
 
-        for target, target_engine_id in zip(targets, engine_ids):
-            # Get or create sessions
-            sessions, remote_moriio_meta = self.worker._get_built_session(
-                target_engine_id
-            )
+        for target, target_engine_id, sessions, remote_moriio_meta in prepared_targets:
             if is_mamba:
                 plans = self._prepare_mamba_transfer_plans(
                     task, request_info, target, remote_moriio_meta, target_engine_id
