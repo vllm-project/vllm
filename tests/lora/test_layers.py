@@ -995,6 +995,91 @@ def test_linear_parallel(
 @pytest.mark.parametrize("fully_shard", [True, False])
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("stage", STAGES)
+@torch.inference_mode()
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("skip_bias_add", [False, True])
+def test_row_parallel_linear_bias(
+    default_vllm_config, dist_init, device, skip_bias_add
+) -> None:
+    """Bias is added exactly once by RowParallelLinear.
+
+    Regression test for https://github.com/vllm-project/vllm/issues/70000:
+    when reducing across ranks, every rank fuses a bias tensor of the same
+    shape into the GEMM (the real bias on rank 0, zeros on the others) so
+    graphs match without an extra add after the all-reduce. With a single
+    rank the output must still match a plain linear layer.
+    """
+    if current_platform.is_cuda_alike() or current_platform.is_xpu():
+        torch.accelerator.set_device_index(device)
+
+    torch.manual_seed(0)
+    torch.set_default_device(device)
+    linear = RowParallelLinear(
+        64,
+        32,
+        bias=True,
+        skip_bias_add=skip_bias_add,
+        params_dtype=torch.float32,
+        prefix="layer",
+    )
+    linear.weight.data = torch.randn_like(linear.weight.data)
+    linear.bias.data = torch.randn_like(linear.bias.data)
+    if current_platform.is_cpu():
+        # Mirror model loading: attach the CPU GEMM implementation.
+        # Keep the weights so the reference below still holds.
+        from vllm.model_executor.layers.utils import (
+            dispatch_cpu_unquantized_gemm,
+        )
+
+        dispatch_cpu_unquantized_gemm(linear, remove_weight=False)
+
+    x = torch.randn(4, 64)
+    output, output_bias = linear(x)
+
+    if skip_bias_add:
+        torch.testing.assert_close(output, x @ linear.weight.T)
+        assert output_bias is linear.bias
+    else:
+        torch.testing.assert_close(output, x @ linear.weight.T + linear.bias)
+        assert output_bias is None
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("device", DEVICES)
+def test_row_parallel_linear_bias_identical_gemm_across_ranks(
+    default_vllm_config, dist_init, device
+) -> None:
+    """Non-rank-0 reducing ranks fuse a zero bias, not a different GEMM op."""
+    if current_platform.is_cuda_alike() or current_platform.is_xpu():
+        torch.accelerator.set_device_index(device)
+
+    torch.manual_seed(0)
+    torch.set_default_device(device)
+    linear = RowParallelLinear(
+        64,
+        32,
+        bias=True,
+        skip_bias_add=False,
+        params_dtype=torch.float32,
+        prefix="layer",
+        reduce_results=True,
+    )
+    linear.weight.data = torch.randn_like(linear.weight.data)
+    linear.bias.data = torch.randn_like(linear.bias.data)
+
+    linear.tp_size = 2
+    linear.tp_rank = 0
+    b0 = linear._row_parallel_gemm_bias()
+    linear.tp_rank = 1
+    b1 = linear._row_parallel_gemm_bias()
+    assert b0 is linear.bias
+    assert b1 is not None and b1 is not linear.bias
+    assert torch.equal(b1, torch.zeros_like(linear.bias))
+    assert b1.shape == linear.bias.shape and b1.dtype == linear.bias.dtype
+    # Calling again must reuse the cached zero buffer (no per-forward alloc).
+    assert linear._row_parallel_gemm_bias() is b1
+
+
 def test_column_parallel_packed(
     default_vllm_config, dist_init, num_loras, repeats, fully_shard, device, stage
 ) -> None:

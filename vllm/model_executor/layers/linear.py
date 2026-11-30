@@ -1865,6 +1865,31 @@ class RowParallelLinear(LinearBase):
 
         param.load_row_parallel_weight(loaded_weight=loaded_weight)
 
+    def _row_parallel_gemm_bias(self) -> torch.Tensor | None:
+        """Bias fused into the GEMM so every reducing TP rank uses the same op.
+
+        Rank 0 (and the tp_size == 1 path) still fuses the real bias. Other
+        ranks fuse a cached zero tensor of the same shape when results are
+        reduced, so the all-reduce sees the bias once and no extra add
+        follows the collective.
+        """
+        if self.skip_bias_add or self.bias is None:
+            return None
+        if self.tp_rank == 0:
+            return self.bias
+        if not (self.reduce_results and self.tp_size > 1):
+            return None
+        zero = getattr(self, "_tp_zero_bias", None)
+        if (
+            zero is None
+            or zero.shape != self.bias.shape
+            or zero.dtype != self.bias.dtype
+            or zero.device != self.bias.device
+        ):
+            zero = torch.zeros_like(self.bias)
+            self.register_buffer("_tp_zero_bias", zero, persistent=False)
+        return self._tp_zero_bias
+
     def forward(
         self,
         input_,
@@ -1878,9 +1903,12 @@ class RowParallelLinear(LinearBase):
             input_parallel = split_input[self.tp_rank].contiguous()
 
         # Matrix multiply.
-        # Only fuse bias add into GEMM for rank 0 (this ensures that
-        # bias will not get added more than once in TP>1 case)
-        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+        # When reducing across ranks, every rank must pass a bias tensor of
+        # the same shape into the GEMM (real bias on rank 0, zeros elsewhere)
+        # so compilers that build one graph per rank stay consistent, without
+        # an extra add after the all-reduce. Otherwise keep fusing the bias
+        # into the GEMM on rank 0 only, so it is not added more than once.
+        bias_ = self._row_parallel_gemm_bias()
         apply = partial(self.quant_method.apply, self, bias=bias_)
         output_parallel = apply_flattened(apply, input_parallel)
 

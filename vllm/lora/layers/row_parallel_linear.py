@@ -65,11 +65,10 @@ class RowParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
             input_parallel = split_input[self.tp_rank].contiguous()
 
         # Matrix multiply.
-        bias_ = (
-            None
-            if (self.tp_rank > 0 or self.base_layer.skip_bias_add)
-            else self.base_layer.bias
-        )
+        # Match RowParallelLinear: identical GEMM bias on every reducing
+        # rank (real bias on rank 0, zeros elsewhere), no extra add after
+        # the all-reduce.
+        bias_ = self.base_layer._row_parallel_gemm_bias()
         output_parallel = self.apply(input_parallel, bias_)
         if self.base_layer.reduce_results and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(output_parallel)
