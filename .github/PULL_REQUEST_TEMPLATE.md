@@ -6,7 +6,7 @@
 
 ## Claims
 
-<!-- State the accomplishments in a few concrete, verifiable bullets: speedups, feature support, bug fixes, etc. -->
+<!-- State the accomplishments in a few concrete, verifiable bullets: speedups, feature support, bug fixes, etc. Do not restate the Overview. -->
 
 ## Validation
 
