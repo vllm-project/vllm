@@ -505,7 +505,11 @@ class ChunkGatedDeltaRule(CustomOp):
         # On XPU "sycl" bypasses this module entirely (fused whole-layer op),
         # so the chunked prefill path stays on Triton/FLA.
 
-        if active_backend == "triton":
+        # FlyDSL runs the Triton/FLA prefill on steps that carry a checkpoint.
+        if active_backend == "triton" or (
+            active_backend == "aiter_flydsl"
+            and vllm_config.cache_config.enable_prefix_caching
+        ):
             _register_fla_prefill_warmup(vllm_config)
 
         if active_backend == "flashinfer":

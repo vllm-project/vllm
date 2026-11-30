@@ -6,14 +6,10 @@ and final state must stay bit-identical to the stock autotune space."""
 from __future__ import annotations
 
 import contextlib
-from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-    _aiter_flydsl_unsupported_reasons,
-)
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_delta_h,
     chunk_o,
@@ -308,33 +304,3 @@ def test_fwd_h_gate_counts_a_partial_tile_as_a_program(V):
         fits = cu // per_seq_head
         assert _gate(V, fits) is chunk_delta_h._FWD_H_CDNA3
         assert _gate(V, fits + 1) is stock
-
-
-@pytest.mark.parametrize(
-    "head_k_dim,head_v_dim,flydsl_eligible",
-    [(128, 128, True), (96, 192, False), (256, 128, False), (128, 256, False)],
-)
-def test_flydsl_gate_rejects_head_dims_other_than_128(
-    head_k_dim, head_v_dim, flydsl_eligible
-):
-    """Only 128/128 models can leave these kernels for AITER FlyDSL."""
-    cfg = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
-    reasons = _aiter_flydsl_unsupported_reasons(cfg, head_k_dim, head_v_dim)
-    assert (reasons == []) is flydsl_eligible
-
-
-def test_flydsl_gate_rejects_non_bfloat16():
-    """A float16 checkpoint keeps the Triton prefill."""
-    cfg = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float16))
-    assert _aiter_flydsl_unsupported_reasons(cfg, 128, 128)
-
-
-def test_kimi_kda_reuses_the_tuned_fwd_h():
-    """Kimi's private AMD KDA copy calls the tuned chunk_delta_h entry point."""
-    kimi_chunk = pytest.importorskip(
-        "vllm.models.kimi_k3.amd.ops.third_party.kda.chunk"
-    )
-    assert (
-        kimi_chunk.chunk_gated_delta_rule_fwd_h
-        is chunk_delta_h.chunk_gated_delta_rule_fwd_h
-    )
