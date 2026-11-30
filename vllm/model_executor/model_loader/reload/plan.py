@@ -286,12 +286,18 @@ def _write(
         raise Fallback("copies into a tensor that is not a checkpoint tensor")
     if 0 in copy.shape:
         return None, ()
+    # A plan replays copies, not a loader's re-view of its destination
+    # (`param.data = <view in another dtype>`).
+    for t in targets.by_storage[copy.storage]:
+        overlaps = t.byte_offset < copy.byte_stop and copy.byte_offset < t.byte_stop
+        if overlaps and t.dtype != copy.dtype:
+            raise Fallback(
+                f"copies into a {t.dtype} checkpoint tensor viewed as {copy.dtype} "
+                "(its loader re-views it in another dtype, which a plan cannot replay)"
+            )
     containing = targets.containing(copy.storage, copy.byte_offset, copy.byte_stop)
     if not containing:
-        raise Fallback(
-            "copies outside the bytes of any one checkpoint tensor "
-            "(e.g. its loader re-viewed it in another dtype)"
-        )
+        raise Fallback("copies outside the bytes of any one checkpoint tensor")
     target = containing[0]
     if any(
         t.byte_offset > target.byte_offset or target.byte_stop > t.byte_stop
@@ -300,8 +306,6 @@ def _write(
         raise Fallback("copies into tensors that interleave in one storage")
     size = (cast or dtype).itemsize
     rel = copy.byte_offset - target.byte_offset
-    if rel % size or target.byte_offset % size:
-        raise Fallback("copies into a destination viewed with another element size")
     geom = src._geom
     if tuple(geom.shape) != copy.shape:
         if geom.numel() != prod(copy.shape):

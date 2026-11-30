@@ -49,6 +49,7 @@ class Target:
     module: str
     tensor: str
     real: torch.Tensor
+    dtype: torch.dtype  # as `begin_direct_reload` restored it
     byte_offset: int  # in its storage, as `begin_direct_reload` viewed it
     byte_stop: int  # past its last byte
 
@@ -68,7 +69,7 @@ class Targets:
                 stop = start
                 if t.numel():
                     stop = byte_span(start, t.shape, t.stride(), t.dtype.itemsize)[1]
-                target = Target(module, key, t, start, stop)
+                target = Target(module, key, t, t.dtype, start, stop)
                 storage = t.untyped_storage()._cdata
                 self.by_storage.setdefault(storage, []).append(target)
                 self.by_name[(module, key)] = target
