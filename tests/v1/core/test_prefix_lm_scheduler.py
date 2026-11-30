@@ -259,3 +259,21 @@ def test_a_pack_holds_at_most_128_questions(count, valid):
         extra_args={PREFIX_LM_SET: {"state_len": 1, "questions": questions}}
     )
     assert (prefix_lm_set(params, list(range(1 + 2 * count))) is not None) == valid
+
+
+def test_a_callers_salt_cannot_reach_a_packs_cache():
+    prompt = list(range(70))
+    question_set = {"state_len": 30, "questions": [[30, 49], [50, 69]]}
+    packed = make_request("packed", prompt, 70, salt=None)
+    assert packed.sampling_params is not None
+    packed.sampling_params.extra_args = {
+        PREFIX_LM_LEN: 70,
+        PREFIX_LM_SET: question_set,
+    }
+    scheduler = make_scheduler(cls=PrefixLMMediaScheduler)
+    scheduler.add_request(packed)
+    assert packed.cache_salt is not None
+    tail = packed.cache_salt.removeprefix(prefix_lm_salt(prompt, None) + ":")
+    forged = make_request("forged", prompt, 70, salt=tail)
+    scheduler.add_request(forged)
+    assert forged.cache_salt != packed.cache_salt
