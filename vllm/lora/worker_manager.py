@@ -323,7 +323,9 @@ class WorkerLoRAManager:
             return None
         self._last_loaded_state = state
         self._adapter_names = {
-            i: n for i, n in self._adapter_names.items() if i in state.registered_ids
+            i: self._adapter_names[i]
+            for i in state.registered_ids
+            if i in self._adapter_names
         }
 
         def name(lora_id: int) -> str:
