@@ -193,6 +193,31 @@ def _release_libgomp_threads() -> None:
             ctypes.CDLL(path).omp_pause_resource_all(_OMP_PAUSE_HARD)
 
 
+def _check_spawn_main_is_importable() -> None:
+    """Fail early with a clear message when `spawn` cannot re-import __main__.
+
+    With the `spawn` start method, each child re-runs the parent's main module
+    from its file path. Code fed through stdin (`python - <<EOF`) has no such
+    file, so the child dies with a confusing
+    `FileNotFoundError: .../<stdin>` deep inside the engine start-up.
+    """
+    main_module = sys.modules["__main__"]
+    main_path = getattr(main_module, "__file__", None)
+    # Only a main module with a path and no spec is re-run from its file, unlike
+    # interactive, `python -c`, `python -m` or a zip archive.
+    if main_path is None or main_module.__spec__ is not None:
+        return
+    if main_path.startswith("<") or not os.path.exists(main_path):
+        raise RuntimeError(
+            "vLLM starts worker processes with the `spawn` method here, which "
+            f"re-imports the main module from its file, but {main_path!r} is not "
+            "a file (code fed through stdin). Save the code to a .py file "
+            "and put the vLLM calls under `if __name__ == '__main__':`. See "
+            "https://docs.vllm.ai/en/latest/usage/troubleshooting.html"
+            "#python-multiprocessing"
+        )
+
+
 def get_mp_context():
     """Get a multiprocessing context with a particular method (spawn or fork).
     By default we follow the value of the VLLM_WORKER_MULTIPROC_METHOD to
@@ -208,6 +233,8 @@ def get_mp_context():
     mp_method = envs.VLLM_WORKER_MULTIPROC_METHOD
     if mp_method == "fork":
         _release_libgomp_threads()
+    elif mp_method == "spawn":
+        _check_spawn_main_is_importable()
     return multiprocessing.get_context(mp_method)
 
 
