@@ -70,9 +70,8 @@ def test_whole_fallback_fits_after_split_warmup():
     not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm"
 )
 def test_pynccl_and_device_see_same_stream():
-    from vllm.utils.torch_utils import current_stream
-
     from vllm.model_executor.layers.fused_moe.split_ag_rs import _make_comm_stream
+    from vllm.utils.torch_utils import current_stream
 
     previous = current_stream()
     side = _make_comm_stream(previous.device)
@@ -102,7 +101,7 @@ def test_queue_survives_allocator_reuse():
         actual = buf.sum()
         del buf, side
         gc.collect()
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()
         assert actual.item() == 32768 * value
         assert _make_comm_stream(device).cuda_stream == handle
 
@@ -123,7 +122,7 @@ def test_split_workspace_lifetime(monkeypatch, uses_alias, fail_second):
         "get_forward_context",
         lambda: SimpleNamespace(dp_metadata=metadata),
     )
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     hidden = torch.arange(20, dtype=torch.float32, device=device).reshape(5, 4)
     scratch = hidden.new_empty((sum(sizes), 4))
     seen_alias = []
