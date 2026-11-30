@@ -28,7 +28,9 @@ def _connector(storage_path: Path) -> ECExampleConnector:
     return ECExampleConnector(config, ECConnectorRole.WORKER)
 
 
-@pytest.mark.parametrize("identifier", ["team/item", "é" * 256, "id-reserved"])
+@pytest.mark.parametrize(
+    "identifier", ["a" * 128, "team/item", "é" * 256, "id-reserved"]
+)
 def test_encoder_cache_uses_bounded_directory_names(
     tmp_path: Path, identifier: str
 ) -> None:
@@ -57,12 +59,3 @@ def test_encoder_cache_uses_bounded_directory_names(
     loaded: dict[str, torch.Tensor] = {}
     consumer.start_load_caches(loaded)
     torch.testing.assert_close(loaded[identifier], expected)
-
-
-def test_encoder_cache_retains_existing_safe_paths(tmp_path: Path) -> None:
-    identifier = "a" * 128
-    connector = _connector(tmp_path)
-
-    connector.save_caches({identifier: torch.ones(1)}, identifier)
-
-    assert (tmp_path / identifier / "encoder_cache.safetensors").is_file()

@@ -7,7 +7,6 @@ import tempfile
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-import regex as re
 import safetensors
 
 from vllm.config import VllmConfig
@@ -28,12 +27,6 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
-
-
-def _uses_legacy_cache_path(identifier: str) -> bool:
-    return re.fullmatch(
-        r"[a-z0-9_-]{1,128}", identifier
-    ) is not None and not identifier.startswith("id-")
 
 
 @dataclass(slots=True)
@@ -250,11 +243,8 @@ class ECExampleConnector(ECConnectorBase):
         recursively the first time it is needed.
         """
         storage_root = os.path.realpath(self._storage_path)
-        if _uses_legacy_cache_path(mm_hash):
-            cache_key = mm_hash
-        else:
-            digest = hashlib.sha256(mm_hash.encode("utf-8", "surrogatepass"))
-            cache_key = "id-" + digest.hexdigest()
+        digest = hashlib.sha256(mm_hash.encode("utf-8", "surrogatepass")).hexdigest()
+        cache_key = f"id-{digest}"
         foldername = os.path.realpath(os.path.join(storage_root, cache_key))
         if os.path.commonpath((storage_root, foldername)) != storage_root:
             raise ValueError("Generated encoder-cache path escapes shared_storage_path")
@@ -271,14 +261,8 @@ class ECExampleConnector(ECConnectorBase):
         If `create_folder` is True (default) the parent directory is created.
         """
         foldername = self._generate_foldername_debug(mm_hash, create_folder)
-        # Old servers could create encoder_cache.safetensors in any directory.
-        # Use a separate filename for the mapped namespace during upgrades.
-        filename = (
-            "encoder_cache.safetensors"
-            if _uses_legacy_cache_path(mm_hash)
-            else "encoder_cache.v2.safetensors"
-        )
-        path = os.path.join(foldername, filename)
+        # Use a new basename so old cache files are never reused.
+        path = os.path.join(foldername, "encoder_cache.v2.safetensors")
         if os.path.islink(path):
             raise ValueError("Encoder-cache file must not be a symlink")
         return path
