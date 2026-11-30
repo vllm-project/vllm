@@ -190,6 +190,27 @@ pub fn resolve_session_id(
         })
 }
 
+/// Reject an output budget larger than the whole context window, like
+/// Python's `TokenizeParams` check for chat and completions. A budget that
+/// fits the window is still clamped to the room the prompt leaves when the
+/// request is lowered; `/inference/v1/generate` only clamps, as in Python.
+pub(crate) fn validate_max_output_tokens(
+    param: &'static str,
+    max_tokens: Option<u32>,
+    max_model_len: u32,
+) -> Result<(), ApiError> {
+    if let Some(max_tokens) = max_tokens
+        && max_tokens > max_model_len
+    {
+        bail_invalid_request!(
+            param = param,
+            "{param}={max_tokens} cannot be greater than max_model_len={max_model_len}. \
+             Please request fewer output tokens."
+        );
+    }
+    Ok(())
+}
+
 /// Convert OpenAI-style `logit_bias` with string token-ID keys into the
 /// internal `HashMap<u32, f32>` representation, validating that every key
 /// parses as a `u32`. All invalid keys are reported in one error, like Python.

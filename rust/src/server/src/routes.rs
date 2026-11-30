@@ -140,8 +140,6 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/v1/models", get(openai::list_models))
         .route("/v1/completions", post(openai::completions))
         .route("/v1/chat/completions", post(openai::chat_completions))
-        .route("/v1/messages", post(anthropic::messages))
-        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // TODO: implement batched chat completions.
         .route("/v1/chat/completions/batch", post(not_supported))
         // TODO: implement elastic EP scaling.
@@ -160,6 +158,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             "/generative_scoring",
             post(generative_scoring::generative_scoring),
         )
+        // Anthropic-compatible endpoints
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // vLLM specific endpoints
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize));

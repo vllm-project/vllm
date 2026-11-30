@@ -25,10 +25,9 @@ use self::types::{
 };
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, text_request_error};
-use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, sse_response};
+use crate::utils::{resolve_request_context, sse_response, validate_max_output_tokens};
 
 pub(super) async fn count_tokens(
     State(state): State<Arc<AppState>>,

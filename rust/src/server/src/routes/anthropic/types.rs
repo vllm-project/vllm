@@ -35,6 +35,8 @@ pub(in crate::routes) struct MessagesRequest {
     pub(super) stream: Option<bool>,
     pub(super) output_config: Option<OutputConfig>,
     pub(super) cache_salt: Option<String>,
+    pub(super) watermarking: Option<bool>,
+    pub(super) vllm_xargs: Option<HashMap<String, Value>>,
     pub(super) output_format: Option<IgnoredAny>,
     pub(super) kv_transfer_params: Option<IgnoredAny>,
     pub(super) ec_transfer_params: Option<IgnoredAny>,

@@ -23,14 +23,22 @@ impl From<ApiError> for AnthropicError {
 
 impl IntoResponse for AnthropicError {
     fn into_response(self) -> Response {
-        (self.0.status_code(), Json(self.into_body())).into_response()
+        let error_metadata = self.0.to_error_response();
+        let body = self.error_body(error_metadata.error.message.clone());
+        let mut response = (self.0.status_code(), Json(body)).into_response();
+        // For `--log-error-stack`.
+        response.extensions_mut().insert(error_metadata);
+        response
     }
 }
 
 impl AnthropicError {
     pub(super) fn into_body(self) -> ErrorResponse {
-        let error = self.0;
-        let kind = match error {
+        self.error_body(self.0.to_error_response().error.message)
+    }
+
+    fn error_body(&self, message: String) -> ErrorResponse {
+        let kind = match &self.0 {
             ApiError::InvalidRequest { .. }
             | ApiError::JsonParseError { .. }
             | ApiError::InvalidQuery { .. }
@@ -40,10 +48,7 @@ impl AnthropicError {
             ApiError::ServerError { .. } => ErrorType::ApiError,
         };
         ErrorResponse {
-            error: ErrorDetail {
-                kind,
-                message: error.to_error_response().error.message,
-            },
+            error: ErrorDetail { kind, message },
         }
     }
 }

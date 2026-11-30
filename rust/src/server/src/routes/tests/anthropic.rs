@@ -35,6 +35,86 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn messages_forwards_watermarking_and_custom_args_to_engine() {
+    let custom_args = json!({"session_id": "body-session", "example_arg": ["label", 42, 0.5]});
+    for (watermarking, expected_watermarking, session_header, expected_session) in [
+        (None, true, None, None),
+        (Some(json!(null)), true, None, Some("body-session")),
+        (
+            Some(json!(false)),
+            false,
+            Some("header-session"),
+            Some("header-session"),
+        ),
+    ] {
+        let mut body = messages_request();
+        let expected_custom_args = expected_session.map(|_| custom_args.clone());
+        if let Some(watermarking) = watermarking {
+            body["watermarking"] = watermarking;
+            body["vllm_xargs"] = custom_args.clone();
+        }
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            move |request| {
+                let sampling_params = request.sampling_params.as_ref().unwrap();
+                assert_eq!(sampling_params.watermarking, expected_watermarking);
+                let forwarded_args = sampling_params.extra_args.as_ref().map(|args| json!(args));
+                assert_eq!(forwarded_args, expected_custom_args);
+                assert_eq!(request.session_id.as_deref(), expected_session);
+            },
+        )
+        .await;
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json");
+        if let Some(session_header) = session_header {
+            request = request.header("X-Session-ID", session_header);
+        }
+        let response = app.call(request.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        let response_body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{response_body:?}");
+        engine_task.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_rejects_invalid_and_reserved_custom_args_before_engine_submission() {
+    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend::new()),
+        |request| assert!(request.sampling_params.as_ref().unwrap().extra_args.is_none()),
+    )
+    .await;
+    for (custom_args, error_message) in [
+        (json!({"example_arg": [true]}), "must be strings or numbers"),
+        (
+            json!({"kv_transfer_params": "reserved"}),
+            "kv_transfer_params",
+        ),
+        (
+            json!({"ec_transfer_params": "reserved"}),
+            "ec_transfer_params",
+        ),
+    ] {
+        let mut body = messages_request();
+        body["vllm_xargs"] = custom_args;
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["type"], "invalid_request_error");
+        assert!(
+            response["error"]["message"].as_str().unwrap().contains(error_message),
+            "{response}"
+        );
+    }
+    let (status, response) = post_json(&mut app, "/v1/messages", messages_request()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn model_specific_parsers_produce_anthropic_thinking_and_tool_use() {
     let tokenizer = Arc::new(fake_chat_tokenizer().with_regular_token("｜DSML｜", 0xF007));
     for (model, tool_output, expected_id) in [
