@@ -18,6 +18,7 @@ Sorted alphabetically by GitHub handle:
 - [@Fangzhou-Ai](https://github.com/Fangzhou-Ai)
 - [@fxmarty-amd](https://github.com/fxmarty-amd): Quantization, linear/MOE oracles and modeling definition
 - [@GirasoleY](https://github.com/GirasoleY): Kernels and performance
+- [@hao-aaron](https://github.com/hao-aaron): Reinforcement learning
 - [@itayalroy](https://github.com/itayalroy): MoE serving (kernels, EP, All2All, EPLB, elasticity/fault tolerance); KV connectors and NIXL integrations
 - [@JartX](https://github.com/JartX): ROCm / HIP on Radeon (RDNA3), quantization (W4A16/GPTQ, MXFP4), KV cache quantization
 - [@kliuae](https://github.com/kliuae): ROCm feature enablement, model performance, fused kernels
@@ -28,6 +29,7 @@ Sorted alphabetically by GitHub handle:
 - [@micah-wil](https://github.com/micah-wil): ROCm / AMD GPU integration, CI
 - [@netanel-haber](https://github.com/netanel-haber): Nemotron/NVIDIA models, Mamba/Linear attention hybrids, VLMs
 - [@Rohan138](https://github.com/Rohan138): ROCm performance, CI, torch.compile fusions
+- [@Ronald1995](https://github.com/Ronald1995): Reinforcement learning
 - [@simondanielsson](https://github.com/simondanielsson): ROCm performance (CDNA), MoRI-IO.
 - [@stecasta](https://github.com/stecasta): Local AI (CUDA / SM12x: DGX Spark, RTX*)
 - [@taneem-ibrahim](https://github.com/taneem-ibrahim): Pooling models
