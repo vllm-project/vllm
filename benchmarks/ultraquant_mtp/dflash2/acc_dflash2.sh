@@ -114,7 +114,7 @@ start_server() {
       if grep -q "falling back to the" "$OUT/$tag.server.log"; then
         log "FAIL $tag UQ dense backend fell back to the draft cap"; cleanup; return 1
       fi
-      if [ -n "$REQUIRE_VERIFY_DECODE" ] && ! grep -q "UltraQuant MTP verify decode is enabled" "$OUT/$tag.server.log"; then
+      if [ -n "$REQUIRE_VERIFY_DECODE" ] && ! grep -q "UltraQuant verify decode is enabled" "$OUT/$tag.server.log"; then
         log "FAIL $tag verify decode not active"; cleanup; return 1
       fi
       log "READY $tag"
