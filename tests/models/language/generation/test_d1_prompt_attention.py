@@ -18,7 +18,6 @@ from vllm.transformers_utils.repo_utils import get_non_weight_snapshot_path
 
 BASE = os.environ.get("D1_ATTN_BASE", "LiquidAI/LFM3-VL-2B")
 NUM_SCORED = 256
-# fp32 vLLM against the fp32 reference.
 ATOL = 0.05
 
 pytestmark = [
@@ -49,8 +48,6 @@ def build_tiny_checkpoint(path: str) -> None:
     config.projector_hidden_size = 256
     torch.manual_seed(0)
     model = Lfm3VlForConditionalGeneration(config).to(torch.float32)
-    # Sharper weights and stronger attention values/outputs make the mask move
-    # the last token's logits well above bf16 noise.
     with torch.no_grad():
         for name, param in model.named_parameters():
             if param.dim() > 1:
@@ -63,7 +60,6 @@ def build_tiny_checkpoint(path: str) -> None:
     saved.write_text(
         json.dumps({**d1, "architectures": ["D1Model"], "d1_attention": "prompt"})
     )
-    # The processor and tokenizer files, without the base's remote code.
     base = Path(get_non_weight_snapshot_path(BASE))
     for f in base.iterdir():
         if f.suffix in (".json", ".jinja") and f.name != "config.json":
@@ -107,12 +103,10 @@ def test_whole_prompt_attention_matches_transformers(
     def tokens(n: int) -> list[int]:
         return torch.randint(1000, 100000, (n,), generator=g).tolist()
 
-    # Longer than the sliding window, so its layers' causality shows.
     prompts = {"a": tokens(90), "b": tokens(75)}
     expected, causal = hf_logprobs(checkpoint, prompts, "cuda")
     torch.accelerator.empty_cache()
     for q in prompts:
-        # The mask must matter, or the comparison proves nothing.
         assert (causal[q] - expected[q]).abs().max() > 5 * ATOL, q
 
     def params(prefix_len: int | None) -> SamplingParams:
@@ -135,8 +129,6 @@ def test_whole_prompt_attention_matches_transformers(
         assert llm.llm_engine.vllm_config.model_config.architecture == (
             "Lfm3VlForD1Decision"
         )
-        # Each prompt as one block, then "a" without a prefix length, which
-        # is read causally.
         outputs = llm.generate(
             [
                 TokensPrompt(prompt_token_ids=p)

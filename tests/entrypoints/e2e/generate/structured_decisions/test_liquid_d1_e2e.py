@@ -23,7 +23,6 @@ pytestmark = [
 FIXTURES = Path(__file__).parent / "fixtures"
 REFERENCE = json.loads((FIXTURES / "d1_2b_reference.json").read_text())
 CASES = REFERENCE["cases"]
-# bf16 serving against the fp32 reference.
 TOLERANCE = 0.02
 
 
