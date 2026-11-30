@@ -892,10 +892,12 @@ backends are supported:
 
 The two CPU backends are ultimately backed by FFmpeg. `torchcodec` lets you
 choose which FFmpeg version is used while `opencv` relies on whichever
-FFmpeg build it was linked against. The `torchcodec` video backend requires
-TorchCodec 0.17 or newer for its decoder-level restriction on opening
-additional resources. The other video backends rely on the reference-format
-checks described above.
+FFmpeg build it was linked against. The shared video decoder applies the
+reference-format checks above before invoking a backend, including when a
+model-specific video loader selects it. TorchCodec 0.17 or newer also applies
+a decoder-level restriction on secondary file and network opens. OpenCV
+(the default), PyNvVideoCodec, and DeepStream rely on the pre-decode format
+checks.
 
 Select the backend by passing the `backend` parameter via `--media-io-kwargs`:
 
