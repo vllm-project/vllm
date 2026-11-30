@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
+use ryu_js::Buffer;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Number, Value};
 use sha2::{Digest as _, Sha256};
 use tracing::{debug, info};
 use vllm_chat::RendererSelection;
@@ -16,6 +17,7 @@ use crate::config::ServerConfig;
 use crate::render::RenderConfig;
 
 const RENDER_FINGERPRINT_SCHEMA: u8 = 1;
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Debug, Serialize)]
 struct RenderFingerprintManifest {
@@ -163,8 +165,7 @@ fn fingerprint_with_identity(
     tokenizer_library: Option<&str>,
     manifest: RenderFingerprintManifest,
 ) -> Result<String> {
-    let payload =
-        serde_jcs::to_vec(&manifest).context("failed to serialize render fingerprint manifest")?;
+    let payload = canonical_json(&manifest)?;
     let renderer = renderer.map(|renderer| renderer.to_string()).unwrap_or_else(|| "none".into());
     let tokenizer_library = tokenizer_library.unwrap_or("none");
     let tag = format!(
@@ -178,6 +179,78 @@ fn fingerprint_with_identity(
     debug!(?manifest, "computed render fingerprint manifest");
     info!(%render_fingerprint, "computed render fingerprint");
     Ok(render_fingerprint)
+}
+
+fn canonical_json(value: impl Serialize) -> Result<Vec<u8>> {
+    let value =
+        serde_json::to_value(value).context("failed to serialize render fingerprint manifest")?;
+    let mut output = Vec::new();
+    append_canonical_json(&value, &mut output)?;
+    Ok(output)
+}
+
+fn append_canonical_json(value: &Value, output: &mut Vec<u8>) -> Result<()> {
+    match value {
+        Value::Null => output.extend_from_slice(b"null"),
+        Value::Bool(value) => output.extend_from_slice(if *value { b"true" } else { b"false" }),
+        Value::Number(number) => append_canonical_number(number, output)?,
+        Value::String(value) => serde_json::to_writer(&mut *output, value)
+            .context("failed to serialize render fingerprint string")?,
+        Value::Array(values) => {
+            output.push(b'[');
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    output.push(b',');
+                }
+                append_canonical_json(value, output)?;
+            }
+            output.push(b']');
+        }
+        Value::Object(values) => {
+            let mut values = values.iter().collect::<Vec<_>>();
+            values.sort_unstable_by_key(|(key, _)| key.encode_utf16().collect::<Vec<_>>());
+
+            output.push(b'{');
+            for (index, (key, value)) in values.into_iter().enumerate() {
+                if index != 0 {
+                    output.push(b',');
+                }
+                serde_json::to_writer(&mut *output, key)
+                    .context("failed to serialize render fingerprint key")?;
+                output.push(b':');
+                append_canonical_json(value, output)?;
+            }
+            output.push(b'}');
+        }
+    }
+    Ok(())
+}
+
+fn append_canonical_number(number: &Number, output: &mut Vec<u8>) -> Result<()> {
+    if let Some(value) = number.as_i64() {
+        if value.unsigned_abs() > MAX_SAFE_INTEGER {
+            bail!("integer outside ±(2^53 - 1) in render fingerprint manifest");
+        }
+        output.extend_from_slice(value.to_string().as_bytes());
+    } else if let Some(value) = number.as_u64() {
+        if value > MAX_SAFE_INTEGER {
+            bail!("integer outside ±(2^53 - 1) in render fingerprint manifest");
+        }
+        output.extend_from_slice(value.to_string().as_bytes());
+    } else if let Some(value) = number.as_f64() {
+        if !value.is_finite() {
+            bail!("non-finite number in render fingerprint manifest");
+        }
+        if value == 0.0 {
+            output.push(b'0');
+        } else {
+            let mut buffer = Buffer::new();
+            output.extend_from_slice(buffer.format_finite(value).as_bytes());
+        }
+    } else {
+        bail!("unsupported number in render fingerprint manifest");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -444,6 +517,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn canonical_json_matches_rfc8785_key_and_number_rules() {
+        let value = serde_json::json!({
+            "\u{e000}": "after supplementary-plane key",
+            "😀": 1e-7,
+            "nested": {"second": 2, "first": 1},
+        });
+
+        assert_eq!(
+            canonical_json(value).unwrap(),
+            concat!(
+                "{\"nested\":{\"first\":1,\"second\":2},\"",
+                "\u{1f600}",
+                "\":1e-7,\"",
+                "\u{e000}",
+                "\":\"after supplementary-plane key\"}"
+            )
+            .as_bytes()
+        );
+    }
+
     #[tokio::test]
     async fn text_only_render_and_server_fingerprints_match() {
         let (_dir, files) = model_files().await;
@@ -452,6 +546,20 @@ mod tests {
         let mut server_config = server_config("/models/model");
         server_config.tool_call_parser = ParserSelection::Explicit("hermes".to_string());
         server_config.tool_strict_level = Some(vllm_chat::ToolStrictLevel::Parameter);
+        let overrides = serde_json::Map::from_iter([(
+            "rope_scaling".to_string(),
+            serde_json::json!({"factor": 4}),
+        )]);
+        let template_kwargs =
+            HashMap::from([("enable_thinking".to_string(), serde_json::json!(true))]);
+        let mm_kwargs =
+            HashMap::from([("image".to_string(), serde_json::json!({"max_pixels": 1000}))]);
+        render_config.hf_overrides.0 = overrides.clone();
+        render_config.default_chat_template_kwargs = template_kwargs.clone();
+        render_config.mm_processor_kwargs = mm_kwargs.clone();
+        server_config.hf_overrides.0 = overrides;
+        server_config.default_chat_template_kwargs = Some(template_kwargs);
+        server_config.mm_processor_kwargs = mm_kwargs;
 
         assert_eq!(
             for_render_server(

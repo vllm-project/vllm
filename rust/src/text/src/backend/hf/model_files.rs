@@ -412,6 +412,10 @@ impl SourceFiles {
         let info = match remote_repo.info().await {
             Ok(info) => info,
             Err(error) => {
+                tracing::warn!(
+                    error = %error.as_report(),
+                    "Hub lookup failed; the render fingerprint uses the cached snapshot"
+                );
                 return cached_snapshot_dir(&cache, &repo).map(Self::Dir).ok_or_else(|| {
                     Error::Tokenizer(format!(
                         "failed to fetch model '{}' at revision '{}': {}",
