@@ -599,66 +599,6 @@ def dequantize_mxfp4_weight(
     return result
 
 
-def repack_mxfp4_fnuz_checkpoint_blocks(
-    weight: torch.Tensor, scale: torch.Tensor, *, empty_partition: bool
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Repack MXFP4 experts into 128x128 block FP8 (e4m3fnuz) without rounding.
-
-    Each block scale comes from the largest E8M0 scale of the block, and the
-    result goes through the ROCm FN-to-FNUZ normalization of the FP8 loader.
-
-    Args:
-        weight: `[E, N, K // 2]` packed E2M1 values, N and K multiples of 128.
-        scale: `[E, N, K // 32]` E8M0 scales.
-        empty_partition: Whether this TP rank holds no checkpoint block.
-
-    Returns:
-        The `[E, N, K]` e4m3fnuz weights and `[E, N // 128, K // 128]` fp32
-        power-of-two block scales.
-
-    Raises:
-        ValueError: If a value is not representable with its block scale.
-
-    """
-    from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
-        normalize_e4m3fn_to_e4m3fnuz,
-    )
-
-    experts, rows, packed_cols = weight.shape
-    cols = 2 * packed_cols
-    grid = (rows // 128, 128, cols // 128, 128)
-    encoded = torch.zeros(
-        (experts, rows, cols), dtype=torch.float8_e4m3fn, device=weight.device
-    )
-    factors = torch.ones(
-        (experts, rows // 128, cols // 128), dtype=torch.float32, device=weight.device
-    )
-    # Offline loading fills an absent FP8 block with zeros and unit FN scales.
-    if not empty_partition:
-        for expert in range(experts):
-            src_scale = scale[expert].view(torch.uint8)
-            ref = dequantize_mxfp4_weight(
-                weight[expert], src_scale, torch.float64
-            ).view(grid)
-            # The published converter uses the source E8M0 scale maximum,
-            # including groups whose payload is entirely zero.
-            max_exp = src_scale.view(rows // 128, 128, cols // 128, 4).amax((1, 3))
-            factor = torch.ldexp(
-                torch.ones_like(max_exp, dtype=torch.float64),
-                max_exp.int() - (127 + 6),
-            )
-            expanded = factor[:, None, :, None]
-            codes = (ref / expanded).to(torch.float8_e4m3fn)
-            if not torch.equal(codes.double() * expanded, ref):
-                raise ValueError(
-                    "MXFP4 expert cannot be represented exactly in block FP8"
-                )
-            encoded[expert] = codes.reshape(rows, cols)
-            factors[expert] = factor.float()
-    fnuz, factors, _ = normalize_e4m3fn_to_e4m3fnuz(encoded, factors)
-    return fnuz, factors
-
-
 def dequantize_mxfp4_moe_weights(
     w13_weight: torch.Tensor,
     w13_scale: torch.Tensor,
