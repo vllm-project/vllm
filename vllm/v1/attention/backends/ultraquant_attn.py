@@ -10,7 +10,7 @@ seams:
 
   * store         -> ultraquant_store (rotate K, pack FP4 + UE8M0 scales)
   * decode        -> FlyDSL D=256 scaled-MFMA kernel, Triton unified fallback
-  * spec verify   -> MTP verify stays a decode. Widths 2..8 take the packed
+  * spec verify   -> MTP verify stays a decode. Widths 2..8 use the verify decode
                      FlyDSL kernel: one cache read scores the verify.
                      Wider verifies split into one decode row per token.
   * continuation  -> small chunk: Triton unified; large chunk: dequant + FA
@@ -69,7 +69,7 @@ class UltraQuantMetadataBuilder(TurboQuantMetadataBuilder):
 
     The TurboQuant builder opts out of spec-as-decode, so a k-token verify
     is marked prefill and falls into the continuation. UltraQuant re-enables
-    it. A pure verify batch stays a decode, and widths 2..8 take the packed
+    it. A pure verify batch stays a decode, and widths 2..8 use the verify decode
     FlyDSL kernel.
     """
 
