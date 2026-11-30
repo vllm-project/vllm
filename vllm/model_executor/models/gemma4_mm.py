@@ -756,6 +756,19 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
                 f"Valid values are {_SUPPORTED_SOFT_TOKENS}."
             )
 
+        # Tower/connector LoRA pads every image to the server's patch count.
+        lora_config = self.info.ctx.lora_config
+        if (
+            isinstance(val, int)
+            and lora_config is not None
+            and lora_config.enable_tower_connector_lora
+            and val > (server_max := self.info.get_max_image_soft_tokens())
+        ):
+            raise ValueError(
+                f"max_soft_tokens={val} exceeds the server's {server_max}, "
+                "which is the limit when tower/connector LoRA is enabled."
+            )
+
         if "images" in hf_data:
             image_processor = self.info.get_hf_processor(**hf_kwargs).image_processor
             if not _get_do_resize(merged_kwargs, image_processor.do_resize):
