@@ -47,6 +47,7 @@ struct Args {
 struct Ctx {
   cudaStream_t stream;
   void* scratch;  // uninitialized at entry
+  int64_t num_sms;
 };
 void kernel_workspace(const Dims&, size_t* scratch_bytes);
 // enqueue on ctx.stream; no sync, no allocation

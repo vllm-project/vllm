@@ -17,6 +17,7 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
@@ -157,7 +158,7 @@ def kda_replayssm_step(
         norm_weight, query_start_loc, slot, ring_slot, num_accepted, ring_start,
         num_committed,
         conv_state, checkpoint, u_ring, k_ring, g_ring, out, lower_bound, scale,
-        norm_eps, scratch,
+        norm_eps, scratch, num_compute_units(x.device.index),
     )  # fmt: skip
 
 

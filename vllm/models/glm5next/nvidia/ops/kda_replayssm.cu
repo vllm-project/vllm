@@ -30,8 +30,6 @@ constexpr int TMAX = 9;
 static_assert(L + TMAX <= R, "ring too short for c + q appends");
 constexpr int NTHR = 256;
 constexpr float LOG2E = 1.4426950408889634f;
-// up to this many units (one CTA per SM) the fused weights come by bulk copy
-constexpr int FZ_UNITS = 148;
 
 __device__ __forceinline__ float fexp(float x) {
   return ptx::ex2_approx(x * LOG2E);
@@ -888,7 +886,8 @@ void kernel_run(const Args& x, const Ctx& ctx) {
   const bool ks_route = d.H == 16 && d.T == 6;
   const bool split = ks_route && M <= 16;
   const bool split_gate = ks_route && M >= 32 && M <= 64;
-  const bool fz = d.N * d.H <= FZ_UNITS && d.T == 6;
+  // up to one CTA per SM the fused weights come by bulk copy
+  const bool fz = d.N * d.H <= ctx.num_sms && d.T == 6;
   float* gz = static_cast<float*>(ctx.scratch);
   if (!fz) {
     ProjArgs p{};

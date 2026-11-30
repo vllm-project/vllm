@@ -48,7 +48,7 @@ void step_impl(TensorView x, TensorView beta, TensorView f_a, TensorView g_a,
                TensorView conv_state, TensorView checkpoint, TensorView u_ring,
                TensorView k_ring, TensorView g_ring, TensorView out,
                double lower_bound, double scale, double norm_eps,
-               TensorView scratch) {
+               TensorView scratch, int64_t num_sms) {
   check_ndim(x, "x", 4);
   check_ndim(conv_weight, "conv_weight", 4);
   check_ndim(slot, "slot", 1);
@@ -176,6 +176,7 @@ void step_impl(TensorView x, TensorView beta, TensorView f_a, TensorView g_a,
   ctx.stream = static_cast<cudaStream_t>(
       TVMFFIEnvGetStream(x.device().device_type, device));
   ctx.scratch = scratch.data_ptr();
+  ctx.num_sms = num_sms;
   kda_replayssm::kernel_run(args, ctx);
   cudaError_t err = cudaGetLastError();
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
