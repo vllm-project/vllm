@@ -177,7 +177,7 @@ class GuidanceBackend(StructuredOutputBackend):
             self.vllm_config.structured_outputs_config.disable_additional_properties
         )
         self.json_separators = (
-            self.vllm_config.structured_outputs_config.json_separators
+            self.vllm_config.structured_outputs_config.json_separators or (",", ":")
         )
 
         if not self.is_tokenizer_supported(self.tokenizer):
