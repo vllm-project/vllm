@@ -61,6 +61,7 @@ All2AllBackend = Literal[
     "moonep",
     "mori",
     "nixl_ep",
+    "mooncake_ep",
     "allgather_reducescatter",
     "alltoall_batched",
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
@@ -209,9 +210,9 @@ class EPLBConfig:
     Interval for logging the balancedness.
     """
     use_async: bool = True
-    """
-    Whether to use non-blocking EPLB.
-    """
+    """Whether to use non-blocking EPLB. Async policy computation runs in a
+    persistent CPU subprocess per worker. The policy and its CPU inputs must
+    be serializable. Synchronous and profiling calls stay in the worker."""
 
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
@@ -352,6 +353,7 @@ class ParallelConfig:
       EPv1 otherwise, picking the EPv1 inter-node kernel from the token budget
       (see `VLLM_MORI_DISPATCH_INTER_KERNEL_SWITCH_THRESHOLD`)
     - "nixl_ep": Use nixl-ep kernels
+    - "mooncake_ep": Use Mooncake EP low-latency kernels with elastic buffers
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
@@ -593,12 +595,12 @@ class ParallelConfig:
     Block_size should be divisible by cp_kv_cache_interleave_size.
 
     When --cp-kv-cache-interleave-size is omitted (None), the interleave size
-    is resolved automatically based on NIXL transfer requirements.
+    is resolved automatically based on NIXL or MoRIIO transfer requirements.
     Explicit settings take priority.
     """
 
     _allow_auto_resolve_cp_interleave_size: bool = True
-    """Whether NIXL may select the interleave size automatically."""
+    """Whether NIXL or MoRIIO may select the interleave size automatically."""
 
     data_parallel_index: int = Field(init=False)
     """Equal to the data parallel rank but not used for torch process groups
@@ -991,6 +993,7 @@ class ParallelConfig:
                 "mori_low_latency",
                 "mori",
                 "nixl_ep",
+                "mooncake_ep",
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
@@ -1013,6 +1016,7 @@ class ParallelConfig:
             in (
                 "deepep_low_latency",
                 "nixl_ep",
+                "mooncake_ep",
                 "alltoall_batched",
             )
             and self.enable_expert_parallel
