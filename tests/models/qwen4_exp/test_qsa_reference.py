@@ -25,6 +25,7 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     MLAAttentionSpec,
@@ -653,144 +654,94 @@ def test_qsa_compressed_metadata_keeps_dummy_slots_inert() -> None:
     assert metadata.k_work_metadata.tolist() == [[0, 0], [2, 0], [2, 1], [-1, -1]]
 
 
-_DRAFT_NUM_REQUESTS = 4
-_DRAFT_BLOCK_SIZE = 16
-_DRAFT_RING_CAPACITY = 8
-_DRAFT_COMPRESS_RATIO = 4
-_DRAFT_MAX_SEQ_LEN = 64
-# One captured batch, then a replayed batch with one padding request whose
-# draft steps advance every live request's sequence length by one. Each step
-# may also leave one live request unmapped (slot -1), as the runner does for a
-# token that another context-parallel rank stores.
-_DRAFT_CAPTURED_SEQ_LENS = [5, 8, 12, 63]
-_DRAFT_REPLAYED_STEPS = [
-    ([9, 3, 30, 0], None),
-    ([10, 4, 31, 0], None),
-    ([11, 5, 32, 0], 1),
-    ([12, 6, 33, 0], None),
-]
-
-
-def _draft_indexer_builder(cache_kind: str, device: torch.device):
-    if cache_kind == "circular":
-        spec = AttentionSpec(
-            block_size=_DRAFT_RING_CAPACITY,
+@requires_qsa_kernels
+@pytest.mark.parametrize("kind", ["circular", "compressed", "uncompressed"])
+def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
+    """Captured update_draft_decode_metadata() matches build() on new live inputs."""
+    num_reqs = 8
+    device = torch.device("cuda")
+    spec = (
+        AttentionSpec(
+            block_size=8,
             num_kv_heads=1,
-            head_size=64,
+            head_size=128,
             head_size_v=0,
             dtype=torch.bfloat16,
         )
-    else:
-        spec = MLAAttentionSpec(
-            block_size=_DRAFT_BLOCK_SIZE,
+        if kind == "circular"
+        else MLAAttentionSpec(
+            block_size=64,
             num_kv_heads=1,
-            head_size=64,
+            head_size=128,
             dtype=torch.bfloat16,
-            tokens_per_state=_DRAFT_COMPRESS_RATIO if cache_kind == "compressed" else 1,
+            tokens_per_state=4 if kind == "compressed" else 1,
         )
-    config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(
-            max_num_batched_tokens=64, max_num_seqs=_DRAFT_NUM_REQUESTS
-        ),
+    )
+    cfg = SimpleNamespace(
         speculative_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-    )
-    return QSAIndexerMetadataBuilder(spec, ["indexer"], config, device)
-
-
-def _draft_decode_batch(
-    seq_lens: list[int],
-    block_table: torch.Tensor,
-    unmapped_request: int | None = None,
-) -> SimpleNamespace:
-    """One query token per request; trailing zero lengths are padding."""
-    num_live = sum(seq_len > 0 for seq_len in seq_lens)
-    assert all(seq_len > 0 for seq_len in seq_lens[:num_live])
-    query_start_loc = torch.tensor(
-        [min(request, num_live) for request in range(len(seq_lens) + 1)],
-        dtype=torch.int32,
-    )
-    # The runner's group slots for the token at position seq_len - 1.
-    slots = [
-        int(block_table[request, (seq_len - 1) // _DRAFT_BLOCK_SIZE])
-        * _DRAFT_BLOCK_SIZE
-        + (seq_len - 1) % _DRAFT_BLOCK_SIZE
-        if seq_len > 0 and request != unmapped_request
-        else -1
-        for request, seq_len in enumerate(seq_lens)
-    ]
-    device = block_table.device
-    return SimpleNamespace(
-        num_actual_tokens=len(seq_lens),
-        num_reqs=len(seq_lens),
-        max_query_len=1,
-        max_seq_len=_DRAFT_MAX_SEQ_LEN,
-        query_start_loc=query_start_loc.to(device),
-        query_start_loc_cpu=query_start_loc,
-        seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
-        slot_mapping=torch.tensor(slots, dtype=torch.int64, device=device),
-        block_table_tensor=block_table.clone(),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64, max_num_seqs=16),
     )
 
+    def new_builder() -> QSAIndexerMetadataBuilder:
+        return QSAIndexerMetadataBuilder(spec, ["indexer"], cfg, device)  # type: ignore[arg-type]
 
-def _check_draft_steps_match_fresh_builds(cache_kind: str, run_update) -> None:
-    """Advance the runner buffers like a speculator and compare after updates."""
-    device = torch.device("cuda")
-    captured_table = torch.arange(1, 17, dtype=torch.int32, device=device).view(4, 4)
-    replayed_table = torch.arange(32, 16, -1, dtype=torch.int32, device=device)
-    replayed_table = replayed_table.view(4, 4)
-    replayed_table[-1] = 0  # The padding request sits on the null block.
-    builder = _draft_indexer_builder(cache_kind, device)
-    captured = _draft_decode_batch(_DRAFT_CAPTURED_SEQ_LENS, captured_table)
-    metadata = builder.build(0, captured)
-    run_update = run_update(builder, metadata)
-
-    for seq_lens, unmapped_request in _DRAFT_REPLAYED_STEPS:
-        step = _draft_decode_batch(seq_lens, replayed_table, unmapped_request)
-        # The replayed step arrives through the captured persistent buffers.
-        for name in ("query_start_loc", "seq_lens", "slot_mapping"):
-            getattr(captured, name).copy_(getattr(step, name))
-        captured.block_table_tensor.copy_(step.block_table_tensor)
-        run_update()
-
-        expected = _draft_indexer_builder(cache_kind, device).build(0, step)
-        for field in dataclasses.fields(expected):
-            actual_value = getattr(metadata, field.name)
-            expected_value = getattr(expected, field.name)
-            if isinstance(expected_value, torch.Tensor):
-                assert torch.equal(actual_value, expected_value), field.name
-            else:
-                assert actual_value == expected_value, field.name
-
-
-@requires_qsa_kernels
-@pytest.mark.parametrize("cache_kind", ["circular", "compressed", "uncompressed"])
-def test_qsa_indexer_draft_decode_update_matches_fresh_build(cache_kind: str) -> None:
     assert QSAIndexerMetadataBuilder.supports_draft_decode_metadata_update
+    builder = new_builder()
 
-    def eager_update(builder, metadata):
-        return lambda: builder.update_draft_decode_metadata(metadata)
+    qsl = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
+    seq_lens = torch.empty(num_reqs, dtype=torch.int32, device=device)
+    slots = torch.empty(num_reqs, dtype=torch.int64, device=device)
+    block_table = torch.empty(num_reqs, 16, dtype=torch.int32, device=device)
 
-    _check_draft_steps_match_fresh_builds(cache_kind, eager_update)
+    def make_common(live: int, base: int, unmap_req0: bool) -> CommonAttentionMetadata:
+        """`live` real requests padded to `num_reqs`, written into the same buffers."""
+        qsl_cpu = torch.arange(num_reqs + 1, dtype=torch.int32).clamp_max(live)
+        qsl.copy_(qsl_cpu)
+        pad = [0] * (num_reqs - live)
+        seq_lens.copy_(torch.tensor([base + 37 * i for i in range(live)] + pad))
+        live_slots = [1000 + 3 * i for i in range(live)]
+        if unmap_req0:
+            live_slots[0] = -1
+        slots.copy_(torch.tensor(live_slots + [-1] * (num_reqs - live)))
+        block_table.copy_(torch.randint(1, 1 << 12, block_table.shape))
+        return CommonAttentionMetadata(
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl_cpu,
+            seq_lens=seq_lens,
+            num_reqs=num_reqs,
+            num_actual_tokens=num_reqs,
+            max_query_len=1,
+            max_seq_len=1024,  # The decode-only update leaves it unchanged.
+            block_table_tensor=block_table,
+            slot_mapping=slots,
+        )
 
-
-@requires_qsa_kernels
-@pytest.mark.parametrize("cache_kind", ["circular", "compressed", "uncompressed"])
-def test_qsa_indexer_draft_decode_update_replays_in_cuda_graph(
-    cache_kind: str,
-) -> None:
-    """The update must be capturable: one capture serves every replayed step."""
-
-    def capture_update(builder, metadata):
-        # Compile the Triton kernel before capture.
+    metadata = builder.build(0, make_common(num_reqs, 128, False))
+    builder.update_draft_decode_metadata(metadata)  # Compile before capture.
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
         builder.update_draft_decode_metadata(metadata)
-        torch.accelerator.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            builder.update_draft_decode_metadata(metadata)
-        return graph.replay
 
-    _check_draft_steps_match_fresh_builds(cache_kind, capture_update)
+    fields = [f.name for f in dataclasses.fields(metadata)]
+    # Outputs the replay must rewrite; uncompressed slot_mapping aliases the input.
+    outputs = ["token_to_req", "logical_positions", "visible_blocks", "k_work_metadata"]
+    if kind != "uncompressed":
+        outputs.append("slot_mapping")
+    for live, base, unmap_req0 in ((5, 200, True), (5, 204, False), (8, 208, False)):
+        common = make_common(live, base, unmap_req0)
+        for name in outputs:
+            getattr(metadata, name).fill_(1 << 20)
+        graph.replay()
+        torch.accelerator.synchronize()
+        expected = new_builder().build(0, common)
+        for name in fields:
+            actual, want = getattr(metadata, name), getattr(expected, name)
+            if isinstance(want, torch.Tensor):
+                assert torch.equal(actual, want), name
+            else:
+                assert actual == want, name
 
 
 @requires_qsa_kernels
