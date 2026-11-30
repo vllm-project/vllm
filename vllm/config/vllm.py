@@ -3494,7 +3494,7 @@ class VllmConfig:
             )
         elif cache_config.kv_cache_host_pinned:
             unsupported = (
-                "kv_cache_host_pinned allocates its KV cache with cudaHostAlloc"
+                "kv_cache_host_pinned backs its KV cache with registered host memory"
             )
         elif self.parallel_config.enable_elastic_ep:
             unsupported = (

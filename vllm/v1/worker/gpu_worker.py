@@ -466,7 +466,7 @@ class Worker(WorkerBase):
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if tag == "kv_cache" and self.vllm_config.cache_config.kv_cache_host_pinned:
             self._check_host_pinned_kv_cache()
-            # allocate_kv_cache does its own cudaHostAlloc, outside any pool.
+            # The KV cache is registered host memory, outside any pool.
             return nullcontext()
 
         if (
