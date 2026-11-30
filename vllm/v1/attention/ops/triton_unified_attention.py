@@ -415,6 +415,8 @@ def kernel_unified_attention(
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
     V_ALIGN: tl.constexpr = 1,
+    USE_SET_MASK: tl.constexpr = False,
+    set_state_lens_ptr=None,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -677,6 +679,8 @@ def kernel_unified_attention(
             CHUNK_LOOKBACK,
             CHUNK_SIZE,
             MM_PREFIX_CLAMP_SW,
+            USE_SET_MASK,
+            set_state_lens_ptr,
         )
 
         # S : (BLOCK_M, TILE_SIZE)
@@ -1039,6 +1043,7 @@ def unified_attention(
     # WINDOW_SEGMENTS). Takes effect only for plain causal sliding windows;
     # False forces the whole-sequence split (for testing and A/B runs).
     window_aware_segments: bool = True,
+    set_state_lens=None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1048,7 +1053,7 @@ def unified_attention(
     # Sub-byte packed mode (INT4) needs a bespoke kernel (split-dot +
     # sub-byte unpack); everything else goes through the core kernel below.
     if kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
-        assert use_causal and not use_per_seq_causal, (
+        assert use_causal and not use_per_seq_causal and set_state_lens is None, (
             "INT4_PER_TOKEN_HEAD only supports causal attention"
         )
         from vllm.v1.attention.ops.int4_per_token_head import (
@@ -1110,6 +1115,9 @@ def unified_attention(
             )
 
     use_rswa = rswa_window is not None and rswa_prefix_lens is not None
+    use_set_mask = set_state_lens is not None
+    if use_set_mask and not use_mm_prefix:
+        raise ValueError("set_state_lens needs mm_prefix_range question ranges")
 
     use_alibi_slopes = alibi_slopes is not None
     use_qq_bias = qq_bias is not None
@@ -1554,6 +1562,8 @@ def unified_attention(
         v_cache_delta=v_cache_delta,
         K_ALIGN=k_align,
         V_ALIGN=v_align,
+        USE_SET_MASK=use_set_mask,
+        set_state_lens_ptr=set_state_lens if use_set_mask else seqused_k,
         **launch_kwargs,
     )
 
