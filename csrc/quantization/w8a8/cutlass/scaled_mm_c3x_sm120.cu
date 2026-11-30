@@ -14,12 +14,15 @@
 
 namespace {
 
-// On GB10 (SM121) these FP8 GEMMs slow down 2-3x once A outgrows the L2: an
-// 8192 x 16384 x 5120 GEMM (40 MiB of A) runs at 54 TFLOP/s against 170 when
-// split. Rows are independent, so a problem with more than 12 MiB of A runs as
-// row slices of at most 8 MiB of A, but at least 1024 rows to keep the SMs
-// busy. The output is the same bit for bit.
+// On GB10 (SM121) these FP8 GEMMs slow down 2-3x once A and B are both large:
+// an 8192 x 16384 x 5120 GEMM (40 MiB of A, 80 MiB of B) runs at 54 TFLOP/s
+// against 170 when split. Rows are independent, so a problem with more than
+// 12 MiB of A and more than 16 MiB of B runs as row slices of at most 8 MiB of
+// A, but at least 1024 rows to keep the SMs busy. With a smaller B there is no
+// slowdown and slicing only costs throughput. The output is the same bit for
+// bit.
 constexpr int64_t kGb10SplitABytes = 12 << 20;
+constexpr int64_t kGb10SplitBBytes = 16 << 20;
 constexpr int64_t kGb10SliceABytes = 8 << 20;
 constexpr int64_t kGb10MinSliceRows = 1024;
 
@@ -33,8 +36,9 @@ void cutlass_scaled_mm_sm120_fp8_rows(
       std::max(kGb10MinSliceRows, kGb10SliceABytes / row_bytes / 128 * 128);
   bool const per_token = a_scales.numel() != 1;
   // Per-token scales are sliced with the rows, so they must be laid out by row.
-  if (m * row_bytes <= kGb10SplitABytes || m <= slice ||
-      get_sm_version_num() != 121 || (per_token && a_scales.size(0) != m)) {
+  if (m * row_bytes <= kGb10SplitABytes || b.numel() <= kGb10SplitBBytes ||
+      m <= slice || get_sm_version_num() != 121 ||
+      (per_token && a_scales.size(0) != m)) {
     vllm::cutlass_scaled_mm_sm120_fp8(c, a, b, a_scales, b_scales, bias);
     return;
   }

@@ -1053,11 +1053,14 @@ if has_flashinfer():
     )
 
     # On GB10 (SM121), FlashInfer's CUTLASS NVFP4 GEMMs slow down 2-3x once A
-    # outgrows the L2 (an 8192 x 5120 x 17408 GEMM runs at 113 TFLOP/s against
-    # 290 when split). Rows are independent and the swizzled block scales come
-    # in 128-row tiles, so a problem with more than 12 MiB of A runs as row
-    # slices of at most 8 MiB of A, but at least 1024 rows, into one output.
+    # and B are both large (an 8192 x 5120 x 17408 GEMM runs at 113 TFLOP/s
+    # against 290 when split). Rows are independent and the swizzled block
+    # scales come in 128-row tiles, so a problem with more than 12 MiB of A and
+    # more than 16 MiB of B runs as row slices of at most 8 MiB of A, but at
+    # least 1024 rows, into one output. With a smaller B there is no slowdown
+    # and slicing only costs throughput.
     _GB10_SPLIT_A_BYTES = 12 << 20
+    _GB10_SPLIT_B_BYTES = 16 << 20
     _GB10_SLICE_A_BYTES = 8 << 20
     _GB10_MIN_SLICE_ROWS = 1024
 
@@ -1086,6 +1089,7 @@ if has_flashinfer():
         if (
             backend == "cutlass"
             and m * row_bytes > _GB10_SPLIT_A_BYTES
+            and B.numel() > _GB10_SPLIT_B_BYTES
             and m > rows_per_slice
             and not use_8x4_sf_layout
             and _is_gb10()
