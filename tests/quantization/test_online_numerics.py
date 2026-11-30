@@ -316,6 +316,10 @@ def test_online_linear_requantization_numerics(
                 assert isinstance(offline_method, QuarkOCP_MX)
                 assert isinstance(method, Mxfp4OnlineLinearMethod)
                 assert type(offline_method.ocp_mx_linear) is type(method.kernel)
+            if target == "fp8_per_block":
+                assert isinstance(method, Fp8PerBlockOnlineLinearMethod)
+                assert isinstance(offline_method, Fp8LinearMethod)
+                assert type(method.fp8_linear) is type(offline_method.fp8_linear)
             if target == "nvfp4_weight_only":
                 torch.testing.assert_close(
                     online_layer.weight_global_scale,
@@ -1427,10 +1431,11 @@ def _moe_weight_maxima(
         # Under TP every rank holds all experts, so the full weight is the reference.
         local = online_rank.shard(weight, projection)
         keepdim = target == "fp8_per_channel"
-        yield (
-            local.abs().amax(dim=dimensions, keepdim=keepdim),
-            weight.abs().amax(dim=dimensions, keepdim=keepdim),
-        )
+        local_max = local.abs().amax(dim=dimensions, keepdim=keepdim)
+        full_max = weight.abs().amax(dim=dimensions, keepdim=keepdim)
+        if target == "nvfp4_per_token":
+            local_max, full_max = local_max.float(), full_max.float()
+        yield local_max, full_max
 
 
 def _prepare_offline_moe(

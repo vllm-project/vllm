@@ -664,13 +664,24 @@ def convert_to_fp8_moe_kernel_format(
             stage_moe_weights_for_humming,
         )
 
-        scale_name = stage_moe_weights_for_humming(
-            layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
+        quant_config = _humming_fp8_weight_schema(layer, w13, w13_scale)
+        # A leftover `_inv` parameter may belong to the serialized source.
+        scale_name = (
+            "weight_scale_inv"
+            if quant_config["quant_method"] == "fp8"
+            else "weight_scale"
         )
-
-        convert_to_humming_moe_kernel_format(
-            layer, quant_config=_humming_fp8_weight_schema(layer, w13, w13_scale)
+        stage_moe_weights_for_humming(
+            layer,
+            w13,
+            w2,
+            w13_scale,
+            w2_scale,
+            w13_input_scale,
+            w2_input_scale,
+            scale_name=scale_name,
         )
+        convert_to_humming_moe_kernel_format(layer, quant_config=quant_config)
         if scale_name == "weight_scale_inv":
             # One param under both names: the loaded `_inv` holds the runtime scale.
             for prefix in ("w13", "w2"):

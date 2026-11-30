@@ -364,7 +364,8 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
         self.fp8_linear = init_fp8_linear_kernel(
             activation_quant_key=self.activation_quant_key,
             weight_quant_key=self.weight_quant_key,
-            weight_shape=layer.weight.shape,
+            # The checkpoint may store a packed weight with a smaller K.
+            weight_shape=(sum(output_partition_sizes), input_size_per_partition),
             input_dtype=self.input_dtype,
             out_dtype=self.out_dtype,
             module_name=self.__class__.__name__,

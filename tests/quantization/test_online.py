@@ -934,6 +934,8 @@ def serialize_nvfp4_experts(
         fp4_values, block_scale = ref_nvfp4_quant(weight, global_scale, block_size=16)
         packed_weights.append(_pack_e2m1(fp4_values))
         block_scales.append(block_scale.to(torch.float8_e4m3fn))
+        # _pack_e2m1 serializes both signs of zero as positive zero.
+        fp4_values = fp4_values.masked_fill(fp4_values == 0, 0.0)
         reconstructed_weights.append(
             (
                 fp4_values.reshape(*fp4_values.shape[:-1], -1, 16)
