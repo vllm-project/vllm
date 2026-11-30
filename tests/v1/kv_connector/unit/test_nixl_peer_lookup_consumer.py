@@ -161,10 +161,14 @@ def recv_entry(sched, request):
 # ---- lookup flow -----------------------------------------------------------
 
 
-def test_submit_once_then_none_while_pending():
+@pytest.mark.parametrize(
+    ("stage_params", "opted_out"),
+    [({}, False), ({"peer_stage": True}, False), ({"peer_stage": False}, True)],
+)
+def test_submit_once_then_none_while_pending(stage_params, opted_out):
     sched = make_consumer()
     client = sched._lookup_client
-    request = peer_request(cache_salt=None, kv_identity={"ignored": 1})
+    request = peer_request(cache_salt=None, kv_identity={"ignored": 1}, **stage_params)
     request.cache_salt = "salty"
 
     for _ in range(4):
@@ -183,6 +187,8 @@ def test_submit_once_then_none_while_pending():
     assert sent.lease_duration == sched._kv_lease_duration
     # A fresh correlation id per lookup, and the engine id for the probe cache.
     assert sent.lookup_id
+    # `peer_stage: false` sends a zero budget, so A never stages for it.
+    assert sent.reply_budget_s == (0.0 if opted_out else sched._peer_lookup_timeout)
     assert client.engine_ids == [ENGINE]
     assert sched.peer_lookup_stats.lookups == 1
     assert request.kv_transfer_params["peer_lookup"] is True

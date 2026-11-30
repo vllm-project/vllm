@@ -532,6 +532,7 @@ class PeerLookupInfo:
     connector: str
     connector_version: str
     layout_fingerprint: str
+    cpu_stage: bool = False
 
 
 @dataclass(slots=True)
@@ -629,6 +630,7 @@ ready_response = EngineCoreReadyResponse(
         connector="NixlConnector",
         connector_version="17",
         layout_fingerprint="abc123",
+        cpu_stage=True,
     ),
     supports_prompt_logprobs=False,
     allow_missing_mm_embeddings=True,

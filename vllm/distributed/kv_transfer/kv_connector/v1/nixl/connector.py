@@ -71,6 +71,9 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         NixlBaseConnectorWorker,
     )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_stage import (
+        PeerStageSource,
+    )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.engine import PeerLookupInfo
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -356,6 +359,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def set_engine_wakeup(self, callback: Callable[[], None]) -> None:
         if self.connector_scheduler is not None:
             self.connector_scheduler.set_engine_wakeup(callback)
+
+    def set_peer_stage_source(self, source: "PeerStageSource") -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.set_peer_stage_source(source)
 
     def take_events(self) -> Iterable["KVCacheEvent"]:
         # The core calls this exactly once per update_from_output, i.e. once

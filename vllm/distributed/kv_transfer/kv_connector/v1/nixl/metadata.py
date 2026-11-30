@@ -132,6 +132,10 @@ class PeerMissReason(enum.StrEnum):
     EVICTED = "evicted"  # Recently evicted: the router's index was stale.
     IDENTITY_MISMATCH = "identity_mismatch"  # The consumer must fail closed.
     PIN_REFUSED = "pin_refused"  # Cached, but the producer cannot hold it now.
+    # The producer had more blocks but could not stage them in time, so the hit
+    # was cut short. Only sent to a request that carried `reply_budget_s`: an
+    # older consumer cannot decode it.
+    STAGE_TIMEOUT = "stage_timeout"
 
 
 @dataclass
@@ -154,6 +158,9 @@ class LookupPinRequest:
     # Correlation id, echoed in the reply. The consumer drops a reply whose id
     # differs, and it lets a client share one socket between lookups.
     lookup_id: str | None = None
+    # Seconds the consumer will wait for the reply. None from a consumer that
+    # predates the field; it also cannot decode `PeerMissReason.STAGE_TIMEOUT`.
+    reply_budget_s: float | None = None
 
 
 @dataclass

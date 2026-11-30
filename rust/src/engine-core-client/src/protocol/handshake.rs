@@ -55,6 +55,9 @@ pub struct PeerLookupInfo {
     pub connector_version: String,
     /// Layout compatibility hash that peers must match.
     pub layout_fingerprint: String,
+    /// Whether the rank can copy blocks from its CPU offload tier on a lookup.
+    #[serde(default)]
+    pub cpu_stage: bool,
 }
 
 /// What the frontend needs to compute prompt block hashes itself, reported

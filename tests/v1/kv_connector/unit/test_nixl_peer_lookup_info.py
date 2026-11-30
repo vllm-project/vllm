@@ -60,7 +60,22 @@ def test_peer_lookup_info_values():
         connector="NixlConnector",
         connector_version=str(NIXL_CONNECTOR_VERSION),
         layout_fingerprint=COMPAT,
+        cpu_stage=False,
     )
+
+
+def test_cpu_stage_needs_a_source_that_can_stage_and_the_knob():
+    for peer_stage, source, expected in (
+        (True, SimpleNamespace(can_stage=True), True),
+        (True, SimpleNamespace(can_stage=False), False),
+        (True, None, False),
+        (False, SimpleNamespace(can_stage=True), False),
+    ):
+        sched = make_reporting_scheduler(peer_stage=peer_stage)
+        if source is not None:
+            sched.set_peer_stage_source(source)
+        info = sched.get_peer_lookup_info()
+        assert info is not None and info.cpu_stage is expected
 
 
 def test_peer_lookup_info_none_when_lookup_not_served():

@@ -3881,6 +3881,7 @@ async fn kv_event_sources_adds_peer_lookup_only_where_reported() {
             connector: "NixlConnector".to_string(),
             connector_version: "17".to_string(),
             layout_fingerprint: "abc123".to_string(),
+            cpu_stage: false,
         }),
         ..default_ready_response()
     };
@@ -3921,6 +3922,7 @@ async fn kv_event_sources_adds_peer_lookup_only_where_reported() {
                     "connector": "NixlConnector",
                     "connector_version": "17",
                     "layout_fingerprint": "abc123",
+                    "cpu_stage": false,
                 },
             }
         })

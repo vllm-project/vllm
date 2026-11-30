@@ -8,6 +8,7 @@ import queue
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -59,6 +60,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_stage import (
+        PeerStageSource,
+    )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.engine import PeerLookupInfo
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -68,6 +72,30 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _LISTENER_POLL_MS = 1000
+
+
+def parse_peer_stage_config(
+    extra: Callable[..., Any],
+) -> tuple[bool, float, float, float]:
+    """`(peer_stage, peer_stage_max_fraction, peer_stage_deadline,
+    peer_stage_recompute_tokens_per_s)` from the connector's extra config.
+    Raises ValueError for an out-of-range value."""
+    stage = bool(extra("peer_stage", False))
+    max_fraction = float(extra("peer_stage_max_fraction", 0.10))
+    deadline = float(extra("peer_stage_deadline", 1.5))
+    recompute_rate = float(extra("peer_stage_recompute_tokens_per_s", 10000.0))
+    if not 0.0 <= max_fraction <= 1.0:
+        raise ValueError(
+            f"peer_stage_max_fraction must be in [0, 1], got {max_fraction}"
+        )
+    if deadline <= 0.0:
+        raise ValueError(f"peer_stage_deadline must be positive, got {deadline}")
+    if recompute_rate < 0.0:
+        raise ValueError(
+            "peer_stage_recompute_tokens_per_s must be >= 0 (0 disables the "
+            f"recompute check), got {recompute_rate}"
+        )
+    return stage, max_fraction, deadline, recompute_rate
 
 
 @dataclass
@@ -90,6 +118,14 @@ class PeerLookupStats:
     # Pins whose lookup was cancelled, released on the peer / left to expire.
     orphans_released: int = 0
     orphans_unreleased: int = 0
+    # Producer side, CPU staging: blocks submitted for a copy, seconds from
+    # submit to the copy's report (the latest 1024 copies), how many pins were cut
+    # back or never staged by reason (deadline, failed, alloc, budget,
+    # skipped), and blocks still allocated for a copy that may be writing them.
+    staged_blocks: int = 0
+    stage_seconds: deque[float] = field(default_factory=lambda: deque(maxlen=1024))
+    stage_trimmed: dict[str, int] = field(default_factory=dict)
+    stage_draining_blocks: int = 0
 
     def record_miss(self, reason: str) -> None:
         self.misses[reason] = self.misses.get(reason, 0) + 1
@@ -115,7 +151,8 @@ class PeerLookupChannel:
     """
 
     def __init__(self) -> None:
-        self.inbox: queue.Queue[tuple[bytes, LookupPinRequest]] = queue.Queue()
+        # (identity, request, time.perf_counter() when the listener received it)
+        self.inbox: queue.Queue[tuple[bytes, LookupPinRequest, float]] = queue.Queue()
         self.outbox: queue.Queue[tuple[bytes, LookupPinReply]] = queue.Queue()
         # Whether this engine answers lookups at all.
         self.enabled = False
@@ -311,6 +348,15 @@ class NixlBaseConnectorScheduler:
         )
         self._peer_pin_serve_timeout = float(extra("peer_lookup_serve_timeout", 5.0))
         self._peer_lookup_timeout = float(extra("peer_lookup_timeout", 2.0))
+        (
+            self._peer_stage,
+            self._peer_stage_max_fraction,
+            self._peer_stage_deadline,
+            self._peer_stage_recompute_tokens_per_s,
+        ) = parse_peer_stage_config(extra)
+        # Set by `set_peer_stage_source` (MultiConnector) when a sibling
+        # connector can copy blocks from a CPU tier.
+        self._peer_stage_source: PeerStageSource | None = None
         self._lookup_client: PeerLookupClient | None = None
         self.peer_lookup_stats = PeerLookupStats()
         # (host, port) of a peer's side channel -> how to reach its engine; filled
@@ -373,6 +419,11 @@ class NixlBaseConnectorScheduler:
             connector=kv_transfer_config.kv_connector,
             connector_version=str(NIXL_CONNECTOR_VERSION),
             layout_fingerprint=self._compatibility_hash,
+            cpu_stage=(
+                self._peer_stage
+                and self._peer_stage_source is not None
+                and self._peer_stage_source.can_stage
+            ),
         )
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
@@ -392,6 +443,12 @@ class NixlBaseConnectorScheduler:
             max_pinned_fraction=self._peer_pin_max_fraction,
             min_free_fraction=self._peer_pin_min_free_fraction,
             max_pending_seconds=self._peer_pin_serve_timeout,
+            peer_stage=self._peer_stage,
+            peer_stage_max_fraction=self._peer_stage_max_fraction,
+            peer_stage_deadline=self._peer_stage_deadline,
+            peer_stage_recompute_tokens_per_s=(self._peer_stage_recompute_tokens_per_s),
+            stage_source=self._peer_stage_source,
+            stats=self.peer_lookup_stats,
         )
         if self._compatibility_hash is not None:
             self._peer_pins.set_compatibility_hash(self._compatibility_hash)
@@ -399,6 +456,12 @@ class NixlBaseConnectorScheduler:
             # The handshake metadata came first: re-encode it now that whether
             # lookups can be served is known.
             self.set_xfer_handshake_metadata(self._handshake_payloads)
+
+    def set_peer_stage_source(self, source: "PeerStageSource") -> None:
+        """Let lookups copy blocks held only in a CPU offload tier (`peer_stage`)."""
+        self._peer_stage_source = source
+        if self._peer_pins is not None:
+            self._peer_pins.set_stage_source(source)
 
     def _serves_peer_lookups(self) -> bool:
         """What the handshake payload advertises: lookups are enabled and a bound
@@ -415,10 +478,15 @@ class NixlBaseConnectorScheduler:
         if self._peer_pins is not None:
             self._peer_pins.on_step_processed()
 
-    def serve_peer_lookup(self, token: Any, request: LookupPinRequest) -> None:
+    def serve_peer_lookup(
+        self,
+        token: Any,
+        request: LookupPinRequest,
+        received_at: float | None = None,
+    ) -> None:
         """Scheduler thread only. The reply comes from take_peer_lookup_replies."""
         assert self._peer_pins is not None
-        self._peer_pins.serve(token, request)
+        self._peer_pins.serve(token, request, received_at)
 
     def take_peer_lookup_replies(self) -> list[tuple[Any, LookupPinReply]]:
         if self._peer_pins is None:
@@ -434,7 +502,7 @@ class NixlBaseConnectorScheduler:
         inbox = self._lookup.inbox
         while True:
             try:
-                identity, request = inbox.get_nowait()
+                identity, request, received_at = inbox.get_nowait()
             except queue.Empty:
                 return
             if self._peer_pins is None:
@@ -452,7 +520,7 @@ class NixlBaseConnectorScheduler:
                 )
                 self._lookup.wake()
                 continue
-            self.serve_peer_lookup(identity, request)
+            self.serve_peer_lookup(identity, request, received_at)
 
     def _flush_peer_lookup_replies(self) -> None:
         """Hand ready replies to the listener. Scheduler thread only."""
@@ -775,7 +843,7 @@ class NixlBaseConnectorScheduler:
                     )
                 )
                 return
-            lookup.inbox.put((identity, request))
+            lookup.inbox.put((identity, request, time.perf_counter()))
             lookup.notify_engine()
         else:
             logger.warning("Connection listener got unexpected message %s", msg)
@@ -916,6 +984,11 @@ class NixlBaseConnectorScheduler:
         if self._peer_pins is not None:
             # Ship pins together with the step that carries their reply, as a
             # finished prefill's send; the worker only tracks ids in both.
+            if self._peer_pins.stage_enabled:
+                assert self._peer_stage_source is not None
+                self._peer_pins.on_stage_results(
+                    self._peer_stage_source.take_peer_stage_results()
+                )
             new_sends = self._peer_pins.take_new_sends()
             self._reqs_need_send.update(new_sends)
             self._reqs_in_batch.update(new_sends)

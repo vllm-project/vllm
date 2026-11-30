@@ -126,6 +126,8 @@ class PeerLookupInfo:
     connector_version: str
     # Layout compatibility hash that `PeerPinServer` checks on each lookup.
     layout_fingerprint: str
+    # Whether this rank can copy blocks from its CPU offload tier on a lookup.
+    cpu_stage: bool = False
 
 
 @dataclass(slots=True)

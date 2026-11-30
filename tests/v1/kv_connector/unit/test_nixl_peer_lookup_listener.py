@@ -221,7 +221,7 @@ def test_miss_is_answered_in_the_first_cycle(served):
 def test_lookup_before_binding_is_pin_refused_not_stuck():
     manager, hashes = cached_manager()
     sched = make_wired_scheduler(manager)
-    sched._lookup.inbox.put((b"id", lookup(hashes, lookup_id="id-3")))
+    sched._lookup.inbox.put((b"id", lookup(hashes, lookup_id="id-3"), 0.0))
     assert sched.has_pending_push_work()
     make_wired_connector(sched).build_connector_meta(SchedulerOutput.make_empty())
     identity, reply = sched._lookup.outbox.get_nowait()
@@ -245,7 +245,7 @@ def test_pending_pin_times_out_with_pin_refused():
     server._max_pending_seconds = 5.0
     server.set_compatibility_hash(COMPAT)
 
-    sched._lookup.inbox.put((b"id", lookup(hashes, lookup_id="id-4")))
+    sched._lookup.inbox.put((b"id", lookup(hashes, lookup_id="id-4"), clock.now))
     # Scheduled but never processed (a stalled step): the fence cannot pass.
     connector.build_connector_meta(SchedulerOutput.make_empty())
     assert manager.num_pinned_blocks == len(hashes)
@@ -317,6 +317,7 @@ def test_base_connector_set_engine_wakeup_is_a_noop():
             ),
             lease_duration=30.0,
             lookup_id="id-1",
+            reply_budget_s=2.0,
         ),
         # From a consumer or producer that sends no id.
         LookupPinRequest(
@@ -338,6 +339,12 @@ def test_base_connector_set_engine_wakeup_is_a_noop():
             remote_block_ids=[],
             remote_request_id="pin-2",
             miss_reason=PeerMissReason.IDENTITY_MISMATCH,
+        ),
+        LookupPinReply(
+            hit_tokens=16,
+            remote_block_ids=[[3]],
+            remote_request_id="pin-3",
+            miss_reason=PeerMissReason.STAGE_TIMEOUT,
         ),
     ],
 )

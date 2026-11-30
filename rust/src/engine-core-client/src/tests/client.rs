@@ -4415,6 +4415,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             connector: "NixlConnector".to_string(),
             connector_version: "17".to_string(),
             layout_fingerprint: "abc123".to_string(),
+            cpu_stage: true,
         })
     );
     assert!(!legacy_ready.allow_missing_mm_embeddings);

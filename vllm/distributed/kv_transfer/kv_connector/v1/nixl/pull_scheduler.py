@@ -177,6 +177,13 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
 
     def _submit_peer_lookup(self, request: "Request", params: dict[str, Any]) -> None:
         num_blocks = request.num_prompt_tokens // self.block_size
+        # `peer_stage: false` opts this request out of CPU staging on A: a
+        # budget below A's margin makes it reply with the GPU part only.
+        reply_budget_s = (
+            0.0
+            if params.get("peer_stage", True) is False
+            else self._peer_lookup_timeout
+        )
         lookup = LookupPinRequest(
             block_hashes=[bytes(h) for h in request.block_hashes[:num_blocks]],
             identity=PeerKVIdentity(
@@ -187,6 +194,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             ),
             lease_duration=self._kv_lease_duration,
             lookup_id=uuid.uuid4().hex,
+            reply_budget_s=reply_budget_s,
         )
         host, port = params["remote_host"], params["remote_port"]
         self._peer_endpoints[(host, port)] = PeerEndpoint(

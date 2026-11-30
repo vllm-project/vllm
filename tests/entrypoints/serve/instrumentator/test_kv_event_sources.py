@@ -70,6 +70,7 @@ async def test_kv_event_sources_adds_peer_lookup_only_where_present():
         "connector",
         "connector_version",
         "layout_fingerprint",
+        "cpu_stage",
     }
 
 
