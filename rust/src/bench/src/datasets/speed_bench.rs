@@ -329,43 +329,31 @@ mod tests {
     use super::super::test_support::write_temp_jsonl;
     use super::*;
 
-    const PROMPT: &str = "Explain the difference between a process and a thread";
+    const PROMPT: &str = "a process and a thread";
 
-    /// Word-level HF tokenizer whose post-processor prepends BOS (id 0), like Llama's.
-    fn bos_tokenizer() -> TokenizerKind {
-        let mut vocab = serde_json::json!({"<s>": 0, "<unk>": 1});
-        for (i, w) in PROMPT.split(' ').enumerate() {
-            vocab[w] = (i + 2).into();
-        }
-        let bos = serde_json::json!({"SpecialToken": {"id": "<s>", "type_id": 0}});
-        let seq = serde_json::json!({"Sequence": {"id": "A", "type_id": 0}});
+    /// Word-level HF tokenizer that adds special tokens ([CLS] ... [SEP]).
+    fn special_tokens_tokenizer() -> TokenizerKind {
         let json = serde_json::json!({
             "version": "1.0",
-            "added_tokens": [{"id": 0, "content": "<s>", "single_word": false, "lstrip": false,
-                              "rstrip": false, "normalized": false, "special": true}],
             "pre_tokenizer": {"type": "Whitespace"},
-            "post_processor": {
-                "type": "TemplateProcessing",
-                "single": [bos, seq],
-                "pair": [bos, seq, {"Sequence": {"id": "B", "type_id": 1}}],
-                "special_tokens": {"<s>": {"id": "<s>", "ids": [0], "tokens": ["<s>"]}}
-            },
-            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}
+            "post_processor": {"type": "BertProcessing", "cls": ["[CLS]", 0], "sep": ["[SEP]", 1]},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]",
+                      "vocab": {"[CLS]": 0, "[SEP]": 1, "[UNK]": 2, "a": 3, "process": 4, "and": 5, "thread": 6}}
         });
         TokenizerKind::Local(Box::new(
             tokenizers::Tokenizer::from_str(&json.to_string()).unwrap(),
         ))
     }
 
-    /// Token IDs match the server's encoding of the text (BOS included) and are
-    /// truncated to max_input_len; prompt_len counts them.
+    /// Token IDs are the text's encoding with special tokens, truncated to
+    /// max_input_len; prompt_len counts them.
     #[test]
     fn test_token_ids_match_server_encoding() {
         let rows = serde_json::json!([{"turns": [PROMPT], "category": "c", "multiturn": false}]);
         let path = write_temp_jsonl("speed-bench-token-ids", &rows.to_string());
-        let tokenizer = bos_tokenizer();
+        let tokenizer = special_tokens_tokenizer();
         let expected = tokenizer.encode(PROMPT, true).unwrap();
-        assert_eq!(expected[0], 0);
+        assert_eq!(expected, [0, 3, 4, 5, 3, 6, 1]);
         for max_len in [None, Some(4)] {
             let reqs = load_speed_bench_dataset(
                 &tokenizer, &path, 1, 8, 0, "sb-", None, true, true, max_len, true,
