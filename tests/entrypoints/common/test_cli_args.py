@@ -297,6 +297,7 @@ def test_enable_auto_choice_passes_with_tool_call_parser(serve_parser):
         ([], None),
         (["--disable-log-logo"], True),
         (["--no-disable-log-logo"], False),
+        (["--enable-log-logo"], False),
     ],
 )
 def test_disable_log_logo(serve_parser, cli_args, expected):

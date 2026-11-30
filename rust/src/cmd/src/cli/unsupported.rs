@@ -402,7 +402,7 @@ pub struct ServerUnsupportedArgs {
     /// startup logo.
     #[arg(
         long,
-        visible_alias = "no-disable-log-logo",
+        aliases = ["no-disable-log-logo", "enable-log-logo"],
         default_missing_value = "true",
         num_args = 0..=1,
         hide = true
