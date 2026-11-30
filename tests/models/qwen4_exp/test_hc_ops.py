@@ -207,47 +207,41 @@ def test_hc_down_silu_sm100(num_tokens: int) -> None:
     torch.testing.assert_close(actual_inj, expected_inj, atol=1e-2, rtol=1e-2)
 
 
-# Cover the serving cutoff and the Blackwell CTA-pair boundary.
+# (hidden, rank, dtype): the model's shape, and one the generic kernels also take
+# (rank 96 skips the shared-memory row padding).
+MODEL_SHAPE = (HIDDEN_SIZE, LORA_RANK, torch.bfloat16)
+OTHER_SHAPE = (1024, 96, torch.float16)
+# The serving cutoff and the Blackwell CTA-pair boundary.
+LARGE_M = [1, 512, 1023, 1599, 1600, 4097]
+# Each small-M row-group count (1-4), with partial and full tiles.
+SMALL_M = [1, 9, 17, 32, 64]
+
+
 @pytest.mark.parametrize(
-    "kernel,num_tokens",
+    "kernel,num_tokens,shape",
     [
-        pytest.param(hc_up_gate_mix_sm100, m, marks=requires_hc_up_gate_mix_sm100)
-        for m in [1, 512, 1023, 1599, 1600, 4097]
+        pytest.param(
+            hc_up_gate_mix_sm100, m, MODEL_SHAPE, marks=requires_hc_up_gate_mix_sm100
+        )
+        for m in LARGE_M
     ]
     + [
-        pytest.param(hc_up_gate_mix_sm90, m, marks=requires_hc_up_gate_mix_sm90)
-        for m in [1, 512, 1023, 1599, 1600, 4097]
+        pytest.param(hc_up_gate_mix_sm90, m, s, marks=requires_hc_up_gate_mix_sm90)
+        for m in LARGE_M
+        for s in (MODEL_SHAPE, OTHER_SHAPE)
     ]
-    # Each small-M row-group count (1-4), with partial and full tiles.
-    + [pytest.param(hc_up_gate_mix_small_m, m) for m in [1, 9, 17, 32, 64]],
-)
-def test_hc_up_gate_mix(kernel, num_tokens: int) -> None:
-    # lowrank is a column slice of the merged down+inject output, as in the model.
-    gen = torch.Generator(device="cuda").manual_seed(0)
-    kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
-    down = torch.randn(num_tokens, DOWN_N, **kwargs)
-    lowrank = down[:, :LORA_RANK]
-    xn = torch.randn(num_tokens, HYPER_HIDDEN_SIZE, **kwargs)
-    w_up = torch.randn(HYPER_HIDDEN_SIZE, LORA_RANK, **kwargs) * LORA_RANK**-0.5
-
-    actual = kernel(lowrank, xn, w_up)
-    expected = hc_gate_mix(xn, F.linear(lowrank, w_up), HC)
-
-    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.parametrize(
-    "kernel,num_tokens",
-    [
-        pytest.param(hc_up_gate_mix_small_m, 17),
-        pytest.param(hc_up_gate_mix_sm90, 600, marks=requires_hc_up_gate_mix_sm90),
+    + [
+        pytest.param(hc_up_gate_mix_small_m, m, s)
+        for m in SMALL_M
+        for s in (MODEL_SHAPE, OTHER_SHAPE)
     ],
 )
-def test_hc_up_gate_mix_other_shapes(kernel, num_tokens: int) -> None:
-    hidden, rank = 1024, 64
+def test_hc_up_gate_mix(kernel, num_tokens: int, shape) -> None:
+    hidden, rank, dtype = shape
     gen = torch.Generator(device="cuda").manual_seed(0)
-    kwargs = dict(dtype=torch.float16, device="cuda", generator=gen)
-    lowrank = torch.randn(num_tokens, rank, **kwargs)
+    kwargs = dict(dtype=dtype, device="cuda", generator=gen)
+    # lowrank is a column slice of the merged down+inject output, as in the model.
+    lowrank = torch.randn(num_tokens, rank + 16, **kwargs)[:, :rank]
     xn = torch.randn(num_tokens, HC * hidden, **kwargs)
     w_up = torch.randn(HC * hidden, rank, **kwargs) * rank**-0.5
 
