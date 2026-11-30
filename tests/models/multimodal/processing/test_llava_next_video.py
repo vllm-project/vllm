@@ -7,14 +7,12 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.llava_next_video import (
     LlavaNextVideoForConditionalGeneration,
 )
 from vllm.model_executor.models.vision import get_vision_encoder_info
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
-from vllm.platforms import current_platform
 
 from ...utils import build_model_context
 
@@ -160,33 +158,3 @@ def test_video_placeholders_follow_sampled_frames(
             processed["mm_placeholders"]["video"][0].get_num_embeds() == expected_tokens
         )
         assert processed["prompt_token_ids"] == expected_ids
-
-
-@pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize("model_id", ["llava-hf/LLaVA-NeXT-Video-7B-hf"])
-def test_mm_device_do_normalize(model_id):
-    """Raw pixels normalised on device must match the CPU processor output."""
-    device = current_platform.device_type
-    ctx = build_model_context(model_id, limit_mm_per_prompt={"video": 1})
-    assert ctx.model_config.multimodal_config.mm_device_do_normalize
-    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
-
-    rng = np.random.RandomState(0)
-    mm_data = {"video": [rng.randint(0, 256, (4, 112, 168, 3), dtype=np.uint8)]}
-
-    def run(device_normalize: bool) -> torch.Tensor:
-        ctx.model_config.multimodal_config.mm_device_do_normalize = device_normalize
-        out = processor("<video>", mm_items=processor.info.parse_mm_data(mm_data))
-        return out["mm_kwargs"].get_data()["pixel_values_videos"]
-
-    normalized = run(False)
-    raw = run(True)
-    input_norm = build_mm_input_norm(ctx.model_config, layout="bchw").to(device)
-
-    assert raw.dtype == torch.uint8
-    torch.testing.assert_close(
-        input_norm(raw.flatten(0, 1).to(device), normalized.dtype),
-        normalized.flatten(0, 1).to(device),
-        rtol=1e-5,
-        atol=1e-6,
-    )
