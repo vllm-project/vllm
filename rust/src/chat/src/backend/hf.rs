@@ -561,6 +561,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unset_template_kwargs_leave_defaults_in_place() {
+        // `null` leaves a key unset, like Python's `merge_kwargs`; `"auto"` is
+        // an ordinary value (Python unsets it too).
+        let unset_kwargs = || {
+            HashMap::from([
+                ("enable_thinking".to_string(), serde_json::Value::Null),
+                ("mode".to_string(), serde_json::json!("auto")),
+                ("extra".to_string(), serde_json::Value::Null),
+            ])
+        };
+
+        const TOKENIZER_CONFIG: &str =
+            r#"{"chat_template":"{{ enable_thinking }}|{{ mode }}|{{ extra is defined }}"}"#;
+        let backend = HfChatBackend::from_resolved_model_files(
+            resolved_files(r#"{"model_type":"llama"}"#, TOKENIZER_CONFIG),
+            "test-model".to_string(),
+            LoadModelBackendsOptions {
+                default_chat_template_kwargs: HashMap::from([
+                    ("enable_thinking".to_string(), serde_json::json!(false)),
+                    ("mode".to_string(), serde_json::json!("strict")),
+                ]),
+                ..Default::default()
+            },
+            test_tokenizer(),
+        )
+        .unwrap();
+        let mut request = request_with_user_text("hello");
+        request.chat_options.template_kwargs = unset_kwargs();
+        let prepared = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+            .prepare_for_tokenization(request)
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.prompt,
+            Prompt::Text("False|auto|False".to_string())
+        );
+
+        // Native renderers read the same canonical kwargs, so an unset toggle
+        // is not a malformed one.
+        let backend = backend_for_selection(
+            RendererSelection::Auto,
+            r#"{"model_type":"deepseek_v4"}"#,
+            "{}",
+        );
+        let mut request = request_with_user_text("hello");
+        request.chat_options.template_kwargs = unset_kwargs();
+        crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+            .prepare_for_tokenization(request)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn only_hf_renderer_accepts_chat_template() {
         use RendererSelection::Auto;
 

@@ -224,11 +224,8 @@ fn sampling_params(label_ids: &[u32]) -> vllm_text::SamplingParams {
 /// label is the reply's first token.
 fn thinking_off(kwargs: Option<HashMap<String, Value>>) -> HashMap<String, Value> {
     let mut merged = HashMap::from([("enable_thinking".to_owned(), Value::Bool(false))]);
-    // Like Python's `merge_kwargs`, `null` and `"auto"` leave a value unset.
-    merged.extend(
-        (kwargs.unwrap_or_default().into_iter())
-            .filter(|(_, value)| !value.is_null() && value.as_str() != Some("auto")),
-    );
+    // `null` leaves a value unset, as on every chat route.
+    merged.extend((kwargs.unwrap_or_default().into_iter()).filter(|(_, value)| !value.is_null()));
     merged
 }
 

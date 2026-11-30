@@ -525,6 +525,15 @@ impl ChatOptions {
             GenerationPromptMode::ContinueFinalAssistant
         )
     }
+
+    /// Bring the request's `chat_template_kwargs` to their canonical form
+    /// before any renderer or parser reads them: a `null` value leaves its key
+    /// unset, so server defaults and values derived from typed fields apply,
+    /// as in Python's `merge_kwargs`. Python also unsets `"auto"`; here it is
+    /// an ordinary value, since the template owns what its kwargs mean.
+    pub(crate) fn normalize_template_kwargs(&mut self) {
+        self.template_kwargs.retain(|_, value| !value.is_null());
+    }
 }
 
 /// Tool-choice semantics supported by `vllm-chat`.
