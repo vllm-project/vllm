@@ -28,8 +28,8 @@ MAX_TOKENS = 64
 MAX_ROWS = 16
 # the served max_num_seqs: a full step of each is one of the widths (MAX_ROWS)
 MAX_SEQS = (1, 2, 4, 8)
-# a DSA model's rows at any other max_num_seqs: single-launch steps up to 8 rows,
-# wider steps run vLLM's decode (``step_reasons``)
+# a DSA model's rows at any other max_num_seqs without wide steps: single-launch
+# steps up to 8 rows, wider steps run vLLM's decode (``step_reasons``)
 FALLBACK_ROWS = 8
 # M1c's qlens: DCP1 runs only them (AITER's asm decode at DCP1 is not served)
 M1C_QLENS = (4, 8)
@@ -136,10 +136,12 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
 
 
 def wide_capable(vllm_config) -> bool:
-    """Kimi-K3.1 spec verify at 6 or 8 rows a request, max_num_seqs in MAX_SEQS:
-    steps past MAX_ROWS run the KDA layers' wide launches (``VLLM_KIMI_SD_WIDE=0``:
-    vLLM's decode), which write per-position states or, with ReplaySSM, the
-    layers' rings. Any other max_num_seqs keeps the FALLBACK_ROWS steps only."""
+    """Kimi-K3.1 spec verify at q rows a request (``wide.WIDE_Q``), any
+    max_num_seqs: steps past MAX_ROWS run the KDA layers' wide launches
+    (``VLLM_KIMI_SD_WIDE=0``: vLLM's decode), which write per-position states or,
+    with ReplaySSM, the layers' rings. The widths are whole requests up to
+    max_num_seqs, of the buckets built and the FULL graphs captured
+    (``wide.wide_widths``); a step of any other width runs vLLM's decode."""
     import os
 
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import WIDE_Q
@@ -149,7 +151,6 @@ def wide_capable(vllm_config) -> bool:
         os.environ.get("VLLM_KIMI_SD_WIDE", "1") != "0"
         and spec is not None
         and spec.num_speculative_tokens + 1 in WIDE_Q
-        and vllm_config.scheduler_config.max_num_seqs in MAX_SEQS
         and dsa_model(vllm_config.model_config.hf_text_config)
     )
 

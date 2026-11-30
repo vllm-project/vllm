@@ -18,7 +18,19 @@ producer of its partial (the o_proj GEMM, the MoE tail with the aux-stream share
 experts joined before the latent kernel, the DSA aux-stream join) completes before it
 is launched (data dependencies), so no other kernel is resident while it runs; it is
 only ever launched on the compute stream.
+
+Specialized decode (`decode_backend=latency_specialized`): the route stays on for the
+layers vLLM runs (`VLLM_KIMI_SD_ATTNRES_AR`, default 1; `sd_allowed`). Which layers
+run a specialized decode kernel changes from step to step (`Step.layer`), so the
+deferral across layers is decided per step in `KimiLinearModel.forward`, not fixed at
+load: a kernel takes and returns the reduced delta, as with the route off. A partial
+going into a kernel is all-reduced first (`reduce`); a kernel's output is never a
+partial; and a vLLM layer that a kernel calls itself returns the reduced sum. The
+o_proj -> MLP AttnRes deferral stays inside one vLLM layer, and the kernels never call
+o_proj (they read its weight), so it holds in every step.
 """
+
+import os
 
 import torch
 
@@ -39,6 +51,17 @@ def unsupported_reason(vllm_config) -> str | None:
     if vllm_config.model_config.dtype != torch.bfloat16:
         return "needs bf16"
     return None
+
+
+def sd_allowed() -> bool:
+    """`VLLM_KIMI_SD_ATTNRES_AR` (default 1): keep the route for the layers vLLM runs
+    under the specialized decode. 0: off on every layer, as before."""
+    return os.environ.get("VLLM_KIMI_SD_ATTNRES_AR", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
 
 
 def enabled(vllm_config) -> bool:

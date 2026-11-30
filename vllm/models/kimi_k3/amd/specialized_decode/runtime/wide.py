@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Wide steps of the KDA layers: 16 < rows <= 64 (Kimi-K3.1, q = 6 or 8 rows a
-request), one persistent launch a KDA layer (``mono/wide/layer.py``, from
+"""Wide steps of the KDA layers: 16 < rows <= 64 (Kimi-K3.1, q = 5, 6 or 8 rows
+a request), one persistent launch a KDA layer (``mono/wide/layer.py``, from
 sgl-project/sgl-amd-mono's ``kimi_k31``):
 
     MoE tail (layer i - 1) -> attention AttnRes -> in_proj -> KDA -> o_proj ->
@@ -20,7 +20,8 @@ The column bank takes vLLM's blocks once a step; an AttnRes block-write layer
 the column bank in-kernel (its prefix restarts at the attention output), and the
 host writes the same block, the stream entering the layer, into vLLM's bank.
 
-Widths: q x {2, .., 8} requests in (16, 64] (q = 8: 24, 32, .. 64 rows), those
+Widths: q x {2, .., 8} requests in (16, 64] (q = 8: 24, 32, .. 64 rows; q = 5:
+20, 25, .. 40), up to max_num_seqs requests, those
 a FULL decode graph is captured for
 (``runtime.specialized_decode_config``); a FULL graph of fewer requests pads
 whole requests (null state slot, one accepted token), as vLLM's stock decode
@@ -42,7 +43,7 @@ from vllm.triton_utils import tl, triton
 TP, H, SL, LAT, E, NF = 8, 7168, 896, 3584, 896, 2096
 NBK = 8  # the bank's AttnRes blocks (cdiv(93, 12))
 MAX_GROUPS = 8  # KV cache groups of KDA layers a step's metadata buffer holds
-WIDE_Q = (6, 8)  # rows a request (sgl-amd-mono's SUPPORTED_L)
+WIDE_Q = (5, 6, 8)  # rows a request (sgl-amd-mono's SUPPORTED_L since #220)
 REQ_BUCKETS = (2, 3, 4, 5, 6, 7, 8)  # requests a width holds
 NARROW, MAX_WIDE = 16, 64
 # row tile -> GEMM configs (latent up, in_proj, o_proj, MoE front, shared down)

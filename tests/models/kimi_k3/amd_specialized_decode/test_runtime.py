@@ -479,16 +479,31 @@ def test_dsa_unserved_max_num_seqs_fall_back(
         (8, 8, 7, (8, 16), (24, 32, 40, 48, 56, 64)),
         (1, 4, 5, (6, 12), (18, 24)),
         (1, 2, 7, (8, 16), ()),
-        # any other max_num_seqs: no wide steps, the FALLBACK_ROWS steps
-        (1, 48, 5, (6,), ()),
-        (1, 6, 7, (8,), ()),
+        # any other max_num_seqs: the wide steps up to max_num_seqs requests
+        (1, 3, 7, (8, 16), (24,)),
+        (8, 5, 7, (8, 16), (24, 32, 40)),
+        (1, 6, 7, (8, 16), (24, 32, 40, 48)),
+        (8, 7, 7, (8, 16), (24, 32, 40, 48, 56)),
+        (8, 6, 5, (6, 12), (18, 24, 30, 36)),
+        # more than 8 requests: their steps run vLLM's decode
+        (8, 16, 7, (8, 16), (24, 32, 40, 48, 56, 64)),
+        (1, 48, 5, (6, 12), (18, 24, 30, 36, 42, 48)),
+        # 5 rows a request (DSpark k = 4)
+        (8, 8, 4, (5, 10, 15), (20, 25, 30, 35, 40)),
+        (8, 4, 4, (5, 10, 15), (20,)),
+        (8, 3, 4, (5,), ()),
+        (8, 16, 4, (5, 10, 15), (20, 25, 30, 35, 40)),
+        # no wide launch at 4 rows a request: the FALLBACK_ROWS steps
+        (8, 8, 3, (4, 8), ()),
+        (8, 48, 3, (4, 8), ()),
     ],
 )
 def test_dsa_wide_steps_keep_narrow_steps_up_to_max_rows(
     on_mi355x, dcp, seqs, k, want, wide
 ):
-    """Kimi-K3.1 at 6 or 8 rows a request and max_num_seqs 4 or 8 serves wide
-    steps past MAX_ROWS and its narrow steps up to MAX_ROWS."""
+    """Kimi-K3.1 at 5, 6 or 8 rows a request serves wide steps past MAX_ROWS (2
+    .. 8 requests, up to max_num_seqs, at any max_num_seqs) and its narrow steps
+    up to MAX_ROWS."""
     cfg = _dsa_step(dcp, seqs, k)
     assert runtime.unsupported(cfg) == []
     dc = specialized_decode_config(cfg)
@@ -677,6 +692,14 @@ def test_recoverssm_records_are_refused(on_mi355x, monkeypatch):
         (8, 2, None, ()),
         (6, 8, None, (18, 24, 30, 36, 42, 48)),
         (6, 8, (1, 2, 4, 6, 7, 8), (24, 36, 42, 48)),
+        (5, 8, None, (20, 25, 30, 35, 40)),
+        (5, 8, (1, 2, 4, 8), (20, 40)),
+        (5, 8, (1, 2, 3, 4, 5, 6, 7, 8), (20, 25, 30, 35, 40)),
+        (5, 6, None, (20, 25, 30)),
+        (5, 3, None, ()),
+        (5, 16, None, (20, 25, 30, 35, 40)),
+        (8, 16, None, (24, 32, 40, 48, 56, 64)),
+        (8, 16, tuple(range(1, 17)), (24, 32, 40, 48, 56, 64)),
         (4, 8, None, ()),
     ],
 )
@@ -721,6 +744,33 @@ def test_wide_widths_follow_the_decode_graphs(on_mi355x, sizes, want):
     assert runtime.unsupported(cfg) == []
     dc = specialized_decode_config(cfg)
     assert dc is not None and dc.wide == want and dc.widths == (8, 16)
+
+
+@pytest.mark.parametrize(
+    "seqs, sizes, want",
+    [
+        (8, list(range(1, 9)), (20, 25, 30, 35, 40)),
+        (8, [1, 2, 4, 8], (20, 40)),
+        (6, [1, 2, 3, 4, 5, 6], (20, 25, 30)),
+        (6, [1, 2, 4, 6], (20, 30)),
+    ],
+)
+def test_q5_wide_widths_follow_the_decode_graphs(on_mi355x, seqs, sizes, want):
+    """DSpark k = 4 at DCP8 (the loop's nst 4): the wide widths of its captured
+    request counts, 5-row requests, at max_num_seqs 8 and 6 alike."""
+    cfg = _dsa_step(8, seqs, 4)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = sizes
+    assert runtime.unsupported(cfg) == []
+    assert runtime.wide_capable(cfg)
+    dc = specialized_decode_config(cfg)
+    assert dc is not None and dc.wide == want and dc.widths == (5, 10, 15)
+
+
+def test_wide_needs_its_q():
+    """No wide launch at 4 or 16 rows a request, nor with VLLM_KIMI_SD_WIDE=0."""
+    assert not runtime.wide_capable(_dsa_step(8, 8, 3))
+    assert not runtime.wide_capable(_dsa_step(8, 1, 15))
+    assert runtime.wide_capable(_dsa_step(8, 5, 4))
 
 
 @pytest.mark.parametrize(
@@ -801,6 +851,42 @@ def test_plan_runs_the_kernels_of_its_width(monkeypatch):
 def test_plan_runs_other_steps_stock(monkeypatch, mode, tokens, md, intermediate):
     decode = _decode(monkeypatch, mode, md)
     assert decode.plan(torch.zeros(tokens), intermediate) is None
+
+
+def _q5_metadata(requests: int):
+    """``requests`` uniform spec-verify requests of 5 rows."""
+    return _kda_metadata(
+        spec_sequence_masks=torch.ones(requests, dtype=torch.bool),
+        num_spec_decodes=requests,
+        spec_state_indices_tensor=torch.zeros(requests, 5, dtype=torch.int32),
+        uniform_spec_sequence_length=5,
+    )
+
+
+@pytest.mark.parametrize(
+    "requests, served",
+    [(1, True), (3, True), (4, True), (5, False), (6, True), (7, False), (8, False)],
+)
+def test_plan_serves_the_built_widths_only(monkeypatch, requests, served):
+    """max_num_seqs 6 at 5 rows a request, FULL graphs of 1, 2, 3, 4 and 6
+    requests: kernels at 5, 10, 15 (narrow), 20 and 30 rows (wide); a step of 5
+    requests (an uncaptured count, as eager) or past max_num_seqs runs vLLM's
+    layers."""
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import wide_widths
+
+    decode = _decode(monkeypatch, md=_q5_metadata(requests))
+    decode.config = DecodeConfig(
+        q=5, max_num_seqs=6, wide=wide_widths(5, 6, (1, 2, 3, 4, 6))
+    )
+    assert (decode.config.widths, decode.config.wide) == ((5, 10, 15), (20, 30))
+    decode.kernels = {
+        w: {1: _Kernel()}  # type: ignore[dict-item]
+        for w in decode.config.widths + decode.config.wide
+    }
+    step = decode.plan(torch.zeros(5 * requests), None)
+    assert (step is not None) is served
+    if served:
+        assert step.layer(1)(None, None, None, None) == ("kernel", 5 * requests)
 
 
 def test_plan_runs_stock_before_a_kv_cache_is_bound(monkeypatch):

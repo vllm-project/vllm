@@ -60,8 +60,9 @@ to its 16 rows (with the indexer's scoring and top-k it beats the front there:
 run M1. Eligible KDA layers retain K1/K2. Prefill and unsupported decode batches
 use the standard layer path.
 
-**Wide steps** (Kimi-K3.1 spec verify at 6 or 8 rows a request, 16 < rows <= 64:
-2 .. 8 requests of q rows, e.g. 24, 32, .. 64 at DSpark k = 7; under FULL decode
+**Wide steps** (Kimi-K3.1 spec verify at 5, 6 or 8 rows a request, any
+`--max-num-seqs`, 16 < rows <= 64: 2 .. 8 requests of q rows, up to max_num_seqs
+of them, e.g. 24, 32, .. 64 at DSpark k = 7, 20, 25, .. 40 at k = 4; under FULL decode
 graphs the captured request counts only; the GEMMs take the smallest 16, 32 or
 64-row tile that holds the rows): each KDA layer is
 one persistent launch from sgl-project/sgl-amd-mono's K3.1 wide path
@@ -234,10 +235,11 @@ no KV cache interleave (it writes the slots vLLM maps), but at DCP8 vLLM's AITER
 MLA backend serves DSpark at interleave 1 only. A DSA model (Kimi-K3.1) runs no
 M1, so none of the DCP1 limits apply to it; at any other max_num_seqs it serves
 steps up to 8 rows (`FALLBACK_ROWS`) and runs wider steps with vLLM's decode.
-Kimi-K3.1 at 5 or 7 speculative tokens serves steps up to 64 rows (the wide
-steps; pass their widths, e.g. 24, 32, 40, 48, 56 and 64, in
-`--cudagraph-capture-sizes`; a step of an uncaptured request count is padded),
-its narrow steps up to 16.
+Kimi-K3.1 at 4, 5 or 7 speculative tokens and any max_num_seqs serves steps up
+to 64 rows (the wide steps of 2 .. 8 requests, at most max_num_seqs; pass their
+widths, e.g. 24, 32, 40, 48, 56 and 64, in `--cudagraph-capture-sizes`; a step
+of an uncaptured request count is padded), its narrow steps up to 16; steps of
+more requests run vLLM's decode.
 
 M1 also needs the `ROCM_AITER_MLA` attention backend (it reads AITER MLA's decode
 metadata), an fp8 E4M3 KV cache (`fp8` or `fp8_e4m3`) and MLA's W_UK / W_UV as
