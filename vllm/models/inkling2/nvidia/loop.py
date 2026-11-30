@@ -128,7 +128,7 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
         with its row of `norm_weight` `(S, D)`: bf16 `(S, T, D)`."""
         down = self.controller_down[streams]
         up = self.controller_gain_forget[streams]
-        if use_fused_controller(message):
+        if use_fused_controller(message, down):
             return fused_controller(dest, message, down, up, norm_weight, norm_eps)
         pair = pair_rms_norm(dest, message)
         if use_sm12x_bf16_ll_gemm(pair, down):

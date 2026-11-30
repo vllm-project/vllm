@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 import torch
 
+from vllm import envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 
@@ -242,12 +243,23 @@ def _controller_norm_kernel(
     tl.store(Out + (s * T + t) * D + cols, y.to(Out.dtype.element_ty), mask)
 
 
-def use_fused_controller(message: torch.Tensor) -> bool:
-    """Small batches on SM8x and SM90. SM10x gains little over cuBLAS and
-    SM12x runs the controllers on `sm12x_bf16_ll_gemm` and the unfused blend."""
-    return 0 < message.shape[1] <= FUSED_MAX_TOKENS and (
-        current_platform.is_device_capability_family(80)
-        or current_platform.is_device_capability(90)
+def use_fused_controller(message: torch.Tensor, down: torch.Tensor) -> bool:
+    """Small batches on SM8x and SM90, for power-of-two gate ranks of at least
+    16 (the blend's `tl.dot` over the rank). Off in batch-invariant mode:
+    batches over `FUSED_MAX_TOKENS` tokens take the unfused path, which
+    rounds differently, so a row would change with the batch. SM10x gains
+    little over cuBLAS and SM12x runs the controllers on `sm12x_bf16_ll_gemm`
+    and the unfused blend."""
+    rank = down.shape[-2]
+    return (
+        0 < message.shape[1] <= FUSED_MAX_TOKENS
+        and rank >= 16
+        and rank & (rank - 1) == 0
+        and not envs.VLLM_BATCH_INVARIANT
+        and (
+            current_platform.is_device_capability_family(80)
+            or current_platform.is_device_capability(90)
+        )
     )
 
 

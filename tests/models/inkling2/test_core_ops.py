@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 import vllm.models.inkling2.nvidia.ops.sconv as sconv_ops
 from tests.models.inkling2.test_attention import shear_rel_logits
+from vllm import envs
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
 from vllm.models.inkling2.nvidia.ops.norm import rms_norm
@@ -258,17 +259,18 @@ def test_attn_res_without_norm_returns_fp32_mix(num_stack, with_addend, tokens):
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-4)
 
 
+@pytest.mark.parametrize("rank", [24, 64])
 @pytest.mark.parametrize("tokens", [1, 300])
-def test_loop_blend_matches_per_stream_controllers(tokens):
+def test_loop_blend_matches_per_stream_controllers(tokens, rank):
     """The stream-batched controllers (shared `dest` and norm weight, as a
     local layer's q/k/v) equal each stream's reference controller followed by
-    its RMSNorm."""
+    its RMSNorm, also for a gate rank the fused kernels don't take."""
     from vllm.models.inkling2.nvidia.loop import (
         Inkling2LoopDecoderLayer,
         Inkling2MessageController,
     )
 
-    dim, rank, streams = 2304, 64, 3
+    dim, streams = 2304, 3
     down = torch.randn(streams, rank, 2 * dim, device=DEVICE) * 0.02
     gain_forget = torch.randn(streams, 2 * dim, rank, device=DEVICE) * 0.1
     layer: Any = SimpleNamespace(
@@ -367,6 +369,29 @@ def test_fused_loop_blend_row_alone_equals_row_in_batch(streams, broadcast, rank
     for m in (1, 2, 8, 32, 64, 65, 128, 129, 256):
         differ = (rows(0, m) != alone[:, :m]).any(-1).any(0).nonzero().flatten()
         assert not differ.numel(), f"{m} tokens: rows {differ.tolist()} differ"
+
+
+@pytest.mark.parametrize(
+    "rank,fused",
+    [(8, False), (16, True), (24, False), (32, True), (48, False), (64, True)],
+)
+def test_fused_loop_blend_gate(rank, fused, monkeypatch):
+    """On SM8x the fused controllers take only power-of-two gate ranks of at
+    least 16 (the blend's `tl.dot` over the rank fails to compile for
+    others), and never batch-invariant mode, where batches over
+    `FUSED_MAX_TOKENS` tokens would round a row differently. Launches no
+    kernel."""
+    from vllm.models.inkling2.nvidia.ops import loop
+
+    platform = loop.current_platform
+    monkeypatch.setattr(platform, "is_device_capability_family", lambda f: f == 80)
+    monkeypatch.setattr(platform, "is_device_capability", lambda *_: False)
+    message = torch.empty(3, 8, 2304, device="meta")
+    down = torch.empty(3, rank, 4608, dtype=torch.bfloat16, device="meta")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    assert loop.use_fused_controller(message, down) == fused
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert not loop.use_fused_controller(message, down)
 
 
 def test_fused_loop_blend_block_sizes_do_not_depend_on_tokens():
