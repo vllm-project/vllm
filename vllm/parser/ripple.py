@@ -21,6 +21,8 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING
 
+import regex as re
+
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
@@ -39,7 +41,7 @@ THINK_START = "<think>"
 THINK_END = "</think>"
 TOOL_CALL_START = "<tool_call>"
 TOOL_CALL_END = "</tool_call>"
-_MARKDOWN_FENCE = "```"
+_FENCE_LINE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 
 
 def _framed(marker: str, before: bool = True, after: bool = True) -> tuple[str, ...]:
@@ -51,12 +53,24 @@ def _framed(marker: str, before: bool = True, after: bool = True) -> tuple[str, 
 
 
 def _in_unclosed_markdown_fence(text: str) -> bool:
-    # Only lines that start a fence toggle the state. A ``` inside a string
-    # (e.g. print("```")) must not flip the parity.
-    fence_lines = sum(
-        1 for line in text.split("\n") if line.lstrip().startswith(_MARKDOWN_FENCE)
-    )
-    return fence_lines % 2 == 1
+    # CommonMark: a closing fence uses the opener's character, is at least as
+    # long, and has nothing but whitespace after it.
+    open_fence: str | None = None
+    for line in text.split("\n"):
+        match = _FENCE_LINE.match(line)
+        if match is None:
+            continue
+        marker, rest = match.groups()
+        if open_fence is None:
+            if not (marker[0] == "`" and "`" in rest):
+                open_fence = marker
+        elif (
+            marker[0] == open_fence[0]
+            and len(marker) >= len(open_fence)
+            and not rest.strip()
+        ):
+            open_fence = None
+    return open_fence is not None
 
 
 def _ripple_arg_converter(raw_args: str, partial: bool) -> str:

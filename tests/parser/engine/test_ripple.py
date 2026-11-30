@@ -59,6 +59,14 @@ def _fenced_python_with_literal_backticks() -> str:
     return 'Here is an example:\n```python\nprint("```")\n```'
 
 
+def _fenced_with_info_string_line() -> str:
+    return "Example:\n```\n```json" + _call("Paris") + "\n```"
+
+
+def _unclosed_fence() -> str:
+    return "Example:\n```\ncode" + _call("Paris")
+
+
 # (model output, reasoning, content, tool-call cities)
 CASES = {
     "direct_answer": ("17*23 = 391.", "", "17*23 = 391.", []),
@@ -101,6 +109,19 @@ CASES = {
         "",
         _fenced_python_with_literal_backticks(),
         ["Paris"],
+    ),
+    # A fence line with an info string cannot close an open fence.
+    "info_string_line_inside_fence": (
+        _fenced_with_info_string_line(),
+        "",
+        _fenced_with_info_string_line(),
+        [],
+    ),
+    "unclosed_fence_then_tool": (
+        _unclosed_fence(),
+        "",
+        _unclosed_fence(),
+        [],
     ),
 }
 
