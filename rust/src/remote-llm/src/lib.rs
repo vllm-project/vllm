@@ -12,7 +12,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
@@ -64,19 +64,21 @@ impl GrpcLlm {
         let (ready, readiness) = watch::channel(false);
         let mut health = HealthClient::new(channel.clone());
         let readiness_task = tokio::spawn(async move {
-            let period = Duration::from_secs(1);
-            let mut ticks = interval(period);
-            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let set_ready = |serving| {
+                ready.send_if_modified(|current| std::mem::replace(current, serving) != serving);
+            };
             loop {
-                ticks.tick().await;
                 let request = HealthCheckRequest {
                     service: "vllm.Inference".to_owned(),
                 };
-                let serving = matches!(
-                    timeout(period, health.check(request)).await,
-                    Ok(Ok(reply)) if reply.get_ref().status == ServingStatus::Serving as i32
-                );
-                ready.send_if_modified(|current| std::mem::replace(current, serving) != serving);
+                if let Ok(response) = health.watch(request).await {
+                    let mut statuses = response.into_inner();
+                    while let Some(Ok(status)) = statuses.next().await {
+                        set_ready(status.status == ServingStatus::Serving as i32);
+                    }
+                }
+                set_ready(false);
+                sleep(Duration::from_secs(1)).await;
             }
         });
         Self {
