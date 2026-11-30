@@ -1900,6 +1900,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
+        dispatch_num_reqs = num_reqs
         num_toks = scheduler_output.total_num_scheduled_tokens
         max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
@@ -1912,6 +1913,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_query_len = None
             if self.pcp_manager is not None:
                 num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
+                    batch_req_state.num_scheduled_tokens,
+                    batch_req_state.is_prefilling_np,
+                )
+                # Graph capacity is per rank, so match it against the rank-local
+                # request count rather than the global one.
+                dispatch_num_reqs = self.pcp_manager.get_num_reqs_for_dispatch(
                     batch_req_state.num_scheduled_tokens,
                     batch_req_state.is_prefilling_np,
                 )
@@ -1932,7 +1939,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
-            num_reqs,
+            dispatch_num_reqs,
             num_toks,
             uniform_tok_count,
             self.dp_size,
