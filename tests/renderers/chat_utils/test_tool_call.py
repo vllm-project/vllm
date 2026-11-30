@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import MagicMock
+
 import pytest
 
 from vllm.renderers.chat_utils import ConversationMessage
-from vllm.renderers.chat_utils.chat_message import _postprocess_messages
+from vllm.renderers.chat_utils.chat_message import (
+    _postprocess_messages,
+    parse_chat_message_content,
+)
 
 
 def _assistant_tool_call(arguments, name="write"):
@@ -158,13 +163,6 @@ def test_parse_chat_messages_does_not_mutate_caller_tool_calls():
     arguments string (preserving exact whitespace/key-order for prefix caching
     and model-specific argument parsing).
     """
-    from unittest.mock import MagicMock
-
-    from vllm.renderers.chat_utils.chat_message import (
-        _postprocess_messages,
-        parse_chat_message_content,
-    )
-
     raw_compact = '{"command":"echo hello","timeout":10}'
     raw_double_encoded = '"{\\"query\\": \\"vllm\\"}"'
     original_messages = _assistant_tool_calls(
