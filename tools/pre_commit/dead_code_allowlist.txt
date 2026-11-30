@@ -11,7 +11,7 @@
 #     an inline `# unref: ignore[<code>]` comment when the definition is
 #     intentionally kept (e.g. external plugin API or GC reference pin).
 #   * When you clean up an entry listed below, run:
-#       uvx --from unref==0.6.2 --with regex python \
+#       uvx --from unref --with regex python \
 #           tools/pre_commit/check_dead_code.py --prune-allowlist
 
 vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.fused_topk

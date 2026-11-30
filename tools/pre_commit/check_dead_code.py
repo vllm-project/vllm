@@ -221,7 +221,7 @@ ALLOWLIST_HEADER = """# Allowlist for tools/pre_commit/check_dead_code.py
 #     an inline `# unref: ignore[<code>]` comment when the definition is
 #     intentionally kept (e.g. external plugin API or GC reference pin).
 #   * When you clean up an entry listed below, run:
-#       uvx --from unref==0.6.2 --with regex python \\
+#       uvx --from unref --with regex python \\
 #           tools/pre_commit/check_dead_code.py --prune-allowlist
 """
 
@@ -626,7 +626,7 @@ def _find_unref_binary() -> str:
         return found
     raise FileNotFoundError(
         "`unref` binary not found in PATH or the active Python environment. "
-        "Run via pre-commit or install `unref==0.6.2`."
+        "Run via pre-commit or install `unref`."
     )
 
 
@@ -827,7 +827,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{rel_allowlist}"
             )
         print(
-            "note: run `uvx --from unref==0.6.2 --with regex python "
+            "note: run `uvx --from unref --with regex python "
             "tools/pre_commit/check_dead_code.py --prune-allowlist` "
             "to clean up stale entries."
         )
