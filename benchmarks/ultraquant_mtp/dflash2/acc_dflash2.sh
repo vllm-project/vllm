@@ -36,7 +36,7 @@ vals = {
     "KV": arm["kv"],
     "BLOCK": arm.get("block_size") or "",
     "RETENTION": arm.get("retention") or "",
-    "REQUIRE_PACKED": "1" if arm.get("require_packed") else "",
+    "REQUIRE_VERIFY_DECODE": "1" if arm.get("require_verify_decode") else "",
     "UQ_ARM": "1" if str(arm["kv"]).startswith("ultraquant") else "",
     "CAP": "" if m.get("max_cudagraph_capture_size") is None else str(m["max_cudagraph_capture_size"]),
     "SPEC": json.dumps(spec, separators=(",", ":")),
@@ -114,8 +114,8 @@ start_server() {
       if grep -q "falling back to the" "$OUT/$tag.server.log"; then
         log "FAIL $tag UQ dense backend fell back to the draft cap"; cleanup; return 1
       fi
-      if [ -n "$REQUIRE_PACKED" ] && ! grep -qE "UltraQuant (packed |MTP )?verify (decode )?is enabled" "$OUT/$tag.server.log"; then
-        log "FAIL $tag packed verify not active"; cleanup; return 1
+      if [ -n "$REQUIRE_VERIFY_DECODE" ] && ! grep -q "UltraQuant MTP verify decode is enabled" "$OUT/$tag.server.log"; then
+        log "FAIL $tag verify decode not active"; cleanup; return 1
       fi
       log "READY $tag"
       return 0

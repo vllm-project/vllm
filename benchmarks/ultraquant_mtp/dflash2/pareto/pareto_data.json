@@ -43,7 +43,7 @@
   },
   {
    "model": "Qwen3.8-27B (DFlash2)",
-   "arm": "UQ packed",
+   "arm": "UQ verify",
    "conc": 8,
    "out_tok_s": 165.7,
    "itl_p50": 4.83,
@@ -51,7 +51,7 @@
   },
   {
    "model": "Qwen3.8-27B (DFlash2)",
-   "arm": "UQ packed",
+   "arm": "UQ verify",
    "conc": 16,
    "out_tok_s": 182.7,
    "itl_p50": 5.0,
@@ -59,7 +59,7 @@
   },
   {
    "model": "Qwen3.8-27B (DFlash2)",
-   "arm": "UQ packed",
+   "arm": "UQ verify",
    "conc": 24,
    "out_tok_s": 264.0,
    "itl_p50": 6.62,
@@ -67,7 +67,7 @@
   },
   {
    "model": "Qwen3.8-27B (DFlash2)",
-   "arm": "UQ packed",
+   "arm": "UQ verify",
    "conc": 32,
    "out_tok_s": 341.3,
    "itl_p50": 11.11,
@@ -75,7 +75,7 @@
   },
   {
    "model": "Qwen3.8-27B (DFlash2)",
-   "arm": "UQ packed",
+   "arm": "UQ verify",
    "conc": 40,
    "out_tok_s": 344.3,
    "itl_p50": 20.8,

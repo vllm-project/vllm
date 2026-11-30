@@ -1,6 +1,6 @@
 {
   "suite": "agentx_uqdflash2_qwen38",
-  "note": "Qwen3.8-27B DFlash2 k=7, TP=1: FP8 target vs UltraQuant packed-verify target, on uq-dflash2-support.",
+  "note": "Qwen3.8-27B DFlash2 k=7, TP=1: FP8 target vs UltraQuant verify-decode target, on uq-dflash2-support.",
   "model": "/huggingface/pretrained_models/Qwen/Qwen3.8-27B",
   "out_root": "/workspace/vllm/out/agentx_uqdflash2_qwen38",
   "tp": 1,
@@ -55,13 +55,13 @@
       "acceptance_length": 3.8838
     },
     {
-      "id": "uq_dflash_packed",
-      "label": "UQ + DFlash2 k=7, packed verify",
+      "id": "uq_dflash_verify",
+      "label": "UQ + DFlash2 k=7, verify decode",
       "attn": "ULTRAQUANT_SPEC_COMPAT",
       "kv": "ultraquant_4bit",
       "block_size": 64,
       "retention": 50176,
-      "require_packed": true,
+      "require_verify_decode": true,
       "spec": {
         "method": "dflash",
         "model_key": "dflash",

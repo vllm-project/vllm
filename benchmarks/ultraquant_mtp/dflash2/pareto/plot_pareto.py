@@ -17,8 +17,8 @@ data = json.loads((HERE / "pareto_data.json").read_text())
 cells = data["cells"]
 models = list(dict.fromkeys(c["model"] for c in cells))
 arms = [
-    ("FP8", "#6b6b6b", "o", "FP8 + DFlash", -13),
-    ("UQ packed", "#1f77b4", "s", "UQ packed + DFlash", 7),
+    ("FP8", "#6b6b6b", "o", "FP8 DFlash2", -13),
+    ("UQ verify", "#1f77b4", "s", "UQ DFlash2 verify", 7),
 ]
 
 fig, axes = plt.subplots(1, len(models), figsize=(12, 5), squeeze=False)
