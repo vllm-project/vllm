@@ -165,7 +165,7 @@ Start from `.github/PULL_REQUEST_TEMPLATE.md`, retaining its sections and checkl
 
 #### 4.1: Description and Context
 
-Ensure the PR description opens with a 1-2 line statement of the problem and its cause (for features, the motivation) and how the change addresses it. A summary of only the mechanical change hides the crux from reviewers. This section should link relevant issues, predecessor/blocking PRs, and provide any necessary context for the changes.
+Ensure the PR description opens with a 1-2 line statement of the problem and its cause (for features and refactors, the motivation; for performance, the bottleneck) and how the change addresses it. A summary of only the mechanical change hides the crux from reviewers. This section should link relevant issues, predecessor/blocking PRs, and provide any necessary context for the changes.
 
 Keep Claims to a few concrete, verifiable bullets that do not restate the Overview. Keep explanations in Validation and Details concise too, while retaining the evidence, root cause, tradeoffs, and limitations needed to assess the change. Link full logs or use collapsible HTML details for lengthy supporting material rather than polluting the main narrative.
 
