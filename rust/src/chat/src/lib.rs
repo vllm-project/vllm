@@ -282,7 +282,7 @@ impl ChatRequestProcessor {
     pub async fn prepare_for_tokenization(&self, mut request: ChatRequest) -> Result<TextRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
-        request.chat_options.normalize_template_kwargs();
+        request.chat_options.normalize_template_kwargs()?;
         let (text_request, _) = self.prepare_text_request(request, None).await?;
         Ok(text_request)
     }
@@ -336,7 +336,7 @@ impl ChatRequestProcessor {
     ) -> Result<PreparedChatRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
-        request.chat_options.normalize_template_kwargs();
+        request.chat_options.normalize_template_kwargs()?;
 
         let mut output_processors = (0..n.get())
             .map(|_| {

@@ -246,27 +246,16 @@ fn is_truthy(value: &Value) -> bool {
 fn chat_request(
     request_id: String,
     messages: Vec<ChatMessage>,
-    mut template_kwargs: HashMap<String, Value>,
+    template_kwargs: HashMap<String, Value>,
     options: &ReadOptions,
 ) -> ChatRequest {
     let tool_context = ResolvedToolContext::new(&messages, Vec::new(), None, true)
         .expect("plain text messages declare no tools");
-    // Like Python, a `chat_template` kwarg replaces the model's template, which
-    // the renderer refuses without `--trust-request-chat-template`.
-    let chat_template = match template_kwargs.remove("chat_template") {
-        Some(Value::String(template)) => Some(template),
-        Some(other) => {
-            template_kwargs.insert("chat_template".to_owned(), other);
-            None
-        }
-        None => None,
-    };
     ChatRequest {
         request_id,
         messages,
         sampling_params: vllm_text::SamplingParams::default(),
         chat_options: ChatOptions {
-            chat_template,
             template_kwargs,
             ..ChatOptions::default()
         },
