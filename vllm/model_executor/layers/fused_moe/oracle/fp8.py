@@ -569,9 +569,10 @@ def convert_to_fp8_moe_kernel_format(
     """Convert loaded FP8 MoE weights to the selected experts' layout."""
     if experts_cls is None:
         raise ValueError("No FP8 MoE experts were selected for weight conversion.")
-    return experts_cls.convert_fp8_weights(
-        layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
-    )
+    prepare = getattr(experts_cls, "prepare_fp8_weights", None)
+    if prepare is None:
+        return w13, w2, w13_scale, w2_scale
+    return prepare(layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale)
 
 
 def make_fp8_moe_quant_config(

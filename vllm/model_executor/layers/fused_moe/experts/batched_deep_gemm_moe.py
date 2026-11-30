@@ -15,6 +15,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+    DeepGemmExperts,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
 )
@@ -37,7 +40,7 @@ from vllm.utils.deep_gemm import (
 from vllm.utils.math_utils import cdiv, round_up
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    pass
 
 logger = init_logger(__name__)
 
@@ -313,23 +316,7 @@ def persistent_masked_m_silu_mul_quant(
 
 
 class BatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
-    @staticmethod
-    def convert_fp8_weights(
-        layer: "RoutedExperts",
-        w13: torch.Tensor,
-        w2: torch.Tensor,
-        w13_scale: torch.Tensor,
-        w2_scale: torch.Tensor,
-        w13_input_scale: torch.Tensor | None,
-        w2_input_scale: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
-            DeepGemmExperts,
-        )
-
-        return DeepGemmExperts.convert_fp8_weights(
-            layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
-        )
+    prepare_fp8_weights = staticmethod(DeepGemmExperts.prepare_fp8_weights)
 
     def __init__(
         self,

@@ -467,7 +467,7 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
     """CPU FP8 W8A16 block-quantized modular MoE experts."""
 
     @staticmethod
-    def convert_fp8_weights(
+    def prepare_fp8_weights(
         layer: "RoutedExperts",
         w13: torch.Tensor,
         w2: torch.Tensor,
@@ -1738,7 +1738,7 @@ class CPUExpertsFp8W8A8(mk.FusedMoEExpertsModular):
     """CPU FP8 W8A8 block-quantized modular MoE experts."""
 
     @staticmethod
-    def convert_fp8_weights(
+    def prepare_fp8_weights(
         layer: "RoutedExperts",
         w13: torch.Tensor,
         w2: torch.Tensor,

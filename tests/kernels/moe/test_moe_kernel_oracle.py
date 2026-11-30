@@ -102,7 +102,6 @@ from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
     map_w4a8_int8_backend,
     select_w4a8_int8_moe_backend,
 )
-from vllm.model_executor.layers.quantization import modelopt
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptFp8MoEMethod,
@@ -513,7 +512,7 @@ def _oot_experts(weight_key) -> type[TritonExperts]:
             return key == weight_key
 
         @staticmethod
-        def convert_fp8_weights(layer, w13, w2, w13_scale, w2_scale, a13, a2):
+        def prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, a13, a2):
             return w13, w2.transpose(1, 2), w13_scale, w2_scale * 2
 
     return OOTExperts
@@ -1033,36 +1032,17 @@ def test_hpc_clamp_rejected_during_backend_selection():
     assert reason is not None and "SwiGLU clamp" in reason
 
 
-@pytest.mark.usefixtures("default_vllm_config", "dist_init")
-def test_fp8_weight_conversion_uses_selected_experts(monkeypatch):
-    """Quant methods convert weights with the experts class they selected."""
-
-    class TransposingExperts(TritonExperts):
-        @staticmethod
-        def convert_fp8_weights(layer, w13, w2, w13_scale, w2_scale, a13, a2):
-            return w13, w2.transpose(1, 2).contiguous(), w13_scale, w2_scale
-
-    monkeypatch.setattr(
-        modelopt,
-        "select_fp8_moe_backend",
-        lambda **kwargs: (Fp8MoeBackend.TRITON, TransposingExperts),
+def test_fp8_weights_without_prepare_hook_are_unchanged():
+    """`prepare_fp8_weights` is optional: experts without it keep the loaded
+    weights."""
+    assert not hasattr(TritonExperts, "prepare_fp8_weights")
+    weights = (
+        torch.empty(2, 16, 4),
+        torch.empty(2, 4, 8),
+        torch.ones(2),
+        torch.ones(2),
     )
-    method = ModelOptFp8MoEMethod(
-        ModelOptFp8Config("FP8", True, None, []), make_dummy_moe_config()
+    converted = convert_to_fp8_moe_kernel_format(
+        TritonExperts, torch.nn.Module(), *weights, None, None
     )
-    layer = torch.nn.Module()
-    layer._expert_routing_tables = lambda: None
-    method.create_weights(
-        layer, 1, 4, 8, torch.bfloat16, weight_loader=lambda *args, **kwargs: None
-    )
-    # Not `process_weights_after_loading`: its requantization needs a CUDA op.
-    method._setup_kernel(
-        layer,
-        layer.w13_weight,
-        layer.w2_weight,
-        layer.w13_weight_scale.max(dim=1).values,
-        layer.w2_weight_scale,
-        layer.w13_input_scale,
-        layer.w2_input_scale,
-    )
-    assert layer.w2_weight.shape == (1, 8, 4)
+    assert all(a is b for a, b in zip(converted, weights, strict=True))

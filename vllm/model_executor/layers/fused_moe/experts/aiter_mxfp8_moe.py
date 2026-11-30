@@ -4,7 +4,7 @@
 
 - `AiterMxfp8Experts` (gfx950): FlyDSL two-stage grouped GEMM through
   `aiter.fused_moe` (per_1x32, gate_mode=INTERLEAVE); weights are preshuffled in
-  `convert_fp8_weights`.
+  `prepare_fp8_weights`.
 - `AiterTritonMxfp8ExpertsMonolithic` (gfx942): AITER routing and two Triton
   `moe_gemm_a8w8` calls. gfx942 has no MX matrix cores, so the kernel runs each
   32-wide K step as an FP8 MFMA and applies the E8M0 scales to the accumulator.
@@ -58,7 +58,7 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
     consumes_expert_mask = True
 
     @staticmethod
-    def convert_fp8_weights(
+    def prepare_fp8_weights(
         layer: "RoutedExperts",
         w13: torch.Tensor,
         w2: torch.Tensor,
@@ -282,7 +282,7 @@ class AiterTritonMxfp8ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     (gfx942)."""
 
     @staticmethod
-    def convert_fp8_weights(
+    def prepare_fp8_weights(
         layer: "RoutedExperts",
         w13: torch.Tensor,
         w2: torch.Tensor,

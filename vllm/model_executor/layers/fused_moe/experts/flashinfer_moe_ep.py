@@ -59,7 +59,7 @@ _supported_activations: frozenset[MoEActivation] = frozenset((MoEActivation.SILU
 
 class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     @staticmethod
-    def convert_fp8_weights(
+    def prepare_fp8_weights(
         layer: RoutedExperts,
         w13: torch.Tensor,
         w2: torch.Tensor,

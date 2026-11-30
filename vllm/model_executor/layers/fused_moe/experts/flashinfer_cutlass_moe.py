@@ -68,7 +68,7 @@ def is_valid_flashinfer_cutlass_fused_moe(
 
 class FlashInferExperts(mk.FusedMoEExpertsModular):
     @staticmethod
-    def convert_fp8_weights(
+    def prepare_fp8_weights(
         layer: "RoutedExperts",
         w13: torch.Tensor,
         w2: torch.Tensor,
