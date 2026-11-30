@@ -5,7 +5,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -120,6 +120,17 @@ class RemoteAllocInfo:
     # Per group: leading blocks of block_ids that the decoder already has
     # from its prefix cache. None means write every block.
     skip_blocks: list[int] | None = None
+    # The decode's (DCP size, interleave) from the notify; None from a decode
+    # that does not send it. (0, 0) marks a value that did not parse.
+    consumer_dcp: tuple[int, int] | None = None
+    # The prefill DCP size the decode broadcasts for, and per group whether
+    # it broadcasts that group (WRITE_DCP_BROADCAST_KEY); None: no broadcast.
+    consumer_broadcast: tuple[int, list[bool]] | None = None
+    # The DCP size the producer fans the DCP-sharded groups out over (1: TP
+    # rank to TP rank); None until the first write of the transfer decides.
+    dcp_fanout: int | None = None
+    # VLLM_MORIIO_LOG_WRITE_BYTES: layer -> [blocks, bytes] posted.
+    write_bytes: dict[str, list[int]] | None = None
     writes_done: int = 0
     writes_expected: int | None = None
     decode_dp_rank: int = 0
@@ -548,6 +559,70 @@ REMOTE_DCP_KEY = "_moriio_remote_dcp_size"
 READ_SOURCES_KEY = "_moriio_read_sources"
 
 
+def resolve_moriio_dcp_fanout(
+    *,
+    mode: str,
+    producer_tp_size: int,
+    producer_dcp_size: int,
+    producer_interleave: int,
+    consumer_tp_size: int,
+    consumer_dcp_size: int,
+    consumer_interleave: int,
+    dcp_block_sizes: Collection[int],
+    supports_fanout: bool,
+) -> int:
+    """The producer DCP size the DCP-sharded groups fan out over, or 1 to move
+    every group TP rank to TP rank.
+
+    Fan-out pairs a DCP1 consumer with a producer whose DCP group is its whole
+    TP group and whose interleave is the block size: every producer block then
+    holds whole consumer blocks. Raises MoRIIOError for any other pair whose
+    DCP layouts differ. ``mode`` ("READ" or "WRITE") only names the transfer
+    in the error.
+    """
+    pair = (
+        f"prefill TP{producer_tp_size} DCP{producer_dcp_size} interleave "
+        f"{producer_interleave} -> decode TP{consumer_tp_size} "
+        f"DCP{consumer_dcp_size} interleave {consumer_interleave}"
+    )
+    if producer_dcp_size == consumer_dcp_size:
+        if consumer_dcp_size > 1 and producer_interleave != consumer_interleave:
+            raise MoRIIOError(f"MoRIIO {mode}: DCP interleave differs ({pair})")
+        return 1
+    if consumer_dcp_size != 1 or producer_dcp_size < 1:
+        raise MoRIIOError(
+            f"MoRIIO {mode}: unsupported DCP pair ({pair}); a DCP-sharded "
+            "prefill needs an equal-DCP or a DCP1 decode"
+        )
+    if not supports_fanout:
+        raise MoRIIOError(
+            f"MoRIIO {mode}: DCP fan-out ({pair}) is only implemented for hybrid "
+            "models with several attention groups"
+        )
+    if producer_tp_size != consumer_tp_size or producer_dcp_size != producer_tp_size:
+        raise MoRIIOError(
+            f"MoRIIO {mode}: DCP fan-out ({pair}) needs equal TP sizes and a "
+            "prefill DCP group spanning its TP group"
+        )
+    if not dcp_block_sizes or any(b != producer_interleave for b in dcp_block_sizes):
+        raise MoRIIOError(
+            f"MoRIIO {mode}: DCP fan-out ({pair}) needs the prefill interleave "
+            "to equal the block size of every DCP-sharded group "
+            f"({sorted(set(dcp_block_sizes))})"
+        )
+    return producer_dcp_size
+
+
+# Optional keys of the WRITE consumer's remote_blocks notify. An old producer
+# ignores them.
+# [DCP size, cp_kv_cache_interleave_size] of the decode.
+WRITE_DCP_KEY = "dcp"
+# [prefill DCP size, per transfer group: whether the decode broadcasts it]:
+# the decode gets only the peer prefill rank's blocks of the DCP-sharded
+# groups, and its TP group broadcasts the rest before the first forward.
+WRITE_DCP_BROADCAST_KEY = "dcp_broadcast"
+
+
 @dataclass
 class ReqMeta:
     """Metadata for a single request."""
@@ -587,6 +662,10 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_save: dict[ReqId, ReqMeta] = {}
         self.reqs_to_cancel: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
+        # WRITE consumer under a DCP-sharded producer: per request, (transfer
+        # group, decode blocks, TP rank that received each) to broadcast over
+        # the TP group before the request's first forward.
+        self.reqs_to_broadcast: dict[ReqId, list[tuple[int, list[int], list[int]]]] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
 
     def __repr__(self):

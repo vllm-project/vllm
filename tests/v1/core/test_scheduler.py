@@ -6577,6 +6577,7 @@ def test_scheduler_kv_connector_stats():
             scheduler_stats if worker_stats is None else None
         )
         scheduler.connector.take_events.return_value = []
+        scheduler.connector.take_failed_requests.return_value = set()
 
         def update_connector_output(
             kv_connector_output: KVConnectorOutput,

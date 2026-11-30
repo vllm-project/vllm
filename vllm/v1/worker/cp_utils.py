@@ -17,6 +17,60 @@ else:
 
 logger = init_logger(__name__)
 
+# P/D transfer connectors. As kv_producer, they send each remote-decode request
+# to a decode instance after its first token.
+_PD_TRANSFER_CONNECTORS = frozenset(
+    {
+        "MoRIIOConnector",
+        "MooncakeConnector",
+        "NixlConnector",
+        "NixlPullConnector",
+        "NixlPushConnector",
+    }
+)
+# Connectors that only save and restore this engine's own prefix KV. They never
+# receive KV that another instance prefilled for decode here.
+_OFFLOAD_ONLY_CONNECTORS = frozenset(
+    {
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+        "UMBPStoreConnector",
+    }
+)
+
+
+def _is_kv_producer_only(kv_transfer_config: Any) -> bool:
+    """Whether this engine is a P/D prefill instance and never a decode one.
+
+    True for a kv_producer, and for a MultiConnector whose P/D transfer
+    children are all kv_producer and whose other children only offload KV.
+    """
+    if kv_transfer_config is None:
+        return False
+    kv_role = kv_transfer_config.kv_role
+    if kv_role == "kv_producer":
+        return True
+    if (
+        getattr(kv_transfer_config, "kv_connector", None) != "MultiConnector"
+        or kv_role != "kv_both"
+    ):
+        return False
+    extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+    children = (extra_config or {}).get("connectors") or []
+    has_pd_producer = False
+    for child in children:
+        name = child.get("kv_connector")
+        child_role = child.get("kv_role")
+        if name in _PD_TRANSFER_CONNECTORS and child_role == "kv_producer":
+            has_pd_producer = True
+        elif name not in _OFFLOAD_ONLY_CONNECTORS or child_role not in (
+            "kv_producer",
+            "kv_both",
+        ):
+            # A consumer, or a connector that may receive remote KV.
+            return False
+    return has_pd_producer
+
 
 def check_attention_cp_compatibility(
     vllm_config: VllmConfig,
@@ -28,9 +82,7 @@ def check_attention_cp_compatibility(
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     # A P/D producer finishes every remote-decode request after its first
     # token, so it never verifies draft tokens over the interleaved KV.
-    kv_producer_only = (
-        kv_transfer_config is not None and kv_transfer_config.kv_role == "kv_producer"
-    )
+    kv_producer_only = _is_kv_producer_only(kv_transfer_config)
     if pcp_size * dcp_size > 1:
         layer_type = cast(type[Any], AttentionLayerBase)
         layers = get_layers_from_vllm_config(vllm_config, layer_type)

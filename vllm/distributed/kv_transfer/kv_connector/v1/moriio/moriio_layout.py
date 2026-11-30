@@ -108,6 +108,38 @@ def num_locally_cached_read_blocks(
     return num_local_hit_tokens // block_size
 
 
+def pair_write_dcp_fanout_blocks(
+    local_block_ids: list[int],
+    remote_block_ids: list[int],
+    dcp_size: int,
+    dcp_rank: int,
+    num_skip_blocks: int = 0,
+) -> tuple[list[int], list[int]]:
+    """The (prefill block, decode block) pairs one prefill DCP rank writes for
+    a DCP-sharded group, from a DCP-sharded prefill into a DCP1 decode.
+
+    With the interleave equal to the block size, prefill DCP rank r keeps in
+    its block j the tokens of decode block dcp_size * j + r. Decode blocks
+    below num_skip_blocks (the decode's local prefix hit) and past the end of
+    the decode table are not written. A rank can be left with no pair.
+    """
+    if dcp_size < 1 or not 0 <= dcp_rank < dcp_size or num_skip_blocks < 0:
+        raise ValueError(
+            f"Invalid DCP fan-out pairing: dcp_size={dcp_size}, "
+            f"dcp_rank={dcp_rank}, num_skip_blocks={num_skip_blocks}"
+        )
+    local: list[int] = []
+    remote: list[int] = []
+    for j, block in enumerate(local_block_ids):
+        k = dcp_size * j + dcp_rank
+        if k >= len(remote_block_ids):
+            break
+        if k >= num_skip_blocks:
+            local.append(block)
+            remote.append(remote_block_ids[k])
+    return local, remote
+
+
 class LayerTransferGeometry(NamedTuple):
     num_blocks: int
     block_size: int

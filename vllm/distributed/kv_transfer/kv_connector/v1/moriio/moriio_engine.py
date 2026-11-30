@@ -13,6 +13,7 @@ import msgpack
 import torch
 import zmq
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.utils.network_utils import (
     make_zmq_path,
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
 
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
+    WRITE_DCP_BROADCAST_KEY,
+    WRITE_DCP_KEY,
     HandshakeError,
     LayerTransferPlan,
     MoRIIOAgentMetadata,
@@ -40,7 +43,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     get_port_offset,
     get_role,
     pod_index,
+    resolve_moriio_dcp_fanout,
     zmq_ctx,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
+    pair_write_dcp_fanout_blocks,
 )
 
 if TYPE_CHECKING:
@@ -112,17 +119,59 @@ def _parse_skip_blocks(
 
 
 def _num_skip_blocks(
-    request_info: RemoteAllocInfo, group: int, local_blocks: list[int]
+    request_info: RemoteAllocInfo, group: int, blocks: list[int]
 ) -> int:
     """Leading blocks of this group that P does not write.
 
-    P always keeps at least one block. If its table is too short, it writes
-    every block, as before.
+    ``blocks`` is the table the count applies to: P's own table when both
+    tables hold the same tokens per block, D's table under DCP fan-out. At
+    least one block is kept. If the table is too short, P writes every block,
+    as before.
     """
     if request_info.skip_blocks is None:
         return 0
     num_skip = request_info.skip_blocks[group]
-    return num_skip if num_skip < len(local_blocks) else 0
+    return num_skip if num_skip < len(blocks) else 0
+
+
+def _parse_consumer_dcp(value: Any, transfer_id: TransferId) -> tuple[int, int] | None:
+    """The decode's (DCP size, interleave) from a remote_blocks message.
+
+    None if the decode did not send it. A bad value gives (0, 0), which the
+    writer refuses: it must not guess the decode's layout.
+    """
+    if value is None:
+        return None
+    if (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(isinstance(n, int) and n >= 1 for n in value)
+    ):
+        return value[0], value[1]
+    logger.warning("MoRIIO: bad dcp layout %r for transfer %s", value, transfer_id)
+    return 0, 0
+
+
+def _parse_consumer_broadcast(
+    value: Any, block_ids: list, transfer_id: TransferId
+) -> tuple[int, list[bool]] | None:
+    """(prefill DCP size, per group flags) of a decode that broadcasts the
+    DCP-sharded blocks it did not receive. A bad value gives (0, []), which
+    the writer refuses."""
+    if value is None:
+        return None
+    if (
+        isinstance(value, list)
+        and len(value) == 2
+        and isinstance(value[0], int)
+        and value[0] >= 1
+        and isinstance(value[1], list)
+        and len(value[1]) == len(block_ids)
+        and all(isinstance(flag, bool) for flag in value[1])
+    ):
+        return value[0], list(value[1])
+    logger.warning("MoRIIO: bad dcp_broadcast %r for transfer %s", value, transfer_id)
+    return 0, []
 
 
 class MoRIIOWriter:
@@ -494,18 +543,40 @@ class MoRIIOWriter:
         task.event.synchronize()
 
         is_mamba = self.worker._is_mamba_layer(task.layer_name)
+        targets = [
+            target
+            for target in self._write_targets(task)
+            # Another producer rank writes this attention copy.
+            if target is None or is_mamba or target.num_heads
+        ]
+        # Check every target's layout before anything is posted.
+        resolved = []
+        try:
+            for target in targets:
+                target_engine_id = self._target_engine_id(
+                    task, request_info.decode_dp_rank, target
+                )
+                # Get or create sessions
+                sessions, remote_moriio_meta = self.worker._get_built_session(
+                    target_engine_id
+                )
+                self._check_consumer_dcp(task, request_info, remote_moriio_meta)
+                resolved.append(
+                    (target, target_engine_id, sessions, remote_moriio_meta)
+                )
+        except MoRIIOError as error:
+            self._refuse_transfer(task, request_info, error)
+            return
         transfer_statuses: list[Any] = []
-        for target in self._write_targets(task):
-            if target is not None and not is_mamba and not target.num_heads:
-                # Another producer rank writes this attention copy.
+        for target, target_engine_id, sessions, remote_moriio_meta in resolved:
+            if (
+                target is not None
+                and target.dcp_only
+                and not self._writes_dcp_fanout(task, request_info, is_mamba)
+            ):
+                # Direct DCP fan-out target: only DCP-sharded groups, only
+                # for a DCP1 decode. It still gets this rank's write_done.
                 continue
-            target_engine_id = self._target_engine_id(
-                task, request_info.decode_dp_rank, target
-            )
-            # Get or create sessions
-            sessions, remote_moriio_meta = self.worker._get_built_session(
-                target_engine_id
-            )
             if is_mamba:
                 plans = self._prepare_mamba_transfer_plans(
                     task, request_info, target, remote_moriio_meta, target_engine_id
@@ -522,11 +593,219 @@ class MoRIIOWriter:
                 ]
             for plan in plans:
                 transfer_statuses.extend(self._do_layer_write(plan, sessions))
+                if envs.VLLM_MORIIO_LOG_WRITE_BYTES and self.worker.tp_rank == 0:
+                    self._tally_write_bytes(request_info, plan)
         with self._write_state_lock:
             request_info.transfer_statuses.extend(transfer_statuses)
 
         # Finalize if all layers complete
         self._mark_write_done(task.transfer_id, request_info)
+
+    def _writes_dcp_fanout(
+        self, task: WriteTask, request_info: RemoteAllocInfo, is_mamba: bool
+    ) -> bool:
+        """This layer is a DCP-sharded group fanned out to a DCP1 decode."""
+        return (
+            not is_mamba
+            and (request_info.dcp_fanout or 1) > 1
+            and self.worker.layer_to_group[task.layer_name]
+            in self.worker.dcp_sharded_transfer_groups()
+        )
+
+    def _check_consumer_dcp(
+        self,
+        task: WriteTask,
+        request_info: RemoteAllocInfo,
+        remote_moriio_meta: MoRIIOAgentMetadata,
+    ) -> None:
+        """Decide once per transfer how the DCP-sharded groups are written
+        (request_info.dcp_fanout), and check the target's handshake agrees.
+
+        The decode's notify decides; the handshake can only refuse. A decode
+        that sends no layout gets the old TP-rank-to-TP-rank write. Raises
+        MoRIIOError for a pair that cannot be written.
+        """
+        worker = self.worker
+        dcp_size = getattr(worker, "dcp_size", 1)
+        interleave = getattr(worker, "dcp_interleave", 1)
+        peer = (
+            getattr(remote_moriio_meta, "dcp_size", 1),
+            getattr(remote_moriio_meta, "cp_kv_cache_interleave_size", 1),
+        )
+        consumer = request_info.consumer_dcp
+        if consumer is None:
+            # An old decode. The handshake fields default to (1, 1), so only a
+            # decode that reports another DCP layout there is refused.
+            if peer[0] > 1 and (peer[0] != dcp_size or peer[1] != interleave):
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: the decode handshake reports DCP{peer[0]} "
+                    f"interleave {peer[1]}, this prefill runs DCP{dcp_size} "
+                    f"interleave {interleave}, and the decode notify has no "
+                    "DCP layout"
+                )
+            request_info.dcp_fanout = 1
+            return
+        if consumer != peer:
+            raise MoRIIOError(
+                f"MoRIIO WRITE: the decode notify reports DCP{consumer[0]} "
+                f"interleave {consumer[1]}, its handshake DCP{peer[0]} "
+                f"interleave {peer[1]}"
+            )
+        if request_info.dcp_fanout is not None:
+            return
+        sharded = worker.dcp_sharded_transfer_groups() if dcp_size > 1 else set()
+        fanout = resolve_moriio_dcp_fanout(
+            mode="WRITE",
+            producer_tp_size=worker.world_size,
+            producer_dcp_size=dcp_size,
+            producer_interleave=interleave,
+            consumer_tp_size=task.remote_tp_size or worker.world_size,
+            consumer_dcp_size=consumer[0],
+            consumer_interleave=consumer[1],
+            dcp_block_sizes=[
+                worker.layer_to_spec[name].block_size
+                for name, group in worker.layer_to_group.items()
+                if group in sharded
+            ],
+            supports_fanout=getattr(worker, "_grouped_hybrid_read", False),
+        )
+        broadcast = request_info.consumer_broadcast
+        if fanout == 1:
+            if broadcast is not None:
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: the decode expects a DCP{broadcast[0]} "
+                    f"prefill to broadcast for, this prefill runs DCP{dcp_size}"
+                )
+        else:
+            assert request_info.block_ids is not None
+            expected = [g in sharded for g in range(len(request_info.block_ids))]
+            direct = task.tp_mapping is not None and task.tp_mapping.dcp_direct
+            if broadcast is None and not direct:
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: DCP{dcp_size} prefill -> DCP1 decode needs "
+                    "either the decode to broadcast the blocks of the "
+                    "DCP-sharded groups (kv_connector_extra_config "
+                    f'"write_prefill_dcp_size": {dcp_size} on the decode) or '
+                    "VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT=1 on the prefill"
+                )
+            # A decode that broadcasts under a direct write only copies bytes
+            # it already has; it must still describe this prefill.
+            if broadcast is not None and broadcast != (fanout, expected):
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: the decode broadcasts groups {broadcast[1]} "
+                    f"for a DCP{broadcast[0]} prefill; this prefill runs "
+                    f"DCP{fanout} with DCP-sharded groups {expected}"
+                )
+            if any(
+                not worker._is_replicated_attention_layer(name)
+                for name, group in worker.layer_to_group.items()
+                if group in sharded
+            ):
+                raise MoRIIOError(
+                    "MoRIIO WRITE: DCP fan-out copies whole blocks between TP "
+                    "ranks, so every DCP-sharded layer must be replicated over "
+                    "TP (MLA)"
+                )
+            self._check_fanout_spans(task, request_info, sharded, fanout)
+            if worker.tp_rank == 0:
+                logger.info(
+                    "MoRIIO WRITE: request %s (transfer %s) writes DCP-sharded "
+                    "groups %s with DCP%d fan-out to a DCP1 decode, %s",
+                    task.request_id,
+                    task.transfer_id,
+                    sorted(sharded),
+                    fanout,
+                    "to every decode rank"
+                    if direct
+                    else "to the peer rank (the decode broadcasts)",
+                )
+        request_info.dcp_fanout = fanout
+
+    @staticmethod
+    def _check_fanout_spans(
+        task: WriteTask,
+        request_info: RemoteAllocInfo,
+        sharded: set[int],
+        dcp_size: int,
+    ) -> None:
+        """Each DCP-sharded group's decode table must cover what the prefill
+        ranks hold, and no more than one extra block (the decode's tail block
+        for the token it recomputes)."""
+        assert request_info.block_ids is not None
+        for group in sorted(sharded):
+            num_local = len(task.local_block_ids[group])
+            num_remote = len(request_info.block_ids[group])
+            if num_local and not (
+                dcp_size * (num_local - 1) < num_remote <= dcp_size * num_local + 1
+            ):
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: DCP{dcp_size} fan-out span mismatch in "
+                    f"group {group}: {num_local} prefill blocks per rank, "
+                    f"{num_remote} decode blocks"
+                )
+
+    def _refuse_transfer(
+        self, task: WriteTask, request_info: RemoteAllocInfo, error: Exception
+    ) -> None:
+        """Fail one transfer through the WRITE cancel path: every decode rank
+        this rank writes gets write_cancelled and fails the request; this
+        rank's blocks are released. Nothing has been written."""
+        logger.error(
+            "MoRIIO WRITE: failing request %s (transfer %s): %s",
+            task.request_id,
+            task.transfer_id,
+            error,
+        )
+        self.schedule_cancel(
+            WriteCancelTask(
+                request_id=task.request_id,
+                transfer_id=task.transfer_id,
+                remote_notify_port=task.remote_notify_port,
+                remote_ip=task.remote_ip,
+                multi_pod_hosts=list(task.multi_pod_hosts),
+                remote_dp_size_local=task.remote_dp_size_local,
+                remote_dp_size=task.remote_dp_size,
+                tp_mapping=task.tp_mapping,
+            )
+        )
+
+    def _tally_write_bytes(
+        self, request_info: RemoteAllocInfo, plan: LayerTransferPlan
+    ) -> None:
+        if request_info.write_bytes is None:
+            request_info.write_bytes = {}
+        entry = request_info.write_bytes.setdefault(plan.layer_name, [0, 0])
+        entry[0] += len(plan.transfer_sizes)
+        entry[1] += sum(plan.transfer_sizes)
+
+    def _log_write_bytes(
+        self, request_id: str, transfer_id: TransferId, request_info: RemoteAllocInfo
+    ) -> None:
+        """One line per transfer: ranges and bytes posted per KV cache group."""
+        groups: dict[int, list[int]] = {}
+        for layer_name, (ranges, nbytes) in (request_info.write_bytes or {}).items():
+            entry = groups.setdefault(
+                self.worker.layer_to_group.get(layer_name, -1), [0, 0, 0]
+            )
+            entry[0] += 1
+            entry[1] += ranges
+            entry[2] += nbytes
+        total = sum(entry[2] for entry in groups.values())
+        logger.info(
+            "MoRIIO WRITE req=%s transfer=%s tp%d dcp_fanout=%s skip_blocks=%s "
+            "write_bytes=%d (%.1f MB): %s",
+            request_id,
+            transfer_id,
+            self.worker.tp_rank,
+            request_info.dcp_fanout,
+            request_info.skip_blocks,
+            total,
+            total / 1e6,
+            "; ".join(
+                f"g{gid} x{layers}: {ranges} ranges {nbytes / 1e6:.1f} MB"
+                for gid, (layers, ranges, nbytes) in sorted(groups.items())
+            ),
+        )
 
     def _prepare_transfer_plan(
         self,
@@ -562,14 +841,28 @@ class MoRIIOWriter:
             assert request_info.block_ids is not None
             local_blocks = task.local_block_ids[group]
             remote_blocks = request_info.block_ids[group]
-            if num_skip := _num_skip_blocks(request_info, group, local_blocks):
-                # The decoder has these leading blocks from its prefix cache.
-                # Both tables start at the same token, so drop the same count.
-                local_blocks = local_blocks[num_skip:]
-                remote_blocks = remote_blocks[num_skip:]
-            if self.worker._has_mamba:
-                # D can reserve a tail block for the token recomputed locally.
-                remote_blocks = remote_blocks[: len(local_blocks)]
+            dcp_fanout = request_info.dcp_fanout or 1
+            if dcp_fanout > 1 and group in self.worker.dcp_sharded_transfer_groups():
+                # This rank holds every dcp_fanout-th decode block; the skip
+                # count is in decode blocks.
+                local_blocks, remote_blocks = pair_write_dcp_fanout_blocks(
+                    local_blocks,
+                    remote_blocks,
+                    dcp_fanout,
+                    self.worker.tp_rank % dcp_fanout,
+                    _num_skip_blocks(request_info, group, remote_blocks),
+                )
+            else:
+                if num_skip := _num_skip_blocks(request_info, group, local_blocks):
+                    # The decoder has these leading blocks from its prefix
+                    # cache. Both tables start at the same token, so drop the
+                    # same count.
+                    local_blocks = local_blocks[num_skip:]
+                    remote_blocks = remote_blocks[num_skip:]
+                if self.worker._has_mamba:
+                    # D can reserve a tail block for the token recomputed
+                    # locally.
+                    remote_blocks = remote_blocks[: len(local_blocks)]
             if (
                 target is None
                 or task.tp_mapping is None
@@ -758,6 +1051,9 @@ class MoRIIOWriter:
         # Consider using RDMA immediate data in decode side
         # to eliminate the need for this notification.
         # Consider including the first gen token from prefill in the notification
+
+        if request_info.write_bytes is not None:
+            self._log_write_bytes(request_id, transfer_id, request_info)
 
         # Send completion notification
         for (remote_ip, remote_port), num_writers in notify_targets.items():
@@ -1242,6 +1538,10 @@ class MoRIIOWrapper:
                 block_ids=block_ids,
                 skip_blocks=_parse_skip_blocks(
                     data.get("skip_blocks"), block_ids, transfer_id
+                ),
+                consumer_dcp=_parse_consumer_dcp(data.get(WRITE_DCP_KEY), transfer_id),
+                consumer_broadcast=_parse_consumer_broadcast(
+                    data.get(WRITE_DCP_BROADCAST_KEY), block_ids, transfer_id
                 ),
                 decode_dp_rank=decode_dp_rank,
             )

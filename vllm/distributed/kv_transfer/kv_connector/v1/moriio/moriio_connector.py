@@ -36,6 +36,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     READ_TOKENS_KEY,
     REMOTE_DCP_KEY,
     ROLE,
+    WRITE_DCP_BROADCAST_KEY,
+    WRITE_DCP_KEY,
     EngineId,
     HandshakeError,
     MoRIIOAgentMetadata,
@@ -60,6 +62,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     parse_moriio_zmq_address,
     pod_index,
     resolve_host_ip,
+    resolve_moriio_dcp_fanout,
     set_role,
     zmq_ctx,
 )
@@ -97,6 +100,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_tp_mapping import (
     MoRIIOWriteTPMapping,
     WriteTarget,
+    compute_dcp_direct_write_tp_mapping,
     compute_write_tp_mapping,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
@@ -260,46 +264,22 @@ def resolve_moriio_read_dcp(
     """The producer DCP size a READ consumer fans its DCP-sharded groups out
     over, or 1 to read every group from the peer TP rank.
 
-    Fan-out pairs a DCP1 consumer with a producer whose DCP group is its whole
-    TP group and whose interleave is the block size: every producer block then
-    holds whole consumer blocks. Raises MoRIIOError for any other pair whose
-    DCP layouts differ.
+    See resolve_moriio_dcp_fanout for the pairs that are accepted.
     """
     if remote_dcp_size is None:
         # The producer does not advertise its layout: equal, as before.
         return 1
-    remote_interleave = remote_interleave or 1
-    pair = (
-        f"prefill TP{remote_tp_size} DCP{remote_dcp_size} interleave "
-        f"{remote_interleave} -> decode TP{local_tp_size} DCP{local_dcp_size} "
-        f"interleave {local_interleave}"
+    return resolve_moriio_dcp_fanout(
+        mode="READ",
+        producer_tp_size=remote_tp_size,
+        producer_dcp_size=remote_dcp_size,
+        producer_interleave=remote_interleave or 1,
+        consumer_tp_size=local_tp_size,
+        consumer_dcp_size=local_dcp_size,
+        consumer_interleave=local_interleave,
+        dcp_block_sizes=dcp_block_sizes,
+        supports_fanout=supports_fanout,
     )
-    if remote_dcp_size == local_dcp_size:
-        if local_dcp_size > 1 and remote_interleave != local_interleave:
-            raise MoRIIOError(f"MoRIIO READ: DCP interleave differs ({pair})")
-        return 1
-    if local_dcp_size != 1 or remote_dcp_size < 1:
-        raise MoRIIOError(
-            f"MoRIIO READ: unsupported DCP pair ({pair}); a DCP-sharded prefill "
-            "needs an equal-DCP or a DCP1 decode"
-        )
-    if not supports_fanout:
-        raise MoRIIOError(
-            f"MoRIIO READ: DCP fan-out ({pair}) is only implemented for hybrid "
-            "models with several attention groups"
-        )
-    if remote_tp_size != local_tp_size or remote_dcp_size != remote_tp_size:
-        raise MoRIIOError(
-            f"MoRIIO READ: DCP fan-out ({pair}) needs equal TP sizes and a "
-            "prefill DCP group spanning its TP group"
-        )
-    if not dcp_block_sizes or any(b != remote_interleave for b in dcp_block_sizes):
-        raise MoRIIOError(
-            f"MoRIIO READ: DCP fan-out ({pair}) needs the prefill interleave to "
-            "equal the block size of every DCP-sharded group "
-            f"({sorted(set(dcp_block_sizes))})"
-        )
-    return remote_dcp_size
 
 
 def expand_moriio_dcp_read_blocks(
@@ -695,6 +675,11 @@ class MoRIIOConnectorScheduler:
 
     # Deferred decode allocation; off unless `alloc_signal` is configured.
     _alloc_signal_when: str | None = None
+    # WRITE decode only: the DCP size of the prefill it pairs with
+    # (kv_connector_extra_config "write_prefill_dcp_size"). Above 1, the
+    # decode receives the DCP-sharded groups from its peer prefill rank only
+    # and broadcasts them over its TP group.
+    _write_prefill_dcp: int = 1
 
     def __init__(
         self,
@@ -906,6 +891,113 @@ class MoRIIOConnectorScheduler:
         self._pending_write_receives: set[ReqId] = set()
         self._init_alloc_signal()
         self._cancelled_write_receives: set[ReqId] = set()
+        self._init_write_dcp_broadcast()
+
+    def _init_write_dcp_broadcast(self) -> None:
+        """Read and check "write_prefill_dcp_size" (WRITE decode only)."""
+        extra_config = self.kv_transfer_config.kv_connector_extra_config
+        prefill_dcp = int(extra_config.get("write_prefill_dcp_size", 1) or 1)
+        # Per transfer group: whether the prefill DCP-shards it, so the decode
+        # broadcasts the blocks it did not receive.
+        self._write_broadcast_groups: list[bool] = []
+        # Broadcast entries per request (see MoRIIOConnectorMetadata.
+        # reqs_to_broadcast): pending until the WRITE is done on every rank,
+        # then ready for the next connector metadata.
+        self._pending_write_broadcasts: dict[ReqId, list] = {}
+        self._ready_write_broadcasts: dict[ReqId, list] = {}
+        if prefill_dcp <= 1:
+            return
+        if self.is_producer or self.mode != MoRIIOMode.WRITE:
+            logger.warning(
+                "MoRIIO: write_prefill_dcp_size only applies to a WRITE "
+                "decode; ignoring it"
+            )
+            return
+        pc = self.vllm_config.parallel_config
+        if pc.decode_context_parallel_size != 1:
+            raise ValueError(
+                "MoRIIO write_prefill_dcp_size needs a DCP1 decode, got "
+                f"DCP{pc.decode_context_parallel_size}"
+            )
+        if prefill_dcp != self.tp_size:
+            raise ValueError(
+                f"MoRIIO write_prefill_dcp_size={prefill_dcp}: the prefill DCP "
+                "group must span its TP group, which must equal the decode TP "
+                f"size {self.tp_size}"
+            )
+        if not (self._has_mamba and len(self._attn_group_ids) > 1):
+            raise ValueError(
+                "MoRIIO write_prefill_dcp_size is only implemented for hybrid "
+                "models with several attention groups"
+            )
+        flags = [
+            _skippable_write_group(group.kv_cache_spec)
+            and all(
+                getattr(spec, "dcp_sharded", False)
+                for spec in iter_layer_specs(group.kv_cache_spec)
+            )
+            for group in self.kv_cache_config.transfer_groups
+        ]
+        if not any(flags):
+            raise ValueError(
+                "MoRIIO write_prefill_dcp_size: no full-attention group to "
+                "receive from a DCP-sharded prefill"
+            )
+        self._write_prefill_dcp = prefill_dcp
+        self._write_broadcast_groups = flags
+        logger.info(
+            "MoRIIO WRITE decode: receives transfer groups %s from the peer "
+            "rank of a DCP%d prefill and broadcasts them over TP",
+            [gid for gid, flag in enumerate(flags) if flag],
+            prefill_dcp,
+        )
+
+    def _write_notify_layout(self) -> dict[str, Any]:
+        """The decode's DCP layout for the WRITE notify (WRITE_DCP_KEY,
+        WRITE_DCP_BROADCAST_KEY); the prefill decides how to write from it."""
+        pc = self.vllm_config.parallel_config
+        fields: dict[str, Any] = {
+            WRITE_DCP_KEY: [
+                int(getattr(pc, "decode_context_parallel_size", 1)),
+                int(getattr(pc, "cp_kv_cache_interleave_size", 1)),
+            ]
+        }
+        if self._write_prefill_dcp > 1:
+            fields[WRITE_DCP_BROADCAST_KEY] = [
+                self._write_prefill_dcp,
+                list(self._write_broadcast_groups),
+            ]
+        return fields
+
+    def _plan_write_broadcast(
+        self,
+        request_id: ReqId,
+        block_ids: list[list[int]],
+        skip_blocks: list[int] | None,
+    ) -> None:
+        """Record the blocks the TP group broadcasts once the WRITE is done.
+
+        The prefill rank r writes decode block k of a DCP-sharded group into
+        decode rank r = k % DCP only; blocks below the skip count are the
+        decode's own prefix hit and are neither written nor broadcast.
+        """
+        if self._write_prefill_dcp <= 1:
+            return
+        entries = []
+        for group, (blocks, broadcast) in enumerate(
+            zip(block_ids, self._write_broadcast_groups, strict=True)
+        ):
+            if not broadcast:
+                continue
+            skip = skip_blocks[group] if skip_blocks else 0
+            entries.append(
+                (
+                    group,
+                    list(blocks[skip:]),
+                    [k % self._write_prefill_dcp for k in range(skip, len(blocks))],
+                )
+            )
+        self._pending_write_broadcasts[request_id] = entries
 
     def get_exchange_clipped_blocks(
         self,
@@ -1290,6 +1382,7 @@ class MoRIIOConnectorScheduler:
             # has from its local prefix cache. An old P ignores this key and
             # writes every block, which is still correct.
             data["skip_blocks"] = skip_blocks
+        data.update(self._write_notify_layout())
         serialized_data = msgpack.dumps(data)
         self.paths[path].send(serialized_data)
 
@@ -1689,6 +1782,9 @@ class MoRIIOConnectorScheduler:
                             skip_blocks = self._write_skip_blocks(
                                 request, prompt_block_ids, num_external_tokens
                             )
+                            self._plan_write_broadcast(
+                                request.request_id, block_notify_list, skip_blocks
+                            )
                     else:
                         block_notify_list = blocks.get_block_ids()[0]
 
@@ -1812,9 +1908,12 @@ class MoRIIOConnectorScheduler:
         Returns:
             The skip count of each group in block_ids, or None (P
             writes every block, as before) when L is unknown, does not match
-            this load, or nothing can be skipped.
+            this load, nothing can be skipped, or
+            VLLM_MORIIO_WRITE_SKIP_LOCAL_HIT=0.
 
         """
+        if not envs.VLLM_MORIIO_WRITE_SKIP_LOCAL_HIT:
+            return None
         params = req.kv_transfer_params or {}
         num_local = params.get(_WRITE_LOCAL_TOKENS_KEY)
         if (
@@ -1960,6 +2059,15 @@ class MoRIIOConnectorScheduler:
         # Clear the list once workers start the transfers
 
         meta.reqs_to_send = self._reqs_need_send
+        if self._write_prefill_dcp > 1 and self._ready_write_broadcasts:
+            # Before the first forward of these requests, on every TP rank.
+            meta.reqs_to_broadcast = self._ready_write_broadcasts
+            self._ready_write_broadcasts = {}
+            # The model runner starts async loads only after the forward is
+            # launched. The broadcast must land before this step's forward:
+            # the request may run in it, and its first forward also advances
+            # the KDA state, so KV read too early corrupts it for good.
+            scheduler_output.has_sync_kv_loads = True
 
         # Reclaim snapshot cache entries that completed this step. Keep
         # entries that are still pending (chunked prefill not yet at the
@@ -2160,6 +2268,10 @@ class MoRIIOConnectorScheduler:
             self._alloc_pending.pop(transfer_id, None)
         # Keep cancelled WRITE mappings resolvable until terminal delivery.
         if not self.is_producer:
+            if self._write_prefill_dcp > 1:
+                # Its blocks may be freed now: never broadcast into them.
+                self._pending_write_broadcasts.pop(request_id, None)
+                self._ready_write_broadcasts.pop(request_id, None)
             if getattr(self, "_alloc_signal_when", None) is not None:
                 self._alloc_first_seen.pop(request_id, None)
                 self._alloc_passed.discard(request_id)
@@ -2361,7 +2473,14 @@ class MoRIIOConnectorScheduler:
         """
         if not self.is_producer:
             # Outputs are rank-reduced; the scheduler consumes finished_recving.
+            failed = connector_output.failed_recving or set()
             for req_id in connector_output.finished_recving or ():
+                if self._write_prefill_dcp > 1:
+                    entries = self._pending_write_broadcasts.pop(req_id, None)
+                    # A failed WRITE leaves nothing to broadcast; the scheduler
+                    # may already have freed its blocks.
+                    if entries and req_id not in failed:
+                        self._ready_write_broadcasts[req_id] = entries
                 self._pending_write_receives.discard(req_id)
                 if req_id in self._cancelled_write_receives:
                     self._cancelled_write_receives.remove(req_id)
@@ -2608,6 +2727,11 @@ class MoRIIOConnectorWorker:
 
         self.world_size = get_tensor_model_parallel_world_size()
         self.tp_group = get_tp_group()
+        # How DCP-sharded layers spread tokens over this engine's DCP ranks.
+        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_interleave = getattr(
+            vllm_config.parallel_config, "cp_kv_cache_interleave_size", 1
+        )
 
         # KV Caches and moriio tracking data.
         self.kv_caches: dict[str, torch.Tensor] = {}
@@ -3085,6 +3209,32 @@ class MoRIIOConnectorWorker:
 
     def _is_mla_cache_layer(self, layer_name: str) -> bool:
         return is_mla_cache_layer(self.layer_to_spec, layer_name)
+
+    def _is_replicated_attention_layer(self, layer_name: str) -> bool:
+        """Every TP rank holds the same bytes for this layer's tokens (MLA
+        latent, DSA indexer)."""
+        spec = self.layer_to_spec[layer_name]
+        return self._is_mla_cache_layer(layer_name) or (
+            getattr(spec, "max_tp_shards", None) == 1
+        )
+
+    def dcp_sharded_transfer_groups(self) -> set[int]:
+        """Transfer groups whose layers DCP spreads over the DCP ranks (the
+        DSA group on Kimi-K3.1). Empty at DCP1."""
+        cached = getattr(self, "_dcp_sharded_groups", None)
+        if cached is not None:
+            return cached
+        groups: dict[int, bool] = {}
+        for layer_name, group in self.layer_to_group.items():
+            spec = self.layer_to_spec[layer_name]
+            sharded = not isinstance(spec, MambaSpec) and spec.dcp_sharded
+            groups[group] = groups.get(group, True) and sharded
+        self._dcp_sharded_groups = (
+            {group for group, sharded in groups.items() if sharded}
+            if self.dcp_size > 1
+            else set()
+        )
+        return self._dcp_sharded_groups
 
     def _is_mamba_layer(self, layer_name: str) -> bool:
         """True for a hybrid/KDA layer backed by a packed state page."""
@@ -4045,6 +4195,8 @@ class MoRIIOConnectorWorker:
             self.moriio_wrapper.async_wait_reqid()
             return
         if self.mode == MoRIIOMode.WRITE:
+            if metadata.reqs_to_broadcast:
+                self._broadcast_write_fanout(metadata.reqs_to_broadcast)
             return
 
         # Handshake every referenced remote prefill rank up front, before any
@@ -4146,11 +4298,55 @@ class MoRIIOConnectorWorker:
         for blocks, sources, layer_names in pending:
             self._broadcast_fanout_blocks(blocks, sources, layer_names)
 
+    def _broadcast_write_fanout(
+        self, reqs: dict[ReqId, list[tuple[int, list[int], list[int]]]]
+    ) -> None:
+        """WRITE from a DCP-sharded prefill: each decode rank got its peer
+        prefill rank's blocks of the DCP-sharded groups. Copy them to the
+        other TP ranks before the requests' first forward.
+
+        Every TP rank gets the same metadata, and the scheduler sends a
+        request here only after every rank reported its WRITE done, so no
+        vote is needed before the broadcasts.
+        """
+        per_group: dict[int, tuple[list[int], list[int]]] = {}
+        log = self.tp_rank == 0
+        for entries in reqs.values():
+            for group, blocks, sources in entries:
+                if len(blocks) != len(sources):
+                    raise MoRIIOError(
+                        f"MoRIIO WRITE DCP broadcast of group {group}: "
+                        f"{len(blocks)} blocks, {len(sources)} sources"
+                    )
+                group_blocks, group_sources = per_group.setdefault(group, ([], []))
+                group_blocks.extend(blocks)
+                group_sources.extend(sources)
+        stats = []
+        for group, (blocks, sources) in sorted(per_group.items()):
+            layer_names = [
+                name for name, index in self.layer_to_group.items() if index == group
+            ]
+            ranges, nbytes = self._broadcast_fanout_blocks(blocks, sources, layer_names)
+            stats.append(
+                f"g{group} x{len(layer_names)}: {len(blocks)} blocks, "
+                f"{ranges} ranges, {nbytes / 1e6:.1f} MB"
+            )
+        if log:
+            logger.info(
+                "MoRIIO WRITE DCP broadcast before the forward: reqs=%s; %s",
+                {
+                    req_id: [len(blocks) for _, blocks, _ in entries]
+                    for req_id, entries in reqs.items()
+                },
+                "; ".join(stats),
+            )
+
     def _broadcast_fanout_blocks(
         self, blocks: list[int], sources: list[int], layer_names: list[str]
-    ) -> None:
+    ) -> tuple[int, int]:
         """Copy each block's bytes in ``layer_names`` from the TP rank that
-        read it to every other TP rank, one broadcast per contiguous run."""
+        read it to every other TP rank, one broadcast per contiguous run.
+        Returns (broadcasts, bytes)."""
         runs: list[list] = []
         for layer_name in layer_names:
             cache = self.kv_caches[layer_name]
@@ -4187,6 +4383,7 @@ class MoRIIOConnectorWorker:
             region = torch.empty(0, dtype=torch.uint8, device=cache.device)
             region.set_(cache.untyped_storage(), start, (length,), (1,))
             self.tp_group.broadcast(region, src=source)
+        return len(merged), sum(run[2] for run in merged)
 
     def wait_for_save(self, metadata: MoRIIOConnectorMetadata):
         if self.mode == MoRIIOMode.WRITE and self.is_producer:
@@ -4270,11 +4467,23 @@ class MoRIIOConnectorWorker:
 
     def _write_tp_mapping(self, remote_tp_size: int | None) -> MoRIIOWriteTPMapping:
         """Decode ranks this prefill rank writes, and what each receives."""
+        remote_tp_size = remote_tp_size or self.world_size
+        num_heads = 1 if self.use_mla else self.model_config.get_total_num_kv_heads()
+        if (
+            envs.VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT
+            and getattr(self, "dcp_size", 1) > 1
+            and remote_tp_size == self.world_size
+        ):
+            # Every decode rank, so a DCP1 decode gets every DCP-sharded block
+            # without a broadcast. Cancel and completion use the same targets.
+            return compute_dcp_direct_write_tp_mapping(
+                self.tp_rank, self.world_size, num_heads, self.use_mla
+            )
         return compute_write_tp_mapping(
             self.tp_rank,
             self.world_size,
-            remote_tp_size or self.world_size,
-            1 if self.use_mla else self.model_config.get_total_num_kv_heads(),
+            remote_tp_size,
+            num_heads,
             self.use_mla,
             self._has_mamba,
         )

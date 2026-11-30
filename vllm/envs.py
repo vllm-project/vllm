@@ -332,6 +332,9 @@ if TYPE_CHECKING:
     VLLM_MORIIO_READ_SKIP_LOCAL_HIT: bool = True
     VLLM_MORIIO_LOG_READ_BYTES: bool = False
     VLLM_MORIIO_DCP_FANOUT_DIRECT: bool = False
+    VLLM_MORIIO_WRITE_SKIP_LOCAL_HIT: bool = True
+    VLLM_MORIIO_LOG_WRITE_BYTES: bool = False
+    VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT: bool = False
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
     VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
@@ -2229,6 +2232,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # blocks of its peer prefill rank and the TP group broadcasts them.
     "VLLM_MORIIO_DCP_FANOUT_DIRECT": lambda: bool(
         int(os.getenv("VLLM_MORIIO_DCP_FANOUT_DIRECT", "0"))
+    ),
+    # MoRIIO WRITE with Mamba + several attention groups: the decode tells
+    # the prefill which full-attention blocks its local prefix cache already
+    # holds, and the prefill does not write them. Set to 0 to write every
+    # prompt block again.
+    "VLLM_MORIIO_WRITE_SKIP_LOCAL_HIT": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_WRITE_SKIP_LOCAL_HIT", "1"))
+    ),
+    # MoRIIO WRITE producer: log one line per transfer (TP rank 0) with the
+    # blocks and bytes written per KV cache group.
+    "VLLM_MORIIO_LOG_WRITE_BYTES": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_LOG_WRITE_BYTES", "0"))
+    ),
+    # MoRIIO WRITE, DCP-sharded prefill (set on the prefill): 1 = every
+    # prefill rank writes its DCP-sharded blocks into every decode rank of a
+    # DCP1 decode (needs RDMA between every pair of NICs), and every prefill
+    # rank sends write_done to every decode rank. 0 = each prefill rank writes
+    # its peer decode rank only and the decode's TP group broadcasts the
+    # blocks (kv_connector_extra_config "write_prefill_dcp_size" on the
+    # decode). Same choice as VLLM_MORIIO_DCP_FANOUT_DIRECT for READ.
+    "VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT", "0"))
     ),
     # Port used for Mooncake handshake between remote agents.
     "VLLM_MOONCAKE_BOOTSTRAP_PORT": lambda: int(

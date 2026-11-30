@@ -350,6 +350,30 @@ def test_namespace_distinguishes_draft_models():
     assert namespace(draft("drafter-a")) != namespace(draft("drafter-a", "v2"))
 
 
+def test_namespace_distinguishes_cp_kv_cache_interleave():
+    """Each rank's blocks hold other tokens under another interleave."""
+    config = _kv_cache_config()
+
+    def namespace(dcp, interleave=None, pcp=None):
+        vllm_config = _vllm_config({"mode": "embedded"})
+        vllm_config.parallel_config.decode_context_parallel_size = dcp
+        if interleave is not None:
+            vllm_config.parallel_config.cp_kv_cache_interleave_size = interleave
+        if pcp is not None:
+            vllm_config.parallel_config.prefill_context_parallel_size = pcp
+        return UMBPNamespace.from_vllm_config(vllm_config, config).value
+
+    assert namespace(8, 1152) != namespace(8, 1)
+    assert namespace(8, 1152) != namespace(8, 64)
+    assert namespace(8, 1152) == namespace(8, 1152)
+    assert namespace(2, 1152, pcp=1) != namespace(2, 1, pcp=1)
+    # Without context parallelism, or with token interleave, the namespace is
+    # the one derived before the interleave was part of it.
+    assert namespace(1, 1152) == namespace(1, 1) == namespace(1)
+    assert namespace(1, 1152, pcp=1) == namespace(1)
+    assert namespace(8, 1) == namespace(8)
+
+
 @pytest.mark.parametrize(
     "engine_connectors, separate",
     [

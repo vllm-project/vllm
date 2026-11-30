@@ -308,6 +308,14 @@ class UMBPNamespace:
         if speculative is not None:
             # Added only when set, so namespaces without a drafter are unchanged.
             fields["speculative"] = speculative
+        cp_size = fields["pcp"] * fields["dcp"]
+        cp_interleave = getattr(parallel_config, "cp_kv_cache_interleave_size", 1)
+        if cp_size > 1 and cp_interleave != 1:
+            # The interleave decides which tokens fill each rank's blocks, so
+            # the same key holds different tokens under another interleave.
+            # Added only when it changes the layout, so other namespaces stay
+            # as they were.
+            fields["cp_interleave"] = cp_interleave
         if _engine_may_load_foreign_kv(vllm_config):
             # Bytes another connector loaded can be stored here too. Keep them
             # out of the namespace that UMBP-only engines restore as canonical
