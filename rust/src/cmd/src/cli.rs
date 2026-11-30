@@ -1091,12 +1091,9 @@ impl SharedRuntimeArgs {
             && self.mm_processor_cache_gb > 0.0
     }
 
-    /// Configure the managed workers and return the matching frontend segment.
-    pub fn configure_mm_shm_cache(
-        &self,
-        topology: &DataParallelTopology,
-        python_args: &mut Vec<String>,
-    ) -> Option<MmCacheConfig> {
+    /// The shm segment that the frontend and the managed workers share, or
+    /// `None` when media is sent inline.
+    pub fn mm_shm_cache_config(&self, topology: &DataParallelTopology) -> Option<MmCacheConfig> {
         let MmProcessorCacheType::Shm = self.mm_processor_cache_type?;
         let colocated = topology.frontend_engine_count() == 1 && topology.frontend_local_only();
         if !colocated && self.mm_processor_cache_gb != 0.0 {
@@ -1105,22 +1102,10 @@ impl SharedRuntimeArgs {
             );
         }
         if !colocated || self.mm_processor_cache_gb == 0.0 {
-            python_args.extend(["--mm-processor-cache-gb".into(), "0".into()]);
             return None;
         }
-        let shm_name = MmCacheConfig::unique_shm_name();
-        python_args.extend([
-            "--mm-processor-cache-type".into(),
-            "shm".into(),
-            "--mm-processor-cache-gb".into(),
-            self.mm_processor_cache_gb.to_string(),
-            "--mm-shm-cache-max-object-size-mb".into(),
-            self.mm_shm_cache_max_object_size_mb.to_string(),
-            "--mm-shm-cache-buffer-name".into(),
-            shm_name.clone(),
-        ]);
         Some(MmCacheConfig {
-            shm_name,
+            shm_name: MmCacheConfig::unique_shm_name(),
             data_buffer_size: gib_to_bytes(self.mm_processor_cache_gb),
             max_object_size: (self.mm_shm_cache_max_object_size_mb as usize) << 20,
         })
@@ -1789,12 +1774,13 @@ impl ServeArgs {
     }
 
     /// Build the managed Python-engine spawn configuration with the given
-    /// handshake port.
+    /// handshake port, and the shm cache segment its workers open, if any.
     pub fn to_managed_engine_config(
         &self,
         handshake_port: u16,
         topology: &DataParallelTopology,
         client_handshake_address: Option<String>,
+        mm_cache: Option<&MmCacheConfig>,
     ) -> ManagedEngineConfig {
         let reasoning_parser = effective_engine_reasoning_parser(
             &self.runtime.reasoning_parser,
@@ -1822,6 +1808,20 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--mm-processor-kwargs".to_string(), mm_processor_kwargs]);
+        }
+        // Without a segment, the engine keeps the launcher's
+        // `--mm-processor-cache-gb 0`.
+        if let Some(mm_cache) = mm_cache {
+            managed_engine.python_args.extend([
+                "--mm-processor-cache-type".to_string(),
+                "shm".to_string(),
+                "--mm-processor-cache-gb".to_string(),
+                self.runtime.mm_processor_cache_gb.to_string(),
+                "--mm-shm-cache-max-object-size-mb".to_string(),
+                self.runtime.mm_shm_cache_max_object_size_mb.to_string(),
+                "--mm-shm-cache-buffer-name".to_string(),
+                mm_cache.shm_name.clone(),
+            ]);
         }
         // The engine checks the adapters against the model at startup, as it
         // does under the Python frontend.

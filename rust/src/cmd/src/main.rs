@@ -187,22 +187,21 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
 
             let shutdown_timeout = args.runtime.shutdown_timeout();
-
             // The frontend owning rank 0 hosts the deployment's handshake. In hybrid or
             // external DP LB, another node's frontend serves only its engines' second
             // handshake, on a local IPC endpoint.
             let client_handshake_address = (!args.headless
                 && topology.frontend_engine_start_index() != 0)
                 .then(frontend_ipc_handshake_address);
-            let mut engine_config = args.to_managed_engine_config(
+            let mm_cache_config = args.runtime.mm_shm_cache_config(&topology);
+            let engine_config = args.to_managed_engine_config(
                 handshake_port,
                 &topology,
                 client_handshake_address.clone(),
+                mm_cache_config.as_ref(),
             );
             // The workers open the segment during startup.
-            let mm_cache = args
-                .runtime
-                .configure_mm_shm_cache(&topology, &mut engine_config.python_args)
+            let mm_cache = mm_cache_config
                 .map(MmProcessorShmCache::create)
                 .transpose()
                 .context("failed to create the shm multi-modal processor cache")?

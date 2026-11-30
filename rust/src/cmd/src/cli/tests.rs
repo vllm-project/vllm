@@ -507,7 +507,7 @@ fn serve_args_merge_dotted_forms_of_frontend_flags() {
     );
     // Shared flags still reach the engine; dotted forms of engine-only flags
     // are left for Python to expand.
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
     let forwarded = |flag: &str| {
         let index = engine.python_args.iter().position(|arg| arg == flag).unwrap();
         serde_json::from_str::<serde_json::Value>(&engine.python_args[index + 1]).unwrap()
@@ -559,7 +559,7 @@ fn serve_args_forward_shutdown_timeout_to_managed_engine() {
     };
     assert_eq!(args.runtime.shutdown_timeout, 60);
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -596,7 +596,9 @@ fn skip_tokenizer_init_reaches_backends_and_managed_engine() {
             "qwen3",
         ]
     "#]]
-    .assert_debug_eq(&args.to_managed_engine_config(5555, &topology(&args), None).python_args);
+    .assert_debug_eq(
+        &args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
+    );
 
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -634,7 +636,7 @@ fn serve_args_forward_log_level_to_managed_engine() {
     };
 
     // Python's level choices are upper case only.
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--logging-config",
@@ -757,7 +759,7 @@ fn serve_forwards_logging_config_to_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--logging-config",
@@ -787,7 +789,7 @@ fn serve_logging_config_formatter() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--logging-config",
@@ -869,7 +871,7 @@ fn serve_args_forward_disable_log_stats_to_managed_engine() {
     };
     assert!(args.runtime.disable_log_stats);
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -896,7 +898,7 @@ fn serve_args_forward_profiler_config_to_managed_engine() {
     };
     assert_eq!(args.runtime.profiler().as_deref(), Some("torch"));
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     let profiler_flag_index = config
         .python_args
         .iter()
@@ -925,7 +927,7 @@ fn serve_args_select_structured_outputs_backend_and_forward_config() {
         let frontend = args.to_frontend_config("tcp://127.0.0.1:0".into(), &topology(&args));
         (
             frontend.server.structured_outputs_backend,
-            args.to_managed_engine_config(5555, &topology(&args), None).python_args,
+            args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
         )
     };
 
@@ -1393,7 +1395,7 @@ fn serve_args_forward_max_logprobs_to_frontend_and_managed_engine() {
         args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
     assert_eq!(frontend_config.server.max_logprobs, Some(-1));
 
-    let engine_config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine_config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--max-logprobs",
@@ -1414,7 +1416,7 @@ fn serve_args_resolve_auto_reasoning_parser_for_managed_engine() {
     };
     assert_eq!(args.runtime.reasoning_parser, ParserSelection::Auto);
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -1436,7 +1438,9 @@ fn serve_args_resolve_unified_reasoning_parser_for_managed_engine() {
             "kimi_k3",
         ]
     "#]]
-    .assert_debug_eq(&args.to_managed_engine_config(5555, &topology(&args), None).python_args);
+    .assert_debug_eq(
+        &args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
+    );
 }
 
 #[test]
@@ -1454,7 +1458,7 @@ fn serve_args_forward_explicit_reasoning_parser_to_managed_engine() {
         panic!("expected serve args");
     };
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -1479,7 +1483,7 @@ fn serve_args_do_not_forward_disabled_reasoning_parser_to_managed_engine() {
         panic!("expected serve args");
     };
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     assert!(config.python_args.is_empty());
 }
 
@@ -1499,7 +1503,7 @@ fn serve_args_forward_reasoning_parser_even_with_passthrough_reasoning_parser() 
         panic!("expected serve args");
     };
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--reasoning-parser",
@@ -1565,7 +1569,7 @@ fn default_mm_loras_reach_config_and_managed_engine() {
         config.engine_core.default_mm_loras.get(&MmModality::Audio).map(String::as_str),
         Some("org/speech-lora")
     );
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
     let forwarded = engine.python_args.iter().position(|arg| arg == "--default-mm-loras");
     assert_eq!(
         forwarded.map(|index| engine.python_args[index + 1].as_str()),
@@ -2595,7 +2599,9 @@ fn serve_args_resolve_model_sources_and_forward_them_to_managed_engine() {
             "org/config",
         ]
     "#]]
-    .assert_debug_eq(&args.to_managed_engine_config(1234, &topology(&args), None).python_args);
+    .assert_debug_eq(
+        &args.to_managed_engine_config(1234, &topology(&args), None, None).python_args,
+    );
 }
 
 #[test]
@@ -2652,7 +2658,8 @@ fn hf_token_reaches_model_files_and_managed_engine() {
             panic!("expected serve args")
         };
         let config = args.to_frontend_config("tcp://127.0.0.1:1234".to_string(), &topology(&args));
-        let python_args = args.to_managed_engine_config(1234, &topology(&args), None).python_args;
+        let python_args =
+            args.to_managed_engine_config(1234, &topology(&args), None, None).python_args;
         (config, python_args)
     };
 
@@ -2730,7 +2737,7 @@ fn hf_overrides_preserve_merge_patch_in_cli_and_python_bootstrap() {
         serde_json::to_value(&args.runtime.hf_overrides).unwrap(),
         expected
     );
-    let engine = args.to_managed_engine_config(1234, &topology(&args), None);
+    let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
     let index = engine.python_args.iter().position(|arg| arg == "--hf-overrides").unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&engine.python_args[index + 1]).unwrap(),
@@ -2797,7 +2804,7 @@ fn override_generation_config_reaches_frontend_and_engine() {
         panic!("expected serve args")
     };
     // The managed Python engine reads it too, so it is forwarded unchanged.
-    let engine = args.to_managed_engine_config(1234, &topology(&args), None);
+    let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
     let index = engine
         .python_args
         .iter()
@@ -2891,7 +2898,7 @@ fn serve_args_forward_auto_max_model_len_to_managed_engine() {
     };
     assert_eq!(args.managed_engine.max_model_len.as_deref(), Some("auto"));
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None);
+    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--max-model-len",
@@ -3392,9 +3399,16 @@ fn managed_mm_cache(
 ) -> (Option<vllm_mm_cache::MmCacheConfig>, Vec<String>) {
     args.check_mm_shm_cache_support().unwrap();
     let topology = topology(args);
-    let mut engine = args.to_managed_engine_config(5555, &topology, None);
-    let shm = args.runtime.configure_mm_shm_cache(&topology, &mut engine.python_args);
+    let shm = args.runtime.mm_shm_cache_config(&topology);
+    let engine = args.to_managed_engine_config(5555, &topology, None, shm.as_ref());
     (shm, engine.python_args)
+}
+
+/// Whether the engine is given any multi-modal cache argument, beyond the
+/// launcher's own `--mm-processor-cache-gb 0`.
+fn has_mm_cache_args(python_args: &[String]) -> bool {
+    (python_args.iter())
+        .any(|arg| arg.starts_with("--mm-processor-cache") || arg.starts_with("--mm-shm-cache"))
 }
 
 #[test]
@@ -3423,8 +3437,6 @@ fn serve_args_accept_mm_processor_cache_shm() {
     assert_eq!(
         python_args,
         [
-            "--reasoning-parser",
-            "qwen3",
             "--mm-processor-cache-type",
             "shm",
             "--mm-processor-cache-gb",
@@ -3433,6 +3445,8 @@ fn serve_args_accept_mm_processor_cache_shm() {
             "64",
             "--mm-shm-cache-buffer-name",
             shm_config.shm_name.as_str(),
+            "--reasoning-parser",
+            "qwen3",
         ]
     );
 }
@@ -3461,7 +3475,7 @@ fn serve_args_mm_processor_cache_gb_zero_disables_cache() {
 
     let (shm_config, python_args) = managed_mm_cache(&args);
     assert!(shm_config.is_none());
-    assert!(python_args.ends_with(&["--mm-processor-cache-gb".into(), "0".into()]));
+    assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
 }
 
 #[test]
@@ -3518,7 +3532,7 @@ fn serve_args_mm_shm_cache_falls_back_when_frontend_serves_multiple_ranks() {
         let args = parse_serve_flags(&[base.as_slice(), extra].concat()).unwrap();
         let (shm_config, python_args) = managed_mm_cache(&args);
         assert!(shm_config.is_none());
-        assert!(python_args.ends_with(&["--mm-processor-cache-gb".into(), "0".into()]));
+        assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
     }
 }
 
@@ -3538,7 +3552,13 @@ fn serve_args_mm_shm_cache_accepts_external_data_parallel_lb() {
     .unwrap();
 
     let (shm, python_args) = managed_mm_cache(&args);
-    assert!(python_args.ends_with(&["--mm-shm-cache-buffer-name".into(), shm.unwrap().shm_name]));
+    let shm_name = shm.unwrap().shm_name;
+    assert!(
+        python_args
+            .windows(2)
+            .any(|pair| pair == ["--mm-shm-cache-buffer-name", shm_name.as_str()]),
+        "{python_args:?}"
+    );
 }
 
 #[test]
@@ -4014,8 +4034,12 @@ fn serve_hybrid_lb_frontend_connects_only_its_ranks() {
     assert_eq!(config.engine_core.effective_coordinator_mode(true), None);
 
     // The engines dial the rank-0 handshake and this frontend's local one.
-    let engine =
-        args.to_managed_engine_config(13345, &topology, Some("ipc:///tmp/vllm-rs-h".to_string()));
+    let engine = args.to_managed_engine_config(
+        13345,
+        &topology,
+        Some("ipc:///tmp/vllm-rs-h".to_string()),
+        None,
+    );
     let command = engine.to_command();
     expect![[r#"
         [
@@ -4795,7 +4819,7 @@ fn serve_revision_reaches_frontend_and_managed_engine() {
             .as_deref(),
         Some("release")
     );
-    let engine = args.to_managed_engine_config(1234, &topology(&args), None);
+    let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
     assert!(engine.python_args.windows(2).any(|args| args == ["--revision", "release"]));
 }
 
@@ -4818,7 +4842,7 @@ fn tokens_only_implies_scale_out_and_skip_tokenizer_init() {
     let config = args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
     assert!(config.server.api_server_options.enable_scale_out);
     assert!(config.server.skip_tokenizer_init);
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
     assert!(engine.python_args.iter().any(|arg| arg == "--skip-tokenizer-init"));
     assert!(!engine.python_args.iter().any(|arg| arg == "--tokens-only"));
 
@@ -4860,7 +4884,7 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args")
     };
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None);
+    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
     let forwarded = engine
         .python_args
         .windows(2)
