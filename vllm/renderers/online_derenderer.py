@@ -345,6 +345,9 @@ class OnlineDerenderer:
             and chat_request.return_token_ids
             and not hide_metadata
         )
+        return_weight_versions = (
+            chat_request is not None and chat_request.return_weight_versions
+        )
         top_limit = _chat_top_logprobs_limit(chat_request)
         return_tokens_as_token_ids = self._return_tokens_as_token_ids(chat_request)
         role = self._response_role(chat_request)
@@ -406,6 +409,9 @@ class OnlineDerenderer:
                     ),
                     stop_reason=stop_reason,
                     token_ids=choice.token_ids if return_token_ids else None,
+                    weight_versions=(
+                        choice.weight_versions if return_weight_versions else None
+                    ),
                 )
             )
 
@@ -811,6 +817,9 @@ class OnlineDerenderer:
         updated_state = state
 
         return_token_ids = chat_request is not None and chat_request.return_token_ids
+        return_weight_versions = (
+            chat_request is not None and chat_request.return_weight_versions
+        )
         top_limit = _chat_top_logprobs_limit(chat_request)
         return_tokens_as_token_ids = self._return_tokens_as_token_ids(chat_request)
         for choice in generate_chunk.choices:
@@ -862,6 +871,9 @@ class OnlineDerenderer:
                     finish_reason=choice.finish_reason,
                     stop_reason=stop_reason,
                     token_ids=choice.token_ids if return_token_ids else None,
+                    weight_versions=(
+                        choice.weight_versions if return_weight_versions else None
+                    ),
                 )
             )
 
@@ -1062,6 +1074,11 @@ class OnlineDerenderer:
                     finish_reason=finish_reason,
                     stop_reason=stop_reason,
                     token_ids=choice.token_ids if return_token_ids else None,
+                    weight_versions=(
+                        choice.weight_versions
+                        if chat_request.return_weight_versions
+                        else None
+                    ),
                 )
             )
 

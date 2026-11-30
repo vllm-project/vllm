@@ -98,6 +98,8 @@ The offsets cover the whole output, so with streamed delta outputs, collect the 
 
 `/v1/completions` and `/v1/chat/completions` return it on each choice when the request sets `return_weight_versions: true`. The offsets count the choice's output tokens, which `return_token_ids` returns as `token_ids`, and a streamed choice gets the list on its last chunk.
 
+The Python `/v1/chat/completions/derender` endpoint also forwards these spans when its original `chat_request` sets `return_weight_versions: true`. For streaming, the final chunk carries the spans for the full output, even if that chunk contains no new tokens.
+
 Rust gRPC clients receive the spans automatically in `outputs.finish_info.weight_versions.spans` on the `Generate` response or the final `GenerateStream` message.
 
 An aborted request returns spans over its partial output. If you resubmit that output as part of a new prompt, the new request's spans start again at 0, so shift them by the number of tokens already generated before joining the two lists.
