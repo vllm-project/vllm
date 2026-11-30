@@ -32,6 +32,9 @@ logger = init_logger(__name__)
 _MAX_PENDING_EVENTS = 4096
 _MAX_CONTROL_CONNECTIONS_PER_CLIENT = 256
 _CONTROL_POLL_INTERVAL_MS = 20
+_HEARTBEAT_IVL_MS = 2000
+_HEARTBEAT_TIMEOUT_MS = 4000
+_HEARTBEAT_TTL_MS = 8000
 _REQUEST_WAIT_GRACE_SECONDS = 1
 _MAX_CACHED_TOPOLOGIES = 256
 _RESERVATION_REAP_INTERVAL_SECONDS = 1
@@ -71,6 +74,10 @@ class ControlClient:
         ] = queue.Queue()
         self._lifecycle_lock = threading.Lock()
         self._closed = False
+        self._topologies: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+        self._topologies_lock = threading.Lock()
+        self._topology_generations: dict[str, int] = {}
+        self._topology_discoveries: dict[str, int] = {}
         self._ready = threading.Event()
         self._startup_error: Exception | None = None
         self._thread = threading.Thread(
@@ -86,8 +93,6 @@ class ControlClient:
             raise RuntimeError("EC Mooncake control client failed to start") from (
                 self._startup_error
             )
-        self._topologies: OrderedDict[str, tuple[str, ...]] = OrderedDict()
-        self._topologies_lock = threading.Lock()
 
     def _run(self) -> None:
         context: zmq.Context | None = None
@@ -111,8 +116,12 @@ class ControlClient:
             addr: str,
             peer: _ControlPeerState,
             error: Exception | None = None,
+            *,
+            invalidate_topology: bool = False,
         ) -> None:
             nonlocal connection_count
+            if invalidate_topology:
+                self._invalidate_topology(addr)
             active, peer.active = peer.active, None
             if active is not None and error is not None:
                 set_exception(active.future, error)
@@ -163,7 +172,10 @@ class ControlClient:
                 socket.setsockopt(zmq.RCVTIMEO, self._timeout_ms)
                 socket.setsockopt(zmq.SNDTIMEO, self._timeout_ms)
                 socket.setsockopt(zmq.LINGER, 0)
-                socket.monitor(monitor_addr, zmq.EVENT_DISCONNECTED)
+                socket.monitor(
+                    monitor_addr,
+                    zmq.EVENT_DISCONNECTED | zmq.EVENT_MONITOR_STOPPED,
+                )
                 monitor = context.socket(zmq.PAIR)
                 monitor.connect(monitor_addr)
                 socket.connect(addr)
@@ -201,6 +213,10 @@ class ControlClient:
 
         try:
             context = zmq.Context()
+            # libzmq ignores heartbeat options set after a socket connects.
+            context.setsockopt(zmq.HEARTBEAT_IVL, _HEARTBEAT_IVL_MS)
+            context.setsockopt(zmq.HEARTBEAT_TIMEOUT, _HEARTBEAT_TIMEOUT_MS)
+            context.setsockopt(zmq.HEARTBEAT_TTL, _HEARTBEAT_TTL_MS)
             # A monitored connection uses the REQ socket, the application's
             # PAIR socket, and libzmq's internal monitor socket. Keep extra
             # headroom for monitor teardown and connection replacement.
@@ -248,7 +264,12 @@ class ControlClient:
                         if peer.active.future.cancelled():
                             close_connection(addr, peer)
                         elif peer.active.deadline <= now:
-                            close_connection(addr, peer, zmq.ZMQError(errno.ETIMEDOUT))
+                            close_connection(
+                                addr,
+                                peer,
+                                zmq.ZMQError(errno.ETIMEDOUT),
+                                invalidate_topology=True,
+                            )
 
                     if peer.active is not None or not peer.pending:
                         continue
@@ -273,7 +294,7 @@ class ControlClient:
                     except Exception as exc:
                         peer.pending.popleft()
                         set_exception(queued.future, exc)
-                        close_connection(addr, peer)
+                        close_connection(addr, peer, invalidate_topology=True)
                         continue
                     peer.pending.popleft()
                     peer.active = queued
@@ -310,7 +331,7 @@ class ControlClient:
                     except zmq.Again:
                         continue
                     except Exception as exc:
-                        close_connection(addr, peer, exc)
+                        close_connection(addr, peer, exc, invalidate_topology=True)
                         continue
 
                     with contextlib.suppress(Exception):
@@ -324,7 +345,7 @@ class ControlClient:
                             active.future,
                             TypeError("EC Mooncake control response must be a dict"),
                         )
-                        close_connection(addr, peer)
+                        close_connection(addr, peer, invalidate_topology=True)
 
                 for monitor, flags in events.items():
                     addr = monitor_to_peer.get(monitor)
@@ -344,10 +365,20 @@ class ControlClient:
                                 addr,
                                 exc_info=True,
                             )
-                            close_connection(addr, peer, zmq.ZMQError(errno.ECONNRESET))
+                            close_connection(
+                                addr,
+                                peer,
+                                zmq.ZMQError(errno.ECONNRESET),
+                                invalidate_topology=True,
+                            )
                             break
                         if event["event"] == zmq.EVENT_DISCONNECTED:
-                            close_connection(addr, peer, zmq.ZMQError(errno.ECONNRESET))
+                            close_connection(
+                                addr,
+                                peer,
+                                zmq.ZMQError(errno.ECONNRESET),
+                                invalidate_topology=True,
+                            )
                             break
         except Exception as exc:
             terminal_error = exc
@@ -392,35 +423,70 @@ class ControlClient:
             raise RuntimeError(response.get("error", "EC control request failed"))
         return response.get("result")
 
+    def _invalidate_topology(self, addr: str) -> None:
+        with self._topologies_lock:
+            affected = {
+                base_addr
+                for base_addr, shards in self._topologies.items()
+                if base_addr == addr or addr in shards
+            }
+            affected.add(addr)
+            for base_addr in affected:
+                self._topologies.pop(base_addr, None)
+                if self._topology_discoveries.get(base_addr, 0):
+                    self._topology_generations[base_addr] = (
+                        self._topology_generations.get(base_addr, 0) + 1
+                    )
+
     def discover_shards(self, base_addr: str) -> list[str] | None:
         with self._topologies_lock:
             shards = self._topologies.get(base_addr)
             if shards is not None:
                 self._topologies.move_to_end(base_addr)
                 return list(shards)
+            generation = self._topology_generations.get(base_addr, 0)
+            self._topology_discoveries[base_addr] = (
+                self._topology_discoveries.get(base_addr, 0) + 1
+            )
+
+        discovered_shards: tuple[str, ...] | None = None
         try:
             reply = self.request(base_addr, {"op": "peers"})
             ports = reply.get("ports") if isinstance(reply, dict) else None
             if not isinstance(ports, list) or not ports:
                 raise ValueError("invalid or empty peer list")
             prefix = base_addr.rsplit(":", 1)[0]
-            shards = [f"{prefix}:{int(port)}" for port in ports]
+            discovered_shards = tuple(f"{prefix}:{int(port)}" for port in ports)
         except Exception:
             logger.warning(
                 "EC Mooncake consumer at %s did not report its shards",
                 base_addr,
                 exc_info=True,
             )
-            return None
+
         with self._topologies_lock:
-            cached_shards = self._topologies.get(base_addr)
-            if cached_shards is not None:
-                self._topologies.move_to_end(base_addr)
-                return list(cached_shards)
-            self._topologies[base_addr] = tuple(shards)
-            while len(self._topologies) > _MAX_CACHED_TOPOLOGIES:
-                self._topologies.popitem(last=False)
-            return shards
+            result = None
+            if (
+                discovered_shards is not None
+                and self._topology_generations.get(base_addr, 0) == generation
+            ):
+                cached_shards = self._topologies.get(base_addr)
+                if cached_shards is not None:
+                    self._topologies.move_to_end(base_addr)
+                    result = list(cached_shards)
+                else:
+                    self._topologies[base_addr] = discovered_shards
+                    while len(self._topologies) > _MAX_CACHED_TOPOLOGIES:
+                        self._topologies.popitem(last=False)
+                    result = list(discovered_shards)
+
+            active_discoveries = self._topology_discoveries[base_addr] - 1
+            if active_discoveries:
+                self._topology_discoveries[base_addr] = active_discoveries
+            else:
+                self._topology_discoveries.pop(base_addr, None)
+                self._topology_generations.pop(base_addr, None)
+            return result
 
     def close(self) -> None:
         with self._lifecycle_lock:
