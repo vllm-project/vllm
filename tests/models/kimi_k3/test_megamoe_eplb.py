@@ -120,7 +120,7 @@ def test_with_eplb_the_model_registers_every_megamoe_layer():
 
 
 def test_with_eplb_but_no_megamoe_layer_the_model_warns(monkeypatch):
-    warnings = []
+    warnings: list[str] = []
     monkeypatch.setattr(
         kimi_model, "logger", SimpleNamespace(warning_once=warnings.append)
     )
