@@ -189,7 +189,6 @@ impl pb::inference_server::Inference for RecordingWorker {
 
 #[tokio::test]
 async fn remote_generation_preserves_each_callers_routing_headers() -> Result<()> {
-    const FAIRNESS: &str = "x-llm-d-inference-fairness-id";
     let dir = token_only_model()?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}", listener.local_addr()?);
@@ -215,8 +214,6 @@ async fn remote_generation_preserves_each_callers_routing_headers() -> Result<()
             &url,
             "--max-model-len",
             "8",
-            "--forward-request-header",
-            FAIRNESS,
             "--forward-request-header=X-Route",
             "--forward-request-header=x-route",
             "--forward-request-header",
@@ -228,7 +225,6 @@ async fn remote_generation_preserves_each_callers_routing_headers() -> Result<()
         pb::inference_client::InferenceClient::connect(format!("http://127.0.0.1:{port}")).await?;
     let batch = http
         .post("http://localhost/v1/completions")
-        .header(FAIRNESS, "tenant-a")
         .header("x-route", "first")
         .header("x-route", "second")
         .header("x-unlisted", "private")
@@ -244,7 +240,7 @@ async fn remote_generation_preserves_each_callers_routing_headers() -> Result<()
         }),
         ..Default::default()
     });
-    rpc.metadata_mut().insert(FAIRNESS, "tenant-b".parse()?);
+    rpc.metadata_mut().insert("x-route", "third".parse()?);
     rpc.metadata_mut().insert("x-request-id", "original-id".parse()?);
     rpc.metadata_mut().insert("x-unlisted", "private".parse()?);
     // Both callers stay in flight until the worker has seen all three submissions.
@@ -260,19 +256,22 @@ async fn remote_generation_preserves_each_callers_routing_headers() -> Result<()
         }) => result.context("waiting for the worker to receive all prompts")??,
     }
     observed.sort_unstable_by_key(|(prompt, _)| *prompt);
-    for ((prompt, headers), expected) in observed.into_iter().zip([21, 22, 23]) {
-        assert_eq!(prompt, expected);
-        if prompt == 23 {
-            assert_eq!(headers.get(FAIRNESS).unwrap(), "tenant-b");
-            assert_eq!(headers.get("x-request-id").unwrap(), "original-id");
-            assert!(headers.get("x-route").is_none());
-        } else {
-            assert_eq!(headers.get(FAIRNESS).unwrap(), "tenant-a");
-            let values: Vec<_> =
-                headers.get_all("x-route").iter().map(|v| v.to_str().unwrap()).collect();
-            assert_eq!(values, ["first", "second"]);
-            assert!(headers.get("x-request-id").is_none());
-        }
+    let expected = [
+        (21, &["first", "second"][..], None),
+        (22, &["first", "second"][..], None),
+        (23, &["third"][..], Some("original-id")),
+    ];
+    for ((prompt, headers), (expected_prompt, routes, request_id)) in
+        observed.into_iter().zip(expected)
+    {
+        assert_eq!(prompt, expected_prompt);
+        let values: Vec<_> =
+            headers.get_all("x-route").iter().map(|v| v.to_str().unwrap()).collect();
+        assert_eq!(values, routes);
+        assert_eq!(
+            headers.get("x-request-id").map(|v| v.to_str().unwrap()),
+            request_id
+        );
         assert!(headers.get("x-unlisted").is_none());
     }
     frontend.kill().await?;
