@@ -18,7 +18,7 @@ use vllm_text::Prompt;
 use vllm_text::tokenizer::DynTokenizer;
 
 use super::MediaPartSource;
-use super::prompt_writer::{PromptWriter, SpecialTokenizer};
+use super::prompt_writer::{PromptWriter, SpecialTokenizer, control};
 use crate::EffortValue;
 use crate::error::{Error, Result, bail_invalid_messages};
 use crate::reasoning::ReasoningControl;
@@ -521,7 +521,8 @@ fn render_tools(out: &mut PromptWriter<'_>, tools: &[ChatTool], dialect: DsDiale
     let tool_calls_tag = dialect.tool_calls_tag();
     let invoke_tag = dialect.invoke_tag();
     let parameter_tag = dialect.parameter_tag();
-    out.control(&format!(
+    control!(
+        out,
         r#"## Tools
 
 You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<｜DSML｜{tool_calls_tag}>" block like the following:
@@ -545,7 +546,7 @@ Otherwise, output directly after </think> with tool calls or final response.
 ### Available Tool Schemas
 
 "#,
-    ));
+    );
 
     // V4.1 leaves deferred tools out until a tool search result references
     // them (`write_updated_tool_schemas`); V4 lists every tool, as
@@ -781,14 +782,14 @@ fn render_assistant_message(
 
     if has_tool_calls {
         let tool_calls_tag = dialect.tool_calls_tag();
-        out.control(&format!("\n\n<{DSML_TOKEN}{tool_calls_tag}>\n"));
+        control!(out, "\n\n<{DSML_TOKEN}{tool_calls_tag}>\n");
         for (index, tool_call) in content.tool_calls().enumerate() {
             if index > 0 {
                 out.control("\n");
             }
             render_tool_call(out, tool_call, dialect)?;
         }
-        out.control(&format!("\n</{DSML_TOKEN}{tool_calls_tag}>"));
+        control!(out, "\n</{DSML_TOKEN}{tool_calls_tag}>");
     }
 
     if append_eos {
@@ -804,11 +805,11 @@ fn render_tool_call(
     dialect: DsDialect,
 ) -> Result<()> {
     let invoke_tag = dialect.invoke_tag();
-    out.control(&format!("<{DSML_TOKEN}{invoke_tag} name=\""));
+    control!(out, "<{DSML_TOKEN}{invoke_tag} name=\"");
     out.ordinary(&tool_call.name);
     out.control("\">\n");
     encode_arguments_to_dsml(out, tool_call, dialect)?;
-    out.control(&format!("\n</{DSML_TOKEN}{invoke_tag}>"));
+    control!(out, "\n</{DSML_TOKEN}{invoke_tag}>");
     Ok(())
 }
 
@@ -839,7 +840,7 @@ fn encode_arguments_to_dsml(
         }
 
         let is_string = matches!(value, Value::String(_));
-        out.control(&format!("<{DSML_TOKEN}{parameter_tag} name=\""));
+        control!(out, "<{DSML_TOKEN}{parameter_tag} name=\"");
         out.ordinary(key);
         out.control(if is_string {
             "\" string=\"true\">"
@@ -852,7 +853,7 @@ fn encode_arguments_to_dsml(
             value => out.ordinary(&json_dumps(value)?),
         }
 
-        out.control(&format!("</{DSML_TOKEN}{parameter_tag}>"));
+        control!(out, "</{DSML_TOKEN}{parameter_tag}>");
         wrote_parameter = true;
     }
 

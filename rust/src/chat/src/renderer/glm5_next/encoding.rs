@@ -14,7 +14,7 @@ use crate::error::{
     Error, Result, bail_chat_template_render, bail_invalid_continue_final_message,
     chat_template_render,
 };
-use crate::renderer::prompt_writer::PromptWriter;
+use crate::renderer::prompt_writer::{PromptWriter, control};
 use crate::renderer::{MediaPartSource, tool_call_arguments_or_empty};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode};
 use crate::{AssistantContentBlock, AssistantMessageExt};
@@ -93,11 +93,11 @@ fn visible_text(out: &mut PromptWriter<'_>, value: &Value, media: &mut MediaCont
                     | "audio_url" | "input_audio") => {
                         let kind = kind.replace("_url", "").replace("input_", "");
                         if media.enabled {
-                            out.control(&format!("<|begin_of_{kind}|>"));
+                            control!(out, "<|begin_of_{kind}|>");
                             if kind != "audio" {
-                                out.control(&format!("<|{kind}|>"));
+                                control!(out, "<|{kind}|>");
                             }
-                            out.control(&format!("<|end_of_{kind}|>"));
+                            control!(out, "<|end_of_{kind}|>");
                             if let (Some(message_index), Some(content_part_index)) = (
                                 part["message_index"].as_u64(),
                                 part["content_part_index"].as_u64(),
@@ -108,7 +108,10 @@ fn visible_text(out: &mut PromptWriter<'_>, value: &Value, media: &mut MediaCont
                                 });
                             }
                         } else {
-                            out.control(&format!("<reminder>You are unable to process this {kind} because you don't have multi-modal input ability. Try different methods.</reminder>"));
+                            control!(
+                                out,
+                                "<reminder>You are unable to process this {kind} because you don't have multi-modal input ability. Try different methods.</reminder>"
+                            );
                         }
                     }
                     _ => {}
@@ -347,7 +350,7 @@ fn render_inner(
         _ => "Max",
     };
     let clear_thinking = kwargs.get("clear_thinking").is_some_and(truthy);
-    out.control(&format!("[gMASK]<sop><|system|>Reasoning Effort: {effort}"));
+    control!(out, "[gMASK]<sop><|system|>Reasoning Effort: {effort}");
     if !tools.is_empty() {
         out.control(TOOLS_PREFIX);
         for tool in tools.iter().map(unwrap_tool) {
@@ -364,7 +367,7 @@ fn render_inner(
         let message = &messages[index];
         match message["role"].as_str().unwrap_or_default() {
             "user" | "system" => {
-                out.control(&format!("<|{}|>", message["role"].as_str().unwrap()));
+                control!(out, "<|{}|>", message["role"].as_str().unwrap());
                 visible_text(out, &message["content"], media)?;
             }
             "assistant" => {
