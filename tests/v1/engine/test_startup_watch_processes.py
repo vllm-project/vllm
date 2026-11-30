@@ -5,16 +5,21 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from multiprocessing import connection, get_context
+from multiprocessing.process import BaseProcess
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import msgspec
 import pytest
 import torch
 import zmq
 
 import vllm.platforms as platforms
 from vllm.config import ParallelConfig, WatchdogConfig
+from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
+from vllm.v1.engine import coordinator as coordinator_module
 from vllm.v1.engine import core as core_module
 from vllm.v1.engine import utils as engine_utils
 from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
@@ -22,6 +27,7 @@ from vllm.v1.engine.utils import (
     CoreEngine,
     CoreEngineLaunch,
     CoreEngineProcManager,
+    CoreEngineState,
     EngineZmqAddresses,
     wait_for_engine_startup,
 )
@@ -30,8 +36,9 @@ from vllm.v1.executor import UniProcExecutor, multiproc_executor
 pytestmark = pytest.mark.skip_global_cleanup
 
 
-def _exit_when_released(release, exit_code):
-    assert release.wait(timeout=15)
+def _exit_when_released(ready, release, exit_code):
+    ready.set()
+    release.wait()
     raise SystemExit(exit_code)
 
 
@@ -39,11 +46,12 @@ def _exit_when_released(release, exit_code):
 def test_engine_group_monitor_preserves_retiring_siblings(planned, exit_code):
     """Planned clean exits wait for siblings; unexpected exits remain failures."""
     ctx = get_context("spawn")
+    ready = [ctx.Event(), ctx.Event()]
     releases = [ctx.Event(), ctx.Event()]
     processes = [
         ctx.Process(
             target=_exit_when_released,
-            args=(release, exit_code if index == 0 else 0),
+            args=(ready[index], release, exit_code if index == 0 else 0),
             name=f"engine-{index}",
         )
         for index, release in enumerate(releases)
@@ -54,6 +62,7 @@ def test_engine_group_monitor_preserves_retiring_siblings(planned, exit_code):
     try:
         for proc in processes:
             proc.start()
+        assert all(event.wait(timeout=30) for event in ready)
         with ThreadPoolExecutor(max_workers=1) as executor:
             monitor = executor.submit(
                 engine_utils._wait_for_engine_processes,
@@ -71,6 +80,7 @@ def test_engine_group_monitor_preserves_retiring_siblings(planned, exit_code):
                 assert result is None, (result, [proc.exitcode for proc in processes])
             else:
                 assert monitor.result(timeout=10) == processes[0].name
+            processes[0].join(timeout=10)
             assert processes[0].exitcode == exit_code
     finally:
         stopped.set()
@@ -83,6 +93,29 @@ def test_engine_group_monitor_preserves_retiring_siblings(planned, exit_code):
                     proc.kill()
                     proc.join(timeout=5)
                 proc.close()
+
+
+def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
+    """The configured timeout bounds the wait, and expiry stops the child."""
+    context = MagicMock()
+    context.Pipe.return_value = (MagicMock(), MagicMock())
+    monkeypatch.setattr(coordinator_module, "get_mp_context", lambda: context)
+    # Nothing becomes ready, which is how an expired wait looks.
+    wait = MagicMock(return_value=[])
+    monkeypatch.setattr(connection, "wait", wait)
+    shutdown = MagicMock()
+    monkeypatch.setattr(coordinator_module, "shutdown", shutdown)
+    parallel_config = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        data_parallel_coordinator_startup_timeout_seconds=300,
+    )
+
+    with pytest.raises(RuntimeError, match="timeout=300 seconds"):
+        coordinator_module.DPCoordinator(parallel_config)
+
+    assert wait.call_args.kwargs["timeout"] == 300
+    shutdown.assert_called_once_with([context.Process.return_value])
 
 
 @pytest.mark.parametrize(
@@ -128,7 +161,10 @@ def test_engine_core_startup_threads_are_scoped_to_launch(
         monkeypatch.setenv("OMP_NUM_THREADS", user_threads)
     monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 12)
     platform = SimpleNamespace(
-        is_cpu=lambda: False, is_cuda_alike=lambda: True, is_xpu=lambda: False
+        is_cpu=lambda: False,
+        is_cuda_alike=lambda: True,
+        is_rocm=lambda: False,
+        is_xpu=lambda: False,
     )
     monkeypatch.setattr(engine_utils, "current_platform", platform)
     threads = SimpleNamespace(count=initial_threads)
@@ -191,7 +227,7 @@ def test_engine_core_startup_threads_are_scoped_to_launch(
             local_client=True,
             handshake_address="unused",
             executor_class=executor_class,
-            log_stats=False,
+            collect_stats=False,
         )
         manager._finalizer.detach()
     assert start_states == [expected] * (1 if fail_start else local_engine_count)
@@ -214,11 +250,14 @@ def test_engine_core_startup_threads_are_scoped_to_launch(
     [
         (True, None, 0, 0, 15.0),
         (True, None, 0, 7, 7),
-        (True, None, 0, None, None),
+        (True, None, 0, None, 15.0),
+        (False, None, 0, None, None),
+        (True, None, 7, None, None),
         (False, None, 0, 0, 0),
         (True, None, 7, 0, 0),
         (False, "30", 0, 0, 30.0),
         (False, "30", 7, 0, 0),
+        (False, "30", 0, None, 30.0),
     ],
 )
 def test_engine_core_process_shutdown_timeout(
@@ -236,7 +275,7 @@ def test_engine_core_process_shutdown_timeout(
     manager = object.__new__(CoreEngineProcManager)
     manager._request_shutdown_timeout = request_timeout
     manager.manager_stopped = Event()
-    manager.processes = [object()]
+    manager.processes = [BaseProcess()]
     detach_results = iter((object(), None))
     manager._finalizer = SimpleNamespace(detach=lambda: next(detach_results))
 
@@ -347,14 +386,19 @@ def test_freeze_gc_after_clean_rocm_engine_core_shutdown(
     assert calls == expected_calls
 
 
-class _FinishedProcess:
+class _FinishedProcess(BaseProcess):
     name = "RustFrontend"
 
-    def __init__(self, sentinel):
-        self.sentinel = sentinel
+    def __init__(self, sentinel: int):
+        super().__init__()
+        self._sentinel_fd = sentinel
 
     @property
-    def exitcode(self):
+    def sentinel(self) -> int:
+        return self._sentinel_fd
+
+    @property
+    def exitcode(self) -> int | None:
         return 1
 
 
@@ -374,7 +418,7 @@ def test_wait_for_engine_startup_reports_watched_process_exit():
             addresses=EngineZmqAddresses(inputs=[], outputs=[]),
             tensor_queue=None,
         )
-        launch.watched_frontend_processes = [_FinishedProcess(recv)]
+        launch.watched_frontend_processes = [_FinishedProcess(recv.fileno())]
         with pytest.raises(RuntimeError) as exc_info:
             wait_for_engine_startup(
                 handshake_socket,
@@ -393,3 +437,82 @@ def test_wait_for_engine_startup_reports_watched_process_exit():
         exc_info.value
     )
     assert "Failed frontend proc(s): {'RustFrontend': 1}" in str(exc_info.value)
+
+
+def _engine_config_hash(**overrides) -> str:
+    """Hash of an engine's ParallelConfig after engine initialization."""
+    config = ParallelConfig(data_parallel_size=2, data_parallel_size_local=2)
+    for name, value in overrides.items():
+        setattr(config, name, value)
+    return hash_config(config)
+
+
+def _run_dp_startup_handshake(engine_hashes: list[str]) -> list[CoreEngine]:
+    """Drive wait_for_engine_startup with HELLO and READY from each engine."""
+    parallel_config = ParallelConfig(
+        data_parallel_size=len(engine_hashes),
+        data_parallel_size_local=len(engine_hashes),
+    )
+    core_engines = [CoreEngine(index=i) for i in range(len(engine_hashes))]
+    launch = CoreEngineLaunch(
+        engine_manager=None,
+        coordinator=None,
+        addresses=EngineZmqAddresses(inputs=[], outputs=[]),
+        tensor_queue=None,
+    )
+    ctx = zmq.Context()
+    handshake_socket = ctx.socket(zmq.ROUTER)
+    handshake_socket.bind("inproc://dp-startup-handshake")
+    engine_sockets = []
+    try:
+        for engine, config_hash in zip(core_engines, engine_hashes):
+            engine_socket = ctx.socket(zmq.DEALER)
+            engine_socket.setsockopt(zmq.IDENTITY, engine.identity)
+            engine_socket.connect("inproc://dp-startup-handshake")
+            engine_sockets.append(engine_socket)
+            for msg in (
+                {"status": "HELLO", "local": True, "headless": False},
+                {
+                    "status": "READY",
+                    "local": True,
+                    "headless": False,
+                    "parallel_config_hash": config_hash,
+                },
+            ):
+                engine_socket.send(msgspec.msgpack.encode(msg))
+        wait_for_engine_startup(
+            handshake_socket,
+            core_engines,
+            parallel_config,
+            coordinated_dp=True,
+            cache_config=None,
+            launch=launch,
+        )
+    finally:
+        for engine_socket in engine_sockets:
+            engine_socket.close(linger=0)
+        handshake_socket.close(linger=0)
+        ctx.term()
+    return core_engines
+
+
+def test_wait_for_engine_startup_accepts_engine_resolved_config():
+    """Engines that agree with each other start even when their hash differs
+    from the front-end's, as when NIXL with DCP resolves the interleave size
+    during engine initialization."""
+    engine_hash = _engine_config_hash(cp_kv_cache_interleave_size=64)
+    assert engine_hash != _engine_config_hash()
+
+    core_engines = _run_dp_startup_handshake([engine_hash, engine_hash])
+
+    assert all(engine.state == CoreEngineState.READY for engine in core_engines)
+
+
+def test_wait_for_engine_startup_rejects_mismatched_engine_config():
+    engine_hashes = [
+        _engine_config_hash(),
+        _engine_config_hash(enable_expert_parallel=True),
+    ]
+
+    with pytest.raises(RuntimeError, match="Configuration mismatch detected"):
+        _run_dp_startup_handshake(engine_hashes)

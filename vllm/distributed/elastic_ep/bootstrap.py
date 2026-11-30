@@ -21,17 +21,24 @@ class ExternalElasticEPLaunch(msgspec.Struct):
     identity: tuple[str, str] | None = None
     first_rank: int | None = None
     local_size: int = 1
+    num_redundant_experts: int | None = None
 
 
 class ExternalElasticEPBootstrapServer:
     """Reserve automatic launches in one existing startup or scale handshake."""
 
     def __init__(
-        self, data_parallel_size: int, ranks: Collection[int], *, scale_up: bool
+        self,
+        data_parallel_size: int,
+        ranks: Collection[int],
+        *,
+        scale_up: bool,
+        num_redundant_experts: int | None = None,
     ):
         self.data_parallel_size = data_parallel_size
         self.ranks = frozenset(ranks)
         self.scale_up = scale_up
+        self.num_redundant_experts = num_redundant_experts
         self.token = uuid.uuid4().hex
         self.claims: dict[int, str] = {}
         self.launches: dict[str, range] = {}
@@ -71,7 +78,10 @@ class ExternalElasticEPBootstrapServer:
         self.claims.update(dict.fromkeys(ranks, launch_id))
         self.launches[launch_id] = ranks
         return ExternalElasticEPLaunch(
-            self.data_parallel_size, self.scale_up, (self.token, launch_id)
+            self.data_parallel_size,
+            self.scale_up,
+            (self.token, launch_id),
+            num_redundant_experts=self.num_redundant_experts,
         )
 
     def validate(self, rank: int, identity: list[str] | None) -> None:
