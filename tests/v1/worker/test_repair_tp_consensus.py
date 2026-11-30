@@ -746,3 +746,60 @@ def test_preflight_consensus_allows_consented_execution(world_size):
         assert layers == 1
         assert pf_agree is True
         assert cap_ok is True
+
+
+def _isolated_tp_worker(rank, world_size, port, result_queue):
+    """Each TP group must agree independently of other groups' work."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        get_tp_group,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.v1.worker.gpu.repair_executor import (
+        _ranks_repair_agree,
+        _ranks_repair_preflight_agree,
+        _RepairPreflight,
+    )
+
+    try:
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        if backend == "nccl":
+            torch.cuda.set_device(rank)
+        init_distributed_environment(
+            world_size=world_size,
+            rank=rank,
+            distributed_init_method=f"tcp://127.0.0.1:{port}",
+            local_rank=rank,
+            backend=backend,
+            timeout=timedelta(seconds=60),
+        )
+        with set_current_vllm_config(VllmConfig()):
+            initialize_model_parallel(tensor_model_parallel_size=2, backend=backend)
+        group = get_tp_group()
+        accepted = _ranks_repair_agree(**_variant(plan_id=group.ranks[0] + 1))
+        refused = _ranks_repair_agree(
+            **_variant(
+                plan_id=group.ranks[0] + 1,
+                backend_ok=not (group.ranks[0] == 0 and group.rank_in_group == 0),
+            )
+        )
+        unauthorized = _ranks_repair_preflight_agree(
+            _RepairPreflight(False, 0, 9, 1, (0, 128), 4, 7)
+        )
+        result_queue.put((rank, None, (accepted, refused, unauthorized)))
+    except BaseException as exc:
+        result_queue.put((rank, f"{type(exc).__name__}: {exc}", None))
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+def test_repair_consensus_is_scoped_to_tensor_parallel_group():
+    """A rank-local refusal affects only its owning TP group."""
+    results = _run_distributed(_isolated_tp_worker, 4)
+    for rank, error, verdicts in results:
+        assert error is None, error
+        assert verdicts == (True, rank >= 2, False)

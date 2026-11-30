@@ -273,6 +273,9 @@ class RepairWork:
     # structures cannot authorize a foreign KV write. Single KV cache
     # group only (the derivation asserts it).
     expected_write_block_ids: tuple[int, ...] = ()
+    # All ranks compute the queries; only these ranks may overwrite KV.
+    # None preserves the legacy all-rank write authorization.
+    failed_ranks: tuple[int, ...] | None = None
 
 
 @dataclass

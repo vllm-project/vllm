@@ -6,8 +6,9 @@ single full-attention cache group whose missing object covers every model
 layer, the scheduler admits the span as a regular prefill chunk. Healthy
 prefill and decode requests can share the same model forward. Multiple full-depth repairs can share one batch within the normal request,
 token and memory budgets. Each request still has one eligible hole.
-Multi-repair batches currently require TP=1 and PP=1; distributed scheduling
-retains the previous single-repair admission limit pending qualification.
+Full-depth multi-repair batches support tensor parallelism with PP=1.
+Every TP rank executes the same normal forward; failed-rank ownership controls
+which shards may update persistent KV.
 
 For a hole `[4096, 4224)` and a certified restored extent of 8064 tokens,
 the repair row has 128 query tokens at their original positions and an
@@ -41,6 +42,30 @@ implementation's tested scope. A refused mixed-batch worker preflight is an engi
 the engine stops before advancing ordinary requests rather than silently
 claiming the unexecuted batch completed. Ordinary storage misses with valid
 repair descriptors do not take that error path.
+
+## Tensor-parallel attention-only repair
+
+The scheduler requires terminal, content-certified evidence from every TP rank.
+Same-span failures on one or several ranks produce one logical repair plan;
+different failed spans retain conservative recomputation. Every rank joins the
+model's ordinary TP collectives, including ranks whose cached shard is healthy.
+Healthy ranks use the attention cache-update path's negative-slot suppression
+while reading their existing KV. Slot mappings are restored on the same stream
+after the forward; retained prefixes and suffixes keep their original mappings.
+
+One batch preflight consensus precedes the shared forward. It and the per-work
+completion verdicts use the TP device process group, independently of other groups.
+Device-stream ordering retains the existing completion guarantee before commit.
+A rank-local preflight refusal prevents all ranks from entering the shared model
+forward. This remains an engine integrity error for a mixed batch, rather than
+publishing outputs from ordinary rows that did not execute.
+
+With LMCache-MP, the companion adapter must enable TP coverage and rank-specific
+write-back. Only ranks whose external objects failed submit regenerated blocks
+through ordinary STORE; source pins remain until all targeted STOREs settle.
+The initial integration requires one MP server and non-replicated full-attention
+KV shards. PP, CP, DP, hybrid TP and replicated-head layouts remain outside this
+qualification. Numerical references must use the same TP topology.
 
 ## Hybrid attention holes with healthy recurrent checkpoints
 

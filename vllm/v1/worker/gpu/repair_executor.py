@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.distributed.parallel_state import get_tp_group, model_parallel_is_initialized
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -513,17 +514,18 @@ def _ranks_repair_preflight_agree(pf: _RepairPreflight) -> bool:
     if ws <= 1:
         return pf.authorized and pf.reason == _REPAIR_PF_OK
     summary = pf.summary()
+    group = _repair_process_group()
     device_type = current_platform.device_type
     if device_type:
         summary = summary.to(device_type)
     world = [torch.empty_like(summary) for _ in range(ws)]
-    torch.distributed.all_gather(world, summary)
+    torch.distributed.all_gather(world, summary, group=group)
     reasons = [int(t[1].item()) for t in world]
     pf.peer_reasons = reasons
     for remote in world:
         if not torch.equal(remote, summary):
             return False
-    return all(r == _REPAIR_PF_OK for r in reasons)
+    return pf.authorized and all(r == _REPAIR_PF_OK for r in reasons)
 
 
 def _repair_capability(model: Any) -> int:
@@ -585,6 +587,11 @@ def _execute_preflight(
     capability = _repair_capability(model)
 
     try:
+        assert work.failed_ranks is None or (
+            bool(work.failed_ranks)
+            and len(set(work.failed_ranks)) == len(work.failed_ranks)
+            and all(0 <= rank < _tp_world_size() for rank in work.failed_ranks)
+        ), "Repair has an invalid set of failed TP ranks"
         assert hi > lo, (
             f"hole repair: zero-width repair window for {req_id} "
             f"(num_scheduled_tokens="
@@ -1085,6 +1092,7 @@ def execute_repair_only(
     batch_error: str | None = None
     full_forward_completed = False
     if full_forward is not None:
+        suppressed_slots: list[tuple[torch.Tensor, torch.Tensor]] = []
         # A shared forward writes every row, so all fences must pass before
         # any work executes. Never replay the entire batch once per repair.
         for work_row, req_id in enumerate(batch_req_ids):
@@ -1111,18 +1119,61 @@ def execute_repair_only(
                 _validate_full_forward_write_sets(
                     works, meta, batch_req_ids, view_binding.block_size
                 )
+                # Healthy TP shards still compute the queries and participate
+                # in model collectives, reading their existing KV. Negative
+                # slots suppress only cache updates, like graph padding rows.
+                rank = _repair_tp_rank()
+                mappings = []
+                if any(
+                    work.failed_ranks is not None and rank not in work.failed_ranks
+                    for work in works.values()
+                ):
+                    context = get_forward_context()
+                    mappings = (
+                        list(context.slot_mapping.values())
+                        if isinstance(context.slot_mapping, dict)
+                        else [context.slot_mapping]
+                    )
+                    mappings.extend(
+                        m.slot_mapping for m in context.attn_metadata.values()
+                    )
+                    mappings = list(
+                        {m.data_ptr(): m for m in mappings if m is not None}.values()
+                    )
+                for req_id, work in works.items():
+                    if work.failed_ranks is None or rank in work.failed_ranks:
+                        continue
+                    lo = row_starts[req_id]
+                    hi = lo + scheduler_output.num_scheduled_tokens[req_id]
+                    for mapping in mappings:
+                        slots = mapping[lo:hi]
+                        suppressed_slots.append((slots, slots.clone()))
+                        slots.fill_(-1)
         except Exception as exc:
             batch_error = _format_repair_exception(exc)
             for pf in batch_preflights.values():
                 pf.authorized = False
                 pf.reason = _REPAIR_PF_FENCE
                 pf.error_detail = batch_error
-        for req_id, pf in batch_preflights.items():
-            try:
-                batch_agreement[req_id] = _ranks_repair_preflight_agree(pf)
-            except Exception as exc:
-                batch_agreement[req_id] = False
-                batch_error = _format_repair_exception(exc)
+        # One fixed-size consensus precedes the shared forward, including on
+        # a rank whose step validation failed. Per-row collectives could hang
+        # when that rank rejected a different number/order of repair rows.
+        batch_authorized = all(p.authorized for p in batch_preflights.values())
+        pf = dataclasses.replace(
+            next(iter(batch_preflights.values())),
+            authorized=batch_authorized,
+            reason=_REPAIR_PF_OK if batch_authorized else _REPAIR_PF_FENCE,
+        )
+        if _tp_world_size() > 1:
+            pf.auth_fingerprint = _auth_fingerprint(
+                tuple(repr((batch_req_ids, sorted(works.items()))).encode())
+            )
+        try:
+            agreed = _ranks_repair_preflight_agree(pf)
+        except Exception as exc:
+            agreed = False
+            batch_error = _format_repair_exception(exc)
+        batch_agreement = dict.fromkeys(works, agreed)
         if all(
             pf.authorized and batch_agreement[req_id]
             for req_id, pf in batch_preflights.items()
@@ -1135,9 +1186,17 @@ def execute_repair_only(
                 logger.exception("Batched repair forward failed -> abort every repair")
         else:
             batch_error = batch_error or "Shared forward refused by a repair preflight"
+        try:
+            for slots, saved in reversed(suppressed_slots):
+                slots.copy_(saved)
+        except Exception as exc:
+            full_forward_completed = False
+            batch_error = _format_repair_exception(exc)
 
     results: list[RepairResultReport] = []
-    for work_row, req_id in enumerate(batch_req_ids):
+    execution_ids = list(works) if full_forward is not None else batch_req_ids
+    for req_id in execution_ids:
+        work_row = batch_req_ids.index(req_id)
         if full_forward is not None and req_id not in works:
             continue
         # PRE-EXECUTION PREFLIGHT CONSENSUS: the work lookup and every
@@ -1393,7 +1452,12 @@ def execute_repair_only(
             continue
 
         aborted = executed_layers < work.layer_end or error_detail is not None
-        if aborted and meta is not None and layers is not None:
+        if (
+            aborted
+            and meta is not None
+            and layers is not None
+            and (work.failed_ranks is None or _repair_tp_rank() in work.failed_ranks)
+        ):
             # Best-effort partial-write invalidation. Depth: the raising
             # layer is included (it may have written rows before raising);
             # a failure before the layer loop wrote nothing (depth 0, no
@@ -1567,9 +1631,19 @@ def _record_sync(label: str, seconds: float) -> None:
         _REPAIR_SYNC_PROFILE[label] = _REPAIR_SYNC_PROFILE.get(label, 0.0) + seconds
 
 
+def _repair_process_group() -> torch.distributed.ProcessGroup | None:
+    # The device subgroup preserves CUDA-stream completion ordering while
+    # keeping other TP groups out of this transaction.
+    return get_tp_group().device_group if model_parallel_is_initialized() else None
+
+
+def _repair_tp_rank() -> int:
+    return get_tp_group().rank_in_group if model_parallel_is_initialized() else 0
+
+
 def _tp_world_size() -> int:
     if torch.distributed.is_initialized():
-        return torch.distributed.get_world_size()
+        return torch.distributed.get_world_size(group=_repair_process_group())
     return 1
 
 
@@ -1641,11 +1715,12 @@ def _ranks_repair_agree(
     # platform (portable across cuda/npu/xpu) rather than referencing a
     # vendor backend; on a CPU-only host the group is gloo and the CPU
     # tensor is already correct.
+    group = _repair_process_group()
     device_type = current_platform.device_type
     if device_type:
         summary = summary.to(device_type)
     world = [torch.empty_like(summary) for _ in range(ws)]
-    torch.distributed.all_gather(world, summary)
+    torch.distributed.all_gather(world, summary, group=group)
     local_success = (
         not aborted
         and executed_layers == layer_end

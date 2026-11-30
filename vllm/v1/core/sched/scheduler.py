@@ -162,6 +162,7 @@ class RecoveryPlan:
     # plan is a late duplicate of the attempt the plan already
     # consumed (absorbed), never fresh divergence evidence.
     transfer_generation: int | None = None
+    failed_ranks: tuple[int, ...] | None = None
     # The execution epoch: the scheduler step at which the plan was
     # admitted. A result echoing a different epoch is stale (the
     # overlapping-step rejection).
@@ -410,15 +411,8 @@ class Scheduler(SchedulerInterface):
             if self.repair_kv_load_failures and (
                 vllm_config.parallel_config.data_parallel_size > 1
             ):
-                # The repair TP consensus gathers over
-                # the WORLD process group (the worker-side all_gather has
-                # no TP-group handle in v1). Under DP>1 each DP rank
-                # schedules independently: a repair on one DP rank would
-                # gather foreign ranks' (different-work) summaries --
-                # guaranteed divergence -- or peers never enter the
-                # collective, deadlocking the engine. Reject at init,
-                # exactly like PP>1, until the collective is scoped to
-                # the TP group.
+                # TP verdicts are group-scoped, but independently scheduled
+                # replica lifecycles still require separate DP qualification.
                 raise RuntimeError(
                     "kv_load_failure_policy='repair' requires "
                     "data_parallel_size=1 in v1 (the repair verdict "
@@ -1250,10 +1244,7 @@ class Scheduler(SchedulerInterface):
                 or (
                     (next_plan := self.recovery_plans.get(request.request_id))
                     is not None
-                    and (
-                        self.parallel_config.world_size > 1
-                        or not self._is_full_forward_repair(next_plan)
-                    )
+                    and not self._is_full_forward_repair(next_plan)
                 )
             ):
                 # Full-depth repairs share the ordinary batch and token budget.
@@ -1649,10 +1640,7 @@ class Scheduler(SchedulerInterface):
                     or (
                         (next_plan := self.recovery_plans.get(request.request_id))
                         is not None
-                        and (
-                            self.parallel_config.world_size > 1
-                            or not self._is_full_forward_repair(next_plan)
-                        )
+                        and not self._is_full_forward_repair(next_plan)
                     )
                 ):
                     # Partial-layer replay still requires an exclusive step.
@@ -2473,6 +2461,9 @@ class Scheduler(SchedulerInterface):
                             plan.repair_span[1],
                         )
                     ),
+                    failed_ranks=plan.failed_ranks
+                    if self._is_full_forward_repair(plan)
+                    else None,
                 )
                 for req_id, plan in self.recovery_plans.items()
                 if plan.state == "ADMITTED" and req_id in num_scheduled_tokens
@@ -6159,6 +6150,16 @@ class Scheduler(SchedulerInterface):
                 plan_id=self._next_repair_plan_id,
                 report_evidence=self._report_evidence_key(report),
                 transfer_generation=report.transfer_generation,
+                failed_ranks=tuple(
+                    sorted(
+                        {
+                            r.source_rank
+                            for r in req_reports
+                            if r.source_rank is not None
+                        }
+                    )
+                )
+                or None,
             )
             self.recovery_plans[report.request_id] = plan
             skip_req_ids.add(report.request_id)
@@ -6259,6 +6260,10 @@ class Scheduler(SchedulerInterface):
         request = self.requests.get(report.request_id)
         if request is None or request.is_finished():
             return "request is unknown or finished"
+        if self._evidence_tp_size > 1 and report.source_rank not in range(
+            self._evidence_tp_size
+        ):
+            return "failure report has no valid authoritative TP rank"
         if report.failed_blocks_by_group is not None:
             return self._validate_hybrid_attention_report(request, report)
         if len(report.failed_block_ids) != 1:
