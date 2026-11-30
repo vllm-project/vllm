@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import queue
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import count
 from typing import TYPE_CHECKING, Any, Literal
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import torch
@@ -67,6 +68,18 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
 
 EOS_TOKEN_ID = 50256
+
+
+class _TestRequestQueue(queue.Queue[object]):
+    def __init__(self, track_tasks: bool = False) -> None:
+        super().__init__()
+        self.track_tasks = track_tasks
+        self.task_done_mock = MagicMock()
+
+    def task_done(self) -> None:
+        self.task_done_mock()
+        if self.track_tasks:
+            super().task_done()
 
 
 def create_mock_connector() -> Mock:
