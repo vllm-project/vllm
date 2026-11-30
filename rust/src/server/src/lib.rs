@@ -460,13 +460,23 @@ async fn serve(
         let render_service =
             grpc::RenderGrpcService::new(grpc::RenderServiceImpl::new(state.clone()))
                 .max_decoding_message_size(message_limit);
+        let mut inference_routes = tonic::service::Routes::new(inference_service);
+        if !state.forward_request_headers.is_empty() {
+            let invalid_header =
+                |message: String| tonic::Status::invalid_argument(message).into_http();
+            let layer = axum::middleware::from_fn_with_state(
+                (state.clone(), invalid_header),
+                middleware::forward_request_headers,
+            );
+            inference_routes = inference_routes.into_axum_router().route_layer(layer).into();
+        }
         let svc = TonicServer::builder()
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
             .layer(middleware::request_runtime_layer(state.clone()))
+            .add_routes(inference_routes)
             .add_service(health_service)
             .add_optional_service(control_service)
-            .add_service(inference_service)
             .add_service(render_service);
         Some((addr, grpc_listener, svc, grpc_tls, health_monitor))
     } else {
