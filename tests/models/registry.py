@@ -1434,7 +1434,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
         min_transformers_version="5.25.0",
         transformers_version_reason={
-            "hf": "SmolVLMProcessor._get_num_multimodal_tokens is added by "
+            "vllm": "SmolVLMProcessor._get_num_multimodal_tokens is added by "
             "https://github.com/huggingface/transformers/pull/50671 "
             "(released in Transformers 5.25.0)"
         },
