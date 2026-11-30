@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import numpy as np
 import pybase64 as base64
 import pytest
 
@@ -19,6 +20,7 @@ from vllm.entrypoints.generate.structured_decisions.protocol import (
 )
 from vllm.entrypoints.generate.structured_decisions.serving import (
     ServingStructuredDecisions,
+    parse_questions,
 )
 from vllm.entrypoints.openai.decisions.strategies import (
     LiquidD1Strategy,
@@ -33,13 +35,15 @@ from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.tokenizers import get_tokenizer
 from vllm.transformers_utils.repo_utils import get_non_weight_snapshot_path
-from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN
+from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, PREFIX_LM_SET
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
 FIXTURES = Path(__file__).parent / "fixtures"
 REFERENCE = json.loads((FIXTURES / "d1_2b_reference.json").read_text())
 TEXT_CASES = [c for c in REFERENCE["cases"] if c["image"] is None]
+SET_REFERENCE = json.loads((FIXTURES / "d1_2b_set_reference.json").read_text())
+SET_CASES = SET_REFERENCE["cases"]
 IMAGE_CASES = [c for c in REFERENCE["cases"] if c["image"] is not None]
 TEMPERATURE = 1.337398453966105
 
@@ -57,7 +61,8 @@ class D1Serving:
         model_config = ModelConfig(
             model=model, dtype="float32", logprobs_mode="raw_logprobs"
         )
-        self.renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer)
+        vllm_config = VllmConfig(model_config=model_config)
+        self.renderer = HfRenderer(vllm_config, tokenizer)
         online_renderer = OnlineRenderer(
             model_config,
             self.renderer,
@@ -68,6 +73,7 @@ class D1Serving:
         engine = MagicMock(spec=EngineClient)
         engine.errored = False
         engine.model_config = model_config
+        engine.vllm_config = vllm_config
         engine.renderer = self.renderer
         engine.input_processor = MagicMock()
         self.requests: list[tuple[dict, object]] = []
@@ -75,11 +81,24 @@ class D1Serving:
         async def generate(prompt, params, request_id, **kwargs):
             self.requests.append((prompt, params))
             label_ids = params.logprob_token_ids
+            rows = params.prompt_logprob_token_ids
+            scores, prompt_logprobs = None, None
+            if rows is not None:
+                rows = np.asarray(rows)
+                scores = np.where(
+                    rows >= 0, np.vectorize(self.logprob)(rows), -np.inf
+                ).astype(np.float32)
+                top = [int(r[np.argmax(s)]) for r, s in zip(rows, scores)]
+                start = params.prompt_logprob_start
+                prompt_logprobs = [None] * (start + 1) + [
+                    {t: Logprob(self.logprob(t), rank=1)} for t in top
+                ]
             yield RequestOutput(
                 request_id=request_id,
                 prompt=None,
                 prompt_token_ids=prompt["prompt_token_ids"],
-                prompt_logprobs=None,
+                prompt_logprobs=prompt_logprobs,
+                prompt_token_id_logprobs=scores,
                 outputs=[
                     CompletionOutput(
                         index=0,
@@ -112,8 +131,9 @@ class D1Serving:
         if case["image"] is not None:
             data = base64.b64encode((FIXTURES / case["image"]).read_bytes())
             images = [f"data:image/png;base64,{data.decode()}"]
+        questions = case.get("questions") or {"q": case["question"]}
         request = StructuredDecisionRequest(
-            state=case["state"], questions={"q": case["question"]}, images=images
+            state=case["state"], questions=questions, images=images
         )
         response = await self.serving.create_decision(request, None)
         assert isinstance(response, StructuredDecisionResponse), response
@@ -215,3 +235,52 @@ def test_a_checkpoint_without_a_pixel_cap_uses_the_references_default(tmp_path):
         assert serving.strategy.max_image_pixels == 1024 * 1024
     finally:
         serving.renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", SET_CASES, ids=[c["name"] for c in SET_CASES])
+async def test_packs_match_the_checkpoint(d1, case):
+    """One request per pack of up to d1_set_size questions, laid out as the
+    checkpoint's pack_set lays them out."""
+    d1.requests.clear()
+    await d1.decide(case)
+    assert len(d1.requests) == len(case["packs"])
+    for (prompt, params), pack in zip(d1.requests, case["packs"]):
+        ids, slots = prompt["prompt_token_ids"], pack["slots"]
+        assert ids == pack["prompt_ids"]
+        first = [pack["state_len"], slots[0]]
+        assert params.extra_args == {
+            PREFIX_LM_LEN: len(ids),
+            PREFIX_LM_SET: {
+                "state_len": pack["state_len"],
+                "questions": [first, *pack["question_ranges"]],
+            },
+        }
+        assert params.prompt_logprob_start == slots[0]
+        assert len(params.prompt_logprob_token_ids) == len(ids) - 1 - slots[0]
+
+
+@pytest.mark.asyncio
+async def test_packed_answers_are_read_at_their_slots(d1):
+    """Each question's probabilities come from its own slot's row."""
+    case = next(c for c in SET_CASES if c["name"] == "four_text")
+    d1.requests.clear()
+    response = await d1.decide(case)
+    ((_, params),) = d1.requests
+    rows = np.asarray(params.prompt_logprob_token_ids)
+    slots = case["packs"][0]["slots"]
+    request = StructuredDecisionRequest(
+        state=case["state"], questions=case["questions"]
+    )
+    questions = parse_questions(request, d1.strategy.limits())
+    for q, slot in zip(questions[:-1], slots[:-1]):
+        name = q.id
+        groups = d1.strategy._label_groups(q)
+        row = rows[slot - params.prompt_logprob_start]
+        assert sorted(int(t) for t in row if t >= 0) == sorted(
+            t for g in groups for t in g
+        )
+        scores = [max(d1.logprob(t) for t in g) / TEMPERATURE for g in groups]
+        total = sum(math.exp(x) for x in scores)
+        got = list(response.answers[name]["probabilities"].values())
+        assert got == pytest.approx([math.exp(x) / total for x in scores], abs=1e-6)

@@ -193,3 +193,9 @@ def test_a_packed_prompt_split_across_steps_is_refused(monkeypatch):
     add("pack", 10, question_set=PACK)
     with pytest.raises(RuntimeError, match="inside one of its blocks"):
         state._block_ranges(prefilling(["pack"], [4]))
+
+
+def test_packed_reads_can_score_every_choice_label(tmp_path):
+    """A 26-option choice scores 52 label tokens at its slot's row."""
+    config = make_vllm_config(tmp_path)
+    assert config.model_config.max_logprobs >= 52

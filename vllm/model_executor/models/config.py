@@ -1262,6 +1262,8 @@ class Lfm3VlForD1DecisionConfig(Lfm3VlForConditionalGenerationConfig):
                 f"unsupported d1_attention {attention!r}; vLLM serves 'prompt' "
                 "and 'set'"
             )
+        if attention == "set" and 0 <= model_config.max_logprobs < 52:
+            model_config.max_logprobs = 52
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
