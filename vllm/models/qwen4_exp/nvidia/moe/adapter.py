@@ -15,14 +15,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
 from .deployment import SUPPORTED_CAPABILITIES
-from .layout import EP_SIZES, HIDDEN, INTER, NUM_EXPERTS, TOPK
+from .layout import HIDDEN, NUM_EXPERTS, TOPK
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import (
@@ -54,29 +53,17 @@ def supports_current_device() -> bool:
 
 
 def qwen4_mega_moe_unsupported_reasons(moe: FusedMoEConfig) -> tuple[str, ...]:
-    """Deployment constraints of the megakernel beyond the framework's checks.
+    """Layer features the megakernel lacks, and the pass-through all2all it
+    needs.
 
-    The kernel is specialized for the routed experts of Qwen3.8-Flash-Next
-    NVFP4 on 2, 4 or 8 expert-parallel ranks.
+    The deployment itself (geometry, quantization, parallelism, device) is
+    checked once, while the config is resolved
+    (`qwen4_mega_moe_deployment_unsupported_reasons`).
     """
     parallel = moe.moe_parallel_config
     unsupported: list[str] = []
-    if moe.hidden_dim != HIDDEN:
-        unsupported.append(f"hidden size {moe.hidden_dim} (needs {HIDDEN})")
-    if moe.intermediate_size_per_partition != INTER:
-        unsupported.append(
-            f"intermediate size {moe.intermediate_size_per_partition} (needs {INTER})"
-        )
-    if moe.num_experts != NUM_EXPERTS:
-        unsupported.append(f"{moe.num_experts} experts (needs {NUM_EXPERTS})")
-    if moe.experts_per_token != TOPK:
-        unsupported.append(f"top-{moe.experts_per_token} routing (needs top-{TOPK})")
-    if parallel.ep_size not in EP_SIZES:
-        unsupported.append(f"expert parallel size {parallel.ep_size} (needs 2, 4 or 8)")
     if not parallel.use_passthrough_all2all:
         unsupported.append(f"all2all backend {parallel.all2all_backend}")
-    if moe.in_dtype != torch.bfloat16:
-        unsupported.append(f"activation dtype {moe.in_dtype}")
     if moe.has_bias:
         unsupported.append("expert bias")
     if moe.swiglu_limit is not None:
@@ -85,22 +72,10 @@ def qwen4_mega_moe_unsupported_reasons(moe: FusedMoEConfig) -> tuple[str, ...]:
         unsupported.append("custom SwiGLU alpha or beta")
     if moe.skip_final_all_reduce:
         unsupported.append("skip_final_all_reduce")
-
-    vllm_config = get_current_vllm_config()
-    if vllm_config.weight_transfer_config is not None:
-        unsupported.append("runtime weight transfer")
-    if vllm_config.parallel_config.enable_dbo:
-        unsupported.append("dual batch overlap")
     return tuple(unsupported)
 
 
 def validate_qwen4_mega_moe_layer(layer: RoutedExperts) -> None:
-    """The kernel routes global expert `e` to EP rank `e // local experts`."""
-    if layer.expert_map_manager.placement_strategy != "linear":
-        raise ValueError(
-            f"{layer.moe_config.moe_backend} requires contiguous linear "
-            "expert placement"
-        )
     if layer.apply_router_weight_on_input:
         raise ValueError(
             f"{layer.moe_config.moe_backend} applies the router weights in the "

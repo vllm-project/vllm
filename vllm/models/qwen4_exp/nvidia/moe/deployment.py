@@ -6,8 +6,8 @@ picks it.
 Both are decided while the config is resolved, before the pass-through all2all
 is bound and before the MTP draft derives its backend from the target's, so an
 automatic choice yields the same config as an explicit `--moe-backend
-qwen4_mega_moe`. The layer-level checks (`qwen4_mega_moe_unsupported_reasons`,
-`validate_qwen4_mega_moe_layer`) still guard every MoE layer.
+qwen4_mega_moe`. Each MoE layer then only checks what it binds itself
+(`qwen4_mega_moe_unsupported_reasons`, `validate_qwen4_mega_moe_layer`).
 """
 
 from typing import TYPE_CHECKING

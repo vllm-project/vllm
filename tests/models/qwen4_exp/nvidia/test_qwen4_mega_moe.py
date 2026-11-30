@@ -45,6 +45,7 @@ from vllm.config import (
     ModelConfig,
     ParallelConfig,
     VllmConfig,
+    WeightTransferConfig,
 )
 from vllm.config.kernel import (
     MEGA_MOE_BACKENDS,
@@ -113,32 +114,29 @@ requires_sm100 = pytest.mark.skipif(
 
 
 def _moe_config(
-    ep_size: int = EP_SIZE,
-    all2all_backend: str = PASSTHROUGH_ALL2ALL_BACKEND,
-    **overrides,
+    all2all_backend: str = PASSTHROUGH_ALL2ALL_BACKEND, **overrides
 ) -> FusedMoEConfig:
     parallel = FusedMoEParallelConfig(
         tp_size=1,
         tp_rank=0,
         pcp_size=1,
         pcp_rank=0,
-        dp_size=ep_size,
+        dp_size=EP_SIZE,
         dp_rank=0,
-        ep_size=ep_size,
+        ep_size=EP_SIZE,
         ep_rank=0,
         sp_size=1,
         use_ep=True,
         all2all_backend=all2all_backend,
         enable_eplb=False,
     )
-    num_experts = overrides.pop("num_experts", NUM_EXPERTS)
     kwargs = dict(
-        num_experts=num_experts,
+        num_experts=NUM_EXPERTS,
         experts_per_token=TOP_K,
         hidden_dim=HIDDEN,
         intermediate_size=INTER,
-        num_local_experts=num_experts // ep_size,
-        num_logical_experts=num_experts,
+        num_local_experts=NUM_EXPERTS // EP_SIZE,
+        num_logical_experts=NUM_EXPERTS,
         activation=MoEActivation.SILU,
         device="cuda",
         routing_method=RoutingMethodType.Renormalize,
@@ -186,28 +184,23 @@ def test_explicit_backend_refuses_a_swiglu_clamp():
         )
 
 
-@pytest.mark.usefixtures("default_vllm_config")
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
         ({}, None),
-        ({"hidden_dim": 4096}, "hidden size 4096 (needs 2560)"),
-        ({"intermediate_size": 512}, "intermediate size 512 (needs 640)"),
-        ({"num_experts": 256}, "256 experts (needs 512)"),
-        ({"experts_per_token": 8}, "top-8 routing (needs top-10)"),
-        ({"ep_size": 3}, "expert parallel size 3 (needs 2, 4 or 8)"),
         (
             {"all2all_backend": "allgather_reducescatter"},
             "all2all backend allgather_reducescatter",
         ),
-        ({"in_dtype": torch.float16}, "activation dtype torch.float16"),
         ({"has_bias": True}, "expert bias"),
         ({"swiglu_limit": 7.0}, "SwiGLU clamp"),
+        ({"swiglu_alpha": 1.702}, "custom SwiGLU alpha or beta"),
+        ({"skip_final_all_reduce": True}, "skip_final_all_reduce"),
     ],
 )
-def test_unsupported_reasons_name_the_violated_constraint(overrides, reason):
-    """The kernel is specialized for Qwen3.8-Flash-Next NVFP4 on 2, 4 or 8 EP
-    ranks."""
+def test_layer_unsupported_reasons(overrides, reason):
+    """A layer checks only what the deployment check cannot see: the bound
+    pass-through all2all and the expert features of the model."""
     reasons = qwen4_mega_moe_unsupported_reasons(_moe_config(**overrides))
     assert reasons == (() if reason is None else (reason,))
 
@@ -227,8 +220,8 @@ def test_is_supported_config_on_blackwell():
     assert is_supported(_moe_config()) == (True, None)
     supported, reason = is_supported(_moe_config(), kNvfp4DynamicToken)
     assert not supported and "quantization scheme" in reason
-    supported, reason = is_supported(_moe_config(hidden_dim=4096))
-    assert not supported and "hidden size 4096" in reason
+    supported, reason = is_supported(_moe_config(has_bias=True))
+    assert not supported and "expert bias" in reason
 
 
 @requires_sm100
@@ -244,19 +237,19 @@ def test_oracle_auto_never_selects_the_megakernel():
     assert backend is not NvFp4MoeBackend.QWEN4_MEGA_MOE
 
 
-def _write_checkpoint(path, config, experts_prefix: str) -> str:
-    """A config-only ModelOpt MIXED_PRECISION checkpoint like
-    nvidia/Qwen3.8-Flash-Next-NVFP4: NVFP4 routed experts, an FP8 MTP head."""
-    config.save_pretrained(path)
-    with open(path / "config.json") as f:
-        hf_config = json.load(f)
-    hf_config["quantization_config"] = {
+_QWEN4_EXP_LAYERS = "model.language_model.layers"
+
+
+def _mixed_precision(experts_prefix: str, experts_algo: str = "NVFP4") -> dict:
+    """ModelOpt MIXED_PRECISION like nvidia/Qwen3.8-Flash-Next-NVFP4: NVFP4
+    routed experts, an FP8 MTP head."""
+    return {
         "quant_method": "modelopt",
         "quant_algo": "MIXED_PRECISION",
         "quantized_layers": {
             **{
                 f"{experts_prefix}.{i}.mlp.experts": {
-                    "quant_algo": "NVFP4",
+                    "quant_algo": experts_algo,
                     "group_size": 16,
                 }
                 for i in range(2)
@@ -267,6 +260,14 @@ def _write_checkpoint(path, config, experts_prefix: str) -> str:
             },
         },
     }
+
+
+def _write_checkpoint(path, config, experts_prefix: str) -> str:
+    """A config-only checkpoint, quantized like `_mixed_precision`."""
+    config.save_pretrained(path)
+    with open(path / "config.json") as f:
+        hf_config = json.load(f)
+    hf_config["quantization_config"] = _mixed_precision(experts_prefix)
     with open(path / "config.json", "w") as f:
         json.dump(hf_config, f)
     return str(path)
@@ -288,7 +289,7 @@ _GEOMETRY = dict(
 
 
 @pytest.fixture(scope="module")
-def qwen4_model_config(tmp_path_factory) -> ModelConfig:
+def qwen4_checkpoint(tmp_path_factory) -> str:
     """Qwen3.8-Flash-Next NVFP4's MoE geometry, otherwise tiny."""
     text_config = Qwen4ExpTextConfig(
         **_GEOMETRY,
@@ -309,8 +310,12 @@ def qwen4_model_config(tmp_path_factory) -> ModelConfig:
         architectures=["Qwen4ExpForConditionalGeneration"], text_config=text_config
     )
     path = tmp_path_factory.mktemp("qwen4_exp_nvfp4")
-    model = _write_checkpoint(path, config, "model.language_model.layers")
-    return ModelConfig(model=model, skip_tokenizer_init=True)
+    return _write_checkpoint(path, config, _QWEN4_EXP_LAYERS)
+
+
+@pytest.fixture(scope="module")
+def qwen4_model_config(qwen4_checkpoint) -> ModelConfig:
+    return ModelConfig(model=qwen4_checkpoint, skip_tokenizer_init=True)
 
 
 @pytest.fixture(scope="module")
@@ -323,11 +328,17 @@ def other_model_config(tmp_path_factory) -> ModelConfig:
 
 
 def _deployment(
-    model_config: ModelConfig, moe_backend: str = "auto", lora: bool = False, **parallel
+    model_config: ModelConfig,
+    moe_backend: str = "auto",
+    lora: bool = False,
+    weight_transfer: bool = False,
+    **parallel,
 ) -> VllmConfig:
-    """The deployment's configs, not yet resolved against the model."""
+    """The configs of a deployment on one host, not yet resolved against the
+    model."""
     parallel = {
         "enable_expert_parallel": True,
+        "data_parallel_size_local": parallel.get("data_parallel_size", 1),
         # no executor runs: skip the check of the world size against local GPUs
         "distributed_executor_backend": "mp",
         **parallel,
@@ -338,124 +349,144 @@ def _deployment(
     )
     vllm_config.model_config = model_config
     vllm_config.lora_config = LoRAConfig() if lora else None
+    if weight_transfer:
+        vllm_config.weight_transfer_config = WeightTransferConfig()
     return vllm_config
 
 
-_BLACKWELL = DeviceCapability(10, 0)
+def _text_config(**overrides) -> dict:
+    return {"hf_overrides": {"text_config": overrides}}
 
 
-def _reasons(vllm_config, capability=_BLACKWELL, multi_node_nvlink=True):
-    return qwen4_mega_moe_deployment_unsupported_reasons(
-        vllm_config, capability, multi_node_nvlink=multi_node_nvlink
-    )
+def _quantization(quantization_config: dict) -> dict:
+    return {"hf_overrides": {"quantization_config": quantization_config}}
 
 
 @pytest.mark.parametrize(
-    ("deployment", "reasons"),
+    ("change", "reasons"),
     [
-        ({"data_parallel_size": 1}, ["data parallel size 1 (needs 2, 4 or 8)"]),
-        ({"data_parallel_size": 2}, []),
-        ({"data_parallel_size": 3}, ["data parallel size 3 (needs 2, 4 or 8)"]),
-        ({"data_parallel_size": 4}, []),
-        ({"data_parallel_size": 8}, []),
-        ({"data_parallel_size": 16}, ["data parallel size 16 (needs 2, 4 or 8)"]),
-        (
-            {"data_parallel_size": 4, "tensor_parallel_size": 2},
-            ["tensor parallel size 2 (needs 1)"],
-        ),
-        (
-            {"tensor_parallel_size": 4},
-            [
-                "data parallel size 1 (needs 2, 4 or 8)",
-                "tensor parallel size 4 (needs 1)",
-            ],
-        ),
-        (
-            {"data_parallel_size": 4, "enable_expert_parallel": False},
-            ["expert parallelism off (needs --enable-expert-parallel)"],
-        ),
-        (
-            {"data_parallel_size": 4, "pipeline_parallel_size": 2},
-            ["pipeline parallel size 2 (needs 1)"],
-        ),
-        (
-            {"data_parallel_size": 4, "all2all_backend": "deepep_low_latency"},
-            ["all2all backend deepep_low_latency"],
-        ),
+        ({}, ""),
+        ({"data_parallel_size": 2}, ""),
+        ({"data_parallel_size": 8}, ""),
         (
             {
-                "data_parallel_size": 4,
-                "all2all_backend": "deepep_low_latency",
-                "enable_dbo": True,
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "multi_node_nvlink": True,
             },
-            ["all2all backend deepep_low_latency", "dual batch overlap"],
+            "",
         ),
-        ({"data_parallel_size": 4, "lora": True}, ["LoRA"]),
+        (_quantization({"quant_method": "modelopt", "quant_algo": "NVFP4"}), ""),
+        ({"data_parallel_size": 1}, "data parallel size 1 (needs 2, 4 or 8)"),
+        ({"data_parallel_size": 3}, "data parallel size 3 (needs 2, 4 or 8)"),
+        ({"data_parallel_size": 16}, "data parallel size 16 (needs 2, 4 or 8)"),
+        ({"tensor_parallel_size": 2}, "tensor parallel size 2 (needs 1)"),
+        (
+            {"data_parallel_size": 1, "tensor_parallel_size": 4},
+            "data parallel size 1 (needs 2, 4 or 8); tensor parallel size 4 (needs 1)",
+        ),
+        (
+            {"enable_expert_parallel": False},
+            "expert parallelism off (needs --enable-expert-parallel)",
+        ),
+        ({"pipeline_parallel_size": 2}, "pipeline parallel size 2 (needs 1)"),
+        (
+            {"prefill_context_parallel_size": 2},
+            "prefill context parallel size 2 (needs 1)",
+        ),
+        (
+            {"data_parallel_size": 8, "data_parallel_size_local": 4},
+            (
+                "expert parallel ranks on several hosts without multi-node NVLink "
+                "(needs one host, or a GB200 / GB300 / VR200 rack)"
+            ),
+        ),
+        (
+            {"all2all_backend": "deepep_low_latency"},
+            "all2all backend deepep_low_latency",
+        ),
+        (
+            {"all2all_backend": "deepep_low_latency", "enable_dbo": True},
+            "all2all backend deepep_low_latency; dual batch overlap",
+        ),
+        (
+            {"expert_placement_strategy": "round_robin"},
+            "expert placement round_robin (needs linear)",
+        ),
+        (
+            {"enable_eplb": True, "eplb_config": {"num_redundant_experts": 32}},
+            "32 redundant EPLB experts",
+        ),
+        ({"lora": True}, "LoRA"),
+        ({"weight_transfer": True}, "runtime weight transfer"),
+        (
+            {"capability": DeviceCapability(9, 0)},
+            "device capability 9.0 (needs SM100 or SM103)",
+        ),
+        (
+            {"other_model": True},
+            (
+                "model architecture ['Qwen3MoeForCausalLM'] (needs one of "
+                "['Qwen4ExpForCausalLM', 'Qwen4ExpForConditionalGeneration'])"
+            ),
+        ),
+        (_text_config(hidden_size=4096), "hidden size 4096 (needs 2560)"),
+        (_text_config(moe_intermediate_size=512), "intermediate size 512 (needs 640)"),
+        (_text_config(num_experts=256), "routed experts 256 (needs 512)"),
+        (_text_config(num_experts_per_tok=8), "top-k 8 (needs 10)"),
+        (_text_config(hidden_act="gelu"), "activation gelu (needs silu)"),
+        ({"dtype": "float16"}, "dtype torch.float16 (needs bfloat16)"),
+        (
+            _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "FP8_BLOCK_SCALES")),
+            "routed experts quantized as ['FP8_BLOCK_SCALES'] (needs NVFP4)",
+        ),
     ],
 )
-def test_deployment_requirements(qwen4_model_config, deployment, reasons):
-    """`auto` picks the megakernel exactly where nothing is in the list."""
-    vllm_config = _deployment(qwen4_model_config, **deployment)
-    assert _reasons(vllm_config) == reasons
-
-
-@pytest.mark.parametrize(
-    ("dp_local", "multi_node_nvlink", "spans_hosts"),
-    [(8, False, False), (4, False, True), (4, True, False)],
-)
-def test_deployment_across_hosts_needs_multi_node_nvlink(
-    qwen4_model_config, dp_local, multi_node_nvlink, spans_hosts
-):
-    """DEP8 on one host, or on two hosts of a GB200/GB300/VR200 rack, runs
-    the megakernel; across hosts without NVLink the symmetric buffers cannot
-    be mapped."""
-    vllm_config = _deployment(
-        qwen4_model_config, data_parallel_size=8, data_parallel_size_local=dp_local
-    )
-    reason = (
-        "expert parallel ranks on several hosts without multi-node NVLink "
-        "(needs one host, or a GB200 / GB300 / VR200 rack)"
-    )
-    reasons = _reasons(vllm_config, multi_node_nvlink=multi_node_nvlink)
-    assert reasons == ([reason] if spans_hosts else [])
-
-
-def test_deployment_requires_blackwell(qwen4_model_config):
-    vllm_config = _deployment(qwen4_model_config, data_parallel_size=4)
-    assert _reasons(vllm_config, DeviceCapability(9, 0)) == [
-        "device capability 9.0 (needs SM100 or SM103)"
-    ]
-
-
-def test_auto_keeps_the_default_for_other_models(other_model_config):
-    vllm_config = _deployment(other_model_config, data_parallel_size=4)
-    assert _reasons(vllm_config) == [
-        (
-            "model architecture ['Qwen3MoeForCausalLM'] (needs one of "
-            "['Qwen4ExpForCausalLM', 'Qwen4ExpForConditionalGeneration'])"
+def test_deployment_requirements(qwen4_checkpoint, other_model_config, change, reasons):
+    """`auto` picks the megakernel exactly where no requirement is unmet, and
+    an explicit qwen4_mega_moe fails naming the unmet ones. Each row changes
+    the NVFP4 Qwen4Exp on DEP4 on one SM100 host."""
+    change = dict(change)
+    if change.pop("other_model", False):
+        model_config = other_model_config
+    else:
+        model_config = ModelConfig(
+            model=qwen4_checkpoint,
+            skip_tokenizer_init=True,
+            dtype=change.pop("dtype", "auto"),
+            hf_overrides=change.pop("hf_overrides", {}),
         )
-    ]
-    maybe_select_qwen4_mega_moe(vllm_config)
-    assert vllm_config.kernel_config.moe_backend == "auto"
-
-
-def test_explicit_backend_is_respected(qwen4_model_config):
-    """Any explicit --moe-backend opts out of the automatic choice."""
-    vllm_config = _deployment(
-        qwen4_model_config, "flashinfer_cutedsl", data_parallel_size=4
+    capability = change.pop("capability", DeviceCapability(10, 0))
+    multi_node_nvlink = change.pop("multi_node_nvlink", False)
+    vllm_config = _deployment(model_config, **{"data_parallel_size": 4, **change})
+    unmet = qwen4_mega_moe_deployment_unsupported_reasons(
+        vllm_config, capability, multi_node_nvlink=multi_node_nvlink
     )
-    maybe_select_qwen4_mega_moe(vllm_config)
-    assert vllm_config.kernel_config.moe_backend == "flashinfer_cutedsl"
+    assert "; ".join(unmet) == reasons
+
+
+def test_auto_keeps_explicit_backends_and_other_models(
+    qwen4_model_config, other_model_config
+):
+    """Any explicit --moe-backend opts out of the automatic choice, and `auto`
+    stays for other architectures."""
+    for model_config, moe_backend in (
+        (qwen4_model_config, "flashinfer_cutedsl"),
+        (other_model_config, "auto"),
+    ):
+        vllm_config = _deployment(model_config, moe_backend, data_parallel_size=4)
+        maybe_select_qwen4_mega_moe(vllm_config)
+        assert vllm_config.kernel_config.moe_backend == moe_backend
 
 
 def test_explicit_megakernel_names_every_unmet_requirement(qwen4_model_config):
     vllm_config = _deployment(
         qwen4_model_config, QWEN4_MEGA_MOE, data_parallel_size=3, tensor_parallel_size=2
     )
-    reasons = _reasons(
+    reasons = qwen4_mega_moe_deployment_unsupported_reasons(
         vllm_config,
         current_platform.get_device_capability(),
-        _is_gb200_gb300_or_vr200(),
+        multi_node_nvlink=_is_gb200_gb300_or_vr200(),
     )
     assert reasons[:2] == [
         "data parallel size 3 (needs 2, 4 or 8)",
