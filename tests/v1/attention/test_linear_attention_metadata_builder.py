@@ -16,6 +16,7 @@ from vllm.v1.attention.backends.linear_attn import (
 )
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 
 BLOCK_SIZE = 16
 DEVICE = torch.device("cpu")
@@ -182,3 +183,72 @@ def test_linear_attention_full_graph_metadata_uses_stable_decode_buffers():
     ]
     assert second.query_start_loc_d.tolist() == [0, 2, 2, 2]
     assert second.num_accepted_tokens.tolist() == [2, 1, 1]
+
+
+def _bailing_spec_builder() -> BailingLinearAttentionMetadataBuilder:
+    vllm_config = create_vllm_config(
+        hf_config_override={
+            "architectures": ["BailingMoeV2_5ForCausalLM"],
+            "model_type": "bailing_hybrid",
+        }
+    )
+    vllm_config.speculative_config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=3,
+    )
+    vllm_config.cache_config.enable_prefix_caching = False
+    return BailingLinearAttentionMetadataBuilder(
+        kv_cache_spec=_create_mamba_spec(),
+        layer_names=["model.layers.0.self_attn"],
+        vllm_config=vllm_config,
+        device=DEVICE,
+    )
+
+
+def _build_from_mrv2_metadata(builder, seq_lens, query_lens, is_prefilling, drafts):
+    num_reqs = len(seq_lens)
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=seq_lens, query_lens=query_lens), BLOCK_SIZE, DEVICE
+    ).replace(is_prefilling=torch.tensor(is_prefilling))
+    mrv2_metadata = MambaHybridAttnMetadata(
+        is_prefilling=torch.tensor(is_prefilling),
+        num_accepted_tokens=torch.tensor([2] + [1] * (num_reqs - 1), dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor(drafts, dtype=torch.int32),
+    )
+    return builder.build(
+        common_prefix_len=0,
+        common_attn_metadata=common,
+        **mrv2_metadata.get_extra_attn_kwargs(builder, num_reqs=num_reqs),
+    )
+
+
+def test_mrv2_spec_decode_metadata_builds_verify_rows_as_decodes():
+    """MRV2 forwards spec-decode metadata through `MambaHybridAttnMetadata`.
+    Without it, a 1 + k token verification row is built as a prefill, which
+    advances the recurrent state over rejected draft tokens."""
+    builder = _bailing_spec_builder()
+
+    metadata = _build_from_mrv2_metadata(
+        builder, [64, 60], [4, 1], [False, False], [3, 0]
+    )
+
+    assert metadata.num_decodes == 2
+    assert metadata.num_prefills == 0
+    assert metadata.num_accepted_tokens is not None
+    assert metadata.num_accepted_tokens.tolist() == [2, 1]
+    assert metadata.state_indices_tensor_d is not None
+    assert metadata.state_indices_tensor_d.shape == (2, 4)
+
+
+def test_spec_decode_keeps_short_prompts_on_the_prefill_path():
+    """A prompt no longer than 1 + k tokens must still build as a prefill:
+    only the prefill path clears a new request's recurrent state."""
+    builder = _bailing_spec_builder()
+
+    metadata = _build_from_mrv2_metadata(
+        builder, [64, 3], [4, 3], [False, True], [3, -1]
+    )
+
+    assert metadata.num_decodes == 1
+    assert metadata.num_prefills == 1
+    assert metadata.num_prefill_tokens == 3
