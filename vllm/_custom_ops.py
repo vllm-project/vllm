@@ -3115,6 +3115,7 @@ def concat_and_cache_mla_grouped(
     entry_stride: int,
     kv_scales: torch.Tensor | None = None,
     kv_cache_dtype: str = "auto",
+    num_slots: int = -1,
 ) -> None:
     torch.ops._C_cache_ops.concat_and_cache_mla_grouped(
         kv_c,
@@ -3126,6 +3127,7 @@ def concat_and_cache_mla_grouped(
         entry_stride,
         kv_scales,
         kv_cache_dtype,
+        num_slots,
     )
 
 
