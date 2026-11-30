@@ -9,6 +9,7 @@ the sublayer's RMSNorm, applied in the same kernel.
 """
 
 import functools
+from typing import NamedTuple
 
 import torch
 
@@ -140,13 +141,41 @@ def blend_rms_norm(
 # one CTA per stream at low M, and its split-K reduces in bf16 for some
 # shapes), the up projection fused into the blend, then the RMSNorm.
 # Reductions are summed in a fixed order (the down projection's 1024-wide K
-# groups, as the reference `linear_k_groups`), so results are deterministic
-# and do not depend on the other rows of the batch.
+# groups, as the reference `linear_k_groups`), so results are deterministic.
+# No block size depends on the number of tokens: the blend's column chunks
+# are the RMSNorm's partial sums, so a row alone equals the same row in any
+# batch.
 FUSED_MAX_TOKENS = 256
 _BT = 16
 _K_GROUP = 1024
 _BK = 128
+_BLOCK_R = 32
+_BLOCK_C = 64
 _MAX_TILES = 4096
+
+
+class _Launch(NamedTuple):
+    """Grid and block sizes of the fused controller. Only `blocks` (row
+    blocks of `_BT`) depends on the number of tokens."""
+
+    blocks: int
+    groups: int
+    block_r: int
+    splits: int
+    block_c: int
+    chunks: int
+
+
+def _launch(num_tokens: int, d: int, rank: int) -> _Launch:
+    block_r = min(_BLOCK_R, rank)
+    return _Launch(
+        blocks=triton.cdiv(num_tokens, _BT),
+        groups=triton.cdiv(2 * d, _K_GROUP),
+        block_r=block_r,
+        splits=rank // block_r,
+        block_c=_BLOCK_C,
+        chunks=triton.cdiv(d, _BLOCK_C),
+    )
 
 
 @triton.jit
@@ -328,14 +357,7 @@ def fused_controller(
     assert gain_forget.stride(1) == rank and gain_forget.stride(2) == 1
     assert norm_weight.shape == (num_streams, d) and norm_weight.stride(1) == 1
     assert (2 * d) % _BK == 0 and _K_GROUP % _BK == 0
-    # Smaller batches spread the down projection's columns and the blend's
-    # chunks over more programs (tuned on A100).
-    block_r = min(16 if num_tokens <= 16 else 32, rank)
-    block_c = 64 if num_tokens <= 64 else 128
-    groups = triton.cdiv(2 * d, _K_GROUP)
-    splits = rank // block_r
-    chunks = triton.cdiv(d, block_c)
-    blocks = triton.cdiv(num_tokens, _BT)
+    blocks, groups, block_r, splits, block_c, chunks = _launch(num_tokens, d, rank)
     assert num_streams * blocks * splits <= _MAX_TILES
     device = message.device
     partials = torch.empty(
