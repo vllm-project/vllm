@@ -60,6 +60,9 @@ class Inkling2QuantConfig(QuantizationConfig):
         user_quant: str | None,
         hf_config: Any = None,
     ) -> QuantizationMethods | None:
+        method = hf_quant_cfg.get("quant_method")
+        if method and method not in ("inkling2", "modelopt", "modelopt_fp4", "fp8"):
+            return None
         # Released checkpoints also declare a ModelOpt `quantization_config`
         # in config.json; their per-tensor precisions are in
         # hf_quant_config.json.
