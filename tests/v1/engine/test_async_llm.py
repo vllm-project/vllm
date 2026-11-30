@@ -1476,8 +1476,6 @@ async def test_sleep_keep_keeps_shm_mm_inputs_of_queued_requests():
         max_num_seqs=1,
         mm_processor_cache_type="shm",
         enable_sleep_mode=True,
-        gpu_memory_utilization=0.5,
-        max_model_len=2048,
     )
     with ExitStack() as after:
         with set_default_torch_num_threads(1):
