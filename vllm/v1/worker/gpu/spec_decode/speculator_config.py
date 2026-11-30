@@ -380,6 +380,9 @@ _CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {
         "hy_v4_flash": (
             "vllm.models.hy_v4_flash.dfly_config.HYV4FlashDFlySpeculatorConfig"
         ),
+        "glm5_next_text": (
+            "vllm.models.glm5next.common.dfly_config.Glm5NextDFlySpeculatorConfig"
+        ),
     },
 }
 

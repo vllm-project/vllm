@@ -111,6 +111,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Glm5NextMTPModel",
+        "DFlyGlm53DraftModel",
         "GlmMoeDsaForCausalLM",
         "HYV4ForCausalLM",
         "HYV4FlashForCausalLM",

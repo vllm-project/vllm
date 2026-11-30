@@ -108,6 +108,9 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         # the topk_tokens buffer written by a previous layer in the same pass.
         # Refer: https://arxiv.org/abs/2603.12201 for more details.
         self.skip_topk = skip_topk
+        # Optional DFly snapshot buffer filled right after this layer's indexer
+        # writes `topk_indices_buffer`.
+        self.topk_snapshot: torch.Tensor | None = None
         # When True, fuse the q_a and kv_a RMSNorms into a single kernel launch
         # (MLA layers with q-LoRA). Opt-in; default False preserves other models.
         self.fuse_qkv_rmsnorm = fuse_qkv_rmsnorm
@@ -115,10 +118,10 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         # that materializes the full group head set locally.
         q_proj_layer = self.q_b_proj if self.q_lora_rank is not None else self.q_proj
         self.dcp_q_replicate = getattr(q_proj_layer, "qrep_active", False)
+        self.topk_indices_buffer = mla_modules.topk_indices_buffer
         if self.indexer is not None:
             assert hasattr(self.indexer, "topk_tokens")
             self.topk_tokens = self.indexer.topk_tokens
-            self.topk_indices_buffer = mla_modules.topk_indices_buffer
 
         self.mla_attn = MLAAttention(
             num_heads=self.num_heads,
@@ -234,6 +237,10 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
 
         if self.indexer and self.is_sparse and not self.skip_topk:
             self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+            if self.topk_snapshot is not None:
+                assert self.topk_indices_buffer is not None
+                num_rows = hidden_states.shape[0]
+                self.topk_snapshot[:num_rows].copy_(self.topk_indices_buffer[:num_rows])
         if self.is_sparse:
             self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
