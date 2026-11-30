@@ -2731,9 +2731,9 @@ class MoRIIOConnectorWorker:
                     metadata.cp_kv_cache_interleave_size,
                     writes_into_peer=self.is_producer and self.mode == MoRIIOMode.WRITE,
                     block_size=self.block_size,
-                    non_mla_layer=self._non_mla_dcp_layer(),
+                    non_mla_layer=self._non_mla_dcp_layer(metadata),
                     whole_block_layer=self._whole_block_dcp_layer(
-                        metadata.cp_kv_cache_interleave_size
+                        metadata.cp_kv_cache_interleave_size, metadata
                     ),
                     tp_size=self.world_size,
                     peer_tp_size=metadata.tp_size,
@@ -3314,6 +3314,12 @@ class MoRIIOConnectorWorker:
             },
             attention_block_sizes=self.attention_block_sizes,
             attention_block_strides=self.attention_block_strides,
+            dcp_replicated_layers=[
+                name
+                for name in self.kv_caches
+                if isinstance(spec := self.layer_to_spec.get(name), AttentionSpec)
+                and not spec.dcp_sharded
+            ],
             layer_base_addr_index=self.layer_base_addr_index,
             dcp_size=self.dcp_size,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
@@ -4360,7 +4366,23 @@ class MoRIIOConnectorWorker:
             layer_name, offsets, remote_moriio_meta, remote_engine_id
         )
 
-    def _whole_block_dcp_layer(self, interleave_size: int | None) -> str | None:
+    def _peer_shards_layer(
+        self, layer_name: str, remote_moriio_meta: MoRIIOAgentMetadata | None
+    ) -> bool:
+        """Whether the peer shards `layer_name` over DCP. A DCP=1 worker
+        cannot tell from its own spec: a decode draft that runs without DCP
+        under a DCP target keeps its cache replicated."""
+        if not self.layer_to_spec[layer_name].dcp_sharded:
+            return False
+        return remote_moriio_meta is None or (
+            layer_name not in remote_moriio_meta.dcp_replicated_layers
+        )
+
+    def _whole_block_dcp_layer(
+        self,
+        interleave_size: int | None,
+        remote_moriio_meta: MoRIIOAgentMetadata | None = None,
+    ) -> str | None:
         """A DCP-sharded layer that cannot be written in runs of
         `interleave_size` tokens, only in whole blocks."""
         if (
@@ -4373,7 +4395,7 @@ class MoRIIOConnectorWorker:
             (
                 layer_name
                 for layer_name, kv_cache in self.kv_caches.items()
-                if self.layer_to_spec[layer_name].dcp_sharded
+                if self._peer_shards_layer(layer_name, remote_moriio_meta)
                 and get_token_run_table(
                     layer_name,
                     kv_cache,
@@ -4386,14 +4408,16 @@ class MoRIIOConnectorWorker:
             None,
         )
 
-    def _non_mla_dcp_layer(self) -> str | None:
-        """A DCP-sharded layer that is not MLA, e.g. of a draft model that the
-        decode instance may run without DCP and so keep unsharded."""
+    def _non_mla_dcp_layer(
+        self, remote_moriio_meta: MoRIIOAgentMetadata | None = None
+    ) -> str | None:
+        """A DCP-sharded layer that is not MLA. A draft model that the decode
+        instance runs without DCP is unsharded there, so it is not one."""
         return next(
             (
                 layer_name
                 for layer_name in self.kv_caches
-                if self.layer_to_spec[layer_name].dcp_sharded
+                if self._peer_shards_layer(layer_name, remote_moriio_meta)
                 and not self._is_mla_cache_layer(layer_name)
             ),
             None,
