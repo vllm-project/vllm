@@ -195,7 +195,8 @@ _STREAM = fx.Stream(None)
 def build(key: ScoreBuild):
     if key in _BUILDS:
         return _BUILDS[key]
-    assert key.heads <= 16
+    if key.heads > 16:
+        raise ValueError(f"heads ({key.heads}) must be <= 16")
     splits, page, heads, ratio = key.splits, key.page, key.heads, key.ratio
     table_rounds = -(-key.pages // THREADS)
     inv = 1.0 / key.divisor
@@ -211,7 +212,11 @@ def build(key: ScoreBuild):
     prep = key.prep
     if prep:
         main_eps, ix_eps, mrope, tail = prep
-        assert heads * DIM // 2 == 256 and ratio == 4
+        if heads * DIM // 2 != 256 or ratio != 4:
+            raise ValueError(
+                f"fused prep requires heads*DIM//2 == 256 and ratio == 4 "
+                f"(got heads={heads}, ratio={ratio})"
+            )
 
     @fx.struct
     class Lds:
@@ -605,21 +610,58 @@ class Prep(NamedTuple):
 def _prep_args(p: Prep | None, rows: int, comp_blocks: int) -> list[int]:
     if p is None:
         return [0] * 25
-    assert p.qkv.dtype == p.ixqk.dtype == p.kv.dtype == p.ring.dtype == torch.bfloat16
-    assert p.qkv.shape[1] == QKV_ROW and p.qkv.is_contiguous()
-    assert p.ixqk.stride(0) == IX_ROW and p.ixqk.stride(1) == 1
-    assert p.query.is_contiguous() and p.gate.is_contiguous()
-    assert p.query.shape == p.gate.shape == (rows, MAIN_HEADS, 256)
-    assert p.cos_sin.dtype == torch.bfloat16 and p.cos_sin.shape[1] == 64
-    assert p.cos_sin.is_contiguous()
+    if (
+        p.qkv.dtype != torch.bfloat16
+        or p.ixqk.dtype != torch.bfloat16
+        or p.kv.dtype != torch.bfloat16
+        or p.ring.dtype != torch.bfloat16
+    ):
+        raise ValueError("qkv, ixqk, kv, and ring must be bfloat16")
+    if p.qkv.shape[1] != QKV_ROW or not p.qkv.is_contiguous():
+        raise ValueError(
+            f"qkv must be contiguous with shape[1]=={QKV_ROW} (got {p.qkv.shape})"
+        )
+    if p.ixqk.stride(0) != IX_ROW or p.ixqk.stride(1) != 1:
+        raise ValueError(f"ixqk must have stride ({IX_ROW}, 1) (got {p.ixqk.stride()})")
+    if not (p.query.is_contiguous() and p.gate.is_contiguous()):
+        raise ValueError("query and gate must be contiguous")
+    if p.query.shape != (rows, MAIN_HEADS, 256) or p.gate.shape != (
+        rows,
+        MAIN_HEADS,
+        256,
+    ):
+        raise ValueError(
+            f"query and gate must have shape ({rows}, {MAIN_HEADS}, 256) "
+            f"(got {p.query.shape}, {p.gate.shape})"
+        )
+    if (
+        p.cos_sin.dtype != torch.bfloat16
+        or p.cos_sin.shape[1] != 64
+        or not p.cos_sin.is_contiguous()
+    ):
+        raise ValueError(
+            f"cos_sin must be contiguous bfloat16 with shape[1]==64 "
+            f"(got {p.cos_sin.dtype}, {p.cos_sin.shape})"
+        )
     for t in (p.rope_pos, p.main_slots, p.ring_slots, p.comp_slots):
-        assert t.dtype == torch.int64 and t.stride(-1) == 1
-    assert p.ring_table.dtype == torch.int32
+        if t.dtype != torch.int64 or t.stride(-1) != 1:
+            raise ValueError(
+                f"index tensor must be int64 with unit last stride "
+                f"(got {t.dtype}, stride(-1)={t.stride(-1)})"
+            )
+    if p.ring_table.dtype != torch.int32:
+        raise ValueError(f"ring_table must be int32 (got {p.ring_table.dtype})")
     blocks, kv_heads, page, rec = p.kv.shape
-    assert kv_heads == 1 and rec == 512 and p.kv.stride(2) == rec
-    assert p.kv.stride(3) == 1
+    if kv_heads != 1 or rec != 512 or p.kv.stride(2) != rec or p.kv.stride(3) != 1:
+        raise ValueError(
+            f"unexpected kv shape/strides: shape={p.kv.shape}, strides={p.kv.stride()}"
+        )
     tail = p.ring.shape[2] > DIM
-    assert p.ring.stride(2) == 1 and (not tail or p.ring.shape[2] >= DIM + 12)
+    if p.ring.stride(2) != 1 or (tail and p.ring.shape[2] < DIM + 12):
+        raise ValueError(
+            f"unexpected ring shape/strides: shape={p.ring.shape}, "
+            f"strides={p.ring.stride()}"
+        )
     axis = p.rope_pos.stride(0) if p.rope_pos.dim() == 2 else 0
     return [
         p.ixqk.data_ptr(),
@@ -677,22 +719,65 @@ def score(
 
     if prep is None:
         rows, heads, dim = q.shape
-        assert q.dtype == torch.bfloat16 and q.is_contiguous()
+        if q.dtype != torch.bfloat16 or not q.is_contiguous():
+            raise ValueError(
+                f"q must be contiguous bfloat16 (got {q.dtype}, "
+                f"contiguous={q.is_contiguous()})"
+            )
     else:
         rows, heads, dim = logits.shape[0], prep.ixqk.shape[1] // DIM - 1, DIM
     _, page, kv_heads, kdim = k_cache.shape
-    assert dim == kdim == DIM and kv_heads == 1
-    assert k_cache.dtype == torch.bfloat16
-    assert k_cache.stride(1) == DIM and k_cache.stride(3) == 1
-    assert logits.dtype == torch.float32 and logits.stride(1) == 1
-    assert logits.shape[1] % 4 == 0 and logits.stride(0) % 4 == 0
-    assert visible.dtype == token_to_req.dtype == seq_lens.dtype == torch.int32
-    assert positions.dtype in (torch.int32, torch.int64) and positions.is_contiguous()
-    assert page_table.dtype == torch.int32 and page_table.stride(1) == 1
+    if dim != DIM or kdim != DIM or kv_heads != 1:
+        raise ValueError(
+            f"unexpected indexer dims: dim={dim}, kdim={kdim} (expected {DIM}), "
+            f"kv_heads={kv_heads} (expected 1)"
+        )
+    if k_cache.dtype != torch.bfloat16:
+        raise ValueError(f"k_cache must be bfloat16 (got {k_cache.dtype})")
+    if k_cache.stride(1) != DIM or k_cache.stride(3) != 1:
+        raise ValueError(
+            f"unexpected k_cache strides {k_cache.stride()} "
+            f"(expected stride(1)=={DIM}, stride(3)==1)"
+        )
+    if logits.dtype != torch.float32 or logits.stride(1) != 1:
+        raise ValueError(
+            f"logits must be float32 with stride(1)==1 "
+            f"(got {logits.dtype}, stride(1)={logits.stride(1)})"
+        )
+    if logits.shape[1] % 4 != 0 or logits.stride(0) % 4 != 0:
+        raise ValueError(
+            f"logits columns and row stride must be multiples of 4 "
+            f"(got shape[1]={logits.shape[1]}, stride(0)={logits.stride(0)})"
+        )
+    if (
+        visible.dtype != torch.int32
+        or token_to_req.dtype != torch.int32
+        or seq_lens.dtype != torch.int32
+    ):
+        raise ValueError("visible, token_to_req, and seq_lens must be int32")
+    if positions.dtype not in (torch.int32, torch.int64) or (
+        not positions.is_contiguous()
+    ):
+        raise ValueError(
+            f"positions must be contiguous int32 or int64 (got {positions.dtype}, "
+            f"contiguous={positions.is_contiguous()})"
+        )
+    if page_table.dtype != torch.int32 or page_table.stride(1) != 1:
+        raise ValueError(
+            f"page_table must be int32 with stride(1)==1 "
+            f"(got {page_table.dtype}, stride(1)={page_table.stride(1)})"
+        )
     top = 0
     if selected is not None:
-        assert selected.dtype == torch.int32 and selected.stride(1) == 1
-        assert selected.shape[0] == rows
+        if selected.dtype != torch.int32 or selected.stride(1) != 1:
+            raise ValueError(
+                f"selected must be int32 with stride(1)==1 "
+                f"(got {selected.dtype}, stride(1)={selected.stride(1)})"
+            )
+        if selected.shape[0] != rows:
+            raise ValueError(
+                f"selected rows ({selected.shape[0]}) must match rows ({rows})"
+            )
         top = selected.shape[1]
     divisor = math.sqrt(dim) if divisor is None else divisor
     key = ScoreBuild(

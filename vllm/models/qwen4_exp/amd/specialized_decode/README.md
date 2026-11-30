@@ -76,31 +76,47 @@ Default-deny, in three stages, each reporting every reason in one error
 PP, DP, EP, EPLB, DCP, PCP, DBO, MoE sequence parallelism, LoRA, KV
 connectors, routed-expert capture, speculative decoding, sleep mode, CPU
 weight offload, weight updates, GDN prefix caching, other GDN cache dtypes,
-an unfused shared expert, `STOCK_TORCH_COMPILE`, other model shapes, no
-capture size in 1-192, a platform other than unpartitioned gfx950); the
-loaded model (every layer's modules, quantization methods,
+an unfused shared expert, `STOCK_TORCH_COMPILE`, batch-invariant mode
+(`VLLM_BATCH_INVARIANT=1`), other model shapes, no capture size in 1-192, a
+platform other than unpartitioned gfx950); the loaded model (every layer's modules, quantization methods,
 weight layouts and shapes); the GDN caches at every bind (dtypes, shapes,
 dense slots). The TP ranks agree on every stage.
 
 ## Numerics
 
-The stock path's rounding points are kept: bf16 multi-stream state, bf16
-gated-residual GEMM outputs, bf16 router logits, MXFP4 MoE activations and
-intermediate with AITER's scale rule, bf16 GDN projection outputs and core
-output. The online-MXFP4 dense projections run W4A16 (the weights decoded to
-bf16 in registers; stock quantizes the activations to MXFP4 too).
+The stock path's rounding points are mostly kept (bf16 multi-stream state,
+bf16 gated-residual GEMM outputs, bf16 router logits, bf16 GDN projection
+outputs and core output, and MXFP4 MoE activations with AITER's scale rule),
+with the following intentional differences vs stock `main`:
 
-The TP all-reduces follow the deployment's QuickReduce setting
-(`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION`, which already quantizes the prefill
-all-reduces): with `INT4` (or `INT3`) they send QuickReduce's INT4 codec
-(16-column groups, the group's signed extremum mapped to -8, here with a bf16
-scale so small partials do not flush to zero), 3.2x fewer bytes on the link;
-otherwise they are exact bf16 sums in rank order, as stock's custom
-all-reduce at decode sizes. Every rank decodes every rank's copy, its own
-included, so the ranks agree. The lines are one-shot: each rank quantizes
-its partial once, where QuickReduce's two-shot all-reduce quantizes twice
-(the scattered partials, then the reduced shard); at TP2 two-shot would move
-the same bytes and add a round trip.
+- **Dense MXFP4 projections (W4A16 vs stock W4A4):** `in_proj_qkvz` and
+  `out_proj` decode MXFP4 weights to `bf16` in registers and run W4A16
+  (`bf16` activations), whereas stock quantizes activations to MXFP4 too.
+- **MoE SwiGLU intermediate:** `h` is quantized directly from `f32` to
+  MXFP4 (with AITER's scale rule) rather than rounding through `bf16` first.
+- **Transcendentals (`hw_exp2` / `hw_rcp`):** `ops.py` and `attention.py`
+  use hardware `exp2`/`rcp` approximations for sigmoid, SiLU, softplus, and
+  softmax.
+- **Radix top-k tie-breaking (`select.py`):** deterministic lower-block-index
+  tie-breaking when candidate scores are equal.
+- **TP2 all-reduce:** TP2 exchange defaults to exact `bf16` lines (rank-order
+  sums, matching stock vLLM's sub-1MB `CustomAllreduce` threshold at `1..192`
+  rows) and only switches to `int4` lines (16-column groups, signed extremum
+  mapped to -8 with a `bf16` scale, 3.2x fewer bytes) at widths meeting
+  QuickReduce's `INT4` byte-size thresholds (for example,
+  `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4` with
+  `VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=0`, respecting
+  `VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB`,
+  `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB`, and
+  `VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16`). Every rank decodes every
+  rank's copy, its own included, so the ranks agree. The lines are one-shot:
+  each rank quantizes its partial once, where QuickReduce's two-shot
+  all-reduce quantizes twice (the scattered partials, then the reduced shard);
+  at TP2 two-shot would move the same bytes and add a round trip.
+- **Width regimes:** `1-12` (small-batch MoE + resident-K GEMMs + tagged
+  handoffs), `13-16` (resident-K GEMMs + tagged handoffs, regular MoE),
+  `17-192` (batch-tiled GEMMs + regular MoE), and `>192` (falls back to
+  stock vLLM forward).
 
 ## Failure
 

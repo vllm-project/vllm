@@ -52,12 +52,28 @@ from vllm.platforms import current_platform
 TRACE = False
 
 
-def allreduce_codec() -> str:
-    """The TP exchange's line codec: QuickReduce's INT4 codec when the
-    deployment asks QuickReduce for INT4 (or INT3) all-reduces
-    (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION`), else exact bf16 lines."""
-    level = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
-    return "int4" if level in ("INT4", "INT3") else "bf16"
+def allreduce_codec(rows: int = L.MAX_TOKENS) -> str:
+    """The TP exchange's line codec for `rows` tokens at TP2: QuickReduce's
+    INT4 codec only when `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "INT4"` and
+    the bf16 payload (`rows * L.HIDDEN * 2`) satisfies QuickReduce's TP2
+    byte-size thresholds, else exact bf16 lines."""
+    if envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION != "INT4":
+        return "bf16"
+    payload_bytes = rows * L.HIDDEN * 2
+    max_mb = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
+    if max_mb is not None and payload_bytes > max_mb * 1024 * 1024:
+        return "bf16"
+    q_min_kb = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB
+    if q_min_kb is not None and payload_bytes < q_min_kb * 1024:
+        return "bf16"
+    min_mb = envs.VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB
+    if min_mb is not None:
+        min_bytes = min_mb * 1024 * 1024
+    else:
+        min_bytes = (
+            (1 if envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16 else 8) * 1024 * 1024
+        )
+    return "int4" if payload_bytes >= min_bytes else "bf16"
 
 
 def _hc_args(hc, prefix: str) -> dict:
@@ -109,7 +125,14 @@ class Launcher:
         self.folds = base + 4 * FOLD_BASE
         self.rip = experts_rip(next(ly.mlp for ly in model.layers))
         self.traced = TRACE
-        self.allreduce = allreduce_codec()
+        codecs = {w: allreduce_codec(w) for w in widths}
+        int4_widths = [w for w, c in codecs.items() if c == "int4"]
+        if not int4_widths:
+            self.allreduce = "bf16"
+        elif len(int4_widths) == len(codecs):
+            self.allreduce = "int4"
+        else:
+            self.allreduce = f"bf16/int4 (int4 from {min(int4_widths)} rows)"
         self.trace = torch.zeros(
             len(model.layers) * K.TRACE_WORDS, dtype=torch.int64, device=dev
         )
@@ -190,7 +213,7 @@ class Launcher:
             rip=self.rip,
             hc_eps=layer.attn_hyper_connection.config.rms_norm_eps,
             trace=self.traced,
-            allreduce=self.allreduce,
+            allreduce=allreduce_codec(rows),
         )
         if layer.layer_type == "linear_attention":
             g = layer.linear_attn
