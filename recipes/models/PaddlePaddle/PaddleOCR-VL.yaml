@@ -57,21 +57,6 @@ variants:
     precision: bf16
     vram_minimum_gb: 2
     description: "BF16 weights — small footprint, runs on most GPUs"
-    supported_hardware:
-      - arch:gfx942
-      - arch:gfx950
-      - arch:sm100
-      - arch:sm103
-      - arch:sm120
-      - arch:sm121
-      - arch:sm89
-      - arch:sm90
-      - arc_pro_b60
-      - arc_pro_b70
-      - ironwood
-      - trillium
-      - xeon5
-      - xeon6
 
 compatible_strategies:
   - single_node_tp
