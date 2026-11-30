@@ -89,6 +89,8 @@ You can compute pairwise similarity scores to build a similarity matrix using th
     ```
 
     For `-nano`, also pass `--pooler-config '{"seq_pooling_type": "LAST"}'`.
+    Serving a base repo this way requires its `config.json` to declare `Qwen3Model` (`-small`)
+    or `EuroBertModel` (`-nano`) in `architectures`; otherwise use a per-task repo.
 
 ### Multimodal Models
 

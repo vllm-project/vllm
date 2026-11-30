@@ -121,7 +121,8 @@ guide: |
 
   To serve all four tasks from one instance, download the base repo and load its
   adapters with vLLM's LoRA support. The task is then selected per request with the
-  `model` field (e.g. `"model": "retrieval"`):
+  `model` field (e.g. `"model": "retrieval"`). This requires the base repo's
+  `config.json` to declare `Qwen3Model` in `architectures`:
 
   ```bash
   hf download jinaai/jina-embeddings-v5-text-small --local-dir jina-v5-small
