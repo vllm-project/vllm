@@ -13,6 +13,7 @@ from transformers.convert_slow_tokenizer import bytes_to_unicode
 
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.fastokens import get_fastokens_decoder_config
+from vllm.tokenizers.hf import get_tokenizer_component_config
 
 
 @lru_cache(maxsize=1)
@@ -54,9 +55,8 @@ def decode_token_ids_with_offsets(
 
     byte_fallback_config = None
     if not isinstance(backend.decoder, ByteLevel):
-        try:
-            config = json.loads(backend.decoder.__getstate__())
-        except (AttributeError, TypeError, ValueError):
+        config = get_tokenizer_component_config(backend.decoder)
+        if config is None:
             config = get_fastokens_decoder_config(backend)
         if config is None:
             return None

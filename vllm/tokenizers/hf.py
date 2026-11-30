@@ -7,7 +7,14 @@ import queue
 from pathlib import Path
 from typing import TypeAlias, TypeGuard, TypeVar
 
-from transformers import AutoTokenizer, BatchEncoding, PythonBackend, TokenizersBackend
+from tokenizers import Encoding
+from transformers import (
+    AutoTokenizer,
+    BatchEncoding,
+    CodeLlamaTokenizer,
+    PythonBackend,
+    TokenizersBackend,
+)
 
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
@@ -20,23 +27,67 @@ logger = init_logger(__name__)
 
 
 def encode_with_special_tokens_mask(
-    tokenizer: TokenizerLike, text: str, *, prefer_offsets: bool = False, **kwargs
+    tokenizer: TokenizerLike, text: str, *, allow_value_error: bool = False, **kwargs
 ) -> BatchEncoding:
     """Encode text with a best-effort mask of tokenizer-added special tokens."""
     kwargs["return_special_tokens_mask"] = True
-    if prefer_offsets:
-        try:
-            return tokenizer(text, **{**kwargs, "return_offsets_mapping": True})
-        except (NotImplementedError, TypeError, ValueError):
-            # A tokenizer can supply a BOS/EOS mask without source spans.
-            pass
     try:
         return tokenizer(text, **kwargs)
-    except (TypeError, NotImplementedError):
+    except (TypeError, NotImplementedError, ValueError) as exc:
+        if isinstance(exc, ValueError) and not allow_value_error:
+            raise
         kwargs.pop("return_special_tokens_mask")
         encoding = copy.copy(tokenizer(text, **kwargs))
         encoding.pop("special_tokens_mask", None)
         return encoding
+
+
+def get_encoding_offsets(
+    encoding: BatchEncoding,
+    tokenizer: TokenizerLike,
+    text: str,
+    *,
+    required: bool = False,
+) -> list[tuple[int, int]] | None:
+    """Read source spans from the encoding that supplied the model inputs."""
+    if required:
+        return encoding["offset_mapping"]
+    ids = encoding["input_ids"]
+    spans = encoding.get("offset_mapping")
+    match getattr(encoding, "encodings", None):
+        case [Encoding() as native] if native.n_sequences == 2:
+            # Pair offsets are local to each sequence, not to the echoed prompt.
+            # HF Code Llama encodes " " + prefix and suffix separately.
+            if (
+                not isinstance(tokenizer, CodeLlamaTokenizer)
+                or type(tokenizer)._encode_plus is not CodeLlamaTokenizer._encode_plus
+                or native.ids != ids
+                or not (marker := tokenizer.fill_token)
+                or text.count(marker) != 1
+            ):
+                return None
+            suffix_start = text.index(marker) + len(marker)
+            offsets = []
+            for sequence, (start, end) in zip(native.sequence_ids, native.offsets):
+                if sequence == 0:
+                    offsets.append((max(0, start - 1), max(0, end - 1)))
+                elif sequence == 1:
+                    offsets.append((suffix_start + start, suffix_start + end))
+                else:
+                    offsets.append((0, 0))  # tokenizer-added special token
+            return offsets
+        case [Encoding() as native] if spans is None and native.ids == ids:
+            return native.offsets
+
+    # Custom tokenizers can attach their own mapping to the returned IDs.
+    if not isinstance(spans, (list, tuple)) or len(spans) != len(ids):
+        return None
+    for span in spans:
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            return None
+        if not all(isinstance(value, int) for value in span):
+            return None
+    return list(spans)
 
 
 class ThreadSafeHFTokenizerMixin:
@@ -57,6 +108,16 @@ def _has_standard_hf_decode(tokenizer: TokenizerLike) -> TypeGuard[TokenizersBac
     )
 
 
+def get_tokenizer_component_config(component) -> dict | None:
+    """Native tokenizer components expose JSON state; custom ones need not."""
+    try:
+        config = json.loads(component.__getstate__())
+    except Exception:
+        # tokenizers raises a plain Exception for non-serializable Python decoders.
+        return None
+    return config if isinstance(config, dict) else None
+
+
 def hf_singleton_text_mismatch(
     tokenizer: TokenizerLike, token_ids: list[int], text: str
 ) -> bool:
@@ -69,10 +130,10 @@ def hf_singleton_text_mismatch(
     ):
         return False
     backend = tokenizer.backend_tokenizer
-    try:
-        steps = [json.loads(backend.decoder.__getstate__())]
-    except (AttributeError, TypeError, ValueError):
+    config = get_tokenizer_component_config(backend.decoder)
+    if config is None:
         return False
+    steps = [config]
     ignored = {" "}
     while steps:
         step = steps.pop()

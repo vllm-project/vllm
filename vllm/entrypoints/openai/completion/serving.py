@@ -5,7 +5,7 @@ import asyncio
 import itertools
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from collections.abc import Sequence as GenericSequence
 from typing import NamedTuple, cast
 
@@ -53,6 +53,8 @@ from vllm.tokenizers.detokenizer_utils import decode_token_ids_with_offsets
 from vllm.tokenizers.hf import (
     batch_decode_singleton_tokens,
     encode_with_special_tokens_mask,
+    get_encoding_offsets,
+    get_tokenizer_component_config,
     hf_singleton_text_mismatch,
 )
 from vllm.utils.async_utils import make_async, merge_async_iterators
@@ -96,8 +98,10 @@ def _get_echoed_prompt_logprobs(
 def _get_source_text_offsets(
     text: str,
     offsets: GenericSequence[tuple[int, int]],
-    special_tokens_mask: GenericSequence[int],
+    special_tokens_mask: GenericSequence[int] | None = None,
 ) -> list[int] | None:
+    if special_tokens_mask is None:
+        special_tokens_mask = [int(start == end == 0) for start, end in offsets]
     if len(offsets) != len(special_tokens_mask) or any(
         not 0 <= start <= end <= len(text) for start, end in offsets
     ):
@@ -123,9 +127,14 @@ def _has_untrimmed_source_offsets(tokenizer: TokenizerLike) -> bool:
         return False
     try:
         processor = backend.post_processor
-        processors = [json.loads(processor.__getstate__())] if processor else []
     except (AttributeError, TypeError, ValueError):
         return False
+    if processor is None:
+        return True
+    config = get_tokenizer_component_config(processor)
+    if config is None:
+        return False
+    processors = [config]
     while processors:
         config = processors.pop()
         if config.get("trim_offsets", False):
@@ -142,23 +151,20 @@ class _EchoFallback(NamedTuple):
 _PromptOffsets = list[int] | _EchoFallback | None
 
 
-def _match_reported_ascii_offsets(
-    tokenizer: TokenizerLike, token_ids: list[int], text: str, rows: PromptLogprobs
-) -> list[int] | None:
-    """Use reported token lengths only when their strings reproduce the echo."""
-    starts = [0]
-    for i, (token_id, row) in enumerate(zip(token_ids, rows)):
-        piece: str | None
-        if row is not None:
-            logprob = row.get(token_id)
-            if logprob is None:
-                return None
-            piece = logprob.decoded_token
-        elif i == 0:
-            # The formatter decodes the first token, which has no prompt logprob.
-            piece = tokenizer.decode(token_id)
+def _reported_token_pieces(
+    tokenizer: TokenizerLike, token_ids: list[int], rows: PromptLogprobs
+) -> Iterable[str | None]:
+    for i, (tid, row) in enumerate(zip(token_ids, rows)):
+        if row is None and i == 0:
+            yield tokenizer.decode(tid)  # The first token has no prompt logprob.
         else:
-            return None
+            lp = row.get(tid) if row is not None else None
+            yield lp.decoded_token if lp is not None else None
+
+
+def _match_token_pieces(text: str, pieces: Iterable[str | None]) -> list[int] | None:
+    starts = [0]
+    for piece in pieces:
         if piece is None or not text.startswith(piece, starts[-1]):
             return None
         starts.append(starts[-1] + len(piece))
@@ -178,10 +184,8 @@ def _get_prompt_text_offsets(
     if tokenizer is None or not token_ids:
         return None
     source_offsets = None
-    if (
-        not text.isascii()
-        or prompt_logprobs is None
-        or len(prompt_logprobs) != len(token_ids)
+    if prompt_logprobs is not None and (
+        not text.isascii() or len(prompt_logprobs) != len(token_ids)
     ):
         prompt_logprobs = None
     if prompt_input is not None and prompt_input["type"] == "token":
@@ -200,18 +204,18 @@ def _get_prompt_text_offsets(
                 source_offsets = [source_offsets[i] for i in visible]
     if not token_ids:
         return None
-    if prompt_logprobs is not None:
-        matched = _match_reported_ascii_offsets(
-            tokenizer, token_ids, text, prompt_logprobs
+    if prompt_logprobs is not None and (
+        matched := _match_token_pieces(
+            text, _reported_token_pieces(tokenizer, token_ids, prompt_logprobs)
         )
-        if matched is not None:
-            return matched
+    ):
+        return matched
     untrimmed_source = None
     if source_offsets is not None:
         untrimmed_source = _has_untrimmed_source_offsets(tokenizer)
         if untrimmed_source and hf_singleton_text_mismatch(tokenizer, token_ids, text):
-            source_mask = [int(start == end == 0) for start, end in source_offsets]
-            if starts := _get_source_text_offsets(text, source_offsets, source_mask):
+            starts = _get_source_text_offsets(text, source_offsets)
+            if starts is not None:
                 return starts
     for skip_special_tokens in (False, True):
         decoded = decode_token_ids_with_offsets(
@@ -235,16 +239,10 @@ def _get_prompt_text_offsets(
                 return [0, *itertools.accumulate(map(len, visible_pieces))]
         if "".join(pieces) == text:
             return [0, *itertools.accumulate(map(len, pieces))]
-    else:
-        offsets = [0]
-        for token_id in token_ids:
-            piece = tokenizer.decode([token_id])
-            if not text.startswith(piece, offsets[-1]):
-                break
-            offsets.append(offsets[-1] + len(piece))
-        else:
-            if offsets[-1] == len(text):
-                return offsets
+    elif matched := _match_token_pieces(
+        text, (tokenizer.decode([tid]) for tid in token_ids)
+    ):
+        return matched
     # Trimmed spans cannot establish decoded token starts. Tokenizer-added
     # tokens can still be matched as zero-width slots.
     if untrimmed_source is None:
@@ -256,8 +254,8 @@ def _get_prompt_text_offsets(
     ):
         return None
     if untrimmed_source and source_offsets is not None:
-        source_mask = [int(start == end == 0) for start, end in source_offsets]
-        if starts := _get_source_text_offsets(text, source_offsets, source_mask):
+        starts = _get_source_text_offsets(text, source_offsets)
+        if starts is not None:
             return starts
     # Normalization can change text without changing its token IDs. Encoding
     # offsets retain positions in the original echo rather than its decode.
@@ -271,38 +269,34 @@ def _get_prompt_text_offsets(
                     tokenizer,
                     text,
                     add_special_tokens=add_special_tokens,
-                    prefer_offsets=untrimmed_source,
+                    allow_value_error=untrimmed_source,
                 )
             except (NotImplementedError, TypeError, ValueError):
                 return None
-            encoding_offsets = encoding.get("offset_mapping")
-            special_tokens_mask = encoding.get("special_tokens_mask")
+            if encoding["input_ids"] != token_ids:
+                continue
+            mask = encoding.get("special_tokens_mask")
+            if mask is not None and len(mask) != len(token_ids):
+                mask = None
+            if pieces is not None and mask is not None:
+                visible_pieces = [
+                    "" if special else piece for piece, special in zip(pieces, mask)
+                ]
+                if "".join(visible_pieces) == text:
+                    return [0, *itertools.accumulate(map(len, visible_pieces))]
             if (
-                encoding["input_ids"] == token_ids
-                and special_tokens_mask is not None
-                and len(special_tokens_mask) == len(token_ids)
+                untrimmed_source
+                and (spans := get_encoding_offsets(encoding, tokenizer, text))
+                is not None
             ):
-                if pieces is not None:
-                    visible_pieces = [
-                        "" if special else piece
-                        for piece, special in zip(pieces, special_tokens_mask)
-                    ]
-                    if "".join(visible_pieces) == text:
-                        return [0, *itertools.accumulate(map(len, visible_pieces))]
-                if (
-                    untrimmed_source
-                    and encoding_offsets is not None
-                    and len(encoding_offsets) == len(token_ids)
-                ):
-                    return _get_source_text_offsets(
-                        text, encoding_offsets, special_tokens_mask
-                    )
-                if any(special_tokens_mask) and 0 in special_tokens_mask:
-                    # Let the formatter use the token strings it already reports.
-                    return _EchoFallback(
-                        special_tokens_mask,
-                        len(token_ids) - 1 - special_tokens_mask[::-1].index(0),
-                    )
+                # Rebased pair spans may also contain a synthetic prefix space
+                # at (0, 0). Use the same zero-width slots as the cached path.
+                if getattr(encoding, "n_sequences", None) == 2:
+                    mask = None
+                return _get_source_text_offsets(text, spans, mask)
+            if mask is not None and any(mask) and 0 in mask:
+                # Let the formatter use the token strings it already reports.
+                return _EchoFallback(mask, len(token_ids) - 1 - mask[::-1].index(0))
     return None
 
 
@@ -427,6 +421,10 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
         self._preflight(request.n or 1)
 
+        # Raw tokenizer spans are a render-endpoint field. Generation retains
+        # only spans relative to the echoed prompt.
+        if request.return_token_offsets:
+            request = request.model_copy(update={"return_token_offsets": False})
         return await self.online_renderer.render_completion(request)
 
     async def create_completion(

@@ -51,6 +51,7 @@ from vllm.renderers.chat_utils.content_parser import (
 from vllm.tokenizers.hf import (
     HfTokenizer,
     encode_with_special_tokens_mask,
+    get_encoding_offsets,
 )
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.transformers_utils.chat_templates import (
@@ -1074,29 +1075,26 @@ def tokenize_prompt(
         and params.truncate_prompt_tokens is not None
         and params.truncation_side is not None
     )
+    text = prompt["prompt"]
+    explicit = want_offsets and params.return_token_offsets
     kwargs = params.get_encode_kwargs()
-    if want_offsets:
+    if explicit:
         kwargs["return_offsets_mapping"] = True
     if want_special_tokens_mask:
         encoding = encode_with_special_tokens_mask(
-            tokenizer, prompt["prompt"], **kwargs
+            tokenizer, text, allow_value_error=want_offsets and not explicit, **kwargs
         )
     else:
-        encoding = tokenizer(prompt["prompt"], **kwargs)
-
-    offset_mapping = None
-    if want_offsets:
-        offset_mapping = (
-            encoding["offset_mapping"]
-            if params.return_token_offsets
-            else encoding.get("offset_mapping")
-        )
+        encoding = tokenizer(text, **kwargs)
+    offsets = (
+        get_encoding_offsets(encoding, tokenizer, text, required=explicit)
+        if want_offsets
+        else None
+    )
     tokenized = cast(
         HfTokensPrompt,
         BaseRenderer._build_tokens_prompt(
-            encoding["input_ids"],
-            prompt,
-            offset_mapping=offset_mapping,
+            encoding["input_ids"], prompt, offset_mapping=offsets
         ),
     )
     token_ids = tokenized["prompt_token_ids"]
@@ -1149,15 +1147,12 @@ class BaseHfRenderer(BaseRenderer[_T]):
     def _tokenize_prompt(
         self, prompt: TextPrompt, params: TokenizeParams
     ) -> TokensPrompt:
-        want_offsets = self._wants_offsets(prompt, params)
-        try:
-            return tokenize_prompt(
-                self.get_tokenizer(), prompt, params, want_offsets=want_offsets
-            )
-        except (NotImplementedError, TypeError, ValueError):
-            if not want_offsets or params.return_token_offsets:
-                raise
-            return tokenize_prompt(self.get_tokenizer(), prompt, params)
+        return tokenize_prompt(
+            self.get_tokenizer(),
+            prompt,
+            params,
+            want_offsets=self._wants_offsets(prompt, params),
+        )
 
     def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
         return detokenize_prompt(self.get_tokenizer(), prompt)

@@ -18,7 +18,13 @@ from tokenizers import (
     pre_tokenizers,
     processors,
 )
-from transformers import CodeGenTokenizer, OPTConfig, TokenizersBackend
+from transformers import (
+    BatchEncoding,
+    CodeGenTokenizer,
+    CodeLlamaTokenizer,
+    OPTConfig,
+    TokenizersBackend,
+)
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
@@ -33,7 +39,11 @@ from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import TokenizeParams
-from vllm.tokenizers.hf import get_cached_tokenizer, maybe_make_thread_pool
+from vllm.tokenizers.hf import (
+    get_cached_tokenizer,
+    get_encoding_offsets,
+    maybe_make_thread_pool,
+)
 
 TOKENS = [(1, "abc"), (2, " de"), (3, "!")]
 # Text deltas as the detokenizer streams them with stop=["\n\n"]: one char is
@@ -169,6 +179,23 @@ def test_echo_tokenization_retains_source_offsets(tmp_path, text, options, retai
         renderer.shutdown()
 
 
+def test_echo_offsets_with_nonserializable_python_decoder():
+    class LiteralDecoder:
+        def decode_chain(self, tokens):
+            return tokens
+
+    tokenizer = _normalized_tokenizer()
+    tokenizer.backend_tokenizer.decoder = decoders.Decoder.custom(LiteralDecoder())
+    text = "éx"
+    ids = [3, 4]
+    assert tokenizer.decode(ids) == text
+    prompt = tokens_input(ids, prompt=text)
+    prompt["prompt_token_offsets"] = [(0, 1), (1, 2)]
+    assert _get_prompt_text_offsets(
+        tokenizer, ids, text, prompt_input=prompt, source_text=text
+    ) == [0, 1, 2]
+
+
 @pytest.mark.parametrize("reject", [TypeError, ValueError, NotImplementedError, None])
 def test_echo_with_custom_fast_tokenizer_without_offsets(monkeypatch, reject):
     tokenizer = _normalized_tokenizer()
@@ -177,7 +204,7 @@ def test_echo_with_custom_fast_tokenizer_without_offsets(monkeypatch, reject):
     def custom_call(self, *args, **kwargs):
         if kwargs.pop("return_offsets_mapping", False) and reject:
             raise reject("unsupported return_offsets_mapping")
-        return original_call(self, *args, **kwargs)
+        return BatchEncoding(dict(original_call(self, *args, **kwargs)))
 
     monkeypatch.setattr(type(tokenizer), "__call__", custom_call)
     renderer = HfRenderer.__new__(HfRenderer)
@@ -205,6 +232,113 @@ def test_echo_with_custom_fast_tokenizer_without_offsets(monkeypatch, reject):
         prompt_text_offsets=offsets,
         prompt_text_boundary=(len(ids), len(text)),
     ).text_offset == [0, 0, 1, 3]
+
+
+@pytest.mark.parametrize("truncate", [None, 3, 30])
+@pytest.mark.parametrize("native_offsets", [False, True])
+def test_internal_offsets_preserve_original_encoding(
+    monkeypatch, truncate, native_offsets
+):
+    tokenizer = get_cached_tokenizer(_normalized_tokenizer())
+    original_call = type(tokenizer).__call__
+    calls = []
+
+    def encode(self, *args, **kwargs):
+        calls.append(kwargs.get("return_offsets_mapping", False))
+        encoding = original_call(self, *args, **kwargs)
+        if calls[-1]:
+            encoding["input_ids"][1] = 0
+        return encoding if native_offsets else BatchEncoding(dict(encoding))
+
+    monkeypatch.setattr(type(tokenizer), "__call__", encode)
+    renderer = HfRenderer.__new__(HfRenderer)
+    renderer.tokenizer = tokenizer
+    params = TokenizeParams(
+        max_total_tokens=100,
+        truncate_prompt_tokens=truncate,
+        truncation_side="right",
+        needs_detokenization=True,
+        retain_token_offsets=True,
+    )
+    prompt = renderer._tokenize_singleton_prompt({"prompt": " É x"}, params)
+    assert calls == [False]
+    assert prompt["prompt_token_ids"] == ([1, 3, 4] if truncate == 3 else [1, 3, 4, 2])
+    assert prompt["prompt"] == ("é x" if truncate == 3 else " É x")
+    expected = [(0, 0), (1, 2), (3, 4), (0, 0)][:truncate]
+    assert prompt.get("prompt_token_offsets") == (expected if native_offsets else None)
+
+
+@pytest.mark.parametrize(
+    "field,values", [("input_ids", [1, 0, 4, 2]), ("offset_mapping", [None] * 4)]
+)
+def test_internal_offsets_discard_unusable_spans(field, values):
+    tokenizer = _normalized_tokenizer()
+    encoding = tokenizer(" É x")
+    encoding[field] = values
+    assert get_encoding_offsets(encoding, tokenizer, " É x") is None
+
+
+@pytest.mark.parametrize("prefix,suffix", [("abc", "xyz"), ("", "xyz"), (" é", " xyz")])
+def test_infill_echo_uses_original_prompt_coordinates(prefix, suffix):
+    vocab = [
+        "<unk>",
+        "<s>",
+        "</s>",
+        "▁",
+        *"abcxyzé",
+        "▁<PRE>",
+        "▁<MID>",
+        "▁<SUF>",
+        "▁<EOT>",
+        "<FILL_ME>",
+    ]
+    tokenizer = CodeLlamaTokenizer(vocab={s: i for i, s in enumerate(vocab)}, merges=[])
+    text = prefix + "<FILL_ME>" + suffix
+    encoding = tokenizer(text, return_offsets_mapping=True)
+    ids = encoding["input_ids"]
+    prompt = tokens_input(ids, prompt=text)
+    raw = get_encoding_offsets(encoding, tokenizer, text, required=True)
+    assert raw == encoding.encodings[0].offsets
+    results = []
+    for cached in (False, True):
+        if cached:
+            spans = get_encoding_offsets(encoding, tokenizer, text)
+            assert spans is not None
+            prompt["prompt_token_offsets"] = spans
+        offsets = _get_prompt_text_offsets(
+            tokenizer, ids, text, prompt_input=prompt, source_text=text
+        )
+        assert isinstance(offsets, list)
+        assert offsets == sorted(offsets)
+        for char in "abcéxyz":
+            if char in text:
+                assert offsets[
+                    ids.index(tokenizer.convert_tokens_to_ids(char))
+                ] == text.index(char)
+        assert offsets[-1] == len(text)
+        results.append(offsets)
+    assert results[0] == results[1]
+
+
+def test_unknown_sequence_pair_does_not_supply_echo_offsets():
+    tokenizer = _normalized_tokenizer()
+    encoding = tokenizer("É", "x", return_offsets_mapping=True)
+    assert get_encoding_offsets(encoding, tokenizer, "É x") is None
+
+
+@pytest.mark.parametrize("reject", [TypeError, ValueError])
+def test_normalized_echo_without_mask_reuses_original_encoding(monkeypatch, reject):
+    tokenizer = get_cached_tokenizer(_normalized_tokenizer())
+    original_call = type(tokenizer).__call__
+
+    def custom_call(self, *args, **kwargs):
+        if kwargs.get("return_special_tokens_mask"):
+            raise reject("unsupported mask")
+        assert not kwargs.get("return_offsets_mapping")
+        return original_call(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(tokenizer), "__call__", custom_call)
+    assert _get_prompt_text_offsets(tokenizer, [1, 3, 4, 2], " É x") == [0, 1, 3, 4, 4]
 
 
 def test_ascii_echo_matches_reported_strings_before_contextual_decoding(monkeypatch):

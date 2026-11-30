@@ -211,9 +211,6 @@ class TokenizeParams:
     only for Fast (Rust-backed) tokenizers with text input and no multimodal
     data; otherwise silently ignored."""
 
-    retain_token_offsets: bool = False
-    """Retain source offsets internally for completion echoes."""
-
     needs_detokenization: bool = False
     """
     Whether the tokenized prompt needs to contain the original text.
@@ -230,6 +227,9 @@ class TokenizeParams:
 
     truncate_prompt_tokens_param: str = "truncate_prompt_tokens"
     """Override this to edit the message for validation errors."""
+
+    retain_token_offsets: bool = field(default=False, kw_only=True)
+    """Retain source offsets internally for completion echoes."""
 
     @property
     def max_input_tokens(self) -> int | None:

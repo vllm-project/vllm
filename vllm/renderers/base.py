@@ -49,7 +49,7 @@ from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
 from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
-from vllm.tokenizers.hf import HfTokenizer, maybe_make_thread_pool
+from vllm.tokenizers.hf import HfTokenizer, get_encoding_offsets, maybe_make_thread_pool
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -695,15 +695,21 @@ class BaseRenderer(ABC, Generic[_T]):
         params: TokenizeParams,
     ) -> TokensPrompt:
         tokenizer = self.get_tokenizer()
+        text = prompt["prompt"]
         want_offsets = self._wants_offsets(prompt, params)
+        explicit = want_offsets and params.return_token_offsets
         kwargs = params.get_encode_kwargs()
-        if want_offsets:
-            kwargs = {**kwargs, "return_offsets_mapping": True}
-        encoding = tokenizer(prompt["prompt"], **kwargs)
+        if explicit:
+            kwargs["return_offsets_mapping"] = True
+        encoding = tokenizer(text, **kwargs)
         return self._build_tokens_prompt(
             encoding["input_ids"],
             prompt,
-            offset_mapping=encoding["offset_mapping"] if want_offsets else None,
+            offset_mapping=(
+                get_encoding_offsets(encoding, tokenizer, text, required=explicit)
+                if want_offsets
+                else None
+            ),
         )
 
     def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
