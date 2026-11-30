@@ -64,6 +64,7 @@ class NvFp4MoeBackend(Enum):
 # token. ``make_nvfp4_moe_kernel`` only hands ``per_token_activation`` to these.
 PER_TOKEN_NVFP4_MOE_BACKENDS = frozenset(
     {
+        NvFp4MoeBackend.EMULATION,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
     }
