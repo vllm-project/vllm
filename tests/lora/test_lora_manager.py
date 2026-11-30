@@ -289,9 +289,20 @@ def test_wrap_gate_linear(default_vllm_config, dist_init, dummy_model):
     )
 
 
+@pytest.mark.parametrize(
+    "alias_name,target_modules",
+    [("gate", None), ("routed_input_transform", ["gate"])],
+    ids=["same_alias_name", "divergent_alias_name"],
+)
 @pytest.mark.parametrize("runner_first", [False, True])
 def test_dedup_shared_module_across_paths(
-    default_vllm_config, dist_init, dummy_model, monkeypatch, runner_first
+    default_vllm_config,
+    dist_init,
+    dummy_model,
+    monkeypatch,
+    runner_first,
+    alias_name,
+    target_modules,
 ):
     """A module reachable from two attribute paths (e.g. a MoE gate held
     both directly on the block and inside its inner runner) must produce a
@@ -299,15 +310,23 @@ def test_dedup_shared_module_across_paths(
     wrapper instance, and only the canonical path should live in
     `manager.modules` — otherwise activate_adapter would call `reset_lora`
     on the alias and clobber weights set under the canonical name.
+
+    The alias attribute name can differ from the canonical one: NemotronH's
+    latent MoE holds `fc1_latent_proj` on the block and
+    `routed_input_transform` inside its runner, which does not match the
+    target filter. The rewire therefore has to run before that filter, or
+    the forward path through the alias silently bypasses LoRA
+    (vllm-project/vllm#70628).
     """
     from vllm.model_executor.layers.linear import ReplicatedLinear
 
-    # Holds the SAME gate instance under another path. This mirrors how
-    # MoERunner.runner.gate references the block's gate in qwen3_moe.
+    # Holds the SAME gate instance under another path, mirroring how
+    # MoERunner references the block's gate in qwen3_moe (same name) and the
+    # latent projection in NemotronH (different name).
     class _Runner(nn.Module):
         def __init__(self, g):
             super().__init__()
-            self.gate = g  # alias path: "moe.runner.gate"
+            setattr(self, alias_name, g)
 
     class AliasContainer(nn.Module):
         def __init__(self, gate: nn.Module):
@@ -322,69 +341,7 @@ def test_dedup_shared_module_across_paths(
     model = dummy_model
     model.add_module("moe", AliasContainer(gate))
 
-    assert model.moe.gate is model.moe.runner.gate
-
-    manager = LoRAModelManager(
-        model,
-        1,
-        1,
-        1,
-        LoRAConfig(
-            max_lora_rank=8, max_cpu_loras=8, max_loras=8, lora_dtype=DEFAULT_DTYPE
-        ),
-        torch.device(DEVICES[0]),
-        default_vllm_config,
-    )
-
-    canonical = manager.model.get_submodule("moe.gate")
-    alias = manager.model.get_submodule("moe.runner.gate")
-
-    # Same wrapper instance on both paths so forward through either side
-    # sees the LoRA-augmented module.
-    assert isinstance(canonical, ReplicatedLinearWithLoRA)
-    assert alias is canonical
-
-    # Only the canonical path is tracked as a LoRA target. Tracking the
-    # alias would cause activate_adapter to reset_lora on it after the
-    # canonical entry already populated the weights.
-    assert "moe.gate" in manager.modules
-    assert "moe.runner.gate" not in manager.modules
-
-
-def test_dedup_shared_module_with_divergent_alias_name(
-    default_vllm_config, dist_init, dummy_model, monkeypatch
-):
-    """The alias attribute name generally differs from the adapter-visible
-    name. NemotronH latent MoE holds the projection on the block as
-    `fc1_latent_proj` while its MoE runner references the SAME module as
-    `routed_input_transform`. When target_modules names the canonical
-    attribute, the alias suffix does not match the target filter, so the
-    dedup/rewire step must run BEFORE that filter — otherwise the runner
-    keeps calling the original unwrapped module and the latent-projection
-    LoRA is silently never applied (vllm-project/vllm#70628).
-    """
-    from vllm.model_executor.layers.linear import ReplicatedLinear
-
-    # Mirrors NemotronHMoE: block exposes `fc1_latent_proj`; the inner MoE
-    # runner references the same module as `routed_input_transform`.
-    class _Runner(nn.Module):
-        def __init__(self, proj):
-            super().__init__()
-            # alias path: "moe.experts.routed_input_transform"
-            self.routed_input_transform = proj
-
-    class _LatentMoE(nn.Module):
-        def __init__(self, proj: nn.Module):
-            super().__init__()
-            self.fc1_latent_proj = proj  # canonical: "moe.fc1_latent_proj"
-            self.experts = _Runner(proj)
-
-    monkeypatch.setattr("vllm.lora.model_manager.MoERunner", _Runner)
-    proj = ReplicatedLinear(10, 4, bias=False)
-    model = dummy_model
-    model.add_module("moe", _LatentMoE(proj))
-
-    assert model.moe.fc1_latent_proj is model.moe.experts.routed_input_transform
+    assert model.moe.gate is getattr(model.moe.runner, alias_name)
 
     manager = LoRAModelManager(
         model,
@@ -396,23 +353,25 @@ def test_dedup_shared_module_with_divergent_alias_name(
             max_cpu_loras=8,
             max_loras=8,
             lora_dtype=DEFAULT_DTYPE,
-            target_modules=["fc1_latent_proj"],
+            target_modules=target_modules,
         ),
         torch.device(DEVICES[0]),
         default_vllm_config,
     )
 
-    canonical = manager.model.get_submodule("moe.fc1_latent_proj")
-    alias = manager.model.get_submodule("moe.experts.routed_input_transform")
+    canonical = manager.model.get_submodule("moe.gate")
+    alias = getattr(manager.model.get_submodule("moe.runner"), alias_name)
 
-    # The runner alias must be rewired to the same wrapper; otherwise the
-    # forward through `routed_input_transform` bypasses LoRA entirely.
+    # Same wrapper instance on both paths so forward through either side
+    # sees the LoRA-augmented module.
     assert isinstance(canonical, ReplicatedLinearWithLoRA)
     assert alias is canonical
 
-    # Only the canonical path is tracked as a LoRA target.
-    assert "moe.fc1_latent_proj" in manager.modules
-    assert "moe.experts.routed_input_transform" not in manager.modules
+    # Only the canonical path is tracked as a LoRA target. Tracking the
+    # alias would cause activate_adapter to reset_lora on it after the
+    # canonical entry already populated the weights.
+    assert "moe.gate" in manager.modules
+    assert f"moe.runner.{alias_name}" not in manager.modules
 
 
 def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):
