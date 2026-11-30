@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass
+from functools import wraps
 
 import pytest
 import torch
@@ -102,6 +103,7 @@ def test_dspark_correctness_and_acceptance_rate(
     if legacy_sampler:
         original_sampler = dspark_speculator.gumbel_sample
 
+        @wraps(original_sampler)
         def sample_without_mapping(logits: torch.Tensor, *args, **kwargs):
             assert "vocab_mapping" not in kwargs
             sampled_widths.add(logits.shape[-1])

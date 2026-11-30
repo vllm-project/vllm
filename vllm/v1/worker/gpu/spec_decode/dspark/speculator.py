@@ -27,6 +27,7 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 (the same owners as verification), see `_sample_sequential_sharded`.
 """
 
+import inspect
 from typing import Any
 
 import torch
@@ -38,7 +39,6 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
-from vllm.utils.func_utils import supports_kw
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
@@ -164,13 +164,14 @@ class DSparkSpeculator(DFlashSpeculator):
                 raise ValueError(
                     "DSpark draft vocabulary must map to unique target ids"
                 )
-            # Replaced samplers must explicitly accept the mapped-cache contract.
+            # Inspect the replacement itself, not a signature exposed by wraps().
             try:
-                mapped_sampling = supports_kw(
-                    gumbel_sample,
-                    "vocab_mapping",
-                    requires_kw_only=True,
-                    allow_var_kwargs=False,
+                mapping_param = inspect.signature(
+                    gumbel_sample, follow_wrapped=False
+                ).parameters.get("vocab_mapping")
+                mapped_sampling = (
+                    mapping_param is not None
+                    and mapping_param.kind == inspect.Parameter.KEYWORD_ONLY
                 )
             except (TypeError, ValueError):
                 mapped_sampling = False
