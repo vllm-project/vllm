@@ -36,8 +36,8 @@ FABRIC memory only succeeds within its NVLink domain. Stream memory ops cannot
 write another node's memory, so there a flag is written to local staging and
 peer-copied, after the data on the same stream.
 
-`CopyEngineBroadcast` carries the last stage's per-step broadcast to the other
-stages the same way (CUDA only).
+A transport on CUDA copy engines also carries the last stage's broadcasts to
+the other stages (`CopyEngineBroadcast`).
 """
 
 import contextlib
@@ -410,6 +410,7 @@ class CopyEngineTransport(PPTransport):
         vllm_config: "VllmConfig",
         pp_group: "GroupCoordinator",
         persistent: dict[str, torch.Tensor] | None,
+        broadcast_specs: dict[str, dict[str, BroadcastSpec]] | None = None,
     ) -> None:
         """Collective over the PP, TP and PCP groups. Raises `CopyEngineUnavailable`
         on every rank alike, with nothing left allocated, if copy engines are
@@ -466,6 +467,13 @@ class CopyEngineTransport(PPTransport):
             return prev_ptr, send_ptr, copier
 
         prev_ptr, send_ptr, self.copier = setup.step(connect)[rank]
+        # TODO: broadcasts on SDMA engines; until then ROCm keeps them on NCCL.
+        self.broadcasts: dict[str, PPBroadcast] = {}
+        if engines is _CudaCopyEngines:
+            self.broadcasts = {
+                name: CopyEngineBroadcast(setup, specs)
+                for name, specs in (broadcast_specs or {}).items()
+            }
 
         # Local staging for the empty flag written to another node.
         self.stage_empty = None if setup.one_node else ptr + 16
@@ -561,18 +569,9 @@ class CopyEngineBroadcast(PPBroadcast):
     step N. Unlike a pending NCCL receive, the wait holds no SM meanwhile.
     """
 
-    def __init__(
-        self, pp_group: "GroupCoordinator", specs: dict[str, BroadcastSpec]
-    ) -> None:
-        """Collective over the PP, TP and PCP groups. Raises `CopyEngineUnavailable`
-        on every rank alike, with nothing left allocated, if copy engines are
-        not usable on some rank."""
-        # The same on every rank, so this raises before any collective.
-        if not current_platform.is_cuda():
-            raise CopyEngineUnavailable("the PP broadcast on copy engines needs CUDA")
-
-        setup = _ChainSetup(pp_group)
-        rank, last = pp_group.rank_in_group, pp_group.world_size - 1
+    def __init__(self, setup: _ChainSetup, specs: dict[str, BroadcastSpec]) -> None:
+        """Part of a `CopyEngineTransport`'s collective setup."""
+        rank, last = setup.pp_group.rank_in_group, setup.pp_group.world_size - 1
         self.is_last_rank = rank == last
         self.layout = _layout(
             {k: torch.empty(n, dtype=d, device="meta") for k, (d, n) in specs.items()}

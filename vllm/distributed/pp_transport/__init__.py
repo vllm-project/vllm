@@ -45,7 +45,11 @@ def check_intermediate_tensors(
 
 
 class PPTransport(ABC):
-    """One rank's side of its PP stage boundaries."""
+    """One rank's side of its PP stage boundaries, and of the last stage's
+    broadcasts to the other stages, by name, that it carries (others go over
+    NCCL)."""
+
+    broadcasts: dict[str, "PPBroadcast"]
 
     @abstractmethod
     def send(self, tensors: dict, pp_group: "GroupCoordinator") -> None:
@@ -103,7 +107,9 @@ class NcclBroadcast(PPBroadcast):
 
 
 def create_pp_transport(
-    vllm_config: "VllmConfig", persistent: "IntermediateTensors | None"
+    vllm_config: "VllmConfig",
+    persistent: "IntermediateTensors | None",
+    broadcast_specs: dict[str, dict[str, BroadcastSpec]] | None = None,
 ) -> PPTransport | None:
     """Collective over the PP group. Returns None (send over NCCL) without PP,
     under "auto" on ROCm, or under "auto" when copy engines are not usable on
@@ -113,6 +119,8 @@ def create_pp_transport(
         vllm_config: The engine config.
         persistent: The model runner's persistent intermediate tensors (non-first
             ranks), which received tensors are copied into.
+        broadcast_specs: The last stage's broadcasts, by name, for the transport
+            to carry along with the intermediate tensors.
 
     """
     from vllm.distributed.parallel_state import get_pp_group
@@ -137,12 +145,18 @@ def create_pp_transport(
 
     try:
         transport = CopyEngineTransport(
-            vllm_config, pp_group, None if persistent is None else persistent.tensors
+            vllm_config,
+            pp_group,
+            None if persistent is None else persistent.tensors,
+            broadcast_specs or {},
         )
     except CopyEngineUnavailable as e:
         if mode == "copy_engine":
             raise
         logger.info_once("PP transport: NCCL (%s)", e)
         return None
-    logger.info_once("PP transport: copy engines")
+    logger.info_once(
+        "PP transport: copy engines (broadcasts: %s)",
+        ", ".join(transport.broadcasts) or "none",
+    )
     return transport

@@ -11,13 +11,10 @@ import torch
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadcast
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
-
-logger = init_logger(__name__)
 
 PP_POSITIONS_KEY = "pp_positions"
 
@@ -63,9 +60,10 @@ class PPHandler:
     default stream isn't gated by the matching peer call. Step T's recv is
     consumed at step T+pp_size via `get_prev_sampled_outputs`.
 
-    The broadcast uses a dedicated NCCL communicator (sibling of the PP
-    `device_group`), so it does not serialize on the wire with the inter-stage
-    hidden-state p2p ops, or copy engines (`use_copy_engines`).
+    The broadcasts (`broadcast_specs`) use the PP transport when it carries
+    them, and otherwise a dedicated NCCL communicator (sibling of the PP
+    `device_group`), so they do not serialize on the wire with the
+    inter-stage hidden-state p2p ops.
     """
 
     def __init__(
@@ -97,20 +95,21 @@ class PPHandler:
         self.req_idx_gen_np = np.zeros(max_num_reqs, dtype=np.int32)
 
         n = max_num_reqs
-        self.sampled_specs: dict[str, BroadcastSpec] = {
-            "sampled": (torch.int64, n * self.max_sample_len),
-            "counts": (torch.int32, 2 * n),
+        self.broadcast_specs: dict[str, dict[str, BroadcastSpec]] = {
+            "sampled": {
+                "tokens": (torch.int64, n * self.max_sample_len),
+                "counts": (torch.int32, 2 * n),
+            }
         }
-        self.draft_specs: dict[str, BroadcastSpec] = {
-            "drafts": (torch.int64, n * num_speculative_steps)
-        }
+        if num_speculative_steps > 0:
+            self.broadcast_specs["drafts"] = {
+                "drafts": (torch.int64, n * num_speculative_steps)
+            }
         group = get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
-        self.sampled_broadcast: PPBroadcast = NcclBroadcast(
-            group, self.last_rank, self.sampled_specs, device
-        )
-        self.draft_broadcast: PPBroadcast = NcclBroadcast(
-            group, self.last_rank, self.draft_specs, device
-        )
+        self.broadcasts: dict[str, PPBroadcast] = {
+            name: NcclBroadcast(group, self.last_rank, specs, device)
+            for name, specs in self.broadcast_specs.items()
+        }
         # Whether sampled tokens were broadcast this step.
         self.sampled_tokens_broadcast = False
         # Aux hidden states taken by earlier stages, and by this non-last stage.
@@ -120,26 +119,6 @@ class PPHandler:
         # Whether positions depend on encoder outputs, which only the first
         # stage has, so later stages use the first stage's positions.
         self.relay_positions = False
-
-    def use_copy_engines(self) -> None:
-        """Broadcast on copy engines, as the copy-engine PP transport does. An
-        NCCL receive queued at step T would hold an SM on every non-last rank
-        until the last rank samples step T, slowing kernels sized to fill every
-        SM. Collective over the PP, TP and PCP groups."""
-        from vllm.distributed.pp_transport.copy_engine import (
-            CopyEngineBroadcast,
-            CopyEngineUnavailable,
-        )
-
-        pp_group = get_pp_group()
-        try:
-            self.sampled_broadcast = CopyEngineBroadcast(pp_group, self.sampled_specs)
-            if self.num_speculative_steps > 0:
-                self.draft_broadcast = CopyEngineBroadcast(pp_group, self.draft_specs)
-        except CopyEngineUnavailable as e:
-            logger.info_once("PP sampled-token broadcast: NCCL (%s)", e)
-            return
-        logger.info_once("PP sampled-token broadcast: copy engines")
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -286,7 +265,7 @@ class PPHandler:
         if self.sampled_tokens_broadcast:
             with torch.cuda.stream(self.broadcast_stream):
                 self.broadcast_stream.wait_stream(self.main_stream)
-                self.draft_broadcast.send({"drafts": draft_tokens})
+                self.broadcasts["drafts"].send({"drafts": draft_tokens})
                 draft_tokens.record_stream(self.broadcast_stream)
 
     def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
@@ -306,16 +285,16 @@ class PPHandler:
         num_reqs = input_batch.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
-            received = self.sampled_broadcast.recv(
+            received = self.broadcasts["sampled"].recv(
                 {
-                    "sampled": (num_reqs, self._sample_len(input_batch)),
+                    "tokens": (num_reqs, self._sample_len(input_batch)),
                     "counts": (2, num_reqs),
                 }
             )
-            sampled_tokens, combined = received["sampled"], received["counts"]
+            sampled_tokens, combined = received["tokens"], received["counts"]
             draft_tokens = None
             if recv_drafts:
-                draft_tokens = self.draft_broadcast.recv(
+                draft_tokens = self.broadcasts["drafts"].recv(
                     {"drafts": (num_reqs, self.num_speculative_steps)}
                 )["drafts"]
             event = self.broadcast_stream.record_event()
@@ -363,8 +342,8 @@ class PPHandler:
             # receive() allocates the same width on the other ranks.
             assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
             combined = torch.stack((num_sampled, num_rejected), dim=0)
-            self.sampled_broadcast.send(
-                {"sampled": sampled_token_ids, "counts": combined}
+            self.broadcasts["sampled"].send(
+                {"tokens": sampled_token_ids, "counts": combined}
             )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)
