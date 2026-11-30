@@ -220,6 +220,7 @@ def server(request, tmp_path_factory):
         "8192",
         "--chat-template",
         str(template),
+        "--trust-request-mm-kwargs",
         *ROCM_EXTRA_ARGS,
     ]
     if content_format is not None:
