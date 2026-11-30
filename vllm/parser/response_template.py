@@ -709,6 +709,12 @@ class ResponseTemplateParser(Parser):
             )
         return request
 
+    @property
+    def separates_reasoning(self) -> bool:
+        # Like `_new_stream`: without a reasoning parser, the template's
+        # thinking field stays in the content.
+        return self._reasoning_parser is not None
+
     def is_reasoning_end(self, input_ids: list[int]) -> bool:
         return (
             self._reasoning_parser is None
