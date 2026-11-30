@@ -15,10 +15,12 @@
  */
 
 #include <cmath>
+#include <cstdint>
 #include <cuda_runtime.h>
 #include <type_traits>
 
 #include "torch_utils.h"
+#include <torch/csrc/stable/macros.h>
 
 #include "async_util.cuh"
 #include "core/cuda_compat.h"
@@ -611,13 +613,14 @@ void launchWithPDL(KernelFn kernel, dim3 gridDim, dim3 blockDim,
   attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
   config.numAttrs = 1;
   config.attrs = attrs;
-  cudaLaunchKernelEx(&config, kernel, args...);
+  STD_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, args...));
 #else
   // ROCm: standard kernel launch syntax (no PDL/stream serialization).
   (void)enable_pdl;
   // clang-format off
   kernel<<<gridDim, blockDim, smem_bytes, stream>>>(args...);
   // clang-format on
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 #endif
 }
 }  // namespace
@@ -704,7 +707,8 @@ void launchFusedQKNormRopeNTokenHeads(
     size_t const rotary_bytes =
         static_cast<size_t>(rotary_dim) *
         (std::is_same_v<scalar_t_cache, float> ? sizeof(float) : 2u);
-    if (rotary_bytes % 16 != 0) {
+    if (rotary_bytes % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(cos_sin_cache) % 16 != 0) {
       launchFusedQKNormRope<scalar_t_in, scalar_t_cache>(
           qkv, num_tokens, num_heads_q, num_heads_k, num_heads_v, head_dim,
           rotary_dim, eps, q_weight, k_weight, cos_sin_cache, interleave,
@@ -841,6 +845,17 @@ void fused_qk_norm_rope(
   STD_TORCH_CHECK(
       qkv.size(1) == total_heads * head_dim,
       "QKV tensor size must match total number of heads and head dimension");
+
+  if (num_tokens == 0) {
+    return;
+  }
+
+  STD_TORCH_CHECK(head_dim == 64 || head_dim == 128 || head_dim == 256,
+                  "Unsupported head dimension for fusedQKNormRope: ", head_dim);
+  size_t const qkv_align_bytes = static_cast<size_t>(head_dim / 32) * 2u;
+  STD_TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(qkv.data_ptr()) % qkv_align_bytes == 0,
+      "QKV data pointer must be ", qkv_align_bytes, "-byte aligned");
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       qkv.get_device_index());
