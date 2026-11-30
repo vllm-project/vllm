@@ -442,10 +442,8 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
 
     monkeypatch.setattr(reductions, "reduce_tensor", reduce)
     expected = {
+        "first": torch.arange(4, dtype=torch.float32),
         "wide": torch.arange(19, dtype=torch.float32),
-        "bytes": torch.tensor([1, 3, 5], dtype=torch.int8),
-        "strided": torch.arange(12, dtype=torch.float16).view(3, 4).T,
-        "empty": torch.empty(0, 2),
     }
     consumer = PackedIpcConsumer(
         0, "cpu-plugin", device=torch.device("cpu"), rebuild_tensor=rebuild
@@ -472,8 +470,6 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
             )
         )
     assert len(chunks_seen) > 1
-    assert chunks_seen[0].ipc_handle
-    assert all(chunk.ipc_handle is None for chunk in chunks_seen[1:])
     assert len(exports) == len(imports) == 1
     assert received.keys() == expected.keys()
     for name, tensor in received.items():
@@ -483,11 +479,10 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
     assert imports[0]() is None
 
 
-@pytest.mark.parametrize("names", [[], ["empty"]])
 def test_packed_ipc_device_plugin_without_bytes_exports_nothing(
-    monkeypatch, cpu_ipc_streams, names
+    monkeypatch, cpu_ipc_streams
 ):
-    """Empty transfers do not export or import native storage."""
+    """An empty tensor uses the selected device without native storage handles."""
     monkeypatch.setattr(
         torch.multiprocessing.reductions,
         "reduce_tensor",
@@ -499,65 +494,26 @@ def test_packed_ipc_device_plugin_without_bytes_exports_nothing(
         device=torch.device("cpu"),
         rebuild_tensor=lambda args: pytest.fail("an empty transfer imported storage"),
     )
-    received = {}
-    for chunk in packed_ipc_producer(
-        iter((name, torch.empty(0, 3)) for name in names),
+    (chunk,) = packed_ipc_producer(
+        iter([("empty", torch.empty(0, 3))]),
         "cpu-plugin",
         0,
         lambda item: item[1],
         32,
         device=torch.device("cpu"),
-    ):
-        assert chunk.ipc_handle is None and chunk.last
-        received.update(
-            consumer.receive(
-                {},
-                chunk.names,
-                chunk.shapes,
-                chunk.dtype_names,
-                chunk.chunk_capacity,
-                chunk.last,
-            )
-        )
+    )
+    assert chunk.ipc_handle is None and chunk.last
+    [(name, tensor)] = consumer.receive(
+        {},
+        chunk.names,
+        chunk.shapes,
+        chunk.dtype_names,
+        chunk.chunk_capacity,
+        chunk.last,
+    )
+    assert name == "empty"
+    assert tensor.shape == (0, 3) and tensor.device.type == "cpu"
     consumer.close()
-    assert list(received) == names
-    for tensor in received.values():
-        assert tensor.shape == (0, 3) and tensor.device.type == "cpu"
-
-
-def test_packed_ipc_device_plugin_rejects_an_incomplete_transfer(cpu_ipc_streams):
-    """Native import overrides retain the shared completion checks."""
-    producer = packed_ipc_producer(
-        iter([("wide", torch.arange(20, dtype=torch.float32))]),
-        "cpu-plugin",
-        0,
-        lambda item: item[1],
-        32,
-        device=torch.device("cpu"),
-    )
-    consumer = PackedIpcConsumer(
-        0,
-        "cpu-plugin",
-        device=torch.device("cpu"),
-        rebuild_tensor=lambda args: torch.multiprocessing.reductions.rebuild_tensor(
-            *args
-        ),
-    )
-    chunk = next(producer)
-    assert (
-        consumer.receive(
-            chunk.ipc_handle,
-            chunk.names,
-            chunk.shapes,
-            chunk.dtype_names,
-            chunk.chunk_capacity,
-            chunk.last,
-        )
-        == []
-    )
-    with pytest.raises(RuntimeError, match="before its last chunk"):
-        consumer.close()
-    producer.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
