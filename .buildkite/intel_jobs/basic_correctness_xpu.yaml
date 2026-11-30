@@ -6,6 +6,7 @@ steps:
   key: basic-correctness
   device: intel_gpu
   timeout_in_minutes: 136
+  parallelism: 4
   optional: true
   working_dir: "."
   no_plugin: true
