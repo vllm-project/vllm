@@ -3157,7 +3157,7 @@ class rocm_aiter_ops:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run GDN prefill through AITER's VK path with the FlyDSL kernels.
 
-        ``o``, when given, must be a contiguous tensor shaped like ``v``; the
+        `o`, when given, must be a contiguous tensor shaped like `v`; the
         kernel writes the output into it instead of allocating one.
 
         Every argument AITER takes is named here rather than forwarded as

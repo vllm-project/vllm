@@ -7,7 +7,7 @@ projected inputs. Convolution state is exact; recurrent math uses the existing
 chunk-versus-update tolerances.
 Each prefill backend consumes its own prefill-only chunk metadata, and the
 Triton/FLA and AITER FlyDSL backends also write the prefill output straight
-into ``core_attn_out``, so the split path checks that the prefill slice starts
+into `core_attn_out`, so the split path checks that the prefill slice starts
 after the peeled decodes.
 """
 
