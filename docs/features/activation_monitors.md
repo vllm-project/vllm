@@ -102,19 +102,6 @@ A Hugging Face `revision` is resolved to a commit at startup, and the
 manifest and weights are both downloaded from that commit. Startup fails if the
 revision cannot be resolved, for example offline with nothing cached.
 
-## Rust frontend
-
-The Rust frontend returns the same fields as the Python frontend:
-`return_activation_scores` on completion and chat requests, `activation_scores`
-on each choice (trimmed at stop strings and streamed with the tokens in each
-chunk), and `activation_score_outputs` on the base model in `GET /v1/models`.
-When reasoning is hidden, the response carries no scores, as in Python.
-
-It rejects `return_activation_scores` when the server has no activation
-monitor, for prompt-only completions, and on the token-in/token-out generate
-API and the Responses API. The Rust frontend has no Anthropic Messages or
-Cohere Chat routes.
-
 ## Limitations
 
 Startup fails for:
