@@ -32,6 +32,7 @@ repos:
   - id: markdownlint-cli2
     language_version: 24.22.1 # Node 26 (current lts) needs libatomic, which the CI runners lack
     args: [--config, tools/pre_commit/.markdownlint.yaml, --fix]
+    exclude: '(^|/)CLAUDE\.md$'  # one-line `@AGENTS.md` import stubs
 - repo: https://github.com/rhysd/actionlint
   rev: 914e7df21a07ef503a81201c76d2b11c789d3fca  # frozen: v1.7.12
   hooks:
