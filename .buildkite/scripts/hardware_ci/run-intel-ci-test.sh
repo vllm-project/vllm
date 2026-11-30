@@ -89,6 +89,7 @@ case "${test_suite}" in
     pytest -v -s quantization/test_auto_round.py
     pytest -v -s \
       quantization/test_online.py \
+      quantization/test_online_numerics.py \
       --deselect=tests/quantization/test_online.py::test_online_quantization_loads_real_weights \
       --deselect="tests/quantization/test_online.py::test_online_quantization[False-requantization_mxfp8_ptcp_fp8]"
     ;;

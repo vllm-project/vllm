@@ -122,7 +122,6 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     cutlass_fp4_supported,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    get_fp8_min_max,
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
@@ -140,17 +139,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
+from vllm.utils.deep_gemm import per_block_cast_to_fp8
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
-
-if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx950
-else:
-
-    def on_gfx950() -> bool:
-        return False
-
 
 # The parametrized cases restore their emulated groups without initializing
 # torch.distributed. Run the expensive global cleanup once at module exit.
@@ -335,8 +327,8 @@ def test_online_linear_requantization_numerics(
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda_alike(),
-    reason="Requires CUDA or ROCm.",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm, or XPU.",
 )
 @pytest.mark.parametrize("source", tuple(MOE_SOURCE_QUANT_METHODS))
 @pytest.mark.parametrize("target", tuple(MOE_ONLINE_QUANT_METHODS))
@@ -374,6 +366,11 @@ def test_online_moe_requantization_numerics(
     """
     poison_padding = case == "nan-padding"
     check_padding = case.startswith("padding-")
+    use_cpu = current_platform.is_xpu()
+    if use_cpu and (
+        not check_padding or (source, target) != ("fp8/tensor", "fp8_per_tensor")
+    ):
+        pytest.skip("XPU runs only the CPU FP8 requantization padding cases.")
     if check_padding and source == "bf16":
         pytest.skip("Requantization padding needs a serialized checkpoint source.")
     if poison_padding and (
@@ -388,21 +385,12 @@ def test_online_moe_requantization_numerics(
         pytest.skip("Per-token NVFP4 MoE requires Blackwell and FlashInfer TRTLLM.")
 
     moe_backends: tuple[MoEBackend, ...] = ("auto",)
-    if target == "mxfp4":
-        if poison_padding:
-            moe_backends = (
-                ("emulation", "aiter") if current_platform.is_rocm() else ("emulation",)
-            )
-        elif (
-            case == "packing"
-            and current_platform.is_rocm()
-            and (
-                on_gfx950()
-                or (parallelism == "tp1" and source in ("bf16", "fp8/block"))
-            )
-        ):
-            # The unsharded packing tests can use AITER on ROCm without a GEMM.
-            moe_backends = ("aiter",)
+    if target == "mxfp4" and (case == "packing" or poison_padding):
+        if current_platform.is_rocm():
+            # Weight preparation exercises both layouts without launching a GEMM.
+            moe_backends = ("emulation", "aiter")
+        elif poison_padding:
+            moe_backends = ("emulation",)
 
     expert_parallel = parallelism == "ep2"
     tp_size = 1 if expert_parallel else int(parallelism.removeprefix("tp"))
@@ -416,6 +404,7 @@ def test_online_moe_requantization_numerics(
                 world_size,
                 expert_parallel=expert_parallel,
                 moe_backend=moe_backend,
+                device="cpu" if use_cpu else None,
             ),
             ExitStack() as cleanup,
         ):
@@ -573,7 +562,7 @@ def dynamo_reset(reset_dynamo_caches: Callable[[], None]) -> Iterator[None]:
         # Cover the different rank shapes, dtypes, and strides without falling
         # back to eager when their combined specializations exceed the default.
         with torch._dynamo.config.patch(
-            recompile_limit=32, fail_on_recompile_limit_hit=True
+            recompile_limit=128, fail_on_recompile_limit_hit=True
         ):
             yield
     finally:
@@ -627,9 +616,12 @@ def _emulate_rank(
     world_size: int,
     expert_parallel: bool = False,
     moe_backend: MoEBackend = "auto",
+    device: str | None = None,
 ) -> Iterator[None]:
-    """Expose one logical rank on device 0 without real process groups."""
-    torch.accelerator.set_device_index(0)
+    """Expose one logical rank without real process groups."""
+    if device is None:
+        torch.accelerator.set_device_index(0)
+        device = f"{current_platform.device_type}:0"
     config = VllmConfig(
         model_config=model_config,
         kernel_config=KernelConfig(moe_backend=moe_backend),
@@ -641,7 +633,7 @@ def _emulate_rank(
         pytest.MonkeyPatch.context() as patch,
         set_current_vllm_config(config),
         set_default_torch_dtype(torch.bfloat16),
-        torch.device(current_platform.device_type, 0),
+        torch.device(device),
     ):
         patch.setattr(parallel_state, "_TP", _EmulatedRankGroup(rank, world_size))
         # MoE weight MAX uses the EP communicator, even under TP.
@@ -681,14 +673,7 @@ def _offline_quantize(
     if target == "mxfp4":
         return mxfp4_quantize(weight)
     if target == "fp8_per_block":
-        output_size, input_size = weight.shape
-        tiles = weight.reshape(output_size // 128, 128, input_size // 128, 128)
-        fp8_dtype = current_platform.fp8_dtype()
-        scale = tiles.float().abs().amax((1, 3), keepdim=True).clamp_min(1e-4)
-        _, fp8_max = get_fp8_min_max()
-        scale = scale / fp8_max
-        quantized = (tiles * scale.reciprocal()).to(fp8_dtype)
-        return quantized.reshape(output_size, input_size), scale[:, 0, :, 0]
+        return per_block_cast_to_fp8(weight, [128, 128], use_ue8m0=False)
     # In contrast to the online path, the dynamic quantizer sees all TP shards.
     per_channel = target == "fp8_per_channel"
     if weight.ndim == 2:
@@ -992,7 +977,7 @@ def _pack_moe_reference(weight: torch.Tensor, target: str) -> _ReferencePack:
         packed_weights = (weight / scales).round().clamp(-127, 127).to(torch.int8)
     elif target in ("fp8_per_block", "mxfp8"):
         quantized = (
-            _offline_quantize(expert_weight.float(), target)
+            _offline_quantize(expert_weight, target)
             if target == "fp8_per_block"
             else mxfp8_e4m3_quantize(expert_weight, is_sf_swizzled_layout=False)
             for expert_weight in weight
