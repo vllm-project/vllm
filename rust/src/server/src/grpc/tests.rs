@@ -4366,15 +4366,21 @@ fn derender_body(extra: serde_json::Value) -> Vec<u8> {
 }
 
 async fn derender_start_request(body: Vec<u8>) -> pb::DerenderStreamRequest {
+    derender_start_request_with(&render_service(), body).await
+}
+
+/// The `start` of `body`, with the prompt that `service` renders for it.
+async fn derender_start_request_with(
+    service: &RenderServiceImpl<RenderState>,
+    body: Vec<u8>,
+) -> pb::DerenderStreamRequest {
     let request = pb::RenderRequest {
         api: pb::Api::Chat as i32,
         body,
         ..Default::default()
     };
-    let prompt_token_ids = render_raw(&render_service(), request.clone())
-        .await
-        .expect("render")
-        .prompt_token_ids;
+    let prompt_token_ids =
+        render_raw(service, request.clone()).await.expect("render").prompt_token_ids;
     pb::DerenderStreamRequest {
         request: Some(pb::derender_stream_request::Request::Start(Box::new(
             pb::DerenderStart {
@@ -4468,23 +4474,58 @@ async fn derender_stream_responses_with_request_id(
     requests: Vec<pb::DerenderStreamRequest>,
     request_id: Option<&str>,
 ) -> Result<Vec<pb::DerenderStreamResponse>, tonic::Status> {
-    let (mut client, server) = render_grpc_client().await;
+    let (responses, end) = derender_session(render_service(), requests, request_id).await?;
+    end?;
+    Ok(responses)
+}
+
+/// The status of a DerenderStream that rejects `requests` at `start`, before
+/// the response headers.
+async fn derender_stream_rejection(requests: Vec<pb::DerenderStreamRequest>) -> tonic::Status {
+    match derender_session(render_service(), requests, None).await {
+        Err(status) => status,
+        Ok((responses, end)) => {
+            panic!("expected a rejection at start, got {responses:?} ending with {end:?}")
+        }
+    }
+}
+
+/// Send `requests` to `service`, close the request stream, and return the
+/// responses with the status that ended them. Fails with the status of a
+/// stream that ends before its response headers.
+async fn derender_session(
+    service: RenderServiceImpl<RenderState>,
+    requests: Vec<pb::DerenderStreamRequest>,
+    request_id: Option<&str>,
+) -> Result<(Vec<pb::DerenderStreamResponse>, Result<(), tonic::Status>), tonic::Status> {
+    let (mut client, server) = render_grpc_client_with(service).await;
     let mut request = tonic::Request::new(futures::stream::iter(requests));
     if let Some(request_id) = request_id {
         request
             .metadata_mut()
             .insert("x-request-id", request_id.parse().expect("metadata value"));
     }
-    let mut responses = client.derender_stream(request).await?.into_inner();
+    let call = client.derender_stream(request).await;
+    let mut responses = match call {
+        Ok(responses) => responses.into_inner(),
+        Err(status) => {
+            server.abort();
+            return Err(status);
+        }
+    };
     let mut collected = Vec::new();
-    while let Some(response) = tokio::time::timeout(Duration::from_secs(5), responses.message())
-        .await
-        .expect("timed out waiting for a DerenderStream response")?
-    {
-        collected.push(response);
-    }
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(5), responses.message())
+            .await
+            .expect("timed out waiting for a DerenderStream response")
+        {
+            Ok(Some(response)) => collected.push(response),
+            Ok(None) => break Ok(()),
+            Err(status) => break Err(status),
+        }
+    };
     server.abort();
-    Ok(collected)
+    Ok((collected, end))
 }
 
 /// A Render gRPC client connected to a server on a local port.
@@ -4492,11 +4533,21 @@ async fn render_grpc_client() -> (
     pb::render_client::RenderClient<Channel>,
     tokio::task::JoinHandle<()>,
 ) {
+    render_grpc_client_with(render_service()).await
+}
+
+/// A Render gRPC client connected to `service` on a local port.
+async fn render_grpc_client_with(
+    service: RenderServiceImpl<RenderState>,
+) -> (
+    pb::render_client::RenderClient<Channel>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind grpc listener");
     let addr = listener.local_addr().expect("local addr");
     let server = tokio::spawn(async move {
         TonicServer::builder()
-            .add_service(super::RenderGrpcService::new(render_service()))
+            .add_service(super::RenderGrpcService::new(service))
             .serve_with_incoming(MaybeTlsListener::plain(Listener::Tcp(listener)))
             .await
             .expect("grpc server");
@@ -4714,25 +4765,37 @@ async fn derender_stream_rejects_a_reported_stop_string_outside_the_request() {
 #[tokio::test]
 async fn derender_stream_rejects_protocol_violations() {
     let start = derender_start_request(derender_body(serde_json::json!({"stream": true}))).await;
-    let cases = [
+    let mut empty_prompt = start.clone();
+    let Some(pb::derender_stream_request::Request::Start(inner)) = &mut empty_prompt.request else {
+        unreachable!()
+    };
+    inner.prompt_token_ids.clear();
+    for (name, requests) in [
         ("output first", vec![derender_output_request("Hi", None)]),
         (
-            "second start",
+            "empty prompt",
             vec![
-                start.clone(),
-                derender_output_request("Hi", None),
-                start.clone(),
+                empty_prompt,
+                derender_output_request("Hi", Some(derender_eos())),
             ],
         ),
-    ];
-    for (name, requests) in cases {
-        let status = derender_stream_responses(requests).await.expect_err(name);
+    ] {
+        let status = derender_stream_rejection(requests).await;
         assert_eq!(
             status.code(),
             tonic::Code::InvalidArgument,
             "{name}: {status:?}"
         );
     }
+
+    let status = derender_stream_responses(vec![
+        start.clone(),
+        derender_output_request("Hi", None),
+        start,
+    ])
+    .await
+    .expect_err("second start");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
 }
 
 /// Bad worker output is not the client's fault, so a gateway must be able to
@@ -4742,6 +4805,11 @@ async fn derender_stream_rejects_bad_worker_output_as_internal() {
     let start = derender_start_request(derender_body(serde_json::json!({"stream": true}))).await;
     let mut second_sequence = derender_sequence_output("Hi", Some(derender_eos()));
     second_sequence.index = 1;
+    // A GenerateRequest without `response.output_token_ids` reports only the
+    // token count.
+    let mut without_token_ids = derender_sequence_output("Hi", Some(derender_eos()));
+    without_token_ids.num_tokens = without_token_ids.token_ids.len() as u32;
+    without_token_ids.token_ids.clear();
     let cases = [
         (
             "closed before finish",
@@ -4750,6 +4818,10 @@ async fn derender_stream_rejects_bad_worker_output_as_internal() {
         (
             "index out of range",
             vec![start.clone(), derender_output_frame(second_sequence)],
+        ),
+        (
+            "no token ids",
+            vec![start.clone(), derender_output_frame(without_token_ids)],
         ),
     ];
     for (name, requests) in cases {
@@ -4801,7 +4873,7 @@ async fn derender_stream_rejects_unsupported_requests() {
             body: derender_body(extra),
             ..Default::default()
         }));
-        let status = derender_stream_responses(vec![start]).await.expect_err(name);
+        let status = derender_stream_rejection(vec![start]).await;
         assert_eq!(status.code(), code, "{name}: {status:?}");
     }
 }
@@ -5007,6 +5079,193 @@ async fn derender_stream_hides_the_stop_token_the_worker_reports() {
         responses[0].finished[0].finish_info.as_ref().unwrap().stop_reason,
         Some(pb::finish_info::StopReason::StopTokenId(stop_token_id))
     );
+}
+
+/// Without logprobs the non-streaming body fails, so the stream must fail too
+/// rather than end with status OK and no logprobs.
+#[tokio::test]
+async fn derender_stream_rejects_missing_logprobs_when_streaming() {
+    let body = derender_body(serde_json::json!({"stream": true, "logprobs": true}));
+    let status = derender_stream_responses(vec![
+        derender_start_request(body).await,
+        derender_output_request("one", Some(derender_eos())),
+    ])
+    .await
+    .expect_err("no logprobs");
+
+    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+    assert!(status.message().contains("output_logprobs"), "{status:?}");
+}
+
+/// A client must not get a complete answer from a stream that then fails.
+#[tokio::test]
+async fn derender_stream_fails_before_the_terminal_chunk() {
+    let body = derender_body(serde_json::json!({"stream": true, "stop": ["END"]}));
+    let (responses, end) = derender_session(
+        render_service(),
+        vec![
+            derender_start_request(body).await,
+            derender_output_request("Hello", None),
+            derender_output_request(" there", Some(derender_stop_string("END"))),
+        ],
+        None,
+    )
+    .await
+    .expect("start accepted");
+
+    let status = end.expect_err("stop string not in the output");
+    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+    let (payloads, finished) = sse_payloads(&responses);
+    assert!(finished.is_empty());
+    for payload in &payloads {
+        let chunk: serde_json::Value = serde_json::from_str(payload).expect("chunk json");
+        assert!(chunk["choices"][0]["finish_reason"].is_null(), "{payload}");
+    }
+}
+
+#[tokio::test]
+async fn derender_stream_reports_a_length_finish() {
+    let length = pb::FinishInfo {
+        finish_reason: pb::finish_info::FinishReason::Length as i32,
+        ..Default::default()
+    };
+    let responses = derender_stream_responses(vec![
+        derender_start_request(derender_body(serde_json::json!({"stream": true}))).await,
+        derender_output_request("one", None),
+        derender_output_request(" two", Some(length)),
+    ])
+    .await
+    .expect("derender");
+
+    let (payloads, finished) = sse_payloads(&responses);
+    assert_eq!(streamed_content(&payloads), "one two");
+    let last: serde_json::Value = serde_json::from_str(&payloads[payloads.len() - 2]).unwrap();
+    assert_eq!(last["choices"][0]["finish_reason"], "length");
+    assert_eq!(
+        finished[0].finish_info.as_ref().unwrap().finish_reason,
+        pb::finish_info::FinishReason::Length as i32
+    );
+}
+
+/// A gateway forwards each delta to its client as the worker produces it, so
+/// the server must respond before the output finishes.
+#[tokio::test]
+async fn derender_stream_sends_a_delta_before_the_output_finishes() {
+    let (mut client, server) = render_grpc_client().await;
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    tx.unbounded_send(
+        derender_start_request(derender_body(serde_json::json!({"stream": true}))).await,
+    )
+    .unwrap();
+    tx.unbounded_send(derender_output_request("one", None)).unwrap();
+    let mut responses = client.derender_stream(rx).await.expect("start accepted").into_inner();
+
+    let mut payloads = Vec::new();
+    while streamed_content(&payloads).is_empty() {
+        let response = tokio::time::timeout(Duration::from_secs(5), responses.message())
+            .await
+            .expect("timed out waiting for the first delta")
+            .expect("response")
+            .expect("open stream");
+        payloads.extend(sse_payloads(&[response]).0);
+    }
+    assert_eq!(streamed_content(&payloads), "one");
+
+    tx.unbounded_send(derender_output_request(" two", Some(derender_eos())))
+        .unwrap();
+    drop(tx);
+    while let Some(response) = responses.message().await.expect("response") {
+        payloads.extend(sse_payloads(&[response]).0);
+    }
+    server.abort();
+    assert_eq!(streamed_content(&payloads), "one two");
+}
+
+/// Like `vllm serve`, report the adapter a body names as `model`, although the
+/// render server does not load it.
+#[tokio::test]
+async fn derender_stream_reports_the_lora_adapter_as_the_model() {
+    let service = || {
+        RenderServiceImpl::new(Arc::new(RenderState {
+            lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
+            ..render_state()
+        }))
+    };
+    let body = derender_body(serde_json::json!({"model": "adapter-a", "stream": true}));
+    let (responses, end) = derender_session(
+        service(),
+        vec![
+            derender_start_request_with(&service(), body).await,
+            derender_output_request("one", Some(derender_eos())),
+        ],
+        None,
+    )
+    .await
+    .expect("start accepted");
+
+    end.expect("derender");
+    let (payloads, _) = sse_payloads(&responses);
+    let chunks: Vec<_> = payloads.iter().filter(|payload| *payload != "[DONE]").collect();
+    assert!(!chunks.is_empty());
+    for payload in chunks {
+        let chunk: serde_json::Value = serde_json::from_str(payload).expect("chunk json");
+        assert_eq!(chunk["model"], "adapter-a", "{payload}");
+    }
+}
+
+/// The reasoning parser starts from `start.prompt_token_ids`: when the prompt
+/// opens a reasoning block, the output is reasoning until `</think>`.
+#[tokio::test]
+async fn derender_stream_starts_the_reasoning_parser_from_the_prompt() {
+    let body = derender_body(serde_json::json!({
+        "stream": true,
+        "chat_template_kwargs": {"enable_thinking": true},
+    }));
+    let mut start = derender_start_request(body).await;
+    let Some(pb::derender_stream_request::Request::Start(inner)) = &mut start.request else {
+        unreachable!()
+    };
+    inner.prompt_token_ids.extend(render_token_ids("<think>"));
+    let responses = derender_stream_responses(vec![
+        start,
+        derender_output_request("plan", None),
+        derender_output_request("</think>Answer", Some(derender_eos())),
+    ])
+    .await
+    .expect("derender");
+
+    let (payloads, _) = sse_payloads(&responses);
+    let reasoning: String = payloads
+        .iter()
+        .filter(|payload| *payload != "[DONE]")
+        .filter_map(|payload| {
+            let chunk: serde_json::Value = serde_json::from_str(payload).expect("chunk json");
+            chunk["choices"][0]["delta"]["reasoning"].as_str().map(str::to_string)
+        })
+        .collect();
+    assert_eq!(reasoning, "plan");
+    assert_eq!(streamed_content(&payloads), "Answer");
+}
+
+/// A failure after events went out reaches the client as an in-band error
+/// event, as on the HTTP route, and the stream ends without `finished`.
+#[tokio::test]
+async fn derender_stream_ends_with_an_error_event_after_events_went_out() {
+    let mut undecodable = derender_sequence_output("", Some(derender_eos()));
+    undecodable.token_ids.insert(0, 0xFFFF0);
+    let responses = derender_stream_responses(vec![
+        derender_start_request(derender_body(serde_json::json!({"stream": true}))).await,
+        derender_output_request("one", None),
+        derender_output_frame(undecodable),
+    ])
+    .await
+    .expect("an in-band error ends the stream with status OK");
+
+    let (payloads, finished) = sse_payloads(&responses);
+    assert!(finished.is_empty());
+    assert_eq!(payloads.last().map(String::as_str), Some("[DONE]"));
+    let error: serde_json::Value = serde_json::from_str(&payloads[payloads.len() - 2]).unwrap();
+    assert!(error["error"]["message"].is_string(), "{error}");
 }
 
 fn derender_parity_outputs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReason>)> {
@@ -5238,8 +5497,9 @@ async fn derender_stream_body_matches_http_chat_completions() {
     );
 }
 
-/// The reasoning parser starts from `prompt_token_ids`, which only Derender
-/// gets from the caller.
+/// Reasoning in the output parses as on the HTTP route. See
+/// `derender_stream_starts_the_reasoning_parser_from_the_prompt` for a prompt
+/// that opens the reasoning block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn derender_stream_reasoning_matches_http_chat_completions() {
@@ -5274,4 +5534,59 @@ async fn derender_stream_reasoning_matches_http_chat_completions() {
     let http = zero_created(&http);
     assert!(http.contains("\"reasoning\":\"plan\""), "{http}");
     assert!(http.contains("\"content\":\"Answer\""), "{http}");
+}
+
+/// The tool-call parser turns a call in the output into `tool_calls`, as on
+/// the HTTP route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn derender_stream_tool_calls_match_http_chat_completions() {
+    let (http, responses) = chat_over_http_and_derender(
+        b"engine-derender-parity-tools",
+        serde_json::json!({
+            "model": "test-model",
+            "request_id": "derender-parity",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+            }],
+        }),
+        vec![
+            (
+                render_token_ids(
+                    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+                ),
+                None,
+            ),
+            (
+                vec![RENDER_EOS_TOKEN_ID],
+                Some(EngineCoreFinishReason::Stop),
+            ),
+        ],
+    )
+    .await;
+
+    assert_eq!(responses.len(), 1);
+    let Some(pb::derender_stream_response::Output::Body(body)) = &responses[0].output else {
+        panic!("expected a body, got {:?}", responses[0].output);
+    };
+    let mut body: serde_json::Value = serde_json::from_slice(body).expect("body json");
+    let mut http: serde_json::Value = serde_json::from_slice(&http).expect("http json");
+    // Tool-call IDs are random.
+    for response in [&mut body, &mut http] {
+        response["choices"][0]["message"]["tool_calls"][0]["id"] = "<id>".into();
+    }
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls", "{body}");
+    let call = &choice["message"]["tool_calls"][0]["function"];
+    assert_eq!(call["name"], "get_weather", "{body}");
+    assert_eq!(call["arguments"], "{\"city\": \"Paris\"}", "{body}");
+    assert_eq!(choice["message"], http["choices"][0]["message"]);
 }

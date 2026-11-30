@@ -120,7 +120,7 @@ message DerenderStart {
     // The request passed to Render. `mm_payload` is ignored.
     RenderRequest request = 1;
   }
-  // `RenderResponse.prompt_token_ids`.
+  // `RenderResponse.prompt_token_ids`. Must not be empty.
   repeated uint32 prompt_token_ids = 3;
 }
 
