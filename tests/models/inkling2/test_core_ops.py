@@ -293,7 +293,8 @@ def test_loop_blend_matches_per_stream_controllers(tokens):
 
 
 @pytest.mark.skipif(
-    not current_platform.is_device_capability(120), reason="SM120 prefill controller"
+    not current_platform.is_device_capability_family(120),
+    reason="SM12x prefill controller",
 )
 @pytest.mark.parametrize(
     "tokens,streams,broadcast", [(769, 1, False), (1025, 3, True), (2051, 3, False)]

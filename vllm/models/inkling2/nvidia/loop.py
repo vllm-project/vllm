@@ -134,7 +134,7 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
                 769 <= message.shape[1] <= 4096
                 and up.shape[1:] == (4608, 64)
                 and hidden.dtype == up.dtype == torch.bfloat16
-                and current_platform.is_device_capability(120)
+                and current_platform.is_device_capability_family(120)
             ):
                 return project_blend_rms_norm(
                     dest, message, hidden, up, norm_weight, norm_eps
