@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Alternatives to NCCL for sending a PP stage's intermediate tensors to the next
-stage, selected by `VLLM_PP_TRANSPORT`."""
+"""PP communication: a stage's intermediate tensors to the next stage (NCCL or
+an alternative selected by `VLLM_PP_TRANSPORT`), and the last stage's per-step
+broadcast to the earlier ones."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -54,6 +55,51 @@ class PPTransport(ABC):
     @abstractmethod
     def recv(self, pp_group: "GroupCoordinator") -> "IntermediateTensors":
         """Receive this step's inputs from the previous stage."""
+
+
+# A broadcast tensor's dtype and maximum number of elements.
+BroadcastSpec = tuple[torch.dtype, int]
+
+
+class PPBroadcast(ABC):
+    """The last PP rank's per-step broadcast to the other ranks of its PP chain.
+    All ranks call it on the same steps with the same keys, in the same order;
+    the work is queued on the current stream."""
+
+    @abstractmethod
+    def send(self, tensors: dict[str, torch.Tensor]) -> None:
+        """Last rank: broadcast this step's `tensors`."""
+
+    @abstractmethod
+    def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
+        """Other ranks: receive this step's tensors into new ones of `shapes`."""
+
+
+class NcclBroadcast(PPBroadcast):
+    """`PPBroadcast` over a device process group."""
+
+    def __init__(
+        self,
+        group: torch.distributed.ProcessGroup,
+        src: int,
+        specs: dict[str, BroadcastSpec],
+        device: torch.device,
+    ) -> None:
+        self.group, self.src, self.device = group, src, device
+        self.dtypes = {k: dtype for k, (dtype, _) in specs.items()}
+
+    def send(self, tensors: dict[str, torch.Tensor]) -> None:
+        for t in tensors.values():
+            torch.distributed.broadcast(t.contiguous(), src=self.src, group=self.group)
+
+    def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
+        out = {
+            k: torch.empty(shape, dtype=self.dtypes[k], device=self.device)
+            for k, shape in shapes.items()
+        }
+        for t in out.values():
+            torch.distributed.broadcast(t, src=self.src, group=self.group)
+        return out
 
 
 def create_pp_transport(

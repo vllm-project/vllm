@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The copy-engine PP transport (CUDA copy engines, or SDMA engines on ROCm
 gfx950) carries every step's tensors intact through a PP chain (one per TP
-rank), with varying sizes and stages that take turns lagging behind, and every
-rank makes the same transport choice when one rank cannot set it up.
+rank), with varying sizes and stages that take turns lagging behind, every rank
+makes the same transport choice when one rank cannot set it up, and the last
+stage's per-step broadcast (CUDA) reaches every other stage intact.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -30,6 +31,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.distributed.pp_transport import create_pp_transport
 from vllm.distributed.pp_transport.copy_engine import (
+    CopyEngineBroadcast,
     CopyEngineTransport,
     CopyEngineUnavailable,
 )
@@ -144,6 +146,40 @@ class PPTransportWorker:
             torch.distributed.barrier(group=pp_group.cpu_group)
         finally:
             parallel_state.in_the_same_node_as = in_the_same_node_as
+            self._teardown()
+
+    def run_broadcast(self, pp_size: int, port: int, tp_size: int = 1) -> None:
+        """Every step's broadcast from the last stage reaches every other stage
+        intact, with varying sizes and ranks that take turns lagging."""
+        if self.rank >= pp_size * tp_size:
+            return
+        pp_group = self._init(pp_size, port, tp_size)
+        try:
+            last = pp_group.is_last_rank
+            broadcast = CopyEngineBroadcast(
+                pp_group,
+                {"tokens": (torch.int64, MAX_ROWS), "counts": (torch.int32, 2 * MAX_ROWS)},
+            )
+            lag = torch.randn(4096, 4096, device="cuda")
+            for step in range(STEPS):
+                # The last rank lagging makes the others wait for data (reading
+                # too early sees stale values); another rank lagging makes the
+                # last rank wait before overwriting values it has not read yet.
+                if (step % 7 == 3) if last else (step % 2 == pp_group.rank_in_group % 2):
+                    for _ in range(20):
+                        lag @ lag
+                n = _rows(step)
+                tokens = torch.full((n,), step, dtype=torch.int64, device="cuda")
+                counts = torch.arange(2 * n, dtype=torch.int32, device="cuda") + step
+                if last:
+                    broadcast.send({"tokens": tokens, "counts": counts.view(2, n)})
+                    continue
+                received = broadcast.recv({"tokens": (n,), "counts": (2, n)})
+                assert torch.equal(received["tokens"], tokens), step
+                assert torch.equal(received["counts"], counts.view(2, n)), step
+            torch.accelerator.synchronize()
+            torch.distributed.barrier(group=pp_group.cpu_group)
+        finally:
             self._teardown()
 
     def run_one_rank_failing(
@@ -299,6 +335,13 @@ def test_copy_engine_pp2():
 @_multi_gpu(num_gpus=4)
 def test_copy_engine_pp4():
     _run_scenario("run_chain", 4)
+
+
+@_multi_gpu(num_gpus=4)
+def test_copy_engine_broadcast_pp4():
+    if not current_platform.is_cuda():
+        pytest.skip("the broadcast on copy engines needs CUDA")
+    _run_scenario("run_broadcast", 4)
 
 
 @_multi_gpu(num_gpus=4)
