@@ -1503,21 +1503,24 @@ async def test_sleep_keep_keeps_shm_mm_inputs_of_queued_requests():
                 "multi_modal_data": {"image": image},
             }
 
-        # Holds the only slot, so the image request waits in the queue.
-        await add("running", TEXT_PROMPT, max_tokens=1000)
-        queued = await add("queued", image_prompt("stop_sign"), max_tokens=5)
-
+        # Pause scheduling at level 0 before enqueueing so `queued` is
+        # guaranteed to sit in the waiting queue when level-1 sleep takes
+        # effect (no race with a dummy running request finishing early).
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
+            pause_resp = await client.post("/sleep?level=0&mode=keep")
+            assert pause_resp.status_code == HTTPStatus.OK
+
+            queued = await add("queued", image_prompt("stop_sign"), max_tokens=5)
             sleep_resp = await client.post("/sleep?level=1&mode=keep")
             assert sleep_resp.status_code == HTTPStatus.OK
             added = await add("added", image_prompt("cherry_blossom"), max_tokens=5)
+            assert queued.output is None and not queued.ready.is_set()
+
             wake_resp = await client.post("/wake_up")
             assert wake_resp.status_code == HTTPStatus.OK
             assert wake_resp.json()["status"] == "awake"
-
-        await engine.abort("running")
 
         for collector in (queued, added):
             output = await asyncio.wait_for(collector.get(), timeout=60)
