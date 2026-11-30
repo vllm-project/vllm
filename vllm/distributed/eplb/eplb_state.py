@@ -73,6 +73,66 @@ def _compute_eplb_load_stats(
     return avg_tokens, max_tokens
 
 
+def _rank_load_imbalance(
+    mapping: torch.Tensor, logical_loads: torch.Tensor, ep_size: int
+) -> float:
+    """Max / mean of the per-rank load under a physical-to-logical mapping.
+
+    `logical_loads` is the load window summed per logical expert
+    (`[num_layers, num_logical_experts]`), and `mapping` is
+    `[num_layers, num_physical_experts]`. A logical expert's load is split
+    evenly over its replicas, and the per-rank loads are summed over layers.
+    """
+    mapping = mapping.to(device=logical_loads.device, dtype=torch.long)
+    replica_counts = torch.zeros_like(logical_loads)
+    replica_counts.scatter_add_(
+        dim=1,
+        index=mapping,
+        src=torch.ones_like(mapping, dtype=logical_loads.dtype),
+    )
+    loads_per_replica = torch.gather(
+        logical_loads / replica_counts.clamp_min(1),
+        dim=1,
+        index=mapping,
+    )
+    loads_per_rank = loads_per_replica.reshape(logical_loads.shape[0], ep_size, -1).sum(
+        dim=(0, 2)
+    )
+    mean_load = loads_per_rank.mean()
+    if mean_load == 0:
+        return 1.0
+    return (loads_per_rank.max() / mean_load).item()
+
+
+def _should_skip_rearrange(
+    old_physical_to_logical_map: torch.Tensor,
+    new_physical_to_logical_map: torch.Tensor,
+    logical_loads: torch.Tensor,
+    ep_size: int,
+    min_rearrange_gain: float,
+) -> tuple[bool, float, float]:
+    """Decide whether a proposed placement is worth applying.
+
+    Returns `(skip, current_imbalance, proposed_imbalance)`. The rearrangement
+    is skipped when it lowers the rank load imbalance by less than
+    `min_rearrange_gain` (a fraction). `min_rearrange_gain <= 0` never skips.
+    """
+    current_imbalance = _rank_load_imbalance(
+        old_physical_to_logical_map, logical_loads, ep_size
+    )
+    proposed_imbalance = _rank_load_imbalance(
+        new_physical_to_logical_map, logical_loads, ep_size
+    )
+    if min_rearrange_gain <= 0:
+        return False, current_imbalance, proposed_imbalance
+    relative_improvement = (current_imbalance - proposed_imbalance) / current_imbalance
+    return (
+        relative_improvement < min_rearrange_gain,
+        current_imbalance,
+        proposed_imbalance,
+    )
+
+
 @dataclass(slots=True)
 class EplbModelState:
     """EPLB metrics."""
@@ -455,7 +515,6 @@ class EplbState:
     ):
         """Build the initial EPLB state."""
         self.is_async = self.parallel_config.eplb_config.use_async
-        self.min_rearrange_gain = self.parallel_config.eplb_config.min_rearrange_gain
 
         physical_to_logical_map_list = (
             EplbState.build_initial_global_physical_to_logical_map(
@@ -1052,53 +1111,24 @@ class EplbState:
                     old_physical_to_logical_map,
                 )
 
+                min_rearrange_gain = self.parallel_config.eplb_config.min_rearrange_gain
                 skip_rearrange = False
                 if (
                     current_platform.is_rocm()
-                    and self.min_rearrange_gain > 0
+                    and min_rearrange_gain > 0
                     and not is_profile
                     and rank_mapping is None
                     and bool((old_physical_to_logical_map >= 0).all())
                 ):
-                    logical_loads = load_window_cpu.float()
-                    ep_size = ep_group.size()
-
-                    def rank_load_imbalance(
-                        mapping: torch.Tensor,
-                        logical_loads: torch.Tensor = logical_loads,
-                        ep_size: int = ep_size,
-                    ) -> float:
-                        mapping = mapping.to(
-                            device=logical_loads.device,
-                            dtype=torch.long,
+                    skip_rearrange, current_imbalance, proposed_imbalance = (
+                        _should_skip_rearrange(
+                            old_physical_to_logical_map,
+                            new_physical_to_logical_map,
+                            load_window_cpu.float(),
+                            ep_group.size(),
+                            min_rearrange_gain,
                         )
-                        replica_counts = torch.zeros_like(logical_loads)
-                        replica_counts.scatter_add_(
-                            dim=1,
-                            index=mapping,
-                            src=torch.ones_like(mapping, dtype=logical_loads.dtype),
-                        )
-                        loads_per_replica = torch.gather(
-                            logical_loads / replica_counts.clamp_min(1),
-                            dim=1,
-                            index=mapping,
-                        )
-                        loads_per_rank = loads_per_replica.reshape(
-                            logical_loads.shape[0], ep_size, -1
-                        ).sum(dim=(0, 2))
-                        mean_load = loads_per_rank.mean()
-                        if mean_load == 0:
-                            return 1.0
-                        return (loads_per_rank.max() / mean_load).item()
-
-                    current_imbalance = rank_load_imbalance(old_physical_to_logical_map)
-                    proposed_imbalance = rank_load_imbalance(
-                        new_physical_to_logical_map
                     )
-                    relative_improvement = (
-                        current_imbalance - proposed_imbalance
-                    ) / current_imbalance
-                    skip_rearrange = relative_improvement < self.min_rearrange_gain
                     if skip_rearrange and is_main_rank:
                         logger.info(
                             "[EPLB] Skip rearrange: imbalance %.4f -> "

@@ -270,6 +270,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB for reduced latency overhead | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `min_rearrange_gain` | ROCm, synchronous EPLB (`use_async: false`) only: skip a rearrangement when the proposed placement lowers the rank load imbalance (max ÷ mean over the load window, summed over MoE layers) by less than this fraction. `0` always applies the new placement. | `0.05` |
 
 For example:
 
