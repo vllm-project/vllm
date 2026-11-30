@@ -3144,6 +3144,7 @@ def solospec_fused_mamba_mixer(
     num_blocks: int,
     block_len: int,
     threads: int,
+    ssm_state_indices: torch.Tensor | None = None,
 ) -> None:
     """The causal convolution, the selective scan and the gated RMSNorm of the
     Mamba-2 mixer of a SoloSpec draft block in one kernel launch, in fp32 up
@@ -3156,10 +3157,16 @@ def solospec_fused_mamba_mixer(
     the state blocks `state_indices` and the offset `num_accepted_tokens`. It
     stores no state. `threads` is the thread block size, 256 or 320.
 
-    Only 64 heads of 64 channels, state size 128, 8 groups, convolution width 4
-    and blocks of 8, 12 or 16 rows are supported.
+    `ssm_state_indices`, when given, has the layout of `state_indices` with any
+    strides and names the scan state blocks in its place, at the same column
+    `num_accepted_tokens - 1`; then the kernel reads only column 0 of
+    `state_indices`, the convolution state block.
+
+    Only heads of 64 channels, state size 128, convolution width 4 and blocks of
+    8, 12 or 16 rows are supported, with 64 heads in 8 groups
+    (Nemotron-3.5-Lightning) or 128 heads in 8 groups (Nemotron-3.5-Super).
     """
-    torch.ops._C.solospec_fused_mamba_mixer(
+    args = (
         projected_states,
         conv_state,
         block_stride,
@@ -3181,6 +3188,7 @@ def solospec_fused_mamba_mixer(
         block_len,
         threads,
     )
+    torch.ops._C.solospec_fused_mamba_mixer(*args, ssm_state_indices)
 
 
 def solospec_fused_mamba_max_active_clusters(

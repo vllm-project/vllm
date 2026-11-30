@@ -691,7 +691,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int s_wtok, int s_wdim, int slen, Tensor conv_w, Tensor conv_b, "
       "Tensor A, Tensor D, Tensor dt_bias, Tensor ssm, Tensor rows, "
       "Tensor na, Tensor norm_w, float eps, Tensor! y, int b, "
-      "int rows_per_req, int threads) -> ()");
+      "int rows_per_req, int threads, Tensor? ssm_rows) -> ()");
   ops.def(
       "solospec_fused_mamba_max_active_clusters(int num_heads, int head_dim, "
       "int state_size, int n_groups, int conv_width, int rows_per_req, "

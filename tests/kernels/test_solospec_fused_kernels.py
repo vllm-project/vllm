@@ -3,6 +3,7 @@
 """The fused draft kernels of SoloSpec (csrc/solospec) against the layers' own
 paths. The kernels are built for the SM100 family."""
 
+import dataclasses
 import json
 from typing import cast
 
@@ -57,24 +58,26 @@ def _bf16_model_config(model_dir) -> ModelConfig:
     return ModelConfig(model=str(model_dir))
 
 
-# Every variant of the kernel: each block length, with thread blocks of 320
-# threads (the blocks fit on the GPU at once) and of 256 threads (they do not).
+# Every variant of the kernel: the mixers of Nemotron-3.5-Lightning (64 heads)
+# and of Nemotron-3.5-Super (128 heads), each block length, with thread blocks
+# of 320 threads (the blocks fit on the GPU at once) and of 256 threads (they do
+# not).
 @needs_sm100
+@pytest.mark.parametrize("num_heads", [64, 128])
 @pytest.mark.parametrize("block_len", [8, 12, 16])
 @pytest.mark.parametrize("threads", [320, 256])
 def test_fused_mamba_kernel_gives_the_output_of_the_mixers_own_path(
-    dist_init, tmp_path, monkeypatch, block_len, threads
+    dist_init, tmp_path, monkeypatch, num_heads, block_len, threads
 ):
     """In the Nemotron-H draft forward the kernel computes the convolution,
     the scan and the gated norm of a mixer. It reads the committed state of
-    each request, and the mixer itself is unchanged."""
+    each request, or the scan state from slots of the pass's own, and the
+    mixer itself is unchanged."""
     torch.manual_seed(0)
     # A block is 8 clusters. The wrapper takes 320 threads while the blocks fit.
     large = ops.solospec_fused_mamba_max_active_clusters(
-        64, 64, 128, 8, 4, block_len, 320
+        num_heads, 64, 128, 8, 4, block_len, 320
     )
-    if threads == 320 and large < 8:
-        pytest.skip("one block of 320 threads does not fit on this GPU")
     num_blocks = 1 if threads == 320 else large // 8 + 1
     num_accepted = [1 + (4 + 4 * i) % block_len for i in range(num_blocks)]
     vllm_config = get_current_vllm_config()
@@ -98,11 +101,11 @@ def test_fused_mamba_kernel_gives_the_output_of_the_mixers_own_path(
             hidden_size=256,
             ssm_state_size=128,
             conv_kernel_size=4,
-            intermediate_size=4096,
+            intermediate_size=num_heads * 64,
             use_conv_bias=True,
             use_bias=False,
             n_groups=8,
-            num_heads=64,
+            num_heads=num_heads,
             head_dim=64,
             model_config=vllm_config.model_config,
             cache_config=vllm_config.cache_config,
@@ -113,8 +116,9 @@ def test_fused_mamba_kernel_gives_the_output_of_the_mixers_own_path(
     mixer.A.data.uniform_(-1.0, -0.1)
     mixer.norm.weight.data.add_(1.0)
 
-    # Block 0 is the null block. Each request has a state block for each row.
-    num_state_blocks = 1 + num_blocks * block_len
+    # Block 0 is the null block. Each request has a state block for each row,
+    # and a free block at the end.
+    num_state_blocks = 1 + num_blocks * block_len + num_blocks
     state_len = mixer.conv_kernel_size - 1 + block_len - 1
     conv_shape = (
         (mixer.conv_dim, state_len)
@@ -124,7 +128,7 @@ def test_fused_mamba_kernel_gives_the_output_of_the_mixers_own_path(
     with torch.device("cuda"):
         mixer.kv_cache = (
             torch.randn(num_state_blocks, *conv_shape, dtype=torch.bfloat16),
-            torch.randn(num_state_blocks, 64, 64, 128),
+            torch.randn(num_state_blocks, num_heads, 64, 128),
         )
         state_indices = 1 + torch.arange(
             num_blocks * block_len, dtype=torch.int32
@@ -150,7 +154,10 @@ def test_fused_mamba_kernel_gives_the_output_of_the_mixers_own_path(
     assert fused_mamba.unsupported_reason(mixer, block_len, ()) is None
     fused = fused_mamba._FusedMixer(mixer, block_len)
     assert fused.max_clusters[320] == large
-    fused_mamba._FUSED_MIXERS[mixer.prefix] = fused
+    if threads == 320 and large < 8:
+        # One block of 320 threads does not fit at once (128 heads on a GB200),
+        # so the wrapper never takes them there. They still give the output.
+        fused.max_clusters[320] = 8
 
     with set_forward_context({"mixer": metadata}, vllm_config):
         own = mixer(hidden_states)
@@ -163,7 +170,7 @@ def test_fused_mamba_kernel_gives_the_output_of_the_mixers_own_path(
             device=own.device,
         )
         torch.ops.vllm.solospec_nemotron_h_fused_mamba(
-            projected_states, core, mixer.prefix
+            projected_states, core, fused.name
         )
         got, _ = mixer.out_proj(core)
         again = mixer(hidden_states)
@@ -172,6 +179,39 @@ def test_fused_mamba_kernel_gives_the_output_of_the_mixers_own_path(
     # The mixer's own kernels round to BF16 between the steps.
     error = (got.float() - own.float()).norm() / own.float().norm()
     assert error < 0.02, error
+
+    # A pass that reads the scan state from slots of its own, as a ReplaySSM
+    # draft pass does: the free blocks get the committed scan states, which
+    # their own blocks no longer hold. Every column of a request names its slot.
+    ssm_state = mixer.kv_cache[1]
+    rows = torch.arange(num_blocks, device="cuda")
+    assert metadata.num_accepted_tokens is not None
+    columns = metadata.num_accepted_tokens.long() - 1
+    committed = state_indices[rows, columns].long()
+    slots = num_state_blocks - num_blocks + rows
+    ssm_state[slots] = ssm_state[committed]
+    ssm_state[committed] = torch.randn_like(ssm_state[committed])
+    from_slots = dataclasses.replace(
+        metadata,
+        src_state_indices_tensor_d=slots.int()[:, None].expand(-1, block_len),
+    )
+    states = [state.clone() for state in mixer.kv_cache]
+    with set_forward_context({"mixer": from_slots}, vllm_config):
+        core = torch.empty_like(core)
+        torch.ops.vllm.solospec_nemotron_h_fused_mamba(
+            projected_states, core, fused.name
+        )
+        got_from_slots, _ = mixer.out_proj(core)
+    assert torch.equal(got_from_slots, got)
+    for state, before in zip(mixer.kv_cache, states):
+        assert torch.equal(state, before)
+    # A ReplaySSM pass without the slots has no committed scan state.
+    monkeypatch.setattr(mixer, "use_replayssm", True)
+    with (
+        set_forward_context({"mixer": metadata}, vllm_config),
+        pytest.raises(RuntimeError, match="src_state_indices_tensor_d"),
+    ):
+        fused(hidden_states, hidden_states)
 
 
 NVFP4_W4A16 = dict(quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True)

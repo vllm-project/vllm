@@ -5,6 +5,8 @@
 // instantiated one unit for each variant (see fused_mamba_rows<n>.cu); this
 // unit checks the arguments and dispatches, so it includes the declaration
 // header and not the kernel header.
+#include <optional>
+
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/tensor.h>
 #include <torch/headeronly/core/ScalarType.h>
@@ -26,7 +28,10 @@ using vllm::solospec::mamba::Args;
 // int32 [b][rows_per_req]: the state blocks of each request. na int32 [b]: its
 // accepted tokens. y bf16 [b rows_per_req][heads x channels of a head] receives
 // the output of the gated norm. The layer shape comes from ssm and conv_w.
-void solospec_fused_mamba_mixer(
+// ssm_rows, when not null, int32 [b][rows_per_req] with any strides: the SSM
+// state blocks in place of rows (same column, na - 1); then rows needs only its
+// column 0, the conv state block.
+void fused_mamba_mixer(
     torch::stable::Tensor const& proj, torch::stable::Tensor const& conv_state,
     int64_t s_wblk, int64_t s_wtok, int64_t s_wdim, int64_t slen,
     torch::stable::Tensor const& conv_w, torch::stable::Tensor const& conv_b,
@@ -34,7 +39,8 @@ void solospec_fused_mamba_mixer(
     torch::stable::Tensor const& dt_bias, torch::stable::Tensor const& ssm,
     torch::stable::Tensor const& rows, torch::stable::Tensor const& na,
     torch::stable::Tensor const& norm_w, double eps, torch::stable::Tensor& y,
-    int64_t b, int64_t rows_per_req, int64_t threads) {
+    int64_t b, int64_t rows_per_req, int64_t threads,
+    torch::stable::Tensor const* ssm_rows) {
   STD_TORCH_CHECK(ssm.scalar_type() == ScalarType::Float && ssm.dim() == 4 &&
                       ssm.stride(3) == 1 && ssm.stride(0) % 4 == 0 &&
                       ssm.stride(1) % 4 == 0 && ssm.stride(2) % 4 == 0 &&
@@ -75,8 +81,14 @@ void solospec_fused_mamba_mixer(
                   "SoloSpec fused Mamba: D / dt_bias");
   STD_TORCH_CHECK(rows.scalar_type() == ScalarType::Int && rows.dim() == 2 &&
                       rows.stride(1) == 1 && rows.size(0) >= b &&
-                      rows.size(1) == rows_per_req,
+                      (ssm_rows != nullptr ? rows.size(1) >= 1
+                                           : rows.size(1) == rows_per_req),
                   "SoloSpec fused Mamba: rows");
+  const torch::stable::Tensor& srows = ssm_rows != nullptr ? *ssm_rows : rows;
+  STD_TORCH_CHECK(srows.scalar_type() == ScalarType::Int && srows.dim() == 2 &&
+                      srows.stride(0) >= 0 && srows.stride(1) >= 0 &&
+                      srows.size(0) >= b && srows.size(1) == rows_per_req,
+                  "SoloSpec fused Mamba: ssm_state_indices");
   STD_TORCH_CHECK(na.scalar_type() == ScalarType::Int && na.numel() >= b &&
                       na.is_contiguous(),
                   "SoloSpec fused Mamba: na");
@@ -110,6 +122,9 @@ void solospec_fused_mamba_mixer(
   a.s_sp = ssm.stride(2);
   a.rows = reinterpret_cast<const int*>(rows.data_ptr());
   a.s_rows = rows.stride(0);
+  a.srows = reinterpret_cast<const int*>(srows.data_ptr());
+  a.s_srows = srows.stride(0);
+  a.s_scol = srows.stride(1);
   a.na = reinterpret_cast<const int*>(na.data_ptr());
   a.norm_w = reinterpret_cast<const __nv_bfloat16*>(norm_w.data_ptr());
   a.eps = (float)eps;
@@ -134,6 +149,22 @@ void solospec_fused_mamba_mixer(
                   " heads of ", P, " channels, state size ", NS, ", ", NG,
                   " groups, conv width ", KW, " and blocks of ", rows_per_req,
                   " rows");
+}
+
+void solospec_fused_mamba_mixer(
+    torch::stable::Tensor const& proj, torch::stable::Tensor const& conv_state,
+    int64_t s_wblk, int64_t s_wtok, int64_t s_wdim, int64_t slen,
+    torch::stable::Tensor const& conv_w, torch::stable::Tensor const& conv_b,
+    torch::stable::Tensor const& A, torch::stable::Tensor const& D,
+    torch::stable::Tensor const& dt_bias, torch::stable::Tensor const& ssm,
+    torch::stable::Tensor const& rows, torch::stable::Tensor const& na,
+    torch::stable::Tensor const& norm_w, double eps, torch::stable::Tensor& y,
+    int64_t b, int64_t rows_per_req, int64_t threads,
+    std::optional<torch::stable::Tensor> const& ssm_rows) {
+  fused_mamba_mixer(proj, conv_state, s_wblk, s_wtok, s_wdim, slen, conv_w,
+                    conv_b, A, D, dt_bias, ssm, rows, na, norm_w, eps, y, b,
+                    rows_per_req, threads,
+                    ssm_rows.has_value() ? &ssm_rows.value() : nullptr);
 }
 
 // Clusters of the kernel (the heads of one norm group) that can be resident at

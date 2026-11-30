@@ -6,23 +6,26 @@
 //
 // For each request: causal conv1d (width 4, SiLU, bias) over [committed window
 // | ROWS new rows], the ROWS-step selective scan from the committed SSM state,
-// the D skip, and the gated RMSNorm (norm(y * silu(z)) over groups of 8 heads x
-// 64 = 512 channels, then the weight) -> BF16 output. The kernel writes only
-// that output. It reads the SSM state block rows[i, max(na_i - 1, 0)] (the null
+// the D skip, and the gated RMSNorm (norm(y * silu(z)) over groups of HPG heads
+// x 64 channels, then the weight) -> BF16 output. The kernel writes only that
+// output. It reads the SSM state block srows[i, max(na_i - 1, 0)] (the null
 // block 0 gives a zero state) and the conv window of block rows[i, 0] at token
-// offset na_i - 1 (a null block gives a zero window).
+// offset na_i - 1 (a null block gives a zero window). srows is rows unless the
+// caller gives other SSM state blocks.
 //
 // The layer shape is the template parameters NH heads of P channels, state
 // size NS, NG groups and conv width KW. The thread layout below holds for 64
-// channels in a head, state size 128, 8 heads in a group and conv width 4,
-// which the kernel asserts; the comments name that shape.
+// channels in a head, state size 128, HPG = NH / NG = 8 or 16 heads in a group
+// and conv width 4, which the kernel asserts; the comments name the shape of
+// 64 heads (Nemotron-3.5-Lightning; Nemotron-3.5-Super has 128 heads).
 //
-// grid = (64 heads, b requests), block = NT = 320 threads (one CTA for each SM,
-// one conv channel for each thread; used when all 8 b clusters fit at once) or
-// 256 threads (2 CTAs for each SM), cluster = 8 CTAs along x = the 8 heads of
-// one norm group. The CTAs of a cluster exchange the group's partial sums of
-// squares for each row through distributed shared memory and sum them in a
-// fixed rank order, so the result does not depend on timing.
+// grid = (NH heads, b requests), block = NT = 320 threads (one CTA for each
+// SM, one conv channel for each thread; used when all NG b clusters fit at
+// once) or 256 threads (2 CTAs for each SM), cluster = HPG CTAs along x = the
+// heads of one norm group (a cluster of 16 is a non-portable size, which SM100
+// allows). The CTAs of a cluster exchange the group's partial sums of squares
+// for each row through distributed shared memory and sum them in a fixed rank
+// order, so the result does not depend on timing.
 //
 // Scan in the SSD (chunked) form, because a draft pass needs y only, never the
 // new state:
@@ -89,9 +92,10 @@ __device__ __forceinline__ void reduce_scatter32(float (&v)[32], int lane) {
   }
 }
 
+// The cluster size (HPG) is a launch attribute (see configure below), so that
+// the kernel can allow the non-portable size 16 before its launch.
 template <int NH, int P, int NS, int NG, int KW, int ROWS, int NT>
-__global__ void __cluster_dims__(NH / NG, 1, 1) __launch_bounds__(NT, 1)
-    mixer_kernel(Args a) {
+__global__ void __launch_bounds__(NT, 1) mixer_kernel(Args a) {
   constexpr int HPG = NH / NG;               // heads per group = cluster size
   constexpr int INTER = NH * P;              // 4096
   constexpr int CONV = INTER + 2 * NG * NS;  // 6144
@@ -99,11 +103,12 @@ __global__ void __cluster_dims__(NH / NG, 1, 1) __launch_bounds__(NT, 1)
   constexpr int WIN = KW - 1;        // conv width - 1
   constexpr int CST = NS + 4;        // padded fp32 row stride of the B / C conv
                                // outputs in smem (16 B aligned, conflict-free)
-  static_assert(P == 64 && NS == 128 && HPG == 8 && KW == 4,
-                "the thread layout holds one shape");
+  static_assert(P == 64 && NS == 128 && (HPG == 8 || HPG == 16) && KW == 4,
+                "the thread layout holds these shapes");
   static_assert(NT == 256 || NT == 320, "NT");
   constexpr int NTH = NT;
   static_assert(ROWS % 4 == 0 && ROWS >= 4 && ROWS <= 16, "ROWS");
+  static_assert(HPG * ROWS <= NT, "one thread for each pushed partial sum");
   constexpr int KR = ROWS / 4;  // rows per thread in the output phase
   __shared__ __align__(16) float Bs[ROWS][CST];
   __shared__ __align__(16) float Cs[ROWS][CST];
@@ -122,8 +127,11 @@ __global__ void __cluster_dims__(NH / NG, 1, 1) __launch_bounds__(NT, 1)
   // ------------------------------------------------ (1) every load that does
   // not depend on the Mamba rows, issued first
   const int na_i = __ldg(a.na + i);
-  const int my_row =
-      lane < ROWS ? __ldg(a.rows + (int64_t)i * a.s_rows + lane) : 0;
+  const int my_srow =
+      lane < ROWS
+          ? __ldg(a.srows + (int64_t)i * a.s_srows + (int64_t)lane * a.s_scol)
+          : 0;
+  const int64_t cblk = __ldg(a.rows + (int64_t)i * a.s_rows);  // conv block
   const __nv_bfloat16* prow = a.proj + (int64_t)i * ROWS * a.s_proj;
   // conv tasks: 0..63 x channels of the head, 64..191 the group's B channels,
   // 192..319 its C channels. NT 320: thread t runs task t; NT 256: thread t
@@ -167,9 +175,7 @@ __global__ void __cluster_dims__(NH / NG, 1, 1) __launch_bounds__(NT, 1)
   // state (coalesced) and conv window
   const int kk = min(max(na_i - 1, 0), ROWS - 1);
   const int64_t blk =
-      (int64_t)__shfl_sync(0xffffffffu, my_row, kk);  // SSM read block
-  const int64_t cblk =
-      (int64_t)__shfl_sync(0xffffffffu, my_row, 0);  // conv block (rows[0])
+      (int64_t)__shfl_sync(0xffffffffu, my_srow, kk);  // SSM read block
   const bool s_ok = blk != 0, c_ok = cblk != 0;
   float4 sreg[8];  // s0[8 warp + j][4 lane .. 4 lane + 3], j = 0..7
   if (s_ok && warp < 8) {
@@ -389,54 +395,72 @@ __global__ void __cluster_dims__(NH / NG, 1, 1) __launch_bounds__(NT, 1)
   }
 }
 
+// A launch configuration of the kernel for `threads` threads: a cluster of the
+// heads of one norm group, and programmatic dependent launch. A cluster larger
+// than 8 CTAs needs the kernel's permission for a non-portable size first.
+template <int NH, int P, int NS, int NG, int KW, int ROWS, int NT>
+cudaError_t configure(cudaLaunchConfig_t* cfg, cudaLaunchAttribute (&attr)[2],
+                      int num_blocks, cudaStream_t stream) {
+  if constexpr (NH / NG > 8) {
+    const cudaError_t e =
+        cudaFuncSetAttribute(mixer_kernel<NH, P, NS, NG, KW, ROWS, NT>,
+                             cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    if (e != cudaSuccess) return e;
+  }
+  *cfg = {};
+  cfg->gridDim = dim3(NH, num_blocks);
+  cfg->blockDim = dim3(NT);
+  cfg->dynamicSmemBytes = 0;
+  cfg->stream = stream;
+  attr[0].id = cudaLaunchAttributeClusterDimension;
+  attr[0].val.clusterDim.x = NH / NG;
+  attr[0].val.clusterDim.y = 1;
+  attr[0].val.clusterDim.z = 1;
+  attr[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[1].val.programmaticStreamSerializationAllowed = 1;
+  cfg->attrs = attr;
+  cfg->numAttrs = 2;
+  return cudaSuccess;
+}
+
+template <int NH, int P, int NS, int NG, int KW, int ROWS, int NT>
+cudaError_t launch_nt(const Args& a, int num_blocks, cudaStream_t stream) {
+  cudaLaunchConfig_t cfg;
+  cudaLaunchAttribute attr[2];
+  cudaError_t e =
+      configure<NH, P, NS, NG, KW, ROWS, NT>(&cfg, attr, num_blocks, stream);
+  if (e != cudaSuccess) return e;
+  return cudaLaunchKernelEx(&cfg, mixer_kernel<NH, P, NS, NG, KW, ROWS, NT>, a);
+}
+
+template <int NH, int P, int NS, int NG, int KW, int ROWS, int NT>
+cudaError_t max_active_clusters_nt(int* clusters) {
+  cudaLaunchConfig_t cfg;
+  cudaLaunchAttribute attr[2];
+  cudaError_t e = configure<NH, P, NS, NG, KW, ROWS, NT>(&cfg, attr, 64, 0);
+  if (e != cudaSuccess) return e;
+  cfg.numAttrs = 1;  // the cluster only
+  return cudaOccupancyMaxActiveClusters(
+      clusters, mixer_kernel<NH, P, NS, NG, KW, ROWS, NT>, &cfg);
+}
+
 template <int NH, int P, int NS, int NG, int KW, int ROWS>
 cudaError_t launch(const Args& a, int num_blocks, int threads,
                    cudaStream_t stream) {
-  cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(NH, num_blocks);
-  cfg.blockDim = dim3(threads);
-  cfg.dynamicSmemBytes = 0;
-  cfg.stream = stream;
-  cudaLaunchAttribute attr[1];
-  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr[0].val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = attr;
-  cfg.numAttrs = 1;
   if (threads == 320)
-    return cudaLaunchKernelEx(&cfg, mixer_kernel<NH, P, NS, NG, KW, ROWS, 320>,
-                              a);
+    return launch_nt<NH, P, NS, NG, KW, ROWS, 320>(a, num_blocks, stream);
   if (threads == 256)
-    return cudaLaunchKernelEx(&cfg, mixer_kernel<NH, P, NS, NG, KW, ROWS, 256>,
-                              a);
+    return launch_nt<NH, P, NS, NG, KW, ROWS, 256>(a, num_blocks, stream);
   return cudaErrorInvalidValue;
 }
 
 template <int NH, int P, int NS, int NG, int KW, int ROWS>
 cudaError_t max_active_clusters(int threads, int* clusters) {
-  void* kernel = nullptr;
   if (threads == 320)
-    kernel = (void*)mixer_kernel<NH, P, NS, NG, KW, ROWS, 320>;
-  else if (threads == 256)
-    kernel = (void*)mixer_kernel<NH, P, NS, NG, KW, ROWS, 256>;
-  else
-    return cudaErrorInvalidValue;
-  cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(NH, 64);
-  cfg.blockDim = dim3(threads);
-  cfg.dynamicSmemBytes = 0;
-  cudaError_t e = cudaOccupancyMaxActiveClusters(clusters, kernel, &cfg);
-  if (e != cudaSuccess) {
-    (void)cudaGetLastError();
-    cudaLaunchAttribute attr[1];
-    attr[0].id = cudaLaunchAttributeClusterDimension;
-    attr[0].val.clusterDim.x = NH / NG;
-    attr[0].val.clusterDim.y = 1;
-    attr[0].val.clusterDim.z = 1;
-    cfg.attrs = attr;
-    cfg.numAttrs = 1;
-    e = cudaOccupancyMaxActiveClusters(clusters, kernel, &cfg);
-  }
-  return e;
+    return max_active_clusters_nt<NH, P, NS, NG, KW, ROWS, 320>(clusters);
+  if (threads == 256)
+    return max_active_clusters_nt<NH, P, NS, NG, KW, ROWS, 256>(clusters);
+  return cudaErrorInvalidValue;
 }
 
 }  // namespace vllm::solospec::mamba

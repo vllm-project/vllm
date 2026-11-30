@@ -32,8 +32,10 @@ struct Args {
   const float* ssm;
   int64_t s_sblk, s_shead, s_sp;  // [NB, NH, P, NS] fp32, NS contiguous
   const int* rows;
-  int64_t s_rows;
-  const int* na;  // [b, ROWS] int32, [b] int32
+  int64_t s_rows;  // [b, >= 1] int32: column 0 is the conv state block
+  const int* srows;
+  int64_t s_srows, s_scol;  // [b, ROWS] int32: the SSM state blocks
+  const int* na;            // [b] int32
   const __nv_bfloat16* norm_w;
   float eps;
   __nv_bfloat16* y;
@@ -43,13 +45,17 @@ struct Args {
 // The variants: X(heads, channels of a head, state size, groups, convolution
 // width, rows of a draft block). The declarations below, the dispatch arms of
 // fused_mamba_api.cu and the check of each variant unit come from this list.
-// `_SHAPE` and `_BLOCK_LENS` of
-// vllm/v1/worker/gpu/spec_decode/solospec/fused_mamba.py name the same
-// variants.
+// `_SHAPES` and `_BLOCK_LENS` of
+// vllm/models/nemotron_h/nvidia/solospec_fused_mamba.py name the same
+// variants: the mixers of Nemotron-3.5-Lightning (64 heads) and of
+// Nemotron-3.5-Super (128 heads).
 #define VLLM_SOLOSPEC_FUSED_MAMBA_VARIANTS(X) \
   X(64, 64, 128, 8, 4, 8)                     \
   X(64, 64, 128, 8, 4, 12)                    \
-  X(64, 64, 128, 8, 4, 16)
+  X(64, 64, 128, 8, 4, 16)                    \
+  X(128, 64, 128, 8, 4, 8)                    \
+  X(128, 64, 128, 8, 4, 12)                   \
+  X(128, 64, 128, 8, 4, 16)
 
 // Launches the kernel for `num_blocks` draft blocks with thread blocks of
 // `threads` threads (256 or 320).

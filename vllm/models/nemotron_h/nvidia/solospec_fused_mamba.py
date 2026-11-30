@@ -8,9 +8,9 @@ draft block reads the committed state and stores none, so the kernel of
 `csrc/solospec/fused_mamba_*` computes the three steps in one launch, in fp32
 up to the output.
 
-The build has the kernel for the SM100 family and for one layer shape.
-`unsupported_reason` names what a mixer lacks; then the mixers keep their own
-path.
+The build has the kernel for the SM100 family and for the layer shapes of
+`_SHAPES`. `unsupported_reason` names what a mixer lacks; then the mixers keep
+their own path.
 
 The Nemotron-H draft forward runs such a layer as a `FusedMambaBlock`, which
 calls the kernel through a custom op of its own. The target's layer is not
@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 
 from vllm import _custom_ops as ops
+from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
@@ -33,10 +34,11 @@ from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 
 logger = init_logger(__name__)
 
-# The layer shape and the block lengths that the build has the kernel for
+# The layer shapes and the block lengths that the build has the kernel for
 # (the variants of csrc/solospec/fused_mamba_entry.h): heads, channels of a
-# head, state size, groups, convolution width.
-_SHAPE = (64, 64, 128, 8, 4)
+# head, state size, groups, convolution width. The mixers of
+# Nemotron-3.5-Lightning and of Nemotron-3.5-Super.
+_SHAPES = ((64, 64, 128, 8, 4), (128, 64, 128, 8, 4))
 _BLOCK_LENS = (8, 12, 16)
 # The kernel has two thread block sizes. The larger one is faster when all the
 # clusters of a launch fit on the device at once.
@@ -60,16 +62,8 @@ def unsupported_reason(
         return f"a draft block has {block_len} rows, not one of {_BLOCK_LENS}"
     if mixer.tp_size != 1:
         return "the mixer runs on more than one device"
-    if mixer.use_replayssm:
-        return "the mixer keeps its state in the ReplaySSM layout"
-    shape = (
-        mixer.num_heads,
-        mixer.head_dim,
-        mixer.ssm_state_size,
-        mixer.n_groups,
-        mixer.conv_kernel_size,
-    )
-    if shape != _SHAPE or mixer.activation not in ("silu", "swish"):
+    shape = _shape(mixer)
+    if shape not in _SHAPES or mixer.activation not in ("silu", "swish"):
         return f"the mixer has shape {shape} and activation {mixer.activation}"
     norm = mixer.norm
     if (
@@ -89,10 +83,21 @@ def unsupported_reason(
         or mixer.conv1d.bias.dtype != torch.bfloat16
     ):
         return "the convolution has no BF16 weight and bias"
-    conv_dtype, ssm_dtype = mixer.get_state_dtype()
+    # With ReplaySSM, the dtypes of the replay rings follow.
+    conv_dtype, ssm_dtype = mixer.get_state_dtype()[:2]
     if conv_dtype != torch.bfloat16 or ssm_dtype != torch.float32:
         return f"the state is {conv_dtype} and {ssm_dtype}, not BF16 and FP32"
     return None
+
+
+def _shape(mixer: MambaMixer2) -> tuple[int, int, int, int, int]:
+    return (
+        mixer.num_heads,
+        mixer.head_dim,
+        mixer.ssm_state_size,
+        mixer.n_groups,
+        mixer.conv_kernel_size,
+    )
 
 
 class _FusedMixer:
@@ -104,10 +109,15 @@ class _FusedMixer:
         self.block_len = block_len
         self.max_clusters = {
             threads: ops.solospec_fused_mamba_max_active_clusters(
-                *_SHAPE, block_len, threads
+                *_shape(mixer), block_len, threads
             )
             for threads in _THREADS
         }
+        # The custom op finds this mixer by `name` in the forward context of
+        # the engine, which holds it as long as the engine's layers.
+        self.name = f"{mixer.prefix}.solospec_fused_mamba"
+        context = get_current_vllm_config().compilation_config.static_forward_context
+        context[self.name] = self
 
     def __call__(self, projected_states: torch.Tensor, output: torch.Tensor) -> None:
         mixer = self.mixer
@@ -121,7 +131,17 @@ class _FusedMixer:
             output.copy_(mixer.norm(output, gate))
             return
         assert isinstance(metadata, Mamba2AttentionMetadata)
-        conv_state, ssm_state = mixer.kv_cache
+        # With ReplaySSM, the replay rings follow the two states.
+        conv_state, ssm_state = mixer.kv_cache[0], mixer.kv_cache[1]
+        # A ReplaySSM state block does not hold the committed scan state; the
+        # draft pass gives a slot that does.
+        ssm_state_indices = metadata.src_state_indices_tensor_d
+        if mixer.use_replayssm and ssm_state_indices is None:
+            raise RuntimeError(
+                "SoloSpec: a ReplaySSM draft pass gives the fused Mamba kernel "
+                "no slot with the committed scan state "
+                "(src_state_indices_tensor_d)"
+            )
         if is_conv_state_dim_first():
             block_stride, channel_stride, token_stride = conv_state.stride()
             state_len = conv_state.shape[2]
@@ -129,9 +149,10 @@ class _FusedMixer:
             block_stride, token_stride, channel_stride = conv_state.stride()
             state_len = conv_state.shape[1]
         num_blocks = projected_states.shape[0] // self.block_len
-        # A cluster holds the 8 heads of a group, and a block has 8 groups.
+        # A cluster holds the heads of one group: n_groups clusters a block.
         large, small = _THREADS
-        threads = large if 8 * num_blocks <= self.max_clusters[large] else small
+        clusters = mixer.n_groups * num_blocks
+        threads = large if clusters <= self.max_clusters[large] else small
         ops.solospec_fused_mamba_mixer(
             projected_states,
             conv_state,
@@ -153,17 +174,14 @@ class _FusedMixer:
             num_blocks,
             self.block_len,
             threads,
+            ssm_state_indices,
         )
-
-
-# The fused mixers, by layer name.
-_FUSED_MIXERS: dict[str, _FusedMixer] = {}
 
 
 def _fused_mamba(
     projected_states: torch.Tensor, output: torch.Tensor, layer_name: str
 ) -> None:
-    _FUSED_MIXERS[layer_name](projected_states, output)
+    get_forward_context().no_compile_layers[layer_name](projected_states, output)
 
 
 def _fused_mamba_fake(
@@ -188,7 +206,7 @@ class FusedMambaBlock(nn.Module):
     def __init__(self, layer: NemotronHMambaDecoderLayer, fused: _FusedMixer):
         super().__init__()
         self.layer = layer
-        _FUSED_MIXERS[layer.mixer.prefix] = fused
+        self.fused_name = fused.name
 
     def forward(
         self,
@@ -213,7 +231,7 @@ class FusedMambaBlock(nn.Module):
             device=hidden_states.device,
         )
         torch.ops.vllm.solospec_nemotron_h_fused_mamba(
-            projected_states, output, mixer.prefix
+            projected_states, output, self.fused_name
         )
         output, _ = mixer.out_proj(output)
         return output, residual
