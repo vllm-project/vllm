@@ -1606,6 +1606,76 @@ def test_gdn_runtime_states_alias_planned_pages(layout, runner, num_blocks):
     assert torch.equal(raw, expected)
 
 
+@pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC])
+@pytest.mark.parametrize(
+    "mode_name", ["int4_per_token_head", "int8_per_token_head", "fp8_per_token_head"]
+)
+def test_triton_per_token_head_binding(layout, mode_name):
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+    heads, rows, head_size, blocks = 2, 16, 64, 3
+    mode = get_kv_quant_mode(mode_name)
+    dtype = STR_DTYPE_TO_TORCH_DTYPE[mode_name]
+    spec = TritonAttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=rows,
+            head_size=head_size,
+            num_kv_heads=heads,
+            dtype=dtype,
+            kv_quant_mode=mode,
+        )
+    )
+    payload = head_size // 2 if mode_name == "int4_per_token_head" else head_size
+    half = payload + 4
+    page = heads * rows * 2 * half
+    placement = KVCacheTensor(
+        size=2 * blocks * page,
+        layers=["a", "b"],
+        layer_stride=page,
+        block_stride=2 * page,
+    )
+    config = KVCacheConfig(
+        num_blocks=blocks,
+        kv_cache_tensors=[placement],
+        kv_cache_groups=[new_kv_cache_group(placement.layers, spec)],
+    )
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.attn_backend = TritonAttentionBackend
+    for scale in (2.0, 3.0):
+        caches = allocate_kv_cache(config, torch.device("cpu"), layout, [rows])
+        packed = caches["b"]
+        layer.bind_kv_cache(packed, spec=spec, layout=layout)
+        assert isinstance(layer.kv_cache, tuple)
+        source, key, key_scale, value, value_scale = layer.kv_cache
+        assert source is packed
+        for side, (data, scales) in enumerate(((key, key_scale), (value, value_scale))):
+            assert data.shape == (blocks, rows, heads, half)
+            assert data.dtype == (
+                current_platform.fp8_dtype()
+                if mode_name == "fp8_per_token_head"
+                else dtype
+            )
+            assert data.data_ptr() == packed.data_ptr() + side * half
+            assert data.stride() == (
+                packed.stride(0),
+                packed.stride(2),
+                packed.stride(1),
+                1,
+            )
+            assert scales.dtype == torch.float32
+            assert scales.shape == (blocks, rows, heads)
+            assert tuple(s * 4 for s in scales.stride()) == data.stride()[:3]
+            assert scales.data_ptr() == data.data_ptr() + payload
+            scales.fill_(scale + side)
+            scale_bytes = packed[..., side * half + payload : (side + 1) * half]
+            assert torch.all(scale_bytes.view(torch.float32) == scale + side)
+        assert not caches["a"].any()
+
+
 @pytest.mark.parametrize("layout", ["LBHNC", "BLHNC", "LBNHC", "BLNHC"])
 @pytest.mark.parametrize("num_blocks,num_heads", [(1, 1), (3, 2)])
 def test_flashinfer_nvfp4_components_alias_planned_pages(layout, num_blocks, num_heads):

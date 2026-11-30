@@ -76,7 +76,7 @@ class AttentionBackend(ABC):
     ) -> tuple[torch.Tensor, ...] | None:
         """Return kernel-facing views, or None to use default binding.
 
-        For NVFP4 attention, the first entry is the packed cache tensor.
+        For attention, the first entry is the packed cache tensor.
         """
         return None
 

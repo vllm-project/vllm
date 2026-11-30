@@ -660,11 +660,7 @@ class Attention(nn.Module, AttentionLayerBase):
         spec: KVCacheSpec | None = None,
         layout: KVCacheLayout | None = None,
     ) -> None:
-        if (
-            isinstance(spec, AttentionSpec)
-            and spec.kv_quant_mode.is_nvfp4
-            and layout is not None
-        ):
+        if isinstance(spec, AttentionSpec) and layout is not None:
             views = self.get_attn_backend().get_runtime_views(kv_cache, spec, layout)
             if views is not None:
                 self.kv_cache = views
@@ -806,7 +802,7 @@ def get_attention_context(
     attn_layer: Attention | MLAAttention = forward_context.no_compile_layers[layer_name]
     kv_cache = attn_layer.kv_cache
     if isinstance(kv_cache, tuple) and isinstance(attn_layer, Attention):
-        # Transfer and fused ops consume the packed NVFP4 page.
+        # Transfer and fused ops consume the packed cache page.
         kv_cache = kv_cache[0]
     slot_mapping = forward_context.slot_mapping
     assert isinstance(slot_mapping, dict), (

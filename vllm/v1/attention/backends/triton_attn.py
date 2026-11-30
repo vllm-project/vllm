@@ -46,6 +46,8 @@ from vllm.v1.attention.ops.triton_unified_attention import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheLayout,
+    KVCacheSpec,
     KVQuantMode,
     get_kv_quant_mode,
     is_quantized_kv_cache,
@@ -303,7 +305,33 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         pass
 
 
+def _per_token_head_views(
+    packed: torch.Tensor, mode: KVQuantMode
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Each padded K/V half ends in four bytes of FP32 scale per (token, head).
+    # Keep the padding in the data views: the kernels consume their physical stride.
+    half = packed.shape[-1] // 2
+    key, value = packed.transpose(1, 2).split(half, dim=-1)
+    scale_width = get_dtype_size(torch.float32) // packed.element_size()
+    key_scale = key[..., -scale_width:].view(torch.float32).squeeze(-1)
+    value_scale = value[..., -scale_width:].view(torch.float32).squeeze(-1)
+    if mode == KVQuantMode.FP8_PER_TOKEN_HEAD:
+        dtype = current_platform.fp8_dtype()
+        key, value = key.view(dtype), value.view(dtype)
+    if current_platform.is_rocm():
+        set_triton_ptr_range(packed, key, key_scale, value, value_scale)
+    return packed, key, key_scale, value, value_scale
+
+
 class TritonAttentionBackend(AttentionBackend):
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, spec: KVCacheSpec, layout: KVCacheLayout
+    ) -> tuple[torch.Tensor, ...] | None:
+        if isinstance(spec, AttentionSpec) and spec.kv_quant_mode.is_per_token_head:
+            return _per_token_head_views(kv_cache, spec.kv_quant_mode)
+        return None
+
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         """Per-token-head modes pack inline fp32 scales after each head's
@@ -407,76 +435,6 @@ class TritonAttentionBackend(AttentionBackend):
 
 
 class TritonAttentionImpl(AttentionImpl):
-    # Per-token-head quant: scale views carved from inline head padding.
-    _k_scale_cache: torch.Tensor | None = None
-    _v_scale_cache: torch.Tensor | None = None
-
-    def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
-        """Extract per-head scale views from the padded content dimension.
-
-        The KV cache is packed as logical shape
-        `(num_blocks, nkv, block_size, 2 * (hs + pad))` where
-        `pad = sizeof(float32) / sizeof(cache_dtype)`.  The content dim holds
-        `[K(hs) | K_scale(pad) | V(hs) | V_scale(pad)]` per (head, slot); the
-        last `pad` elements of each half hold one float32 scale.  We create
-        strided float32 views over those bytes.  `kv_cache` must be the
-        packed logical tensor (call before any transpose), but may have HND or
-        NHD physical strides.
-
-        Scale shape: `(num_blocks, block_size, num_kv_heads)`
-        """
-        if self._k_scale_cache is not None:
-            return
-        from vllm.utils.torch_utils import get_dtype_size
-
-        num_blocks, nkv, block_size, content = kv_cache.shape
-        dtype_sz = kv_cache.element_size()
-        scale_pad = get_dtype_size(torch.float32) // dtype_sz  # e.g. 4
-        padded_hs = content // 2
-        hs = padded_hs - scale_pad
-
-        raw = kv_cache.untyped_storage()
-        base_f32 = torch.tensor([], dtype=torch.float32, device=kv_cache.device).set_(
-            raw
-        )
-
-        def to_f32_units(elements: int) -> int:
-            nbytes = elements * dtype_sz
-            assert nbytes % 4 == 0
-            return nbytes // 4
-
-        # Actual strides (in float32 units) from the tensor. The logical cache
-        # may be physically NHD, so do not assume C-contiguous HND layout.
-        strides = kv_cache.stride()
-        block_f32 = to_f32_units(strides[0])
-        head_f32 = to_f32_units(strides[1])
-        slot_f32 = to_f32_units(strides[2])
-        # Scale sits at byte offset hs within each (K, then V) content half.
-        base_off_f32 = to_f32_units(kv_cache.storage_offset())
-        k_scale_off_f32 = base_off_f32 + to_f32_units(hs)
-        v_scale_off_f32 = base_off_f32 + to_f32_units(padded_hs + hs)
-
-        # Not initialized: each scale is written with its token before any
-        # unmasked read, and an extensible KV cache backs only a prefix of
-        # num_blocks during warmup.
-        # K scales (first content half)
-        self._k_scale_cache = torch.as_strided(
-            base_f32,
-            size=(num_blocks, block_size, nkv),
-            stride=(block_f32, slot_f32, head_f32),
-            storage_offset=k_scale_off_f32,
-        )
-
-        # V scales (second content half)
-        self._v_scale_cache = torch.as_strided(
-            base_f32,
-            size=(num_blocks, block_size, nkv),
-            stride=(block_f32, slot_f32, head_f32),
-            storage_offset=v_scale_off_f32,
-        )
-        if self._set_kv_ptr_range:
-            set_triton_ptr_range(kv_cache, self._k_scale_cache, self._v_scale_cache)
-
     def fused_output_quant_supported(self, quant_key: QuantKey):
         return quant_key == kFp8StaticTensorSym
 
@@ -599,7 +557,7 @@ class TritonAttentionImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
         attn_metadata: TritonAttentionMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
@@ -662,10 +620,10 @@ class TritonAttentionImpl(AttentionImpl):
         # Per-token-head quantized KV cache: handled by the core unified
         # kernel, which dequantizes per-(token, head) inline via constexpr
         # branches (INT8 / FP8) and dispatches to the packed INT4 kernel.
-        if self._is_per_token_head_quant:
-            key_cache, value_cache = self._pth_key_value_caches(kv_cache)
-            k_scale_cache = self._k_scale_cache
-            v_scale_cache = self._v_scale_cache
+        if isinstance(kv_cache, torch.Tensor) and self._is_per_token_head_quant:
+            kv_cache = _per_token_head_views(kv_cache, self._kv_quant_mode)
+        if isinstance(kv_cache, tuple):
+            _, key_cache, k_scale_cache, value_cache, v_scale_cache = kv_cache
             q_descale = k_descale = v_descale = None
         # FP8 per-tensor / auto path (original flow).
         else:
@@ -752,20 +710,6 @@ class TritonAttentionImpl(AttentionImpl):
 
         return output
 
-    def _pth_key_value_caches(
-        self, kv_cache: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Per-token-head K/V cache views (ensures scale caches; FP8 retyped)."""
-        self._ensure_scale_caches(kv_cache)
-        padded_hs = kv_cache.shape[-1] // 2
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(padded_hs, dim=-1)
-        if self._kv_quant_mode == KVQuantMode.FP8_PER_TOKEN_HEAD:
-            key_cache = key_cache.view(self.fp8_dtype)
-            value_cache = value_cache.view(self.fp8_dtype)
-        if self._set_kv_ptr_range:
-            set_triton_ptr_range(kv_cache, key_cache, value_cache)
-        return key_cache, value_cache
-
     def _forward_encoder_attention(
         self,
         query: torch.Tensor,
@@ -820,7 +764,7 @@ class TritonAttentionImpl(AttentionImpl):
         layer: AttentionLayer,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
         slot_mapping: torch.Tensor,
     ):
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
@@ -828,10 +772,10 @@ class TritonAttentionImpl(AttentionImpl):
             # we use direct Q, K, V tensors without caching
             return
         # Reshape the input keys and values and store them in the cache.
-        if self._is_per_token_head_quant:
-            key_cache, value_cache = self._pth_key_value_caches(kv_cache)
-            k_scale_cache = self._k_scale_cache
-            v_scale_cache = self._v_scale_cache
+        if isinstance(kv_cache, torch.Tensor) and self._is_per_token_head_quant:
+            kv_cache = _per_token_head_views(kv_cache, self._kv_quant_mode)
+        if isinstance(kv_cache, tuple):
+            _, key_cache, k_scale_cache, value_cache, v_scale_cache = kv_cache
             triton_reshape_and_cache_flash_per_token_head_quant(
                 key,
                 value,
