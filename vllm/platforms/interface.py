@@ -8,6 +8,7 @@ import math
 import os
 import platform
 import sys
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 
@@ -401,10 +402,14 @@ class Platform:
         return
 
     @classmethod
-    def get_moe_backends(cls) -> dict[str, type["FusedMoEExperts"]]:
+    def get_moe_backends(
+        cls,
+    ) -> dict[str, type["FusedMoEExperts"] | Sequence[type["FusedMoEExperts"]]]:
         """Out-of-tree MoE backends by `--moe-backend` name, in the priority
-        order used by `auto`. Names are lowercase with underscores and must not
-        reuse an in-tree backend's."""
+        order used by `auto`. Each value is a `FusedMoEExperts` subclass or a
+        priority-ordered sequence of subclasses sharing one backend name.
+        Names are lowercase with underscores and must not reuse an in-tree
+        backend's."""
         return {}
 
     @classmethod

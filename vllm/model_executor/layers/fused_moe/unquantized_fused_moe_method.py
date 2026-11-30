@@ -233,11 +233,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         layer.w13_weight.data = self._maybe_pad_weight(layer.w13_weight.data)
         layer.w2_weight.data = self._maybe_pad_weight(layer.w2_weight.data)
 
-        if self.unquantized_backend in [
-            UnquantizedMoeBackend.TPU,
-            UnquantizedMoeBackend.OOT,
-        ]:
-            # OOT handles internally.
+        if self.unquantized_backend == UnquantizedMoeBackend.TPU or (
+            self.unquantized_backend == UnquantizedMoeBackend.OOT
+            and self.experts_cls is None
+        ):
+            # TPU and legacy OOT without registered experts handle internally.
             return
 
         else:
