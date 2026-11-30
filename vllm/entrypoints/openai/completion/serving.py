@@ -402,6 +402,19 @@ class OpenAIServingCompletion(GenerateBaseServing):
             else getattr(mc, "override_generation_config", {}).get("max_new_tokens")
         )
 
+    def _needs_echo_offsets(self, request: CompletionRequest) -> bool:
+        as_token_ids = request.return_tokens_as_token_ids
+        return bool(
+            request.echo
+            and request.logprobs is not None
+            and not request.return_token_ids
+            and not (
+                self.return_tokens_as_token_ids
+                if as_token_ids is None
+                else as_token_ids
+            )
+        )
+
     async def render_completion_request(
         self,
         request: CompletionRequest,
@@ -421,10 +434,10 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
         self._preflight(request.n or 1)
 
-        # Raw tokenizer spans are a render-endpoint field. Generation retains
-        # only spans relative to the echoed prompt.
-        if request.return_token_offsets:
+        retain_offsets = self._needs_echo_offsets(request)
+        if retain_offsets or request.return_token_offsets:
             request = request.model_copy(update={"return_token_offsets": False})
+            request._retain_echo_offsets = retain_offsets
         return await self.online_renderer.render_completion(request)
 
     async def create_completion(
@@ -575,14 +588,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
                 echo_offsets = None
                 if (
-                    request.echo
-                    and request.logprobs is not None
-                    and not request.return_token_ids
-                    and not (
-                        request.return_tokens_as_token_ids
-                        if request.return_tokens_as_token_ids is not None
-                        else self.return_tokens_as_token_ids
-                    )
+                    self._needs_echo_offsets(request)
                     and tokenizer is not None
                     and final_res.prompt is not None
                 ):
@@ -762,15 +768,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                                 if request.logprobs is not None
                                 else None
                             )
-                        if (
-                            request.logprobs is not None
-                            and not request.return_token_ids
-                            and not (
-                                request.return_tokens_as_token_ids
-                                if request.return_tokens_as_token_ids is not None
-                                else self.return_tokens_as_token_ids
-                            )
-                        ):
+                        if self._needs_echo_offsets(request):
                             echo_boundary = len(echo_token_ids), len(prompt_text)
                             if (
                                 prompt_idx not in prompt_text_offsets
