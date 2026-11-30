@@ -399,6 +399,8 @@ class FlexAttentionMetadata:
     sliding_window: int | None = None
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
     block_sparsity_hint: BlockSparsityHint | None = None
+    # Shared only by encoder layers in this batch that alternate window sizes.
+    encoder_masks_by_window: dict[int | None, BlockMask] | None = None
     # Reference Sliding Window Attention (R-SWA): per-request prefix length
     # (prompt/image tokens stay globally visible) plus a sliding window over
     # generated tokens. Both must be set to enable.
@@ -506,10 +508,12 @@ class FlexAttentionMetadata:
         if self.sliding_window is None:
             raise ValueError("sliding_window must be set for sliding window attention")
 
+        window = self.sliding_window
+
         def sliding_window_mask_mod(
             b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
         ):
-            return torch.abs(q_idx - kv_idx) < self.sliding_window
+            return torch.abs(q_idx - kv_idx) < window
 
         def final_mask_mod(
             b: torch.Tensor,
@@ -802,11 +806,14 @@ class FlexAttentionMetadata:
         return BlockMask.from_kv_blocks(**block_mask_kwargs)
 
     def build_block_mask(self) -> BlockMask:
+        cache = self.encoder_masks_by_window
+        if cache is not None and self.sliding_window in cache:
+            return cache[self.sliding_window]
         mask_mod = self.get_mask_mod()
         kv_len = (
             self.total_cache_tokens if self.uses_paged_kv else self.num_actual_tokens
         )
-        return create_block_mask_compiled(
+        mask = create_block_mask_compiled(
             mask_mod,
             None,
             None,
@@ -815,6 +822,10 @@ class FlexAttentionMetadata:
             device=self.block_table.device,
             BLOCK_SIZE=(self.q_block_size, self.kv_block_size),
         )
+
+        if cache is not None:
+            cache[self.sliding_window] = mask
+        return mask
 
     def __post_init__(self):
         # Create a lookup mapping from query indices -> request number
@@ -860,6 +871,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         sliding_windows = {
             getattr(layer.impl, "sliding_window", None) for layer in layers.values()
         }
+        self.mixed_encoder_windows = not uses_paged_kv and len(sliding_windows) > 1
         self.sliding_window = (
             sliding_windows.pop() if len(sliding_windows) == 1 else None
         )
@@ -1003,7 +1015,14 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         """Create the metadata `build` returns and builds the block mask of. A
         subclass may return its own subclass, e.g. with another `get_mask_mod`
         and extra fields filled from this builder."""
-        return FlexAttentionMetadata(**kwargs)
+        metadata = FlexAttentionMetadata(**kwargs)
+        if (
+            self.mixed_encoder_windows
+            and not metadata.mm_prefix_range
+            and metadata.rswa_window is None
+        ):
+            metadata.encoder_masks_by_window = {}
+        return metadata
 
     def build(
         self,

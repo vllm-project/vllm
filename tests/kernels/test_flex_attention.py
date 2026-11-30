@@ -15,6 +15,7 @@ from tests.v1.attention.utils import (
 )
 from vllm.config import AttentionConfig
 from vllm.model_executor.layers.attention import Attention
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.flex_attention import (
     BlockSparsityHint,
     FlexAttentionMetadataBuilder,
@@ -56,6 +57,46 @@ def test_flex_attention_explicit_block_sizes_override_encoder_defaults():
     assert block_sizes == (64, 32)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_encoder_masks_reused_within_batch():
+    device = torch.device("cuda")
+    config = create_vllm_config(max_model_len=256, block_size=16)
+    encoder = AttentionType.ENCODER_ONLY
+    with (
+        registered_attention_layers(config, ["full"], encoder),
+        registered_attention_layers(config, ["local"], encoder, sliding_window=8),
+    ):
+        builder = FlexAttentionMetadataBuilder(
+            create_standard_kv_cache_spec(config),
+            ["full", "local"],
+            config,
+            device,
+        )
+
+    def build(lengths):
+        common = create_common_attn_metadata(
+            BatchSpec(seq_lens=lengths, query_lens=lengths), 16, device
+        )
+        return builder.build(0, common)
+
+    # Same token count, different packed sequence boundaries.
+    for lengths in ([240, 16], [16, 240]):
+        meta = build(lengths)
+        full = meta.block_mask
+        assert full is not None
+        meta.sliding_window = 8
+        local = meta.build_block_mask()
+        meta.sliding_window = None
+        assert meta.build_block_mask() is full
+        q = torch.tensor(0, device=device)
+        kv = torch.tensor([7, 8, 16], device=device)
+        assert local.mask_mod(q, q, q, kv).tolist() == [True, False, False]
+        allowed = full.mask_mod(q, q, q, kv).tolist()
+        assert allowed == [True, True, lengths[0] > 16]
+        meta.sliding_window = 8
+        assert meta.build_block_mask() is local
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="CUDA not available",
@@ -87,8 +128,8 @@ def test_compiled_block_masks_survive_subsequent_builds():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or TORCH_VERSION < MINIMUM_TORCH_VERSION,
-    reason="CUDA not available or PyTorch version < 2.7",
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
 )
 def test_flex_attention_full_cudagraphs(vllm_runner):
     """Test the numerics for flex attention full cudagraphs support."""
@@ -267,7 +308,12 @@ def test_flex_attention_vs_default_backend(vllm_runner):
 )
 @pytest.mark.parametrize("enforce_eager", [True, False])
 @pytest.mark.parametrize(
-    "model_name", ["BAAI/bge-base-en-v1.5", "google/embeddinggemma-2"]
+    "model_name",
+    [
+        "BAAI/bge-base-en-v1.5",
+        "google/embeddinggemma-2",
+        "Alibaba-NLP/gte-modernbert-base",
+    ],
 )
 def test_encoder_flex_attention_vs_default_backend(
     vllm_runner, enforce_eager, model_name
