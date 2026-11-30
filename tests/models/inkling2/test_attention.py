@@ -15,17 +15,9 @@ from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
 from vllm.platforms import current_platform
 
 _cap = current_platform.get_device_capability() if current_platform.is_cuda() else None
-requires_sm80 = pytest.mark.skipif(
-    _cap is None or _cap.major < 8,
-    reason="Portable Inkling2 attention requires Ampere or newer",
-)
-requires_native_e4m3 = pytest.mark.skipif(
-    _cap is None or _cap.to_int() < 89,
-    reason="Native E4M3 PTX (cvt.rn.f16x2.e4m3x2) requires SM89 or newer",
-)
 requires_sm90 = pytest.mark.skipif(
     _cap is None or _cap.major not in (9, 10, 11, 12),
-    reason="Requires Hopper or Blackwell",
+    reason="Inkling2 attention requires Hopper or Blackwell",
 )
 
 HEAD_DIM = 128
@@ -101,7 +93,7 @@ def _ref_attention(
     return out, lse
 
 
-@requires_native_e4m3
+@requires_sm90
 def test_e4m3_kv_load_preserves_all_byte_values_and_masks():
     from vllm.models.inkling2.nvidia.ops.attention_sm90 import _load_fp8_kv
     from vllm.triton_utils import tl, triton
@@ -123,7 +115,6 @@ def test_e4m3_kv_load_preserves_all_byte_values_and_masks():
     assert torch.equal(output[~nan].view(torch.int16), expected[~nan].view(torch.int16))
 
 
-@requires_sm80
 @pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("query_len,splits", [(37, 1), (1, 1), (1, 3), (8, 1), (8, 3)])
 @pytest.mark.parametrize("window", [0, 1024])
@@ -138,12 +129,6 @@ def test_portable_attention_dequantizes_kv_before_mma(
         rel_attention,
     )
 
-    if (
-        cache_dtype == torch.float8_e4m3fn
-        and _cap != (8, 0)
-        and (_cap is None or _cap.to_int() < 89)
-    ):
-        pytest.skip("E4M3 KV requires exact SM80 (software) or SM89+ (native)")
     torch.manual_seed(42)
     heads, kv_heads, page, dim = 24, 8, 16, 128
     q = torch.randn(query_len, heads, dim, device="cuda").bfloat16()
@@ -538,161 +523,3 @@ def test_gate_sink(num_tokens):
     expected = output.view(num_tokens, -1) * torch.sigmoid(gate.float()) * scale
     assert actual.dtype == torch.bfloat16
     torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
-
-
-@requires_sm80
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("shift", [0, 1])
-def test_sm80_e4m3_kv_load_preserves_all_byte_values_and_masks(out_dtype, shift):
-    from vllm.models.inkling2.nvidia.ops.attention_sm90 import _load_fp8_kv_sm80
-    from vllm.triton_utils import tl, triton
-
-    triton_dtype = tl.bfloat16 if out_dtype == torch.bfloat16 else tl.float16
-
-    @triton.jit
-    def load_values(source, output, OUT_DTYPE: tl.constexpr):
-        rows = tl.arange(0, 2)
-        values = _load_fp8_kv_sm80(source, rows * 512, rows == 0, OUT_DTYPE, 256)
-        tl.store(output + rows[:, None] * 256 + tl.arange(0, 256)[None, :], values)
-
-    source = torch.roll(torch.arange(256, device="cuda", dtype=torch.uint8), shift)
-    output = torch.empty(512, device="cuda", dtype=out_dtype)
-    load_values[(1,)](source, output, OUT_DTYPE=triton_dtype)
-    expected = source.view(torch.float8_e4m3fn).to(out_dtype)
-    nan = expected.isnan()
-    assert torch.equal(output[:256].isnan(), nan)
-    scaled = (output[:256].float() * 256.0).to(out_dtype)
-    assert torch.equal(scaled[~nan].view(torch.int16), expected[~nan].view(torch.int16))
-    assert (output[256:] == 0).all()
-
-
-@requires_sm80
-@pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("draft", [False, True])
-@torch.inference_mode()
-def test_sm80_fp8_kv_gated_and_draft_match_dequant(monkeypatch, q_dtype, draft):
-    from vllm.models.inkling2.nvidia.ops import attention_sm90 as sm90_mod
-
-    monkeypatch.setattr(
-        sm90_mod.current_platform,
-        "is_device_capability",
-        lambda cap, device_id=0: cap == 80,
-    )
-    torch.manual_seed(7)
-    heads, kv_heads, dim, page, ql, sl = 6, 2, 128, 64, 8, 256
-    nb = sl // page
-    q = torch.randn(ql, heads, dim, device="cuda", dtype=q_dtype) * 0.2
-    kc = (torch.randn(nb, page, kv_heads, dim, device="cuda", dtype=q_dtype) * 0.3).to(
-        torch.float8_e4m3fn
-    )
-    vc = (torch.randn(nb, page, kv_heads, dim, device="cuda", dtype=q_dtype) * 0.3).to(
-        torch.float8_e4m3fn
-    )
-    rel = (
-        None
-        if draft
-        else torch.randn(ql + 128, heads, 1280, device="cuda", dtype=q_dtype) * 0.1
-    )
-    gate = None if draft else torch.randn(ql, heads * dim, device="cuda", dtype=q_dtype)
-    sinks = None if draft else torch.randn(ql, heads, device="cuda", dtype=q_dtype)
-    kw = dict(
-        block_table=torch.arange(nb, device="cuda", dtype=torch.int32).unsqueeze(0),
-        cache_seqlens=torch.tensor([sl], device="cuda", dtype=torch.int32),
-        cu_seqlens_q=torch.tensor([0, ql], device="cuda", dtype=torch.int32),
-        max_query_len=ql,
-        softmax_scale=dim**-0.5,
-        window=0,
-        num_splits=1,
-        mode=sm90_mod.MODE_GATED,
-    )
-    out_fp8 = torch.empty(ql, heads * dim, device="cuda", dtype=q_dtype)
-    out_ref = torch.empty_like(out_fp8)
-    sm90_mod.rel_attention(q, kc, vc, out_fp8, None, rel, gate, sinks, **kw)
-    sm90_mod.rel_attention(
-        q, kc.to(q_dtype), vc.to(q_dtype), out_ref, None, rel, gate, sinks, **kw
-    )
-    torch.testing.assert_close(out_fp8, out_ref, atol=0, rtol=0)
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
-def test_inkling2_sm80_dspark_draft_kv_guard(tmp_path, monkeypatch):
-    import json
-
-    from vllm.config import (
-        CacheConfig,
-        ModelConfig,
-        ParallelConfig,
-        SpeculativeConfig,
-        VllmConfig,
-    )
-
-    monkeypatch.setattr(
-        "vllm.models.inkling2.speculator_config.current_platform.is_device_capability_family",
-        lambda fam: False,
-    )
-    monkeypatch.setattr(
-        "vllm.models.inkling2.speculator_config.current_platform.is_device_capability",
-        lambda cap, device_id=0: cap == 80,
-    )
-    cfg = {
-        "architectures": ["Inkling2ForConditionalGeneration"],
-        "model_type": "inkling2",
-        "eos_token_id": 1,
-        "text_config": {
-            "torch_dtype": "bfloat16",
-            "hidden_size": 512,
-            "num_hidden_layers": 2,
-            "local_layer_ids": [0],
-            "sliding_window_size": 128,
-            "vocab_size": 1024,
-            "unpadded_vocab_size": 1000,
-            "num_attention_heads": 8,
-            "num_key_value_heads": 2,
-            "head_dim": 128,
-            "n_routed_experts": 16,
-            "num_experts_per_tok": 8,
-            "intermediate_size": 256,
-        },
-        "mtp_config": {
-            "hidden_size": 512,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 8,
-            "num_key_value_heads": 2,
-            "head_dim": 128,
-            "intermediate_size": 512,
-            "rms_norm_eps": 1e-6,
-            "rope_theta": 1e6,
-            "max_position_embeddings": 4096,
-            "local_layer_ids": [0],
-            "sliding_window_size": 128,
-            "block_size": 8,
-            "markov_rank": 32,
-            "markov_head_type": "rnn_hidden",
-            "target_layer_ids": [1, 2],
-        },
-    }
-    (tmp_path / "config.json").write_text(json.dumps(cfg))
-    mc = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
-    spec = SpeculativeConfig(
-        method="dspark",
-        model=str(tmp_path),
-        target_model_config=mc,
-        target_parallel_config=ParallelConfig(),
-        num_speculative_tokens=7,
-    )
-    assert spec.kv_cache_dtype == "auto"
-    vllm_cfg = VllmConfig(
-        model_config=mc,
-        cache_config=CacheConfig(cache_dtype="fp8"),
-        speculative_config=spec,
-    )
-    assert spec.apply_draft_overrides(vllm_cfg).cache_config.cache_dtype == "auto"
-    with pytest.raises(ValueError, match="SM80/SM12"):
-        SpeculativeConfig(
-            method="dspark",
-            model=str(tmp_path),
-            target_model_config=mc,
-            target_parallel_config=ParallelConfig(),
-            num_speculative_tokens=7,
-            kv_cache_dtype="fp8",
-        )

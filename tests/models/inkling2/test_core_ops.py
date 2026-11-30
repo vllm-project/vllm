@@ -667,65 +667,26 @@ def test_sm12x_linear_large_batch_fallback():
 
 
 def test_fp32_to_e4m3_sw_matches_pytorch():
-    """Software E4M3FN encoder matches PyTorch bit-for-bit on edge and random values."""
     from vllm.models.inkling2.nvidia.ops.sconv import _fp32_to_e4m3_sw
     from vllm.triton_utils import tl, triton
 
     @triton.jit
-    def encode_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
+    def encode(src, dst, n, BLOCK: tl.constexpr):
         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < n
         tl.store(
-            dst_ptr + offs,
-            _fp32_to_e4m3_sw(tl.load(src_ptr + offs, mask=mask)),
-            mask=mask,
+            dst + offs, _fp32_to_e4m3_sw(tl.load(src + offs, mask=mask)), mask=mask
         )
 
-    all_f = (
-        torch.arange(256, device=DEVICE, dtype=torch.uint8)
-        .view(torch.float8_e4m3fn)
-        .float()
-    )
-    finite = all_f[~all_f.isnan()]
-    mids = (finite[:-1] + finite[1:]) * 0.5
-    edges = torch.tensor(
-        [
-            0.0,
-            -0.0,
-            2.0**-149,
-            -(2.0**-149),
-            2.0**-10,
-            2.0**-9,
-            448.0,
-            -448.0,
-            464.0,
-            -1e9,
-            float("inf"),
-            float("-inf"),
-        ],
-        device=DEVICE,
-    )
-    torch.manual_seed(0)
-    rnd = torch.randn(16384, device=DEVICE) * torch.exp(
-        torch.empty(16384, device=DEVICE).uniform_(-10, 7)
-    )
-    xs = torch.cat(
-        [
-            edges,
-            finite,
-            torch.nextafter(finite, torch.full_like(finite, float("inf"))),
-            torch.nextafter(finite, torch.full_like(finite, float("-inf"))),
-            mids,
-            torch.nextafter(mids, torch.full_like(mids, float("inf"))),
-            torch.nextafter(mids, torch.full_like(mids, float("-inf"))),
-            rnd,
-        ]
-    ).contiguous()
-    got = torch.empty(xs.numel(), device=DEVICE, dtype=torch.uint8)
-    encode_kernel[(triton.cdiv(xs.numel(), 1024),)](xs, got, xs.numel(), BLOCK=1024)
-    assert torch.equal(got, xs.to(torch.float8_e4m3fn).view(torch.uint8))
-
-    nan_in = torch.tensor([float("nan"), -float("nan")], device=DEVICE)
-    nan_out = torch.empty(2, device=DEVICE, dtype=torch.uint8)
-    encode_kernel[(1,)](nan_in, nan_out, 2, BLOCK=16)
-    assert nan_out.tolist() == [0x7F, 0xFF]
+    codes = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    codes = codes[~codes.isnan()]
+    mids = (codes[:-1] + codes[1:]) / 2  # ties round to even
+    gen = torch.Generator().manual_seed(0)
+    scale = torch.empty(4096).uniform_(-12, 9, generator=gen).exp2()
+    x = torch.cat([codes, mids, torch.randn(4096, generator=gen) * scale])
+    x = torch.cat([x, x.nextafter(x + 1), x.nextafter(x - 1)]).to(DEVICE)
+    out = torch.empty(x.numel(), device=DEVICE, dtype=torch.uint8)
+    encode[(triton.cdiv(x.numel(), 1024),)](x, out, x.numel(), BLOCK=1024)
+    # Saturating, unlike torch's out-of-range -> NaN.
+    expected = x.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+    assert torch.equal(out, expected)

@@ -38,6 +38,7 @@ def _sigmoid(x):
 @triton.jit
 def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
     # Load each E4M3 pair once, retaining 16-bit packing for BF16 MMA order.
+    # A uint8 cache (no native E4M3 cvt, SM8x) decodes at 2^-8 scale.
     half = tl.arange(0, D // 2)
     pair = tl.load(
         ptr.to(tl.pointer_type(tl.uint16))
@@ -46,49 +47,35 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
         mask=mask[:, None],
         other=0,
     )
-    lo, hi = tl.inline_asm_elementwise(
-        "{ .reg .b32 pair; cvt.rn.f16x2.e4m3x2 pair, $2; mov.b32 {$0, $1}, pair; }",
-        "=h,=h,h",
-        [pair],
-        dtype=(tl.float16, tl.float16),
-        is_pure=True,
-        pack=1,
-    )
-    return tl.interleave(lo, hi).to(dtype)
-
-
-@triton.jit
-def _load_fp8_kv_sm80(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
-    # Packed SM80 PTX decode: E4M3FN pair -> FP16(val * 2^-8) -> dtype.
-    # Caller absorbs the 256.0 factor once in qk_scale (K) and output (V).
-    half = tl.arange(0, D // 2)
-    pair = tl.load(
-        ptr.to(tl.pointer_type(tl.uint16))
-        + tl.multiple_of(offsets // 2, D // 2)[:, None]
-        + half[None, :],
-        mask=mask[:, None],
-        other=0,
-    )
-    lo, hi = tl.inline_asm_elementwise(
-        """{
-            .reg .b32 t, s, m, n, f16x2;
+    if ptr.dtype.element_ty == tl.uint8:
+        # Shift each byte into FP16 (exponent bias 15 vs 7, hence 2^-8).
+        # NaN (0x7F) is not kept; the software encoder never writes it.
+        lo, hi = tl.inline_asm_elementwise(
+            """{
+            .reg .b32 t, s, m;
             cvt.u32.u16 t, $2;
             prmt.b32 t, t, 0, 0x1404;
             and.b32 s, t, 0x80008000;
             and.b32 m, t, 0x7F007F00;
             shr.u32 m, m, 1;
-            add.u32 n, m, 0x00800080;
-            and.b32 n, n, 0x40004000;
-            or.b32 f16x2, s, m;
-            or.b32 f16x2, f16x2, n;
-            mov.b32 {$0, $1}, f16x2;
-        }""",
-        "=h,=h,h",
-        [pair],
-        dtype=(tl.float16, tl.float16),
-        is_pure=True,
-        pack=1,
-    )
+            or.b32 t, s, m;
+            mov.b32 {$0, $1}, t;
+            }""",
+            "=h,=h,h",
+            [pair],
+            dtype=(tl.float16, tl.float16),
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        lo, hi = tl.inline_asm_elementwise(
+            "{ .reg .b32 pair; cvt.rn.f16x2.e4m3x2 pair, $2; mov.b32 {$0, $1}, pair; }",
+            "=h,=h,h",
+            [pair],
+            dtype=(tl.float16, tl.float16),
+            is_pure=True,
+            pack=1,
+        )
     return tl.interleave(lo, hi).to(dtype)
 
 
@@ -131,7 +118,6 @@ def _rel_attention_kernel(
     MODE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    SW_FP8: tl.constexpr = False,
 ):
     TOKENS: tl.constexpr = BLOCK_M // G
     E_PAD: tl.constexpr = E + 256
@@ -181,7 +167,7 @@ def _rel_attention_kernel(
         rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
         rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
 
-    qk_scale = softmax_scale * (256.0 * LOG2E if SW_FP8 else LOG2E)
+    qk_scale = softmax_scale * LOG2E
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, D], tl.float32)
@@ -195,9 +181,7 @@ def _rel_attention_kernel(
         kv_ptrs = (
             page.to(tl.int64) * stride_kv_blk + (keys % PAGE) * stride_kv_slot + kv_off
         )
-        if SW_FP8:
-            k = _load_fp8_kv_sm80(K, kv_ptrs, key_valid, q.dtype, D).T
-        elif K.dtype.element_ty.primitive_bitwidth == 8:
+        if K.dtype.element_ty.primitive_bitwidth == 8:
             k = _load_fp8_kv(K, kv_ptrs, key_valid, q.dtype, D).T
         else:
             k = tl.load(
@@ -220,9 +204,7 @@ def _rel_attention_kernel(
         alpha = tl.exp2(m_i - m_safe)
         p = tl.exp2(s - m_safe[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
-        if SW_FP8:
-            v = _load_fp8_kv_sm80(V, kv_ptrs, key_valid, q.dtype, D)
-        elif V.dtype.element_ty.primitive_bitwidth == 8:
+        if V.dtype.element_ty.primitive_bitwidth == 8:
             v = _load_fp8_kv(V, kv_ptrs, key_valid, q.dtype, D)
         else:
             v = tl.load(
@@ -234,9 +216,10 @@ def _rel_attention_kernel(
         m_i = m_new
 
     empty = l_i == 0.0
-    o = acc / tl.where(empty, 1.0, l_i)[:, None]
-    if SW_FP8:
-        o = o * 256.0
+    denom = l_i
+    if V.dtype.element_ty == tl.uint8:
+        denom = l_i * (1.0 / 256.0)  # undo the 2^-8 software E4M3 decode of V
+    o = acc / tl.where(empty, 1.0, denom)[:, None]
     lse2 = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
     if MODE == 0:
         tl.store(
@@ -309,17 +292,6 @@ def rel_attention(
     drafting; a single split); `MODE_PARTIAL` the fp32 `out`
     `(S, T, H, D)` and log2 `lse` `(S, T, H)` partials.
     """
-    assert key_cache.dtype == value_cache.dtype
-    assert key_cache.dtype != torch.uint8, "pass float8_e4m3fn, not raw uint8"
-    sw_fp8 = (
-        key_cache.dtype == torch.float8_e4m3fn
-        and current_platform.is_device_capability(
-            80, device_id=key_cache.device.index or 0
-        )
-    )
-    if sw_fp8:
-        key_cache = key_cache.view(torch.uint8)
-        value_cache = value_cache.view(torch.uint8)
     num_tokens, num_heads, head_dim = q.shape
     page, num_kv_heads = key_cache.shape[1:3]
     group = num_heads // num_kv_heads
@@ -342,11 +314,16 @@ def rel_attention(
     if lse is None:
         lse = out
     block_m = _block_m(max_query_len, group)
-    if sw_fp8 and block_m > 64 and group <= 64:
-        # Cap BM at 64 for SM80 software E4M3 decode to avoid register spills
-        # in the 8-warp BM=128 tile.
-        block_m = 64
-    assert block_m >= group, f"group {group} exceeds max BLOCK_M {block_m}"
+    num_stages = 2
+    if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+        # SM8x: software E4M3 decode at 2^-8 (K rescaled here, V in the
+        # kernel). Its extra registers spill at BLOCK_M 128, and at 64 with
+        # two stages.
+        key_cache = key_cache.view(torch.uint8)
+        value_cache = value_cache.view(torch.uint8)
+        softmax_scale *= 256.0
+        block_m = min(block_m, 64)
+        num_stages = 1 if block_m == 64 else 2
     tokens_per_tile = block_m // group
     num_reqs = cache_seqlens.shape[0]
     grid = (
@@ -397,7 +374,6 @@ def rel_attention(
         MODE=mode,
         BLOCK_M=block_m,
         BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
-        SW_FP8=sw_fp8,
         num_warps=8 if block_m >= 128 else 4,
-        num_stages=1 if (sw_fp8 and block_m >= 64) else 2,
+        num_stages=num_stages,
     )
