@@ -17,12 +17,12 @@ namespace {
 // On GB10 (SM121) these FP8 GEMMs slow down 2-3x once A and B are both large:
 // an 8192 x 16384 x 5120 GEMM (40 MiB of A, 80 MiB of B) runs at 54 TFLOP/s
 // against 170 when split. Rows are independent, so a problem with more than
-// 12 MiB of A and more than 16 MiB of B runs as row slices of at most 8 MiB of
+// 12 MiB of A and more than 17 MiB of B runs as row slices of at most 8 MiB of
 // A, but at least 1024 rows to keep the SMs busy. With a smaller B there is no
 // slowdown and slicing only costs throughput. The output is the same bit for
 // bit.
 constexpr int64_t kGb10SplitABytes = 12 << 20;
-constexpr int64_t kGb10SplitBBytes = 16 << 20;
+constexpr int64_t kGb10SplitBBytes = 17 << 20;
 constexpr int64_t kGb10SliceABytes = 8 << 20;
 constexpr int64_t kGb10MinSliceRows = 1024;
 

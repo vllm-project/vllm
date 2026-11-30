@@ -40,7 +40,7 @@ MNK_FACTORS = [
     (512, 24576, 128),
 ]
 
-# More than 12 MiB of A and 16 MiB of B, which the GB10 FP8 path splits into row
+# More than 12 MiB of A and 17 MiB of B, which the GB10 FP8 path splits into row
 # slices: 2048 rows for K = 4096, the 1024-row minimum for K = 8192; both leave
 # a partial last slice.
 MANY_ROWS_MNK_FACTORS = [
