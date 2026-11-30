@@ -397,8 +397,6 @@ impl FromStr for ForwardHeaderName {
 #[derive(Educe, Clone, PartialEq, Eq, Serialize)]
 #[educe(Debug)]
 pub struct ServerConfig {
-    /// Request headers to relay to the generation backend.
-    pub forward_request_headers: Vec<ForwardHeaderName>,
     /// Backend model identifier used for engine-core loading.
     pub model: String,
     /// Model revision on the Hugging Face Hub (branch, tag, or commit SHA).
@@ -468,6 +466,8 @@ pub struct ServerConfig {
     /// Optional maximum number of top log probabilities accepted by the
     /// frontend. `None` delegates to the text layer default.
     pub max_logprobs: Option<i32>,
+    /// Request headers to relay to the generation backend.
+    pub forward_request_headers: Vec<ForwardHeaderName>,
     /// HTTP/API-server behavior switches.
     pub api_server_options: ApiServerOptions,
     /// What `system_fingerprint` reports on chat and completion responses.

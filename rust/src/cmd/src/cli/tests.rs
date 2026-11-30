@@ -4265,7 +4265,6 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
     expect![[r#"
         FrontendConfig {
             server: ServerConfig {
-                forward_request_headers: [],
                 model: "Qwen/Qwen3-0.6B",
                 revision: None,
                 tokenizer: None,
@@ -4299,6 +4298,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 mm_processor_kwargs: {},
                 chat_template_content_format: Auto,
                 max_logprobs: None,
+                forward_request_headers: [],
                 api_server_options: ApiServerOptions {
                     enable_log_requests: false,
                     log_outputs: OutputLogConfig {
@@ -4425,7 +4425,6 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
     expect![[r#"
         FrontendConfig {
             server: ServerConfig {
-                forward_request_headers: [],
                 model: "Qwen/Qwen3-0.6B",
                 revision: None,
                 tokenizer: None,
@@ -4459,6 +4458,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 mm_processor_kwargs: {},
                 chat_template_content_format: Auto,
                 max_logprobs: None,
+                forward_request_headers: [],
                 api_server_options: ApiServerOptions {
                     enable_log_requests: false,
                     log_outputs: OutputLogConfig {
@@ -4689,7 +4689,6 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
     expect![[r#"
         FrontendConfig {
             server: ServerConfig {
-                forward_request_headers: [],
                 model: "Qwen/Qwen3-0.6B",
                 revision: None,
                 tokenizer: None,
@@ -4722,6 +4721,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 mm_processor_kwargs: {},
                 chat_template_content_format: Auto,
                 max_logprobs: None,
+                forward_request_headers: [],
                 api_server_options: ApiServerOptions {
                     enable_log_requests: false,
                     log_outputs: OutputLogConfig {

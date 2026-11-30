@@ -35,12 +35,12 @@ pub(crate) fn hash_api_key(api_key: &str) -> ApiKeyHash {
 
 /// Shared router state for the minimal single-model OpenAI server.
 pub struct AppState {
-    pub(crate) forward_request_headers: Vec<crate::ForwardHeaderName>,
     /// All public model IDs served by this frontend. The first entry is the
     /// primary ID used in responses; all entries are valid in requests.
     served_model_names: Vec<String>,
     /// Shared chat facade used by all requests.
     pub chat: ChatLlm,
+    pub(crate) forward_request_headers: Vec<crate::ForwardHeaderName>,
     /// HTTP/API-server behavior switches.
     pub api_server_options: ApiServerOptions,
     /// `system_fingerprint` of chat and completion responses, fixed at
@@ -87,9 +87,9 @@ impl AppState {
             "served_model_names must not be empty"
         );
         Self {
-            forward_request_headers: Vec::new(),
             served_model_names,
             chat,
+            forward_request_headers: Vec::new(),
             api_server_options: ApiServerOptions::default(),
             system_fingerprint: None,
             cors: CorsConfig::default(),

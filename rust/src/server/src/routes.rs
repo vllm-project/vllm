@@ -131,16 +131,14 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 
-    let generation = |route: MethodRouter<Arc<AppState>>| {
-        if state.forward_request_headers.is_empty() {
-            return route;
-        }
-        let invalid_header = |message: String| invalid_request!("{message}").into_response();
-        route.route_layer(from_fn_with_state(
-            (state.clone(), invalid_header),
-            middleware::forward_request_headers,
-        ))
-    };
+    let mut generation = Router::new()
+        .route("/v1/completions", post(openai::completions))
+        .route("/v1/chat/completions", post(openai::chat_completions))
+        .route("/v1/responses", post(openai::create_responses))
+        .route(
+            "/generative_scoring",
+            post(generative_scoring::generative_scoring),
+        );
     let mut router = Router::new()
         // Health & monitoring
         .route("/health", get(health::health))
@@ -149,11 +147,6 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/version", get(version::version))
         // OpenAI-compatible endpoints
         .route("/v1/models", get(openai::list_models))
-        .route("/v1/completions", generation(post(openai::completions)))
-        .route(
-            "/v1/chat/completions",
-            generation(post(openai::chat_completions)),
-        )
         // TODO: implement the Anthropic Messages API.
         .route("/v1/messages", post(not_supported))
         .route("/v1/messages/count_tokens", post(not_supported))
@@ -162,7 +155,6 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         // TODO: implement elastic EP scaling.
         .route("/scale_elastic_ep", post(not_supported))
         .route("/is_scaling_elastic_ep", post(not_supported))
-        .route("/v1/responses", generation(post(openai::create_responses)))
         .route(
             "/v1/responses/{response_id}",
             get(openai::retrieve_response),
@@ -170,10 +162,6 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route(
             "/v1/responses/{response_id}/cancel",
             post(openai::cancel_response),
-        )
-        .route(
-            "/generative_scoring",
-            generation(post(generative_scoring::generative_scoring)),
         )
         // vLLM specific endpoints
         .route("/tokenize", post(tokenize::tokenize))
@@ -193,21 +181,17 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             "The model does not support the structured decision API",
         ),
     ] {
-        router = router.route(
-            path,
-            if state.decisions().is_some() {
-                generation(handler)
-            } else {
-                post(move || async move { not_implemented(unsupported.to_owned()) })
-            },
-        );
+        if state.decisions().is_some() {
+            generation = generation.route(path, handler);
+        } else {
+            router = router.route(
+                path,
+                post(move || async move { not_implemented(unsupported.to_owned()) }),
+            );
+        }
     }
 
-    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 4] = [
-        (
-            "/inference/v1/generate",
-            generation(post(inference::generate)),
-        ),
+    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 3] = [
         (
             "/inference/v1/abort_requests",
             post(inference::abort_requests),
@@ -221,7 +205,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             post(render::render_completion::<AppState>),
         ),
     ];
+    let generate_path = "/inference/v1/generate";
     if gates.scale_out {
+        generation = generation.route(generate_path, post(inference::generate));
         for (path, handler) in scale_out_routes {
             router = router.route(path, handler);
         }
@@ -231,6 +217,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         }
     } else {
         info!("{SCALE_OUT_DISABLED_MESSAGE}");
+        router = router.route(generate_path, post(disabled_scale_out));
         for (path, _) in scale_out_routes {
             router = router.route(path, post(disabled_scale_out));
         }
@@ -238,6 +225,12 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             router = router.route(path, post(disabled_scale_out));
         }
     }
+
+    router = router.merge(middleware::with_forwarded_headers(
+        generation,
+        &state,
+        |message| invalid_request!("{message}").into_response(),
+    ));
 
     // Process checkpoint lifecycle, which requires sleep mode.
     if has_engine_core
