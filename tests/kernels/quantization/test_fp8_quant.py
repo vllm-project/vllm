@@ -81,8 +81,8 @@ def test_dynamic_per_token_fp8_quant_zero_tokens() -> None:
     x = torch.empty((0, 16), device="cuda", dtype=torch.float16)
     out, scales = ops.scaled_fp8_quant(x, use_per_token_if_dynamic=True)
     assert out.shape == x.shape
+    assert out.dtype == FP8_DTYPE
     assert scales.shape == (0, 1)
-    assert torch.ones((), device=x.device).item() == 1
 
 
 def test_static_fp8_quant_empty_batch_validates_scale() -> None:
@@ -98,6 +98,16 @@ def test_static_fp8_quant_empty_batch_per_channel_scale() -> None:
     out, out_scale = ops.scaled_fp8_quant(x, scale=scale, group_shape=(-1, 1))
     assert out.shape == x.shape
     assert torch.all(out_scale == 1)
+
+
+@pytest.mark.parametrize("group_shape", [(0, 1), (1, 0)])
+def test_static_fp8_quant_rejects_zero_group_shape(
+    group_shape: tuple[int, int],
+) -> None:
+    x = torch.empty((2, 16), device="cuda", dtype=torch.float16)
+    scale = torch.ones(16, device=x.device, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="group_shape dimensions must be positive"):
+        ops.scaled_fp8_quant(x, scale=scale, group_shape=group_shape)
 
 
 def test_dynamic_per_tensor_fp8_quant_empty_input_requires_scale_storage() -> None:

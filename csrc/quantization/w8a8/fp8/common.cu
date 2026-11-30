@@ -275,6 +275,7 @@ void static_scaled_fp8_quant(
   const int hidden_size = input.size(-1);  // N (columns)
   const bool per_tensor = scale.dim() == 0 || scale.numel() == 1;
   if (hidden_size == 0) {
+    // A zero width prevents inferring the token count from numel.
     STD_TORCH_CHECK(per_tensor, "zero-width input requires a per-tensor scale");
     return;
   }

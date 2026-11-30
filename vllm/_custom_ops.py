@@ -92,9 +92,9 @@ if hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "scaled_fp4_quant"):
         input_scale: torch.Tensor,
         is_sf_swizzled_layout: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        n = input.shape[-1]
+        torch._check(input.ndim == 2, lambda: "input must be a 2D tensor")
+        m, n = input.shape
         torch._check(n > 0, lambda: "last dimension of input must be positive")
-        m = input.numel() // n
         return create_fp4_output_tensors(m, n, input.device, is_sf_swizzled_layout)
 
 

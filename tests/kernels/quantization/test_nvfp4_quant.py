@@ -192,8 +192,6 @@ def test_python_util_matches_cpp_allocation(
     cpp_out, cpp_scale = torch.ops._C.scaled_fp4_quant(
         input_tensor, input_scale, is_sf_swizzled_layout
     )
-    if m == 0:
-        assert (input_scale + 1).item() == 2
 
     # Python utility
     py_out, py_scale = create_fp4_output_tensors(
@@ -235,6 +233,27 @@ def test_scaled_fp4_quant_rejects_zero_width(fake: bool) -> None:
             )
         with pytest.raises(RuntimeError, match=error):
             ops.scaled_fp4_quant(x, scale)
+
+
+@pytest.mark.parametrize("shape", [(16,), (1, 16, 16)])
+def test_scaled_fp4_quant_native_requires_2d_input(shape: tuple[int, ...]) -> None:
+    x = torch.empty(shape, dtype=torch.float16, device="cuda")
+    scale = torch.ones(1, dtype=torch.float32, device=x.device)
+    out, out_scale = ops.create_fp4_output_tensors(
+        x.numel() // shape[-1], shape[-1], x.device, True
+    )
+    error = "input must be a 2D tensor"
+
+    with pytest.raises(RuntimeError, match=error):
+        torch.ops._C.scaled_fp4_quant(x, scale, True)
+    with pytest.raises(RuntimeError, match=error):
+        torch.ops._C.scaled_fp4_quant.out(
+            x, scale, True, output=out, output_scale=out_scale
+        )
+    with FakeTensorMode() as mode, pytest.raises(RuntimeError, match=error):
+        torch.ops._C.scaled_fp4_quant(
+            mode.from_tensor(x), mode.from_tensor(scale), True
+        )
 
 
 @pytest.mark.parametrize("shape", PADDED_OUTPUT_SHAPES)
