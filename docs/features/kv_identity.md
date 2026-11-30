@@ -6,7 +6,7 @@ The identity covers the target model:
 
 | Component | Content |
 | - | - |
-| `weights` | Digest of the checkpoint the model was loaded from: its path, resolved commit and load format |
+| `weights` | Digest of the checkpoint the model was loaded from: its path, resolved commit and load format, and the `tensorizer_uri` when loaded with Tensorizer |
 | `config` | Digest of the model, attention and KV cache configuration that changes the KV: the model's Hugging Face config after `hf_overrides`, the generation config, dtype, quantization, `max_model_len`, `cache_dtype`, `kv_cache_dtype_skip_layers`, the Mamba cache dtypes and the sparse-attention indexer dtypes, among others. It is taken at startup, before memory auto-fit lowers `max_model_len` |
 | `code` | The vLLM version |
 | `libraries` | The Transformers version |
@@ -15,7 +15,7 @@ Settings that change only placement or rounding order are not part of it, so eng
 
 ## Weights
 
-The weights are identified by the model path, revision and load format, so the `weights_source` component is `path`. A branch such as `main` counts as the commit it resolved to. This cannot tell two checkpoints at the same path apart, nor match the same files served from different paths.
+The weights are identified by the model path, revision and load format, so the `weights_source` component is `path`. A branch such as `main` counts as the commit it resolved to, and a Tensorizer checkpoint as the `tensorizer_uri` it was read from. This cannot tell two checkpoints at the same path apart, nor match the same files served from different paths.
 
 ## Reading the identity
 

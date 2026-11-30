@@ -9,6 +9,7 @@ import pytest
 from huggingface_hub import ResolvedRevision
 
 from vllm.config import AttentionConfig, CacheConfig, ModelConfig, VllmConfig
+from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.kv_identity import (
     ATTENTION_FACTORS_OUTSIDE_KV,
     CACHE_FACTORS_OUTSIDE_KV,
@@ -88,6 +89,20 @@ def test_moving_branch_identifies_weights_by_commit():
     weights = set()
     for commit in ("a" * 40, "b" * 40):
         config.model_config.revision = ResolvedRevision(commit, initial="main")
+        weights.add(compute_kv_identity(config, "").components["weights"])
+    assert len(weights) == 2
+
+
+def test_tensorizer_identifies_weights_by_uri():
+    """Two Tensorizer files for the same model hold different weights."""
+    config = VllmConfig(model_config=ModelConfig(MODEL))
+    weights = set()
+    for uri in ("s3://bucket/a/model.tensors", "s3://bucket/b/model.tensors"):
+        config.load_config = EngineArgs(
+            model=MODEL,
+            load_format="tensorizer",
+            model_loader_extra_config={"tensorizer_uri": uri},
+        ).create_load_config()
         weights.add(compute_kv_identity(config, "").components["weights"])
     assert len(weights) == 2
 
