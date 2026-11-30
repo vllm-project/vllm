@@ -156,6 +156,22 @@ class StoreLayout:
         """Whether this TP rank writes `shard_id` for `chunk_id`."""
         return True
 
+    def shard_replication_factor(self, shard_id: StoreShardId) -> int:
+        """Number of TP ranks holding identical bytes for `shard_id`."""
+        return 1
+
+    def shard_replica_rank(self, shard_id: StoreShardId) -> int:
+        """This rank's 0-based index within its replica group for `shard_id`."""
+        return 0
+
+    def shard_replica_tp_ranks(self, shard_id: StoreShardId) -> tuple[int, ...]:
+        """Ordered TP ranks sharing identical KV bytes for `shard_id`."""
+        return (self.metadata.tp_rank,)
+
+    def region_byte_views(self, shard_id: StoreShardId) -> tuple[torch.Tensor, ...]:
+        """2D uint8 views `(num_blocks, block_len)` covering registered regions."""
+        return ()
+
     def lookup_key_prefixes(
         self,
         rank_namespaces: Sequence[RankNamespace],
@@ -189,19 +205,52 @@ class RankLocalStoreLayout(StoreLayout):
         metadata: KeyMetadata,
         block_size: int,
         hash_block_size: int,
+        *,
+        replication_factor: int = 1,
+        raw_tp_rank: int | None = None,
     ) -> None:
         super().__init__(metadata, block_size, hash_block_size)
+        if replication_factor <= 0:
+            raise ValueError(
+                f"replication_factor must be positive, got {replication_factor}"
+            )
         self._key_prefix = PoolKey.build_prefix(metadata)
+        self._replication_factor = replication_factor
+        self._raw_tp_rank = raw_tp_rank if raw_tp_rank is not None else metadata.tp_rank
         self.kv_caches_base_addr: list[int] = []
         self.block_stride: list[int] = []
         # Bytes at the start of each block that are stored: up to the last
         # byte of the group's data, skipping e.g. the padding of a Mamba state
         # up to the attention page size.
         self.block_len: list[int] = []
+        self._region_byte_views: tuple[torch.Tensor, ...] = ()
 
     @property
     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
         return (0,)
+
+    def shard_replication_factor(self, shard_id: StoreShardId) -> int:
+        assert shard_id == 0
+        return self._replication_factor
+
+    def shard_replica_rank(self, shard_id: StoreShardId) -> int:
+        assert shard_id == 0
+        if self._replication_factor <= 1:
+            return 0
+        return self._raw_tp_rank % self._replication_factor
+
+    def shard_replica_tp_ranks(self, shard_id: StoreShardId) -> tuple[int, ...]:
+        assert shard_id == 0
+        if self._replication_factor <= 1:
+            return (self._raw_tp_rank,)
+        start = (
+            self._raw_tp_rank // self._replication_factor
+        ) * self._replication_factor
+        return tuple(range(start, start + self._replication_factor))
+
+    def region_byte_views(self, shard_id: StoreShardId) -> tuple[torch.Tensor, ...]:
+        assert shard_id == 0
+        return self._region_byte_views
 
     def key_for(self, shard_id: StoreShardId, chunk_hash: BlockHash) -> str:
         assert shard_id == 0
@@ -241,8 +290,15 @@ class RankLocalStoreLayout(StoreLayout):
         base_addrs: list[int] = []
         block_strides: list[int] = []
         block_lens: list[int] = []
+        region_storages: list[tuple[torch.UntypedStorage, int, torch.device]] = []
 
-        def add_region(addr: int, block_stride: int, block_len: int) -> None:
+        def add_region(
+            addr: int,
+            block_stride: int,
+            block_len: int,
+            storage: torch.UntypedStorage,
+            device: torch.device,
+        ) -> None:
             assert 0 < block_len <= block_stride
             index = region_index.get(addr)
             if index is None:
@@ -250,6 +306,7 @@ class RankLocalStoreLayout(StoreLayout):
                 base_addrs.append(addr)
                 block_strides.append(block_stride)
                 block_lens.append(block_len)
+                region_storages.append((storage, addr - storage.data_ptr(), device))
             else:
                 # Several views can share a region (e.g. the layers of a
                 # block-outermost buffer); keep the bytes up to the last one.
@@ -276,6 +333,8 @@ class RankLocalStoreLayout(StoreLayout):
                         head_cache.data_ptr(),
                         head_cache.stride(0) * head_cache.element_size(),
                         head_cache[0].numel() * head_cache.element_size(),
+                        storage,
+                        cache.device,
                     )
             elif (
                 shared_storage_addrs is None or storage_addr not in shared_storage_addrs
@@ -289,16 +348,31 @@ class RankLocalStoreLayout(StoreLayout):
                     storage_addr,
                     storage_len // num_blocks,
                     cache.data_ptr() - storage_addr + block_bytes,
+                    storage,
+                    cache.device,
                 )
             else:
                 add_region(
                     cache.data_ptr(),
                     cache.stride(0) * cache.element_size(),
                     block_bytes,
+                    storage,
+                    cache.device,
                 )
         self.kv_caches_base_addr = base_addrs
         self.block_stride = block_strides
         self.block_len = block_lens
+        self._region_byte_views = tuple(
+            torch.empty(0, dtype=torch.uint8, device=device).set_(
+                storage,
+                byte_offset,
+                (num_blocks, blen),
+                (bstride, 1),
+            )
+            for (storage, byte_offset, device), bstride, blen in zip(
+                region_storages, block_strides, block_lens, strict=True
+            )
+        )
 
     def prepare_values(
         self,
@@ -405,13 +479,24 @@ class MixedRankLocalStoreLayout(StoreLayout):
             for name, factor in layer_replication_factors.items()
         }
         shard_metadatas: list[KeyMetadata] = []
+        shard_replica_ranks: list[int] = []
+        shard_replica_tp_ranks: list[tuple[int, ...]] = []
         for shard_id, factor in enumerate(distinct_factors):
+            replica_tp_ranks: tuple[int, ...]
             if factor == 1:
                 canonical_tp_rank = tp_rank
+                replica_rank = 0
+                replica_tp_ranks = (tp_rank,)
             elif dcp_size > 1:
-                canonical_tp_rank = tp_rank % dcp_size
+                dcp_rank = tp_rank % dcp_size
+                canonical_tp_rank = dcp_rank
+                replica_rank = tp_rank // dcp_size
+                replica_tp_ranks = tuple(dcp_rank + r * dcp_size for r in range(factor))
             else:
                 canonical_tp_rank = tp_rank // factor
+                replica_rank = tp_rank % factor
+                group_start = canonical_tp_rank * factor
+                replica_tp_ranks = tuple(range(group_start, group_start + factor))
             shard_metadatas.append(
                 replace(
                     metadata,
@@ -419,7 +504,11 @@ class MixedRankLocalStoreLayout(StoreLayout):
                     store_namespace=f"{metadata.store_namespace}@sub:{shard_id}",
                 )
             )
+            shard_replica_ranks.append(replica_rank)
+            shard_replica_tp_ranks.append(replica_tp_ranks)
         self._shard_metadatas = tuple(shard_metadatas)
+        self._shard_replica_ranks = tuple(shard_replica_ranks)
+        self._shard_replica_tp_ranks = tuple(shard_replica_tp_ranks)
         self._shard_layouts: tuple[RankLocalStoreLayout, ...] = tuple(
             RankLocalStoreLayout(shard_meta, block_size, hash_block_size)
             for shard_meta in self._shard_metadatas
@@ -432,6 +521,18 @@ class MixedRankLocalStoreLayout(StoreLayout):
     @property
     def shard_factors(self) -> tuple[int, ...]:
         return self._shard_factors
+
+    def shard_replication_factor(self, shard_id: StoreShardId) -> int:
+        return self._shard_factors[shard_id]
+
+    def shard_replica_rank(self, shard_id: StoreShardId) -> int:
+        return self._shard_replica_ranks[shard_id]
+
+    def shard_replica_tp_ranks(self, shard_id: StoreShardId) -> tuple[int, ...]:
+        return self._shard_replica_tp_ranks[shard_id]
+
+    def region_byte_views(self, shard_id: StoreShardId) -> tuple[torch.Tensor, ...]:
+        return self._shard_layouts[shard_id].region_byte_views(0)
 
     def key_for(self, shard_id: StoreShardId, chunk_hash: BlockHash) -> str:
         return self._shard_layouts[shard_id].key_for(0, chunk_hash)

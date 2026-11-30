@@ -47,6 +47,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
     get_shared_transfer_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.broadcast import (
+    DEFAULT_NVLINK_BROADCAST_STAGING_BYTES_PER_RANK,
+    _ReplicatedShardBroadcaster,
+    _ShardBroadcastOp,
+    init_replicated_shard_broadcaster,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
     ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
@@ -1259,6 +1265,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        shard_broadcaster: _ReplicatedShardBroadcaster | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -1292,6 +1299,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         self.coord = coord
         self.store_service = store_service
+        self.shard_broadcaster = shard_broadcaster
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
@@ -1321,22 +1329,405 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         return invalid_block_ids
 
     def _handle_request(self, req_meta: ReqMeta):
+        if self.shard_broadcaster is None:
+            try:
+                self._load_request(req_meta)
+            except Exception:
+                self._report_load_error(
+                    req_meta.req_id,
+                    [
+                        bid
+                        for group in req_meta.block_ids
+                        for bid in group
+                        if bid != NULL_BLOCK_ID
+                    ],
+                )
+                logger.exception("Mooncake load failed for request %s", req_meta.req_id)
+            finally:
+                self.set_finished_request(req_meta.req_id)
+                self.request_queue.task_done()
+            return
+
+        broadcast_ops: list[_ShardBroadcastOp] = []
+        all_replicated_block_ids: list[int] = []
+        replicated_failed = False
+        local_failed = False
+        local_failed_block_ids: list[int] = []
         try:
-            self._load_request(req_meta)
+            (
+                broadcast_ops,
+                replicated_failed,
+                all_replicated_block_ids,
+                local_failed,
+                local_failed_block_ids,
+            ) = self._load_request_with_broadcast(req_meta)
         except Exception:
-            self._report_load_error(
+            replicated_failed = True
+            local_failed = True
+            local_failed_block_ids = [
+                bid
+                for group in req_meta.block_ids
+                for bid in group
+                if bid != NULL_BLOCK_ID
+            ]
+            # If the exception escaped before building `broadcast_ops`, abort
+            # the replica barriers so peers do not wait for this rank in sync_error.
+            if not broadcast_ops:
+                self.shard_broadcaster.abort()
+            logger.exception("Mooncake load failed for request %s", req_meta.req_id)
+        finally:
+            self.shard_broadcaster.complete_tcp(
                 req_meta.req_id,
+                broadcast_ops,
+                replicated_failed=replicated_failed,
+                all_replicated_block_ids=all_replicated_block_ids,
+                local_failed=local_failed,
+                local_failed_block_ids=local_failed_block_ids,
+                ticket_key=id(req_meta),
+            )
+            self.request_queue.task_done()
+
+    def _load_request_with_broadcast(
+        self, req_meta: ReqMeta
+    ) -> tuple[list[_ShardBroadcastOp], bool, list[int], bool, list[int]]:
+        """Striped-TCP fetch for replicated shards + full TCP fetch for local shards.
+
+        Computes the deterministic `broadcast_ops` plan BEFORE any Mooncake I/O so
+        all ranks in a replica group always enter the broadcaster's error-sync
+        collective together even if one rank encounters an I/O exception.
+        """
+        assert self.shard_broadcaster is not None
+        token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
+        req_id = req_meta.req_id
+        mask_num = (
+            req_meta.load_spec.vllm_cached_tokens  # type: ignore[union-attr]
+            // self.block_size
+            * self.block_size
+        )
+
+        load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
+        tail_key_boundaries = {
+            boundary.group_id: boundary.num_tokens
+            for boundary in (
+                req_meta.load_spec.tail_key_boundaries  # type: ignore[union-attr]
+            )
+        }
+
+        addr_list: list[list[int]] = []
+        size_list: list[list[int]] = []
+        key_list: list[str] = []
+        block_id_list: list[int] = []
+        is_replicated_list: list[bool] = []
+        broadcast_ops: list[_ShardBroadcastOp] = []
+        all_replicated_block_ids: list[int] = []
+        group_prepare_args: list[
+            tuple[int, list[tuple[int, int]], list[StoreShardId]]
+        ] = []
+        # Snapshot broadcaster health once per replica group for this request
+        # to avoid per-block SHM fence polling and mid-request plan splits.
+        group_supported_cache: dict[tuple[int, ...], bool] = {}
+
+        for g_idx, db in enumerate(self.token_databases):
+            if not self.group_participates[g_idx]:
+                continue
+            mask = load_mask_per_group[g_idx]
+            chunks: list[tuple[int, int]] = []
+            store_shard_ids: list[StoreShardId] = []
+            chunk_ordinal_by_shard: dict[StoreShardId, int] = {}
+            blocks_by_shard_owner: dict[StoreShardId, list[list[int]]] = {}
+
+            for start, end, block_hash in db.process_tokens(
+                token_len,
+                req_meta.block_hashes,
+                mask_num,
+            ):
+                block_index = start // db.store_layout.block_size
+                if block_index >= len(mask) or not mask[block_index]:
+                    continue
+                boundary_tokens = (
+                    tail_key_boundaries.get(g_idx) if end == token_len else None
+                )
+                if boundary_tokens is not None:
+                    block_hash = req_meta.block_hashes[
+                        boundary_tokens // db.hash_block_size - 1
+                    ]
+                for store_shard_id in db.store_layout.local_shard_ids:
+                    factor = db.store_layout.shard_replication_factor(store_shard_id)
+                    replica_tp_ranks = db.store_layout.shard_replica_tp_ranks(
+                        store_shard_id
+                    )
+                    supported = False
+                    if factor > 1:
+                        cached = group_supported_cache.get(replica_tp_ranks)
+                        if cached is None:
+                            cached = self.shard_broadcaster.supports(replica_tp_ranks)
+                            group_supported_cache[replica_tp_ranks] = cached
+                        supported = cached
+                    if supported:
+                        ordinal = chunk_ordinal_by_shard.get(store_shard_id, 0)
+                        chunk_ordinal_by_shard[store_shard_id] = ordinal + 1
+                        owner = ordinal % factor
+                        block_count = (
+                            (end - start) + db.store_layout.block_size - 1
+                        ) // db.store_layout.block_size
+                        first_bid = req_meta.block_ids[g_idx][block_index]
+                        chunk_bids = [first_bid + j for j in range(block_count)]
+                        per_owner = blocks_by_shard_owner.setdefault(
+                            store_shard_id, [[] for _ in range(factor)]
+                        )
+                        per_owner[owner].extend(chunk_bids)
+                        all_replicated_block_ids.extend(chunk_bids)
+                        if owner == db.store_layout.shard_replica_rank(store_shard_id):
+                            key_list.append(
+                                db.store_layout.key_for(store_shard_id, block_hash)
+                            )
+                            chunks.append((start, end))
+                            store_shard_ids.append(store_shard_id)
+                            is_replicated_list.append(True)
+                    else:
+                        key_list.append(
+                            db.store_layout.key_for(store_shard_id, block_hash)
+                        )
+                        chunks.append((start, end))
+                        store_shard_ids.append(store_shard_id)
+                        is_replicated_list.append(False)
+
+            for store_shard_id, per_owner in blocks_by_shard_owner.items():
+                broadcast_ops.append(
+                    _ShardBroadcastOp(
+                        replica_tp_ranks=db.store_layout.shard_replica_tp_ranks(
+                            store_shard_id
+                        ),
+                        my_replica_rank=db.store_layout.shard_replica_rank(
+                            store_shard_id
+                        ),
+                        region_byte_views=db.store_layout.region_byte_views(
+                            store_shard_id
+                        ),
+                        blocks_by_replica_rank=tuple(per_owner),
+                    )
+                )
+            group_prepare_args.append((g_idx, chunks, store_shard_ids))
+
+        try:
+            for g_idx, chunks, store_shard_ids in group_prepare_args:
+                g_addrs, g_sizes, g_block_ids = self.token_databases[
+                    g_idx
+                ].store_layout.prepare_values(
+                    chunks,
+                    req_meta.block_ids[g_idx],
+                    store_shard_ids,
+                )
+                addr_list.extend(g_addrs)
+                size_list.extend(g_sizes)
+                block_id_list.extend(g_block_ids)
+        except Exception:
+            logger.exception("Mooncake prepare_values failed for request %s", req_id)
+            return (
+                broadcast_ops,
+                True,
+                all_replicated_block_ids,
+                True,
                 [
                     bid
-                    for group in req_meta.block_ids
-                    for bid in group
+                    for grp in req_meta.block_ids
+                    for bid in grp
                     if bid != NULL_BLOCK_ID
                 ],
             )
-            logger.exception("Mooncake load failed for request %s", req_meta.req_id)
-        finally:
-            self.set_finished_request(req_meta.req_id)
-            self.request_queue.task_done()
+
+        if not key_list:
+            return broadcast_ops, False, all_replicated_block_ids, False, []
+
+        # Rotate aligned lists by tp_rank for load balancing.
+        rotation = self.tp_rank % len(key_list)
+        key_list_c = _rotate_list(key_list, rotation)
+        addr_list_c = _rotate_list(addr_list, rotation)
+        size_list_c = _rotate_list(size_list, rotation)
+        block_id_list_c = _rotate_list(block_id_list, rotation)
+        is_replicated_c = _rotate_list(is_replicated_list, rotation)
+
+        load_batches = [
+            (
+                key_list_c,
+                addr_list_c,
+                size_list_c,
+                block_id_list_c,
+                is_replicated_c,
+            )
+        ]
+        if self.usable_disk_offload_buffer_budget_bytes is not None:
+            try:
+                total_staging_bytes = sum(
+                    _estimate_disk_offload_staging_bytes(size) for size in size_list_c
+                )
+                if total_staging_bytes > self.usable_disk_offload_buffer_budget_bytes:
+                    assert self.disk_offload_buffer_budget_bytes is not None
+                    split_batches, oversized_key = _split_disk_offload_load_batches(
+                        key_list_c,
+                        addr_list_c,
+                        size_list_c,
+                        self.usable_disk_offload_buffer_budget_bytes,
+                        self.disk_offload_buffer_budget_bytes,
+                    )
+                    if oversized_key is not None:
+                        oversized_key_index = key_list_c.index(oversized_key)
+                        oversized_key_bytes = _estimate_disk_offload_staging_bytes(
+                            size_list_c[oversized_key_index]
+                        )
+                        logger.warning(
+                            "Skipping Mooncake load for request %s because key %s "
+                            "requires %d staging bytes, exceeding budget %d",
+                            req_id,
+                            oversized_key,
+                            oversized_key_bytes,
+                            self.disk_offload_buffer_budget_bytes,
+                        )
+                        rep_fail = any(is_replicated_c)
+                        local_bids = [
+                            bid
+                            for bid, is_rep in zip(
+                                block_id_list_c, is_replicated_c, strict=True
+                            )
+                            if not is_rep
+                        ]
+                        return (
+                            broadcast_ops,
+                            rep_fail,
+                            all_replicated_block_ids,
+                            bool(local_bids),
+                            local_bids,
+                        )
+                    load_batches = []
+                    offset = 0
+                    for batch_keys, batch_addrs, batch_sizes in split_batches:
+                        next_offset = offset + len(batch_keys)
+                        load_batches.append(
+                            (
+                                batch_keys,
+                                batch_addrs,
+                                batch_sizes,
+                                block_id_list_c[offset:next_offset],
+                                is_replicated_c[offset:next_offset],
+                            )
+                        )
+                        offset = next_offset
+            except Exception:
+                logger.exception(
+                    "Mooncake disk-offload batch planning failed for request %s",
+                    req_id,
+                )
+                return (
+                    broadcast_ops,
+                    any(is_replicated_c),
+                    all_replicated_block_ids,
+                    True,
+                    [
+                        bid
+                        for bid, is_rep in zip(
+                            block_id_list_c, is_replicated_c, strict=True
+                        )
+                        if not is_rep
+                    ],
+                )
+
+        replicated_failed = False
+        local_failed = False
+        local_failed_block_ids: list[int] = []
+        current_batch_keys: list[str] = key_list_c
+        batch_bytes = 0
+        load_get_start = time.perf_counter()
+        remaining_blocks = list(block_id_list_c)
+        remaining_is_rep = list(is_replicated_c)
+        try:
+            for (
+                batch_keys,
+                batch_addrs,
+                batch_sizes,
+                batch_block_ids,
+                batch_is_rep,
+            ) in load_batches:
+                current_batch_keys = batch_keys
+                batch_bytes = _sum_batch_bytes(batch_sizes)
+                tiers_by_key: dict[str, str] | None = None
+                if envs.VLLM_MOONCAKE_STORE_TIER_LOG:
+                    tiers_by_key = _get_replica_tiers_by_key(self.store, batch_keys)
+                load_get_start = time.perf_counter()
+                res = self.store_service.get(batch_keys, batch_addrs, batch_sizes)
+                if tiers_by_key is not None:
+                    _log_mooncake_load_tier_summary(
+                        req_id, batch_keys, res, tiers_by_key
+                    )
+                failed = [
+                    (key, value, block_id, is_rep)
+                    for key, value, block_id, is_rep in zip(
+                        batch_keys, res, batch_block_ids, batch_is_rep, strict=True
+                    )
+                    if value < 0
+                ]
+                self._record_operation(
+                    "load_get",
+                    load_get_start,
+                    len(batch_keys),
+                    num_bytes=batch_bytes,
+                    status="partial_failure" if failed else "ok",
+                    num_failed_keys=len(failed),
+                )
+                if failed:
+                    for _, _, bid, is_rep in failed:
+                        if is_rep:
+                            replicated_failed = True
+                        else:
+                            local_failed = True
+                            local_failed_block_ids.append(bid)
+                    for bid, is_rep in zip(
+                        remaining_blocks[len(batch_block_ids) :],
+                        remaining_is_rep[len(batch_block_ids) :],
+                        strict=True,
+                    ):
+                        if is_rep:
+                            replicated_failed = True
+                        else:
+                            local_failed = True
+                            local_failed_block_ids.append(bid)
+                    logger.warning(
+                        "Failed to get %d Mooncake keys from sub-batch "
+                        "(batch_keys=%d, first_failures=%s)",
+                        len(failed),
+                        len(batch_keys),
+                        [(key, value) for key, value, _, _ in failed[:3]],
+                    )
+                    break
+                remaining_blocks = remaining_blocks[len(batch_block_ids) :]
+                remaining_is_rep = remaining_is_rep[len(batch_block_ids) :]
+        except Exception as e:
+            for bid, is_rep in zip(remaining_blocks, remaining_is_rep, strict=True):
+                if is_rep:
+                    replicated_failed = True
+                else:
+                    local_failed = True
+                    local_failed_block_ids.append(bid)
+            self._record_operation(
+                "load_get",
+                load_get_start,
+                len(current_batch_keys),
+                num_bytes=batch_bytes,
+                status="error",
+                num_failed_keys=len(current_batch_keys),
+            )
+            logger.warning(
+                "Failed to get Mooncake sub-batch %s, error: %s",
+                current_batch_keys[:3],
+                e,
+            )
+
+        return (
+            broadcast_ops,
+            replicated_failed,
+            all_replicated_block_ids,
+            local_failed,
+            local_failed_block_ids,
+        )
 
     def _load_request(self, req_meta: ReqMeta):
         token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
@@ -1551,8 +1942,13 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
-    # Bare workers built with __new__ in tests read this default.
+    # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
+    _shard_broadcaster: _ReplicatedShardBroadcaster | None = None
+    _nvlink_broadcast_replicated_loads: bool = False
+    _nvlink_broadcast_staging_bytes: int = (
+        DEFAULT_NVLINK_BROADCAST_STAGING_BYTES_PER_RANK
+    )
 
     @staticmethod
     def _create_mem_pool(
@@ -1752,6 +2148,21 @@ class MooncakeStoreWorker:
         # Pool of load-receive threads
         self.kv_recv_threads: list[KVCacheStoreRecvingThread] = []
         self.num_recv_threads = max(1, envs.VLLM_MOONCAKE_LOAD_RECV_THREADS)
+        self._shard_broadcaster: _ReplicatedShardBroadcaster | None = None
+        nvlink_bcast_raw = extra_config.get("nvlink_broadcast_replicated_loads", False)
+        if isinstance(nvlink_bcast_raw, str):
+            self._nvlink_broadcast_replicated_loads = (
+                nvlink_bcast_raw.strip().lower() == "true"
+            )
+        else:
+            self._nvlink_broadcast_replicated_loads = bool(nvlink_bcast_raw)
+        staging_mb_raw = extra_config.get("nvlink_broadcast_staging_mb")
+        staging_mb = (
+            DEFAULT_NVLINK_BROADCAST_STAGING_BYTES_PER_RANK // (1024 * 1024)
+            if staging_mb_raw is None
+            else int(staging_mb_raw)
+        )
+        self._nvlink_broadcast_staging_bytes = max(1, staging_mb) * 1024 * 1024
         # Device KV regions (addr -> len) registered with the store.
         self._device_regions: dict[int, int] = {}
         # Device regions unregistered for sleep and not yet registered again.
@@ -2025,6 +2436,8 @@ class MooncakeStoreWorker:
                     group_metadata,
                     group.block_size,
                     hash_block_size,
+                    replication_factor=group_factor,
+                    raw_tp_rank=self.tp_rank,
                 )
                 token_dbs.append(
                     ChunkedTokenDatabase(
@@ -2481,6 +2894,7 @@ class MooncakeStoreWorker:
             )
             self.kv_send_thread.start()
 
+        self._shard_broadcaster = self._init_shard_broadcaster()
         self.kv_recv_threads = []
         ready_events_recving = []
         for i in range(self.num_recv_threads):
@@ -2498,6 +2912,7 @@ class MooncakeStoreWorker:
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
                 is_hma_required=self._is_hma_required,
+                shard_broadcaster=self._shard_broadcaster,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -2507,6 +2922,18 @@ class MooncakeStoreWorker:
             ready_event_recving.wait()
         logger.info(
             "Started %d Mooncake KV-load receive thread(s)", self.num_recv_threads
+        )
+
+    def _init_shard_broadcaster(self) -> _ReplicatedShardBroadcaster | None:
+        return init_replicated_shard_broadcaster(
+            enabled=self._nvlink_broadcast_replicated_loads,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
+            kv_cache_groups=self._kv_cache_groups,
+            token_dbs=self.token_dbs,
+            staging_bytes_per_rank=self._nvlink_broadcast_staging_bytes,
+            is_hma_required=self._is_hma_required,
+            record_operation=self._record_kv_connector_operation,
         )
 
     def unregister_kv_caches(self) -> None:
@@ -2539,6 +2966,10 @@ class MooncakeStoreWorker:
                 continue
 
             load_spec.token_len = load_spec.kvpool_cached_tokens
+            if self._shard_broadcaster is not None:
+                self._shard_broadcaster.enqueue_request(
+                    request.req_id, ticket_key=id(request)
+                )
             self.store_service.load_queue.put(request)
 
         assert self.load_async, "load_async must be True for better performance."
@@ -2590,6 +3021,10 @@ class MooncakeStoreWorker:
         if self.load_async:
             for recv_thread in self.kv_recv_threads:
                 done_recving |= recv_thread.get_and_clear_finished_requests()
+            if self._shard_broadcaster is not None:
+                done_recving |= (
+                    self._shard_broadcaster.get_and_clear_finished_requests()
+                )
 
         logger.debug(
             "Completed send: %d, recv: %d, tp_rank: %d",
@@ -2603,6 +3038,10 @@ class MooncakeStoreWorker:
         block_ids: set[int] = set()
         for recv_thread in self.kv_recv_threads:
             block_ids |= recv_thread.get_and_clear_block_ids_with_load_errors()
+        if self._shard_broadcaster is not None:
+            block_ids |= (
+                self._shard_broadcaster.get_and_clear_block_ids_with_load_errors()
+            )
         return block_ids
 
     def get_transfer_results(
@@ -2618,6 +3057,10 @@ class MooncakeStoreWorker:
         if self.load_async:
             for recv_thread in self.kv_recv_threads:
                 failed_recving |= recv_thread.get_and_clear_failed_requests()
+            if self._shard_broadcaster is not None:
+                failed_recving |= (
+                    self._shard_broadcaster.get_and_clear_failed_requests()
+                )
 
         return KVConnectorTransferResults(
             finished_sending=done_sending,
@@ -2940,6 +3383,10 @@ class MooncakeStoreWorker:
                     thread.name,
                     thread.request_queue.unfinished_tasks,
                 )
+        broadcaster = getattr(self, "_shard_broadcaster", None)
+        if broadcaster is not None:
+            self._shard_broadcaster = None
+            broadcaster.close(timeout=max(0.5, deadline - time.monotonic()))
         try:
             store.close()
         except Exception as e:
