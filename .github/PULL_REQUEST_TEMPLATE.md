@@ -2,7 +2,7 @@
 
 ## Overview
 
-<!-- In 1-2 lines, state the problem and its cause (for features and refactors, the motivation; for performance, the bottleneck), then how this change addresses it. Do not just describe the change. Link relevant issues and PRs. -->
+<!-- State the problem and its cause (for features and refactors, the motivation; for performance, the bottleneck), then how this change addresses it. Do not just describe the change. For bug fixes, give the root-cause analysis here: what caused the problem, how it was identified, and why the fix addresses it. Keep it concise. Link relevant issues and PRs. -->
 
 ## Claims
 
