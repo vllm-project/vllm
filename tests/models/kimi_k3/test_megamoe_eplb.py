@@ -4,55 +4,92 @@
 
 from types import SimpleNamespace
 
+import pytest
 from torch import nn
 
+import vllm.models.kimi_k3.nvidia.model as kimi_model
 from vllm.model_executor.models.interfaces import is_mixture_of_experts
-from vllm.models.kimi_k3.nvidia.model import KimiLinearForCausalLM, KimiMoE
+from vllm.models.kimi_k3.nvidia.model import (
+    KimiLinearForCausalLM,
+    KimiMoE,
+    mega_moe_expert_counts,
+)
 
 NUM_EXPERTS = 896
 EP_SIZE = 16
 
 
+def parallel_config(num_redundant_experts, enable_eplb=True, elastic=False):
+    return SimpleNamespace(
+        enable_eplb=enable_eplb,
+        enable_elastic_ep=elastic,
+        eplb_config=SimpleNamespace(num_redundant_experts=num_redundant_experts),
+    )
+
+
+@pytest.mark.parametrize(
+    ("ep_size", "num_redundant", "register", "expected"),
+    [
+        (16, 0, True, (0, 896, 56)),
+        (16, 16, True, (16, 912, 57)),
+        (24, 16, True, (16, 912, 38)),
+        # A layer the model does not register (the MTP block's) gets no replicas.
+        (16, 16, False, (0, 896, 56)),
+        (16, None, True, (0, 896, 56)),
+    ],
+)
+def test_mega_moe_expert_counts(ep_size, num_redundant, register, expected):
+    config = parallel_config(num_redundant)
+    assert mega_moe_expert_counts(NUM_EXPERTS, ep_size, config, register) == expected
+
+
+def test_mega_moe_expert_counts_rejects_an_indivisible_layout():
+    with pytest.raises(ValueError, match="must be divisible by EP size 24"):
+        mega_moe_expert_counts(NUM_EXPERTS, 24, parallel_config(0), True)
+
+
 class FakeMegaMoEExperts(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.num_map_updates = 0
-
-    def update_expert_map(self) -> None:
-        self.num_map_updates += 1
+    pass
 
 
-def make_moe(use_mega_moe: bool, num_redundant_experts: int = 0) -> KimiMoE:
+def make_moe(registers_with_eplb: bool, num_redundant_experts: int = 0) -> KimiMoE:
     """A KimiMoE carrying only the expert counts its constructor sets."""
     moe = KimiMoE.__new__(KimiMoE)
     nn.Module.__init__(moe)
-    moe.use_mega_moe = use_mega_moe
+    moe.use_mega_moe = True
+    moe.registers_with_eplb = registers_with_eplb
     moe.experts = FakeMegaMoEExperts()
-    num_physical_experts = NUM_EXPERTS + num_redundant_experts
+    (
+        moe.n_redundant_experts,
+        moe.n_physical_experts,
+        moe.n_local_physical_experts,
+    ) = mega_moe_expert_counts(
+        NUM_EXPERTS,
+        EP_SIZE,
+        parallel_config(num_redundant_experts),
+        registers_with_eplb,
+    )
     moe.n_routed_experts = NUM_EXPERTS
     moe.n_logical_experts = NUM_EXPERTS
     moe.n_shared_experts = 1
-    moe.n_redundant_experts = num_redundant_experts
-    moe.n_physical_experts = num_physical_experts
-    moe.n_local_physical_experts = num_physical_experts // EP_SIZE
     return moe
 
 
-def make_model(mlps: list[nn.Module], enable_eplb: bool) -> KimiLinearForCausalLM:
+def make_model(mlps, enable_eplb, elastic=False) -> KimiLinearForCausalLM:
     model = KimiLinearForCausalLM.__new__(KimiLinearForCausalLM)
     nn.Module.__init__(model)
     # A pipeline-parallel placeholder layer has no `mlp`.
     layers = [SimpleNamespace(mlp=mlp) for mlp in mlps] + [SimpleNamespace()]
     model.model = SimpleNamespace(layers=layers)
     vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(enable_eplb=enable_eplb)
+        parallel_config=parallel_config(0, enable_eplb=enable_eplb, elastic=elastic)
     )
     model.set_moe_parameters(vllm_config)
     return model
 
 
 def test_without_eplb_the_model_reports_no_moe_layers():
-    model = make_model([nn.Identity(), make_moe(True), make_moe(True)], False)
+    model = make_model([nn.Identity(), make_moe(False), make_moe(False)], False)
 
     assert model.num_moe_layers == 0
     assert model.moe_layers == []
@@ -64,9 +101,9 @@ def test_without_eplb_the_model_reports_no_moe_layers():
 def test_with_eplb_the_model_registers_every_megamoe_layer():
     dense = nn.Identity()
     first = make_moe(True, num_redundant_experts=16)
-    not_mega = make_moe(False, num_redundant_experts=16)
+    unregistered = make_moe(False, num_redundant_experts=16)
     last = make_moe(True, num_redundant_experts=16)
-    model = make_model([dense, first, not_mega, last], True)
+    model = make_model([dense, first, unregistered, last], True)
 
     assert is_mixture_of_experts(model)
     assert model.num_moe_layers == 2
@@ -79,29 +116,29 @@ def test_with_eplb_the_model_registers_every_megamoe_layer():
     assert model.num_local_physical_experts == (NUM_EXPERTS + 16) // EP_SIZE
     assert model.num_redundant_experts == 16
     assert model.num_shared_experts == 1
+    assert unregistered.n_physical_experts == NUM_EXPERTS
 
 
-def test_with_eplb_but_no_megamoe_layer_the_model_reports_none():
+def test_with_eplb_but_no_megamoe_layer_the_model_warns(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(
+        kimi_model, "logger", SimpleNamespace(warning_once=warnings.append)
+    )
     model = make_model([nn.Identity(), make_moe(False)], True)
 
     assert model.num_moe_layers == 0
     assert not is_mixture_of_experts(model)
+    assert len(warnings) == 1 and "--enable-eplb has no effect" in warnings[0]
 
 
-def test_update_physical_experts_metadata_updates_every_layer():
-    first = make_moe(True)
-    last = make_moe(True)
-    model = make_model([first, last], True)
+def test_elastic_ep_is_rejected():
+    with pytest.raises(NotImplementedError, match="elastic EP"):
+        make_model([make_moe(True)], True, elastic=True)
+
+
+def test_the_physical_expert_count_cannot_change():
+    model = make_model([make_moe(True)], True)
     num_local = NUM_EXPERTS // EP_SIZE
-    # One more EP rank with the same local expert count: 56 redundant experts.
-    num_physical = num_local * (EP_SIZE + 1)
 
-    model.update_physical_experts_metadata(num_physical, num_local)
-
-    assert model.num_physical_experts == num_physical
-    assert model.num_redundant_experts == num_physical - NUM_EXPERTS
-    for moe in (first, last):
-        assert moe.n_physical_experts == num_physical
-        assert moe.n_local_physical_experts == num_local
-        assert moe.n_redundant_experts == num_physical - NUM_EXPERTS
-        assert moe.experts.num_map_updates == 1
+    with pytest.raises(NotImplementedError):
+        model.update_physical_experts_metadata(num_local * (EP_SIZE + 1), num_local)
