@@ -266,7 +266,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             and kv_cache_spec.num_kv_heads == 2
         ):
             max_reqs = vllm_config.scheduler_config.max_num_seqs
-            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes
             if capture_sizes:
                 max_reqs = max(max_reqs, max(capture_sizes))
             part_o_elems, part_ml_elems = hd512_partial_scratch_shape(max_reqs)
@@ -826,6 +826,11 @@ class TritonAttentionImpl(AttentionImpl):
                     part_ml = torch.empty(
                         n_ml, dtype=torch.float32, device=query.device
                     )
+                    assert plan.rt_bt is not None
+                    assert plan.rt_seqk is not None
+                    assert plan.rt_prefixes is not None
+                    assert plan.rt_q_off is not None
+                    assert plan.rt_tile_map is not None
                     n_routed = plan.rt_seqk.shape[0]
                     tbytes = n_routed * plan.rt_nblk_max * 2 * 16384
                     tab = torch.empty(tbytes, dtype=torch.uint8, device=query.device)
@@ -850,6 +855,9 @@ class TritonAttentionImpl(AttentionImpl):
                         segs=self._hd512_chunk_segs,
                     )
                 if plan.stock_tok is not None:
+                    assert plan.stock_cu is not None
+                    assert plan.bt_stock is not None
+                    assert plan.sl_stock is not None
                     kv_t = kv_cache.transpose(1, 2)
                     key_cache, value_cache = kv_t.split(self.head_size, dim=-1)
                     q_chunk = query[:num_actual_tokens].index_select(0, plan.stock_tok)
@@ -932,6 +940,9 @@ class TritonAttentionImpl(AttentionImpl):
                     self.scale,
                 )
                 if split.chunk_tok is not None:
+                    assert split.chunk_cu is not None
+                    assert split.bt_chunk is not None
+                    assert split.sl_chunk is not None
                     kv_t = kv_cache.transpose(1, 2)
                     key_cache, value_cache = kv_t.split(self.head_size, dim=-1)
                     q_chunk = query[:num_actual_tokens].index_select(0, split.chunk_tok)
