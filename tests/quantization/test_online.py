@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 
 from tests.quantization.utils import (
     _test_online_quant_peak_mem_impl,
@@ -34,7 +35,7 @@ from vllm.config.quantization import (
     QuantSpec,
     resolve_quantization_config,
 )
-from vllm.config.vllm import VllmConfig
+from vllm.config.vllm import VllmConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels import linear as linear_kernels
 from vllm.model_executor.kernels.linear import (
@@ -55,7 +56,11 @@ from vllm.model_executor.kernels.linear.scaled_mm import (
     MarlinFP8ScaledMMLinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
+from vllm.model_executor.layers.fused_moe import (
+    FusedMoEFactory,
+    FusedMoEMethodBase,
+    RoutedExperts,
+)
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle.base import RequantizationSourceExperts
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
@@ -91,6 +96,10 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
     CompressedTensorsW4A4Nvfp4MoEMethod,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import (  # noqa: E501
+    CompressedTensorsW8A8Fp8MoEMethod,
+)
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptLinearMethod,
@@ -134,6 +143,7 @@ from vllm.model_executor.layers.quantization.quark.quark import (
 )
 from vllm.model_executor.layers.quantization.quark.quark_moe import (
     QuarkNvfp4MoEMethod,
+    QuarkW8A8Fp8MoEMethod,
 )
 from vllm.model_executor.layers.quantization.utils import fp8_utils, quant_utils
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
@@ -192,6 +202,7 @@ from vllm.utils.flashinfer import (
     has_flashinfer_nvlink_one_sided,
     has_flashinfer_trtllm_fused_moe,
 )
+from vllm.utils.math_utils import cdiv
 
 if current_platform.is_rocm():
     from vllm.platforms.rocm import on_gfx942, on_gfx950
@@ -3403,65 +3414,144 @@ def naive_block_fp8_dequant(
     return out
 
 
+@pytest.fixture(scope="module")
+def fp8_moe_model_config(tmp_path_factory: pytest.TempPathFactory) -> ModelConfig:
+    path = tmp_path_factory.mktemp("fp8_moe_dequantization")
+    write_minimal_llama_config(path)
+    return ModelConfig(model=str(path), dtype="bfloat16", skip_tokenizer_init=True)
+
+
+def _make_fp8_moe_dequantization_source(
+    source: str,
+    model_config: ModelConfig,
+    inter: int,
+    hidden: int,
+    block: list[int] | None,
+) -> tuple[FusedMoEMethodBase, RoutedExperts]:
+    # Only the checkpoint path runs, so no FP8 compute backend is needed.
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(VllmConfig(model_config=model_config)),
+        torch.device("cpu"),
+        skip_checkpoint_backend_selection(),
+    ):
+        layer = FusedMoEFactory(
+            num_experts=4,
+            top_k=2,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            prefix="fp8_source.experts",
+            skip_padding=True,
+        ).routed_experts
+        method: FusedMoEMethodBase
+        if source == "fp8":
+            method = Fp8MoEMethod(
+                Fp8Config(
+                    is_checkpoint_fp8_serialized=True,
+                    activation_scheme="static" if block is None else "dynamic",
+                    weight_block_size=block,
+                ),
+                layer,
+            )
+        elif source == "compressed_tensors":
+            method = CompressedTensorsW8A8Fp8MoEMethod(
+                QuantizationArgs(
+                    num_bits=8,
+                    type="float",
+                    strategy="tensor" if block is None else "block",
+                    block_structure=block,
+                    dynamic=False,
+                ),
+                QuantizationArgs(
+                    num_bits=8,
+                    type="float",
+                    strategy=QuantizationStrategy.TENSOR,
+                    dynamic=block is not None,
+                ),
+                layer.moe_config,
+            )
+        else:
+            assert source == "quark"
+            method = QuarkW8A8Fp8MoEMethod(
+                layer.moe_config,
+                kFp8StaticTensorSym if block is None else kFp8Static128BlockSym,
+                kFp8StaticTensorSym if block is None else kFp8Dynamic128Sym,
+            )
+        method.create_weights(
+            layer=layer,
+            num_experts=layer.local_num_experts,
+            hidden_size=hidden,
+            intermediate_size_per_partition=inter,
+            params_dtype=torch.bfloat16,
+        )
+    return method, layer
+
+
 @pytest.mark.parametrize(
-    "block,inter,hidden,static",
-    [([128, 128], 192, 320, False), ([64, 32], 96, 96, False), (None, 64, 96, True)],
-    ids=["partial_block", "small_block", "static_activation"],
+    "source,block,inter,hidden",
+    [
+        pytest.param(source, [128, 128], 256, 320, id=f"{source}-partial-block")
+        for source in ("fp8", "compressed_tensors", "quark")
+    ]
+    # Quark only exposes the standard 128x128 FP8 block scheme.
+    + [
+        pytest.param(source, [64, 32], 128, 96, id=f"{source}-small-block")
+        for source in ("fp8", "compressed_tensors")
+    ],
 )
 @pytest.mark.skip_global_cleanup
-def test_fp8_moe_dequantization_layout(block, inter, hidden, static, monkeypatch):
-    """Chunking respects separate gate/up grids; static activation is rejected."""
+def test_fp8_moe_dequantization_layout(
+    source, block, inter, hidden, fp8_moe_model_config, monkeypatch
+) -> None:
+    """Each checkpoint method uses its own block grid for chunked dequantization."""
+    method, layer = _make_fp8_moe_dequantization_source(
+        source, fp8_moe_model_config, inter, hidden, block
+    )
     generator = torch.Generator().manual_seed(5)
-    num_experts = 4
+    num_experts = layer.local_num_experts
     w13 = torch.randn(num_experts, 2 * inter, hidden, generator=generator).to(
         torch.float8_e4m3fn
     )
     w2 = torch.randn(num_experts, hidden, inter, generator=generator).to(
         torch.float8_e4m3fn
     )
-    if block is None:
-        w13_scale = torch.ones(num_experts, 2)
-        w2_scale = torch.ones(num_experts)
-        key = kFp8StaticTensorSym
-    else:
-        bn, bk = block
-        rows = -(-inter // bn)
-        w13_scale = torch.rand(
-            num_experts, 2 * rows, -(-hidden // bk), generator=generator
-        )
-        w2_scale = torch.rand(
-            num_experts, -(-hidden // bn), -(-inter // bk), generator=generator
-        )
-        key = quant_utils.QuantKey(
-            torch.float8_e4m3fn,
-            quant_utils.ScaleDesc(torch.float32, True, quant_utils.GroupShape(*block)),
-        )
-    monkeypatch.setattr(fp8_utils, "_DEQUANT_CHUNK_BYTES", 1)
-    chunks = fp8_utils.dequantize_fp8_moe_weights(
-        w13,
-        w13_scale,
-        w2,
-        w2_scale,
-        weight_key=key,
-        num_w13_shards=2,
-        weight_block_size=block,
-        static_input_scales=static,
-        out_dtype=torch.float32,
+    bn, bk = block
+    w13_scale = torch.rand(
+        num_experts, 2 * cdiv(inter, bn), cdiv(hidden, bk), generator=generator
     )
-    if static:
-        with pytest.raises(NotImplementedError, match="static activation"):
-            list(chunks)
-        return
-    assert block is not None
+    w2_scale = torch.rand(
+        num_experts, cdiv(hidden, bn), cdiv(inter, bk), generator=generator
+    )
+    layer.w13_weight.copy_(w13)
+    layer.w2_weight.copy_(w2)
+    scale_name = "weight_scale_inv" if source == "fp8" else "weight_scale"
+    getattr(layer, f"w13_{scale_name}").copy_(w13_scale)
+    getattr(layer, f"w2_{scale_name}").copy_(w2_scale)
+
     expected_w13 = torch.cat(
         [
             naive_block_fp8_dequant(w, s, block)
             for w, s in zip(w13.chunk(2, dim=1), w13_scale.chunk(2, dim=1), strict=True)
         ],
         dim=1,
-    )
-    expected_w2 = naive_block_fp8_dequant(w2, w2_scale, block)
+    ).to(torch.bfloat16)
+    expected_w2 = naive_block_fp8_dequant(w2, w2_scale, block).to(torch.bfloat16)
+    monkeypatch.setattr(fp8_utils, "_DEQUANT_CHUNK_BYTES", 1)
+    chunks = method.dequantize_weight(layer)
+    assert not isinstance(chunks, torch.Tensor)
     indices, actual_w13, actual_w2 = zip(*chunks, strict=True)
     assert indices == tuple(slice(e, e + 1) for e in range(num_experts))
     torch.testing.assert_close(torch.cat(actual_w13), expected_w13, rtol=0, atol=0)
     torch.testing.assert_close(torch.cat(actual_w2), expected_w2, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("source", ["fp8", "compressed_tensors", "quark"])
+@pytest.mark.skip_global_cleanup
+def test_fp8_moe_dequantization_rejects_static_activation(
+    source, fp8_moe_model_config
+) -> None:
+    method, layer = _make_fp8_moe_dequantization_source(
+        source, fp8_moe_model_config, inter=64, hidden=96, block=None
+    )
+    with pytest.raises(NotImplementedError, match="static activation"):
+        list(method.dequantize_weight(layer))

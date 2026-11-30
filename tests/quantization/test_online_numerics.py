@@ -29,7 +29,7 @@ from tests.quantization.utils import named_expert_checkpoint_entries, quant_conf
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config.kernel import MoEBackend
+from vllm.config.kernel import KernelConfig, MoEBackend
 from vllm.config.model import ModelConfig
 from vllm.config.vllm import (
     VllmConfig,
@@ -302,11 +302,13 @@ def test_online_linear_requantization_numerics(
                     return tensor
                 return tensor.chunk(tp_size, dim=shard_dim)[rank].contiguous()
 
-            quant_config = online_config = OnlineQuantizationConfig(
+            online_config = OnlineQuantizationConfig(
                 quant_config_args(linear=effective_target)
             )
             source_factory = LINEAR_SOURCE_QUANT_METHODS[source]
-            if source_factory is not None:
+            if source_factory is None:
+                quant_config = online_config
+            else:
                 quant_config = source_factory()
                 quant_config.online_quantization_config = online_config
             online_layer = projection(256, 256, bias=False, quant_config=quant_config)
@@ -323,7 +325,7 @@ def test_online_linear_requantization_numerics(
             reference = _load_linear_checkpoint(online_layer, source, shard)
             local_reference = shard(reference)
             reconstructed = method.get_weight_for_quantization(online_layer)
-            # Check reconstruction separately from target quantization.
+            # Distinguish checkpoint decoding errors from target packing errors.
             torch.testing.assert_close(reconstructed, local_reference, rtol=0, atol=0)
 
             maxima = []
@@ -468,6 +470,12 @@ def test_online_moe_requantization_numerics(
             and source in ("bf16", "fp8/block")
         )
 
+    moe_backends: dict[str, MoEBackend] = {
+        "mxfp4": "aiter" if use_aiter else "emulation",
+        "mxfp8": "auto",
+        "lut_b": "emulation",
+        "nvfp4_per_token": "auto",
+    }
     world_size = 2 if parallelism == "ep2" else int(parallelism.removeprefix("tp"))
     for rank in range(world_size):
         with (
@@ -476,6 +484,7 @@ def test_online_moe_requantization_numerics(
                 rank,
                 world_size,
                 expert_parallel=parallelism == "ep2",
+                moe_backend=moe_backends.get(target, "triton"),
             ),
             ExitStack() as cleanup,
         ):
@@ -502,13 +511,7 @@ def test_online_moe_requantization_numerics(
                 sizes = (256, 192)
             for intermediate_size in sizes:
                 online_rank = _create_online_moe(
-                    source,
-                    target,
-                    rank,
-                    world_size,
-                    case,
-                    intermediate_size,
-                    use_aiter=use_aiter,
+                    source, target, rank, world_size, case, intermediate_size
                 )
                 online_layer = online_rank.layer
                 if use_aiter:
@@ -674,7 +677,7 @@ class _EmulatedRankGroup(SingleRankGroup):
         return self.world_size
 
 
-@pytest.fixture(scope="module", params=["tp1", "tp2"])
+@pytest.fixture(scope="module")
 def parallelism(request: pytest.FixtureRequest) -> str:
     if torch.accelerator.device_count() == 0:
         pytest.skip("Requires one accelerator.")
@@ -705,11 +708,16 @@ def _emulate_rank(
     world_size: int,
     expert_parallel: bool = False,
     linear_backend: str = "auto",
+    moe_backend: MoEBackend = "auto",
 ) -> Iterator[None]:
     """Expose one logical rank on device 0 without real process groups."""
     torch.accelerator.set_device_index(0)
-    config = VllmConfig(model_config=model_config)
-    config.kernel_config.linear_backend = linear_backend
+    config = VllmConfig(
+        model_config=model_config,
+        kernel_config=KernelConfig(
+            linear_backend=linear_backend, moe_backend=moe_backend
+        ),
+    )
     # The synthetic Llama config is dense; tests build the MoE after validation.
     config.parallel_config.enable_expert_parallel = expert_parallel
     with (
@@ -806,7 +814,7 @@ def _assert_requantized_weights(
             if target.startswith("fp8_") and current_platform.is_fp8_fnuz():
                 assert actual.dtype == expected.dtype == torch.float8_e4m3fnuz
             actual, expected = actual.float(), expected.float()
-        # Compare after kernel layout conversion, not just canonical packing.
+        # A bad backend shuffle can corrupt otherwise correct packed weights.
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
         scale_name = "weight_scale_inv" if target == "fp8_per_block" else "weight_scale"
@@ -1118,21 +1126,20 @@ def _make_moe_layer(
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
-    backend: MoEBackend,
     num_gate_up_projections: int = 2,
 ) -> RoutedExperts:
     gated = num_gate_up_projections == 2
-    layer = FusedMoEFactory(
-        num_experts=num_experts,
-        top_k=2,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        activation="silu" if gated else "silu_no_mul",
-        ckpt_names=("gate_proj", "down_proj", "up_proj" if gated else None),
-        prefix=f"{prefix}_{intermediate_size}.experts",
-    ).routed_experts
-    layer.moe_config.moe_backend = backend
-    return layer
+    # The unquantized placeholder never runs; only the target selects a backend.
+    with skip_checkpoint_backend_selection():
+        return FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=2,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation="silu" if gated else "silu_no_mul",
+            ckpt_names=("gate_proj", "down_proj", "up_proj" if gated else None),
+            prefix=f"{prefix}_{intermediate_size}.experts",
+        ).routed_experts
 
 
 def _pad_expert_reference(
@@ -1298,7 +1305,6 @@ def _create_online_moe(
     world_size: int,
     case: str,
     intermediate_size: int,
-    use_aiter: bool,
 ) -> _OnlineMoERank:
     check_padding = case.startswith("padding-")
     poison_padding = case.startswith("nan-padding")
@@ -1306,20 +1312,8 @@ def _create_online_moe(
     if poison_padding:
         hidden_size = 240  # Deliberately not MXFP4-block aligned.
     num_gate_up_projections = 1 if case == "padding-ungated" else 2
-    backends: dict[str, MoEBackend] = {
-        "mxfp4": "aiter" if use_aiter else "emulation",
-        "mxfp8": "auto",
-        "lut_b": "emulation",
-        "nvfp4_per_token": "auto",
-    }
-    backend = backends.get(target, "triton")
     online_layer = _make_moe_layer(
-        "online",
-        num_experts,
-        hidden_size,
-        intermediate_size,
-        backend,
-        num_gate_up_projections,
+        "online", num_experts, hidden_size, intermediate_size, num_gate_up_projections
     )
     moe_config = online_layer.moe_config
     local_experts = _local_expert_ids(online_layer, rank, world_size)
@@ -1512,7 +1506,6 @@ def _prepare_offline_moe(
         online_rank.num_experts,
         online_rank.hidden_size,
         online_rank.intermediate_size,
-        online_rank.layer.moe_config.moe_backend,
         online_rank.num_gate_up_projections,
     )
     offline_method = _moe_offline_method(target, offline_layer)
