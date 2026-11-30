@@ -76,20 +76,22 @@ class TestLogVersionAndModel:
     @pytest.mark.parametrize(
         ("flag", "env_value", "expect_plain"),
         [
-            (False, None, False),
+            (None, None, False),
             (True, None, True),
-            # Deprecated env var still disables logo when flag is unset.
-            (False, "1", True),
-            (False, "0", False),
-            # CLI flag wins over a disabling env var.
+            (False, None, False),
+            # Deprecated env var still applies when CLI flag is omitted.
+            (None, "1", True),
+            (None, "0", False),
+            # Explicit CLI flag overrides inherited env var in both directions.
             (True, "0", True),
+            (False, "1", False),
         ],
     )
     def test_disable_log_logo_resolution(
         self,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
-        flag: bool,
+        flag: bool | None,
         env_value: str | None,
         expect_plain: bool,
     ) -> None:

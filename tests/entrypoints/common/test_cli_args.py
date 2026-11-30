@@ -294,7 +294,7 @@ def test_enable_auto_choice_passes_with_tool_call_parser(serve_parser):
 @pytest.mark.parametrize(
     ("cli_args", "expected"),
     [
-        ([], False),
+        ([], None),
         (["--disable-log-logo"], True),
         (["--no-disable-log-logo"], False),
     ],

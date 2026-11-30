@@ -18,14 +18,17 @@ def log_version_and_model(
     lgr: Logger,
     version: str,
     model_name: str,
-    disable_log_logo: bool = False,
+    disable_log_logo: bool | None = None,
 ) -> None:
-    if get_from_deprecated_env_if_set(
-        "VLLM_DISABLE_LOG_LOGO",
-        removal_version="v0.36.0",
-        field_name="--disable-log-logo",
-    ):
-        disable_log_logo = disable_log_logo or envs.VLLM_DISABLE_LOG_LOGO
+    if disable_log_logo is None:
+        if get_from_deprecated_env_if_set(
+            "VLLM_DISABLE_LOG_LOGO",
+            removal_version="v0.36.0",
+            field_name="--disable-log-logo",
+        ):
+            disable_log_logo = envs.VLLM_DISABLE_LOG_LOGO
+        else:
+            disable_log_logo = False
     if disable_log_logo or (formatter := current_formatter_type(lgr)) is None:
         message = "vLLM server version %s, serving model %s"
     else:

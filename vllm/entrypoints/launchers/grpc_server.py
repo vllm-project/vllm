@@ -169,7 +169,7 @@ async def serve_grpc(args: argparse.Namespace):
         logger,
         VLLM_VERSION,
         args.model,
-        disable_log_logo=getattr(args, "disable_log_logo", False),
+        disable_log_logo=getattr(args, "disable_log_logo", None),
     )
     logger.info("vLLM gRPC server args: %s", args)
 
@@ -312,8 +312,8 @@ def main():
     )
     parser.add_argument(
         "--disable-log-logo",
-        action="store_true",
-        default=False,
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Disable logging of the vLLM ASCII logo at server startup time. "
         "Replaces the deprecated VLLM_DISABLE_LOG_LOGO environment variable.",
     )
