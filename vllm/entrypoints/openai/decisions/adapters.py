@@ -38,11 +38,13 @@ def make_read_question(
         )
     if isinstance(question, ChoiceQuestion):
         options = [
-            Option(json.dumps(c.value, ensure_ascii=False), c.description)
+            Option(json.dumps(c.value, ensure_ascii=False), c.description or None)
             for c in question.choices
         ]
     else:
-        options = [Option(level.label, level.description) for level in question.levels]
+        options = [
+            Option(level.label, level.description or None) for level in question.levels
+        ]
     qtype = get_question_type(question.type)
     limit = min(max_options, len(qtype.label_set)) if labeled else max_options
     if len(options) > limit:
