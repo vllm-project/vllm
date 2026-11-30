@@ -41,7 +41,6 @@ FIXTURES = Path(__file__).parent / "fixtures"
 REFERENCE = json.loads((FIXTURES / "d1_2b_reference.json").read_text())
 TEXT_CASES = [c for c in REFERENCE["cases"] if c["image"] is None]
 IMAGE_CASES = [c for c in REFERENCE["cases"] if c["image"] is not None]
-# calibration.json "default" at the reference revision.
 TEMPERATURE = 1.337398453966105
 
 
