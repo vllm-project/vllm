@@ -85,6 +85,9 @@ class _MemorySchedulerHandle(UMBPSchedulerHandle):
     def lookup(self, keys: Sequence[str]) -> Sequence[bool]:
         return [self._store.contains(key) for key in keys]
 
+    def touch_and_check(self, keys: Sequence[str]) -> Sequence[bool]:
+        return [self._store.contains(key) for key in keys]
+
     def clear(self) -> bool:
         self._store.clear()
         return True
@@ -506,12 +509,25 @@ class _SchedulerHandle:
     def __init__(self, hits):
         self.hits = hits
         self.queries = []
+        self.touches = []
+        # Evicted between a lookup and the touch that follows it.
+        self.lost_after_lookup = set()
 
     def lookup(self, keys):
         self.queries.append(list(keys))
         if isinstance(self.hits, dict):
             return [self.hits.get(key, False) for key in keys]
         return self.hits or [False] * len(keys)
+
+    def touch_and_check(self, keys):
+        self.touches.append(list(keys))
+        if not isinstance(self.hits, dict):
+            # Positional answers name no keys: what a hit loads is still there.
+            return [True] * len(keys)
+        for key in self.lost_after_lookup:
+            self.hits[key] = False
+        self.lost_after_lookup = set()
+        return [self.hits.get(key, False) for key in keys]
 
     def close(self):
         pass

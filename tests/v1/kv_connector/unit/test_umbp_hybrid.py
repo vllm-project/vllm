@@ -559,6 +559,52 @@ def test_hybrid_lookup_uses_latest_mamba_checkpoint(lookup_async, monkeypatch):
         scheduler.close()
 
 
+@pytest.mark.parametrize("lookup_async", [False, True])
+def test_hybrid_hit_falls_back_to_an_earlier_mamba_state_lost_since_the_lookup(
+    lookup_async,
+):
+    """The latest checkpoint was evicted after the lookup: the touch finds it
+    gone, and the hit settles on the previous checkpoint, which is touched in
+    turn and loaded instead of failing the load."""
+    codec = BlockIdentityCodec(UMBPNamespace("hybrid-touch-lost"))
+    block_hashes = [b"a", b"b"]
+    hits = {
+        codec.key(block_hash, group) for block_hash in block_hashes for group in (0, 1)
+    }
+    handle = _SchedulerHandle(dict.fromkeys(hits, True))
+    handle.lost_after_lookup = {codec.key(block_hashes[1], 1)}
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "lookup_async": lookup_async}),
+        _hybrid_kv_cache_config(),
+        handle,
+        codec,
+    )
+    try:
+        request = make_request("hybrid-lost", block_hashes=block_hashes, num_tokens=33)
+        matched, is_async = scheduler.get_num_new_matched_tokens(request, 0)
+        deadline = time.monotonic() + 5
+        while matched is None and time.monotonic() < deadline:
+            time.sleep(0.001)
+            matched, is_async = scheduler.get_num_new_matched_tokens(request, 0)
+
+        assert (matched, is_async) == (16, True)
+        assert scheduler._load_specs[request.request_id].block_hashes_by_group == (
+            (block_hashes[0],),
+            (block_hashes[0],),
+        )
+        # Tail first, so the head is the last of the hit an eviction takes.
+        assert handle.touches == [
+            [
+                codec.key(block_hashes[1], 1),
+                codec.key(block_hashes[1], 0),
+                codec.key(block_hashes[0], 0),
+            ],
+            [codec.key(block_hashes[0], 1), codec.key(block_hashes[0], 0)],
+        ]
+    finally:
+        scheduler.close()
+
+
 @pytest.mark.parametrize("failure_stage", ["lookup", "match"])
 def test_hybrid_shadow_lookup_cleans_up_after_failure(monkeypatch, failure_stage):
     """A failed query cannot leak shadow hits or consume pool capacity."""
