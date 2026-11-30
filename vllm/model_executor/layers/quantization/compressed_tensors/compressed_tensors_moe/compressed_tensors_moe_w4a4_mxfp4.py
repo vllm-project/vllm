@@ -15,7 +15,6 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     mxfp4_moe_quant_config,
 )
-from vllm.model_executor.layers.fused_moe.experts.cpu_moe import CPUExpertsMxfp4
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsMxfp4,
 )
@@ -70,6 +69,7 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
             moe.moe_backend == "b12x"
             or moe.moe_backend == "deep_gemm"
             or is_flashinfer_moe_ep_backend(moe.moe_backend)
+            or current_platform.is_cpu()
         ):
             self.mxfp4_backend, experts_cls = select_mxfp4_moe_backend(moe)
             assert experts_cls is not None
@@ -82,10 +82,6 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
             self.mxfp4_backend = Mxfp4MoeBackend.XPU
             self.experts_cls = XPUExpertsMxFp4
             logger.info_once("Using XPUExpertsMxFp4 for MXFP4 MoE on XPU platform")
-        elif current_platform.is_cpu():
-            self.mxfp4_backend = Mxfp4MoeBackend.CPU
-            self.experts_cls = CPUExpertsMxfp4
-            logger.info_once("Using CPUExpertsMxfp4 for MXFP4 MoE on CPU platform")
         else:
             logger.info_once("Using MarlinExperts for MXFP4 MoE")
             self.experts_cls = MarlinExperts
