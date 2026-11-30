@@ -22,6 +22,7 @@ use llm_multimodal::{
     MediaConnector, MediaConnectorError, MediaContentPart, MediaSource, Modality, MultiModalError,
     RawMedia, TransparencyPolicy, VideoFetchConfig, VideoSource,
 };
+use sha2::{Digest as _, Sha256};
 
 use crate::error::{Result, bail_mm_uuid_reference};
 
@@ -64,7 +65,8 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
 }
 
 /// Request-scoped fetched raw media, split per modality with tagged cache keys
-/// (`uuid:{uuid}` or `content:{hash}`) preserved in request order.
+/// (`uuid:{uuid}` or `content:{hash}`, built by [`cache_key`]) preserved in
+/// request order.
 #[derive(Default)]
 pub(super) struct TrackedRawMedia {
     pub(super) images: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
@@ -107,17 +109,22 @@ impl AsyncMultiModalTracker {
     }
 
     /// Validate all parts and reject missing UUID-only references up front,
-    /// then fetch all cold sources concurrently across modalities.
+    /// then fetch all cold sources concurrently across modalities. Every key,
+    /// including the one a warm UUID is looked up by, is scoped to
+    /// `cache_salt`.
     pub(super) async fn fetch_all(
         self,
         parts: Vec<MediaContentPart>,
+        cache_salt: Option<&str>,
         is_cached: impl Fn(Modality, &str) -> bool,
     ) -> Result<TrackedRawMedia> {
-        let (image_plans, video_plans, audio_plans) = self.plan_parts(parts, is_cached)?;
+        let (image_plans, video_plans, audio_plans) =
+            self.plan_parts(parts, cache_salt, is_cached)?;
 
         let (images, videos, audios) = tokio::try_join!(
             fetch_plans(
                 image_plans,
+                cache_salt,
                 |s| self.connector.fetch_image_bytes(s),
                 |b, c| {
                     llm_multimodal::hasher::hash_image_with_transparency(
@@ -129,6 +136,7 @@ impl AsyncMultiModalTracker {
             ),
             fetch_plans(
                 video_plans,
+                cache_salt,
                 |s| self.connector.fetch_video_bytes(s),
                 |b, c| {
                     llm_multimodal::hasher::hash_video_with_sampling(
@@ -141,6 +149,7 @@ impl AsyncMultiModalTracker {
             ),
             fetch_plans(
                 audio_plans,
+                cache_salt,
                 |s| self.connector.fetch_audio_bytes(s),
                 |b, _| llm_multimodal::hasher::hash_audio(b),
             ),
@@ -156,6 +165,7 @@ impl AsyncMultiModalTracker {
     fn plan_parts(
         &self,
         parts: Vec<MediaContentPart>,
+        cache_salt: Option<&str>,
         is_cached: impl Fn(Modality, &str) -> bool,
     ) -> Result<PlannedParts> {
         enum PartCfg {
@@ -267,7 +277,7 @@ impl AsyncMultiModalTracker {
             };
             let plan = match uuid {
                 Some(uuid) => {
-                    let key = format!("uuid:{uuid}");
+                    let key = cache_key("uuid", &uuid, cache_salt);
                     if is_cached(modality, &key) {
                         FetchPlan::Deferred(has_content.then_some(source), modality_index, key)
                     } else if !has_content {
@@ -320,6 +330,7 @@ enum FetchPlan {
 
 async fn fetch_plans<S, Cfg, Fut>(
     plans: Vec<(FetchPlan, Cfg)>,
+    cache_salt: Option<&str>,
     fetch: impl Fn(MediaSource) -> Fut,
     hash: impl Fn(&[u8], &Cfg) -> String,
 ) -> Result<Vec<(RawMediaInput<S, Cfg>, String)>>
@@ -340,14 +351,34 @@ where
                 )),
                 FetchPlan::Fetch(source, uuid_key) => {
                     let raw = fetch(source).await?;
-                    let key =
-                        uuid_key.unwrap_or_else(|| format!("content:{}", hash(&raw.bytes, &cfg)));
+                    let key = uuid_key.unwrap_or_else(|| {
+                        cache_key("content", &hash(&raw.bytes, &cfg), cache_salt)
+                    });
                     Ok((RawMediaInput::Fetched(raw, cfg), key))
                 }
             }
         }
     }))
     .await
+}
+
+/// The cache key of a media item, `{tag}:{id}` for a `uuid` or `content` tag.
+///
+/// Like Python, a request's `cache_salt` scopes the key, so requests with
+/// different salts share no entry in the processor cache or the engine's
+/// encoder cache. The salted key holds a digest, so the salt never appears in
+/// it. Unlike Python, which tags a salted UUID as content, the key keeps its
+/// tag: items keyed by a client UUID are never merged as duplicate content.
+pub(super) fn cache_key(tag: &str, id: &str, cache_salt: Option<&str>) -> String {
+    let Some(salt) = cache_salt else {
+        return format!("{tag}:{id}");
+    };
+    let mut hasher = Sha256::new();
+    for part in [salt, id] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    format!("{tag}:{}", hex::encode(hasher.finalize()))
 }
 
 fn image_fetch_config(
@@ -437,6 +468,23 @@ fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_key_is_scoped_by_salt_and_keeps_its_tag() {
+        assert_eq!(cache_key("uuid", "u", None), "uuid:u");
+        assert_eq!(cache_key("content", "digest", None), "content:digest");
+
+        let salted = cache_key("uuid", "u", Some("tenant-a"));
+        assert!(salted.starts_with("uuid:"));
+        assert!(!salted.contains("tenant-a"));
+        assert_eq!(salted, cache_key("uuid", "u", Some("tenant-a")));
+        assert_ne!(salted, cache_key("uuid", "u", Some("tenant-b")));
+        // Parts are length-framed, so the salt cannot absorb part of the id.
+        assert_ne!(
+            cache_key("uuid", "bc", Some("a")),
+            cache_key("uuid", "c", Some("ab"))
+        );
+    }
 
     #[test]
     fn long_side_pixel_bounds_match_upstream() {

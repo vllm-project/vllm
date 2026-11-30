@@ -1011,6 +1011,7 @@ pub(crate) async fn finalize_rendered_prompt(
             model_dtype,
             max_model_len,
             mm_cache,
+            request.cache_salt.as_deref(),
         )
         .instrument(mm_request_span(&request.request_id))
         .await?;
@@ -1241,6 +1242,7 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<()> {
         let start = features
             .iter()
@@ -1265,6 +1267,7 @@ impl MultimodalModelInfo {
                 model_dtype,
                 max_model_len.map(|limit| limit.saturating_sub(start)),
                 mm_cache,
+                cache_salt,
             )
             .await
         }
@@ -1302,6 +1305,9 @@ impl MultimodalModelInfo {
     /// `mm_cache` is the shm processor cache for a request the engine will
     /// read: cached media skips preprocessing and is sent as its shm address.
     /// Without it, every item is preprocessed and sent inline.
+    ///
+    /// `cache_salt` scopes each item's cache key, so requests with different
+    /// salts share no processor or encoder cache entry.
     pub(crate) async fn prepare_multimodal(
         &self,
         media_parts: Vec<MediaContentPart>,
@@ -1309,6 +1315,7 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<MmFeatures> {
         if media_parts.is_empty() {
             return Ok(Vec::new());
@@ -1319,6 +1326,7 @@ impl MultimodalModelInfo {
             model_dtype,
             max_model_len,
             mm_cache,
+            cache_salt,
         )
         .await
     }
@@ -1338,24 +1346,33 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
-        let fetched = self.fetch_raw_media(media_parts, mm_cache).await?;
+        let fetched = self.fetch_raw_media(media_parts, mm_cache, cache_salt).await?;
 
         let mut prepared = Vec::new();
         if !fetched.images.is_empty() {
             prepared.push(
-                self.prepare_images(fetched.images, model_dtype, vision_context, mm_cache)
-                    .await?,
+                self.prepare_images(
+                    fetched.images,
+                    model_dtype,
+                    vision_context,
+                    mm_cache,
+                    cache_salt,
+                )
+                .await?,
             );
         }
         if !fetched.videos.is_empty() {
-            prepared.push(self.prepare_videos(fetched.videos, model_dtype, mm_cache).await?);
+            prepared.push(
+                self.prepare_videos(fetched.videos, model_dtype, mm_cache, cache_salt).await?,
+            );
         }
         if !fetched.audios.is_empty() {
-            prepared.push(self.prepare_audios(fetched.audios, mm_cache).await?);
+            prepared.push(self.prepare_audios(fetched.audios, mm_cache, cache_salt).await?);
         }
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
@@ -1417,7 +1434,8 @@ impl MultimodalModelInfo {
     }
 
     /// Fetch raw media bytes concurrently without decoding, skipping fetch for
-    /// warm UUID cache hits and rejecting missing UUID-only references.
+    /// warm UUID cache hits and rejecting missing UUID-only references. Cache
+    /// keys are scoped to `cache_salt`.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -1428,6 +1446,7 @@ impl MultimodalModelInfo {
         &self,
         mut media_parts: Vec<MediaContentPart>,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<TrackedRawMedia> {
         // Python's image loader composites transparent pixels over white
         // (`rgba_background_color`), except for a processor that handles the
@@ -1459,7 +1478,7 @@ impl MultimodalModelInfo {
             apply_video_fps(part, video_sampling)?;
         }
         tracker
-            .fetch_all(media_parts, |modality, key| {
+            .fetch_all(media_parts, cache_salt, |modality, key| {
                 self.mm_cache_for(modality, mm_cache).is_some_and(|cache| cache.is_cached(key))
             })
             .await
@@ -1926,7 +1945,14 @@ mod tests {
             };
             let mut tokens = vec![11, QWEN3_IMAGE_PAD_ID, 12];
             let mut features = info
-                .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
+                .prepare_multimodal(
+                    vec![media],
+                    &mut tokens,
+                    ModelDtype::Float32,
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
             features.remove(0).data
@@ -1970,9 +1996,9 @@ mod tests {
                 uuid: None,
                 detail: None,
             };
-            let fetched = info.fetch_raw_media(vec![media], None).await.unwrap();
+            let fetched = info.fetch_raw_media(vec![media], None, None).await.unwrap();
             let (input, key) = fetched.images.into_iter().next().unwrap();
-            let frame = info.decode_image_input(input, &key).await.unwrap();
+            let frame = info.decode_image_input(input, &key, None).await.unwrap();
             assert_eq!(frame.transparency(), expected);
         }
     }
@@ -2051,7 +2077,14 @@ mod tests {
         tokens.push(1018);
 
         let features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
+            .prepare_multimodal(
+                vec![media],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(features.len(), 1);
@@ -2094,6 +2127,7 @@ mod tests {
                 vec![png_640x480()],
                 &mut tokens,
                 ModelDtype::Float32,
+                None,
                 None,
                 None,
             )
@@ -2139,6 +2173,7 @@ mod tests {
                     ModelDtype::Float32,
                     max_model_len,
                     Some(cache),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -2185,6 +2220,7 @@ mod tests {
                 vec![small, png_640x480()],
                 &mut tokens,
                 ModelDtype::Float32,
+                None,
                 None,
                 None,
             )
@@ -2270,6 +2306,7 @@ mod tests {
                 ModelDtype::Float32,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2291,6 +2328,7 @@ mod tests {
             &mut tokens,
             ModelDtype::Float32,
             Some(402 + 303),
+            None,
             None,
         )
         .await
@@ -2322,6 +2360,7 @@ mod tests {
                 vec![png_640x480()],
                 &mut tokens,
                 ModelDtype::Float32,
+                None,
                 None,
                 None,
             )
@@ -2784,7 +2823,7 @@ mod tests {
         );
 
         let error = info
-            .prepare_videos(Vec::new(), ModelDtype::Float32, None)
+            .prepare_videos(Vec::new(), ModelDtype::Float32, None, None)
             .await
             .err()
             .expect("video input should be rejected");
@@ -2793,7 +2832,7 @@ mod tests {
         // The checkpoint does not declare audio, so the model itself does not
         // take it.
         let error = info
-            .prepare_audios(Vec::new(), None)
+            .prepare_audios(Vec::new(), None, None)
             .await
             .err()
             .expect("audio input should be rejected");
@@ -3283,7 +3322,14 @@ mod tests {
         tokens.extend([HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID]);
 
         let features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
+            .prepare_multimodal(
+                vec![media],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
 

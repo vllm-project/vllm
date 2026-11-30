@@ -2215,6 +2215,7 @@ class EncDecMultiModalProcessor(BaseMultiModalProcessor[_I]):
             hf_processor_mm_kwargs=inputs.hf_processor_mm_kwargs,
             media_io_kwargs=inputs.media_io_kwargs,
             cache=inputs.cache,
+            cache_salt=inputs.cache_salt,
         )
 
         encoder_inputs = super().apply(encoder_processor_inputs, timing_ctx)

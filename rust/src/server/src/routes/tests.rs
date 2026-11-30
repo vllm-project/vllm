@@ -7468,6 +7468,10 @@ async fn render_chat(content: serde_json::Value, mm_payload: Option<&str>) -> ax
     if let Some(mm_payload) = mm_payload {
         body["mm_payload"] = json!(mm_payload);
     }
+    post_render(body).await
+}
+
+async fn post_render(body: serde_json::Value) -> axum::body::Bytes {
     let response = multimodal_render_app()
         .call(
             Request::builder()
@@ -8108,6 +8112,40 @@ async fn render_chat_mm_cache_keys_keep_uuids_apart_from_content_hashes() {
     // A `uuid` that already carries a tag is tagged again, never trusted.
     let uuid_key = image_key(render_image_chat(Some("none"), Some(&content_key)).await);
     assert_eq!(uuid_key, format!("uuid:{content_key}"));
+}
+
+/// `cache_salt` scopes both content and `uuid` keys, so requests with
+/// different salts reach no shared engine cache entry.
+#[tokio::test]
+async fn render_chat_mm_cache_keys_are_scoped_to_cache_salt() {
+    let image_key = async |uuid: Option<&str>, cache_salt: Option<&str>| {
+        let mut body = json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": uuid}
+            ]}],
+            "max_completion_tokens": 8,
+            "mm_payload": "none",
+        });
+        if let Some(cache_salt) = cache_salt {
+            body["cache_salt"] = json!(cache_salt);
+        }
+        let json: serde_json::Value =
+            serde_json::from_slice(&post_render(body).await).expect("decode json");
+        json["features"]["mm_hashes"]["image"][0]
+            .as_str()
+            .expect("image key")
+            .to_owned()
+    };
+
+    for (tag, uuid) in [("content:", None), ("uuid:", Some("image-1"))] {
+        let salted = image_key(uuid, Some("tenant-a")).await;
+        assert!(salted.starts_with(tag), "{salted}");
+        assert_eq!(salted, image_key(uuid, Some("tenant-a")).await);
+        assert_ne!(salted, image_key(uuid, Some("tenant-b")).await);
+        assert_ne!(salted, image_key(uuid, None).await);
+    }
 }
 
 async fn test_shm_chat_app<F>(

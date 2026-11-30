@@ -19,6 +19,7 @@ use vllm_engine_core_client::protocol::multimodal::{
 };
 
 use super::timing::MM_STAGE_TARGET;
+use super::tracker::cache_key;
 use super::{
     MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
     VisionModalitySupport, tensor,
@@ -49,6 +50,7 @@ impl MultimodalModelInfo {
         sources: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>,
         model_dtype: ModelDtype,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<PreparedMedia> {
         let support = self
             .video
@@ -67,7 +69,10 @@ impl MultimodalModelInfo {
                             .await?;
                         let clip =
                             self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
-                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        debug_assert!(
+                            !key.starts_with("content:")
+                                || *key == cache_key("content", &clip.hash, cache_salt)
+                        );
                         Ok::<_, crate::error::Error>(clip)
                     },
                 ))

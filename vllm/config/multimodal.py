@@ -403,6 +403,11 @@ class MultiModalConfig:
     mm_hasher_algorithm: MMHasherAlgorithm = "blake3"
     """Hash algorithm to use for multi-modal input caching. Use `"sha256"` or
     `"sha512"` for FIPS-compliant deployments."""
+    mm_cache_salt_isolation: bool = True
+    """Mix a request's `cache_salt` into the cache identity of its multi-modal
+    items, so requests with different salts share no entries in the
+    multi-modal processor cache or the encoder cache. Disable to let requests
+    with different salts share these entries, as before this option existed."""
     mm_shm_cache_max_object_size_mb: int = Field(default=128, ge=0)
     """Size limit (in MiB) for each object stored in the multi-modal processor
     shared memory cache. Only effective when `mm_processor_cache_type` is
@@ -724,6 +729,7 @@ class MultiModalConfig:
             "mm_processor_cache_gb",
             "mm_processor_cache_type",
             "mm_hasher_algorithm",
+            "mm_cache_salt_isolation",
             "mm_shm_cache_buffer_name",
             "mm_shm_cache_max_object_size_mb",
             "mm_encoder_only",

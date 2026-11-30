@@ -42,6 +42,8 @@ class ProcessorInputs:
 
     cache: BaseMultiModalProcessorCache | None = None
     mm_hashes_override: MultiModalHashes | None = None
+    cache_salt: str | None = None
+    """When set, scopes each item's cache identity to this salt."""
 
     def get_mm_hashes(
         self,
@@ -82,6 +84,7 @@ class ProcessorInputs:
             hash_factors = {
                 "media_io_kwargs": media_io_kwargs,
                 "mm_processor_kwargs": mm_processor_kwargs,
+                "cache_salt": self.cache_salt,
             }
             hash_factors = {key: value for key, value in hash_factors.items() if value}
             has_hash_factors = bool(hash_factors)

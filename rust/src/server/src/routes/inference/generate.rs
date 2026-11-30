@@ -78,7 +78,7 @@ pub async fn generate(
     let has_content_parts = !media.raw.is_empty();
     let mm_features = state
         .chat
-        .prepare_media(media, &mut body.token_ids)
+        .prepare_media(media, &mut body.token_ids, body.cache_salt.as_deref())
         .instrument(vllm_chat::mm_request_span(&request_context.request_id))
         .await
         .map_err(|e| {
