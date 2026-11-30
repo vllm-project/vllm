@@ -31,10 +31,14 @@ from vllm.model_executor.models.step3_vl import Step3VisionEmbeddings
 from vllm.model_executor.models.step3_vl import get_abs_pos as step3_get_abs_pos
 from vllm.model_executor.models.vision import (
     InterpolatedPosEmbedCache,
+    _interpolate_2d_abs_pos_native,
+    _interpolate_cls_abs_pos_native,
+    interpolate_2d_abs_pos,
     interpolate_cls_abs_pos,
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.step3_vl import Step3VisionEncoderConfig
+from vllm.triton_utils import HAS_TRITON
 
 
 class TestDeepseekOCREncodeLocalFeaturesGuard:
@@ -274,6 +278,7 @@ class TestAbsPosEmbedCache:
     def test_cold_cache_capture_does_not_populate_cache(self, monkeypatch):
         sam = _make_small_sam()
         assert sam.pos_embed is not None
+        assert sam._abs_pos_cache is not None
         expected = ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6)
 
         monkeypatch.setattr(
@@ -289,6 +294,7 @@ class TestAbsPosEmbedCache:
     def test_torch_compile_bypasses_cache(self):
         sam = _make_small_sam()
         assert sam.pos_embed is not None
+        assert sam._abs_pos_cache is not None
 
         compiled = torch.compile(sam.get_abs_pos, backend="eager")
         with torch.inference_mode():
@@ -296,3 +302,234 @@ class TestAbsPosEmbedCache:
 
         assert len(sam._abs_pos_cache._entries) == 0
         assert torch.equal(out, ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6))
+
+    def test_sam_use_abs_pos_false_skips_cache_allocation(self):
+        sam = ImageEncoderViT(
+            img_size=64,
+            patch_size=8,
+            embed_dim=16,
+            depth=1,
+            num_heads=2,
+            out_chans=8,
+            use_abs_pos=False,
+        ).eval()
+        assert sam.pos_embed is None
+        assert sam._abs_pos_cache is None
+
+    def test_cache_refresh_inside_inference_mode(self):
+        sam = _make_small_sam()
+        assert sam.pos_embed is not None
+
+        with torch.inference_mode():
+            before = sam.get_abs_pos(sam.pos_embed, 6)
+            cached_ptr = before.data_ptr()
+
+            new_weight = torch.randn_like(sam.pos_embed) + 4.0
+            default_weight_loader(sam.pos_embed, new_weight)
+            finalize_model_weights(sam)
+            after = sam.get_abs_pos(sam.pos_embed, 6)
+
+        assert after.data_ptr() == cached_ptr
+        assert torch.equal(
+            after, ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6)
+        )
+
+    def test_cache_reclaims_offset_on_dtype_and_shape_invalidation(self):
+        cache = InterpolatedPosEmbedCache(max_bytes=4096)
+        weight = torch.randn(1, 17, 16, dtype=torch.float32)
+
+        with torch.inference_mode():
+            _ = cache.get_or_compute(weight, 3, interpolate_cls_abs_pos)
+        assert cache._offset > 0
+        assert len(cache._entries) == 1
+
+        # Casting weight dtype leaves the uint8 buffer untouched; refresh must
+        # drop stale dtype entries and reclaim the buffer offset.
+        weight_bf16 = weight.to(torch.bfloat16)
+        cache.refresh(weight_bf16, interpolate_cls_abs_pos)
+        assert len(cache._entries) == 0
+        assert cache._offset == 0
+
+        # Shape mismatch on the sole entry should also reclaim the offset before
+        # allocating the replacement slot.
+        with torch.inference_mode():
+            first = cache.get_or_compute(weight_bf16, 3, interpolate_cls_abs_pos)
+        first_offset = cache._offset
+        wider_weight = torch.randn(1, 17, 32, dtype=torch.bfloat16)
+        with torch.inference_mode():
+            second = cache.get_or_compute(wider_weight, 3, interpolate_cls_abs_pos)
+        assert second.shape == (1, 10, 32)
+        assert second.data_ptr() == first.data_ptr()
+        assert cache._offset == second.nbytes
+        assert cache._offset > first_offset
+
+    def test_cache_negative_max_bytes_raises(self):
+        with pytest.raises(ValueError, match="non-negative"):
+            InterpolatedPosEmbedCache(max_bytes=-1)
+
+
+@pytest.mark.core_model
+class TestBicubicPosEmbedTriton:
+    @pytest.mark.skipif(
+        not (HAS_TRITON and torch.cuda.is_available()),
+        reason="CUDA + Triton required",
+    )
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize(
+        ("src_grid", "tgt_grid", "dim", "input_2d"),
+        [
+            (16, 8, 1024, False),
+            (16, 10, 1024, True),
+            (16, 20, 1024, False),
+            (16, 16, 1024, False),
+            (52, 36, 1792, True),
+            (52, 64, 1792, False),
+            (64, 8, 768, False),
+            (16, 1, 256, False),
+            (1, 4, 256, False),
+            (16, 10, 777, False),
+        ],
+    )
+    def test_interpolate_cls_abs_pos_matches_native(
+        self,
+        src_grid: int,
+        tgt_grid: int,
+        dim: int,
+        input_2d: bool,
+        dtype: torch.dtype,
+    ):
+        torch.manual_seed(0)
+        shape = (
+            (src_grid * src_grid + 1, dim)
+            if input_2d
+            else (
+                1,
+                src_grid * src_grid + 1,
+                dim,
+            )
+        )
+        abs_pos = torch.randn(shape, device="cuda", dtype=dtype)
+
+        with torch.inference_mode():
+            actual = interpolate_cls_abs_pos(abs_pos, tgt_grid)
+            expected = _interpolate_cls_abs_pos_native(abs_pos, tgt_grid)
+
+        assert actual.shape == expected.shape
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual[:, :1], expected[:, :1])
+        atol = {torch.float32: 5e-5, torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
+        rtol = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+    @pytest.mark.skipif(
+        not (HAS_TRITON and torch.cuda.is_available()),
+        reason="CUDA + Triton required",
+    )
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize(
+        ("src_grid", "tgt_grid", "dim"),
+        [
+            (64, 40, 768),
+            (64, 48, 768),
+            (64, 80, 768),
+            (64, 64, 768),
+            (16, 10, 333),
+        ],
+    )
+    def test_interpolate_2d_abs_pos_matches_native(
+        self,
+        src_grid: int,
+        tgt_grid: int,
+        dim: int,
+        dtype: torch.dtype,
+    ):
+        torch.manual_seed(0)
+        abs_pos = torch.randn(1, src_grid, src_grid, dim, device="cuda", dtype=dtype)
+
+        with torch.inference_mode():
+            actual = interpolate_2d_abs_pos(abs_pos, tgt_grid)
+            expected = _interpolate_2d_abs_pos_native(abs_pos, tgt_grid)
+
+        assert actual.shape == expected.shape
+        assert actual.dtype == expected.dtype
+        atol = {torch.float32: 5e-5, torch.bfloat16: 1e-2}[dtype]
+        rtol = {torch.float32: 1e-5, torch.bfloat16: 1e-2}[dtype]
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+    @pytest.mark.skipif(
+        not (HAS_TRITON and torch.cuda.is_available()),
+        reason="CUDA + Triton required",
+    )
+    def test_offset_view_and_non_contiguous_inputs(self):
+        torch.manual_seed(0)
+        # Offset slice with odd row/channel count to exercise unaligned pointers.
+        backing = torch.randn(1, 270, 515, device="cuda", dtype=torch.bfloat16)
+        offset_view = backing[:, 3 : 3 + 16 * 16 + 1, 2:513]
+        assert not offset_view.is_contiguous()
+
+        with torch.inference_mode():
+            actual = interpolate_cls_abs_pos(offset_view, 10)
+            expected = _interpolate_cls_abs_pos_native(offset_view, 10)
+        assert torch.equal(actual[:, :1], expected[:, :1])
+        torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+        # Non-contiguous last dim via transpose.
+        transposed = torch.randn(512, 257, device="cuda", dtype=torch.bfloat16).t()
+        assert transposed.stride(-1) != 1
+        with torch.inference_mode():
+            actual_t = interpolate_cls_abs_pos(transposed, 10)
+            expected_t = _interpolate_cls_abs_pos_native(transposed, 10)
+        assert torch.equal(actual_t[:, :1], expected_t[:, :1])
+        torch.testing.assert_close(actual_t, expected_t, atol=1e-2, rtol=1e-2)
+
+    def test_cpu_and_autograd_fallback(self):
+        torch.manual_seed(0)
+        cpu_pos = torch.randn(1, 16 * 16 + 1, 64, dtype=torch.float32)
+        out_cpu = interpolate_cls_abs_pos(cpu_pos, 10)
+        ref_cpu = _interpolate_cls_abs_pos_native(cpu_pos, 10)
+        assert torch.equal(out_cpu, ref_cpu)
+
+        if torch.cuda.is_available():
+            gpu_pos = cpu_pos.cuda().requires_grad_(True)
+            gpu_ref = cpu_pos.cuda().requires_grad_(True)
+            out_grad = interpolate_cls_abs_pos(gpu_pos, 10)
+            ref_grad = _interpolate_cls_abs_pos_native(gpu_ref, 10)
+            out_grad.sum().backward()
+            ref_grad.sum().backward()
+            assert gpu_pos.grad is not None and gpu_ref.grad is not None
+            torch.testing.assert_close(gpu_pos.grad, gpu_ref.grad, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.skipif(
+        not (HAS_TRITON and torch.cuda.is_available()),
+        reason="CUDA + Triton required",
+    )
+    def test_torch_compile_fullgraph(self):
+        torch.manual_seed(0)
+        compiled_cls = torch.compile(
+            interpolate_cls_abs_pos, fullgraph=True, dynamic=True
+        )
+        for src_grid, tgt_grid, dim in [
+            (16, 10, 1024),
+            (52, 36, 1792),
+            (16, 8, 777),
+        ]:
+            cls_pos = torch.randn(
+                1, src_grid * src_grid + 1, dim, device="cuda", dtype=torch.bfloat16
+            )
+            with torch.inference_mode():
+                out_cls = compiled_cls(cls_pos, tgt_grid)
+                ref_cls = _interpolate_cls_abs_pos_native(cls_pos, tgt_grid)
+            assert torch.equal(out_cls[:, :1], ref_cls[:, :1])
+            torch.testing.assert_close(out_cls, ref_cls, atol=1e-2, rtol=1e-2)
+
+        compiled_2d = torch.compile(
+            interpolate_2d_abs_pos, fullgraph=True, dynamic=True
+        )
+        for src_grid, tgt_grid, dim in [(32, 20, 768), (64, 40, 768)]:
+            sam_pos = torch.randn(
+                1, src_grid, src_grid, dim, device="cuda", dtype=torch.bfloat16
+            )
+            with torch.inference_mode():
+                out_2d = compiled_2d(sam_pos, tgt_grid)
+                ref_2d = _interpolate_2d_abs_pos_native(sam_pos, tgt_grid)
+            torch.testing.assert_close(out_2d, ref_2d, atol=1e-2, rtol=1e-2)

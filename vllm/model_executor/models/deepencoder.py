@@ -29,7 +29,11 @@ from vllm.triton_utils import LOG2E, tl, triton
 
 from .clip import CLIPEncoder, CLIPVisionEmbeddings
 from .utils import AutoWeightsLoader
-from .vision import InterpolatedPosEmbedCache, interpolate_cls_abs_pos
+from .vision import (
+    InterpolatedPosEmbedCache,
+    interpolate_2d_abs_pos,
+    interpolate_cls_abs_pos,
+)
 
 LOG2E = tl.constexpr(LOG2E)
 
@@ -415,6 +419,7 @@ class ImageEncoderViT(nn.Module):
         )
 
         self.pos_embed: nn.Parameter | None = None
+        self._abs_pos_cache: InterpolatedPosEmbedCache | None = None
         if use_abs_pos:
             # Initialize absolute positional embedding with pretrain image size.
             self.pos_embed = nn.Parameter(
@@ -422,7 +427,7 @@ class ImageEncoderViT(nn.Module):
                     1, img_size // patch_size, img_size // patch_size, embed_dim
                 )
             )
-        self._abs_pos_cache = InterpolatedPosEmbedCache()
+            self._abs_pos_cache = InterpolatedPosEmbedCache()
 
         self.blocks = nn.ModuleList()
         for i in range(depth):
@@ -467,28 +472,19 @@ class ImageEncoderViT(nn.Module):
 
     @staticmethod
     def _interpolate_abs_pos(abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
-        dtype = abs_pos.dtype
-        old_pos_embed = abs_pos.permute(0, 3, 1, 2).to(torch.float32)
-        new_pos_embed = F.interpolate(
-            old_pos_embed,
-            size=(tgt_size, tgt_size),
-            mode="bicubic",
-            antialias=True,
-            align_corners=False,
-        ).to(dtype)
-        return new_pos_embed.permute(0, 2, 3, 1)
+        return interpolate_2d_abs_pos(abs_pos, tgt_size)
 
     def get_abs_pos(self, abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
         if abs_pos.size(1) == tgt_size:
             return abs_pos
-        if abs_pos is self.pos_embed:
+        if abs_pos is self.pos_embed and self._abs_pos_cache is not None:
             return self._abs_pos_cache.get_or_compute(
                 abs_pos, tgt_size, self._interpolate_abs_pos
             )
         return self._interpolate_abs_pos(abs_pos, tgt_size)
 
     def process_weights_after_loading(self) -> None:
-        if self.pos_embed is not None:
+        if self.pos_embed is not None and self._abs_pos_cache is not None:
             self._abs_pos_cache.refresh(self.pos_embed, self._interpolate_abs_pos)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
