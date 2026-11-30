@@ -298,6 +298,22 @@ class TestExtractTypesFromSchema:
         schema = {"type": "string", "allOf": [{"minLength": 1}]}
         assert extract_types_from_schema(schema) == ["string"]
 
+    def test_const_choice_infers_its_value_type(self):
+        # Like the equivalent {"enum": ["true"]}: a string const keeps the
+        # text "true" a string instead of letting it coerce to boolean.
+        schema = {"anyOf": [{"type": "integer"}, {"const": "true"}]}
+        result = set(extract_types_from_schema(schema))
+        assert result == {"integer", "string"}
+
+    def test_const_true_infers_boolean(self):
+        assert extract_types_from_schema({"const": True}) == ["boolean"]
+
+    def test_const_string_keeps_literal_as_text(self):
+        types = extract_types_from_schema(
+            {"anyOf": [{"type": "integer"}, {"const": "true"}]}
+        )
+        assert coerce_to_schema_type("true", types) == "true"
+
     def test_explicit_null_in_allof_still_nullable(self):
         schema = {"allOf": [{"type": "null"}, {"type": "string"}]}
         result = set(extract_types_from_schema(schema))
