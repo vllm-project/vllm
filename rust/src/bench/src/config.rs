@@ -507,7 +507,7 @@ impl BenchConfig {
                     "--prompt-token-ids is not supported with --multi-turn".into(),
                 ));
             }
-            // Only these datasets build token-ID prompts (timed_trace always does).
+            // timed_trace always sends token IDs.
             if !matches!(
                 args.dataset_name,
                 DatasetName::Random | DatasetName::SpeedBench | DatasetName::TimedTrace
@@ -520,8 +520,7 @@ impl BenchConfig {
                     name.get_name()
                 )));
             }
-            // Other backends send the text prompt, which the random dataset leaves
-            // empty when token IDs are set.
+            // Other backends send the text prompt, which random leaves empty.
             if !matches!(
                 args.backend,
                 BackendKind::Vllm
