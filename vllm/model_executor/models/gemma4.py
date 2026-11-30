@@ -20,6 +20,7 @@
 
 from collections.abc import Iterable
 from dataclasses import replace
+from functools import partial
 from itertools import islice
 from typing import ClassVar
 
@@ -39,7 +40,10 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
+from vllm.model_executor.layers.attention.attention import (
+    get_attention_context,
+    unified_kv_cache_update,
+)
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
@@ -67,6 +71,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import _encode_layer_name
+from vllm.v1.attention.backend import AttentionLayer, AttentionMetadata
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -422,6 +427,33 @@ class Gemma4Router(nn.Module):
         return router_logits
 
 
+def _forward_with_kv_reader(
+    reader_name: str,
+    layer: AttentionLayer,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kv_cache: torch.Tensor,
+    attn_metadata: AttentionMetadata,
+    output: torch.Tensor,
+    output_scale: torch.Tensor | None = None,
+    output_block_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run the producer's queries using the shared reader's logits-row metadata."""
+    reader_metadata, reader, reader_cache, _ = get_attention_context(reader_name)
+    return reader.impl.forward(
+        reader,
+        query,
+        key,
+        value,
+        reader_cache,
+        reader_metadata,
+        output=output,
+        output_scale=output_scale,
+        output_block_scale=output_block_scale,
+    )
+
+
 class Gemma4Attention(nn.Module):
     def __init__(
         self,
@@ -580,6 +612,7 @@ class Gemma4Attention(nn.Module):
             mm_prefix_clamp_sliding_window=self.is_sliding,
             prefix=f"{prefix}.attn",
         )
+        self.fast_prefill_reader_layer_name: str | None = None
 
     def forward_kv_only(
         self,
@@ -620,7 +653,7 @@ class Gemma4Attention(nn.Module):
         hidden_states: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        if self.is_kv_shared_layer or self.attn.fast_prefill_reader_layer_name:
+        if self.is_kv_shared_layer or self.fast_prefill_reader_layer_name is not None:
             if self.is_kv_shared_layer:
                 q, _ = self.q_proj(hidden_states)
             else:
@@ -1114,6 +1147,14 @@ def _get_kv_reader(
         or vllm_config.parallel_config.pipeline_parallel_size > 1
     ):
         return None
+    # Breakable piecewise graphs capture the whole model before the gathered
+    # logits rows are known. Keep the producer on all rows in that mode.
+    compilation = vllm_config.compilation_config
+    if (
+        compilation.use_breakable_cudagraph
+        and compilation.cudagraph_mode.has_piecewise_cudagraphs()
+    ):
+        return None
     attn = layers[first_kv_shared_layer_idx - 1].self_attn.attn
     # K/V are cached without the attention forward, and read with the reader's
     # KV cache scales.
@@ -1262,8 +1303,12 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         if kv_reader is not None:
             split_idx -= 1
             kv_only_layer = self.layers[split_idx]
-            kv_only_layer.self_attn.attn.fast_prefill_reader_layer_name = (
-                kv_reader.layer_name
+            producer = kv_only_layer.self_attn
+            producer.fast_prefill_reader_layer_name = kv_reader.layer_name
+            # Keep the producer's name and full metadata for connector wait/save.
+            # Only the backend attention call needs the reader's gathered rows.
+            producer.attn.impl.forward = partial(
+                _forward_with_kv_reader, kv_reader.layer_name
             )
 
         # Layers 0..(K-1) are self-decoder layers in YOCO

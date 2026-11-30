@@ -190,7 +190,6 @@ steps:
   source_file_dependencies:
     - vllm/v1/
     - vllm/model_executor/models/gemma4.py
-    - vllm/model_executor/layers/attention/attention.py
     - vllm/model_executor/layers/mamba/gdn/
     - vllm/third_party/flash_linear_attention/ops/
     - tests/v1/e2e/general/
