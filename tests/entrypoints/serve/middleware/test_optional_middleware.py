@@ -118,22 +118,31 @@ def test_cache_reset_without_developer_mode(
             show_stdout=True,
             session=session,
         )
-        sweep_server.after_bench(
-            [
-                "vllm",
-                "bench",
-                "serve",
-                "--multi-turn",
-                "--base-url",
-                server.url_root,
-                "--header",
-                "Authorization=Bearer test",
-            ]
-        )
-    assert responses == [
-        (HTTPStatus.OK, server.url_for(path))
-        for path in ("reset_prefix_cache", "reset_mm_cache", "reset_encoder_cache")
-    ]
+        for base_url in (server.url_root, f"http://localhost:{server.port}"):
+            assert (
+                requests.get(base_url + "/v1/models", headers=headers).status_code
+                == 200
+            )
+            sweep_server.after_bench(
+                [
+                    "vllm",
+                    "bench",
+                    "serve",
+                    "--multi-turn",
+                    "--base-url",
+                    base_url,
+                    "--header",
+                    "Authorization=Bearer test",
+                ]
+            )
+    assert (
+        responses
+        == [
+            (HTTPStatus.OK, server.url_for(path))
+            for path in ("reset_prefix_cache", "reset_mm_cache", "reset_encoder_cache")
+        ]
+        * 2
+    )
 
 
 @pytest.mark.asyncio

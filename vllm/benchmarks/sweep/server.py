@@ -195,11 +195,16 @@ class ServerProcess:
                 base_url = f"http://{join_host_port(args.host, args.port)}"
             bench_url = urlsplit(f"{base_url}{args.endpoint}")
             bench_port = 80 if bench_url.port is None else bench_url.port
-            if (
-                bench_url.scheme,
-                bench_url.hostname,
-                bench_port,
-            ) != (server_url.scheme, server_url.hostname, server_url.port):
+            hosts = {bench_url.hostname, server_url.hostname}
+            same_host = bench_url.hostname == server_url.hostname or hosts in (
+                {"localhost", "127.0.0.1"},
+                {"localhost", "::1"},
+            )
+            if not (
+                same_host
+                and bench_url.scheme == server_url.scheme
+                and bench_port == server_url.port
+            ):
                 return None
         except (ArgumentError, ValueError):
             return None
@@ -221,7 +226,9 @@ class ServerProcess:
                 headers["Authorization"] = f"Bearer {api_key}"
 
             for endpoint in self.VLLM_RESET_CACHE_ENDPOINTS:
-                res = self.http.post(server_address + endpoint, headers=headers)
+                res = self.http.post(
+                    server_address + endpoint, headers=headers, allow_redirects=False
+                )
                 res.raise_for_status()
                 if not 200 <= res.status_code < 300:
                     raise RuntimeError(f"Cache reset failed: HTTP {res.status_code}")

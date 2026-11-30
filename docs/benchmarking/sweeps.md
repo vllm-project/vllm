@@ -108,10 +108,13 @@ cleanup scope.
     The sweep adds `--enable-cache-reset` to `vllm` server commands without enabling developer mode.
     When `vllm bench serve` targets the server started by the sweep, cache resets use its explicit
     `Authorization` header if provided. Otherwise, cache resets use `OPENAI_API_KEY` when set.
+    At the same scheme and port, `localhost` is recognized as an alias for
+    `127.0.0.1` or `::1`. Credentials from other benchmark hosts are not forwarded.
     This also applies when `VLLM_USE_RUST_BENCH=1` delegates the benchmark to Rust.
     Python uses the last `--header` group, while Rust combines repeated groups.
     Use a single `--header` followed by all header values for portable commands.
-    Cache resets must return HTTP 2xx, and prefix-cache resets must report
+    Cache resets do not follow redirects and must return HTTP 2xx directly.
+    Prefix-cache resets must report
     literal JSON `success: true`. A failed reset prevents
     further measurements on that server unless cleanup succeeds, including with
     `--continue-on-error`.

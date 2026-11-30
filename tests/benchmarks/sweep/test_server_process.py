@@ -21,6 +21,79 @@ pytestmark = [
 ]
 
 
+@pytest.mark.parametrize(
+    "bench_url,server_url,forward",
+    [
+        ("http://localhost:8000", "http://127.0.0.1:8000", True),
+        ("http://127.0.0.1:8000", "http://localhost:8000", True),
+        ("http://localhost:8000", "http://[::1]:8000", True),
+        ("http://[::1]:8000", "http://localhost:8000", True),
+        ("http://127.0.0.1:8000", "http://[::1]:8000", False),
+        ("http://127.0.0.2:8000", "http://127.0.0.1:8000", False),
+        ("http://localhost:8001", "http://127.0.0.1:8000", False),
+        ("https://localhost:8000", "http://127.0.0.1:8000", False),
+        ("http://other.example:8000", "http://127.0.0.1:8000", False),
+        ("http://localhost.example:8000", "http://127.0.0.1:8000", False),
+    ],
+)
+def test_reset_authorization_only_accepts_localhost_aliases(
+    bench_url, server_url, forward
+):
+    authorization = ServerProcess._get_reset_authorization(
+        [
+            "vllm",
+            "bench",
+            "serve",
+            "--base-url",
+            bench_url,
+            "--header",
+            "Authorization=Bearer test",
+        ],
+        server_url,
+    )
+    assert authorization == ("Bearer test" if forward else None)
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("endpoint", ServerProcess.VLLM_RESET_CACHE_ENDPOINTS)
+def test_cache_resets_reject_redirects(monkeypatch, status, endpoint):
+    """A successful redirect destination does not prove the reset POST succeeded."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    calls = []
+
+    async def reset(request):
+        calls.append((request.method, request.path))
+        if request.path == endpoint:
+            return web.Response(status=status, headers={"Location": "/redirected"})
+        return web.json_response({"success": True})
+
+    async def redirected(request):
+        calls.append((request.method, request.path))
+        return web.json_response({"success": True})
+
+    async def run():
+        app = web.Application()
+        for path in ServerProcess.VLLM_RESET_CACHE_ENDPOINTS:
+            app.router.add_post(path, reset)
+        app.router.add_route("*", "/redirected", redirected)
+        async with TestServer(app) as target:
+            server = ServerProcess(
+                ["vllm", "serve", "stub", "--port", str(target.port)],
+                [],
+                show_stdout=True,
+            )
+            await asyncio.to_thread(server.after_bench)
+
+    with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+        asyncio.run(run())
+    assert calls == [
+        ("POST", path)
+        for path in ServerProcess.VLLM_RESET_CACHE_ENDPOINTS[
+            : ServerProcess.VLLM_RESET_CACHE_ENDPOINTS.index(endpoint) + 1
+        ]
+    ]
+
+
 @pytest.mark.parametrize("rust_bench", [False, True])
 @pytest.mark.parametrize(
     "reset_body,status,succeeds",
@@ -154,14 +227,15 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
 
 
 @pytest.mark.parametrize(
-    "env_key,benchmark_fails,cross_origin,reset_succeeds,continue_on_error",
+    "env_key,benchmark_fails,cross_origin,reset_succeeds,continue_on_error,bench_host",
     [
-        (None, False, False, True, False),
-        ("env-key", False, False, True, False),
-        (None, True, False, True, True),
-        ("env-key", False, True, True, False),
-        (None, False, False, False, False),
-        (None, False, False, False, True),
+        (None, False, False, True, False, "127.0.0.1"),
+        (None, False, False, True, False, "localhost"),
+        ("env-key", False, False, True, False, "127.0.0.1"),
+        (None, True, False, True, True, "127.0.0.1"),
+        ("env-key", False, True, True, False, "127.0.0.1"),
+        (None, False, False, False, False, "127.0.0.1"),
+        (None, False, False, False, True, "127.0.0.1"),
     ],
 )
 def test_sweep_reset_uses_benchmark_authorization(
@@ -172,6 +246,7 @@ def test_sweep_reset_uses_benchmark_authorization(
     cross_origin,
     reset_succeeds,
     continue_on_error,
+    bench_host,
 ):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("VLLM_USE_RUST_BENCH", "0")
@@ -220,7 +295,7 @@ def test_sweep_reset_uses_benchmark_authorization(
                 target = await stack.enter_async_context(TestServer(bench_app))
                 destination = [f"--base_url={str(target.make_url('')).rstrip('/')}"]
             else:
-                destination = ["--port", str(managed.port)]
+                destination = ["--host", bench_host, "--port", str(managed.port)]
 
             server = ServerProcess(
                 ["vllm", "--port", str(managed.port)], [], show_stdout=True
