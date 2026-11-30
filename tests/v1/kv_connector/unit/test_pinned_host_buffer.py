@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector import utils
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     PinnedHostBuffer,
     copy_kv_blocks_on_device,
@@ -30,6 +31,25 @@ def test_pinned_host_buffer_is_pinned_and_aliases_its_device_view():
         buf.release()
     assert buf.host is None and buf.device_view is None
     buf.release()  # idempotent
+
+
+def test_pinned_host_buffer_unpins_when_view_creation_fails(monkeypatch):
+    """A failure after pinning, such as creating the UVA view, unpins the buffer."""
+    unpinned: list[int] = []
+    real_unpin = utils.unpin_tensor
+
+    def spy_unpin(tensor: torch.Tensor) -> None:
+        unpinned.append(tensor.data_ptr())
+        real_unpin(tensor)  # raises if the range was not registered
+
+    def fail_view(tensor: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("cudaHostGetDevicePointer failed")
+
+    monkeypatch.setattr(utils, "unpin_tensor", spy_unpin)
+    monkeypatch.setattr(utils, "get_accelerator_view_from_cpu_tensor", fail_view)
+    with pytest.raises(RuntimeError, match="cudaHostGetDevicePointer failed"):
+        PinnedHostBuffer((4, 1024), torch.float32)
+    assert len(unpinned) == 1
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.uint8])

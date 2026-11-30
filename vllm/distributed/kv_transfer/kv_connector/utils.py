@@ -359,11 +359,15 @@ class PinnedHostBuffer:
         nbytes = math.prod(shape) * dtype.itemsize
         raw = alloc_host_buffer(nbytes)
         pin_tensor(raw)
+        try:
+            host = raw[:nbytes].view(dtype).view(shape)
+            device_view = get_accelerator_view_from_cpu_tensor(host)
+        except Exception:
+            unpin_tensor(raw)
+            raise
         self._raw: torch.Tensor | None = raw
-        self.host: torch.Tensor | None = raw[:nbytes].view(dtype).view(shape)
-        self.device_view: torch.Tensor | None = get_accelerator_view_from_cpu_tensor(
-            self.host
-        )
+        self.host: torch.Tensor | None = host
+        self.device_view: torch.Tensor | None = device_view
 
     def release(self) -> None:
         """Unpin the memory. Callers must drop their references to it first."""
