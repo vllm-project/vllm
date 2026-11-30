@@ -27,6 +27,9 @@ class PrefixLMMixin(DefaultModelState):
     """Whether a request with media gets its ranges. Such a request must be
     prefilled in one step."""
 
+    question_sets: ClassVar[bool] = False
+    """Whether a request may pack questions as a set (`PREFIX_LM_SET`)."""
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.blocks: dict[str, list[tuple[int, int]]] = {}
@@ -59,7 +62,7 @@ class PrefixLMMixin(DefaultModelState):
         assert ids is not None
         req_id = new_req_data.req_id
         packed = prefix_lm_set(new_req_data.sampling_params, ids)
-        if packed is not None and prefix_len == len(ids):
+        if self.question_sets and packed is not None and prefix_len == len(ids):
             self.set_states[req_id], self.blocks[req_id] = packed
             return
         blocks = [(0, prefix_len - 1)]

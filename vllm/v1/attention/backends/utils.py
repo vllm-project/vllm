@@ -21,7 +21,7 @@ from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import _layout_from_name
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.math_utils import cdiv, round_down
+from vllm.utils.math_utils import cdiv, next_power_of_2, round_down
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d, np_to_pinned_tensor
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -127,7 +127,7 @@ def compute_mm_prefix_range_tensor(
     if all(r == [(0, 0)] for r in range_lists):
         return None
 
-    max_ranges = max(len(r) for r in range_lists)
+    max_ranges = next_power_of_2(max(len(r) for r in range_lists))
     padded = []
     for r in range_lists:
         padded_r = list(r) + [(0, 0)] * (max_ranges - len(r))
