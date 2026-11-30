@@ -351,33 +351,37 @@ class DcpRankFixture(SdsaFixture):
         return self.selection
 
     def prefill_positions(self, decodes: int) -> torch.Tensor:
-        """The prefill rows' selected keys as positions, -1 last: their
-        unions of gathered workspace slots, filtered by their mask rows. With
-        TP of one rank each rank selects them itself, so ties are its own."""
-        indexer = self.metadata[self.names[0]]
-        plan, gather, layer = indexer.prefill, indexer.dcp_gather, self.layer
-        position_of_slot = torch.full(
-            (gather.num_pages * PAGE,), 2**40, dtype=torch.long, device="cuda"
-        )
-        for i, context in enumerate(plan.context_lens):
-            for g in range(cdiv(context, PAGE)):
-                start = int(gather.table[i, g]) * PAGE
-                position_of_slot[start : start + PAGE] = torch.arange(
-                    g * PAGE, (g + 1) * PAGE, device="cuda"
-                )
-        tile_rows = (plan.query_rows >= 0).nonzero()[:, 0]
-        query = plan.query_rows[tile_rows].long()
-        batch = plan.group_batches[tile_rows // plan.group].long()
-        columns = torch.arange(plan.unions.shape[1], device="cuda")
-        chosen = columns < layer.valid_counts[decodes:][batch, None]
-        if plan.core == "union":
-            chosen &= (layer.mask[query][:, columns // 32] >> columns % 32 & 1) > 0
-        slots = plan.unions[batch].long().clamp(0, len(position_of_slot) - 1)
-        positions = position_of_slot[slots].masked_fill(~chosen, 2**40)
-        positions = positions.sort(1).values[:, : self.sdsa.top_k]
-        selected = torch.empty_like(positions)
-        selected[query] = positions.masked_fill(positions == 2**40, -1)
-        return selected
+        """The prefill rows' selected keys as positions, -1 last, a gather
+        round at a time: their unions of gathered workspace slots, filtered by
+        their mask rows. With TP of one rank each rank selects them itself, so
+        ties are its own."""
+        selected = []
+        for round_ in self.metadata[self.names[0]].dcp_rounds:
+            plan, gather = round_.plan, round_.gather
+            position_of_slot = torch.full(
+                (gather.num_pages * PAGE,), 2**40, dtype=torch.long, device="cuda"
+            )
+            for i, context in enumerate(plan.context_lens):
+                for g in range(cdiv(context, PAGE)):
+                    start = int(gather.table[i, g]) * PAGE
+                    position_of_slot[start : start + PAGE] = torch.arange(
+                        g * PAGE, (g + 1) * PAGE, device="cuda"
+                    )
+            tile_rows = (plan.query_rows >= 0).nonzero()[:, 0]
+            query = plan.query_rows[tile_rows].long()
+            batch = plan.group_batches[tile_rows // plan.group].long()
+            columns = torch.arange(plan.unions.shape[1], device="cuda")
+            sizes = self.layer.valid_counts[decodes + round_.first_token :]
+            chosen = columns < sizes[batch, None]
+            if plan.core == "union":
+                chosen &= (plan.mask[query][:, columns // 32] >> columns % 32 & 1) > 0
+            slots = plan.unions[batch].long().clamp(0, len(position_of_slot) - 1)
+            positions = position_of_slot[slots].masked_fill(~chosen, 2**40)
+            positions = positions.sort(1).values[:, : self.sdsa.top_k]
+            rows = torch.empty_like(positions)
+            rows[query] = positions.masked_fill(positions == 2**40, -1)
+            selected.append(rows)
+        return torch.cat(selected)
 
 
 def select_all(fixtures: list[DcpRankFixture]) -> None:
@@ -428,38 +432,24 @@ def dcp_ranks(request, monkeypatch):
     workspace.reset_workspace_manager()
 
 
-@pytest.mark.parametrize(
-    ("heads", "drafts"), [(16, 0), (16, 3), (128, 3)], ids=["h16", "h16_mtp", "h128"]
-)
-@pytest.mark.parametrize("dcp_ranks", [2, 4], indirect=True, ids=["w2", "w4"])
-@torch.inference_mode()
-def test_dcp_layer_matches_reference(dcp_ranks, heads, drafts) -> None:
+def run_layer(ranks: Ranks, heads: int, drafts: int, steps: list) -> tuple:
     """A whole SDSA layer per rank (BF16 keys and K/V, heads split over the
-    ranks) matches the reference: decode steps (MTP rows, unequal decodes as
-    one-row groups, CUDA graph padding), decodes with prefill over the
-    gathered context, and a step whose prefill context passes the gather's
-    capacity (every token a one-row decode). The workspace locks once every
-    rank has profiled, so a buffer not requested then fails."""
-    ranks, rows = dcp_ranks, 1 + drafts
-    world, mine = ranks.world, heads // dcp_ranks.world
+    ranks) through `steps`, each rank checked against the reference: each
+    step's gather rounds, and the steps that took the one-row path. The
+    workspace locks once every rank has profiled, so a buffer not requested
+    then fails."""
+    world, mine = ranks.world, heads // ranks.world
     config = SdsaConfig(indexer_dtype="bf16", decode_fused=False)
 
     def setup(rank: int) -> DcpRankFixture:
-        worker = worker_config(mine, 20480, 3 * rows + 600, drafts=drafts)
+        worker = worker_config(mine, 20480, 3 * (1 + drafts) + 600, drafts=drafts)
         worker.parallel_config.decode_context_parallel_size = world
         return DcpRankFixture(worker, config, world, rank)
 
     fixtures = ranks.run(setup)
     workspace.lock_workspace()
-    gathered = 0
-    for spec in [
-        BatchSpec([4097, 8193, 20000], [rows, rows, rows]),
-        BatchSpec([4097, 8193, 20000], [rows, rows, 129]),
-        BatchSpec([16384, 7, 9000], [rows, 7, 300]),
-        BatchSpec([9000, 5000, 20000], [rows, 1, rows]),
-        BatchSpec([2 * 5120, 3, 0], [rows, rows, rows]),
-        BatchSpec([20000, 20000, 9000], [129, 300, 5]),
-    ]:
+    rounds = []
+    for spec in steps:
         tokens = sum(spec.query_lens)
         index_query = grid_keys(tokens, 128).bfloat16().cuda()
         query = torch.randn(tokens, heads, HEAD, device="cuda").bfloat16()
@@ -475,10 +465,57 @@ def test_dcp_layer_matches_reference(dcp_ranks, heads, drafts) -> None:
             ):
                 return inputs, fixture.layer(*inputs).clone()
 
-        steps = ranks.run(run_step)
-        gathered += fixtures[0].metadata[fixtures[0].names[0]].dcp_gather is not None
+        results = ranks.run(run_step)
+        rounds.append(len(fixtures[0].metadata[fixtures[0].names[0]].dcp_rounds or []))
         select_all(fixtures)
-        for fixture, (inputs, output) in zip(fixtures, steps):
+        for fixture, (inputs, output) in zip(fixtures, results):
             fixture.check(inputs, output)
-    assert gathered == 2
-    assert all(f.builders[0].dcp_gather_fallbacks == 1 for f in fixtures)
+    fallbacks = {f.builders[0].dcp_gather_fallbacks for f in fixtures}
+    assert len(fallbacks) == 1
+    return rounds, fallbacks.pop()
+
+
+@pytest.mark.parametrize(
+    ("heads", "drafts"), [(16, 0), (16, 3), (128, 3)], ids=["h16", "h16_mtp", "h128"]
+)
+@pytest.mark.parametrize("dcp_ranks", [2, 4], indirect=True, ids=["w2", "w4"])
+@torch.inference_mode()
+def test_dcp_layer_matches_reference(dcp_ranks, heads, drafts) -> None:
+    """Decode steps (MTP rows, unequal decodes as one-row groups, CUDA graph
+    padding), decodes with prefill over the gathered context, and prefill
+    requests whose context passes the gather's capacity together (one round
+    each) match the reference."""
+    rows = 1 + drafts
+    steps = [
+        BatchSpec([4097, 8193, 20000], [rows, rows, rows]),
+        BatchSpec([4097, 8193, 20000], [rows, rows, 129]),
+        BatchSpec([16384, 7, 9000], [rows, 7, 300]),
+        BatchSpec([9000, 5000, 20000], [rows, 1, rows]),
+        BatchSpec([2 * 5120, 3, 0], [rows, rows, rows]),
+        BatchSpec([20000, 20000, 9000], [129, 300, 5]),
+    ]
+    assert run_layer(dcp_ranks, heads, drafts, steps) == ([0, 1, 1, 0, 0, 3], 0)
+
+
+@pytest.mark.parametrize(
+    ("dcp_ranks", "heads"),
+    [(2, 16), (2, 128), (4, 16)],
+    indirect=["dcp_ranks"],
+    ids=["w2-union", "w2-token", "w4-union"],
+)
+@torch.inference_mode()
+def test_dcp_layer_gathers_prefill_in_rounds(dcp_ranks, heads, monkeypatch) -> None:
+    """With a prefill gather of 80 local pages at W = 2 (44 at W = 4), prefill
+    requests whose context passes it are gathered in rounds of consecutive
+    requests, each with its own plan, unions, union sizes and mask rows (the
+    union core with few heads per rank; the token core with many, and for
+    short rows), and match the reference; a request past it alone takes the
+    one-row path."""
+    monkeypatch.setattr(dcp, "_PREFILL_GATHER_BYTES", 80 * 5 * (64 << 10))
+    steps = [
+        BatchSpec([5000, 4000, 9000], [129, 300, 5]),
+        BatchSpec([4097, 5000, 9000], [4, 300, 129]),
+        BatchSpec([9000, 8193, 9000], [300, 129, 5]),
+        BatchSpec([20000, 7, 9000], [129, 7, 5]),
+    ]
+    assert run_layer(dcp_ranks, heads, 3, steps) == ([2, 2, 3, 0], 1)

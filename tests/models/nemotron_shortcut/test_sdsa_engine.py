@@ -26,16 +26,21 @@ rng = random.Random(0)
 # Two prompts of at most K tokens, and one of 3K tokens, prefilled in chunks.
 # The last token id is the image token, so the prompts do not use it.
 PROMPTS = [[rng.randrange(VOCAB - 1) for _ in range(n)] for n in (300, K - 8, 3000)]
-# Decode context parallelism: two long prompts and a short one, then two that
-# share the first one's prefix.
+# Decode context parallelism: two long prompts and a short one, two that share
+# the first one's prefix, and more past K tokens.
 LONG = [[rng.randrange(VOCAB - 1) for _ in range(n)] for n in (3000, 2500, 300)]
 SHARED = [
     LONG[0][:2560] + [rng.randrange(VOCAB - 1) for _ in range(n)] for n in (99, 120)
 ]
+MORE = [
+    [rng.randrange(VOCAB - 1) for _ in range(rng.randrange(K, 3 * K))]
+    for _ in range(12)
+]
 
 
-def save_tiny_checkpoint(path) -> None:
-    """The model's config.json: 2 x (3 GDP layers, an attention layer), MTP."""
+def save_tiny_checkpoint(path, **text) -> None:
+    """The model's config.json: 2 x (3 GDP layers, an attention layer), MTP,
+    and `text` config fields."""
     # No MoE layers: router near-ties would flip experts between the two runs.
     layers = ["linear_attention"] * 3 + ["full_attention"]
     text = make_config(
@@ -52,6 +57,7 @@ def save_tiny_checkpoint(path) -> None:
         max_position_embeddings=4096,
         num_nextn_predict_layers=1,
         tie_word_embeddings=False,
+        **text,
     )
     save_checkpoint_config(path, text, image_token_id=VOCAB - 1)
 
@@ -142,16 +148,17 @@ def test_sdsa_engine(tmp_path, monkeypatch) -> None:
 
 
 def long_then_shared(llm) -> list:
-    """Greedy outputs of LONG (chunked; prompt logprobs, prefill rows, for all
-    but the first: a request with them reads no cache), then of SHARED, which
-    hit the first one's cached prefix and prefill in one step past the prefill
-    gather's capacity under DCP (so as one-row decodes)."""
-    greedy = dict(temperature=0, max_tokens=48, logprobs=1)
-    params = [SamplingParams(**greedy)]
-    params += [SamplingParams(**greedy, prompt_logprobs=0) for _ in range(2)]
-    outputs = llm.generate([{"prompt_token_ids": p} for p in LONG], params)
-    shared = [{"prompt_token_ids": p} for p in SHARED]
-    return outputs + llm.generate(shared, SamplingParams(**greedy))
+    """LONG[1] alone for one token, for its prompt logprobs (prefill rows:
+    alone, its chunks are the same in every run); then 8 greedy tokens of each
+    of LONG[0], LONG[2] and MORE (chunked prefill, decode); then of SHARED,
+    which hit LONG[0]'s cached prefix and prefill in one step past the prefill
+    gather's capacity under DCP (so in two gather rounds)."""
+    alone = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=0)
+    outputs = llm.generate([{"prompt_token_ids": LONG[1]}], alone)
+    greedy = SamplingParams(temperature=0, max_tokens=8, logprobs=1)
+    for prompts in ([LONG[0], LONG[2], *MORE], SHARED):
+        outputs += llm.generate([{"prompt_token_ids": p} for p in prompts], greedy)
+    return outputs
 
 
 def run_dcp(path, dcp: int) -> tuple[list, dict]:
@@ -174,47 +181,71 @@ def run_dcp(path, dcp: int) -> tuple[list, dict]:
     )
 
 
-def test_sdsa_engine_dcp(tmp_path, monkeypatch) -> None:
-    """Two DCP ranks match tensor parallelism alone. Under DCP a decode row's
-    attention is each rank's over its keys, a BF16 partial merged by LSE in
-    FP32, so a decode logprob moves by a few BF16 roundings through the layers:
-    within 0.1, 0.02 on average, on the tokens both greedy runs agree on (they
-    may part after a near-tie). Prefill rows attend over the context gathered
-    from the ranks as TP does: their logprobs move only where the batches do
-    (MTP acceptance), within the 0.05 of a kernel change. Both runs hit the
-    prefix cache and accept drafts."""
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    save_tiny_checkpoint(tmp_path)
-    tp, tp_metrics = run_dcp(tmp_path, 1)
-    dcp, dcp_metrics = run_dcp(tmp_path, 2)
-
-    errors, generated = [], 0
-    for x, y in zip(tp, dcp):
+def logprob_errors(a: list, b: list) -> tuple[torch.Tensor, torch.Tensor, list]:
+    """Two runs' |logprob| differences: on the prompt prefilled alone, and on
+    the other requests' greedy tokens up to their first different token; and
+    how many of each request's tokens agree."""
+    prompt = (prompt_logprobs(a[0]) - prompt_logprobs(b[0])).abs()
+    decode, agree = [], []
+    for x, y in zip(a[1:], b[1:]):
         x, y = x.outputs[0], y.outputs[0]
-        generated += len(x.token_ids)
-        for i, (u, v) in enumerate(zip(x.token_ids, y.token_ids)):
+        same = 0
+        for u, v, p, q in zip(x.token_ids, y.token_ids, x.logprobs, y.logprobs):
             if u != v:
                 break
-            errors.append(abs(x.logprobs[i][u].logprob - y.logprobs[i][v].logprob))
-    error = torch.tensor(errors + [0.0])  # a 0 keeps max() defined
-    # Prompt logprobs of the second and third prompts (the first has none).
-    pairs = zip(tp[1:3], dcp[1:3])
-    prompt = torch.cat(
-        [(prompt_logprobs(x) - prompt_logprobs(y)).abs() for x, y in pairs]
-    )
-    print(
-        f"DCP vs TP: {len(errors)} of {generated} generated tokens agree; their "
-        f"logprob error max {error.max():.4f} mean {error[:-1].mean():.4f}; "
-        f"prompt logprob error max {prompt.max():.4f} mean {prompt.mean():.4f}"
-    )
+            decode.append(abs(p[u].logprob - q[v].logprob))
+            same += 1
+        agree.append(same)
+    return prompt, torch.tensor(decode or [0.0]), agree
+
+
+def test_sdsa_engine_dcp(tmp_path, monkeypatch) -> None:
+    """Two DCP ranks against tensor parallelism alone, bounded by two runs
+    without DCP (the floor). The dense prefill selector and the union prefill
+    core keep prefill selections the same run to run, under DCP as without
+    (the fused selector samples its thresholds at random per step, and the
+    token core's rows can differ run to run, as measured without DCP). Prefill
+    rows attend over the context gathered from the ranks as TP's do, so a
+    prompt prefilled alone matches TP's rows bit for bit given the same
+    compiled kernels; between engines that compile the model separately, the
+    rows of the step that completes the prompt can move by a few hundredths,
+    without DCP too (the repeat run loads the first run's compiled graphs, so
+    the floor does not show it), so prefill rows are bounded like decode rows:
+    0.1 past twice the floor (0.002 on average). The layer tests check the
+    gather itself.
+    Decode rows merge each rank's BF16 partial output by LSE in FP32: their
+    logprobs also move by a few BF16 roundings through the layers, at most
+    0.1 (0.02 on average) past twice the floor, on the greedy tokens both runs
+    agree on: at least half of them. A near-tie parts two runs for the rest of
+    a request, so each request takes a few tokens. Both runs hit the prefix
+    cache and accept drafts."""
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    save_tiny_checkpoint(tmp_path, sdsa_prefill_fused=False, sdsa_prefill_core="union")
+    tp, tp_metrics = run_dcp(tmp_path, 1)
+    repeat, _ = run_dcp(tmp_path, 1)
+    dcp, dcp_metrics = run_dcp(tmp_path, 2)
+
+    generated = sum(len(o.outputs[0].token_ids) for o in tp[1:])
+    errors = {
+        "TP vs TP": logprob_errors(tp, repeat),
+        "DCP vs TP": logprob_errors(tp, dcp),
+    }
+    for name, (prompt, decode, agree) in errors.items():
+        print(
+            f"{name}: prompt logprob |error| max {prompt.max():.2e} mean "
+            f"{prompt.mean():.2e} ({len(prompt)} prefill rows); {sum(agree)} of "
+            f"{generated} greedy tokens agree {agree}, their logprob |error| max "
+            f"{decode.max():.4f} mean {decode.mean():.4f}"
+        )
     for name, metrics in (("TP", tp_metrics), ("TP + DCP", dcp_metrics)):
         hits = metrics["vllm:prefix_cache_hits"].value
         accepted = metrics["vllm:spec_decode_num_accepted_tokens"].value
         print(f"{name}: {hits} prefix cache hit tokens, {accepted} accepted drafts")
-    assert 2 * len(errors) >= generated
-    assert error.max() < 0.1 and error[:-1].mean() < 0.02
-    assert prompt.max() < 0.05
-    for metrics in (tp_metrics, dcp_metrics):
-        assert metrics["vllm:prefix_cache_hits"].value > 0
-        assert metrics["vllm:spec_decode_num_accepted_tokens"].value > 0
+        assert hits > 0 and accepted > 0
+    (floor_prompt, floor_decode, _), (prompt, decode, agree) = errors.values()
+    assert prompt.max() <= 2 * floor_prompt.max() + 0.1
+    assert prompt.mean() <= 2 * floor_prompt.mean() + 0.002
+    assert 2 * sum(agree) >= generated
+    assert decode.max() <= 2 * floor_decode.max() + 0.1
+    assert decode.mean() <= 2 * floor_decode.mean() + 0.02

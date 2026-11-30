@@ -31,8 +31,11 @@ Decode rows. On every rank, a query row:
 The merge reorders the softmax sums, so decode outputs are not bit-identical
 to TP's. Prefill rows ("gather"): a step's prefill requests run TP's prefill
 path unchanged over their whole context, gathered from the ranks' shards into
-a workspace paged as TP's caches (`gather_prefill_pages`), so prefill rows are
-TP's to the bit.
+a workspace paged as TP's caches (`gather_prefill_pages`): the gather copies
+TP's inputs exactly and the prefill core is TP's, so prefill rows match TP's
+for the same selections. The fused prefill selector draws its thresholds'
+samples at random per step, so where the K-th score ties its selections can
+differ run to run, under DCP as with TP alone.
 
 Nothing here runs unless DCP is on. It serves BF16 K/V only (quantized K/V
 keep TP).
@@ -486,17 +489,21 @@ def select_dcp(
 # unchanged (SdsaPrefillPlan's selection, then TP's prefill core, for this
 # rank's query heads) over their whole context, gathered from the ranks'
 # shards into a workspace paged as TP's caches: the same bytes in the same
-# pages as TP's, so prefill rows are TP's to the bit. Per SDSA layer and cache
-# (indexer keys in `select`, core K/V in the core): pack the requests' local
-# pages, all-gather them, interleave them into TP's pages. Workspace page g of
-# a request holds its positions PAGE g .. PAGE g + PAGE - 1: position p is local
-# position p // W of rank p % W, so the page takes slots (PAGE / W) (g % W) ..
-# + PAGE / W - 1 of local page g // W from every rank. The gather's buffer:
+# pages as TP's, so prefill rows match TP's for the same selections (the fused
+# selector's sampled thresholds can break ties differently run to run, as in
+# TP). Per SDSA layer and cache (indexer keys in `select`, core K/V in the
+# core): pack the requests' local pages, all-gather them, interleave them into
+# TP's pages. Workspace page g of a request holds its positions PAGE g ..
+# PAGE g + PAGE - 1: position p is local position p // W of rank p % W, so the
+# page takes slots (PAGE / W) (g % W) .. + PAGE / W - 1 of local page g // W
+# from every rank. The gather's buffer:
 # W M workspace pages, W M received and M packed local pages, M local pages of
 # the largest SDSA page (the BF16 core's), enough for one request of the
 # longest context up to _PREFILL_GATHER_BYTES. A step whose prefill requests
-# need more takes the decode-row path instead (every token a one-row group:
-# exact, slower).
+# need more gathers them in rounds of consecutive requests, one plan each,
+# reusing the buffer (`prefill_gather_rounds`); only a request the buffer
+# cannot hold alone sends its step to the decode-row path (every token a
+# one-row group: exact, slower).
 _PREFILL_GATHER_BYTES = 9 << 28  # 2.25 GiB
 
 
@@ -531,6 +538,35 @@ def prefill_gather_buffer(
         ((2 * world + 1) * capacity * page_bytes,),
         torch.uint8,
     )
+
+
+def prefill_gather_rounds(
+    context_lens: list[int], world: int, capacity: int
+) -> list[tuple[int, int]] | None:
+    """Consecutive runs [first, last) of prefill requests of `context_lens`
+    positions whose local pages fit `capacity` together, in order; None if a
+    request alone does not fit.
+
+    >>> prefill_gather_rounds([200000, 190000, 180000], 4, 1600)
+    [(0, 2), (2, 3)]
+    >>> prefill_gather_rounds([3000, 64], 4, 1600)
+    [(0, 2)]
+    >>> prefill_gather_rounds([500000], 4, 1600) is None
+    True
+    """
+    from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE
+
+    local = [cdiv(cdiv(n, PAGE), world) for n in context_lens]
+    if not local or max(local) > capacity:
+        return None
+    rounds, first, used = [], 0, 0
+    for index, need in enumerate(local):
+        if used + need > capacity:
+            rounds.append((first, index))
+            first, used = index, 0
+        used += need
+    rounds.append((first, len(local)))
+    return rounds
 
 
 @dataclasses.dataclass

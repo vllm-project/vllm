@@ -22,6 +22,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     get_sdsa_dcp_comm,
     prefill_gather_buffer,
     prefill_gather_capacity,
+    prefill_gather_rounds,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
     has_nvfp4_kv_conversion,
@@ -130,6 +131,19 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
 
 
 @dataclass
+class DcpRound:
+    """Under DCP, a run of a step's prefill requests whose context the
+    prefill gather holds at once (sdsa/dcp.py): their plan, its tokens and
+    tile rows numbered from 0 and its block table the gather's paging, and
+    where its tokens and tile rows start among the step's prefill ones."""
+
+    plan: SdsaPrefillPlan
+    gather: DcpPrefillGather
+    first_token: int
+    first_row: int
+
+
+@dataclass
 class SdsaIndexerMetadata(SdsaPagesMetadata):
     """Decode requests come first, `decode_rows` tokens each (1 + k with k
     drafts; unequal ones as one-row requests), with their pages in
@@ -152,12 +166,12 @@ class SdsaIndexerMetadata(SdsaPagesMetadata):
     # Decode context parallelism (sdsa/dcp.py), else None. Decode groups take
     # the dense selector over this rank's keys: `dense_lens` holds each group's
     # local key count, `dcp_row_lens` each row's (its Top-K's), and
-    # `dcp_group_requests` each group's row of `block_table`. With prefill
-    # requests, `dcp_gather` gathers their context into TP's paging, which the
-    # prefill plan's block table addresses.
+    # `dcp_group_requests` each group's row of `block_table`. Prefill requests
+    # come in `dcp_rounds`, each gathered and planned on its own (`prefill` is
+    # the first round's plan).
     dcp_row_lens: torch.Tensor | None = None
     dcp_group_requests: torch.Tensor | None = None
-    dcp_gather: DcpPrefillGather | None = None
+    dcp_rounds: list[DcpRound] | None = None
 
 
 class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
@@ -332,43 +346,41 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         groups each request's rows; others (unequal decodes) are one-row
         groups, each token a decode of its own length. Their lengths count
         this rank's keys. Prefill requests take TP's prefill plan over their
-        context gathered into TP's paging, when the gather buffer holds them
-        all; else every token of the step is a one-row group (exact, slower)."""
+        context gathered into TP's paging, in rounds of consecutive requests
+        that the gather buffer holds at once; only a request it cannot hold
+        alone sends every token of the step to a one-row group (exact,
+        slower)."""
         from flashinfer.sdsa.shapes import MAX_ROWS
 
         num_reqs, num_tokens = common.num_reqs, common.num_actual_tokens
-        query_lens = torch.diff(common.query_start_loc_cpu[: num_reqs + 1])
+        query_start = common.query_start_loc_cpu[: num_reqs + 1]
+        query_lens = torch.diff(query_start)
         assert self.reorder_batch_threshold is not None
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             common, decode_threshold=self.reorder_batch_threshold
         )
-        gather = None
+        rounds = None
         if num_prefills:
             seq_lens_cpu = common.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
             context_lens = seq_lens_cpu[num_decodes:num_reqs].tolist()
-            gather = build_prefill_gather(
-                context_lens,
-                common.block_table_tensor[num_decodes:num_reqs],
-                self.dcp_world,
-                self.dcp_gather_capacity,
-                self.device,
+            rounds = prefill_gather_rounds(
+                context_lens, self.dcp_world, self.dcp_gather_capacity
             )
-            if gather is None:
+            if rounds is None:
                 self.dcp_gather_fallbacks += 1
                 count = self.dcp_gather_fallbacks
                 if count & (count - 1) == 0:  # 1, 2, 4, ...
                     logger.warning(
-                        "SDSA DCP%d: %d prefill requests of %d positions of context "
-                        "do not fit the prefill gather (%d positions): their step "
+                        "SDSA DCP%d: a prefill request of %d positions of context "
+                        "does not fit the prefill gather (%d positions): its step "
                         "runs every token as a decode row (%d such steps so far)",
                         self.dcp_world,
-                        num_prefills,
-                        sum(context_lens),
+                        max(context_lens),
                         self.dcp_gather_capacity * self.dcp_world * PAGE,
                         count,
                     )
-        if gather is None:  # every request as decode rows
+        if rounds is None:  # every request as decode rows
             num_decodes, num_decode_tokens = num_reqs, num_tokens
         decode_lens = query_lens[:num_decodes]
         rows = int(decode_lens.max()) if num_decodes else 1
@@ -398,23 +410,46 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         self.dcp_group_requests[:groups].copy_(group_requests)
         self.dcp_token_requests[:count].copy_(token_requests)
         prefill, query_slots = None, self.dcp_slots[:count]
-        if gather is not None:
+        dcp_rounds = None
+        if rounds is not None:
             self.sample_offsets.copy_(
                 _sample_offsets(len(self.sample_offsets), self.device)
             )
-            requests = slice(num_decodes, num_reqs)
-            prefill = SdsaPrefillPlan(
-                first_row=count,
-                query_lens=tuple(query_lens[requests].tolist()),
-                context_lens=tuple(context_lens),
-                seq_lens=common.seq_lens[requests],
-                block_table=gather.table,
-                sample_offsets=self.sample_offsets,
-                heads=self.heads,
-                config=self.sdsa_config,
-                kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
-            )
-            query_slots = prefill.query_slots
+            # The step's query rows: the decode rows, then each round's tiles.
+            dcp_rounds, slots, first_row = [], [query_slots], 0
+            for first, last in rounds:
+                requests = slice(num_decodes + first, num_decodes + last)
+                gather = build_prefill_gather(
+                    context_lens[first:last],
+                    common.block_table_tensor[requests],
+                    self.dcp_world,
+                    self.dcp_gather_capacity,
+                    self.device,
+                )
+                assert gather is not None
+                plan = SdsaPrefillPlan(
+                    first_row=0,
+                    query_lens=tuple(query_lens[requests].tolist()),
+                    context_lens=tuple(context_lens[first:last]),
+                    seq_lens=common.seq_lens[requests],
+                    block_table=gather.table,
+                    sample_offsets=self.sample_offsets,
+                    heads=self.heads,
+                    config=self.sdsa_config,
+                    kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+                )
+                first_token = int(query_start[requests.start]) - num_decode_tokens
+                dcp_rounds.append(DcpRound(plan, gather, first_token, first_row))
+                slots.append(plan.query_slots + count + first_row)
+                first_row += len(plan.query_rows)
+            prefill, query_slots = dcp_rounds[0].plan, torch.cat(slots)
+            if len(rounds) > 1:
+                logger.info_once(
+                    "SDSA DCP%d: prefill requests whose context passes the prefill "
+                    "gather (%d positions) are gathered in rounds",
+                    self.dcp_world,
+                    self.dcp_gather_capacity * self.dcp_world * PAGE,
+                )
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
             block_table=common.block_table_tensor[:num_reqs],
@@ -429,7 +464,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             prefill=prefill,
             dcp_row_lens=self.dcp_row_lens[:count],
             dcp_group_requests=self.dcp_group_requests[:groups],
-            dcp_gather=gather,
+            dcp_rounds=dcp_rounds,
         )
 
 
@@ -912,9 +947,6 @@ class SdsaAttentionImpl(AttentionImpl):
             # NVFP4's range is 6 * 448: the conversion divides by 6 to fit E4M3.
             bmm1_scale *= 6.0
             bmm2_scale *= 6.0
-        # Where the prefill unions' sizes start in the valid counts: under DCP
-        # the decode rows' kept counts come first.
-        union_sizes = 0
         if dcp is not None:
             self._forward_dcp(
                 query,
@@ -928,19 +960,7 @@ class SdsaAttentionImpl(AttentionImpl):
             )
             if prefill is None:
                 return output[:num_tokens]
-            # Prefill tokens: TP's prefill core below (this rank's heads, no
-            # combine) over their context gathered from the ranks into TP's
-            # paging, which the plan's unions address.
-            assert indexer.dcp_gather is not None and dcp.gather is not None
-            pages = gather_prefill_pages(
-                dcp.comm,
-                kv_cache.view(torch.uint8).view(-1, DCP_GATHER_PAGE_BYTES),
-                indexer.dcp_gather,
-                dcp.gather,
-            )
-            rows = pages.view(torch.bfloat16).view(-1, 1, 1, 2 * self.head_size)
-            key_cache, value_cache = rows.split(self.head_size, dim=-1)
-            union_sizes = decode_tokens
+            cache_pages = kv_cache.view(torch.uint8).view(-1, DCP_GATHER_PAGE_BYTES)
 
         def flash(q, out, page_table, lengths, **kwargs) -> None:
             # A 0-dim scale expands to stride 0 everywhere; for one row PyTorch
@@ -1014,6 +1034,35 @@ class SdsaAttentionImpl(AttentionImpl):
                     multi_ctas_kv_counter_buffer=counters,
                     sparse_top_k=top_k,
                 )
+
+        def bf16_prefill(plan, first_token, sizes_from) -> None:
+            """BF16 prefill core for `plan`'s tokens (the step's tokens from
+            first_token) over key_cache / value_cache; their unions' sizes
+            are the valid counts from sizes_from."""
+            tokens = slice(first_token, first_token + sum(plan.query_lens))
+            unions = plan.unions
+            sizes = self.valid_counts_buffer[sizes_from : sizes_from + len(unions)]
+            if plan.core == "union":
+                flash(
+                    query[tokens].view(-1, self.num_heads, self.head_size),
+                    output[tokens].view(-1, self.num_heads, self.head_size),
+                    unions,
+                    sizes,
+                    cu_seqlens_q=plan.batch_starts,
+                    max_seqlen_q=plan.group,
+                    mask_mod=sdsa_mask_mod,
+                    aux_tensors=[plan.mask],
+                )
+                return
+            # each one-token group's union is its token's slots
+            for start in range(0, len(unions), _CORE_MAX_ROWS):
+                part = slice(start, start + _CORE_MAX_ROWS)
+                slots, first = unions[part], first_token + start
+                if plan.core == "token":  # as the K and the V list
+                    slots = block_tables[: len(slots)]
+                    slots.copy_(unions[part, None, :top_k])
+                tokens = slice(first, first + len(slots))
+                per_token(plan.core, tokens, slots, sizes[part])
 
         # Each decode token is `split` core requests. The token core splits a
         # token's heads to fit its Q64 tile, only while the split grid has at
@@ -1188,29 +1237,23 @@ class SdsaAttentionImpl(AttentionImpl):
                     counts[:num_rows],
                     _NVFP4_PREFILL_FMHA_ROWS,
                 )
-        elif prefill is not None:
-            tokens, unions = slice(decode_tokens, num_tokens), prefill.unions
-            sizes = self.valid_counts_buffer[union_sizes : union_sizes + len(unions)]
-            if prefill.core == "union":
-                flash(
-                    query[tokens].view(-1, self.num_heads, self.head_size),
-                    output[tokens].view(-1, self.num_heads, self.head_size),
-                    unions,
-                    sizes,
-                    cu_seqlens_q=prefill.batch_starts,
-                    max_seqlen_q=prefill.group,
-                    mask_mod=sdsa_mask_mod,
-                    aux_tensors=[prefill.mask],
+        elif prefill is not None and dcp is not None:
+            # Prefill tokens: TP's prefill core (this rank's heads, no combine)
+            # per round, over its requests' context gathered from the ranks
+            # into TP's paging, which the round plan's unions address; their
+            # sizes follow the decode rows' kept counts.
+            assert indexer.dcp_rounds and dcp.gather is not None
+            for round_ in indexer.dcp_rounds:
+                pages = gather_prefill_pages(
+                    dcp.comm, cache_pages, round_.gather, dcp.gather
                 )
-            else:  # each one-token group's union is its token's slots
-                for start in range(0, len(unions), _CORE_MAX_ROWS):
-                    part = slice(start, start + _CORE_MAX_ROWS)
-                    slots, first = unions[part], decode_tokens + start
-                    if prefill.core == "token":  # as the K and the V list
-                        slots = block_tables[: len(slots)]
-                        slots.copy_(unions[part, None, :top_k])
-                    tokens = slice(first, first + len(slots))
-                    per_token(prefill.core, tokens, slots, sizes[part])
+                rows = pages.view(torch.bfloat16).view(-1, 1, 1, 2 * self.head_size)
+                # flash and per_token read these: the round's gathered K/V.
+                key_cache, value_cache = rows.split(self.head_size, dim=-1)
+                first = decode_tokens + round_.first_token
+                bf16_prefill(round_.plan, first, first)
+        elif prefill is not None:
+            bf16_prefill(prefill, decode_tokens, 0)
         return output[:num_tokens]
 
     def _dcp_resources(self, device: torch.device) -> "_DcpBuffers":

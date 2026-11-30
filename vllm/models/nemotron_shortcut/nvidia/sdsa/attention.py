@@ -428,7 +428,9 @@ class SdsaAttention(nn.Module):
         query_slots = metadata.query_slots  # the query tokens' rows
         query = query[: len(query_slots)]
         num_query_rows = num_decode_rows
-        if prefill is not None:
+        if metadata.dcp_rounds is not None:  # DCP: each gather round's tiles
+            num_query_rows += sum(len(r.plan.query_rows) for r in metadata.dcp_rounds)
+        elif prefill is not None:
             num_query_rows += len(prefill.query_rows)
         # Prefill tiles' padding rows hold no query; zeroed, their scores are 0.
         new_rows = key.new_empty if prefill is None else key.new_zeros
@@ -552,40 +554,41 @@ class SdsaAttention(nn.Module):
         gather_buffer: torch.Tensor | None,
     ) -> None:
         """Decode context parallelism (sdsa/dcp.py). The prefill rows take
-        TP's selection over their requests' keys gathered into TP's paging;
-        their unions and the unions' sizes follow the decode rows'. Each decode
-        row then keeps its share of its exact global Top-K: its local key
-        positions at the front of its Top-K row (-1 after them) and their
-        number in the valid counts, which the core reads."""
+        TP's selection, a gather round at a time, over its requests' keys
+        gathered into TP's paging; each round's unions follow the decode rows'
+        and the earlier rounds' unions, its union sizes and mask rows its first
+        token's. Each decode row then keeps its share of its exact global
+        Top-K: its local key positions at the front of its Top-K row (-1 after
+        them) and their number in the valid counts, which the core reads."""
         assert metadata.dcp_row_lens is not None
         assert metadata.dcp_group_requests is not None
         assert metadata.dense_lens is not None
         comm = get_sdsa_dcp_comm(*self.dcp_comm_args, packed_query.device)
         num_decode_rows = metadata.num_decodes * metadata.decode_rows
-        prefill = metadata.prefill
-        if prefill is not None:
-            assert metadata.dcp_gather is not None and gather_buffer is not None
+        if metadata.dcp_rounds is not None:
+            assert gather_buffer is not None
             _, key_bytes, scale_bytes = INDEXER_FORMATS[self.sdsa_config.indexer_dtype]
-            pages = self.indexer_cache.kv_cache.view(torch.uint8)
-            pages = gather_prefill_pages(
-                comm,
-                pages.view(-1, PAGE * (key_bytes + scale_bytes)),
-                metadata.dcp_gather,
-                gather_buffer,
-            )
-            prefill_keys, prefill_scales = indexer_pages(
-                pages, self.sdsa_config.indexer_dtype
-            )
-            prefill.run(
-                packed_query[num_decode_rows:],
-                _rows(query_scales, slice(num_decode_rows, None)),
-                prefill_keys,
-                prefill_scales,
-                out=self.topk_indices[num_decode_rows:],
-                valid_counts=self.valid_counts[num_decode_rows:],
-                mask=self.mask,
-                topk_workspace=topk_workspace,
-            )
+            cache = self.indexer_cache.kv_cache.view(torch.uint8)
+            cache = cache.view(-1, PAGE * (key_bytes + scale_bytes))
+            union_row = num_decode_rows
+            for round_ in metadata.dcp_rounds:
+                pages = gather_prefill_pages(comm, cache, round_.gather, gather_buffer)
+                keys, scales = indexer_pages(pages, self.sdsa_config.indexer_dtype)
+                plan = round_.plan
+                start = num_decode_rows + round_.first_row
+                rows = slice(start, start + len(plan.query_rows))
+                first = num_decode_rows + round_.first_token
+                plan.run(
+                    packed_query[rows],
+                    _rows(query_scales, rows),
+                    keys,
+                    scales,
+                    out=self.topk_indices[union_row:],
+                    valid_counts=self.valid_counts[first:],
+                    mask=self.mask[round_.first_token :],
+                    topk_workspace=topk_workspace,
+                )
+                union_row += cdiv(plan.unions.numel(), self.sdsa_config.top_k)
         if num_decode_rows == 0:
             return
         scores, local_top, keys, hist, state = self._dcp_scratch()
