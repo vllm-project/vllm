@@ -51,7 +51,8 @@
 /vllm/entrypoints/openai/responses @aarnphm @chaunceyjiang @sfeng33
 /vllm/entrypoints/pooling @noooop @DarkLight1337 @taneem-ibrahim
 /vllm/entrypoints/rl @aoshen02 @njhill
-/vllm/entrypoints/scale_out @aoshen02 @noooop @DarkLight1337 @hickeyma
+/vllm/entrypoints/scale_out @noooop @DarkLight1337 @hickeyma
+/vllm/entrypoints/scale_out/token_in_token_out @aoshen02 @noooop @DarkLight1337 @hickeyma
 /vllm/entrypoints/speech_to_text @NickLucche
 /vllm/entrypoints/speech_to_text/realtime @njhill @NickLucche
 /vllm/entrypoints/serve @njhill
@@ -81,7 +82,8 @@
 # Rust Frontend
 /rust/ @BugenZhao @njhill
 /rust/src/bench @esmeetu
-/rust/src/server/src/routes/inference @aoshen02 @BugenZhao @njhill
+/rust/src/server/src/routes/inference/generate.rs @aoshen02 @BugenZhao @njhill
+/rust/src/server/src/routes/inference/generate/ @aoshen02 @BugenZhao @njhill
 /tools/build_rust.sh @BugenZhao @njhill
 /rust-toolchain.toml @BugenZhao @njhill
 /.buildkite/test_areas/rust* @BugenZhao @njhill
