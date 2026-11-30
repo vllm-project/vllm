@@ -1219,6 +1219,45 @@ def test_sm90_mxfp4_adapter_hands_packed_weights_to_flashinfer(
     assert workspace_capacities == [64]
 
 
+@pytest.mark.parametrize(
+    "backend, capability, weight_format, expected",
+    [
+        (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "fp8_block", "cpu"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "mxfp4", "cpu"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (10, 0), "nvfp4", "cpu"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), "mxfp4", "cpu"),
+        (FLASHINFER_MOE_EP_DEEP_GEMM, (10, 0), "mxfp4", "device"),
+    ],
+    ids=["sm90-fp8-block", "sm90-mxfp4", "sm100", "sm107", "deep_gemm"],
+)
+def test_bootstrap_process_group(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    capability: tuple[int, int],
+    weight_format: str,
+    expected: str,
+):
+    """The CuTeDSL megakernels bootstrap over the EP group's CPU group, the
+    DeepGEMM kernel over its device group."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    layer_args = _fake_mega_layer(monkeypatch, moe_ep, [])
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: capability)
+    moe = _adapter_moe(backend, TINY_SM90)
+    if weight_format == "fp8_block":
+        weights = _tiny_block_fp8_weights()
+    else:
+        packed = torch.zeros(1, dtype=torch.uint8)
+        weights = FlashInferMoeEpWeights(packed, packed, packed, packed)
+    FlashInferMoeEp(
+        moe,
+        weights,
+        apply_topk_in_fc1=apply_topk_in_fc1(moe),
+        weight_format=weight_format,
+    )
+    ((bootstrap, *_),) = layer_args
+    assert bootstrap.process_group == expected
+
+
 def _quantize_block_fp8(real: torch.Tensor, power_of_two: bool):
     *lead, rows, cols = real.shape
     blocks = real.reshape(*lead, rows // 128, 128, cols // 128, 128)
@@ -1343,7 +1382,9 @@ def _fake_mega_layer(
     monkeypatch.setattr(
         fi_ep,
         "get_ep_group",
-        lambda: SimpleNamespace(world_size=2, rank_in_group=0, device_group=None),
+        lambda: SimpleNamespace(
+            world_size=2, rank_in_group=0, device_group="device", cpu_group="cpu"
+        ),
     )
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     return layer_args
