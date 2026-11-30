@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     make_wna16_moe_kernel,
     make_wna16_moe_quant_config,
     select_wna16_moe_backend,
+    wna16_backend_supports_eplb,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa E501
     CompressedTensorsMoEMethod,
@@ -370,6 +371,8 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             # Monolithic experts route inside apply(), so like the unquantized
             # CPU path they need the router config that only the layer carries.
             self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        if layer.expert_tiers is not None:
+            layer.expert_tiers.finalize(layer, self.moe_kernel)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
@@ -539,4 +542,4 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
 
     @property
     def supports_eplb(self) -> bool:
-        return self.wna16_backend == WNA16MoEBackend.TRITON
+        return wna16_backend_supports_eplb(self.wna16_backend)
