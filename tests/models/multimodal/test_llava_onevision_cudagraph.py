@@ -18,7 +18,9 @@ from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
 
 def _model_stub():
-    model = object.__new__(LlavaOnevisionForConditionalGeneration)
+    model = object.__new__(
+        LlavaOnevisionForConditionalGeneration  # type: ignore[type-abstract]
+    )
     config = SimpleNamespace(
         image_grid_pinpoints=[
             [384, 384],
