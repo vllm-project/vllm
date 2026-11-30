@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.prefix_lm_scheduler import (
     PREFIX_LM_LEN,
+    PREFIX_LM_SET,
     PrefixLMAsyncScheduler,
     PrefixLMMediaAsyncScheduler,
     PrefixLMMediaScheduler,
@@ -220,3 +221,14 @@ def test_async_scheduling_builds_the_media_async_twin(monkeypatch, async_schedul
     )
     assert isinstance(scheduler, PrefixLMMediaScheduler)
     assert isinstance(scheduler, AsyncScheduler) == async_scheduling
+
+
+def test_a_pack_is_dropped_with_its_prefix_length():
+    request = image_request(40)
+    assert request.sampling_params is not None
+    request.sampling_params.extra_args = {
+        PREFIX_LM_LEN: 40,
+        PREFIX_LM_SET: {"state_len": 20, "questions": [[20, 39]]},
+    }
+    make_scheduler().add_request(request)
+    assert request.sampling_params.extra_args == {}
