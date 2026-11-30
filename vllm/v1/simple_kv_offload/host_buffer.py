@@ -36,10 +36,16 @@ def parse_hugepage_size(value: object) -> int | None:
     return HUGEPAGE_SIZES[key]
 
 
-def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Tensor:
+def alloc_host_buffer(
+    nbytes: int,
+    hugepage_size: int | None = None,
+    transparent_hugepages: bool | None = None,
+) -> torch.Tensor:
     """Map and populate an int8 CPU tensor of whole backing pages.
 
-    HugeTLB pages never fall back to ordinary pages.
+    HugeTLB pages never fall back to ordinary pages. Without HugeTLB,
+    `transparent_hugepages` asks for THP (MADV_HUGEPAGE); None defers to
+    THP_MEM_ALLOC_ENABLE=1.
     """
     page_size = hugepage_size or mmap.PAGESIZE
     nbytes = round_up(max(nbytes, 1), page_size)
@@ -57,7 +63,9 @@ def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Te
     # Keep pinned pages out of fork() children.
     buf.madvise(mmap.MADV_DONTFORK)
     exclude_from_core_dump(buf)
-    if not hugepage_size and os.environ.get("THP_MEM_ALLOC_ENABLE") == "1":
+    if transparent_hugepages is None:
+        transparent_hugepages = os.environ.get("THP_MEM_ALLOC_ENABLE") == "1"
+    if not hugepage_size and transparent_hugepages:
         try:
             buf.madvise(mmap.MADV_HUGEPAGE)
         except OSError as e:

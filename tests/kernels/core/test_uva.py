@@ -402,13 +402,15 @@ def test_non_contiguous_strided_view(device, pinned):
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only.")
 @pytest.mark.parametrize("device", DEVICES)
-def test_alloc_host_pinned_tensor(device):
+def test_alloc_registered_host_tensor(device):
     # KV cache backing for CacheConfig.kv_cache_host_pinned: zeroed, on the
     # current device, and outside PyTorch's caching allocator.
+    from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
+
     torch.accelerator.set_device_index(torch.device(device).index)
     nbytes = (1 << 20) + 3
     before = torch.accelerator.memory_allocated(device)
-    buf = torch.ops._C.alloc_host_pinned_tensor(nbytes)
+    buf = alloc_registered_host_tensor(nbytes)
     assert buf.device == torch.device(device)
     assert buf.dtype == torch.int8 and buf.shape == (nbytes,)
     assert torch.accelerator.memory_allocated(device) == before
