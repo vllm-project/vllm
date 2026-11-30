@@ -52,6 +52,7 @@ from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.profiler import ProfilerConfig
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
@@ -1281,6 +1282,12 @@ def test_breakable_cudagraph_platform_default(
         ("eager", 2048, (16, 8), 6144, 1, False),
         ("fp16", 2048, (16, 8), 6144, 1, False),
         ("quantized", 2048, (16, 8), 6144, 1, False),
+        ("mxfp4", 2048, (16, 8), 6144, 1, False),
+        ("gpt_oss_mxfp4", 2048, (16, 8), 6144, 1, True),
+        ("qcfg-linear", 2048, (16, 8), 6144, 1, False),
+        ("qcfg-linear-args", 2048, (16, 8), 6144, 1, False),
+        ("qcfg-targets", 2048, (16, 8), 6144, 1, False),
+        ("qcfg-moe", 2048, (16, 8), 6144, 1, True),
         ("untuned", 4096, (32, 32), 11008, 1, False),
         ("tp4-tuned", 4096, (8, 2), 12288, 4, True),
         ("list-intermediate", 2048, (16, 8), [2048, 4096], 1, False),
@@ -1313,7 +1320,17 @@ def test_batch_invariant_breakable_cudagraph(
         architectures=["Qwen3ForCausalLM"],
         enforce_eager=case == "eager",
         dtype=torch.float16 if case == "fp16" else torch.bfloat16,
-        quantization="fp8" if case == "quantized" else None,
+        quantization={
+            "quantized": "fp8",
+            "mxfp4": "mxfp4",
+            "gpt_oss_mxfp4": "gpt_oss_mxfp4",
+        }.get(case),
+        quantization_config={
+            "qcfg-linear": {"linear": "fp8_per_tensor"},
+            "qcfg-linear-args": QuantizationConfigArgs(linear="fp8_per_tensor"),
+            "qcfg-targets": {"targets": {"re:.*qkv_proj": "fp8_per_tensor"}},
+            "qcfg-moe": {"moe": "fp8_per_tensor"},
+        }.get(case),
         hf_text_config=SimpleNamespace(intermediate_size=intermediate),
         get_hidden_size=lambda: hidden,
         get_head_size=lambda: 128,
@@ -2779,6 +2796,16 @@ def test_data_parallel_rpc_port_accepts_valid_ports(port: int):
 def test_data_parallel_rpc_port_rejects_invalid_ports(port: int):
     with pytest.raises(ValidationError):
         ParallelConfig(data_parallel_rpc_port=port)
+
+
+def test_data_parallel_coordinator_startup_timeout_fits_poll_timeout():
+    config = ParallelConfig(data_parallel_coordinator_startup_timeout_seconds=2_147_483)
+    assert config.data_parallel_coordinator_startup_timeout_seconds == 2_147_483
+
+    with pytest.raises(
+        ValidationError, match="data_parallel_coordinator_startup_timeout_seconds"
+    ):
+        ParallelConfig(data_parallel_coordinator_startup_timeout_seconds=2_147_484)
 
 
 def test_reconfigure_for_independent_dp_rank_on_multinode_dense_model():
@@ -6064,3 +6091,83 @@ def test_layer_range_with_prefill_context_parallel(monkeypatch):
         for rank in range(8)
     ]
     assert ranges == [(0, 5)] * 4 + [(5, 12)] * 4
+
+
+@pytest.mark.parametrize(
+    ("use_mla", "num_q", "num_kv", "tp", "pcp", "dcp", "error"),
+    [
+        # dcp <= pcp: GQA/MQA imposes no restriction on tp_size or head ratio.
+        (False, 32, 8, 1, 4, 4, None),
+        (False, 32, 8, 4, 2, 2, None),
+        (False, 32, 8, 8, 2, 2, None),
+        (False, 16, 8, 2, 4, 4, None),
+        # dcp > pcp with GQA/MQA: TP-side DCP constraints apply to dcp // pcp.
+        (False, 32, 8, 16, 1, 2, None),
+        (False, 32, 1, 4, 2, 8, None),
+        (False, 32, 8, 8, 1, 2, r"greater than the model's total number of KV heads"),
+        (False, 32, 8, 4, 2, 8, r"greater than the model's total number of KV heads"),
+        (False, 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
+        (False, 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
+        (False, 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        # MLA is exempt from GQA/MQA head checks even when dcp > pcp.
+        (True, 16, 16, 2, 2, 4, None),
+    ],
+)
+def test_dcp_model_config_gqa_validation(
+    tmp_path: Path,
+    use_mla: bool,
+    num_q: int,
+    num_kv: int,
+    tp: int,
+    pcp: int,
+    dcp: int,
+    error: str | None,
+):
+    """GQA/MQA DCP TP/head checks apply only when DCP > PCP."""
+    if use_mla:
+        hf_cfg = {
+            "model_type": "deepseek_v2",
+            "architectures": ["DeepseekV2ForCausalLM"],
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": num_q,
+            "num_key_value_heads": num_kv,
+            "kv_lora_rank": 64,
+            "q_lora_rank": 64,
+            "qk_nope_head_dim": 16,
+            "qk_rope_head_dim": 8,
+            "v_head_dim": 16,
+            "max_position_embeddings": 512,
+            "vocab_size": 64,
+        }
+    else:
+        hf_cfg = {
+            "model_type": "llama",
+            "architectures": ["LlamaForCausalLM"],
+            "hidden_size": num_q * 16,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": num_q,
+            "num_key_value_heads": num_kv,
+            "max_position_embeddings": 512,
+            "vocab_size": 64,
+        }
+    (tmp_path / "config.json").write_text(json.dumps(hf_cfg))
+    model = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=512,
+    )
+    assert model.use_mla is use_mla
+    parallel = ParallelConfig(
+        tensor_parallel_size=tp,
+        prefill_context_parallel_size=pcp,
+        decode_context_parallel_size=dcp,
+        distributed_executor_backend="mp",
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            model.verify_with_parallel_config(parallel)
+        return
+    model.verify_with_parallel_config(parallel)
