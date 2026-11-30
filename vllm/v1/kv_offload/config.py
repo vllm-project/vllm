@@ -74,8 +74,7 @@ class OffloadingModelConfig:
     dtype: str
     # Longest request the engine accepts, in tokens. 0 when not known.
     max_model_len: int = 0
-    # KV identity of the engine (CacheConfig.kv_identity), set only when
-    # enforce_kv_identity is in kv_connector_extra_config.
+    # KV identity of the engine (CacheConfig.kv_identity). None when unknown.
     kv_identity: str | None = None
 
 

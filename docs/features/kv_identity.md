@@ -39,16 +39,12 @@ The weights are identified by the model path, revision and load format, so the `
 
 The engine also logs the identity and its components at startup.
 
-## Enforcing it
+## How the connectors use it
 
-Enforcement is opt-in. Set `enforce_kv_identity` in `kv_connector_extra_config` on every engine that exchanges KV:
+- **NixlConnector** adds the identity to its handshake compatibility hash, so engines with different identities refuse to pair. `"enforce_handshake_compat": false` in `kv_connector_extra_config` turns off the whole check, the identity included. See [What must match between P and D](nixl_connector_compatibility.md#what-must-match-between-p-and-d).
+- **OffloadingConnector** adds the identity to the storage namespace of its secondary tiers and to the P2P peer fingerprint, so engines with different identities neither read each other's files nor connect as P2P peers.
 
-```bash
---kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"enforce_kv_identity": true}}'
-```
-
-- **NixlConnector** adds the identity to its handshake compatibility hash, so engines with different identities refuse to pair. See [What must match between P and D](nixl_connector_compatibility.md#what-must-match-between-p-and-d).
-- **OffloadingConnector** adds the identity to the storage namespace of its secondary tiers and to the P2P peer fingerprint, so engines with different identities neither read each other's files nor connect as P2P peers. Enabling it moves the namespace, so blocks stored before are no longer found.
+The identity includes the vLLM and Transformers versions, so upgrading either moves the offloading namespace: blocks stored before are no longer found, and during a rolling upgrade, P2P peers on different versions refuse each other.
 
 The identity errs toward mismatching: configuration fields count unless known not to change the KV, so two engines whose KV is compatible can still have different identities. NIXL and P2P then refuse the connection, rather than only missing the cache.
 
