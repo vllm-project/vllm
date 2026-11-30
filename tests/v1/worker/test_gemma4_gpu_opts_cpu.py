@@ -592,3 +592,31 @@ def _swizzle_reference_ids(ids: torch.Tensor, rows: int, cols: int) -> torch.Ten
         .contiguous()
         .reshape(-1)
     )
+
+
+def test_cuda_gelu_nvfp4_source_packaged():
+    cu_path = KERNEL_PATH.with_name("gelu_tanh_nvfp4_quant.cu")
+    assert cu_path.is_file()
+    assert "launch_gelu_tanh_mul_nvfp4_quant" in cu_path.read_text()
+    assert '"model_executor/layers/fusion/*.cu"' in (ROOT / "setup.py").read_text()
+
+
+def test_prompt_lookup_propose_uses_nonblocking_index_fill():
+    """Avoid tensor-index assignment on lookup_extended, which syncs CUDA."""
+    pl_path = ROOT / "vllm/v1/worker/gpu/spec_decode/gemma4/prompt_lookup.py"
+    cls = _class_node(pl_path, "Gemma4PromptLookupSpeculator")
+    propose = next(
+        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "propose"
+    )
+    for node in ast.walk(propose):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.value, ast.Attribute)
+                    and target.value.attr == "lookup_extended"
+                ):
+                    pytest.fail(
+                        f"Blocking subscript assign to lookup_extended "
+                        f"at line {node.lineno}"
+                    )

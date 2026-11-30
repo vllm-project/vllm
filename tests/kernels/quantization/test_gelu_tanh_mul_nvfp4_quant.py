@@ -64,12 +64,12 @@ def test_gelu_tanh_mul_nvfp4_quant_matches_unfused(default_vllm_config, shape):
     )
     torch.ops.vllm.gelu_tanh_and_mul_nvfp4_quant(packed, block_scale, x, global_scale)
 
-    # The same quantization arithmetic; only the fp32 activation may round to a
-    # different BF16 neighbour now and then.
+    # The same quantization arithmetic; tanh.approx.f32 on SM100+ and fp32
+    # rounding can flip ~0.01% of scales at BF16 rounding boundaries.
     scale_match = (block_scale.view(torch.uint8) == ref_scale.view(torch.uint8)).float()
     packed_match = (packed == ref_packed).float()
-    assert scale_match.mean().item() > 0.999, scale_match.mean().item()
-    assert packed_match.mean().item() > 0.999, packed_match.mean().item()
+    assert scale_match.mean().item() > 0.9995, scale_match.mean().item()
+    assert packed_match.mean().item() > 0.9995, packed_match.mean().item()
 
     m, two_d = shape
     deq = dequantize_nvfp4_to_dtype(

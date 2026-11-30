@@ -335,7 +335,9 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
             and dp_sync_state is None
             and self.pcp_manager is None
         ):
-            self.lookup_extended[input_batch.idx_mapping[: input_batch.num_reqs]] = 0
+            self.lookup_extended.index_fill_(
+                0, input_batch.idx_mapping[: input_batch.num_reqs], 0
+            )
             return self.lookup_drafts[: input_batch.num_reqs].fill_(-1)
 
         active_rows = None
@@ -379,9 +381,9 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                     out = self.lookup_drafts[: input_batch.num_reqs]
                     out.zero_()
                     self.draft_tokens[: input_batch.num_reqs].zero_()
-                    self.lookup_extended[
-                        input_batch.idx_mapping[: input_batch.num_reqs]
-                    ] = 0
+                    self.lookup_extended.index_fill_(
+                        0, input_batch.idx_mapping[: input_batch.num_reqs], 0
+                    )
                     return out
                 if (
                     np.any(skip_draft)
