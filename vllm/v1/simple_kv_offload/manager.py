@@ -29,15 +29,18 @@ from vllm.v1.core.kv_cache_utils import (
     ExternalBlockHash,
     get_block_hash,
     get_group_id,
+    is_mamba_group,
     make_block_hash_with_group_id,
     maybe_convert_block_hash,
     resolve_block_hashes,
+    resolve_dcp_kv_block_size,
     to_event_extra_keys,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
+    SlidingWindowManager,
     get_kv_cache_kind,
 )
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
@@ -88,8 +91,8 @@ class TransferMeta:
     gpu_block_ids: list[int]
     cpu_block_ids: list[int]
     block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None
-    # Lazy mode: cache identity of the stored GPU blocks, which the allocator
-    # has reused. Their new owners hold them, so the transfer takes no refs.
+    # Lazy stores of blocks the allocator has reused: their cache identity.
+    # Their new owners hold the GPU blocks, so the transfer takes no refs.
     reused_blocks: list[ReusedBlock] | None = None
 
 
@@ -249,6 +252,14 @@ class SimpleCPUOffloadScheduler:
 
         # Store metadata
         self._lazy_mode = lazy_offload
+        if self._lazy_mode:
+            self._target_free = self._estimate_lazy_target_blocks(
+                kv_cache_config,
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                self.cp_world_size,
+            )
+        else:
+            self._target_free = 0
         self._store_event_to_blocks: dict[int, TransferMeta] = {}
         self._abandoned_store_event_to_blocks: dict[int, TransferMeta] = {}
         # Eager mode only
@@ -320,6 +331,30 @@ class SimpleCPUOffloadScheduler:
             num_blocks=num_cpu_blocks,
             kv_cache_tensors=cpu_tensors,
         )
+
+    @staticmethod
+    def _estimate_lazy_target_blocks(
+        kv_cache_config: "KVCacheConfig",
+        max_num_batched_tokens: int,
+        cp_world_size: int = 1,
+    ) -> int:
+        """GPU blocks to keep available (free/offloaded) per step in lazy mode."""
+        WATERMARK_RATIO = 1.0  # Reserve larger space to avoid running out of GPU blocks
+        target = 0
+        for g in kv_cache_config.kv_cache_groups:
+            block_size = resolve_dcp_kv_block_size(g, cp_world_size)
+            if not g.prefix_cacheable:
+                # Bounded-replay SWA (DSV4.1) is never offloaded, but its blocks for
+                # each scheduled token come from the same free queue.
+                if isinstance(g.manager_config.params, SlidingWindowManager.Params):
+                    target += cdiv(max_num_batched_tokens, block_size)
+            elif is_mamba_group(g):
+                target += 2
+            elif isinstance(p := g.manager_config.params, SlidingWindowManager.Params):
+                target += cdiv(p.sliding_window, block_size) + 1
+            else:
+                target += cdiv(max_num_batched_tokens, block_size)
+        return int(target * (1 + WATERMARK_RATIO))
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         """Bind GPU block pool so that we can touch blocks during stores.
@@ -529,10 +564,23 @@ class SimpleCPUOffloadScheduler:
         scheduler_output: SchedulerOutput,
     ) -> SimpleCPUOffloadMetadata:
         # --- Stores ---
+        # Lazy mode stores the blocks this step reuses first, as the step
+        # overwrites them, then the cached blocks the allocator reuses next.
+        reused_store_event = -1
+        reused_gpu: list[int] = []
+        reused_cpu: list[int] = []
         store_event = -1
-        reused_blocks: list[ReusedBlock] | None = None
         if self._lazy_mode:
-            store_gpu, store_cpu, reused_blocks = self._prepare_lazy_store_specs()
+            reused_gpu, reused_cpu, reused_blocks = self._prepare_reused_store_specs()
+            if reused_gpu:
+                reused_store_event = self._store_event_counter
+                self._store_event_counter += 1
+                self._store_event_to_blocks[reused_store_event] = TransferMeta(
+                    reused_gpu, reused_cpu, reused_blocks=reused_blocks
+                )
+            store_gpu, store_cpu = self._prepare_lazy_store_specs(
+                {block_hashes[0] for _, block_hashes, _ in reused_blocks}
+            )
             store_req_ids: list[str] = []
             store_meta = None
         else:
@@ -551,7 +599,7 @@ class SimpleCPUOffloadScheduler:
             store_event = self._store_event_counter
             self._store_event_counter += 1
             self._store_event_to_blocks[store_event] = TransferMeta(
-                store_gpu, store_cpu, store_meta, reused_blocks
+                store_gpu, store_cpu, store_meta
             )
             if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
@@ -590,17 +638,21 @@ class SimpleCPUOffloadScheduler:
             store_event=store_event,
             store_gpu_blocks=store_gpu,
             store_cpu_blocks=store_cpu,
+            reused_store_event=reused_store_event,
+            reused_store_gpu_blocks=reused_gpu,
+            reused_store_cpu_blocks=reused_cpu,
             need_flush=bool(scheduler_output.preempted_req_ids),
         )
         return result
 
-    def _prepare_lazy_store_specs(
+    def _prepare_reused_store_specs(
         self,
     ) -> tuple[list[int], list[int], list[ReusedBlock]]:
         """Offload the reused GPU blocks of offloaded groups with no CPU copy.
 
-        The worker copies them out before this step writes any KV cache block.
-        Blocks beyond free CPU capacity are not offloaded.
+        These are the cached blocks the walk in `_prepare_lazy_store_specs`
+        did not reach. The worker copies them out before this step writes any
+        KV cache block. Blocks beyond free CPU capacity are not offloaded.
         """
         assert self._gpu_block_pool is not None
         cpu_cache = self.cpu_block_pool.cached_block_hash_to_block
@@ -624,6 +676,53 @@ class SimpleCPUOffloadScheduler:
             [block.block_id for block in cpu_blocks],
             reused_blocks,
         )
+
+    def _prepare_lazy_store_specs(
+        self, skip_hashes: set[BlockHashWithGroupId]
+    ) -> tuple[list[int], list[int]]:
+        """Offload cached GPU blocks near eviction.
+
+        Walks the GPU free queue from its head, counting blocks that are
+        free-or-offloaded (safe for the allocator to evict). Stops when
+        target_free blocks are covered or CPU capacity is reached. The copies
+        overlap the forward; blocks the walk misses are offloaded when reused.
+        Skips blocks whose primary hash is in `skip_hashes`.
+        """
+        gpu_pool = self._gpu_block_pool
+        if gpu_pool is None or self._target_free <= 0:
+            return [], []
+
+        free_queue = gpu_pool.free_block_queue
+        cpu_pool = self.cpu_block_pool
+        num_cpu_free = cpu_pool.get_num_free_blocks()
+
+        gpu_ids: list[int] = []
+
+        for covered, node in enumerate(free_queue.iter_blocks_after(None)):
+            if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
+                break
+
+            bhash = node.block_hash
+
+            if (
+                bhash is not None
+                and not node.is_null
+                and get_group_id(bhash) in self.prefix_cacheable_group_ids
+                and bhash not in skip_hashes
+                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
+            ):
+                gpu_ids.append(node.block_id)
+
+        # Batch-allocate CPU blocks.
+        if gpu_ids:
+            cpu_blocks = cpu_pool.get_new_blocks(len(gpu_ids))
+            cpu_ids = [blk.block_id for blk in cpu_blocks]
+            # Touch GPU blocks to prevent eviction during async copy.
+            gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
+        else:
+            cpu_ids = []
+
+        return gpu_ids, cpu_ids
 
     def _prepare_eager_store_specs(
         self, scheduler_output: SchedulerOutput
@@ -1078,8 +1177,8 @@ class SimpleCPUOffloadScheduler:
     ) -> None:
         """Register copied blocks in the CPU prefix cache and release refs.
 
-        Lazy stores pass `reused_blocks`: their GPU blocks no longer hold the
-        copied content's hashes, and belong to their new owners.
+        Stores of reused blocks pass `reused_blocks`: their GPU blocks no
+        longer hold the copied content's hashes, and belong to their new owners.
         """
         assert len(cpu_block_ids) == len(gpu_block_ids)
         assert block_meta is None or len(block_meta) == len(gpu_block_ids)
@@ -1180,10 +1279,12 @@ class SimpleCPUOffloadScheduler:
                     )
 
         # Free CPU and GPU blocks' ref counts to turn them into prefix cache.
+        # Lazy stores come from the GPU eviction end; return them there.
         self.cpu_block_pool.free_blocks(cpu_blocks)
         if reused_blocks is None:
             self._gpu_block_pool.free_blocks(
-                self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids
+                (self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids),
+                evict_first=self._lazy_mode,
             )
 
     def _release_transfer_refs(self, transfer: TransferMeta) -> None:

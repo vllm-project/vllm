@@ -33,6 +33,12 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     store_gpu_blocks: list[int] = field(default_factory=list)
     store_cpu_blocks: list[int] = field(default_factory=list)
 
+    # Lazy mode: cached blocks this step's allocation reused, stored before
+    # the step writes them. INVALID_JOB_ID means none.
+    reused_store_event: int = INVALID_JOB_ID
+    reused_store_gpu_blocks: list[int] = field(default_factory=list)
+    reused_store_cpu_blocks: list[int] = field(default_factory=list)
+
     # Whether any requests were preempted this step and need flush pending transfers.
     need_flush: bool = False
 

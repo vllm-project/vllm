@@ -570,10 +570,13 @@ to `SimpleCPUOffloadConnector`, separately from `OffloadingConnector` above.
 ## Lazy offloading with `SimpleCPUOffloadConnector`
 
 By default, `SimpleCPUOffloadConnector` stores each block to the CPU once it
-is computed. With `"lazy_offload": true`, it stores a cached GPU block only
-when the allocator reuses it and the CPU holds no copy. The copy runs before
-the step writes the block, so a block leaves the GPU cache with no CPU copy
-only when the CPU pool has no free block for it. Lazy mode supports only `kv_offload_backend="cpu"`.
+is computed. With `"lazy_offload": true`, it stores only cached GPU blocks
+that are about to be evicted and have no CPU copy. Each step it stores the
+cached blocks at the head of the GPU free queue, which the allocator reuses
+first; these copies overlap the forward pass. A cached block the allocator
+reuses before it is stored is copied before the step writes it, so a block
+leaves the GPU cache with no CPU copy only when the CPU pool has no free
+block for it. Lazy mode supports only `kv_offload_backend="cpu"`.
 
 ## Chunked-local attention with `SimpleCPUOffloadConnector`
 

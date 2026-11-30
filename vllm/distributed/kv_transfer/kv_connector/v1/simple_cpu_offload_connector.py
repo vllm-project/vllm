@@ -219,7 +219,6 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 use_page_cache=use_page_cache,
                 num_cpu_blocks=num_cpu_blocks,
                 cpu_hugepage_size=cpu_hugepage_size,
-                lazy_offload=lazy_offload,
             )
 
     # --- Worker-side methods ---
