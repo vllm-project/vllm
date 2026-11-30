@@ -245,7 +245,7 @@ def test_render_chat_image_pil_matches_image_url(
             "role": "user",
             "content": content_type([{"type": "text", "text": "Describe"}, image_part]),
         }
-        _, prompts = renderer.render_chat([[message]], ChatParams())  # type: ignore[list-item]
+        _, prompts = renderer.render_chat([[message]], ChatParams())
         return prompts[0]
 
     pil_part: dict[str, Any] = {"image_pil": image}
