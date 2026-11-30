@@ -370,15 +370,22 @@ def test_fused_loop_blend_row_alone_equals_row_in_batch(streams, broadcast, rank
 
 
 def test_fused_loop_blend_block_sizes_do_not_depend_on_tokens():
-    """Only the fused controllers' row-block count may follow the number of
-    tokens: every block size sets a row's summation order (the blend's column
-    chunks are the RMSNorm's partial sums). Launches no kernel."""
+    """Only the blend's row-block count may follow the number of tokens (its
+    column chunks are the RMSNorm's partial sums), and the down projection's
+    K split is the same for 1-16 rows and for more. Launches no kernel."""
+    from vllm.models.inkling2.nvidia.ops.ll_gemm_sm120 import _config
     from vllm.models.inkling2.nvidia.ops.loop import FUSED_MAX_TOKENS, _launch
 
-    for rank in (16, 64):
-        first = _launch(1, 2304, rank)._replace(blocks=0)
-        for tokens in range(2, FUSED_MAX_TOKENS + 1):
-            assert _launch(tokens, 2304, rank)._replace(blocks=0) == first, tokens
+    first = _launch(1, 2304)._replace(blocks=0)
+    for tokens in range(2, FUSED_MAX_TOKENS + 1):
+        assert _launch(tokens, 2304)._replace(blocks=0) == first, tokens
+    for streams, rank in ((3, 64), (1, 64), (3, 16)):
+        few, many = (_config(streams, rank, 4608, m) for m in (False, True))
+        assert (few.split, few.k_per_split, few.bk) == (
+            many.split,
+            many.k_per_split,
+            many.bk,
+        )
 
 
 def _dense_conv(x, weight, dyn):

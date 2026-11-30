@@ -8,15 +8,14 @@ tanh(gain(h)) * message` in fp32, unfused as the reference. The output feeds
 the sublayer's RMSNorm, applied in the same kernel.
 """
 
-import functools
 from typing import NamedTuple
 
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
-from vllm.utils.torch_utils import current_stream
 
+from .ll_gemm_sm120 import sm12x_bf16_ll_gemm
 from .norm import rsqrt
 
 
@@ -137,103 +136,33 @@ def blend_rms_norm(
     return out
 
 
-# Small batches: the down projection as a split-K Triton GEMM (cuBLAS runs
-# one CTA per stream at low M, and its split-K reduces in bf16 for some
-# shapes), the up projection fused into the blend, then the RMSNorm.
-# Reductions are summed in a fixed order (the down projection's 1024-wide K
-# groups, as the reference `linear_k_groups`), so results are deterministic.
-# No block size depends on the number of tokens: the blend's column chunks
-# are the RMSNorm's partial sums, so a row alone equals the same row in any
-# batch.
+# Small batches: the down projection on `sm12x_bf16_ll_gemm` (a split-K
+# whose last program sums the K splits in order; cuBLAS runs one CTA per stream
+# at low M, and its split-K reduces in bf16 for some shapes), the up projection
+# fused into the blend, then the RMSNorm. No block size that orders a sum
+# depends on the number of tokens: the GEMM's K split follows the weight shape
+# only and the blend's column chunks are the RMSNorm's partial sums, so a row
+# alone equals the same row in any batch.
 FUSED_MAX_TOKENS = 256
 _BT = 16
-_K_GROUP = 1024
-_BK = 128
-_BLOCK_R = 32
 _BLOCK_C = 64
-_MAX_TILES = 4096
 
 
 class _Launch(NamedTuple):
-    """Grid and block sizes of the fused controller. Only `blocks` (row
-    blocks of `_BT`) depends on the number of tokens."""
+    """Grid and block sizes of the blend. Only `blocks` (row blocks of `_BT`)
+    depends on the number of tokens."""
 
     blocks: int
-    groups: int
-    block_r: int
-    splits: int
     block_c: int
     chunks: int
 
 
-def _launch(num_tokens: int, d: int, rank: int) -> _Launch:
-    block_r = min(_BLOCK_R, rank)
+def _launch(num_tokens: int, d: int) -> _Launch:
     return _Launch(
         blocks=triton.cdiv(num_tokens, _BT),
-        groups=triton.cdiv(2 * d, _K_GROUP),
-        block_r=block_r,
-        splits=rank // block_r,
         block_c=_BLOCK_C,
         chunks=triton.cdiv(d, _BLOCK_C),
     )
-
-
-@triton.jit
-def _controller_down_kernel(
-    Pair,
-    Down,
-    Partials,
-    Hidden,
-    Counter,
-    T,
-    stride_down_s,
-    K: tl.constexpr,
-    R: tl.constexpr,
-    GROUP: tl.constexpr,
-    BT: tl.constexpr,
-    BK: tl.constexpr,
-    RB: tl.constexpr,
-):
-    """Program `(s, g, b * R // RB + n)`: K group `g` (`GROUP` wide, fp32
-    accumulation) of `pair[s] @ down[s].T` for row block `b` and output
-    columns `n`. The last program of the tile to finish sums the groups in
-    order into bf16 `Hidden` `(S, T, R)`, as the reference `linear_k_groups`."""
-    GROUPS: tl.constexpr = (K + GROUP - 1) // GROUP
-    SPLITS: tl.constexpr = R // RB
-    s = tl.program_id(0).to(tl.int64)
-    g = tl.program_id(1)
-    b = tl.program_id(2) // SPLITS
-    n = tl.program_id(2) % SPLITS
-    rows = b * BT + tl.arange(0, BT)
-    rmask = rows < T
-    r = n * RB + tl.arange(0, RB)
-    kk = tl.arange(0, BK)
-    x_ptrs = Pair + (s * T + rows[:, None]) * K + kk[None, :]
-    w_ptrs = Down + s * stride_down_s + r[:, None] * K + kk[None, :]
-    acc = tl.zeros((BT, RB), tl.float32)
-    k_end = tl.minimum(g * GROUP + GROUP, K)
-    for k in tl.range(g * GROUP, k_end, BK, num_stages=3):
-        w = tl.load(w_ptrs + k)
-        x = tl.load(x_ptrs + k, rmask[:, None], other=0)
-        acc = tl.dot(x, tl.trans(w), acc)
-    offs = rows[:, None] * R + r[None, :]
-    tl.store(Partials + ((s * GROUPS + g) * T) * R + offs, acc, rmask[:, None])
-    tl.debug_barrier()
-    tile = s * tl.num_programs(2) + tl.program_id(2)
-    if tl.atomic_add(Counter + tile, 1, sem="acq_rel", scope="gpu") == GROUPS - 1:
-        total = tl.load(
-            Partials + (s * GROUPS * T) * R + offs,
-            rmask[:, None],
-            cache_modifier=".cg",
-        )
-        for i in tl.static_range(1, GROUPS):
-            total += tl.load(
-                Partials + ((s * GROUPS + i) * T) * R + offs,
-                rmask[:, None],
-                cache_modifier=".cg",
-            )
-        tl.store(Hidden + (s * T) * R + offs, total.to(tl.bfloat16), rmask[:, None])
-        tl.atomic_xchg(Counter + tile, 0, sem="relaxed", scope="gpu")
 
 
 @triton.jit
@@ -313,23 +242,12 @@ def _controller_norm_kernel(
     tl.store(Out + (s * T + t) * D + cols, y.to(Out.dtype.element_ty), mask)
 
 
-@functools.cache
-def _counter(stream: int) -> torch.Tensor:
-    """Row-block arrival counters for one stream; each launch leaves them
-    zeroed."""
-    return torch.zeros(_MAX_TILES, dtype=torch.int32, device="cuda")
-
-
 def use_fused_controller(message: torch.Tensor) -> bool:
     """Small batches on SM8x and SM90. SM10x gains little over cuBLAS and
-    SM12x runs the controllers on its split-K `ll_gemm`."""
-    return (
-        0 < message.shape[1] <= FUSED_MAX_TOKENS
-        and message.shape[2] % _BK == 0
-        and (
-            current_platform.is_device_capability_family(80)
-            or current_platform.is_device_capability(90)
-        )
+    SM12x runs the controllers on `sm12x_bf16_ll_gemm` and the unfused blend."""
+    return 0 < message.shape[1] <= FUSED_MAX_TOKENS and (
+        current_platform.is_device_capability_family(80)
+        or current_platform.is_device_capability(90)
     )
 
 
@@ -344,47 +262,21 @@ def fused_controller(
     """The stream-batched controllers and their RMSNorm: fp32 `(S, T, D)`
     `dest` (may broadcast over streams) and `message`, bf16 `down`
     `(S, R, 2D)` and `gain_forget` `(S, 2D, R)`, `norm_weight` `(S, D)` (may
-    broadcast) -> bf16 `(S, T, D)`. The down projection sums 1024-wide K
-    groups in order, as the reference `linear_k_groups`."""
+    broadcast) -> bf16 `(S, T, D)`."""
     num_streams, num_tokens, d = message.shape
     rank = down.shape[1]
     assert dest.shape == message.shape and message.is_contiguous()
     assert dest.stride(1) == d and dest.stride(2) == 1
     assert dest.dtype == message.dtype == torch.float32
     assert down.shape == (num_streams, rank, 2 * d)
-    assert down.stride(1) == 2 * d and down.stride(2) == 1
     assert gain_forget.shape == (num_streams, 2 * d, rank)
     assert gain_forget.stride(1) == rank and gain_forget.stride(2) == 1
     assert norm_weight.shape == (num_streams, d) and norm_weight.stride(1) == 1
-    assert (2 * d) % _BK == 0 and _K_GROUP % _BK == 0
-    blocks, groups, block_r, splits, block_c, chunks = _launch(num_tokens, d, rank)
-    assert num_streams * blocks * splits <= _MAX_TILES
-    device = message.device
-    partials = torch.empty(
-        (num_streams, groups, num_tokens, rank), dtype=torch.float32, device=device
-    )
-    hidden = torch.empty(
-        (num_streams, num_tokens, rank), dtype=torch.bfloat16, device=device
-    )
-    _controller_down_kernel[(num_streams, groups, blocks * splits)](
-        pair_rms_norm(dest, message),
-        down,
-        partials,
-        hidden,
-        _counter(current_stream().cuda_stream),
-        num_tokens,
-        down.stride(0),
-        K=2 * d,
-        R=rank,
-        GROUP=_K_GROUP,
-        BT=_BT,
-        BK=_BK,
-        RB=block_r,
-        num_warps=4,
-    )
+    blocks, block_c, chunks = _launch(num_tokens, d)
+    hidden = sm12x_bf16_ll_gemm(pair_rms_norm(dest, message), down)
     x = torch.empty_like(message)
     sumsq = torch.empty(
-        (num_streams, chunks, num_tokens), dtype=torch.float32, device=device
+        (num_streams, chunks, num_tokens), dtype=torch.float32, device=message.device
     )
     _controller_blend_kernel[(num_streams, blocks, chunks)](
         hidden,
