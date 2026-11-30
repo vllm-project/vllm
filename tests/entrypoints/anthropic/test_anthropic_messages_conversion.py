@@ -581,6 +581,19 @@ class TestAttributionHeaderStripping:
         assert len(result.messages) == 1
         assert result.messages[0]["role"] == "user"
 
+    def test_billing_header_prose_without_colon_unchanged(self):
+        """Prose mentioning the header name without a colon must not be stripped."""
+        prompt = "x-anthropic-billing-header is the field to document."
+        request = _make_request(
+            [{"role": "user", "content": "Hello"}],
+            system=prompt,
+        )
+        result = _convert(request)
+        assert result.messages[0] == {
+            "role": "system",
+            "content": prompt,
+        }
+
 
 # ======================================================================
 # Thinking block conversion (Anthropic → OpenAI)

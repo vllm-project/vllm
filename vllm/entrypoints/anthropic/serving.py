@@ -475,7 +475,7 @@ class AnthropicServingMessages(OpenAIServingChat):
     @staticmethod
     def _strip_billing_header(text: str) -> str:
         """Strip a leading Claude Code billing header line, keeping any remainder."""
-        if text.startswith("x-anthropic-billing-header"):
+        if text.startswith("x-anthropic-billing-header:"):
             return text.partition("\n")[2]
         return text
 
