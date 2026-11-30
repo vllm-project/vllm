@@ -37,13 +37,11 @@ from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
+from .ops.cute_dsl import hc_up_gate_mix as cutedsl_up
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
-from .ops.cute_dsl.hc_up_gate_mix import MAX_ROWS as HC_UP_GATE_MIX_MAX_ROWS
-from .ops.cute_dsl.hc_up_gate_mix import hc_up_gate_mix as cutedsl_hc_up_gate_mix
 from .ops.hc import (
     MIN_FUSED_UP_M,
     SM100_DOWN_MIN_M,
-    SM100_HC_UP_GATE_MIX_MAX_M,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
@@ -150,35 +148,24 @@ class GatedResidual(nn.Module):
         self._use_hc_up_gate_mix = not envs.VLLM_BATCH_INVARIANT and (
             hc_up_gate_mix_supported(self.input_mix_weight_up.weight, self.hc_count)
         )
+        # Small M takes the CuTe-DSL kernel, up to where a fused large-M kernel
+        # (from MIN_FUSED_UP_M) takes over, else up to the kernel's limit.
         w_up = self.input_mix_weight_up.weight
-        rank = self.hc_lowrank
-        use_cutedsl_hc_up_gate_mix = (
-            not envs.VLLM_BATCH_INVARIANT
-            and w_up.is_cuda
-            and current_platform.is_device_capability_family(100, w_up.get_device())
-            and self.hc_count == 4
-            and self.hidden_size > 0
-            and self.hidden_size % 64 == 0
-            and rank > 0
-            and rank % 32 == 0
-            and w_up.dtype == torch.bfloat16
-            and w_up.is_contiguous()
-            and w_up.data_ptr() % 16 == 0
-            # Largest specialization stages 32 padded BF16 rows.
-            and 32 * (rank + (32 if rank % 64 == 0 else 0)) * 2
-            <= torch.cuda.get_device_properties(w_up.device).shared_memory_per_block
-        )
-        if use_cutedsl_hc_up_gate_mix and self._use_hc_up_gate_mix:
-            self._min_fused_up_m = max(MIN_FUSED_UP_M, SM100_HC_UP_GATE_MIX_MAX_M + 1)
-            max_m = min(HC_UP_GATE_MIX_MAX_ROWS, self._min_fused_up_m - 1)
-        else:
-            self._min_fused_up_m = MIN_FUSED_UP_M
-            max_m = HC_UP_GATE_MIX_MAX_ROWS if use_cutedsl_hc_up_gate_mix else 0
-
-        self._cutedsl_hc_up_gate_mix_max_m = max_m
-        if max_m:
-            cutedsl_hc_up_gate_mix.register_warmup(
-                self.hidden_size, rank, max_m, w_up.get_device()
+        self._cutedsl_up_max_m = 0
+        if not envs.VLLM_BATCH_INVARIANT and cutedsl_up.hc_up_gate_mix_supported(
+            w_up, self.hc_count
+        ):
+            self._cutedsl_up_max_m = (
+                cutedsl_up.DISPATCH_MAX_M
+                if self._use_hc_up_gate_mix
+                else cutedsl_up.MAX_ROWS
+            )
+            cutedsl_up.hc_up_gate_mix.register_warmup(
+                self.hidden_size,
+                self.hc_lowrank,
+                self._cutedsl_up_max_m,
+                w_up.dtype,
+                w_up.get_device(),
             )
 
     def _down_and_inject(
@@ -220,18 +207,10 @@ class GatedResidual(nn.Module):
         if isinstance(self.input_mix_weight_up, ReplicatedLinear):
             num_tokens = xn.shape[0]
             w_up = self.input_mix_weight_up.weight
-            if self._use_hc_up_gate_mix and num_tokens >= self._min_fused_up_m:
+            if 0 < num_tokens <= self._cutedsl_up_max_m:
+                return cutedsl_up.hc_up_gate_mix(lowrank, xn, w_up)
+            if self._use_hc_up_gate_mix and num_tokens >= MIN_FUSED_UP_M:
                 return hc_up_gate_mix(lowrank, xn, w_up)
-            if (
-                1 <= num_tokens <= self._cutedsl_hc_up_gate_mix_max_m
-                and lowrank.stride(1) == 1
-                and lowrank.stride(0) % 8 == 0
-                and lowrank.data_ptr() % 16 == 0
-                and xn.is_contiguous()
-                and w_up.is_contiguous()
-                and w_up.data_ptr() % 16 == 0
-            ):
-                return cutedsl_hc_up_gate_mix(lowrank, xn, w_up)
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
 

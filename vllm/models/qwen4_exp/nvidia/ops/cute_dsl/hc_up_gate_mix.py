@@ -12,51 +12,42 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cuda.bindings.driver import CUstream
-from cutlass import BFloat16, Float32, Int64, Uint32
-from cutlass._mlir.dialects import llvm
+from cutlass import BFloat16, Float16, Float32
 from cutlass.cute import Tensor
 from cutlass.cute.runtime import make_fake_tensor
-from cutlass.cutlass_dsl import T, dsl_user_op
 
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
     CuTeDSLLaunchSpec,
     VllmCuTeDSLJitKernel,
 )
+from vllm.platforms import current_platform
 
 STREAMS = 4
 COLUMNS = 16  # hidden columns per CTA (MMA M=16)
 THREADS = 32 * STREAMS  # one warp per stream
 GROUP_ROWS = 8  # token rows per MMA (MMA N=8)
 MAX_ROWS = 64
+# Largest M dispatched here when a fused large-M kernel takes over above it.
+# Measured on B300 only; the kernel runs on SM80+, where this is unmeasured.
+DISPATCH_MAX_M = 48
+_DTYPES = {torch.bfloat16: BFloat16, torch.float16: Float16}
 
 
-@dsl_user_op
-def _load_weight_x4(address: Int64, *, loc=None, ip=None) -> tuple[Uint32, ...]:
-    """16 bytes of a weight read once per forward: non-coherent, no L1
-    allocation, L2 evict-first. Side-effecting so ptxas keeps it where it is
-    written, before the PDL wait. Plain loads were neutral on the stock decode
-    chain but 3-5% slower on #66865's earlier-triggering one at M <= 16."""
-    out = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
-        [Int64(address).ir_value(loc=loc, ip=ip)],
-        "{\n\t.reg .b64 policy;\n\t"
-        "createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n\t"
-        "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 "
-        "{$0, $1, $2, $3}, [$4], policy;\n\t}",
-        "=r,=r,=r,=r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(
-        Uint32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(4)
+def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    """Warp MMAs over 32-wide K tiles, 16 hidden columns per CTA."""
+    width, rank = w_up.shape
+    return (
+        current_platform.has_device_capability(80)
+        and hc_count == STREAMS
+        and w_up.dtype in _DTYPES
+        and rank % 32 == 0
+        and width % (STREAMS * COLUMNS) == 0
     )
 
 
-# (hidden size, rank, eight-row groups per CTA, device index)
-CompileKey = tuple[int, int, int, int]
+# (hidden size, rank, eight-row groups per CTA, dtype, device index)
+CompileKey = tuple[int, int, int, torch.dtype, int]
 
 
 class HcUpGateMix:
@@ -86,6 +77,7 @@ class HcUpGateMix:
         hidden = self.hidden
         low_rank = self.low_rank
         row_groups_per_cta = self.row_groups_per_cta
+        dtype = low.element_type
         rows = low.shape[0]
         rows_per_cta = GROUP_ROWS * row_groups_per_cta
         num_k_tiles = low_rank // 32
@@ -99,7 +91,7 @@ class HcUpGateMix:
             cutlass.Uint8, shared_bytes, byte_alignment=16
         )
         staged_low = cute.make_tensor(
-            cute.recast_ptr(shared, dtype=BFloat16),
+            cute.recast_ptr(shared, dtype=dtype),
             cute.make_layout((rows_per_cta, low_rank), stride=(smem_row_stride, 1)),
         )
         staged_vectors = cute.logical_divide(staged_low, (None, 8))
@@ -128,22 +120,23 @@ class HcUpGateMix:
             weight.iterator + cute.assume(offset, divby=8),
             cute.make_layout((8, 2, num_k_tiles), stride=(1, 8 * low_rank, 32)),
         )
-        weight_regs = cute.make_rmem_tensor((8, 2, num_k_tiles), BFloat16)
-        weight_words = cute.recast_tensor(weight_regs, Uint32)
-        lane_address = lane_weight.iterator.toint()
-        for k_tile in cutlass.range_constexpr(num_k_tiles):
-            for row_half in cutlass.range_constexpr(2):
-                words = _load_weight_x4(
-                    lane_address + Int64((row_half * 8 * low_rank + k_tile * 32) * 2)
-                )
-                for word in cutlass.range_constexpr(4):
-                    weight_words[word, row_half, k_tile] = words[word]
+        weight_regs = cute.make_rmem_tensor((8, 2, num_k_tiles), dtype)
+        # No L1 allocation: plain loads were neutral on the stock decode chain
+        # but 3-6% slower on #66865's earlier-triggering one at M <= 16 (B300);
+        # .nc and an L2 evict-first hint made no difference.
+        load_weight = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(),
+            dtype,
+            num_bits_per_copy=128,
+            l1c_evict_priority=cute.nvgpu.CacheEvictionPriority.NO_ALLOCATE,
+        )
+        cute.copy(load_weight, lane_weight, weight_regs)
         load_128b = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=128
+            cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=128
         )
         # MMA A alternates BF16 pairs from the two hidden rows.
         copy_bf16_pair = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=32
+            cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=32
         )
         mma_weights = cute.make_tensor(
             weight_regs.iterator,
@@ -154,11 +147,11 @@ class HcUpGateMix:
             cute.nvgpu.cpasync.CopyG2SOp(
                 cache_mode=cute.nvgpu.cpasync.LoadCacheMode.GLOBAL
             ),
-            BFloat16,
+            dtype,
             num_bits_per_copy=128,
         )
         mma = cute.make_mma_atom(
-            cute.nvgpu.warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16))
+            cute.nvgpu.warp.MmaF16BF16Op(dtype, Float32, (16, 8, 16))
         )
 
         if cutlass.const_expr(self.use_pdl):
@@ -203,11 +196,11 @@ class HcUpGateMix:
             for row_group in cutlass.range_constexpr(row_groups_per_cta):
                 tile_row = GROUP_ROWS * row_group + lane_group
                 vector_in_row = k_tile * 4 + lane_in_group
-                low_vector = cute.make_rmem_tensor(8, BFloat16)
+                low_vector = cute.make_rmem_tensor(8, dtype)
                 src = staged_vectors[tile_row, (None, vector_in_row)]
                 cute.copy(load_128b, src, low_vector)
                 for k_half in cutlass.range_constexpr(2):
-                    weight_fragment = cute.make_rmem_tensor(8, BFloat16)
+                    weight_fragment = cute.make_rmem_tensor(8, dtype)
                     pairs = mma_weights[None, k_half, k_tile]
                     cute.copy(copy_bf16_pair, pairs, weight_fragment)
                     low_fragment = cute.make_tensor(low_vector.iterator + 4 * k_half, 4)
@@ -239,38 +232,36 @@ class HcUpGateMix:
                     total = gated_values[0, tile_row, column]
                     for stream in cutlass.range_constexpr(1, STREAMS):
                         total += gated_values[stream, tile_row, column]
-                    outputs[row, first_column + column] = BFloat16(
-                        total * (1.0 / STREAMS)
-                    )
+                    outputs[row, first_column + column] = dtype(total * (1.0 / STREAMS))
 
 
 class HcUpGateMixKernel(VllmCuTeDSLJitKernel[CompileKey]):
     @staticmethod
     def kernel(key: CompileKey) -> HcUpGateMix:
-        hidden, low_rank, row_groups_per_cta, device = key
-        major, _ = torch.cuda.get_device_capability(device)
-        if major < 8:
-            raise ValueError("HC up gate mix requires SM80 or newer")
-        return HcUpGateMix(hidden, low_rank, row_groups_per_cta, use_pdl=major >= 9)
+        hidden, low_rank, row_groups_per_cta, _, device = key
+        capability = current_platform.get_device_capability(device)
+        use_pdl = capability is not None and capability.major >= 9
+        return HcUpGateMix(hidden, low_rank, row_groups_per_cta, use_pdl)
 
     def get_warmup_keys(
-        self, hidden: int, rank: int, max_m: int, device: int
+        self, hidden: int, rank: int, max_m: int, dtype: torch.dtype, device: int
     ) -> list[CompileKey]:
         return [
-            (hidden, rank, row_groups_per_cta, device)
+            (hidden, rank, row_groups_per_cta, dtype, device)
             for row_groups_per_cta in range(1, (max_m + 15) // 16 + 1)
         ]
 
     def warmup_inputs(self, key: CompileKey) -> tuple[Any, ...]:
-        hidden, rank, _, _ = key
+        hidden, rank, _, dtype, _ = key
+        dtype = _DTYPES[dtype]
         rows = cute.sym_int()
         width = STREAMS * hidden
         low_stride = (cute.sym_int(divisibility=8), 1)
         return (
-            make_fake_tensor(BFloat16, (rows, rank), low_stride, assumed_align=16),
-            make_fake_tensor(BFloat16, (rows, width), (width, 1), assumed_align=2),
-            make_fake_tensor(BFloat16, (width, rank), (rank, 1), assumed_align=16),
-            make_fake_tensor(BFloat16, (rows, hidden), (hidden, 1), assumed_align=16),
+            make_fake_tensor(dtype, (rows, rank), low_stride, assumed_align=16),
+            make_fake_tensor(dtype, (rows, width), (width, 1), assumed_align=2),
+            make_fake_tensor(dtype, (width, rank), (rank, 1), assumed_align=16),
+            make_fake_tensor(dtype, (rows, hidden), (hidden, 1), assumed_align=16),
         )
 
     def compile(self, key: CompileKey) -> None:
@@ -281,19 +272,20 @@ class HcUpGateMixKernel(VllmCuTeDSLJitKernel[CompileKey]):
     def __call__(
         self, low: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
     ) -> CuTeDSLLaunchSpec[CompileKey]:
+        """`mean_s(sigmoid(low @ w_up_s.T) * xn_s)` over the four streams.
+
+        low: `[M, rank]` with unit column stride and a row stride that is a
+        multiple of 8 (a column view of the down projection's output);
+        xn: contiguous `[M, 4 * hidden]`; w_up: contiguous `[4 * hidden, rank]`.
+        """
         rows, rank = low.shape
-        hidden = xn.shape[1] // STREAMS
-        assert 1 <= rows <= MAX_ROWS and hidden > 0 and rank > 0
-        assert hidden % 64 == 0 and rank % 32 == 0
-        assert low.dtype == xn.dtype == w_up.dtype == torch.bfloat16
-        assert low.device == xn.device == w_up.device
-        assert xn.shape == (rows, STREAMS * hidden) and xn.is_contiguous()
-        assert w_up.shape == (STREAMS * hidden, rank) and w_up.is_contiguous()
+        assert 1 <= rows <= MAX_ROWS
         assert low.stride(1) == 1 and low.stride(0) % 8 == 0
-        assert low.data_ptr() % 16 == 0 and w_up.data_ptr() % 16 == 0
+        assert xn.is_contiguous() and w_up.is_contiguous()
+        hidden = xn.shape[1] // STREAMS
         out = xn.new_empty(rows, hidden)
         return (
-            (hidden, rank, (rows + 15) // 16, low.get_device()),
+            (hidden, rank, (rows + 15) // 16, low.dtype, low.get_device()),
             (low, xn, w_up, out),
             out,
         )
