@@ -4223,6 +4223,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let nixl_stats = multi_connector_stats.nixl.as_ref().expect("NIXL stats decode");
     assert_eq!(nixl_stats.num_failed_handshakes, [1]);
     assert_eq!(nixl_stats.num_notifications_after_expiry, [2]);
+    assert_eq!(nixl_stats.num_declined_expired_reads, [1, 1]);
 
     let metrics = vllm_metrics::Metrics::new();
     let recorder = SchedulerStatsRecorder::new(
@@ -4264,6 +4265,9 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     ));
     assert!(rendered_metrics.contains(
         "vllm:nixl_num_notifications_after_expiry_total{model_name=\"test-model\",engine=\"0\"} 2"
+    ));
+    assert!(rendered_metrics.contains(
+        "vllm:nixl_num_declined_expired_reads_total{model_name=\"test-model\",engine=\"0\"} 2"
     ));
     assert!(rendered_metrics.contains(
         "vllm:umbp_transfer_bytes_total{model_name=\"test-model\",engine=\"0\",\
@@ -4385,12 +4389,15 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("supports_prompt_logprobs");
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
+    legacy_ready.as_object_mut().unwrap().remove("device_type");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
     assert!(legacy_ready.supports_prompt_logprobs);
     assert!(!legacy_ready.allow_missing_mm_embeddings);
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
+    assert!(legacy_ready.device_type.is_none());
+    assert_eq!(legacy_ready.kv_cache_device(), "GPU");
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
     assert_eq!(
@@ -4405,6 +4412,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(!ready_response.supports_prompt_logprobs);
     assert!(ready_response.allow_missing_mm_embeddings);
     assert_eq!(ready_response.max_mm_embeds_per_request, Some(16384));
+    assert_eq!(ready_response.device_type.as_deref(), Some("cpu"));
+    assert_eq!(ready_response.kv_cache_device(), "CPU");
+    let cuda_ready = EngineCoreReadyResponse {
+        device_type: Some("cuda".to_string()),
+        ..ready_response.clone()
+    };
+    assert_eq!(cuda_ready.kv_cache_device(), "GPU");
     assert_eq!(
         ready_response.cache_config_info,
         Some(BTreeMap::from([
