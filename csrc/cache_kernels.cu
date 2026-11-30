@@ -1137,7 +1137,7 @@ void concat_and_cache_mla(
         slot_mapping.const_data_ptr<int64_t>(),
         kv_cache_dtype == "nvfp4" ? scale.const_data_ptr<float>() : nullptr,
         block_stride, entry_stride, kv_c_stride, k_pe_stride, block_size,
-        num_tokens, stream);
+        kv_cache.size(0) * block_size, num_tokens, stream);
 #else
     STD_TORCH_CHECK(false, "the ", kv_cache_dtype,
                     " kv-cache format requires a CUDA build targeting SM100 "
@@ -2068,9 +2068,9 @@ void cp_gather_and_upconvert_nvfp4_kv_cache(
       workspace_starts.const_data_ptr<int32_t>(),
       seq_starts.has_value() ? seq_starts.value().const_data_ptr<int32_t>()
                              : nullptr,
-      scale_ptr, static_cast<int32_t>(batch_size), block_size, total_tokens,
-      block_table_stride, cache_block_stride, cache_entry_stride,
-      dst_entry_stride, stream);
+      scale_ptr, static_cast<int32_t>(batch_size), block_size,
+      static_cast<int32_t>(src_cache.size(0)), total_tokens, block_table_stride,
+      cache_block_stride, cache_entry_stride, dst_entry_stride, stream);
 #else
   STD_TORCH_CHECK(false, "the ", kv_cache_dtype,
                   " kv-cache format requires a CUDA build targeting SM100 "
