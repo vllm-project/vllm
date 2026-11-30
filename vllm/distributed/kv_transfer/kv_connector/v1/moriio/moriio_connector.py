@@ -179,11 +179,10 @@ def is_moriio_available() -> bool:
 
 
 class _WriteRecvPhase(Enum):
+    """See `_WriteRecvTimer`."""
+
     WAITING = "waiting"
-    # Timed out and sent to the workers, until their report comes back.
     TIMED_OUT = "timed_out"
-    # Failed on timeout; the scheduler holds its blocks until every worker
-    # releases them (a late write_done), since RDMA may still write into them.
     HELD = "held"
 
 
@@ -258,6 +257,9 @@ class _WriteRecvTimer:
                 if (recv := recvs.get(req_id)) is not None and recv.phase is phase
             }
 
+        # The workers report a timeout as finished and failed, and a release
+        # (the late write ended) in finished_sending, which a consumer does not
+        # use otherwise.
         recving = set(output.finished_recving or ())
         failed = set(output.failed_recving or ())
         held = in_phase(recving & failed, _WriteRecvPhase.TIMED_OUT)
@@ -1909,8 +1911,7 @@ class MoRIIOConnectorScheduler:
         #   be freed, which may be several scheduler steps later.
         # A receive that timed out is still in flight, so it keeps its mapping
         # too and its late write_done can release the blocks the scheduler holds
-        # for it. A request finished before its deadline (an abort) stops its
-        # timer, as if it had none.
+        # for it.
         if not self.is_producer:
             if self._write_recv_timer is not None:
                 self._write_recv_timer.disarm(
