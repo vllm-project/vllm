@@ -146,6 +146,7 @@ def unsupported(vllm_config) -> list[str]:
             vllm_config.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE,
             "torch.compile (compilation mode STOCK_TORCH_COMPILE)",
         ),
+        (envs.VLLM_BATCH_INVARIANT, "batch-invariant mode (VLLM_BATCH_INVARIANT=1)"),
     )
     reasons = [why for bad, why in checks if bad]
     text = mc.hf_text_config

@@ -43,10 +43,21 @@ class SpecializedDecodeMixin:
             SpecializedDecode,
         )
 
-        assert self.specialized_decode_config is not None
+        if self.specialized_decode_config is None:
+            raise RuntimeError(
+                "build_specialized_decode called without specialized_decode_config"
+            )
         self.specialized_decode = SpecializedDecode(
             self.model, self.specialized_decode_config
         )
+
+    def check_specialized_decode_weight_reload(self) -> None:
+        if getattr(self, "specialized_decode", None) is not None:
+            raise RuntimeError(
+                "Qwen3.8-Flash-Next specialized decode (--monokernel) caches "
+                "weight pointers at build time and does not support reloading "
+                "weights after initialization."
+            )
 
     def plan_specialized_decode(
         self, input_ids, positions: torch.Tensor, intermediate_tensors
@@ -65,7 +76,10 @@ class SpecializedDecodeMixin:
         self, step: "Step", input_ids, positions, inputs_embeds, kwargs
     ) -> torch.Tensor:
         decode = self.specialized_decode
-        assert decode is not None
+        if decode is None:
+            raise RuntimeError(
+                "run_specialized_decode called before build_specialized_decode"
+            )
         return decode.run(
             step,
             input_ids,

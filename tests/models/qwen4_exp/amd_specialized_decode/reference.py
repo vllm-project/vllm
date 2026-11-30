@@ -1,54 +1,77 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Float64 references of the wide decode's stages with the stock path's bf16
-rounding points (`bf`), at Qwen3.8-Flash-Next's TP2 shapes."""
+"""Pure-torch float64 references of the wide decode's stages, at
+Qwen3.8-Flash-Next's TP2 shapes."""
 
 import torch
 import torch.nn.functional as F
 
-E2M1 = torch.tensor(
-    [
-        0.0,
-        0.5,
-        1.0,
-        1.5,
-        2.0,
-        3.0,
-        4.0,
-        6.0,
-        -0.0,
-        -0.5,
-        -1.0,
-        -1.5,
-        -2.0,
-        -3.0,
-        -4.0,
-        -6.0,
-    ]
+from tests.models.common.specialized_decode.reference import (
+    E2M1_VALUES,
+    F64,
+    bf16_rne,
+    dequant_mxfp4,
 )
 
+E2M1 = E2M1_VALUES
+_E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
-def bf(t):
-    return t.to(torch.bfloat16).double()
+
+def bf(t: torch.Tensor) -> torch.Tensor:
+    return bf16_rne(t)
 
 
-def mxfp4(n, k, gen, lo=118, hi=124):
+def mxfp4(n: int, k: int, gen: torch.Generator, lo: int = 118, hi: int = 124):
     """Random e2m1 codes and E8M0 scales: (packed [n, k / 2], scales [n, k /
-    32], the dequantized float32 [n, k])."""
+    32], the dequantized float64 [n, k])."""
     codes = torch.randint(0, 16, (n, k), generator=gen, dtype=torch.uint8)
     sc = torch.randint(lo, hi, (n, k // 32), generator=gen, dtype=torch.uint8)
-    deq = E2M1[codes.long()] * torch.pow(2.0, sc.float() - 127).repeat_interleave(32, 1)
-    return codes[:, 0::2] | (codes[:, 1::2] << 4), sc, deq
+    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    deq = dequant_mxfp4(packed, sc)
+    return packed, sc, deq
 
 
-def shuffle_data(packed):
+def mxfp4_scale_code(amax: torch.Tensor) -> torch.Tensor:
+    """E8M0 scale code of a 32-value group from its float32 `amax`: rounds on
+    the top two mantissa bits (`+ 0x200000`), shifts exponent by -2, clamps to
+    `[0, 254]`."""
+    bits = amax.float().cpu().view(torch.int32)
+    exp = ((bits + 0x200000) >> 23) & 0xFF
+    return (exp - 2).clamp(0, 254).to(torch.uint8)
+
+
+def mxfp4_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-torch MXFP4 quantization of `x` `[..., k]` (k % 32 == 0):
+    `(packed [..., k // 2] uint8, scales [..., k // 32] uint8)` using
+    `mxfp4_scale_code` and RNE E2M1 rounding."""
+    *lead, k = x.shape
+    xf = x.float().cpu().view(-1, 32)
+    amax = xf.abs().amax(dim=-1)
+    code = mxfp4_scale_code(amax)
+    scale = torch.where(
+        code == 0, torch.zeros_like(amax), torch.exp2(code.float() - 127.0)
+    )
+    scaled = torch.where(scale[:, None] == 0, torch.zeros_like(xf), xf / scale[:, None])
+    abs_val = scaled.abs()
+    nib = torch.zeros_like(abs_val, dtype=torch.uint8)
+    for idx, mid in enumerate(_E2M1_MIDPOINTS):
+        if idx % 2 == 0:
+            nib = torch.where(abs_val > mid, idx + 1, nib)
+        else:
+            nib = torch.where(abs_val >= mid, idx + 1, nib)
+    nib = nib | (torch.signbit(scaled).to(torch.uint8) << 3)
+    packed = (nib[:, 0::2] | (nib[:, 1::2] << 4)).reshape(*lead, k // 2)
+    return packed.contiguous(), code.reshape(*lead, k // 32).contiguous()
+
+
+def shuffle_data(packed: torch.Tensor) -> torch.Tensor:
     """AITER's `shuffle_weight(layout=(16, 16))` of fp4 codes [.., n, k / 2]."""
     *lead, n, kb = packed.shape
     v = packed.reshape(-1, n // 16, 16, kb // 16, 16).permute(0, 1, 3, 2, 4)
     return v.contiguous().view(*lead, n, kb)
 
 
-def shuffle_scale(sc):
+def shuffle_scale(sc: torch.Tensor) -> torch.Tensor:
     """AITER's `e8m0_shuffle` of [rows, cols] scales (cols padded to 8)."""
     rows, cols = sc.shape
     pad = (cols + 7) // 8 * 8
@@ -62,16 +85,13 @@ def shuffle_scale(sc):
     )
 
 
-def dequant_mx(q, s):
-    """Dequantized [.., k] of packed e2m1 codes `q` [.., k / 2] and E8M0
-    scales `s` [.., >= k / 32]."""
-    q = q.cpu().long()
-    vals = torch.stack([E2M1[q & 15], E2M1[q >> 4]], -1).flatten(-2)
-    return (
-        vals
-        * torch.pow(2.0, s.cpu().float() - 127).repeat_interleave(32, -1)[
-            ..., : vals.shape[-1]
-        ]
+def dequant_mx(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """Dequantized [.., k] float64 of packed e2m1 codes `q` [.., k / 2] and
+    E8M0 scales `s` [.., >= k / 32]."""
+    k_groups = q.shape[-1] // 16
+    return dequant_mxfp4(
+        q.cpu().view(torch.uint8),
+        s[..., :k_groups].cpu().view(torch.uint8),
     )
 
 
@@ -149,33 +169,248 @@ def gated_delta_net(
     return out, z, conv_state, ssm, core, bf(core @ wo.double().T)
 
 
-def moe(x, w_gate, w13d, w2d, experts: int, topk: int, ri: int, rip: int):
-    """The MoE of rows `x`: softmax top-k over the bf16 router logits of the
-    routed experts plus the shared expert (index `experts`, sigmoid
-    weight), activations quantized to MXFP4 as AITER does (input and the
-    gate-up product). Returns (y f64, expert ids, weights)."""
-    from aiter.ops.triton.quant import dynamic_mxfp4_quant
-
+def moe(
+    x: torch.Tensor,
+    w_gate: torch.Tensor,
+    w13d: torch.Tensor,
+    w2d: torch.Tensor,
+    experts: int,
+    topk: int,
+    ri: int,
+    rip: int,
+    *,
+    ids: torch.Tensor | None = None,
+    ws: torch.Tensor | None = None,
+):
+    """Pure-torch float64 MoE reference with MXFP4-quantized activations
+    (input and gate-up product). Pass `(ids, ws)` to evaluate on fixed router
+    outputs. Returns `(y f64, expert ids, weights)`."""
     rows, hidden = x.shape
-    logits = bf(x.double() @ w_gate.double().T)
-    top_v, top_i = torch.topk(logits[:, :experts], topk, dim=-1)
-    ids = torch.cat([top_i, torch.full((rows, 1), experts)], 1)
-    ws = torch.cat(
-        [torch.softmax(top_v, -1), torch.sigmoid(logits[:, experts])[:, None]], 1
-    )
-    xq, xs = dynamic_mxfp4_quant(x.cuda())
-    xd = dequant_mx(xq, xs).double()
-    y = torch.zeros(rows, hidden, dtype=torch.float64)
+    if ids is None or ws is None:
+        logits = bf(x.double() @ w_gate.double().T)
+        top_v, top_i = torch.topk(logits[:, :experts], topk, dim=-1)
+        ids = torch.cat([top_i, torch.full((rows, 1), experts)], 1)
+        ws = torch.cat(
+            [torch.softmax(top_v, -1), torch.sigmoid(logits[:, experts])[:, None]], 1
+        )
+    xq, xs = mxfp4_quant(x.cpu())
+    xd = dequant_mx(xq, xs)
+    y = torch.zeros(rows, hidden, dtype=F64)
     for b in range(rows):
         for j in range(topk + 1):
             e = int(ids[b, j])
             gu = w13d[e].double() @ xd[b]
-            act = (F.silu(gu[:ri]) * gu[rip : rip + ri]).float()
-            aq, as_ = dynamic_mxfp4_quant(act[None].cuda())
-            y[b] += ws[b, j] * (
-                w2d[e][:, :ri].double() @ dequant_mx(aq, as_)[0].double()
+            act = F.silu(gu[:ri]) * gu[rip : rip + ri]
+            aq, as_ = mxfp4_quant(act[None])
+            y[b] += ws[b, j].double() * (
+                w2d[e][:, :ri].double() @ dequant_mx(aq, as_)[0]
             )
     return y, ids, ws
+
+
+def exact_moe(
+    x: torch.Tensor,
+    w_gate: torch.Tensor,
+    w13d: torch.Tensor,
+    w2d: torch.Tensor,
+    experts: int,
+    topk: int,
+    ri: int,
+    rip: int,
+    *,
+    ids: torch.Tensor | None = None,
+    ws: torch.Tensor | None = None,
+):
+    """Unquantized-activation float64 MoE reference. Pass `(ids, ws)` to
+    measure both `mono` and `stock` against exact float64 on identical routed
+    expert IDs and weights. Returns `(y f64, expert ids, weights)`."""
+    rows, hidden = x.shape
+    if ids is None or ws is None:
+        logits = x.double() @ w_gate.double().T
+        top_v, top_i = torch.topk(logits[:, :experts], topk, dim=-1)
+        ids = torch.cat([top_i, torch.full((rows, 1), experts)], 1)
+        ws = torch.cat(
+            [torch.softmax(top_v, -1), torch.sigmoid(logits[:, experts])[:, None]], 1
+        )
+    xd = x.double().cpu()
+    y = torch.zeros(rows, hidden, dtype=F64)
+    for b in range(rows):
+        for j in range(topk + 1):
+            e = int(ids[b, j])
+            gu = w13d[e].double() @ xd[b]
+            act = F.silu(gu[:ri]) * gu[rip : rip + ri]
+            y[b] += ws[b, j].double() * (w2d[e][:, :ri].double() @ act)
+    return y, ids, ws
+
+
+def _gemma_rmsnorm_f64(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    xf = x.double()
+    rrms = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    return xf * rrms * (1.0 + weight.double())
+
+
+def _apply_mrope_neox_f64(
+    y: torch.Tensor,
+    pos_axes: torch.Tensor,
+    cos_sin: torch.Tensor,
+    mrope_hw: tuple[int, int] | None,
+    strict: bool,
+) -> torch.Tensor:
+    """Partial NeoX RoPE on the first 64 dims of `y` `[..., D]` in float64."""
+    pairs = torch.arange(32)
+    if mrope_hw is None:
+        axis = torch.zeros(32, dtype=torch.long)
+    else:
+        h_lim, w_lim = 3 * mrope_hw[0], 3 * mrope_hw[1]
+        in_h = (pairs < h_lim) if strict else (pairs <= h_lim)
+        in_w = (pairs < w_lim) if strict else (pairs <= w_lim)
+        is_h = (pairs % 3 == 1) & in_h
+        is_w = (pairs % 3 == 2) & in_w
+        axis = torch.where(is_h, 1, torch.where(is_w, 2, 0))
+    pos = pos_axes[axis].long()
+    cos = cos_sin[pos, pairs].double()
+    sin = cos_sin[pos, 32 + pairs].double()
+    r0, r1 = y[..., :32], y[..., 32:64]
+    out0 = r0 * cos - r1 * sin
+    out1 = r1 * cos + r0 * sin
+    return torch.cat([out0, out1, y[..., 64:]], dim=-1)
+
+
+def qsa_score_select(
+    q: torch.Tensor,
+    kc: torch.Tensor,
+    table: torch.Tensor,
+    t2r: torch.Tensor,
+    seq: torch.Tensor,
+    ratio: int,
+    top: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-torch float64 QSA indexer scoring and deterministic top-k
+    selection (ties broken in favor of lower block index, sorted ascending).
+    Returns `(logits [rows, cols] f64, visible [rows] i32, selected [rows, top] i32)`."""  # noqa: E501
+    rows, width = table.shape
+    page, _, dim = kc.shape[1], kc.shape[2], kc.shape[3]
+    columns = width * page
+    logits = torch.zeros(rows, columns, dtype=F64)
+    visible = torch.zeros(rows, dtype=torch.int32)
+    selected = torch.full((rows, top), -1, dtype=torch.int32)
+    q_cpu, kc_cpu = q.double().cpu(), kc.double().cpu()
+    table_cpu, t2r_cpu, seq_cpu = table.cpu(), t2r.cpu(), seq.cpu()
+    for r in range(rows):
+        want = 0 if int(t2r_cpu[r]) < 0 else min(int(seq_cpu[r]) // ratio, columns)
+        visible[r] = want
+        if want == 0:
+            continue
+        cols = torch.arange(want)
+        keys = kc_cpu[table_cpu[r, cols // page].long(), cols % page, 0]
+        scores = (q_cpu[r] @ keys.T).clamp(min=0).sum(0) / (dim**0.5)
+        logits[r, :want] = scores
+        if want <= top:
+            selected[r, :want] = cols.to(torch.int32)
+        else:
+            _, order = torch.sort(scores, descending=True, stable=True)
+            selected[r] = order[:top].sort().values.to(torch.int32)
+    return logits, visible, selected
+
+
+def qsa_prepare_ref(
+    ixqk: torch.Tensor,
+    qkv: torch.Tensor,
+    rope_pos: torch.Tensor,
+    cos_sin: torch.Tensor,
+    qn: torch.Tensor,
+    kn: torch.Tensor,
+    iqn: torch.Tensor,
+    ikn: torch.Tensor,
+    eps: float,
+    ix_eps: float,
+    mrope_hw: tuple[int, int] | None,
+    ring: torch.Tensor,
+    ring_table: torch.Tensor,
+    t2r: torch.Tensor,
+    lp: torch.Tensor,
+    comp_slots: torch.Tensor,
+    ratio: int,
+    main_heads: int = 12,
+    main_dim: int = 256,
+    ix_heads: int = 4,
+    ix_dim: int = 128,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Pure-torch float64 QSA prepare reference: main-head Gemma RMSNorm+RoPE,
+    indexer query Gemma RMSNorm+RoPE, and pooled compressed index-key
+    RMSNorm+RoPE. Returns `(main_q, main_gate, main_k, main_v, ix_q, comp_k,
+    comp_valid)`."""
+    rows = ixqk.shape[0]
+    size = ring.shape[1]
+    ixqk_f = ixqk.double().cpu()
+    qkv_f = qkv.double().cpu()
+    rope_cpu = rope_pos[:, :rows].cpu()
+    cs_cpu = cos_sin.double().cpu()
+    qn_cpu, kn_cpu = qn.double().cpu(), kn.double().cpu()
+    iqn_cpu, ikn_cpu = iqn.double().cpu(), ikn.double().cpu()
+    ring_cpu = ring.cpu()
+    ring_table_cpu = ring_table.cpu()
+    t2r_cpu, lp_cpu, comp_slots_cpu = t2r.cpu(), lp.cpu(), comp_slots.cpu()
+
+    main_q = torch.zeros(rows, main_heads, main_dim, dtype=F64)
+    main_gate = torch.zeros(rows, main_heads, main_dim, dtype=F64)
+    main_k = torch.zeros(rows, main_dim, dtype=F64)
+    main_v = torch.zeros(rows, main_dim, dtype=F64)
+    ix_q = torch.zeros(rows, ix_heads, ix_dim, dtype=F64)
+    comp_k = torch.zeros(rows, ix_dim, dtype=F64)
+    comp_valid = torch.zeros(rows, dtype=torch.bool)
+
+    for r in range(rows):
+        axes = rope_cpu[:, r]
+        # Main query heads and gates
+        q_and_g = qkv_f[r, : 2 * main_heads * main_dim].view(main_heads, 2, main_dim)
+        main_gate[r] = q_and_g[:, 1]
+        qn_out = _gemma_rmsnorm_f64(q_and_g[:, 0], qn_cpu, eps)
+        main_q[r] = _apply_mrope_neox_f64(qn_out, axes, cs_cpu, mrope_hw, strict=True)
+        # Main K and V
+        kv_off = 2 * main_heads * main_dim
+        k_raw = qkv_f[r, kv_off : kv_off + main_dim]
+        main_v[r] = qkv_f[r, kv_off + main_dim : kv_off + 2 * main_dim]
+        kn_out = _gemma_rmsnorm_f64(k_raw, kn_cpu, eps)
+        main_k[r] = _apply_mrope_neox_f64(kn_out, axes, cs_cpu, mrope_hw, strict=True)
+        # Indexer query heads
+        iq_raw = ixqk_f[r, : ix_heads * ix_dim].view(ix_heads, ix_dim)
+        iq_out = _gemma_rmsnorm_f64(iq_raw, iqn_cpu, ix_eps)
+        ix_q[r] = _apply_mrope_neox_f64(iq_out, axes, cs_cpu, mrope_hw, strict=False)
+        # Pooled compressed key on group boundary
+        live = int(t2r_cpu[r]) >= 0
+        cslot = int(comp_slots_cpu[r])
+        if live and cslot >= 0:
+            req = int(t2r_cpu[r])
+            ring_no = int(ring_table_cpu[req, 0])
+            pos_r = int(lp_cpu[r])
+            raw_k = ixqk_f[r, ix_heads * ix_dim : (ix_heads + 1) * ix_dim]
+            group = [raw_k]
+            first_axes = axes
+            for d in range(1, ratio):
+                slot_d = (pos_r - d) % size
+                entry = ring_cpu[ring_no, slot_d]
+                group.append(entry[:ix_dim].double())
+                if d == ratio - 1:
+                    first_axes = entry[ix_dim:].view(torch.int64)[:3]
+            pooled = sum(group) / ratio
+            ik_out = _gemma_rmsnorm_f64(pooled, ikn_cpu, ix_eps)
+            comp_k[r] = _apply_mrope_neox_f64(
+                ik_out, first_axes, cs_cpu, mrope_hw, strict=False
+            )
+            comp_valid[r] = True
+
+    return main_q, main_gate, main_k, main_v, ix_q, comp_k, comp_valid
 
 
 def int4_roundtrip(y):
