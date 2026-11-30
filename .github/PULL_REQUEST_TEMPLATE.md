@@ -14,7 +14,7 @@
 
 ## Details
 
-<!-- Expand on the Overview: explain motivation, design decisions, root cause, tradeoffs, and limitations concisely. Link or collapse lengthy supporting material. -->
+<!-- Expand on the Overview: explain design decisions, tradeoffs, and limitations concisely. Link or collapse lengthy supporting material. -->
 
 ---
 
