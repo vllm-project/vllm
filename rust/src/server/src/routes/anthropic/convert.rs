@@ -29,18 +29,8 @@ pub(super) fn prepare_messages_request(
     validate_messages_request(&body)?;
     request_context.session_id =
         resolve_session_id(&request_context, None, body.vllm_xargs.as_ref());
-    let output_config = body.output_config.unwrap_or_default();
-    let structured_outputs =
-        if let Some(OutputFormat::JsonSchema { schema }) = &output_config.format {
-            let params = StructuredOutputsParams::json(Value::Object(schema.clone()));
-            params.validate().map_err(|error| {
-                ApiError::invalid_request(error.to_report_string(), Some("output_config.format"))
-            })?;
-            Some(params)
-        } else {
-            None
-        };
-    let mut request = prepare_chat_request(body.input, output_config, model, request_context)?;
+    let (mut request, structured_outputs) =
+        prepare_chat_request(body.input, model, request_context)?;
     request.sampling_params.max_tokens = Some(body.max_tokens);
     request.sampling_params.min_tokens = body.min_tokens;
     request.sampling_params.temperature = body.temperature;
@@ -59,28 +49,44 @@ pub(super) fn prepare_messages_request(
 pub(super) fn prepare_count_tokens_request(
     body: CountTokensRequest,
     model: &LoraModelResolution,
-    ctx: ResolvedRequestContext,
+    request_context: ResolvedRequestContext,
 ) -> Result<ChatRequest, ApiError> {
-    prepare_chat_request(
-        body.input,
-        body.output_config.unwrap_or_default(),
-        model,
-        ctx,
-    )
+    let (request, _) = prepare_chat_request(body.input, model, request_context)?;
+    Ok(request)
 }
 
 fn prepare_chat_request(
-    mut body: MessagesInput,
-    output_config: OutputConfig,
+    mut input: MessagesInput,
     model: &LoraModelResolution,
-    ctx: ResolvedRequestContext,
-) -> Result<ChatRequest, ApiError> {
-    body.strip_system_billing_headers();
-    validate_messages_input(&body, model)?;
-    let OutputConfig { effort, format } = output_config;
-    let (reasoning_effort, thinking_token_budget) = resolve_thinking(body.thinking, effort);
+    request_context: ResolvedRequestContext,
+) -> Result<(ChatRequest, Option<StructuredOutputsParams>), ApiError> {
+    input.strip_system_billing_headers();
+    validate_messages_input(&input, model)?;
+    let OutputConfig { effort, format } = input.output_config.unwrap_or_default();
+    let (response_format, structured_outputs) = match format {
+        Some(OutputFormat::JsonSchema { schema }) => {
+            let structured_outputs = StructuredOutputsParams::json(Value::Object(schema.clone()));
+            structured_outputs.validate().map_err(|error| {
+                ApiError::invalid_request(error.to_report_string(), Some("output_config.format"))
+            })?;
+            let response_format = json!({
+                "type": "json_schema",
+                "json_schema": {"name": "json_schema", "schema": schema},
+            });
+            (Some(response_format), Some(structured_outputs))
+        }
+        None => (None, None),
+    };
+    let reasoning_effort = effort.map(EffortValue::from);
+    let (disable_reasoning, reasoning_effort, thinking_token_budget) = match input.thinking {
+        Some(ThinkingConfig::Disabled | ThinkingConfig::BetweenTools) => (true, None, None),
+        Some(ThinkingConfig::Enabled { budget_tokens, .. }) => {
+            (false, reasoning_effort, Some(budget_tokens))
+        }
+        Some(ThinkingConfig::Adaptive { .. }) | None => (false, reasoning_effort, None),
+    };
     let mut messages = Vec::new();
-    if let Some(system) = body.system {
+    if let Some(system) = input.system {
         let text = match system {
             TextContent::Text(text) => text,
             TextContent::Blocks(blocks) => {
@@ -91,28 +97,24 @@ fn prepare_chat_request(
             messages.push(ChatMessage::system(text));
         }
     }
-    for message in body.messages {
+    for message in input.messages {
         append_message(&mut messages, message);
     }
-    let tool_context = resolve_tool_context(&messages, body.tools, body.tool_choice)?;
+    let tool_context = resolve_tool_context(&messages, input.tools, input.tool_choice)?;
     let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
         if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty())));
-    Ok(ChatRequest {
-        request_id: ctx.request_id,
+    let request = ChatRequest {
+        request_id: request_context.request_id,
         messages,
         sampling_params: SamplingParams {
             thinking_token_budget,
             ..Default::default()
         },
         chat_options: ChatOptions {
+            disable_reasoning,
             reasoning_effort,
-            response_format: format.map(|OutputFormat::JsonSchema { schema }| {
-                json!({
-                    "type": "json_schema",
-                    "json_schema": {"name": "json_schema", "schema": schema},
-                })
-            }),
-            template_kwargs: body.chat_template_kwargs.unwrap_or_default(),
+            response_format,
+            template_kwargs: input.chat_template_kwargs.unwrap_or_default(),
             generation_prompt_mode: if continuation {
                 GenerationPromptMode::ContinueFinalAssistant
             } else {
@@ -124,32 +126,16 @@ fn prepare_chat_request(
         decode_options: Default::default(),
         intermediate: false,
         prompt_truncation: None,
-        priority: ctx.priority.unwrap_or(0),
+        priority: request_context.priority.unwrap_or(0),
         documents: None,
         cache_salt: None,
         add_special_tokens: false,
-        data_parallel_rank: ctx.data_parallel_rank,
-        session_id: ctx.session_id,
+        data_parallel_rank: request_context.data_parallel_rank,
+        session_id: request_context.session_id,
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
-    })
-}
-
-fn resolve_thinking(
-    thinking: Option<ThinkingConfig>,
-    effort: Option<OutputEffort>,
-) -> (Option<EffortValue>, Option<i64>) {
-    let reasoning_effort = effort.map(EffortValue::from);
-    match thinking {
-        Some(ThinkingConfig::Disabled | ThinkingConfig::BetweenTools) => {
-            // Like Python, between-tools thinking starts with thinking disabled.
-            (Some(EffortValue::from("none")), None)
-        }
-        Some(ThinkingConfig::Enabled { budget_tokens, .. }) => {
-            (reasoning_effort, Some(budget_tokens))
-        }
-        Some(ThinkingConfig::Adaptive { .. }) | None => (reasoning_effort, None),
-    }
+    };
+    Ok((request, structured_outputs))
 }
 
 fn resolve_tool_context(

@@ -487,6 +487,11 @@ pub struct ChatOptions {
     /// are validated by the selected renderer or HF template.
     pub reasoning_effort: Option<EffortValue>,
 
+    /// Ask to disable reasoning, allowing a renderer to use its lowest effort
+    /// when the model always reasons. An explicit effort mapping overrides it.
+    #[serde(skip)]
+    pub disable_reasoning: bool,
+
     /// Standard response format available to model-specific renderers.
     #[serde(default)]
     pub response_format: Option<Value>,
@@ -501,6 +506,7 @@ impl Default for ChatOptions {
             generation_prompt_mode: GenerationPromptMode::StartNewAssistant,
             chat_template: None,
             reasoning_effort: None,
+            disable_reasoning: false,
             response_format: None,
             template_kwargs: HashMap::new(),
         }

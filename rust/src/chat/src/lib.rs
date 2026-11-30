@@ -135,12 +135,17 @@ impl ChatRequestProcessor {
         self
     }
 
-    /// Rewrite the typed reasoning effort; `chat_template_kwargs` is left as-is.
-    fn map_reasoning_effort(&self, request: &mut ChatRequest) {
-        if let Some(EffortValue::String(effort)) = &mut request.chat_options.reasoning_effort
-            && let Some(mapped) = self.reasoning_effort_map.get(effort.as_str())
+    /// Resolve the typed reasoning effort; `chat_template_kwargs` is left as-is.
+    fn resolve_reasoning_effort(&self, request: &mut ChatRequest) {
+        let chat_options = &mut request.chat_options;
+        if chat_options.disable_reasoning {
+            chat_options.reasoning_effort = Some("none".into());
+        }
+        if let Some(EffortValue::String(effort)) = &mut chat_options.reasoning_effort
+            && let Some(mapped_effort) = self.reasoning_effort_map.get(effort.as_str())
         {
-            *effort = mapped.clone();
+            *effort = mapped_effort.clone();
+            chat_options.disable_reasoning = false;
         }
     }
 
@@ -281,7 +286,7 @@ impl ChatRequestProcessor {
     /// processor-only cache for tokenize.
     pub async fn prepare_for_tokenization(&self, mut request: ChatRequest) -> Result<TextRequest> {
         request.validate()?;
-        self.map_reasoning_effort(&mut request);
+        self.resolve_reasoning_effort(&mut request);
         let (text_request, _) = self.prepare_text_request(request, None).await?;
         Ok(text_request)
     }
@@ -334,7 +339,7 @@ impl ChatRequestProcessor {
         mm_cache: Option<&multimodal::MmProcessorCache>,
     ) -> Result<PreparedChatRequest> {
         request.validate()?;
-        self.map_reasoning_effort(&mut request);
+        self.resolve_reasoning_effort(&mut request);
 
         let mut output_processors = (0..n.get())
             .map(|_| {

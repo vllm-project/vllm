@@ -204,6 +204,7 @@ pub(super) fn prepare_chat_request(
             generation_prompt_mode,
             chat_template: request.chat_template,
             reasoning_effort: request.reasoning_effort.map(|effort| effort.as_str().into()),
+            disable_reasoning: false,
             response_format,
             template_kwargs,
         },

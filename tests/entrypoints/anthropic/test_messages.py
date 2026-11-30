@@ -22,7 +22,7 @@ def server():
         "--enable-prompt-tokens-details",
         "--enable-auto-tool-choice",
         "--tool-call-parser",
-        "hermes",
+        "qwen3_json",
         "--served-model-name",
         "claude-3-7-sonnet-latest",
     ]
@@ -97,10 +97,12 @@ async def test_anthropic_streaming(client: anthropic.AsyncAnthropic):
 
 
 @pytest.mark.asyncio
-async def test_anthropic_tool_call(client: anthropic.AsyncAnthropic):
-    resp = await client.messages.create(
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_anthropic_tool_call(client: anthropic.AsyncAnthropic, streaming: bool):
+    request = dict(
         model="claude-3-7-sonnet-latest",
         max_tokens=1024,
+        temperature=0.0,
         messages=[
             {"role": "user", "content": "What's the weather like in New York today?"}
         ],
@@ -121,47 +123,18 @@ async def test_anthropic_tool_call(client: anthropic.AsyncAnthropic):
                 },
             }
         ],
-        stream=False,
     )
-    assert resp.stop_reason == "tool_use"
-    assert resp.role == "assistant"
-
-    print(f"Anthropic response: {resp.model_dump_json()}")
-
-
-@pytest.mark.asyncio
-async def test_anthropic_tool_call_streaming(client: anthropic.AsyncAnthropic):
-    resp = await client.messages.create(
-        model="claude-3-7-sonnet-latest",
-        max_tokens=1024,
-        messages=[
-            {
-                "role": "user",
-                "content": "What's the weather like in New York today?",
-            }
-        ],
-        tools=[
-            {
-                "name": "get_current_weather",
-                "description": "Useful for querying the weather in a specified city.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "location": {
-                            "type": "string",
-                            "description": "City or region, for example: "
-                            "New York, London, Tokyo, etc.",
-                        }
-                    },
-                    "required": ["location"],
-                },
-            }
-        ],
-        stream=True,
-    )
-
-    async for chunk in resp:
-        print(chunk.model_dump_json())
+    if streaming:
+        async with client.messages.stream(**request) as stream:
+            response = await stream.get_final_message()
+    else:
+        response = await client.messages.create(**request)
+    assert response.stop_reason == "tool_use"
+    (tool_call,) = [block for block in response.content if block.type == "tool_use"]
+    assert tool_call.name == "get_current_weather"
+    assert isinstance(tool_call.input, dict)
+    location = tool_call.input.get("location")
+    assert isinstance(location, str) and location.strip()
 
 
 @pytest.mark.asyncio

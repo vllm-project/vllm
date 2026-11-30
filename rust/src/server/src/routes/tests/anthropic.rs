@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashMap;
+
 use super::*;
 use axum::response::Response;
 use futures::StreamExt as _;
@@ -344,8 +346,13 @@ async fn messages_forwards_json_schema_to_engine() {
     let schema =
         json!({"type": "object", "properties": {"answer": {"const": 42}}, "required": ["answer"]});
     let expected_schema = schema.clone();
-    let (app, engine_task) = test_app_with_backend_and_engine_request_check(
-        Arc::new(FakeChatBackend::new()),
+    let renderer = Arc::new(vllm_chat::KimiK3ChatRenderer::new(
+        Arc::new(fake_chat_tokenizer()),
+        Default::default(),
+        vllm_chat::KimiK3Variant::K3,
+    ));
+    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend::with_chat_renderer(renderer)),
         move |request| {
             let sampling_params = request.sampling_params.as_ref().unwrap();
             let structured_outputs = sampling_params.structured_outputs.as_ref().unwrap();
@@ -353,15 +360,47 @@ async fn messages_forwards_json_schema_to_engine() {
                 structured_outputs.params,
                 vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams::json(expected_schema),
             );
+            let tokens = decode_prompt_token_ids(request).unwrap();
+            let prompt = fake_chat_tokenizer().decode(&tokens, false).unwrap();
+            assert!(prompt.contains(r#""answer":{"const":42}"#), "{prompt}");
         },
     ).await;
     let mut request = messages_request();
+    let (status, count_without_schema) =
+        post_json(&mut app, "/v1/messages/count_tokens", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count_without_schema}");
     request["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
-    let response = call_messages(&app, request).await;
-    let status = response.status();
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert!(
+        count["input_tokens"].as_u64().unwrap()
+            > count_without_schema["input_tokens"].as_u64().unwrap()
+    );
+    let (status, response) = post_json(&mut app, "/v1/messages", request).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["usage"]["input_tokens"], count["input_tokens"]);
     engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_and_count_tokens_share_schema_validation() {
+    let (mut app, _engine_task) = test_app().await;
+    let mut request = messages_request();
+    let schema = (0..65).fold(
+        json!({"type": "string"}),
+        |items, _| json!({"type": "array", "items": items}),
+    );
+    request["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
+    let (generate_status, generate_error) =
+        post_json(&mut app, "/v1/messages", request.clone()).await;
+    let (count_status, count_error) =
+        post_json(&mut app, "/v1/messages/count_tokens", request).await;
+    assert_eq!(generate_status, StatusCode::BAD_REQUEST, "{generate_error}");
+    assert_eq!(count_status, StatusCode::BAD_REQUEST, "{count_error}");
+    assert_eq!(count_error, generate_error);
+    assert_eq!(count_error["error"]["type"], "invalid_request_error");
+    assert!(count_error["error"]["message"].as_str().unwrap().contains("nested too deeply"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -711,45 +750,61 @@ async fn anthropic_replays_thinking_without_signatures_or_redacted_data() {
 #[serial]
 async fn anthropic_thinking_controls_reach_renderer_and_engine() {
     let backend = anthropic_hf_backend(ANTHROPIC_REASONING_TEMPLATE).await;
-    for (thinking, effort, expected_controls, budget) in [
+    for (thinking, effort, disabled_reasoning_override, expected_controls, expected_budget) in [
         (
             json!({"type": "enabled", "budget_tokens": 1024}),
             json!("high"),
+            None,
             "xhigh|true",
             Some(1024),
         ),
         (
             json!({"type": "adaptive"}),
             json!(null),
+            None,
             "unset|unset",
             None,
         ),
         (
             json!({"type": "disabled"}),
             json!("high"),
+            None,
             "none|false",
             None,
         ),
         (
             json!({"type": "between_tools"}),
             json!("max"),
+            None,
             "none|false",
             None,
         ),
+        (
+            json!({"type": "disabled"}),
+            json!("max"),
+            Some("low"),
+            "low|true",
+            None,
+        ),
     ] {
-        let expected = token_ids(&format!("{expected_controls}|user::Hi;"));
-        let expected_count = expected.len();
+        let expected_tokens = token_ids(&format!("{expected_controls}|user::Hi;"));
+        let expected_count = expected_tokens.len();
         let backend = backend.clone();
+        let mut reasoning_effort_map = HashMap::from([("high".into(), "xhigh".into())]);
+        if let Some(mapped_effort) = disabled_reasoning_override {
+            reasoning_effort_map.insert("none".into(), mapped_effort.into());
+            reasoning_effort_map.insert("low".into(), "max".into());
+        }
         let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
             move |llm| {
                 ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend)
-                    .with_reasoning_effort_map([("high".to_owned(), "xhigh".to_owned())].into())
+                    .with_reasoning_effort_map(reasoning_effort_map)
             },
             move |request| {
-                assert_eq!(decode_prompt_token_ids(request).unwrap(), expected);
+                assert_eq!(decode_prompt_token_ids(request).unwrap(), expected_tokens);
                 assert_eq!(
                     request.sampling_params.as_ref().unwrap().thinking_token_budget,
-                    budget
+                    expected_budget
                 );
             },
         )
@@ -764,6 +819,36 @@ async fn anthropic_thinking_controls_reach_renderer_and_engine() {
         engine_task.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{response}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_uses_minimum_effort_when_harmony_cannot_disable_thinking() {
+    let renderer = Arc::new(
+        vllm_chat::HarmonyChatRenderer::with_options(Default::default(), "2026-01-01", false)
+            .unwrap(),
+    );
+    let mut expected_request = ChatRequest::for_test();
+    expected_request.messages = vec![ChatMessage::user("Hi")];
+    expected_request.chat_options.reasoning_effort = Some("low".into());
+    let expected_tokens =
+        renderer.render(&expected_request).unwrap().prompt.into_token_ids().unwrap();
+    let expected_count = expected_tokens.len();
+    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend::with_chat_renderer(renderer)),
+        move |request| {
+            assert_eq!(decode_prompt_token_ids(request).unwrap(), expected_tokens);
+        },
+    )
+    .await;
+    let mut request = messages_request();
+    request["thinking"] = json!({"type": "disabled"});
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], expected_count);
+    let (status, response) = post_json(&mut app, "/v1/messages", request).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

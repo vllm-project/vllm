@@ -223,7 +223,8 @@ fn defaults_request_kwargs_and_typed_effort_have_defined_precedence() {
         .insert("reasoning_effort".into(), json!("high"));
     let rendered = renderer.render(&request).unwrap();
     assert!(rendered.prompt.into_text().unwrap().contains("Reasoning Effort: High"));
-    request.chat_options.reasoning_effort = Some(EffortValue::from("low"));
+    request.chat_options.disable_reasoning = true;
+    request.chat_options.reasoning_effort = Some(EffortValue::from("none"));
     let rendered = renderer.render(&request).unwrap();
     assert!(rendered.prompt.into_text().unwrap().contains("Reasoning Effort: Low"));
     assert_eq!(

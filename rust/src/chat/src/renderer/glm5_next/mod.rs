@@ -48,7 +48,9 @@ impl ChatRenderer for Glm5NextChatRenderer {
         request.validate()?;
         let mut kwargs = self.default_template_kwargs.clone();
         kwargs.extend(request.chat_options.template_kwargs.clone());
-        if let Some(effort) = &request.chat_options.reasoning_effort {
+        if request.chat_options.disable_reasoning {
+            kwargs.insert("reasoning_effort".into(), serde_json::json!("low"));
+        } else if let Some(effort) = &request.chat_options.reasoning_effort {
             kwargs.insert("reasoning_effort".into(), serde_json::json!(effort));
         }
         let messages = encoding::messages(&request.messages);

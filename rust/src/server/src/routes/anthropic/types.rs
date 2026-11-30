@@ -20,6 +20,7 @@ pub(super) struct MessagesInput {
     pub(super) tools: Option<Vec<ClientTool>>,
     pub(super) tool_choice: Option<ToolChoice>,
     pub(super) context_management: Option<ContextManagementInput>,
+    pub(super) output_config: Option<OutputConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,7 +34,6 @@ pub(in crate::routes) struct MessagesRequest {
     pub(super) top_k: Option<u32>,
     pub(super) stop_sequences: Option<Vec<String>>,
     pub(super) stream: Option<bool>,
-    pub(super) output_config: Option<OutputConfig>,
     pub(super) cache_salt: Option<String>,
     pub(super) watermarking: Option<bool>,
     pub(super) vllm_xargs: Option<HashMap<String, Value>>,
@@ -46,7 +46,6 @@ pub(in crate::routes) struct MessagesRequest {
 pub(in crate::routes) struct CountTokensRequest {
     #[serde(flatten)]
     pub(super) input: MessagesInput,
-    pub(super) output_config: Option<OutputConfig>,
 }
 
 #[derive(Debug, Deserialize)]
