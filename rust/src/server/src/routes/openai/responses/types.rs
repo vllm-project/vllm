@@ -14,8 +14,8 @@ use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
     Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
     ToolChoiceValue, ToolReference, default_true, deserialize_request_top_k,
-    deserialize_text_or_list,
 };
+use crate::utils::deserialize_text_or_list;
 use itertools::Either;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};

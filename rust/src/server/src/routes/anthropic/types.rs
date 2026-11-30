@@ -2,16 +2,17 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
-use std::fmt;
-use std::marker::PhantomData;
 
-use serde::de::{IgnoredAny, SeqAccess, Visitor, value::SeqAccessDeserializer};
+use itertools::Either;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 
+use crate::utils::deserialize_text_or_list;
+
 #[derive(Debug, Deserialize)]
-pub(super) struct MessagesInput {
+pub(in crate::routes) struct MessagesInput {
     pub(super) model: String,
     pub(super) messages: Vec<InputMessage>,
     pub(super) system: Option<TextContent>,
@@ -42,10 +43,28 @@ pub(in crate::routes) struct MessagesRequest {
     pub(super) ec_transfer_params: Option<IgnoredAny>,
 }
 
-#[derive(Debug, Deserialize)]
-pub(in crate::routes) struct CountTokensRequest {
-    #[serde(flatten)]
-    pub(super) input: MessagesInput,
+impl MessagesRequest {
+    pub(super) fn media_modalities(&self) -> impl Iterator<Item = MmModality> + '_ {
+        self.input.messages.iter().filter_map(|message| {
+            let InputMessage::User {
+                content: UserContent::Blocks(blocks),
+            } = message
+            else {
+                return None;
+            };
+            blocks
+                .iter()
+                .any(|block| match block {
+                    UserInputBlock::Image { .. } => true,
+                    UserInputBlock::ToolResult {
+                        content: Some(ToolResultContent::Blocks(result)),
+                        ..
+                    } => result.iter().any(|part| matches!(part, ToolResultBlock::Image { .. })),
+                    _ => false,
+                })
+                .then_some(MmModality::Image)
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,29 +99,10 @@ pub(super) enum Content<T> {
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Content<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ContentVisitor<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for ContentVisitor<T> {
-            type Value = Content<T>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a string or a list of content blocks")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(Content::Text(value.to_owned()))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(Content::Text(value))
-            }
-
-            fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<Self::Value, S::Error> {
-                Vec::deserialize(SeqAccessDeserializer::new(seq)).map(Content::Blocks)
-            }
-        }
-
-        deserializer.deserialize_any(ContentVisitor(PhantomData))
+        Ok(match deserialize_text_or_list(deserializer)? {
+            Either::Left(text) => Self::Text(text),
+            Either::Right(blocks) => Self::Blocks(blocks),
+        })
     }
 }
 
@@ -177,30 +177,6 @@ pub(super) enum ToolResultBlock {
     Text { text: String },
     Image { source: ImageSource },
     ToolReference { tool_name: String },
-}
-
-impl MessagesRequest {
-    pub(super) fn media_modalities(&self) -> impl Iterator<Item = MmModality> + '_ {
-        self.input.messages.iter().filter_map(|message| {
-            let InputMessage::User {
-                content: UserContent::Blocks(blocks),
-            } = message
-            else {
-                return None;
-            };
-            blocks
-                .iter()
-                .any(|block| match block {
-                    UserInputBlock::Image { .. } => true,
-                    UserInputBlock::ToolResult {
-                        content: Some(ToolResultContent::Blocks(result)),
-                        ..
-                    } => result.iter().any(|part| matches!(part, ToolResultBlock::Image { .. })),
-                    _ => false,
-                })
-                .then_some(MmModality::Image)
-        })
-    }
 }
 
 #[derive(Debug, Deserialize)]

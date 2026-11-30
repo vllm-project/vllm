@@ -20,7 +20,7 @@ use vllm_chat::{AssistantMessageExt as _, ChatTokenUsage};
 use self::convert::{prepare_chat_request, prepare_messages_request};
 use self::response::{AnthropicError, convert_output_blocks, convert_usage, stop_delta};
 use self::types::{
-    ContextManagement, CountTokensRequest, CountTokensResponse, MessagesRequest, MessagesResponse,
+    ContextManagement, CountTokensResponse, MessagesInput, MessagesRequest, MessagesResponse,
     MessagesStopReason,
 };
 use crate::config::ApiServerOptions;
@@ -32,12 +32,12 @@ use crate::utils::{resolve_request_context, sse_response, validate_max_output_to
 pub(super) async fn count_tokens(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<CountTokensRequest>, JsonRejection>,
+    body: Result<Json<MessagesInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, AnthropicError> {
     let Json(body) = body.map_err(ApiError::from)?;
-    let model_resolution = state.resolve_model_with_loras(Some(&body.input.model)).await;
+    let model_resolution = state.resolve_model_with_loras(Some(&body.model)).await;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
-    let request = prepare_chat_request(body.input, &model_resolution, ctx)?;
+    let request = prepare_chat_request(body, &model_resolution, ctx)?;
     let text_request = state
         .chat
         .request_processor()
