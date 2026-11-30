@@ -16,6 +16,7 @@ Each section below covers one part and can be read on its own:
 | [Response labels](#response-labels) | Every miss reason and outcome, and who sets it |
 | [Producer: matching and pinning](#producer-matching-and-pinning) | `lookup_and_pin` and the pin budget |
 | [Producer: the fence](#producer-the-fence) | Why and when a pin is revealed |
+| [CPU staging](#cpu-staging) | Serving blocks that sit only in A's CPU offload cache |
 | [Lease and heartbeats](#lease-and-heartbeats) | Lease length, renewal, expiry |
 | [Consumer: using the reply](#consumer-using-the-reply) | Turning a hit into a remote prefill |
 | [Releasing a pin](#releasing-a-pin) | Every path that frees the blocks |
@@ -102,7 +103,8 @@ An engine that serves lookups adds a `peer_lookup` object to its rank's entry on
       "pp_size": 1,
       "connector": "NixlConnector",
       "connector_version": "<NIXL_CONNECTOR_VERSION>",
-      "layout_fingerprint": "<compatibility hash>"
+      "layout_fingerprint": "<compatibility hash>",
+      "cpu_stage": false
     }
   }
 }
@@ -122,6 +124,7 @@ An engine that serves lookups adds a `peer_lookup` object to its rank's entry on
 | `connector` | `str` | `kv_transfer_config.kv_connector`, for example `NixlConnector` |
 | `connector_version` | `str` | `NIXL_CONNECTOR_VERSION` |
 | `layout_fingerprint` | `str` | The NIXL compatibility hash the producer checks on each lookup |
+| `cpu_stage` | `bool` | Whether the producer can copy blocks from its CPU offload tier on a lookup. Absent from older engines, read as `false` |
 
 The record is built at startup (`NixlBaseConnectorScheduler.get_peer_lookup_info`) and carried to the frontend in `EngineCoreReadyResponse.peer_lookup`. It is absent unless `peer_lookup` is enabled, the connector is in pull mode, and the compatibility hash is known.
 
@@ -202,6 +205,7 @@ class LookupPinRequest:
     identity: PeerKVIdentity
     lease_duration: float | None = None   # seconds; None = producer default
     lookup_id: str | None = None          # echoed in the reply
+    reply_budget_s: float | None = None   # how long B waits for the reply
 ```
 
 | Field | Type | Set by B from |
@@ -213,6 +217,7 @@ class LookupPinRequest:
 | `identity.cache_salt` | `str \| None` | `request.cache_salt` |
 | `lease_duration` | `float \| None` | B's `kv_lease_duration` |
 | `lookup_id` | `str \| None` | A fresh random id per lookup |
+| `reply_budget_s` | `float \| None` | B's `peer_lookup_timeout`. Its presence also tells A that B decodes `stage_timeout` |
 
 One socket per lookup is deliberate: A answers misses at once but hits only after its fence, so replies can arrive out of order. A socket per lookup correlates by construction. The reply now echoes `lookup_id` and the client checks it, so a reply for another lookup fails the lookup (`lookup_id_mismatch`, logged) rather than being used. That also makes it possible for a later client to share one `DEALER` socket per peer and route replies by id. The scheduler thread never blocks: `get_num_new_matched_tokens` returns `(None, False)` while the lookup is out, so the scheduler skips the request for that step.
 
@@ -254,6 +259,7 @@ The last two have the same meaning as the `kv_transfer_params` fields of the sam
 | `not_cached` | The run stops at a block A never held (or held too long ago to remember), or a pending pin's block failed to load |
 | `evicted` | The run stops at a block A evicted recently. The router's index is stale |
 | `pin_refused` | A holds it but cannot pin it now: pin budget reached, free-block floor, the fence did not pass in `peer_lookup_serve_timeout`, or, defensively, A serves lookups but has no KV cache manager bound (the scheduler binds before the listener starts, so this is not expected in production). On a partial hit, the budget cut the run |
+| `stage_timeout` | A held more blocks than it replied with, because copying them was too slow, so the hit was cut short. Sent only if the request carried `reply_budget_s`; otherwise A sends `pin_refused`, which an older consumer decodes. B treats it like `pin_refused`: a partial hit loads what was pinned, and a miss computes the whole prompt |
 | `identity_mismatch` | Compatibility hash, block size or hash algorithm differ, A's hashes are not reproducible across processes, A does not serve lookups (a permanent setting, unlike the transient `pin_refused` before binding), or A's KV layout cannot be pinned |
 
 `evicted` comes from a bounded record of recently evicted hashes in `BlockPool` (`enable_evicted_hash_tracking`, `was_evicted`). It holds up to as many hashes as the pool has blocks, is cleared on a prefix-cache reset, and ignores blocks dropped because their load failed.
@@ -298,7 +304,11 @@ class PrefixPin:
     num_tokens: int
     miss: PrefixPinMiss   # NONE, NOT_CACHED, EVICTED, REFUSED, UNSUPPORTED
     released: bool        # set by release_pin, which is idempotent
+    tail: list[KVCacheBlock]    # blocks after the run: pinned in place or staged
+    staged: list[KVCacheBlock]  # the unhashed blocks in tail, filled by a copy
 ```
+
+`KVCacheManager.extend_pin` appends to `tail`, and `release_pin` returns staged blocks whose copy is not marked written, for the caller to free once it is done.
 
 A lookup is never a request on A. It does not enter `waiting`, does not take a `max_num_seqs` slot and runs no forward pass.
 
@@ -322,6 +332,29 @@ ship when _steps_processed >= fence                 (normally in build_connector
 On ship, `take_new_sends` stamps the expiry, adds `{pin_id: expiry}` to `reqs_to_send` and `reqs_in_batch`, and queues the reply. The reply is handed to the listener after that, so the worker learns the pin id in the same step the reply leaves. This costs up to one extra step of latency on A, about 20 to 90 ms when A has no queue.
 
 A pin still pending after `peer_lookup_serve_timeout` is released and answered `pin_refused`.
+
+## CPU staging
+
+With `peer_stage` on, a lookup whose GPU run stops short can still hit blocks that A holds only in its CPU offload cache. A copies them into fresh GPU blocks before it replies, so B reads them over NIXL as usual. It needs a `MultiConnector` of the NIXL and the offloading connector: `MultiConnector` hands the offloading connector's `PeerStageSource` (`kv_connector/v1/peer_stage.py`) to the NIXL connector. List NIXL before the offloading connector: the other order delays a copy by one step (a warning says so). Without both, with `peer_stage` off, or with an offloading layout that cannot stage (not one full-attention group, a tier that cannot read, DCP), nothing changes and `cpu_stage` in the discovery record is `false`.
+
+**What is copied.** Chunks after the GPU run, one load job per pin, which fills one contiguous run of blocks. A block A already has on GPU is never copied, with one exception: inside a chunk that must be loaded whole, a GPU-cached block after the first missing one is copied again. GPU-cached blocks before the run and after it are pinned in place. A second run of CPU chunks behind a chunk that is all on GPU is not staged. The staged blocks are fresh and unhashed, so A's own requests never match a block still being written, and A's store path never writes it back. They are not queued for zeroing, and the copy stream waits for the compute stream, so earlier zeroing of a reused block finishes first.
+
+**When the reply ships.** The pin is ready when the step fence has passed and every TP worker has reported the copy done. The lease starts then, so staging costs B none of it.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `peer_stage` | `false` | Stage CPU blocks on a lookup |
+| `peer_stage_max_fraction` | `0.10` | Most of the GPU pool that staged blocks (in pins and draining) may hold |
+| `peer_stage_deadline` | `1.5` s | Longest to wait for a copy, counted from when the listener received the lookup. With `reply_budget_s` the deadline is `min(peer_stage_deadline, reply_budget_s - 0.2 s)`; below the 0.2 s margin nothing is staged |
+| `peer_stage_recompute_tokens_per_s` | `10000` | B's assumed prefill rate for the skip rule; `0` turns that half off |
+
+**Skip rule.** A copy waits for the forward pass in flight and its report trails by a step, so on a busy A a small tail is faster to recompute on B. A estimates `2 * step_interval + bytes / copy_bandwidth` (an average of the gaps between its steps, reset when the engine idles for more than 2 s; 20 GB/s per worker). It skips staging, and replies with what is already pinned, if that is more than the deadline, or more than the staged tokens divided by `peer_stage_recompute_tokens_per_s`. Skips are counted as `stage_trimmed{skipped}`. A request opts out on B with `"peer_stage": false` in its `kv_transfer_params`: B then sends `reply_budget_s = 0`, below the margin, so A skips staging (reason `reply_budget`) and replies with the GPU part as usual.
+
+**Fallback.** If the copy misses its deadline, A cuts the pin back to the positions before the first staged block and replies with those, answering `stage_timeout` (or `pin_refused` to a consumer that sent no `reply_budget_s`, which cannot decode it). A failed copy does the same at once. If nothing is kept, the reply is a plain miss. A trimmed block that a copy may still be writing is never freed: it waits in a draining set until the job reports, whether late or failed, and a late success sends nothing. Draining blocks count against the pin budget and the stage cap, and keep the engine stepping while an idle A waits for the report. The 5 s serve backstop and a revoked pin drain the same way.
+
+**Prefix cache reset.** Pinned and draining blocks hold a reference, so the reset fails until they are released, as for any pin. A copy that a reset flushes is reported failed once every worker is done with it, and a copy not yet sent is dropped, so the pin is trimmed and the draining blocks are freed. The synthetic request of each copy is finished in the offload manager before the reset.
+
+Counters on A (`PeerLookupStats`): `staged_blocks`, `stage_seconds`, `stage_trimmed{deadline,failed,alloc,budget,skipped}` and `stage_draining_blocks`. The debug lines `Peer stage submitted`, `done`, `trimmed` and `skipped` give the same per pin.
 
 ## Lease and heartbeats
 
@@ -381,6 +414,7 @@ All settings go in `kv_connector_extra_config` in `--kv-transfer-config`. There 
 | `peer_lookup_serve_timeout` | `5.0` s | producer | Release and refuse a pin not shipped by then |
 | `peer_lookup_timeout` | `2.0` s | consumer | Give up on a lookup after this long |
 | `kv_lease_duration` | `30` s | both | Existing lease setting; caps the pin lease |
+| `peer_stage`, `peer_stage_max_fraction`, `peer_stage_deadline`, `peer_stage_recompute_tokens_per_s` | see [CPU staging](#cpu-staging) | producer | Copy blocks held only in the CPU offload cache |
 
 A consumer sends a lookup whenever a request carries `peer_lookup: true`; it does not need the setting.
 
@@ -398,7 +432,7 @@ PYTHONHASHSEED=0 vllm serve <MODEL> \
 ## Supported layouts and limitations
 
 - **One KV cache group of full attention or MLA, without DCP or PCP.** Sliding-window, chunked local, Mamba and hybrid layouts are refused (`identity_mismatch`).
-- **GPU blocks only.** Blocks in a CPU offload tier are not looked up.
+- **GPU blocks, and CPU blocks with [staging](#cpu-staging).** Without it blocks in a CPU offload tier are not looked up. Staging needs one full-attention group and a `MultiConnector` with the offloading connector.
 - **Pull mode only.** The push connector does not serve lookups.
 - **No lookup metrics.** Pins only appear inside the existing NIXL transfer and lease metrics.
 - **One TCP connect per lookup** on the consumer, and one more per peer whenever its cached probe verdict expires.
@@ -417,4 +451,4 @@ Pinned blocks are held through `block_pool.touch`, so each has `ref_cnt >= 1` an
 
 Pins end on their own. The peer's read-done notification releases a pin, and a pin whose peer never reads or heartbeats expires with its lease. A peer that keeps heartbeating a pin it has not read can hold it past `kv_lease_duration`, so the lease does not bound the stall. Operators who need a pause or sleep to succeed should stop routing lookups to the engine, let in-flight peer reads finish, and retry.
 
-`KVCacheManager.release_all_pins` exists but nothing calls it, on purpose. Releasing a pin returns its blocks to the free queue, where the next request can overwrite them. A peer that holds the pin may be in the middle of a NIXL read of those blocks, and it cannot be recalled, so it would load a mixture of old and new KV and carry on as if it were valid. A failed or retried reset is the safer outcome, so there is no revocation path. `release_all_pins` is only safe when no peer can still be reading, for example during a full engine shutdown.
+`KVCacheManager.release_all_pins` exists but nothing calls it, on purpose. Releasing a pin returns its blocks to the free queue, where the next request can overwrite them. A peer that holds the pin may be in the middle of a NIXL read of those blocks, and it cannot be recalled, so it would load a mixture of old and new KV and carry on as if it were valid. A failed or retried reset is the safer outcome, so there is no revocation path. `release_all_pins` is only safe when no peer can still be reading, for example during a full engine shutdown, and it asserts that no staged copy is in flight, since nothing would drain those blocks.
