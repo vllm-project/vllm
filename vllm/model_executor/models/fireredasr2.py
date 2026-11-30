@@ -394,7 +394,7 @@ class FireRedASR2EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
 
     def _max_tokens_per_item(self) -> int:
         frames = self._subsampled_frames(self._encoder_cudagraph_axes()[1][0])
-        return max(1, frames // self.model.encoder_projector.ds)
+        return frames // self.model.encoder_projector.ds
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         max_budget = self._max_tokens_per_item() * self._encoder_cudagraph_max_items
@@ -410,12 +410,6 @@ class FireRedASR2EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             paths={"default": EncoderCudaGraphPathConfig(min_token_budget=max_budget)},
             capture_axes=self._encoder_cudagraph_axes(),
         )
-
-    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
-        return "audio"
-
-    def get_max_frames_per_video(self) -> int:
-        return 1
 
     def get_encoder_cudagraph_budget_range(
         self,
@@ -456,8 +450,8 @@ class FireRedASR2EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             # the index list to the device.
             items = self._audio_items(mm_kwargs[key])
             picked = [items[i] for i in indices]
-            selected[key] = torch.stack(picked) if picked else picked
-        num_frames = max((f.shape[0] for f in selected["input_features"]), default=0)
+            selected[key] = torch.stack(picked)
+        num_frames = max(f.shape[0] for f in selected["input_features"])
         selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] = _cudagraph_axis_keys(
             self._encoder_cudagraph_axes(), len(indices), num_frames
         )
@@ -471,10 +465,7 @@ class FireRedASR2EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         if isinstance(speech, list):
             # Audios of different lengths are not stacked by the batched field.
             speech = nn.utils.rnn.pad_sequence(speech, batch_first=True)
-        speech_lengths = audio_input["speech_lengths"]
-        if isinstance(speech_lengths, list):
-            speech_lengths = torch.stack(speech_lengths)
-        return speech, speech_lengths.to(torch.int32)
+        return speech, audio_input["speech_lengths"].to(torch.int32)
 
     def _encoder_frontend(
         self, mm_kwargs: dict[str, Any]
@@ -513,7 +504,6 @@ class FireRedASR2EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         path: str = "default",
         axis_keys: tuple[Hashable, ...] | None = None,
     ) -> EncoderCudaGraphCaptureInputs:
-        assert axis_keys is not None and len(axis_keys) == 2
         num_items, num_frames = cast(tuple[int, int], axis_keys)
         frames = self._subsampled_frames(num_frames)
         hidden_states = torch.zeros(
