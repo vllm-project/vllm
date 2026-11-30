@@ -34,6 +34,28 @@ pub struct ResolvedRequestContext {
     pub session_id: Option<String>,
 }
 
+/// Reject an output budget larger than the whole context window, like
+/// Python's `TokenizeParams` check for chat, completions and responses. A
+/// budget that fits the window is still clamped to the room the prompt leaves
+/// when the request is lowered; `/inference/v1/generate` only clamps, as in
+/// Python.
+pub(crate) fn validate_max_output_tokens(
+    param: &'static str,
+    max_tokens: Option<u32>,
+    max_model_len: u32,
+) -> Result<(), ApiError> {
+    if let Some(max_tokens) = max_tokens
+        && max_tokens > max_model_len
+    {
+        bail_invalid_request!(
+            param = param,
+            "{param}={max_tokens} cannot be greater than max_model_len={max_model_len}. \
+             Please request fewer output tokens."
+        );
+    }
+    Ok(())
+}
+
 /// Return the current Unix timestamp in seconds for OpenAI response objects.
 pub fn unix_timestamp() -> u64 {
     SystemTime::now()

@@ -48,13 +48,13 @@ use crate::routes::openai::utils::choices::{
 };
 use crate::routes::openai::utils::types::LogProbs;
 use crate::routes::openai::utils::usage::ContinuousUsage;
-use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
+use crate::routes::openai::utils::validate_n_limit;
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
     ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
-    unix_timestamp,
+    unix_timestamp, validate_max_output_tokens,
 };
 
 /// Lower a completions request into one text request per prompt.

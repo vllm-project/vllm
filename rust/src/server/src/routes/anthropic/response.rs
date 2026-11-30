@@ -10,6 +10,7 @@ use vllm_llm::TokenUsage;
 
 use super::types::{
     ErrorDetail, ErrorResponse, ErrorType, MessagesStopReason, MessagesUsage, OutputContentBlock,
+    StopDelta,
 };
 use crate::error::{ApiError, server_error};
 
@@ -102,31 +103,29 @@ fn parse_tool_input(arguments: &str) -> serde_json::Result<Map<String, Value>> {
     serde_json::from_str(arguments)
 }
 
-pub(super) fn stop_reason<'a>(
-    finish: &'a FinishReason,
+pub(super) fn stop_delta(
+    finish: &FinishReason,
     blocks: &[AssistantContentBlock],
-) -> Result<(Option<MessagesStopReason>, Option<&'a str>), ApiError> {
-    match finish {
-        FinishReason::Error(error) => Err(crate::error::engine_error(error.as_deref())),
-        FinishReason::Length => Ok((Some(MessagesStopReason::MaxTokens), None)),
-        FinishReason::Stop(stop) => {
-            if let Some(StopReason::Text(text)) = stop {
-                let mut tools = blocks.tool_calls().peekable();
-                if tools.peek().is_none()
-                    || !tools.all(|call| parse_tool_input(&call.arguments).is_ok())
-                {
-                    return Ok((Some(MessagesStopReason::StopSequence), Some(text)));
-                }
-            }
-            let reason = if blocks.has_tool_calls() {
-                MessagesStopReason::ToolUse
-            } else {
-                MessagesStopReason::EndTurn
-            };
-            Ok((Some(reason), None))
+) -> Result<StopDelta, ApiError> {
+    let (reason, sequence) = match finish {
+        FinishReason::Error(error) => return Err(crate::error::engine_error(error.as_deref())),
+        FinishReason::Length => (Some(MessagesStopReason::MaxTokens), None),
+        FinishReason::Stop(Some(StopReason::Text(text)))
+            if !blocks.has_tool_calls()
+                || blocks.tool_calls().any(|call| parse_tool_input(&call.arguments).is_err()) =>
+        {
+            (Some(MessagesStopReason::StopSequence), Some(text.clone()))
         }
-        FinishReason::Abort | FinishReason::Repetition(_) => Ok((None, None)),
-    }
+        FinishReason::Stop(_) if blocks.has_tool_calls() => {
+            (Some(MessagesStopReason::ToolUse), None)
+        }
+        FinishReason::Stop(_) => (Some(MessagesStopReason::EndTurn), None),
+        FinishReason::Abort | FinishReason::Repetition(_) => (None, None),
+    };
+    Ok(StopDelta {
+        stop_reason: reason,
+        stop_sequence: sequence,
+    })
 }
 
 pub(super) fn convert_usage(usage: TokenUsage, include_cache: bool) -> MessagesUsage {

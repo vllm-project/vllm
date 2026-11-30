@@ -7,11 +7,11 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use axum::response::sse::Event;
 use futures::{Stream, StreamExt as _};
 use serde::Serialize;
-use vllm_chat::{AssistantBlockKind, ChatEvent, ChatEventStream};
+use vllm_chat::{AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStream};
 use vllm_llm::TokenUsage;
 
-use super::finish_message;
-use super::response::{AnthropicError, convert_usage, thinking_signature};
+use super::log_message_completion;
+use super::response::{AnthropicError, convert_usage, stop_delta, thinking_signature};
 use super::types::{MessagesResponse, MessagesUsage, OutputContentBlock, StopDelta};
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, server_error};
@@ -157,15 +157,18 @@ async fn stream_events(
                 usage: final_usage,
                 ..
             } => {
-                let (delta, usage) = finish_message(
+                let delta = stop_delta(&finish_reason, &message)?;
+                let log_text = options.log_outputs.logs_complete().then(|| message.text());
+                log_message_completion(
                     options,
                     &model,
-                    &message,
+                    log_text.as_deref(),
                     final_usage,
-                    &finish_reason,
+                    delta.stop_reason,
                     LoggedOutput::StreamComplete,
                     None,
-                )?;
+                );
+                let usage = convert_usage(final_usage.engine, options.enable_prompt_tokens_details);
                 if block_index == 0 {
                     let content_block = OutputContentBlock::Text {
                         text: String::new(),

@@ -12,6 +12,8 @@ use crate::error::{Error, Result};
 mod nesting;
 mod xgrammar;
 
+pub use nesting::check_json_schema;
+
 /// Structured-output backend selected for EngineCore grammar compilation.
 ///
 /// Python vLLM stores this in `StructuredOutputsParams._backend` after request

@@ -15161,7 +15161,10 @@ where
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target() != "vllm_server::routes::output_log" {
+        if !matches!(
+            event.metadata().target(),
+            "vllm_server::routes::output_log" | "vllm_server::routes::anthropic"
+        ) {
             return;
         }
         let mut line = event.metadata().level().to_string();

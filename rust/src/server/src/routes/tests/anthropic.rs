@@ -100,6 +100,61 @@ const KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL: &str = concat!(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn messages_logs_completion_only_after_tool_arguments_are_decoded() {
+    for (arguments, expected_status) in [
+        (r#"{"city":"Paris"}"#, StatusCode::OK),
+        (r#"{"city":}"#, StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let output = format!(
+            "Checking the weather. <|tool_calls_section_begin|>\
+             <|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>\
+             {arguments}<|tool_call_end|><|tool_calls_section_end|>"
+        );
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+            b"engine-messages-log-outputs",
+            vec![
+                (token_ids(&output), None),
+                (vec![], Some(EngineCoreFinishReason::Stop)),
+            ],
+            Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
+        )
+        .await;
+        let mut app = build_router(Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_api_server_options(ApiServerOptions {
+                    enable_log_requests: true,
+                    ..log_outputs(crate::config::OutputLogging::Complete)
+                }),
+        ));
+        let mut request = messages_request();
+        request["tools"] = json!([weather_tool()]);
+        let capture = OutputLogCapture::start();
+        let (status, response) = post_json(&mut app, "/v1/messages", request).await;
+        engine_task.await.unwrap();
+
+        assert_eq!(status, expected_status, "{response}");
+        let output_logs = capture.lines();
+        if status == StatusCode::OK {
+            assert_eq!(response["content"][1]["input"], json!({"city": "Paris"}));
+            assert!(output_logs.contains("Messages finished"), "{output_logs}");
+            assert!(
+                output_logs.contains("Checking the weather."),
+                "{output_logs}"
+            );
+        } else {
+            assert_eq!(response["type"], "error");
+            assert_eq!(response["error"]["type"], "api_error");
+            assert_eq!(
+                response["error"]["message"],
+                "Model returned invalid tool arguments"
+            );
+            assert!(output_logs.is_empty(), "{output_logs}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
     const STOP_SEQUENCE: &str = "CUT_HERE";
     for (streaming, stop_sequence, stop_reason) in [
@@ -811,6 +866,7 @@ async fn anthropic_request_validation_for_generation_and_counting() {
             "thinking",
             json!({"type": "enabled", "budget_tokens": 1024}),
         ),
+        ("max_tokens", json!(DEFAULT_MOCK_MAX_MODEL_LEN + 1)),
         ("temperature", json!(1.5)),
         ("top_p", json!(1.1)),
         ("min_tokens", json!(1025)),

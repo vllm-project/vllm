@@ -15,20 +15,19 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use tracing_futures::Instrument as _;
-use vllm_chat::{AssistantContentBlock, AssistantMessageExt as _, ChatTokenUsage, FinishReason};
+use vllm_chat::{AssistantMessageExt as _, ChatTokenUsage};
 
-use self::convert::{prepare_count_tokens_request, prepare_messages_request};
-use self::response::{AnthropicError, convert_output_blocks, convert_usage, stop_reason};
+use self::convert::{prepare_chat_request, prepare_messages_request};
+use self::response::{AnthropicError, convert_output_blocks, convert_usage, stop_delta};
 use self::types::{
     ContextManagement, CountTokensRequest, CountTokensResponse, MessagesRequest, MessagesResponse,
-    MessagesStopReason, MessagesUsage, StopDelta,
+    MessagesStopReason,
 };
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, text_request_error};
-use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, sse_response};
+use crate::utils::{resolve_request_context, sse_response, validate_max_output_tokens};
 
 pub(super) async fn count_tokens(
     State(state): State<Arc<AppState>>,
@@ -38,7 +37,7 @@ pub(super) async fn count_tokens(
     let Json(body) = body.map_err(ApiError::from)?;
     let model_resolution = state.resolve_model_with_loras(Some(&body.input.model)).await;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
-    let request = prepare_count_tokens_request(body, &model_resolution, ctx)?;
+    let request = prepare_chat_request(body.input, &model_resolution, ctx)?;
     let text_request = state
         .chat
         .request_processor()
@@ -98,16 +97,18 @@ pub(super) async fn messages(
             .collect_message()
             .await
             .map_err(|error| chat_request_error("failed to collect Messages response", error))?;
-        let (stop, usage) = finish_message(
+        let stop = stop_delta(&completion.finish_reason, &completion.message)?;
+        let log_text = options.log_outputs.logs_complete().then(|| completion.message.text());
+        let content = convert_output_blocks(completion.message.content, stop.stop_reason)?;
+        log_message_completion(
             options,
             &response_model,
-            &completion.message,
+            log_text.as_deref(),
             completion.usage,
-            &completion.finish_reason,
+            stop.stop_reason,
             LoggedOutput::Response,
             Some(&completion.token_ids),
-        )?;
-        let content = convert_output_blocks(completion.message.content, stop.stop_reason)?;
+        );
         Ok::<_, ApiError>(MessagesResponse {
             id: request_id,
             role: "assistant",
@@ -115,7 +116,10 @@ pub(super) async fn messages(
             model: response_model,
             stop_reason: stop.stop_reason,
             stop_sequence: stop.stop_sequence,
-            usage,
+            usage: convert_usage(
+                completion.usage.engine,
+                options.enable_prompt_tokens_details,
+            ),
             kv_transfer_params: completion.kv_transfer_params,
             ec_transfer_params: completion.ec_transfer_params,
         })
@@ -125,16 +129,15 @@ pub(super) async fn messages(
     Ok(Json(response).into_response())
 }
 
-fn finish_message(
+fn log_message_completion(
     options: ApiServerOptions,
     model: &str,
-    message: &[AssistantContentBlock],
+    log_text: Option<&str>,
     usage: ChatTokenUsage,
-    finish_reason: &FinishReason,
+    reason: Option<MessagesStopReason>,
     kind: LoggedOutput,
     token_ids: Option<&[u32]>,
-) -> Result<(StopDelta, MessagesUsage), ApiError> {
-    let (reason, sequence) = stop_reason(finish_reason, message)?;
+) {
     let logged_reason = reason.as_ref().map(MessagesStopReason::as_str);
     if options.enable_log_requests {
         tracing::info!(
@@ -145,17 +148,7 @@ fn finish_message(
             "Messages finished"
         );
     }
-    if options.log_outputs.logs_complete() {
-        let text = message.text();
-        if !text.is_empty() {
-            options.log_outputs.log(kind, &text, token_ids, logged_reason);
-        }
+    if let Some(text) = log_text.filter(|text| !text.is_empty()) {
+        options.log_outputs.log(kind, text, token_ids, logged_reason);
     }
-    Ok((
-        StopDelta {
-            stop_reason: reason,
-            stop_sequence: sequence.map(str::to_owned),
-        },
-        convert_usage(usage.engine, options.enable_prompt_tokens_details),
-    ))
 }

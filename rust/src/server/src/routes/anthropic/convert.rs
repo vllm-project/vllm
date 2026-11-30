@@ -8,13 +8,15 @@ use vllm_chat::{
     ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue, GenerationPromptMode,
     ResolvedToolContext, SamplingParams,
 };
-use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+use vllm_engine_core_client::protocol::structured_outputs::{
+    StructuredOutputsParams, check_json_schema,
+};
 
 use super::types::{
-    AssistantContent, AssistantInputBlock, ClientTool, CountTokensRequest, ImageSource,
-    InputMessage, MessagesInput, MessagesRequest, OutputConfig, OutputEffort, OutputFormat,
-    TextBlock, TextContent, ThinkingConfig, ToolChoice, ToolChoiceKind, ToolResultBlock,
-    ToolResultContent, UserContent, UserInputBlock,
+    AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage, MessagesInput,
+    MessagesRequest, OutputConfig, OutputEffort, OutputFormat, TextBlock, TextContent,
+    ThinkingConfig, ToolChoice, ToolChoiceKind, ToolResultBlock, ToolResultContent, UserContent,
+    UserInputBlock,
 };
 use super::validate::{validate_messages_input, validate_messages_request};
 use crate::error::{ApiError, chat_request_error, invalid_request};
@@ -29,8 +31,12 @@ pub(super) fn prepare_messages_request(
     validate_messages_request(&body)?;
     request_context.session_id =
         resolve_session_id(&request_context, None, body.vllm_xargs.as_ref());
-    let (mut request, structured_outputs) =
-        prepare_chat_request(body.input, model, request_context)?;
+    let structured_outputs = body.input.output_config.as_ref().and_then(|config| {
+        config.format.as_ref().map(|OutputFormat::JsonSchema { schema }| {
+            StructuredOutputsParams::json(Value::Object(schema.clone()))
+        })
+    });
+    let mut request = prepare_chat_request(body.input, model, request_context)?;
     request.sampling_params.max_tokens = Some(body.max_tokens);
     request.sampling_params.min_tokens = body.min_tokens;
     request.sampling_params.temperature = body.temperature;
@@ -46,36 +52,25 @@ pub(super) fn prepare_messages_request(
     Ok(request)
 }
 
-pub(super) fn prepare_count_tokens_request(
-    body: CountTokensRequest,
-    model: &LoraModelResolution,
-    request_context: ResolvedRequestContext,
-) -> Result<ChatRequest, ApiError> {
-    let (request, _) = prepare_chat_request(body.input, model, request_context)?;
-    Ok(request)
-}
-
-fn prepare_chat_request(
+pub(super) fn prepare_chat_request(
     mut input: MessagesInput,
     model: &LoraModelResolution,
     request_context: ResolvedRequestContext,
-) -> Result<(ChatRequest, Option<StructuredOutputsParams>), ApiError> {
+) -> Result<ChatRequest, ApiError> {
     input.strip_system_billing_headers();
     validate_messages_input(&input, model)?;
     let OutputConfig { effort, format } = input.output_config.unwrap_or_default();
-    let (response_format, structured_outputs) = match format {
+    let response_format = match format {
         Some(OutputFormat::JsonSchema { schema }) => {
-            let structured_outputs = StructuredOutputsParams::json(Value::Object(schema.clone()));
-            structured_outputs.validate().map_err(|error| {
+            let schema = Value::Object(schema);
+            check_json_schema(&schema).map_err(|error| {
                 ApiError::invalid_request(error.to_report_string(), Some("output_config.format"))
             })?;
-            let response_format = json!({
-                "type": "json_schema",
-                "json_schema": {"name": "json_schema", "schema": schema},
-            });
-            (Some(response_format), Some(structured_outputs))
+            let mut format = json!({"type": "json_schema", "json_schema": {"name": "json_schema"}});
+            format["json_schema"]["schema"] = schema;
+            Some(format)
         }
-        None => (None, None),
+        None => None,
     };
     let reasoning_effort = effort.map(EffortValue::from);
     let (reasoning_effort, thinking_token_budget) = match input.thinking {
@@ -105,7 +100,7 @@ fn prepare_chat_request(
     let tool_context = resolve_tool_context(&messages, input.tools, input.tool_choice)?;
     let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
         if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty())));
-    let request = ChatRequest {
+    Ok(ChatRequest {
         request_id: request_context.request_id,
         messages,
         sampling_params: SamplingParams {
@@ -135,8 +130,7 @@ fn prepare_chat_request(
         session_id: request_context.session_id,
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
-    };
-    Ok((request, structured_outputs))
+    })
 }
 
 fn resolve_tool_context(

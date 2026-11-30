@@ -25,11 +25,10 @@ use crate::routes::inference::generate::{
     validate_request as validate_generate_request,
 };
 use crate::routes::openai::utils::types::{ListModelsResponse, ModelObject, StreamOptions};
-use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
     ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
 };
-use crate::utils::{resolve_request_context, unix_timestamp};
+use crate::utils::{resolve_request_context, unix_timestamp, validate_max_output_tokens};
 
 pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
     Router::new()

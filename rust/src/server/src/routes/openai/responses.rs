@@ -44,9 +44,11 @@ use self::types::{
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, engine_error, server_error};
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
-use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::state::AppState;
-use crate::utils::{EventExt as _, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    EventExt as _, resolve_request_context, sse_response, unix_timestamp,
+    validate_max_output_tokens,
+};
 
 /// Create one response (`POST /v1/responses`).
 pub async fn create_responses(
