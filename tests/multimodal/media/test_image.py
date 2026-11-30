@@ -13,6 +13,7 @@ import torch
 from PIL import Image, features
 from PIL.BlpImagePlugin import BLPFormatError
 
+from vllm.config.multimodal import ImageDummyOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import image as image_utils
 from vllm.multimodal.hasher import MultiModalHasher
@@ -429,8 +430,9 @@ def test_request_decoded_budget_rejects_aggregate(monkeypatch):
     data = _png_bytes(10, 10)
 
     image_io.load_bytes(data)
-    with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
+    with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES") as exc:
         image_io.load_bytes(data)
+    assert "--limit-mm-per-prompt" in str(exc.value)
 
 
 def test_request_decoded_budget_accepts_images_within_limit(monkeypatch):
@@ -746,3 +748,63 @@ def test_torchcodec_backend_jpeg_frame_list_video():
     actual = load(ImageMediaIO(image_backend="torchcodec"))
     assert actual.shape == (2, 32, 48, 3)
     np.testing.assert_array_equal(actual, expected)
+
+
+def _png_data_url(width: int, height: int) -> str:
+    payload = base64.b64encode(_png_bytes(width, height)).decode()
+    return f"data:image/png;base64,{payload}"
+
+
+def test_max_side_rejects_extreme_aspect_ratio():
+    """A 100000x10 image is under the area cap and over a per-side cap."""
+    data = _png_bytes(100000, 10)
+    with pytest.raises(
+        ValueError,
+        match=r"Image dimensions 100000x10 exceed the maximum side of "
+        r"8000 px \(--limit-mm-per-prompt image max_side\)",
+    ):
+        ImageMediaIO(max_side=8000).load_bytes(data)
+
+
+def test_many_image_side_limit_depends_on_request_count():
+    """3001px is allowed alone and rejected above the many-image threshold."""
+    data = _png_bytes(3001, 100)
+    limits = dict(max_side=8000, many_threshold=20, many_max_side=3000)
+    assert ImageMediaIO(**limits, image_count=1).load_bytes(data).size == (3001, 100)
+    assert ImageMediaIO(**limits, image_count=20).load_bytes(data).size == (3001, 100)
+    with pytest.raises(
+        ValueError,
+        match=r"Image dimensions 3001x100 exceed the maximum side of "
+        r"3000 px \(--limit-mm-per-prompt image many_max_side\)",
+    ):
+        ImageMediaIO(**limits, image_count=21).load_bytes(data)
+
+
+def test_side_limits_default_to_unset():
+    """Unset side limits leave header checks on the area cap only."""
+    loaded = ImageMediaIO().load_bytes(_png_bytes(100000, 10))
+    assert loaded.size == (100000, 10)
+    loaded = MediaConnector().fetch_image(_png_data_url(100000, 10))
+    assert loaded.size == (100000, 10)
+
+
+def test_connector_applies_request_image_count_to_side_limit():
+    """The connector path used by chat parsing honors the request image count."""
+    data_url = _png_data_url(3001, 100)
+    limits = ImageDummyOptions(max_side=8000, many_threshold=20, many_max_side=3000)
+    accepted = MediaConnector(image_count=1, image_side_limits=limits)
+    assert accepted.fetch_image(data_url).size == (3001, 100)
+    rejected = MediaConnector(image_count=21, image_side_limits=limits)
+    with pytest.raises(ValueError, match="many_max_side"):
+        rejected.fetch_image(data_url)
+
+
+def test_request_media_io_kwargs_cannot_raise_side_limit():
+    """Per-request media IO kwargs must not loosen the configured side limit."""
+    connector = MediaConnector(
+        media_io_kwargs={"image": {"max_side": 1_000_000}},
+        image_count=1,
+        image_side_limits=ImageDummyOptions(max_side=8000),
+    )
+    with pytest.raises(ValueError, match=r"image max_side"):
+        connector.fetch_image(_png_data_url(9000, 200))

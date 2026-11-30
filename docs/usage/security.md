@@ -96,15 +96,39 @@ denial of service:
 | `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB` | `256` | Maximum size in MB for a single remote media response. Oversized responses are rejected while streaming before the full body is materialized in memory. |
 | `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB` | `256` | Maximum total HTTP media bytes downloaded for one request, including concurrent downloads and retried attempts. Enforced while streaming. |
 | `VLLM_MAX_IMAGE_PIXELS` | `178956970` (~179M pixels) | Maximum decoded image size in pixels. Images exceeding this are rejected before raster memory is allocated. Default matches PIL's built-in 2x decompression-bomb threshold (~680 MB for RGB). |
-| `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` | `715827880` (~683 MiB) | Maximum aggregate decoded image, video-frame, and audio bytes in one request. Images are charged at four bytes per pixel before decoding; audio is limited before decoding; video frames are charged at three bytes per pixel after frame sampling and before decoding, and a `video/jpeg` frame sequence is additionally charged for the stacked output array at three bytes per pixel per frame before that array is allocated. |
+| `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` | `715827880` (~683 MiB) | Maximum aggregate decoded image, video-frame, and audio bytes in one request. Images are charged at four bytes per pixel before decoding; audio is limited before decoding; video frames are charged at three bytes per pixel after frame sampling and before decoding, and a `video/jpeg` frame sequence is additionally charged for the stacked output array at three bytes per pixel per frame before that array is allocated. Independent of `--limit-mm-per-prompt`: a prompt under the item count is still rejected when decoded bytes exceed this budget. |
 | `VLLM_MAX_MEDIA_PREPROCESSING_BYTES` | `715827880` (~683 MiB) | Maximum estimated preprocessing bytes per prompt in the supported Python processors below. This setting is independent of the request decode budget. |
 | `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` | `25` | Maximum compressed filesize in MB for a single audio file. Enforced on all audio inputs (multimodal chat URLs, speech-to-text uploads, data: URLs, and local file paths) before decoding begins. |
 | `VLLM_MAX_AUDIO_DECODE_DURATION_S` | `600` | Maximum decoded audio duration in seconds. Prevents compressed audio from expanding into gigabytes of float32 PCM. |
 | `VLLM_MAX_AUDIO_DECODE_BYTES` | `268435456` (256 MiB) | Maximum float32 PCM bytes that audio decoding may allocate. Guards against sample-rate forgery where an inflated header sample rate bypasses the duration guard while the actual frame count causes a multi-GiB allocation. |
 | `VLLM_MAX_EMBED_DECODE_BYTES` | `2147483648` (2 GiB) | Maximum bytes a client-supplied embedding payload (`prompt_embeds`, `image_embeds`, `audio_embeds`, `video_embeds`) may allocate once densified. A sparse tensor carries its own declared shape, so a payload of a few hundred bytes can expand into hundreds of GiB, and a `torch.save` archive can deflate-compress its storages. The uncompressed archive size is checked before `torch.load` and the dense size before `to_dense()`, so the memory is never allocated. Set to `0` to disable. |
 
+`--limit-mm-per-prompt` counts how many items of each modality a prompt may
+contain. It does not bound decoded bytes. `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`
+charges each image `width * height * 4` bytes at its encoded resolution,
+before the processor resizes it. A prompt under the item limit is still
+rejected with HTTP 400 when that byte budget is exceeded. The error names both
+limits.
+
+Per-image side limits are options on the `image` entry of
+`--limit-mm-per-prompt`, checked from the image header before pixels are
+decoded. `max_side` rejects an image whose longer side is larger, which an
+area cap such as `VLLM_MAX_IMAGE_PIXELS` still accepts (for example
+`100000x10`). When one messages list contains more than `many_threshold`
+images, the longer side must also be at most `many_max_side`. Leave the
+options unset to keep today's behavior. `many_threshold` and `many_max_side`
+must be set together, and both must be greater than zero.
+
+The Rust frontend (vllm-rs) does not enforce these limits.
+
+```bash
+--limit-mm-per-prompt '{"image": {"count": 600, "max_side": 8000, "many_threshold": 20, "many_max_side": 3000}}'
+```
+
 The request-wide media download and decode limits cover the entire batch in
 online pooling, scoring, reranking, embedding, and batched chat requests.
+The side limit uses the image count of one messages list, so each conversation
+in a batch is counted on its own.
 
 Per-modality compressed file size limits can also be configured via
 `--media-io-kwargs` (e.g. `{"image": {"max_filesize_mb": 256}}` — default `256`

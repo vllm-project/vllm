@@ -783,6 +783,27 @@ def _postprocess_messages(messages: list[ConversationMessage]) -> None:
                     function["arguments"] = {}
 
 
+_PIXEL_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image_pil"})
+
+
+def count_chat_images(messages: list[ChatCompletionMessageParam]) -> int:
+    """Count pixel images before decoding. Embeddings are not included."""
+    count = 0
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if part_type in _PIXEL_IMAGE_PART_TYPES or (
+                part_type is None and ("image_url" in part or "image_pil" in part)
+            ):
+                count += 1
+    return count
+
+
 def parse_chat_messages(
     messages: list[ChatCompletionMessageParam],
     model_config: ModelConfig,
@@ -798,6 +819,7 @@ def parse_chat_messages(
     mm_tracker = MultiModalItemTracker(
         model_config,
         media_io_kwargs=media_io_kwargs,
+        image_count=count_chat_images(messages),
     )
 
     for msg in messages:
@@ -837,6 +859,7 @@ async def parse_chat_messages_async(
     mm_tracker = AsyncMultiModalItemTracker(
         model_config,
         media_io_kwargs=media_io_kwargs,
+        image_count=count_chat_images(messages),
     )
 
     for msg in messages:
