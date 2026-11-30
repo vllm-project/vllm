@@ -11,6 +11,7 @@ in token-level parity. Image blocks emit the bare `<|content_image|>` marker;
 import pytest
 from PIL import Image
 
+from vllm.config import ModelConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.inkling import (
     InklingRenderer,
@@ -416,19 +417,76 @@ class TestRenderingSemantics:
             "<|content_model_end_sampling|>"
         )
 
-    def test_tool_call_non_object_args_rejected(self, inkling_tokenizer):
+    @pytest.mark.parametrize("raw_args", ["{not valid json", "[1]", '"{\\"a\\": 1}"'])
+    def test_tool_call_invalid_args_fallback_to_empty_object(
+        self, inkling_tokenizer, raw_args
+    ):
         messages = [
             {
                 "role": "assistant",
                 "tool_calls": [
-                    {"id": "x", "function": {"name": "f", "arguments": "[1]"}}
+                    {"id": "x", "function": {"name": "f", "arguments": raw_args}}
                 ],
             }
         ]
-        with pytest.raises(TypeError, match="decode to an object"):
-            render_inkling_messages(
-                messages, inkling_tokenizer, add_generation_prompt=False
+        assert render_text(
+            inkling_tokenizer, messages, add_generation_prompt=False
+        ) == (
+            "<|message_model|>f<|content_invoke_tool_json|>"
+            '{"name":"f","args":{}}<|end_message|>'
+            "<|content_model_end_sampling|>"
+        )
+
+    @pytest.mark.parametrize("is_inkling2", [False, True])
+    @pytest.mark.parametrize("raw_args", ["{not valid json", "[1]"])
+    def test_render_messages_next_turn_succeeds_after_invalid_tool_args(
+        self, inkling_tokenizer, is_inkling2, raw_args
+    ):
+        """InklingRenderer.render_messages calls parse_chat_messages (which
+        preserves caller messages) and then renders from the original messages;
+        invalid tool-call arguments from a prior turn must still fall back to
+        {} so the next turn succeeds."""
+        renderer = InklingRenderer.__new__(InklingRenderer)
+        renderer.model_config = ModelConfig("HuggingFaceTB/SmolLM2-135M-Instruct")
+        renderer._is_inkling2 = is_inkling2
+        if is_inkling2:
+            renderer._inkling_tokenizer = _HfBackedTmlTokenizer(
+                FakeInkling2HfTokenizer(), split_special_tokens=True
             )
+        else:
+            renderer._inkling_tokenizer = inkling_tokenizer
+
+        tool_fn: dict[str, object] = {"name": "f", "arguments": raw_args}
+        messages = [
+            {"role": "user", "content": "call f"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": tool_fn,
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "error: bad args"},
+            {"role": "user", "content": "try again"},
+        ]
+
+        conversation, prompt = renderer.render_messages(messages, ChatParams())
+
+        parsed_calls = conversation[1]["tool_calls"]
+        assert parsed_calls is not None
+        assert parsed_calls[0]["function"]["arguments"] == {}
+        assert tool_fn["arguments"] == raw_args
+        assert "prompt_token_ids" in prompt
+        prompt_token_ids = prompt.get("prompt_token_ids")
+        assert isinstance(prompt_token_ids, list)
+        id_to_special = _INKLING2_ID_TO_SPECIAL if is_inkling2 else _ID_TO_SPECIAL
+        rendered = "".join(id_to_special.get(tid, chr(tid)) for tid in prompt_token_ids)
+        assert '{"name":"f","args":{}}' in rendered
+        assert "<|message_user|><|content_text|>try again<|end_message|>" in rendered
 
     def test_unsupported_role_rejected(self, inkling_tokenizer):
         with pytest.raises(ValueError, match="unsupported Inkling message role"):

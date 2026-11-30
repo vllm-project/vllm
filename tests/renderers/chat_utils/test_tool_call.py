@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from unittest.mock import MagicMock
-
 import pytest
 
-from vllm.renderers.chat_utils import ConversationMessage
-from vllm.renderers.chat_utils.chat_message import (
-    _postprocess_messages,
-    parse_chat_message_content,
-)
+from vllm.config import ModelConfig
+from vllm.renderers.chat_utils import ConversationMessage, parse_chat_messages
+from vllm.renderers.chat_utils.chat_message import _postprocess_messages
+
+MODEL_NAME = "HuggingFaceTB/SmolLM2-135M-Instruct"
+
+
+@pytest.fixture(scope="module")
+def model_config():
+    return ModelConfig(MODEL_NAME)
 
 
 def _assistant_tool_call(arguments, name="write"):
@@ -153,18 +156,12 @@ def test_postprocess_messages_null_arguments_string():
     assert tool_calls[0]["function"]["arguments"] == {}
 
 
-def test_parse_chat_messages_does_not_mutate_caller_tool_calls():
-    """parse_chat_messages / _postprocess_messages must not mutate caller
-    tool_call dicts in place.
-
-    Renderers such as CohereRenderer, MistralRenderer, DeepseekV4Renderer, and
-    InklingRenderer call parse_chat_messages() and then pass the original
-    messages to their native encoder, which expects the caller's raw JSON
-    arguments string (preserving exact whitespace/key-order for prefix caching
-    and model-specific argument parsing).
-    """
+def test_parse_chat_messages_does_not_mutate_caller_tool_calls(model_config):
+    """parse_chat_messages must decode tool_calls into the returned
+    conversation without mutating the caller's original message dicts."""
     raw_compact = '{"command":"echo hello","timeout":10}'
-    raw_double_encoded = '"{\\"query\\": \\"vllm\\"}"'
+    raw_malformed = "{not valid json"
+    raw_non_object = "[1, 2]"
     original_messages = _assistant_tool_calls(
         [
             {
@@ -175,25 +172,23 @@ def test_parse_chat_messages_does_not_mutate_caller_tool_calls():
             {
                 "id": "call_1",
                 "type": "function",
-                "function": {"name": "search", "arguments": raw_double_encoded},
+                "function": {"name": "broken", "arguments": raw_malformed},
+            },
+            {
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "non_obj", "arguments": raw_non_object},
             },
         ]
     )
 
-    tracker = MagicMock()
-    parser = tracker.create_parser.return_value
-    parser.model_config.enable_prompt_embeds = False
-    parser.mm_placeholder_storage.return_value = {}
-
-    conversation = parse_chat_message_content(
-        original_messages[0],
-        tracker,
+    conversation, _, _ = parse_chat_messages(
+        original_messages,
+        model_config,
         content_format="string",
-        interleave_strings=False,
     )
-    _postprocess_messages(conversation)
 
-    # Parsed conversation gets dict arguments for Jinja chat templates.
+    # Returned conversation receives decoded dict arguments (and {} fallback).
     parsed_calls = conversation[0]["tool_calls"]
     assert parsed_calls is not None
     assert parsed_calls[0]["function"]["arguments"] == {
@@ -201,10 +196,13 @@ def test_parse_chat_messages_does_not_mutate_caller_tool_calls():
         "timeout": 10,
     }
     assert parsed_calls[1]["function"]["arguments"] == {}
+    assert parsed_calls[2]["function"]["arguments"] == {}
 
-    # Caller's original messages must remain untouched.
+    # Caller's original messages must retain their exact JSON strings untouched.
     caller_calls = original_messages[0]["tool_calls"]
     assert caller_calls[0]["function"]["arguments"] == raw_compact
     assert isinstance(caller_calls[0]["function"]["arguments"], str)
-    assert caller_calls[1]["function"]["arguments"] == raw_double_encoded
+    assert caller_calls[1]["function"]["arguments"] == raw_malformed
     assert isinstance(caller_calls[1]["function"]["arguments"], str)
+    assert caller_calls[2]["function"]["arguments"] == raw_non_object
+    assert isinstance(caller_calls[2]["function"]["arguments"], str)
