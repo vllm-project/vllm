@@ -88,12 +88,17 @@ def prefix_lm_len(
     return None
 
 
-def prefix_lm_salt(prefix_token_ids: Sequence[int], cache_salt: str | None) -> str:
-    """PrefixLM `cache_salt`: namespace, prefix digest, then the caller's salt."""
-    digest = hashlib.sha256(
-        np.asarray(prefix_token_ids, dtype="<i8").tobytes()
-    ).hexdigest()
-    salt = PREFIX_LM_SALT + digest
+def prefix_lm_salt(
+    prefix_token_ids: Sequence[int],
+    cache_salt: str | None,
+    question_set: tuple[int, list[tuple[int, int]]] | None = None,
+) -> str:
+    """PrefixLM `cache_salt`: namespace, digest of the prefix and of its
+    question set if any, then the caller's salt."""
+    digest = hashlib.sha256(np.asarray(prefix_token_ids, dtype="<i8").tobytes())
+    if question_set is not None:
+        digest.update(repr(question_set).encode())
+    salt = PREFIX_LM_SALT + digest.hexdigest()
     return f"{salt}:{cache_salt}" if cache_salt else salt
 
 
@@ -146,11 +151,11 @@ class PrefixLMScheduler(Scheduler):
             salt = f"causal:{salt}"
         else:
             assert request.prompt_token_ids is not None
-            own = prefix_lm_salt(request.prompt_token_ids[:prefix_len], None)
-            if packed := prefix_lm_set(
-                request.sampling_params, request.prompt_token_ids
-            ):
-                own += ":set:" + hashlib.sha256(repr(packed).encode()).hexdigest()
+            own = prefix_lm_salt(
+                request.prompt_token_ids[:prefix_len],
+                None,
+                prefix_lm_set(request.sampling_params, request.prompt_token_ids),
+            )
             if salt == own or (salt and salt.startswith(f"{own}:")):
                 return
             salt = f"{own}:{salt}" if salt else own
