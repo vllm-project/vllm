@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
@@ -634,8 +635,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             )
         )
         cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
+        decode_resume_alignment_tokens = math.lcm(*cacheable_block_sizes)
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+            if isinstance(manager, MambaManager):
+                manager.decode_resume_alignment_tokens = decode_resume_alignment_tokens
         self.verify_and_split_kv_cache_groups()
 
     @property

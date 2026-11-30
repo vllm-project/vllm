@@ -6774,6 +6774,81 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     assert [len(blocks) for blocks in computed_blocks.blocks] == [6, 6]
 
 
+@pytest.mark.parametrize("lookahead", [0, 1])
+@pytest.mark.parametrize("fa_block_size,dcp", [(16, 1), (16, 8), (128, 1)])
+def test_mamba_decode_retains_only_latest_common_boundary(
+    fa_block_size, dcp, lookahead
+):
+    """A replay reaches the last full attention boundary after newer, unusable
+    Mamba boundaries were crossed, without holding their intermediate states."""
+    mamba_block_size, hash_block_size = 16, 4
+    config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
+    _replace_group(config, 0, block_size=fa_block_size)
+    _replace_group(config, 1, num_speculative_blocks=lookahead)
+    alignment = lcm(fa_block_size * dcp, mamba_block_size)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        scheduler_block_size=alignment,
+        dcp_world_size=dcp,
+        retention_interval=0,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    req0 = make_request(
+        "0",
+        list(range(52)),
+        hash_block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    for chunk_end in (16, 32, 48, 52):
+        assert (
+            manager.allocate_slots(
+                req0,
+                chunk_end - req0.num_computed_tokens,
+                num_lookahead_tokens=lookahead,
+            )
+            is not None
+        )
+        req0.num_computed_tokens = chunk_end
+
+    peak = 0
+    for token in range(1000, 1477):
+        req0.append_output_token_ids(token)
+        assert manager.allocate_slots(req0, 1, num_lookahead_tokens=lookahead)
+        req0.num_computed_tokens += 1
+        held = manager.get_blocks(req0.request_id).blocks[1]
+        peak = max(peak, sum(not block.is_null for block in held))
+        assert peak <= 3 + lookahead
+    resume = req0.num_computed_tokens // alignment * alignment
+    manager.free(req0)
+
+    req1 = make_request(
+        "1",
+        list(req0.all_token_ids) + [7] * 20,
+        hash_block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    assert manager.get_computed_blocks(req1)[1] == resume
+    assert peak == (2 if alignment == mamba_block_size else 3) + lookahead
+    assert req0.num_computed_tokens - resume < alignment
+    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+
+    changed = list(req0.all_token_ids)
+    changed[52] = 8
+    divergent = make_request(
+        "divergent",
+        changed + [7] * 20,
+        hash_block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    assert manager.get_computed_blocks(divergent)[1] == 48
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_scheduling):
     """A resumed prefill over [0, 95) runs in one pass and exports its checkpoint
