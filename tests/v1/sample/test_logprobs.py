@@ -597,6 +597,33 @@ def test_zero_logprobs(vllm_model, example_prompts):
         assert len(prompt_token_ids) == len(prompt_logprobs)
 
 
+@pytest.mark.parametrize("flat_logprobs", [False, True])
+def test_sample_logprobs_keep_each_request_width(
+    vllm_model, example_prompts, flat_logprobs: bool
+):
+    """The sampler gathers logprobs once per batch, at the widest request; a
+    narrow request batched with a wide one still gets only its sampled token
+    and the candidates it asked for."""
+    widths = [1, 6]
+    params = [
+        SamplingParams(
+            max_tokens=5, logprobs=n, temperature=0.0, flat_logprobs=flat_logprobs
+        )
+        for n in widths
+    ]
+    # The same prompt keeps both requests in the same steps.
+    outputs = vllm_model.llm.generate(
+        [example_prompts[0]] * len(params), sampling_params=params
+    )
+
+    for output, n in zip(outputs, widths):
+        logprobs = output.outputs[0].logprobs
+        assert logprobs is not None
+        assert len(logprobs) == len(output.outputs[0].token_ids)
+        # The sampled token may also be one of the top n.
+        assert all(n <= len(position) <= n + 1 for position in logprobs)
+
+
 def test_all_logprobs(example_prompts):
     """Engine should return all vocabulary logprobs and prompt logprobs.
 

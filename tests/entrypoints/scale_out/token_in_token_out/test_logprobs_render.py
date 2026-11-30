@@ -165,9 +165,6 @@ def _cases():
             rows = _rows(5, k + 1, seed=k)
             rows[1][2, slot] = value
             cases.append((f"k={k} {label}", k, [(rows[0][:, 0].tolist(), [rows])]))
-        wide = _rows(20, k + 5, seed=10 + k)  # truncated to k + 1 slots
-        wide[0][3, 0] = wide[0][3, k + 3]  # sampled id only beyond k
-        cases.append((f"k={k} wider", k, [(wide[0][:, 0].tolist(), [wide])]))
         a, b = _rows(7, k + 1, seed=20 + k), _rows(9, k + 1, seed=30 + k)
         both = np.concatenate([a[0], b[0]])[:, 0].tolist()
         cases.append((f"k={k} n=2", k, [(both, [a, b]), (a[0][:, 0].tolist(), [a])]))

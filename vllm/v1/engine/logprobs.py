@@ -94,7 +94,6 @@ class LogprobsProcessor:
             self.cumulative_logprob += sampled_token_logprob
         self._append_rows(
             self.logprobs,
-            self.num_logprobs,
             token_ids,
             logprobs,
             ranks,
@@ -119,7 +118,6 @@ class LogprobsProcessor:
         token_ids, logprobs, ranks, *_ = prompt_logprobs_tensors
         self._append_rows(
             self.prompt_logprobs,
-            self.num_prompt_logprobs,
             token_ids.numpy(),
             logprobs.numpy(),
             ranks.numpy(),
@@ -129,16 +127,14 @@ class LogprobsProcessor:
     def _append_rows(
         self,
         container: SampleLogprobs | PromptLogprobs,
-        num_logprobs: int,
         token_ids: np.ndarray,
         logprobs: np.ndarray,
         ranks: np.ndarray,
         detokenize: bool,
     ) -> None:
-        """Appends `[n, S]` engine rows, cut to the requested width, with the
-        `[n]` ranks of their sampled tokens."""
-        width = token_ids.shape[1] if num_logprobs == -1 else num_logprobs + 1
-        token_ids, logprobs = token_ids[:, :width], logprobs[:, :width]
+        """Appends `[n, S]` engine rows, which EngineCore cuts to the
+        requested width, with the `[n]` ranks of their sampled tokens."""
+        width = token_ids.shape[1]
         decoded = (
             self._decode_rows(token_ids, container)
             if detokenize and self.tokenizer is not None
@@ -156,7 +152,7 @@ class LogprobsProcessor:
                 row_logprobs,
                 NONES if decoded is None else decoded[i * width : (i + 1) * width],
                 rank,
-                num_logprobs,
+                width - 1,
             )
 
     def _decode_rows(
