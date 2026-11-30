@@ -30,6 +30,9 @@ PREFIX_LM_SALT = "prefix-lm:"
 
 
 PREFIX_LM_SET = "prefix_lm_set"
+
+MAX_SET_QUESTIONS = 128
+"""The most questions one `PREFIX_LM_SET` pack holds."""
 """`SamplingParams.extra_args` key of a whole-prompt PrefixLM request packed as
 a question set: `{"state_len": S, "questions": [[start, end], ...]}`, inclusive
 ranges that tile the prompt after its first S tokens."""
@@ -45,7 +48,12 @@ def prefix_lm_set(
     if not isinstance(value, dict) or prompt_token_ids is None:
         return None
     state_len, questions = value.get("state_len"), value.get("questions")
-    if type(state_len) is not int or state_len <= 0 or not isinstance(questions, list):
+    if (
+        type(state_len) is not int
+        or state_len <= 0
+        or not isinstance(questions, list)
+        or len(questions) > MAX_SET_QUESTIONS
+    ):
         return None
     ranges: list[tuple[int, int]] = []
     start = state_len
@@ -55,7 +63,7 @@ def prefix_lm_set(
             or len(question) != 2
             or any(type(i) is not int for i in question)
             or question[0] != start
-            or question[1] < start
+            or question[1] <= start
         ):
             return None
         ranges.append((question[0], question[1]))
@@ -139,6 +147,10 @@ class PrefixLMScheduler(Scheduler):
         else:
             assert request.prompt_token_ids is not None
             own = prefix_lm_salt(request.prompt_token_ids[:prefix_len], None)
+            if packed := prefix_lm_set(
+                request.sampling_params, request.prompt_token_ids
+            ):
+                own += ":set:" + hashlib.sha256(repr(packed).encode()).hexdigest()
             if salt == own or (salt and salt.startswith(f"{own}:")):
                 return
             salt = f"{own}:{salt}" if salt else own

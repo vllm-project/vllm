@@ -19,6 +19,7 @@ from vllm.v1.core.sched.prefix_lm_scheduler import (
     PrefixLMMediaScheduler,
     PrefixLMScheduler,
     prefix_lm_salt,
+    prefix_lm_set,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -232,3 +233,29 @@ def test_a_pack_is_dropped_with_its_prefix_length():
     }
     make_scheduler().add_request(request)
     assert request.sampling_params.extra_args == {}
+
+
+def test_a_pack_gets_its_own_cache_salt():
+    """KV computed under a pack's mask must not serve a request read
+    otherwise."""
+    prompt = list(range(70))
+    lone = make_request("lone", prompt, 70)
+    packed = make_request("packed", prompt, 70)
+    assert packed.sampling_params is not None
+    packed.sampling_params.extra_args = {
+        PREFIX_LM_LEN: 70,
+        PREFIX_LM_SET: {"state_len": 30, "questions": [[30, 49], [50, 69]]},
+    }
+    scheduler = make_scheduler(cls=PrefixLMMediaScheduler)
+    scheduler.add_request(lone)
+    scheduler.add_request(packed)
+    assert lone.cache_salt != packed.cache_salt
+
+
+@pytest.mark.parametrize("count,valid", [(128, True), (129, False)])
+def test_a_pack_holds_at_most_128_questions(count, valid):
+    questions = [[1 + 2 * i, 2 + 2 * i] for i in range(count)]
+    params = SamplingParams(
+        extra_args={PREFIX_LM_SET: {"state_len": 1, "questions": questions}}
+    )
+    assert (prefix_lm_set(params, list(range(1 + 2 * count))) is not None) == valid

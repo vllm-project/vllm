@@ -9,6 +9,7 @@ from .lfm3_vl import Lfm3VlForConditionalGeneration
 
 class Lfm3VlD1ModelState(PrefixLMModelState):
     ranges_with_media = True
+    question_sets = True
 
 
 class Lfm3VlForD1Decision(Lfm3VlForConditionalGeneration):
