@@ -287,8 +287,11 @@ inline void mamba_chunk_scan_fwd_kernel(
     const input_t* __restrict__ z_ptr,  // [seqlen, nheads, headdim] (nullable)
     input_t* __restrict__ out_ptr,      // [seqlen, nheads, headdim]
     const int32_t* __restrict__ cu_seqlens,  // [batch+1] int32
-    int64_t batch, int64_t nheads, int64_t ngroups, int64_t headdim,
-    int64_t dstate) {
+    float* __restrict__ chunk_states_ptr,    // [num_chunks, nheads, headdim,
+                                             //  dstate] f32 (nullable)
+    const int32_t* __restrict__ cu_chunk_seqlens,  // [num_chunks+1] int32
+    int64_t num_chunks, int64_t batch, int64_t nheads, int64_t ngroups,
+    int64_t headdim, int64_t dstate) {
   using input_vec_t = vec_op::vec_t<input_t>;
   constexpr int VEC_ELEM_NUM = 8;
 
@@ -312,6 +315,15 @@ inline void mamba_chunk_scan_fwd_kernel(
       // Working state slice: states[b, h, :, :] — float32, headdim * dstate.
       // Fits in L1/L2 for typical dims (e.g. 64*128*4 = 32 KB).
       float* s_bh = states_ptr + b * stride_s_b + h * stride_s_h;
+
+      // Chunks never straddle sequences: start from this sequence's first
+      // chunk and snapshot the state whenever a chunk ends.
+      int64_t chunk = 0;
+      if (chunk_states_ptr != nullptr) {
+        chunk = std::lower_bound(cu_chunk_seqlens,
+                                 cu_chunk_seqlens + num_chunks, seq_start) -
+                cu_chunk_seqlens;
+      }
 
       for (int64_t t = seq_start; t < seq_end; ++t) {
         const input_t* x_h = x_ptr + t * nheads * headdim + h * headdim;
@@ -373,6 +385,13 @@ inline void mamba_chunk_scan_fwd_kernel(
           }
 
           out_h[d] = static_cast<input_t>(y_val);
+        }
+
+        if (chunk_states_ptr != nullptr && chunk < num_chunks &&
+            cu_chunk_seqlens[chunk + 1] == t + 1) {
+          std::memcpy(chunk_states_ptr + chunk * stride_s_b + h * stride_s_h,
+                      s_bh, stride_s_h * sizeof(float));
+          ++chunk;
         }
       }
     }

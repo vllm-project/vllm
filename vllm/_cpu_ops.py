@@ -369,8 +369,11 @@ def mamba_chunk_scan_fwd_cpu(
     D: torch.Tensor | None,
     z: torch.Tensor | None,
     cu_seqlens: torch.Tensor,
+    chunk_states: torch.Tensor | None = None,
+    cu_chunk_seqlens: torch.Tensor | None = None,
 ) -> None:
-    """Prefill SSM scan kernel. out and final_states are written in-place."""
+    """Prefill SSM scan kernel. out, final_states and the optional
+    chunk_states (state at each chunk end) are written in-place."""
     torch.ops._C.mamba_chunk_scan_fwd_cpu(
         out,
         final_states,
@@ -382,6 +385,8 @@ def mamba_chunk_scan_fwd_cpu(
         D,
         z,
         cu_seqlens,
+        chunk_states,
+        cu_chunk_seqlens,
     )
 
 

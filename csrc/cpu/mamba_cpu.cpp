@@ -227,7 +227,10 @@ void mamba_chunk_scan_fwd_cpu_impl(
     const at::Tensor& C,                 // [seqlen, ngroups, dstate]
     const c10::optional<at::Tensor>& D,  // [nheads] float32 (optional)
     const c10::optional<at::Tensor>& z,  // [seqlen, nheads, headdim] (optional)
-    const at::Tensor& cu_seqlens         // [batch+1] int32
+    const at::Tensor& cu_seqlens,        // [batch+1] int32
+    // [num_chunks, nheads, headdim, dstate] float32, state at each chunk end
+    const c10::optional<at::Tensor>& chunk_states,
+    const c10::optional<at::Tensor>& cu_chunk_seqlens  // [num_chunks+1]
 ) {
   const at::ScalarType input_type = x.scalar_type();
 
@@ -272,6 +275,24 @@ void mamba_chunk_scan_fwd_cpu_impl(
               "mamba_chunk_scan_fwd_cpu: out must be contiguous (writes via "
               "raw data_ptr)");
 
+  float* chunk_states_ptr = nullptr;
+  at::Tensor cu_chunk_int;
+  int64_t num_chunks = 0;
+  if (chunk_states.has_value() && chunk_states.value().defined()) {
+    TORCH_CHECK(cu_chunk_seqlens.has_value(),
+                "mamba_chunk_scan_fwd_cpu: chunk_states requires "
+                "cu_chunk_seqlens");
+    const at::Tensor& cs = chunk_states.value();
+    cu_chunk_int = cu_chunk_seqlens.value().to(at::kInt).contiguous();
+    num_chunks = cu_chunk_int.size(0) - 1;
+    TORCH_CHECK(cs.scalar_type() == at::kFloat && cs.is_contiguous() &&
+                    cs.size(0) == num_chunks && cs.size(1) == nheads &&
+                    cs.size(2) == headdim && cs.size(3) == dstate,
+                "mamba_chunk_scan_fwd_cpu: chunk_states must be a contiguous "
+                "float32 [num_chunks, nheads, headdim, dstate] tensor");
+    chunk_states_ptr = cs.data_ptr<float>();
+  }
+
   VLLM_DISPATCH_FLOATING_TYPES(input_type, "mamba_chunk_scan_fwd_cpu", [&] {
     mamba_cpu::mamba_chunk_scan_fwd_kernel<scalar_t>(
         final_states.data_ptr<float>(), x_in.data_ptr<scalar_t>(),
@@ -279,7 +300,9 @@ void mamba_chunk_scan_fwd_cpu_impl(
         B_in.data_ptr<scalar_t>(), C_in.data_ptr<scalar_t>(),
         D_f32.defined() ? D_f32.data_ptr<float>() : nullptr,
         z_in.defined() ? z_in.data_ptr<scalar_t>() : nullptr,
-        out.data_ptr<scalar_t>(), cu_int.data_ptr<int32_t>(), batch, nheads,
-        ngroups, headdim, dstate);
+        out.data_ptr<scalar_t>(), cu_int.data_ptr<int32_t>(), chunk_states_ptr,
+        chunk_states_ptr != nullptr ? cu_chunk_int.data_ptr<int32_t>()
+                                    : nullptr,
+        num_chunks, batch, nheads, ngroups, headdim, dstate);
   });
 }

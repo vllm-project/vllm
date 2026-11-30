@@ -61,6 +61,13 @@ def _mamba_chunk_scan_combined_fwd_cpu(
             d = d.squeeze(-1)
         D_1d = d.contiguous()
 
+    chunk_states = None
+    if return_intermediate_states:
+        assert cu_chunk_seqlens is not None
+        chunk_states = all_states.new_empty(
+            cu_chunk_seqlens.size(0) - 1, nheads, headdim, dstate
+        )
+
     ops.mamba_chunk_scan_fwd_cpu(
         out,
         all_states,
@@ -72,12 +79,15 @@ def _mamba_chunk_scan_combined_fwd_cpu(
         D_1d,
         z,
         cu_seqlens.to(torch.int32),
+        chunk_states,
+        cu_chunk_seqlens,
     )
 
     out_dtype = state_dtype if state_dtype is not None else x.dtype
-    all_states = all_states.to(out_dtype)
-
-    return all_states
+    if chunk_states is not None:
+        # Same contract as the Triton path: states at every chunk end.
+        return chunk_states.to(out_dtype)
+    return all_states.to(out_dtype)
 
 
 def selective_state_update(
