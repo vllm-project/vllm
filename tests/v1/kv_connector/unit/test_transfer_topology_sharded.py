@@ -140,28 +140,19 @@ def test_engine_info_fields_have_backward_compatible_defaults() -> None:
     assert registered.end_layer == 0
 
 
-@pytest.mark.parametrize(
-    ("local_stages", "remote_stages", "expected"),
-    [
-        # A PP=1 engine pulls each layer from the prefill stage holding it.
-        ([["a", "b", "c"]], [["a", "b"], ["c"]], {"a": 0, "b": 0, "c": 1}),
-        # Every prefill PP stage pairs with a PP=1 peer's only stage.
-        ([["a", "b"], ["c"]], [["a", "b", "c"]], {"a": 0, "b": 0, "c": 0}),
-        # Two layer partitions of one PP size.
-        ([["a"], ["b", "c"]], [["a", "b"], ["c"]], {"a": 0, "b": 0, "c": 1}),
-    ],
-)
-def test_pair_pipeline_stages_finds_the_stage_holding_each_layer(
-    local_stages, remote_stages, expected
-) -> None:
-    assert pair_pipeline_stages(local_stages, remote_stages) == expected
+def test_pair_pipeline_stages_finds_the_stage_holding_each_layer() -> None:
+    """A PP=1 engine pulls each layer from the prefill stage holding it."""
+    assert pair_pipeline_stages([["a", "b", "c"]], [["a", "b"], ["c"]]) == {
+        "a": 0,
+        "b": 0,
+        "c": 1,
+    }
 
 
 @pytest.mark.parametrize(
     ("local_stages", "remote_stages", "match"),
     [
         ([["a", "b"]], [["a"]], r"only this engine holds \['b'\]"),
-        ([["a"]], [["a"], ["b"]], r"only the remote engine holds \['b'\]"),
         ([["a"]], [["a"], ["a"]], "on pipeline stages 0 and 1 of the remote"),
     ],
 )

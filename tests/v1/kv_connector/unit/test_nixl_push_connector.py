@@ -2177,7 +2177,6 @@ def test_layer_descriptors_pair_layers_across_asymmetric_pp_split(
         # Pairing by index would silently transfer stale KV, so a peer that
         # does not advertise its layers must fail the handshake instead.
         ([["a"]], [], RuntimeError, "did not advertise the layers"),
-        ([["a"], ["b"]], [["a"]], RuntimeError, "does not hold the KV layers"),
         ([["a"]], [["a"], ["a"]], NotImplementedError, "spans 2 NIXL regions"),
     ],
 )

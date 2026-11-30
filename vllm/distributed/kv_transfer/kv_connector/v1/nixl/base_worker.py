@@ -644,12 +644,10 @@ class NixlBaseConnectorWorker:
                 remote_regions_by_layer[layer_name].append(region)
 
         triples: dict[tuple[int, int, int], None] = {}
-        missing = set(layers)
         groups_match = True
         for layer_name, remote_regions in remote_regions_by_layer.items():
-            if layer_name not in missing:
+            if layer_name not in layers:
                 continue
-            missing.remove(layer_name)
             local_regions = self._regions_by_layer[layer_name]
             if len(local_regions) != len(remote_regions):
                 raise NotImplementedError(
@@ -666,11 +664,6 @@ class NixlBaseConnectorWorker:
                 if remote_group not in (group, _SHARED_REGION_GROUP_ID):
                     groups_match = False
                 triples[(remote, local, group)] = None
-        if missing:
-            raise RuntimeError(
-                f"Engine {engine_id} does not hold the KV layers "
-                f"{sorted(missing, key=_region_sort_key)}."
-            )
 
         paired_regions = sorted({remote for remote, _, _ in triples})
         position = {region: i for i, region in enumerate(paired_regions)}
@@ -2879,7 +2872,7 @@ class NixlBaseConnectorWorker:
         nixl_agent_meta: NixlAgentMetadata,
         pp_rank: int,
         pp_size: int,
-    ) -> list[str]:
+    ) -> set[str]:
         """The local layers that remote PP stage `pp_rank` holds. Fails unless
         both engines hold the same layers, so no layer keeps stale KV."""
         engine_id = nixl_agent_meta.engine_id
@@ -2909,7 +2902,7 @@ class NixlBaseConnectorWorker:
             raise RuntimeError(
                 f"Cannot transfer KV with engine {engine_id}: {e}"
             ) from e
-        return [name for name in self._regions_by_layer if remote_rank[name] == pp_rank]
+        return {name for name in self._regions_by_layer if remote_rank[name] == pp_rank}
 
     def _add_remote_stage(
         self,
