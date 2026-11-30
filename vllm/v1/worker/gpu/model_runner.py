@@ -1965,11 +1965,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and scheduler_output.scheduled_spec_decode_tokens
                 and dp_sync_state is not None
                 and batch_desc.cg_mode == CUDAGraphMode.FULL
-                and batch_desc.uniform_token_count is None
                 and batch_desc.max_query_len is not None
                 and batch_desc.num_reqs is not None
                 and batch_desc.num_reqs >= dp_sync_state.num_reqs
-                and batch_desc.num_ubatches == 1
                 and self.pcp_manager is None
                 and not batch_req_state.has_prefill
                 and num_toks < batch_desc.num_tokens
