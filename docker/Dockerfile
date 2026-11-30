@@ -226,7 +226,7 @@ RUN if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
 # edits leave test-deps cached. Fails closed if tomllib disagrees.
 COPY pyproject.toml /tmp/pyproject.toml
 RUN { echo '[tool.uv]'; \
-        awk '/^\[tool\.uv\][[:space:]]*$/{f=1; next} /^\[/{f=0} \
+        awk '/^[[:space:]]*\[tool\.uv\][[:space:]]*(#.*)?$/{f=1; next} /^[[:space:]]*\[/{f=0} \
             f && !/^[[:space:]]*(#|$)/' /tmp/pyproject.toml; \
     } > /pins/uv-pyproject.toml \
     && python3 -c "import tomllib; \
@@ -1088,8 +1088,8 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 
 # KV connectors for the P/D and connector suites, so CI jobs never install them
 # at runtime. Lock entries the image lacks are installed hash-verified, and the
-# install must not change any preinstalled package. The test stage checks the
-# finished environment against the lock. Targets the stable x86_64 CUDA 13 image.
+# install must not change any preinstalled package. The test-wheel stage checks
+# the environment against the lock after installing vLLM. Targets the stable x86_64 CUDA 13 image.
 COPY requirements/test/kv_connectors_cuda.txt requirements/test/kv_connectors_cuda.txt
 COPY tools/kv_connector_lock.py tools/kv_connector_lock.py
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -1162,7 +1162,7 @@ RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,t
 # sorts the installed files into /split/{native,rust,python} for the test stage.
 FROM test-deps AS test-wheel
 
-COPY tools/ci/split_vllm_install.sh /tmp/split_vllm_install.sh
+COPY tools/ci/split_vllm_install.py /tmp/split_vllm_install.py
 COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
 # The test stage takes only vLLM's own files from here, so the install must not
 # change any other package: test dependencies come from the lock in test-deps.
@@ -1177,13 +1177,12 @@ RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
              "add them to requirements/test/cuda.in and recompile the lock" >&2; \
         exit 1; \
     fi \
-    && /tmp/split_vllm_install.sh /split
-
-# The wheel must leave the KV connector packages as their lock expects.
-RUN if [ "${CUDA_VERSION%%.*}" = "13" ] && [ "${PYTORCH_NIGHTLY}" != "1" ] \
+    && if [ "${CUDA_VERSION%%.*}" = "13" ] && [ "${PYTORCH_NIGHTLY}" != "1" ] \
         && [ "$TARGETPLATFORM" != "linux/arm64" ]; then \
         python3 tools/kv_connector_lock.py verify requirements/test/kv_connectors_cuda.txt; \
-    fi
+    fi \
+    # Moves the files, so this layer holds vLLM once.
+    && python3 /tmp/split_vllm_install.py /split
 
 # Helper, not shipped: the source tree as the test image lays it out.
 # Branches from toolchain rather than test-deps so this stage runs in parallel
