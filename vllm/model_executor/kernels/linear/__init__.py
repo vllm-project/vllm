@@ -548,9 +548,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
     ],
 }
 
-_POSSIBLE_WFP8A16_KERNELS: dict[
-    PlatformEnum, list[type[FP8ScaledMMLinearKernel | Fp8BlockScaledMMLinearKernel]]
-] = {
+_POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]]] = {
     PlatformEnum.CUDA: [
         HummingFP8ScaledMMLinearKernel,
         MarlinFP8ScaledMMLinearKernel,
@@ -559,7 +557,6 @@ _POSSIBLE_WFP8A16_KERNELS: dict[
         # To be added
     ],
     PlatformEnum.CPU: [
-        CPUFp8BlockScaledMMKernel,
         CPUFp8ChannelWiseScaledMMLinearKernel,
     ],
     PlatformEnum.XPU: [
@@ -1283,7 +1280,7 @@ def init_wfp8_a16_linear_kernel(
     out_dtype: torch.dtype,
     force_kernel: type[FP8ScaledMMLinearKernel] | None = None,
     module_name: str | None = None,
-) -> FP8ScaledMMLinearKernel | Fp8BlockScaledMMLinearKernel:
+) -> FP8ScaledMMLinearKernel:
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeFp8LinearKernel()
@@ -1310,9 +1307,6 @@ def init_wfp8_a16_linear_kernel(
             module_name,
             scope="global",
         )
-
-    if issubclass(kernel_type, Fp8BlockScaledMMLinearKernel):
-        return kernel_type(config)
 
     return kernel_type(
         config,

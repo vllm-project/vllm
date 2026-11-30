@@ -24,7 +24,6 @@ from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
     FP8ScaledMMLinearLayerConfig,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
     kFp8DynamicTokenSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
@@ -376,18 +375,8 @@ def test_cpu_fp8_per_tensor_kernel_rejects_non_multiple_of_32_n(n: int):
 @pytest.mark.parametrize("M", [1, 64])
 @pytest.mark.parametrize("N,K", [(32, 64), (4096, 2560)])
 @pytest.mark.parametrize("use_bias", [False, True])
-# W8A16 schemes select with the checkpoint's per-tensor key, then expand the
-# scale to per-channel before process_weights_after_loading.
-@pytest.mark.parametrize(
-    "weight_quant_key", [kFp8StaticChannelSym, kFp8StaticTensorSym]
-)
 def test_cpu_fp8_channelwise_scaled_mm_kernel(
-    M: int,
-    N: int,
-    K: int,
-    use_bias: bool,
-    weight_quant_key: QuantKey,
-    default_vllm_config,
+    M: int, N: int, K: int, use_bias: bool, default_vllm_config
 ):
     """CPUFp8ChannelWiseScaledMMLinearKernel against a dequantized reference."""
     torch.manual_seed(0)
@@ -403,7 +392,7 @@ def test_cpu_fp8_channelwise_scaled_mm_kernel(
     ).to(out_dtype)
 
     config = FP8ScaledMMLinearLayerConfig(
-        weight_quant_key=weight_quant_key,
+        weight_quant_key=kFp8StaticChannelSym,
         activation_quant_key=kFp8DynamicTokenSym,
         weight_shape=(N, K),
         input_dtype=out_dtype,
