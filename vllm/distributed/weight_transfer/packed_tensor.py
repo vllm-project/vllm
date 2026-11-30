@@ -114,7 +114,7 @@ def _record_sources(
         if t.device == device:
             t.record_stream(stream)
         elif t.device.type != "cpu":  # host copies are synchronous
-            t.record_stream(torch.get_device_module(t.device).current_stream(t.device))
+            t.record_stream(torch.accelerator.current_stream(t.device))
 
 
 def dtype_name(dtype: torch.dtype) -> str:
@@ -439,7 +439,6 @@ def packed_ipc_producer(
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     *,
     device: torch.device | None = None,
-    export_tensor: Callable[[torch.Tensor], tuple] | None = None,
 ) -> Iterator[PackedIpcChunk]:
     """Pack tensors into one IPC buffer, refilled and yielded per chunk.
 
@@ -449,23 +448,18 @@ def packed_ipc_producer(
 
     Args:
         iterator: Iterator of (name, tensor) pairs.
-        gpu_uuid: Physical-device key identifying the exported buffer.
-        device_index: Local device index used when `device` is omitted.
+        gpu_uuid: Physical GPU UUID string of `device_index`.
+        device_index: The CUDA device the IPC buffer is allocated on.
         post_iter_func: Applied to each (name, tensor) before packing.
         buffer_size_bytes: Chunk size; the IPC buffer grows up to it while the
             first chunk is packed.
-        device: Device owning the IPC buffer. Defaults to the active platform.
-        export_tensor: Native IPC exporter returning opaque rebuild arguments.
-            Defaults to the currently registered PyTorch tensor reducer.
+        device: Device owning the buffer. Defaults to CUDA on `device_index`.
 
     """
     capacity = chunk_capacity(buffer_size_bytes)
     if device is None:
-        from vllm.platforms import current_platform
-
-        device = torch.device(current_platform.device_type, device_index)
-    device_module = torch.get_device_module(device)
-    caller_stream = device_module.current_stream(device)
+        device = torch.device("cuda", device_index)
+    caller_stream = torch.accelerator.current_stream(device)
     buf: torch.Tensor | None = None  # at the first byte: none for no bytes
     filled = 0  # the bytes of the current chunk's copied pieces end at
     items = iter(iterator)
@@ -488,7 +482,7 @@ def packed_ipc_producer(
     def pack(pieces: list[Piece]) -> None:
         nonlocal buf, filled
         end = _bytes_end(pieces)
-        with device_module.stream(caller_stream):
+        with caller_stream:
             if end:
                 buf = grow_buffer(buf, end, capacity, device, filled)
                 filled = end
@@ -507,12 +501,7 @@ def packed_ipc_producer(
             last = ahead[0] is None
         handle = None
         if k == 0 and buf is not None:  # only the first chunk grows `buf`
-            args = (
-                torch.multiprocessing.reductions.reduce_tensor(buf)[1]
-                if export_tensor is None
-                else export_tensor(buf)
-            )
-            handle = {gpu_uuid: args}
+            handle = {gpu_uuid: torch.multiprocessing.reductions.reduce_tensor(buf)[1]}
         yield PackedIpcChunk(
             names=[name for name, _, _ in started],
             shapes=[shape for _, shape, _ in started],
@@ -542,11 +531,7 @@ class PackedIpcConsumer:
     ) -> None:
         self._device_index = device_index
         self._gpu_uuid = gpu_uuid
-        if device is None:
-            from vllm.platforms import current_platform
-
-            device = torch.device(current_platform.device_type, device_index)
-        self._device = device
+        self._device = torch.device("cuda", device_index) if device is None else device
         self._rebuild_tensor = rebuild_tensor
         self._buf: torch.Tensor | None = None
         self._unpacker: _Unpacker | None = None  # of the transfer in progress
@@ -565,7 +550,7 @@ class PackedIpcConsumer:
         producer refills the buffer.
 
         Args:
-            ipc_handle: Physical-device key to native rebuild args; set on the
+            ipc_handle: GPU UUID to `rebuild_cuda_tensor` args; set on the
                 first chunk of a transfer with bytes only.
             names: Names of the tensors that start in this chunk
             shapes: Their shapes

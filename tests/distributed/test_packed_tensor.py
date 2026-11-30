@@ -6,6 +6,8 @@ Unit tests for packed_nccl_broadcast_producer and packed_nccl_broadcast_consumer
 These utilities enable efficient batched tensor transfer over NCCL.
 """
 
+import weakref
+
 import pytest
 import torch
 
@@ -402,12 +404,11 @@ class TestPackedBroadcastDeferredConsumer:
 
 @pytest.fixture
 def cpu_ipc_streams(monkeypatch):
-    """Provide accelerator stream/allocator services for synchronous CPU copies."""
+    """Supply native CPU streams for the accelerator service boundary."""
     monkeypatch.setattr(
-        torch.cpu.Stream,
-        "synchronize",
-        lambda self: torch.cpu.synchronize(),
-        raising=False,
+        torch.accelerator,
+        "current_stream",
+        lambda device=None: torch.Stream(device="cpu"),
     )
     native_record_stream = torch.Tensor.record_stream
     monkeypatch.setattr(
@@ -421,43 +422,111 @@ def cpu_ipc_streams(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("names", [[], ["empty"]])
-def test_packed_ipc_device_plugin_without_bytes_exports_nothing(cpu_ipc_streams, names):
-    """An empty transfer needs neither a native handle nor an accelerator buffer."""
-    produced = list(
-        packed_ipc_producer(
-            iter((name, torch.empty(0, 3)) for name in names),
-            "cpu-plugin",
-            0,
-            lambda item: item[1],
-            32,
-            device=torch.device("cpu"),
-            export_tensor=lambda tensor: pytest.fail(
-                "an empty transfer exported storage"
-            ),
-        )
+def test_packed_ipc_native_mapping_reused_across_split_chunks(
+    monkeypatch, cpu_ipc_streams
+):
+    """A late-registered reducer and native import share one mapping per export."""
+    reductions = torch.multiprocessing.reductions
+    native_reduce = reductions.reduce_tensor
+    exports = []
+    imports = []
+
+    def reduce(tensor):
+        exports.append(tensor.untyped_storage().data_ptr())
+        return native_reduce(tensor)
+
+    def rebuild(args):
+        tensor = reductions.rebuild_tensor(*args)
+        imports.append(weakref.ref(tensor))
+        return tensor
+
+    monkeypatch.setattr(reductions, "reduce_tensor", reduce)
+    expected = {
+        "wide": torch.arange(19, dtype=torch.float32),
+        "bytes": torch.tensor([1, 3, 5], dtype=torch.int8),
+        "strided": torch.arange(12, dtype=torch.float16).view(3, 4).T,
+        "empty": torch.empty(0, 2),
+    }
+    consumer = PackedIpcConsumer(
+        0, "cpu-plugin", device=torch.device("cpu"), rebuild_tensor=rebuild
     )
-    assert [(c.names, c.ipc_handle, c.last) for c in produced] == [(names, None, True)][
-        : len(names)
-    ]
-    consumer = PackedIpcConsumer(0, "cpu-plugin", device=torch.device("cpu"))
-    for chunk in produced:
-        [(name, tensor)] = consumer.receive(
-            chunk.ipc_handle,
-            chunk.names,
-            chunk.shapes,
-            chunk.dtype_names,
-            chunk.chunk_capacity,
-            chunk.last,
+    received = {}
+    chunks_seen = []
+    for chunk in packed_ipc_producer(
+        iter(expected.items()),
+        "cpu-plugin",
+        0,
+        lambda item: item[1],
+        32,
+        device=torch.device("cpu"),
+    ):
+        chunks_seen.append(chunk)
+        received.update(
+            consumer.receive(
+                chunk.ipc_handle or {},
+                chunk.names,
+                chunk.shapes,
+                chunk.dtype_names,
+                chunk.chunk_capacity,
+                chunk.last,
+            )
         )
-        assert name == "empty"
-        assert tensor.shape == (0, 3)
-        assert tensor.device.type == "cpu"
+    assert len(chunks_seen) > 1
+    assert chunks_seen[0].ipc_handle
+    assert all(chunk.ipc_handle is None for chunk in chunks_seen[1:])
+    assert len(exports) == len(imports) == 1
+    assert received.keys() == expected.keys()
+    for name, tensor in received.items():
+        assert torch.equal(tensor, expected[name])
+        assert tensor.untyped_storage().nbytes() == tensor.nbytes
     consumer.close()
+    assert imports[0]() is None
+
+
+@pytest.mark.parametrize("names", [[], ["empty"]])
+def test_packed_ipc_device_plugin_without_bytes_exports_nothing(
+    monkeypatch, cpu_ipc_streams, names
+):
+    """Empty transfers do not export or import native storage."""
+    monkeypatch.setattr(
+        torch.multiprocessing.reductions,
+        "reduce_tensor",
+        lambda tensor: pytest.fail("an empty transfer exported storage"),
+    )
+    consumer = PackedIpcConsumer(
+        0,
+        "cpu-plugin",
+        device=torch.device("cpu"),
+        rebuild_tensor=lambda args: pytest.fail("an empty transfer imported storage"),
+    )
+    received = {}
+    for chunk in packed_ipc_producer(
+        iter((name, torch.empty(0, 3)) for name in names),
+        "cpu-plugin",
+        0,
+        lambda item: item[1],
+        32,
+        device=torch.device("cpu"),
+    ):
+        assert chunk.ipc_handle is None and chunk.last
+        received.update(
+            consumer.receive(
+                {},
+                chunk.names,
+                chunk.shapes,
+                chunk.dtype_names,
+                chunk.chunk_capacity,
+                chunk.last,
+            )
+        )
+    consumer.close()
+    assert list(received) == names
+    for tensor in received.values():
+        assert tensor.shape == (0, 3) and tensor.device.type == "cpu"
 
 
 def test_packed_ipc_device_plugin_rejects_an_incomplete_transfer(cpu_ipc_streams):
-    """Native import overrides retain the shared split-tensor completion checks."""
+    """Native import overrides retain the shared completion checks."""
     producer = packed_ipc_producer(
         iter([("wide", torch.arange(20, dtype=torch.float32))]),
         "cpu-plugin",
@@ -465,15 +534,16 @@ def test_packed_ipc_device_plugin_rejects_an_incomplete_transfer(cpu_ipc_streams
         lambda item: item[1],
         32,
         device=torch.device("cpu"),
-        export_tensor=lambda tensor: (tensor,),
     )
-    chunk = next(producer)
     consumer = PackedIpcConsumer(
         0,
         "cpu-plugin",
         device=torch.device("cpu"),
-        rebuild_tensor=lambda args: args[0],
+        rebuild_tensor=lambda args: torch.multiprocessing.reductions.rebuild_tensor(
+            *args
+        ),
     )
+    chunk = next(producer)
     assert (
         consumer.receive(
             chunk.ipc_handle,

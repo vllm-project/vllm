@@ -263,8 +263,6 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     """
 
     init_info_cls = IPCTrainerInitInfo
-    worker_init_info_cls = IPCWeightTransferInitInfo
-    update_info_cls = IPCWeightTransferUpdateInfo
 
     def __init__(
         self,
@@ -285,20 +283,6 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     def _get_device_key(self) -> str:
         """Return the physical-device key used by the colocated worker."""
         return str(current_platform.get_device_properties(self.device_index).uuid)
-
-    def _export_ipc_tensor(self, tensor: torch.Tensor) -> tuple:
-        """Export native reconstruction arguments after device registration."""
-        _, args = torch.multiprocessing.reductions.reduce_tensor(tensor)
-        return args
-
-    def _synchronize_device(self) -> None:
-        """Complete writes at the existing trainer handle-gather boundary."""
-        torch.accelerator.synchronize()
-
-    @classmethod
-    def _build_worker_init_payload(cls, init_info: IPCTrainerInitInfo) -> dict:
-        """Construct the worker handshake using the selected backend schema."""
-        return asdict(cls.worker_init_info_cls(packed=init_info.packed))
 
     @classmethod
     def trainer_init(
@@ -332,9 +316,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         # IPC needs no data-plane rendezvous. The sender ships the must-agree
         # `packed` flag so the worker decodes exactly as this trainer encodes.
         if engine.is_sender:
-            engine.client.init_weight_transfer_engine(
-                cls._build_worker_init_payload(init_info)
-            )
+            engine.client.init_weight_transfer_engine({"packed": init_info.packed})
         return engine
 
     def send_weights(self) -> None:
@@ -374,7 +356,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         gathered: list[list[dict[str, tuple]] | None] = [None] * world_size
         torch.distributed.all_gather_object(gathered, handles)
         torch.distributed.barrier()
-        self._synchronize_device()
+        torch.accelerator.synchronize()
 
         if self.is_sender:
             merged: list[dict[str, tuple]] = []
@@ -425,7 +407,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
 
             weight = tensor.detach().contiguous()
             weight_refs.append(weight)
-            ipc_args = self._export_ipc_tensor(weight)
+            _, ipc_args = torch.multiprocessing.reductions.reduce_tensor(weight)
             ipc_handles.append({self.gpu_uuid: ipc_args})
 
         ipc_handles = self._all_gather_and_merge_handles(ipc_handles)
@@ -447,7 +429,6 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
             post_iter_func=lambda item: item[1],
             buffer_size_bytes=self.packed_buffer_size_bytes,
             device=self.device,
-            export_tensor=self._export_ipc_tensor,
         ):
             if chunk.ipc_handle is not None:
                 handle = self._all_gather_and_merge_handles([chunk.ipc_handle])[0]
@@ -481,7 +462,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         """
         if not self.is_sender:
             return
-        update_info = self.update_info_cls(
+        update_info = IPCWeightTransferUpdateInfo(
             names=names,
             dtype_names=dtype_names,
             shapes=shapes,
