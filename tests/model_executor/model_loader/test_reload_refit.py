@@ -310,44 +310,82 @@ def _download(model: str) -> str:
     return folder
 
 
-_LAYER = re.compile(r"\.layers\.(\d+)\.")
+_LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _EXPERT = re.compile(r"\.experts\.(\d+)\.")
-# What the cut families' configs and checkpoints name (gpt-oss, Qwen3 MoE,
-# Qwen3.5): per-layer lists, routed-expert counts, stacked experts and routers.
-_PER_LAYER_KEYS = ("layer_types",)
-_EXPERT_KEYS = ("num_experts", "num_local_experts")
-_STACKED = re.compile(r".*\.mlp\.(experts\.[a-z_]+|router\.\w+|gate\.weight)")
+# What the cut families' configs and checkpoints name: per-layer lists (also
+# one dict deep), lists of layer indices, routed-expert counts, stacked
+# experts and routers.
+_PER_LAYER_KEYS = (
+    "layer_types",
+    "layers_block_type",
+    "moe_layer_freq",
+    "compress_ratios",
+    "expert_swiglu_limit_list",
+    "share_expert_swiglu_limit_list",
+    "sparse_attention_freq",
+    "sparse_disable_index_value",
+)
+_LAYER_ID_KEYS = (
+    "kv_source_layer_ids",
+    "index_source_layer_ids",
+    "moe_layer_list",
+    "moe_layers_enum",
+)
+_EXPERT_KEYS = (
+    "num_experts",
+    "num_local_experts",
+    "n_routed_experts",
+    "moe_num_experts",
+)
+_STACKED = re.compile(
+    r".*\.(mlp|ffn|mixer|block_sparse_moe)\.(experts\.[a-z_]+|router\.\w+|gate\.\w+"
+    r"|e_score_correction_bias)|.*\.moe\.(\w+_proj\.\w+|gate\.weight|router_bias)"
+)
 
 
-def _reduce_config(cfg: dict, layers: int, experts: int) -> int:
+def _reduce_config(cfg: dict, layers: int, experts: int, overrides: dict) -> int:
     """Cut the decoder's config to `layers` layers and `experts` routed
-    experts in place; return the original expert count."""
+    experts in place, then apply `overrides`; return the original expert
+    count."""
     cfg = cfg.get("text_config", cfg)
-    for k in _PER_LAYER_KEYS:
-        if k in cfg:
-            cfg[k] = cfg[k][:layers]
+    n = cfg["num_hidden_layers"]
+    for d in (cfg, *(v for v in cfg.values() if isinstance(v, dict))):
+        for k in _PER_LAYER_KEYS:
+            if k in d:  # entries past `n` are the MTP layers'
+                d[k] = d[k][:layers] + d[k][n:]
+    for k in _LAYER_ID_KEYS:
+        if isinstance(v := cfg.get(k), str):  # e.g. "3,4,5"
+            cfg[k] = ",".join(i for i in v.split(",") if int(i) < layers)
+        elif v is not None:
+            cfg[k] = [i for i in v if i < layers]
     cfg["num_hidden_layers"] = layers
     keys = [k for k in _EXPERT_KEYS if k in cfg]
     if len(keys) != 1:
         raise ValueError(f"expected one routed-expert count of {_EXPERT_KEYS}")
     key = keys[0]
     num_experts, cfg[key] = cfg[key], experts
+    cfg.update(overrides)
     return num_experts
 
 
-def _reduced(model: str, layers: int, experts: int, out: Path) -> str:
+def _reduced(model: str, case: "RefitCase", out: Path) -> str:
     """A checkpoint of `model` cut to its first `layers` decoder layers and
-    first `experts` routed experts, with real names, dtypes, quantization and
-    values; only the shards holding kept tensors are downloaded."""
+    first `experts` routed experts (`case.reduce`), with real names, dtypes,
+    quantization and values; only the shards holding kept tensors are
+    downloaded."""
+    assert case.reduce is not None
+    layers, experts = case.reduce
     src = hf_api().snapshot_download(model, allow_patterns=CONFIG_FILES)
     cfg = json.loads(Path(src, "config.json").read_text())
-    num_experts = _reduce_config(cfg, layers, experts)
+    num_experts = _reduce_config(cfg, layers, experts, case.cut_config)
 
     def keep(name: str) -> bool:
-        layer, expert = _LAYER.search(name), _EXPERT.search(name)
+        layer = None if "vision" in name else _LAYER.search(name)
+        expert = _EXPERT.search(name)
         return not (
             (layer and int(layer.group(1)) >= layers)
             or (expert and int(expert.group(1)) >= experts)
+            or (case.cut_drop and re.fullmatch(case.cut_drop, name))
         )
 
     weight_map = json.loads(Path(src, "model.safetensors.index.json").read_text())
@@ -364,7 +402,8 @@ def _reduced(model: str, layers: int, experts: int, out: Path) -> str:
         with safe_open(os.path.join(src, file), "pt") as f:
             for n in filter(keep, f.keys()):
                 sl = f.get_slice(n)
-                if _STACKED.fullmatch(n) and sl.get_shape()[0] == num_experts:
+                shape = sl.get_shape()
+                if _STACKED.fullmatch(n) and shape and shape[0] == num_experts:
                     tensors[n] = sl[:experts].contiguous()
                 else:
                     tensors[n] = f.get_tensor(n)
@@ -524,6 +563,10 @@ class RefitCase:
     sleep: bool = False
     # A cut to (decoder layers, routed experts) at test time, see `_reduced`
     reduce: tuple[int, int] | None = None
+    # config keys the cut sets, and checkpoint names (regex) it drops, for
+    # what a layer cut can't shrink (e.g. hashed embedding tables)
+    cut_config: dict = field(default_factory=dict)
+    cut_drop: str | None = None
     # reload through a load plan; fallback names must match `fallbacks`
     planned: bool = False
     fallbacks: dict[str, str] = field(default_factory=dict)  # name regex: reason
@@ -547,6 +590,7 @@ class RefitCase:
             self.model,
             self.model_b,
             self.reduce,
+            repr(self.cut_config),
             repr(self.parallel),
             repr(self.engine),
         )
@@ -573,6 +617,15 @@ DEEPSEEK_V3 = "inference-optimization/DeepSeek-V3-debug-empty"
 DEEPSEEK_V3_FP8 = f"{DEEPSEEK_V3}-FP8_DYNAMIC"
 
 NIGHTLY = (pytest.mark.slow_test,)  # CI runs these in the nightly step only
+# 16-34 GB cut downloads per case: run by hand with `--optional`
+LOCAL = (pytest.mark.optional,)
+# NVFP4 MoE kernels with a SwiGLU clamp, with or without a load plan
+CLAMP_MOVES = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="https://github.com/hao-aaron/vllm/issues/28: the MoE kernel's "
+    "`_gemm1_clamp_limit_unfolded` appears on the first reload and moves",
+)
 GPT_OSS = "openai/gpt-oss-20b"
 # pinned: the only TRT-LLM MXFP4 reload coverage, not left to the oracle
 TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trtllm"})
@@ -580,6 +633,7 @@ TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trt
 QWEN3_MOE = "Qwen/Qwen3-30B-A3B"
 PLAN_QWEN3_MOE = dict(planned=True, reduce=(2, 16))  # top-8 routing
 PLAN_GPT_OSS = dict(planned=True, reduce=(2, 8))  # sliding and full attention
+NO_MM = {"limit_mm_per_prompt": {"image": 0, "video": 0}}
 
 REFIT_CASES = [
     # one GPU
@@ -621,13 +675,98 @@ REFIT_CASES = [
         "qwen3.5-moe",
         "fp8",
         "Qwen/Qwen3.5-35B-A3B-FP8",
-        engine={"limit_mm_per_prompt": {"image": 0, "video": 0}},
+        engine=NO_MM,
         # the cut downloads 24 GB before the engines start
         marks=(*NIGHTLY, pytest.mark.timeout(1800)),
         planned=True,
         reduce=(4, 32),
         # RFC #64418 L11: the GDN conv1d loader's `view` is not traced as one
         fallbacks={r".*\.linear_attn\.conv1d\.weight": "applies view.default to it"},
+    ),
+    # one case per further RL family, at one GPU and with TP2 EP
+    *(
+        RefitCase(
+            family, quant, model, parallel, engine=engine, **{"marks": LOCAL, **plan}
+        )
+        for family, quant, model, engine, plan in (
+            # MLA with compressed sparse attention, MXFP4 experts; the hashed
+            # Engram tables (~100 GB a layer) can't be cut, so they're dropped
+            (
+                "deepseek-v4.1",
+                "fp8-mxfp4",
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+                NO_MM,
+                dict(
+                    planned=True,
+                    reduce=(3, 32),
+                    cut_config={
+                        "engram_layer_ids": [],
+                        "engram_num_embeddings": [],
+                        "candidate_source_layer_id": -1,
+                    },
+                    cut_drop=r".*\.engram\..*",
+                    fallbacks={
+                        r"image_(start|end|newline)": (
+                            "copies into a tensor that is not a checkpoint tensor"
+                        ),
+                        r"layers\.\d+\.(attn(\.indexer)?|ffn\.shared_experts)"
+                        r"\.w\w+\.scale": "applies unsqueeze.default to it",
+                        r"layers\.\d+\.attn\.(wo_a|wq_b)\.weight": (
+                            "its loader reads the destination (aten.index_select)"
+                        ),
+                    },
+                ),
+            ),
+            # MXFP8 attention, NVFP4 experts
+            (
+                "minimax-m3.1",
+                "mxfp8-nvfp4",
+                "MiniMaxAI/MiniMax-M3.1-Flash",
+                NO_MM,
+                dict(marks=(*LOCAL, CLAMP_MOVES), planned=True, reduce=(4, 32)),
+            ),
+            # linear attention (KDA) and MLA
+            (
+                "ling-3",
+                "bf16",
+                "inclusionAI/Ling-3.0-flash",
+                {"trust_remote_code": True},
+                dict(
+                    planned=True,
+                    reduce=(6, 32),
+                    fallbacks={
+                        r"model\.layers\.\d+\.attention\.A_log": (
+                            "applies view.default to it"
+                        )
+                    },
+                ),
+            ),
+            # Mamba, attention and MoE
+            (
+                "nemotron-3.5",
+                "bf16",
+                "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+                {},
+                dict(
+                    planned=True,
+                    reduce=(6, 32),
+                    fallbacks={
+                        r"backbone\.layers\.\d+\.mixer\.A_log": (
+                            "its loader reads the destination (aten.exp)"
+                        )
+                    },
+                ),
+            ),
+            # sliding and full attention with a sparse indexer
+            (
+                "step-5",
+                "nvfp4",
+                "stepfun-ai/Step-5-Preview-NVFP4",
+                NO_MM,
+                dict(marks=(*LOCAL, CLAMP_MOVES), planned=True, reduce=(4, 32)),
+            ),
+        )
+        for parallel in ({}, TP2_EP)
     ),
 ]
 
@@ -639,14 +778,12 @@ def checkpoints(tmp_path_factory):
     cache: dict[tuple, tuple[str, str, list[str]]] = {}
 
     def get(case: RefitCase) -> tuple[str, str, list[str]]:
-        key = (case.model, case.model_b, case.reduce)
+        key = (case.model, case.model_b, case.reduce, repr(case.cut_config))
         if key not in cache:
             if case.reduce is None:
                 a = _download(case.model)
             else:
-                a = _reduced(
-                    case.model, *case.reduce, tmp_path_factory.mktemp("reduced") / "a"
-                )
+                a = _reduced(case.model, case, tmp_path_factory.mktemp("reduced") / "a")
             if case.model_b is None:
                 b = str(tmp_path_factory.mktemp("derived") / "b")
                 unchanged = _derive_b(a, Path(b))
