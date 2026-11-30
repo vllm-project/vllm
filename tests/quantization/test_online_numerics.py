@@ -497,9 +497,7 @@ def test_online_moe_requantization_numerics(
                     # already-refined grid without exercising that loader bug.
                     _copy_checkpoint_shard(online_rank, checkpoint, source)
                 else:
-                    late_entries = _load_moe_checkpoint(
-                        online_rank, checkpoint, source, target
-                    )
+                    late_entries = _load_moe_checkpoint(online_rank, checkpoint, source)
 
                 if target != "lut_b":
                     if not poison_padding:
@@ -525,8 +523,9 @@ def test_online_moe_requantization_numerics(
                 ):
                     online_rank.method.process_weights_after_loading(online_layer)
                 if late_entries:
-                    if source == "modelopt/nvfp4":
-                        assert getattr(online_layer, "w2_input_scale", None) is None
+                    num_local = len(online_rank.local_experts)
+                    assert 0 < num_local < online_rank.num_experts
+                    assert online_layer.w2_weight.shape[0] == num_local
                     assert list(online_layer.load_weights(late_entries)) == []
                 if (source, target) == ("fp8/block", "mxfp4"):
                     assert not hasattr(online_layer, "w13_weight_scale_inv")
@@ -1376,7 +1375,7 @@ def _named_moe_checkpoint(
 
 
 def _load_moe_checkpoint(
-    online_rank: _OnlineMoERank, checkpoint: _MoECheckpoint, source: str, target: str
+    online_rank: _OnlineMoERank, checkpoint: _MoECheckpoint, source: str
 ) -> list[tuple[str, torch.Tensor]]:
     entries = _named_moe_checkpoint(checkpoint, source, online_rank)
     layer = online_rank.layer
@@ -1390,21 +1389,15 @@ def _load_moe_checkpoint(
         for expert in range(online_rank.num_experts)
         if expert not in online_rank.local_experts
     ]
-    late_suffix = None
-    if source == "bf16":
-        late_suffix = ".down_proj.weight"
-    elif (source, target) == ("modelopt/nvfp4", "mxfp4"):
-        # Reproduce #70018 after requantization releases the source scales.
-        late_suffix = ".down_proj.input_scale"
-
+    # Late entries must be skipped even if processing released their
+    # destination parameters (#70018).
     early_entries, late_entries = [], []
     for entry in entries(nonlocal_experts):
-        if late_suffix is not None and entry[0].endswith(late_suffix):
+        if ".down_proj." in entry[0]:
             late_entries.append(entry)
         else:
             early_entries.append(entry)
-    if late_suffix is not None:
-        assert len(late_entries) == len(nonlocal_experts)
+    assert len(late_entries) >= len(nonlocal_experts) > 0
 
     split = len(early_entries) // 2
     mixed_entries = chain(early_entries[:split], local_entries, early_entries[split:])
