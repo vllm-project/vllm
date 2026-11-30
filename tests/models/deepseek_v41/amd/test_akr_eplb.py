@@ -348,16 +348,40 @@ def test_expert_counts_opt_in(monkeypatch):
     """`VLLM_AKR_EXPERT_COUNTS` picks the counting model state and the MegaMoE
     count hook; unset, neither runs."""
     from vllm.models.deepseek_v41.amd.model import DeepseekV41LLMForCausalLM
+    from vllm.models.deepseek_v41.amd.vl_model import DeepseekV41ForCausalLM
     from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 
+    # the checkpoints resolve to the VL wrapper, which must pick the same state
+    models = (DeepseekV41LLMForCausalLM, DeepseekV41ForCausalLM)
     monkeypatch.delenv("VLLM_AKR_EXPERT_COUNTS", raising=False)
-    assert DeepseekV41LLMForCausalLM.get_model_state_cls() is DeepseekV41ModelState
+    for model in models:
+        assert model.get_model_state_cls() is DeepseekV41ModelState
     assert not _experts(monkeypatch, "", 0)._count_experts
     monkeypatch.setenv("VLLM_AKR_EXPERT_COUNTS", "/tmp/counts")
-    cls = DeepseekV41LLMForCausalLM.get_model_state_cls()
-    assert cls.__name__ == "ExpertCountsModelState"
-    assert issubclass(cls, DeepseekV41ModelState)
+    for model in models:
+        cls = model.get_model_state_cls()
+        assert cls.__name__ == "ExpertCountsModelState"
+        assert issubclass(cls, DeepseekV41ModelState)
     assert _experts(monkeypatch, "", 0)._count_experts
+
+
+def test_expert_counts_reset(monkeypatch):
+    """`reset` (before CUDA graph capture) stops the dump thread and the step
+    tallies, so the next real step restarts counting from zero."""
+    import threading
+
+    from vllm.models.deepseek_v41.amd import akr_expert_counts as EC
+
+    monkeypatch.setattr(EC, "_S", EC._State())
+    EC.reset()  # before the first step: nothing to stop
+    assert EC._S.thread is None
+    stop = EC._S.stop
+    EC._S.thread = threading.Thread(target=stop.wait, daemon=True)
+    EC._S.thread.start()
+    EC._S.steps = [5, 2]
+    EC.reset()
+    assert EC._S.thread is None and stop.is_set()
+    assert not EC._S.stop.is_set() and EC._S.steps == [0, 0]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

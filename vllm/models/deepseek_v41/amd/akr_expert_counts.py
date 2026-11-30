@@ -96,6 +96,7 @@ class _State:
         self.thread: threading.Thread | None = None
         self.stop = threading.Event()
         self.lock = threading.Lock()
+        self.exit_registered = False
 
 
 _S = _State()
@@ -173,13 +174,28 @@ def step_begin(has_prefill: bool) -> None:
             target=_dump_loop, name="akr_expert_counts", daemon=True
         )
         _S.thread.start()
-        atexit.register(_at_exit)
+        if not _S.exit_registered:
+            atexit.register(_at_exit)
+            _S.exit_registered = True
         logger.info(
             "expert counts: counting %d MoE layers into %s", len(_S.slots), _S.out_dir
         )
     kind = int(has_prefill)
     _S.kind.fill_(kind)
     _S.steps[kind] += 1
+
+
+def reset() -> None:
+    """Stop the dump thread so the next real step restarts counting from zero.
+    Called before CUDA graph capture: warm-up steps that run before it start
+    the thread, and its side-stream copy would invalidate the capture."""
+    if _S.thread is None:
+        return
+    _S.stop.set()
+    _S.thread.join()
+    _S.thread = None
+    _S.stop = threading.Event()
+    _S.steps = [0, 0]
 
 
 def snapshot() -> dict[str, np.ndarray]:

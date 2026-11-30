@@ -1171,6 +1171,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         assert self.cudagraph_manager is not None
+        if envs.VLLM_AKR_EXPERT_COUNTS:
+            from vllm.models.deepseek_v41.amd import akr_expert_counts
+
+            akr_expert_counts.reset()
         capture_encoder = (
             self.model_state.supports_mm_inputs
             and self.model_state.encoder_runner.has_cudagraph()
