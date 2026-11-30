@@ -3,6 +3,7 @@
 """The NIXL transport's trainer side: the link between a trainer rank and its
 server, and the server as a child process of the rank."""
 
+import gc
 import json
 import socket
 import threading
@@ -218,6 +219,62 @@ def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
         api.close()
         engine.shutdown()
     assert link._process.returncode == 0
+
+
+class _FreshStack(WeightSource):
+    """Two names that are the halves of one tensor made anew for every walk,
+    as a source that stacks its weights yields them."""
+
+    def __init__(self, numel: int):
+        self._numel = numel
+
+    @cached_property
+    def metadata(self):
+        return [
+            ParamMeta(f"model.layers.{i}.w", torch.float32, (self._numel,))
+            for i in range(2)
+        ]
+
+    def iter_full(self):
+        stack = torch.ones(2 * self._numel, device="cuda")
+        for i in range(2):
+            half = stack[i * self._numel : (i + 1) * self._numel]
+            yield f"model.layers.{i}.w", half
+
+
+@pytest.mark.skipif(
+    not (nixl_utils.is_nixl_available() and torch.cuda.is_available()),
+    reason="needs NIXL and a GPU",
+)
+def test_a_rank_gets_back_a_tensor_that_two_units_used():
+    """The real thing: a rank and its server process, CUDA IPC between them.
+    The source yields two units out of one fresh tensor per sync, too large
+    for an export slot. With no worker in the sync the server releases each
+    unit as it is published, so it imports the tensor once per unit. After
+    the syncs the rank holds no more GPU memory than before them: torch
+    frees an exported storage only when each share of it was received once."""
+    numel = (48 << 20) // 4  # two units of 48 MiB out of one 96 MiB tensor
+    engine = ShardedNIXLTrainerWeightTransferEngine(
+        client=_NoClient(),
+        source=_FreshStack(numel),
+        is_sender=False,
+        init_info=ShardedNIXLTrainerInitInfo(
+            rank=0, num_consumers=1, buffer_bytes=48 << 20, stall_timeout_s=60.0
+        ),
+    )
+    engine._plan(1, 0)
+    assert len(engine._owned_units) == 2
+    engine._spawn_server()
+    engine._server_names = engine._all_gather_server_names(1, 0)
+    try:
+        before = torch.cuda.memory_allocated()
+        for _ in range(3):
+            engine.send_weights(live_consumer_ids=[])
+        gc.collect()
+        torch.cuda.ipc_collect()
+        assert torch.cuda.memory_allocated() == before
+    finally:
+        engine.shutdown()
 
 
 @pytest.mark.skipif(

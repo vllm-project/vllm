@@ -880,8 +880,9 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         self._slot_of_unit: dict[int, int] = {}
         # last sync's exported storages: one still alive is not a temporary
         self._last_exported: dict[int, StorageWeakRef] = {}
-        # data_ptr -> (storage weakref, reduce args), this sync only; the
-        # weakref catches an address reused by a new allocation.
+        # data_ptr -> (storage weakref, its last share's reduce args): the
+        # storages this sync exported; the weakref catches an address reused
+        # by a new allocation.
         self._handle_cache: dict[int, tuple] = {}
         self._sync_idx = -1
 
@@ -1226,12 +1227,13 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             ust = tensor.untyped_storage()
             sid = ust.data_ptr()
             if sid not in storages:
-                cached = handle_cache.get(sid)
-                if cached is not None and not cached[0].expired():
-                    reduce_args = cached[1]
-                else:
-                    reduce_args = _reduce_storage(ust, tensor.device)
-                    handle_cache[sid] = (StorageWeakRef(ust), reduce_args)
+                # A share of its own for every unit. torch frees an exported
+                # storage only when each share of it was received once, and
+                # the server imports a storage anew for a unit published
+                # after an earlier unit of it was released: a share received
+                # twice leaves the storage allocated for good.
+                reduce_args = _reduce_storage(ust, tensor.device)
+                handle_cache[sid] = (StorageWeakRef(ust), reduce_args)
                 storages[sid] = reduce_args
             views[name] = (
                 sid,
