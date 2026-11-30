@@ -333,6 +333,9 @@ class FrontendArgs(BaseFrontendArgs):
     """Log level for uvicorn."""
     disable_uvicorn_access_log: bool = False
     """Disable uvicorn access log."""
+    disable_log_logo: bool = False
+    """Disable logging of the vLLM ASCII logo at server startup time.
+    Replaces the deprecated `VLLM_DISABLE_LOG_LOGO` environment variable."""
     disable_access_log_for_endpoints: str | None = None
     """Comma-separated list of endpoint paths to exclude from uvicorn access
     logs. This is useful to reduce log noise from high-frequency endpoints

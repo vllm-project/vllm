@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import logging
 from argparse import Namespace
 
+import pytest
+
 from vllm.entrypoints.common import startup
-from vllm.entrypoints.common.startup import redact_sensitive_args
+from vllm.entrypoints.common.startup import log_version_and_model, redact_sensitive_args
 
 
 class TestRedactSensitiveArgs:
@@ -67,3 +70,45 @@ class TestRedactSensitiveArgs:
         assert hf_token not in message
         assert "'hf_token': '***'" in message
         assert "org/model" in message
+
+
+class TestLogVersionAndModel:
+    @pytest.mark.parametrize(
+        ("flag", "env_value", "expect_plain"),
+        [
+            (False, None, False),
+            (True, None, True),
+            # Deprecated env var still disables logo when flag is unset.
+            (False, "1", True),
+            (False, "0", False),
+            # CLI flag wins over a disabling env var.
+            (True, "0", True),
+        ],
+    )
+    def test_disable_log_logo_resolution(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        flag: bool,
+        env_value: str | None,
+        expect_plain: bool,
+    ) -> None:
+        if env_value is None:
+            monkeypatch.delenv("VLLM_DISABLE_LOG_LOGO", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_DISABLE_LOG_LOGO", env_value)
+
+        monkeypatch.setattr(startup, "current_formatter_type", lambda _lgr: "color")
+        test_logger = logging.getLogger("test.vllm.startup.logo")
+        with caplog.at_level("INFO", logger=test_logger.name):
+            log_version_and_model(
+                test_logger, "0.35.0", "org/model", disable_log_logo=flag
+            )
+
+        if expect_plain:
+            assert "vLLM server version 0.35.0, serving model org/model" in caplog.text
+            assert "█" not in caplog.text
+        else:
+            assert "█" in caplog.text
+            assert "0.35.0" in caplog.text
+            assert "org/model" in caplog.text

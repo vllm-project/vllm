@@ -8,13 +8,25 @@ from string import Template
 from typing import Any
 
 from vllm import EngineArgs, envs
+from vllm.config.utils import get_from_deprecated_env_if_set
 from vllm.logger import current_formatter_type, init_logger
 
 logger = init_logger(__name__)
 
 
-def log_version_and_model(lgr: Logger, version: str, model_name: str) -> None:
-    if envs.VLLM_DISABLE_LOG_LOGO or (formatter := current_formatter_type(lgr)) is None:
+def log_version_and_model(
+    lgr: Logger,
+    version: str,
+    model_name: str,
+    disable_log_logo: bool = False,
+) -> None:
+    if get_from_deprecated_env_if_set(
+        "VLLM_DISABLE_LOG_LOGO",
+        removal_version="v0.36.0",
+        field_name="--disable-log-logo",
+    ):
+        disable_log_logo = disable_log_logo or envs.VLLM_DISABLE_LOG_LOGO
+    if disable_log_logo or (formatter := current_formatter_type(lgr)) is None:
         message = "vLLM server version %s, serving model %s"
     else:
         logo_template = Template(
