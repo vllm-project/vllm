@@ -32,6 +32,7 @@ from vllm.inputs import TokensPrompt, tokens_input
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.hf import HfRenderer
+from vllm.renderers.params import TokenizeParams
 from vllm.tokenizers.hf import get_cached_tokenizer, maybe_make_thread_pool
 
 TOKENS = [(1, "abc"), (2, " de"), (3, "!")]
@@ -166,6 +167,68 @@ def test_echo_tokenization_retains_source_offsets(tmp_path, text, options, retai
             assert prompt["prompt_token_offsets"] == [(0, 1), (2, 3)]
     finally:
         renderer.shutdown()
+
+
+@pytest.mark.parametrize("reject", [TypeError, ValueError, NotImplementedError, None])
+def test_echo_with_custom_fast_tokenizer_without_offsets(monkeypatch, reject):
+    tokenizer = _normalized_tokenizer()
+    original_call = type(tokenizer).__call__
+
+    def custom_call(self, *args, **kwargs):
+        if kwargs.pop("return_offsets_mapping", False) and reject:
+            raise reject("unsupported return_offsets_mapping")
+        return original_call(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(tokenizer), "__call__", custom_call)
+    renderer = HfRenderer.__new__(HfRenderer)
+    renderer.tokenizer = tokenizer
+    params = TokenizeParams(
+        max_total_tokens=None, retain_token_offsets=True, add_special_tokens=True
+    )
+    text = "X x"
+    prompt = renderer._tokenize_prompt({"prompt": text}, params)
+    ids = prompt["prompt_token_ids"]
+    assert ids == tokenizer.encode(text) and "prompt_token_offsets" not in prompt
+    with pytest.raises(reject or KeyError, match="offset.*mapping"):
+        renderer._tokenize_prompt(
+            {"prompt": text}, replace(params, return_token_offsets=True)
+        )
+
+    # Mask-only re-encoding still identifies added BOS/EOS after normalization.
+    offsets = _get_prompt_text_offsets(tokenizer, ids, text)
+    rows = [{tid: Logprob(-1, decoded_token=tokenizer.decode(tid))} for tid in ids]
+    assert _serving()._create_completion_logprobs(
+        ids,
+        rows,
+        0,
+        tokenizer,
+        prompt_text_offsets=offsets,
+        prompt_text_boundary=(len(ids), len(text)),
+    ).text_offset == [0, 0, 1, 3]
+
+
+def test_ascii_echo_matches_reported_strings_before_contextual_decoding(monkeypatch):
+    tokenizer = _normalized_tokenizer()
+    ids = [4, 4]
+    rows = [None, {4: Logprob(-1, decoded_token=" x")}]
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "vllm.entrypoints.openai.completion.serving.decode_token_ids_with_offsets",
+            lambda *a, **kw: pytest.fail("ASCII echo was already aligned"),
+        )
+        assert _get_prompt_text_offsets(
+            tokenizer, ids, "x x", prompt_logprobs=rows
+        ) == [0, 1, 3]
+    # Incomplete rows cannot establish reported token boundaries.
+    assert _get_prompt_text_offsets(
+        tokenizer, ids, "x x", prompt_logprobs=[{}, rows[1]]
+    ) == [0, 2, 3]
+    # The reported strings have the right length but the wrong case.
+    assert _get_prompt_text_offsets(tokenizer, ids, "X x", prompt_logprobs=rows) == [
+        0,
+        2,
+        3,
+    ]
 
 
 @pytest.mark.parametrize("wordpiece", [False, True])

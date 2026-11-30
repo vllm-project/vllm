@@ -20,10 +20,16 @@ logger = init_logger(__name__)
 
 
 def encode_with_special_tokens_mask(
-    tokenizer: TokenizerLike, text: str, **kwargs
+    tokenizer: TokenizerLike, text: str, *, prefer_offsets: bool = False, **kwargs
 ) -> BatchEncoding:
     """Encode text with a best-effort mask of tokenizer-added special tokens."""
     kwargs["return_special_tokens_mask"] = True
+    if prefer_offsets:
+        try:
+            return tokenizer(text, **{**kwargs, "return_offsets_mapping": True})
+        except (NotImplementedError, TypeError, ValueError):
+            # A tokenizer can supply a BOS/EOS mask without source spans.
+            pass
     try:
         return tokenizer(text, **kwargs)
     except (TypeError, NotImplementedError):

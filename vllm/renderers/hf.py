@@ -1084,12 +1084,19 @@ def tokenize_prompt(
     else:
         encoding = tokenizer(prompt["prompt"], **kwargs)
 
+    offset_mapping = None
+    if want_offsets:
+        offset_mapping = (
+            encoding["offset_mapping"]
+            if params.return_token_offsets
+            else encoding.get("offset_mapping")
+        )
     tokenized = cast(
         HfTokensPrompt,
         BaseRenderer._build_tokens_prompt(
             encoding["input_ids"],
             prompt,
-            offset_mapping=encoding["offset_mapping"] if want_offsets else None,
+            offset_mapping=offset_mapping,
         ),
     )
     token_ids = tokenized["prompt_token_ids"]
@@ -1147,7 +1154,7 @@ class BaseHfRenderer(BaseRenderer[_T]):
             return tokenize_prompt(
                 self.get_tokenizer(), prompt, params, want_offsets=want_offsets
             )
-        except NotImplementedError:
+        except (NotImplementedError, TypeError, ValueError):
             if not want_offsets or params.return_token_offsets:
                 raise
             return tokenize_prompt(self.get_tokenizer(), prompt, params)
