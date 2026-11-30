@@ -423,7 +423,7 @@ vllm serve LiquidAI/d1-2B --logprobs-mode raw_logprobs
   reference defaults to the median level. The per-level probabilities are
   returned, so either can be computed.
 - `images` are shrunk to at most `d1_vision_max_pixels` (1,638,400 for
-  d1-2B). Each prompt is prefilled in one step on the Triton attention
+  d1-2B; 1024 x 1024 when the config has none). Each prompt is prefilled in one step on the Triton attention
   backend, with prefix caching and chunked prefill off; speculative decoding
   and KV transfer are not supported.
 - A checkpoint whose `d1_attention` is anything but `prompt` or `set` fails to
