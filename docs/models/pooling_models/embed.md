@@ -90,7 +90,11 @@ You can compute pairwise similarity scores to build a similarity matrix using th
 
     For `-nano`, also pass `--pooler-config '{"seq_pooling_type": "LAST"}'`.
     Serving a base repo this way requires its `config.json` to declare `Qwen3Model` (`-small`)
-    or `EuroBertModel` (`-nano`) in `architectures`; otherwise use a per-task repo.
+    or `EuroBertModel` (`-nano`) in `architectures`. Until
+    [jina-embeddings-v5-text-small#23](https://huggingface.co/jinaai/jina-embeddings-v5-text-small/discussions/23) and
+    [jina-embeddings-v5-text-nano#14](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano/discussions/14)
+    are merged, download the base repos from those PRs with `--revision refs/pr/23` (`-small`)
+    or `--revision refs/pr/14` (`-nano`).
 
 ### Multimodal Models
 

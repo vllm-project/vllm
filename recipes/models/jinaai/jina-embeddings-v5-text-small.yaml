@@ -122,10 +122,12 @@ guide: |
   To serve all four tasks from one instance, download the base repo and load its
   adapters with vLLM's LoRA support. The task is then selected per request with the
   `model` field (e.g. `"model": "retrieval"`). This requires the base repo's
-  `config.json` to declare `Qwen3Model` in `architectures`:
+  `config.json` to declare `Qwen3Model` in `architectures`, so until
+  [jina-embeddings-v5-text-small#23](https://huggingface.co/jinaai/jina-embeddings-v5-text-small/discussions/23)
+  is merged, download it from that PR with `--revision refs/pr/23`:
 
   ```bash
-  hf download jinaai/jina-embeddings-v5-text-small --local-dir jina-v5-small
+  hf download jinaai/jina-embeddings-v5-text-small --revision refs/pr/23 --local-dir jina-v5-small
   vllm serve jina-v5-small \
     --runner pooling \
     --enable-lora --max-lora-rank 32 \
