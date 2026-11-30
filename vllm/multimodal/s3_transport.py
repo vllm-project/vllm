@@ -7,15 +7,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import torch
-from pydantic import Field
 
 import vllm.envs as envs
 from vllm.config.mm_tensor_refs import MMTensorRefsConfig
 from vllm.exceptions import RetryableRequestError
 from vllm.logger import init_logger
 from vllm.multimodal.tensor_transport import (
-    BaseMMTensorReference,
     MMTensorTransportError,
+    ObjectStorageMMReference,
     decode_mm_tensor_bundle,
     verify_mm_tensor_digest,
 )
@@ -32,11 +31,8 @@ except ImportError:
 logger = init_logger(__name__)
 
 
-class S3MMReference(BaseMMTensorReference):
+class S3MMReference(ObjectStorageMMReference):
     """Reference to one processed multimodal tensor bundle in S3."""
-
-    uri: str = Field(min_length=1, max_length=2048)
-    """An `s3://bucket/key` URI under the configured `s3_allowed_uri_prefix`."""
 
 
 def _parse_s3_uri(uri: str, *, allow_empty_key: bool = False) -> tuple[str, str]:
@@ -77,7 +73,7 @@ class S3MMReader:
             )
         self._s3_client = s3_client
 
-    def validate(self, reference: S3MMReference) -> tuple[str, str]:
+    def validate(self, reference: ObjectStorageMMReference) -> tuple[str, str]:
         """Validate a reference and return its server-approved bucket and key."""
         bucket, key = _parse_s3_uri(reference.uri)
         if bucket != self._allowed_bucket or (
@@ -91,7 +87,7 @@ class S3MMReader:
             )
         return bucket, key
 
-    def read(self, reference: S3MMReference) -> dict[str, torch.Tensor]:
+    def read(self, reference: ObjectStorageMMReference) -> dict[str, torch.Tensor]:
         """Fetch, bound, verify, and decode one referenced tensor bundle.
 
         A missing, inaccessible or mismatched object raises the same error, so

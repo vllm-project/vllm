@@ -7,9 +7,10 @@ import contextlib
 import hashlib
 import weakref
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping
 from concurrent.futures import Executor
-from typing import Literal, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
+from urllib.parse import urlsplit
 
 import torch
 from pydantic import BaseModel, ConfigDict, Field
@@ -31,6 +32,47 @@ class BaseMMTensorReference(BaseModel):
     nbytes: int = Field(gt=0)
     digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     """Lowercase hex SHA-256 of the object bytes."""
+
+
+class ObjectStorageMMReference(BaseMMTensorReference):
+    """Reference to one processed multimodal tensor bundle in object storage."""
+
+    uri: str = Field(min_length=1, max_length=2048)
+    """Object storage URI (e.g. `s3://bucket/key` or `az://container/blob`)."""
+
+
+class MMTensorReader(Protocol):
+    """Store-specific reader for `ObjectStorageMMReference` objects."""
+
+    def validate(self, reference: ObjectStorageMMReference) -> Any: ...
+
+    def read(self, reference: ObjectStorageMMReference) -> dict[str, torch.Tensor]: ...
+
+
+class MultiStoreMMReader:
+    """Dispatch object-storage tensor references to the configured backend."""
+
+    def __init__(self, readers: Mapping[str, MMTensorReader]) -> None:
+        if not readers:
+            raise ValueError("At least one object-storage reader must be configured")
+        self._readers = {scheme.lower(): reader for scheme, reader in readers.items()}
+
+    def _reader_for(self, reference: ObjectStorageMMReference) -> MMTensorReader:
+        scheme = urlsplit(reference.uri).scheme.lower()
+        reader = self._readers.get(scheme)
+        if reader is None:
+            supported = ", ".join(f"{s}://" for s in sorted(self._readers))
+            raise ValueError(
+                f"Unsupported multimodal tensor URI scheme for {reference.uri!r}; "
+                f"configured scheme(s): {supported}"
+            )
+        return reader
+
+    def validate(self, reference: ObjectStorageMMReference) -> Any:
+        return self._reader_for(reference).validate(reference)
+
+    def read(self, reference: ObjectStorageMMReference) -> dict[str, torch.Tensor]:
+        return self._reader_for(reference).read(reference)
 
 
 class MMTensorTransportError(VLLMUnprocessableEntityError):
