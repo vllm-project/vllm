@@ -88,7 +88,7 @@ async fn render_chat(
 
     let text_request = state
         .chat_processor()
-        .prepare(chat_request, NonZeroU32::MIN, state.text_processor())
+        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
         .await
         .map_err(chat_error_to_status)?
         .text_request;

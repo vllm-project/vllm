@@ -9,7 +9,9 @@ use llm_multimodal::{AudioClip, Modality, PreprocessedEncoderInputs};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
-use super::{AudioModalitySupport, MmModality, MultimodalModelInfo, PreparedMedia};
+use super::{
+    AudioModalitySupport, MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia,
+};
 use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary audio encoder input.
@@ -27,6 +29,7 @@ impl MultimodalModelInfo {
         &self,
         clips: Vec<Arc<AudioClip>>,
         uuids: Vec<Option<String>>,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
         let support = self
             .audio
@@ -38,6 +41,7 @@ impl MultimodalModelInfo {
             Modality::Audio,
             &support.placeholder,
             sources,
+            mm_cache,
             async |misses| {
                 let (clips, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let preprocessed = self.preprocess_audios(support, &clips).await?;
@@ -280,10 +284,16 @@ mod tests {
             mime_type: Some("audio/wav".to_string()),
             uuid: Some("audio-1".to_string()),
         }];
-        info.prepare_multimodal(parts, &mut vec![AUDIO_PAD_ID], ModelDtype::Float32, None)
-            .instrument(mm_request_span(REQUEST_ID))
-            .await
-            .unwrap();
+        info.prepare_multimodal(
+            parts,
+            &mut vec![AUDIO_PAD_ID],
+            ModelDtype::Float32,
+            None,
+            None,
+        )
+        .instrument(mm_request_span(REQUEST_ID))
+        .await
+        .unwrap();
 
         let mut stages = TIMINGS
             .stat()
@@ -316,7 +326,8 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, fetched.audio_uuids).await.unwrap();
+        let prepared =
+            info.prepare_audios(fetched.audios, fetched.audio_uuids, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         assert!(
@@ -357,7 +368,8 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, fetched.audio_uuids).await.unwrap();
+        let prepared =
+            info.prepare_audios(fetched.audios, fetched.audio_uuids, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         // Every replacement token is the soft placeholder; the typed

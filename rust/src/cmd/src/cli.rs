@@ -1234,7 +1234,6 @@ impl SharedRuntimeArgs {
                 // The engine is launched and supervised by another process.
                 manages_engine: false,
                 profiler,
-                mm_processor_cache: None,
             },
         }
     }
@@ -1334,7 +1333,6 @@ impl SharedRuntimeArgs {
                 disable_request_id_randomization: self.disable_request_id_randomization,
                 manages_engine,
                 profiler,
-                mm_processor_cache: None,
             },
         }
     }

@@ -6479,6 +6479,74 @@ async fn render_chat_mm_cache_keys_keep_uuids_apart_from_content_hashes() {
     assert_eq!(uuid_key, format!("uuid:{content_key}"));
 }
 
+/// Render on the engine-backed server returns tensors even with the shm
+/// processor cache: its handles are only readable by the engine's workers,
+/// and nothing would consume them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_bypasses_shm_processor_cache() {
+    use base64::Engine as _;
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 64 << 20,
+            max_object_size: 16 << 20,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let state_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+        move |mut state| {
+            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+            state
+        },
+        |_, _| boxed_test_future(async {}),
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        state,
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let (status, rendered) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": "image-1"}
+            ]}],
+            "max_completion_tokens": 8
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    let kwargs_data = rendered["features"]["kwargs_data"]["image"][0]
+        .as_str()
+        .expect("kwargs_data string");
+    let item = crate::mm_wire::decode_kwargs(
+        &base64::engine::general_purpose::STANDARD.decode(kwargs_data).expect("base64"),
+    )
+    .expect("decode kwargs");
+    assert!(item.contains_key("pixel_values"), "{:?}", item.keys());
+    assert_eq!(
+        cache.cached_len(),
+        0,
+        "render must not put into the shm cache"
+    );
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn non_stream_chat_rejects_when_image_count_exceeds_limit_mm_per_prompt() {
@@ -11248,7 +11316,10 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
         default_ready_response(),
         Arc::new(FakeChatBackend::new()),
-        move |state| state.with_mm_processor_cache(Some(state_cache)),
+        move |mut state| {
+            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+            state
+        },
         |dealer, push| {
             boxed_test_future(async move {
                 let utility = recv_engine_message(dealer).await;

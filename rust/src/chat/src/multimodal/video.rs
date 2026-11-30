@@ -19,7 +19,10 @@ use vllm_engine_core_client::protocol::multimodal::{
 };
 
 use super::timing::MM_STAGE_TARGET;
-use super::{MultimodalModelInfo, PreparedItem, PreparedMedia, VisionModalitySupport, tensor};
+use super::{
+    MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, VisionModalitySupport,
+    tensor,
+};
 use crate::error::{Result, bail_multimodal, multimodal};
 
 /// Forward-kwargs name of the primary video encoder input.
@@ -46,6 +49,7 @@ impl MultimodalModelInfo {
         clips: Vec<Arc<VideoClip>>,
         uuids: Vec<Option<String>>,
         model_dtype: ModelDtype,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
         let support = self
             .video
@@ -61,8 +65,14 @@ impl MultimodalModelInfo {
             }
             Ok(computed.into_iter().unzip())
         };
-        self.prepare_media(Modality::Video, &support.placeholder, sources, compute)
-            .await
+        self.prepare_media(
+            Modality::Video,
+            &support.placeholder,
+            sources,
+            mm_cache,
+            compute,
+        )
+        .await
     }
 
     /// Preprocess one video clip and build its replacement and engine kwargs.
@@ -409,11 +419,12 @@ mod tests {
                 }))],
                 vec![None],
                 ModelDtype::Float32,
+                None,
             )
             .await
             .unwrap();
         let fallback = info
-            .prepare_videos(vec![clip(None)], vec![None], ModelDtype::Float32)
+            .prepare_videos(vec![clip(None)], vec![None], ModelDtype::Float32, None)
             .await
             .unwrap();
 
@@ -483,7 +494,7 @@ mod tests {
         )
         .with_sampling(clip.sampling.clone());
         let prepare = async |clip| {
-            info.prepare_videos(vec![Arc::new(clip)], vec![None], ModelDtype::Float32)
+            info.prepare_videos(vec![Arc::new(clip)], vec![None], ModelDtype::Float32, None)
                 .await
                 .unwrap()
         };

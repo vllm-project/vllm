@@ -1513,6 +1513,7 @@ mod tests {
                 vec![clip(2, "two"), clip(5, "five")],
                 vec![None, None],
                 ModelDtype::Float32,
+                None,
             )
             .await
             .unwrap();

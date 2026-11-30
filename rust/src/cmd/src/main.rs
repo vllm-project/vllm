@@ -224,11 +224,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                     Ok(())
                 })
             } else {
-                let mut config = args.to_frontend_config(handshake_address, &topology);
-                config.engine_core.mm_processor_cache = mm_cache;
+                let config = args.to_frontend_config(handshake_address, &topology);
                 let shutdown = shutdown.clone();
                 tokio::spawn(async move {
-                    let result = config.into_server().serve(shutdown).await;
+                    let result = config
+                        .into_server()
+                        .with_mm_processor_cache(mm_cache)
+                        .serve(shutdown)
+                        .await;
                     if result.is_ok() {
                         info!("OpenAI server shut down gracefully");
                     }

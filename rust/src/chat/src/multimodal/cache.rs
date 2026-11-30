@@ -21,8 +21,12 @@ impl MultimodalModelInfo {
     /// Nemotron-H Omni's image resolution depends on the request token budget,
     /// which the cache key does not include.
     // TODO: use a processor capability flag once llm-multimodal exposes one.
-    fn mm_cache_for(&self, modality: Modality) -> Option<&MmProcessorCache> {
-        let cache = self.mm_processor_cache.as_deref()?;
+    fn mm_cache_for<'a>(
+        &self,
+        modality: Modality,
+        cache: Option<&'a MmProcessorCache>,
+    ) -> Option<&'a MmProcessorCache> {
+        let cache = cache?;
         if modality == Modality::Image
             && self.image.as_ref().is_some_and(|image| {
                 matches!(image.spec.raw.name(), "nemotron_omni" | "nemotron_vl")
@@ -39,11 +43,12 @@ impl MultimodalModelInfo {
         modality: Modality,
         placeholder: &ResolvedPlaceholder,
         sources: Vec<(Source, String)>,
+        mm_cache: Option<&MmProcessorCache>,
         compute: impl AsyncFnOnce(
             Vec<(Source, String)>,
         ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
     ) -> Result<PreparedMedia> {
-        let Some(cache) = self.mm_cache_for(modality) else {
+        let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
             let (replacements, items) = compute(sources).await?;
             return Ok(PreparedMedia::from_preprocessed(
                 modality,
@@ -200,7 +205,7 @@ pub(super) mod tests {
             (test_item(0), Arc::new(test_replacement())),
             NonZeroUsize::MIN,
         );
-        let info = super::super::tests::qwen3_vl_info().with_mm_processor_cache(Some(cache));
+        let info = super::super::tests::qwen3_vl_info();
         let placeholder = &info.image.as_ref().unwrap().placeholder;
         let keys = ["content:a", "uuid:b", "content:hot", "content:a", "uuid:b"];
         let sources = keys.iter().enumerate().map(|(i, key)| (i, key.to_string())).collect();
@@ -209,24 +214,30 @@ pub(super) mod tests {
             items,
             ..
         } = info
-            .prepare_media(Modality::Image, placeholder, sources, async |misses| {
-                assert_eq!(
-                    misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-                    [0, 1, 4]
-                );
-                Ok(misses
-                    .into_iter()
-                    .map(|(i, mm_hash)| {
-                        (
-                            test_replacement(),
-                            PreparedItem {
-                                data: test_item(i as i64),
-                                mm_hash,
-                            },
-                        )
-                    })
-                    .unzip())
-            })
+            .prepare_media(
+                Modality::Image,
+                placeholder,
+                sources,
+                Some(&cache),
+                async |misses| {
+                    assert_eq!(
+                        misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+                        [0, 1, 4]
+                    );
+                    Ok(misses
+                        .into_iter()
+                        .map(|(i, mm_hash)| {
+                            (
+                                test_replacement(),
+                                PreparedItem {
+                                    data: test_item(i as i64),
+                                    mm_hash,
+                                },
+                            )
+                        })
+                        .unzip())
+                },
+            )
             .await
             .unwrap();
 
@@ -258,7 +269,7 @@ pub(super) mod tests {
             .unwrap(),
         );
         shm.set_n_readers(1);
-        let prepare = async |cache| {
+        let prepare = async |cache: Option<&MmProcessorCache>| {
             let media = MediaContentPart::ImageUrl {
                 max_long_side_pixel: None,
                 url: format!("data:image/png;base64,{TEST_PNG_BASE64}").into(),
@@ -267,18 +278,18 @@ pub(super) mod tests {
             };
             let mut tokens = vec![1, QWEN3_IMAGE_PAD_ID, 2, QWEN3_IMAGE_PAD_ID, 3];
             let features = qwen3_vl_info()
-                .with_mm_processor_cache(cache)
                 .prepare_multimodal(
                     vec![media.clone(), media],
                     &mut tokens,
                     ModelDtype::Float32,
                     None,
+                    cache,
                 )
                 .await
                 .unwrap();
             (tokens, features)
         };
-        assert_eq!(prepare(Some(shm)).await, prepare(None).await);
+        assert_eq!(prepare(Some(&shm)).await, prepare(None).await);
     }
 
     /// Both prepares fetch the image. The second one reuses the
@@ -292,7 +303,7 @@ pub(super) mod tests {
         use super::super::tests::{QWEN3_IMAGE_PAD_ID, qwen3_vl_info};
 
         let shm = test_shm_cache();
-        let info = qwen3_vl_info().with_mm_processor_cache(Some(shm.clone()));
+        let info = qwen3_vl_info();
         let prepare = async |uuid| {
             let media_part = MediaContentPart::ImageUrl {
                 max_long_side_pixel: None,
@@ -302,7 +313,13 @@ pub(super) mod tests {
             };
             let mut tokens = vec![1, QWEN3_IMAGE_PAD_ID, 2];
             let [feature] = info
-                .prepare_multimodal(vec![media_part], &mut tokens, ModelDtype::Float32, None)
+                .prepare_multimodal(
+                    vec![media_part],
+                    &mut tokens,
+                    ModelDtype::Float32,
+                    None,
+                    Some(&shm),
+                )
                 .await
                 .unwrap()
                 .try_into()

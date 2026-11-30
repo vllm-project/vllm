@@ -10,7 +10,9 @@ use llm_multimodal::{ImageFrame, Modality, PreprocessedEncoderInputs, VisionPrep
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
-use super::{MmModality, MultimodalModelInfo, PreparedMedia, VisionModalitySupport};
+use super::{
+    MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, VisionModalitySupport,
+};
 use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
@@ -31,6 +33,7 @@ impl MultimodalModelInfo {
         uuids: Vec<Option<String>>,
         model_dtype: ModelDtype,
         preprocessing_context: VisionPreprocessingContext,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
         let support = self
             .image
@@ -42,6 +45,7 @@ impl MultimodalModelInfo {
             Modality::Image,
             &support.placeholder,
             sources,
+            mm_cache,
             async |misses| {
                 let (frames, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let preprocessed =

@@ -76,9 +76,6 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
-    /// SHM multimodal processor cache (P0 sender side), enabled by
-    /// `--mm-processor-cache-type shm`.
-    mm_processor_cache: Option<Arc<MmProcessorCache>>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -709,7 +706,6 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
-            mm_processor_cache: None,
         }))
     }
 
@@ -823,15 +819,6 @@ impl MultimodalModelInfo {
         }))
     }
 
-    /// Attach (or detach) the SHM multimodal processor cache.
-    ///
-    /// With the cache set, repeated media skips preprocessing and ships its
-    /// shm address to the engine instead of the full tensor payload.
-    pub(crate) fn with_mm_processor_cache(mut self, cache: Option<Arc<MmProcessorCache>>) -> Self {
-        self.mm_processor_cache = cache;
-        self
-    }
-
     /// Return the template-visible placeholder token for one modality, when
     /// this model supports it.
     ///
@@ -912,6 +899,7 @@ pub(crate) async fn finalize_rendered_prompt(
     info: Option<&MultimodalModelInfo>,
     model_dtype: ModelDtype,
     max_model_len: Option<usize>,
+    mm_cache: Option<&MmProcessorCache>,
 ) -> Result<(Prompt, Option<MmFeatures>)> {
     let media_parts = extract_media_parts(request, rendered.media_order.as_deref())?;
     if media_parts.is_empty() {
@@ -935,6 +923,7 @@ pub(crate) async fn finalize_rendered_prompt(
             &mut prompt_token_ids,
             model_dtype,
             max_model_len,
+            mm_cache,
         )
         .instrument(mm_request_span(&request.request_id))
         .await?;
@@ -1140,6 +1129,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<()> {
         let start = features
             .iter()
@@ -1162,6 +1152,7 @@ impl MultimodalModelInfo {
                 &mut tail,
                 model_dtype,
                 max_model_len.map(|limit| limit.saturating_sub(start)),
+                mm_cache,
             )
             .await;
         prompt_token_ids.append(&mut tail);
@@ -1193,18 +1184,29 @@ impl MultimodalModelInfo {
     /// size the prompt's images by, less its text tokens. The expanded
     /// prompt's length is validated against `max_model_len` downstream, when
     /// text generation resolves the request's max tokens.
+    ///
+    /// `mm_cache` is the shm processor cache for a request the engine will
+    /// read: cached media skips preprocessing and is sent as its shm address.
+    /// Without it, every item is preprocessed and sent inline.
     pub(crate) async fn prepare_multimodal(
         &self,
         media_parts: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<MmFeatures> {
         if media_parts.is_empty() {
             return Ok(Vec::new());
         }
-        self.prepare_multimodal_timed(media_parts, prompt_token_ids, model_dtype, max_model_len)
-            .await
+        self.prepare_multimodal_timed(
+            media_parts,
+            prompt_token_ids,
+            model_dtype,
+            max_model_len,
+            mm_cache,
+        )
+        .await
     }
 
     /// Timed body of [`Self::prepare_multimodal`]; each stage is a `tracing`
@@ -1221,6 +1223,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
@@ -1235,16 +1238,20 @@ impl MultimodalModelInfo {
                     fetched.image_uuids,
                     model_dtype,
                     vision_context,
+                    mm_cache,
                 )
                 .await?,
             );
         }
         if !fetched.videos.is_empty() {
-            prepared
-                .push(self.prepare_videos(fetched.videos, fetched.video_uuids, model_dtype).await?);
+            prepared.push(
+                self.prepare_videos(fetched.videos, fetched.video_uuids, model_dtype, mm_cache)
+                    .await?,
+            );
         }
         if !fetched.audios.is_empty() {
-            prepared.push(self.prepare_audios(fetched.audios, fetched.audio_uuids).await?);
+            prepared
+                .push(self.prepare_audios(fetched.audios, fetched.audio_uuids, mm_cache).await?);
         }
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
@@ -1622,12 +1629,16 @@ mod tests {
         use super::cache::{TEST_PNG_BASE64, is_address_item, test_shm_cache};
 
         let cache = test_shm_cache();
-        let info = qwen3_vl_info().with_mm_processor_cache(Some(Arc::clone(&cache)));
-        let processor = ChatRequestProcessor::new(
-            Arc::new(MmTestBackend { info }),
-            Some(ModelDtype::Float32),
-            Some(4096),
-        );
+        let processor = ChatRequestProcessor {
+            mm_processor_cache: Some(Arc::clone(&cache)),
+            ..ChatRequestProcessor::new(
+                Arc::new(MmTestBackend {
+                    info: qwen3_vl_info(),
+                }),
+                Some(ModelDtype::Float32),
+                Some(4096),
+            )
+        };
         let request = ChatRequest {
             messages: vec![ChatMessage::user(vec![
                 ChatContentPart::text("describe"),
@@ -1844,7 +1855,7 @@ mod tests {
             };
             let mut tokens = vec![11, QWEN3_IMAGE_PAD_ID, 12];
             let mut features = info
-                .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None)
+                .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
                 .await
                 .unwrap();
             features.remove(0).data
@@ -1964,7 +1975,7 @@ mod tests {
         tokens.push(1018);
 
         let features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None)
+            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
             .await
             .unwrap();
         assert_eq!(features.len(), 1);
@@ -2013,6 +2024,7 @@ mod tests {
         /// placeholder length and patch count.
         async fn prepare(
             info: &MultimodalModelInfo,
+            cache: &MmProcessorCache,
             max_model_len: Option<usize>,
         ) -> (usize, usize) {
             let mut tokens = vec![11; 100];
@@ -2023,6 +2035,7 @@ mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     max_model_len,
+                    Some(cache),
                 )
                 .await
                 .unwrap();
@@ -2035,18 +2048,19 @@ mod tests {
             (feature.mm_position.length, pixel_values.shape[0])
         }
 
-        let info = nemotron_omni_info().with_mm_processor_cache(Some(cache::test_shm_cache()));
+        let info = nemotron_omni_info();
+        let cache = cache::test_shm_cache();
         // Without a budget, or with one the image fits beside the 100 text
         // tokens, it keeps its 30x40 patch grid: 300 tokens inside `<img>`.
-        assert_eq!(prepare(&info, None).await, (302, 1200));
-        assert_eq!(prepare(&info, Some(404)).await, (302, 1200));
+        assert_eq!(prepare(&info, &cache, None).await, (302, 1200));
+        assert_eq!(prepare(&info, &cache, Some(404)).await, (302, 1200));
         // 303 tokens left, one short of those 300 plus the tiler's 4-token
         // reserve: the grid shrinks to 30x38.
-        assert_eq!(prepare(&info, Some(403)).await, (287, 1140));
+        assert_eq!(prepare(&info, &cache, Some(403)).await, (287, 1140));
         // No room left: the image still gets the minimum grid of 28x36, as
         // Python's tiler does, and the length check refuses the prompt
         // downstream.
-        assert_eq!(prepare(&info, Some(100)).await, (254, 1008));
+        assert_eq!(prepare(&info, &cache, Some(100)).await, (254, 1008));
     }
 
     /// One flat preprocessing batch is split into per-image engine items,
@@ -2068,6 +2082,7 @@ mod tests {
                 vec![small, png_640x480()],
                 &mut tokens,
                 ModelDtype::Float32,
+                None,
                 None,
             )
             .await
@@ -2130,7 +2145,13 @@ mod tests {
         let mut tokens = vec![11; 100];
         tokens.push(1018);
         let features = info
-            .prepare_multimodal(vec![png_640x480()], &mut tokens, ModelDtype::Float32, None)
+            .prepare_multimodal(
+                vec![png_640x480()],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(tokens.len(), 402);
@@ -2151,6 +2172,7 @@ mod tests {
             &mut tokens,
             ModelDtype::Float32,
             Some(402 + 303),
+            None,
         )
         .await
         .unwrap();
@@ -2181,6 +2203,7 @@ mod tests {
                 vec![png_640x480()],
                 &mut tokens,
                 ModelDtype::Float32,
+                None,
                 None,
             )
             .await
@@ -2407,7 +2430,7 @@ mod tests {
             AudioSource::InlineBytes,
             "audio".to_owned(),
         ));
-        let prepared = info.prepare_audios(vec![audio], vec![None]).await.unwrap();
+        let prepared = info.prepare_audios(vec![audio], vec![None], None).await.unwrap();
         assert_eq!(prepared.replacements[0].tokens, [201463, 200038, 201464]);
 
         let frame_len = 3 * 28 * 28;
@@ -2429,8 +2452,10 @@ mod tests {
             "video".to_owned(),
             2.0,
         ));
-        let prepared =
-            info.prepare_videos(vec![clip], vec![None], ModelDtype::Float32).await.unwrap();
+        let prepared = info
+            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .await
+            .unwrap();
         let token_ids =
             prepared.replacements[0].tokens.iter().map(|&id| id as u32).collect::<Vec<_>>();
         // Two frames uniformly sampled at 2 fps with temporal_patch_size=2
@@ -2619,7 +2644,7 @@ mod tests {
         );
 
         let error = info
-            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32)
+            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32, None)
             .await
             .err()
             .expect("video input should be rejected");
@@ -2628,7 +2653,7 @@ mod tests {
         // The checkpoint does not declare audio, so the model itself does not
         // take it.
         let error = info
-            .prepare_audios(Vec::new(), Vec::new())
+            .prepare_audios(Vec::new(), Vec::new(), None)
             .await
             .err()
             .expect("audio input should be rejected");
@@ -3118,7 +3143,7 @@ mod tests {
         tokens.extend([HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID]);
 
         let features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None)
+            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
             .await
             .unwrap();
 
@@ -3239,8 +3264,10 @@ mod tests {
             "clip".to_string(),
             2.0,
         ));
-        let prepared =
-            info.prepare_videos(vec![clip], vec![None], ModelDtype::Float32).await.unwrap();
+        let prepared = info
+            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .await
+            .unwrap();
 
         // 512x512 frames survive adaptive_resize; each frame's 32x32 patch
         // grid merges to 16 x (16 + 1 newline) = 272 embed tokens, and the
