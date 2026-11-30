@@ -278,6 +278,43 @@ Notes:
 - Ray actors are not bound by the multiprocessing executable wrapper. Enabling automatic NUMA binding for Ray requires a separate actor-launch implementation.
 - In containerized environments, NUMA policy syscalls may require extra permissions, such as `--cap-add SYS_NICE` when running via `docker run`.
 
+### EngineCore Thread Affinity
+
+`--engine-core-cpus` gives the busy loop of each `EngineCore` process a CPU core
+of its own. It is off by default.
+
+The `EngineCore` busy loop schedules and drives every engine step. It shares its
+process with threads that receive and deserialize requests, send outputs, and
+serve KV connectors. `--numa-bind*` chooses CPUs per process, so these threads
+can be scheduled on the busy loop's core and delay steps under high request
+rates.
+
+Pass one CPU list per local data parallel rank (one list without data
+parallelism), in the same syntax as `--numa-bind-cpus`:
+
+- The busy-loop thread is pinned to the first CPU of its list.
+- All other threads of that `EngineCore` process run on the remaining CPUs of
+  the list. SMT siblings of the first CPU are left unused, so the busy loop has
+  a physical core to itself.
+- A list with a single CPU pins the whole process to that CPU.
+
+```bash
+# Two local DP ranks: busy loops on CPUs 8 and 12, other EngineCore threads on
+# CPUs 9-11 and 13-15, GPU workers on CPUs 0-3 and 4-7
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --data-parallel-size 2 \
+  --numa-bind-nodes 0 0 \
+  --numa-bind-cpus 0-3 4-7 \
+  --engine-core-cpus 8-11 12-15
+```
+
+Notes:
+
+- The option is independent of `--numa-bind*` and does not change memory policy. Use CPUs on the NUMA node of the rank's GPUs, and keep them out of the workers' CPU lists.
+- Threads are placed once the engine has started its workers and again every 10 seconds, because a new thread starts on its creator's CPUs. This replaces any affinity that a library set for its own threads in the `EngineCore` process.
+- Linux only. It applies to `EngineCore` processes started by the multiprocessing launcher: it has no effect on an in-process engine and is rejected with the Ray data parallel backend.
+- If the kernel rejects a CPU list, for example because the CPUs are outside the container's cpuset, vLLM logs a warning and leaves the busy loop unpinned. The same applies to a local rank that has no list.
+
 ### CPU Backend Thread Affinity
 
 The CPU backend uses a different mechanism from `--numa-bind`. CPU execution is
