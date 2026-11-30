@@ -634,6 +634,28 @@ def calculate_metrics_for_embeddings(
     return metrics
 
 
+def _pooling_result(
+    metrics: EmbedBenchmarkMetrics,
+    outputs: list[RequestFuncOutput],
+    dur_s: float,
+    goodput_config_dict: dict[str, float],
+) -> dict[str, Any]:
+    return {
+        "duration": dur_s,
+        "completed": metrics.completed,
+        "total_input_tokens": metrics.total_input,
+        "total_input_sequences": metrics.total_input_sequences,
+        "request_throughput": metrics.request_throughput,
+        "request_goodput": metrics.request_goodput if goodput_config_dict else None,
+        "input_sequence_throughput": metrics.input_sequence_throughput,
+        "total_token_throughput": metrics.total_token_throughput,
+        "input_lens": [output.prompt_len for output in outputs],
+        "latencies": [output.latency for output in outputs],
+        "queue_times": [output.client_queue_time for output in outputs],
+        "errors": [output.error for output in outputs],
+    }
+
+
 def calculate_metrics(
     input_requests: list[SampleRequest],
     outputs: list[RequestFuncOutput],
@@ -1419,20 +1441,9 @@ async def benchmark(
             "rtfx": metrics.rtfx,
         }
     else:
-        result = {
-            "duration": benchmark_duration,
-            "completed": metrics.completed,
-            "total_input_tokens": metrics.total_input,
-            "total_input_sequences": metrics.total_input_sequences,
-            "request_throughput": metrics.request_throughput,
-            "request_goodput": metrics.request_goodput if goodput_config_dict else None,
-            "input_sequence_throughput": metrics.input_sequence_throughput,
-            "total_token_throughput": metrics.total_token_throughput,
-            "input_lens": [output.prompt_len for output in outputs],
-            "latencies": [output.latency for output in outputs],
-            "queue_times": [output.client_queue_time for output in outputs],
-            "errors": [output.error for output in outputs],
-        }
+        result = _pooling_result(
+            metrics, outputs, benchmark_duration, goodput_config_dict
+        )
 
     result.update(_get_server_metrics_results(outputs))
 

@@ -6,6 +6,7 @@ import pytest
 
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncOutput
 from vllm.benchmarks.serve import (
+    _pooling_result,
     calculate_metrics_for_embeddings,
     check_goodput_args,
 )
@@ -25,6 +26,9 @@ def test_pooling_e2el_goodput():
     assert metrics.completed == 2
     assert metrics.request_throughput == pytest.approx(2.0)
     assert metrics.request_goodput == pytest.approx(1.0)
+
+    result = _pooling_result(metrics, outputs, 1.0, {"e2el": 100})
+    assert result["request_goodput"] == pytest.approx(1.0)
 
 
 def test_pooling_goodput_rejects_ttft_and_tpot():
