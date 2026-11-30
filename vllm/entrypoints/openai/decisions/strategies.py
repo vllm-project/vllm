@@ -18,6 +18,7 @@ from functools import cached_property, partial
 from typing import Any, ClassVar, TypeVar
 
 import numpy as np
+import regex as re
 import torch
 from PIL import Image
 
@@ -44,6 +45,7 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
+from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
@@ -264,7 +266,7 @@ class NextTokenStrategy(ReadStrategy):
     it is prefilled once."""
 
     #: Images are shrunk to at most this many pixels before the processor.
-    max_image_pixels: ClassVar[int | None] = None
+    max_image_pixels: int | None = None
 
     def __init__(self, context: ReadContext):
         super().__init__(context)
@@ -441,12 +443,16 @@ class NextTokenStrategy(ReadStrategy):
         logprobs: list[float],
         position: int = 0,
         usage: bool = True,
+        temperature: float = 1.0,
     ) -> QuestionRead:
-        """The answer at `position`. Only a read with `usage` counts tokens."""
+        """The answer at `position`, its label scores divided by `temperature`.
+        Only a read with `usage` counts tokens."""
         token_ids = result.outputs[0].token_ids
         remaining = iter(logprobs)
         read = QuestionRead(
-            probs=label_softmax([max(next(remaining) for _ in g) for g in groups]),
+            probs=label_softmax(
+                [max(next(remaining) for _ in g) / temperature for g in groups]
+            ),
             label_mass=sum(math.exp(lp) for lp in logprobs),
             argmax_is_label=len(token_ids) > position
             and any(token_ids[position] in g for g in groups),
@@ -508,9 +514,15 @@ class NextTokenStrategy(ReadStrategy):
         )
 
         return [
-            self._question_read(r.result, groups, r.logprobs)
-            for groups, r in zip(slots, label_reads)
+            self._question_read(
+                r.result, groups, r.logprobs, temperature=self._temperature(q)
+            )
+            for q, groups, r in zip(questions, slots, label_reads)
         ]
+
+    def _temperature(self, question: Question) -> float:
+        """What a question's label scores are divided by."""
+        return 1.0
 
 
 class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
@@ -839,6 +851,67 @@ class LiquidStrategy(NextTokenStrategy):
             )
         # A null state leaves the images, or the question alone, as the prompt.
         return f"{state}\n\n\nQUESTION:\n{ask}" if state else ask
+
+
+class LiquidD1Strategy(LiquidStrategy):
+    """LiquidAI d1 models on LFM3-VL. Each read is one prompt the model reads
+    both ways, and its label scores go through the checkpoint's
+    `calibration.json` temperature, as its `runner.py` reads them. A zero-width
+    space after the first character of a special token's text keeps the
+    caller's text from closing the turn, as its `prompt.plain` does."""
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        model_config = context.engine_client.model_config
+        self.max_image_pixels = model_config.hf_config.d1_vision_max_pixels
+        calibration = (
+            get_hf_file_to_dict(
+                "calibration.json", model_config.model, model_config.revision
+            )
+            or {}
+        )
+        self.temperatures: dict[str, float] = calibration.get("temperatures", {})
+        self.default_temperature: float = calibration.get("default", 1.0)
+        tokenizer = self._tokenizer()
+        added = getattr(tokenizer, "added_tokens_decoder", {}).values()
+        specials = {
+            t
+            for t in [*tokenizer.all_special_tokens]
+            + [t.content for t in added if t.special]
+            if len(t) > 1
+        }
+        self.specials = re.compile(
+            "|".join(map(re.escape, sorted(specials, key=len, reverse=True)))
+        )
+
+    def _content(self, state: str, question: Question) -> str:
+        content, n = super()._content(state, question), 1
+        while n:
+            content, n = self.specials.subn(
+                lambda m: f"{m[0][0]}\u200b{m[0][1:]}", content
+            )
+        return content
+
+    def _sampling_params(
+        self, label_ids: list[int], prompt_ids: list[int]
+    ) -> SamplingParams:
+        params = super()._sampling_params(label_ids, prompt_ids)
+        params.extra_args = {PREFIX_LM_LEN: len(prompt_ids)}
+        return params
+
+    def _temperature(self, question: Question) -> float:
+        k = len(question.options)
+        if question.type.name == "noul":
+            bucket = "noul"
+        elif question.type.name == "score":
+            bucket = f"score:{k}"
+        elif k <= 3:
+            bucket = "choice:small"
+        elif k <= 8:
+            bucket = "choice:mid"
+        else:
+            bucket = "choice:large"
+        return self.temperatures.get(bucket, self.default_temperature)
 
 
 class JointSchemaStrategy(ReadStrategy):
@@ -1639,6 +1712,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Gemma4ForSlotDecision": SlotLMStrategy,
     "Gemma4UnifiedForConditionalGeneration": NextTokenStrategy,
     "Lfm2VlForConditionalGeneration": LiquidStrategy,
+    "Lfm3VlForD1Decision": LiquidD1Strategy,
     "Qwen3ForCausalLM": NextTokenStrategy,
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
     "Qwen3_5ForSlotDecision": SlotLMStrategy,
