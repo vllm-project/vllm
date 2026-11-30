@@ -63,13 +63,37 @@ _CACHED_MARKER_KEY = "_vllm_space_marker_cache"
 _NOT_CACHED = "__not_computed__"
 
 
+def _decoder_strips_marker(config: dict, marker: str) -> bool:
+    """Whether decode() turns the marker into a space and strips the first one.
+
+    A Prepend normalizer only describes encoding. Without such a decoder,
+    decode() keeps the marker, so no space was dropped.
+    """
+    decoder = config.get("decoder") or {}
+    steps = decoder.get("decoders", [decoder])
+    replaces = any(
+        step.get("type") == "Replace"
+        and (step.get("pattern") or {}).get("String") == marker
+        and step.get("content") == " "
+        for step in steps
+    )
+    strips = any(
+        step.get("type") == "Strip"
+        and step.get("content") == " "
+        and step.get("start", 0) >= 1
+        for step in steps
+    )
+    return replaces and strips
+
+
 def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
     """Read the space marker from the tokenizer's config.
 
     SentencePiece-based tokenizers (Llama, Mistral, T5) have a replacement
     character whose leading instance gets stripped by decode(). Newer
     tokenizer.json files declare it in a Metaspace pre_tokenizer; older
-    Llama-style ones in a Prepend normalizer. ByteLevel (GPT-2),
+    Llama-style ones in a Prepend normalizer, whose decoder turns it back
+    into a space and strips the first one. ByteLevel (GPT-2),
     BertPreTokenizer (BERT), and others do not have this issue.
 
     Returns the marker character, or None if decode() is safe for single
@@ -102,7 +126,9 @@ def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
                 norm = config.get("normalizer") or {}
                 for sub in norm.get("normalizers", [norm]):
                     if sub.get("type") == "Prepend":
-                        result = sub.get("prepend") or None
+                        marker = sub.get("prepend")
+                        if marker and _decoder_strips_marker(config, marker):
+                            result = marker
                         break
 
     setattr(tokenizer, _CACHED_MARKER_KEY, result)

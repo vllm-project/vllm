@@ -6,6 +6,8 @@ strips, whichever part of tokenizer.json holds the "▁" marker."""
 from functools import partial
 
 import pytest
+from tokenizers import Tokenizer, models, normalizers
+from transformers import TokenizersBackend
 
 from vllm import SamplingParams
 from vllm.tokenizers import get_tokenizer
@@ -25,6 +27,18 @@ def test_space_prefixed_piece_keeps_its_space(model):
     tokenizer = get_tokenizer(model)
     token_ids = tokenizer.convert_tokens_to_ids(["▁true", "true"])
     assert convert_ids_list_to_tokens(tokenizer, token_ids) == [" true", "true"]
+
+
+def test_prepend_marker_without_space_decoder_stays_literal():
+    # A Prepend normalizer alone does not mean decode() turns the marker into
+    # a space and strips it. Without such a decoder, the marker stays literal.
+    vocab = {"<unk>": 0, "▁": 1, "a": 2, "▁a": 3}
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[("▁", "a")], unk_token="<unk>"))
+    backend.normalizer = normalizers.Sequence(
+        [normalizers.Prepend("▁"), normalizers.Replace(" ", "▁")]
+    )
+    tokenizer = TokenizersBackend(tokenizer_object=backend, unk_token="<unk>")
+    assert convert_ids_list_to_tokens(tokenizer, [1, 3, 2]) == ["▁", "▁a", "a"]
 
 
 def test_prompt_logprob_tokens_keep_spaces(vllm_runner):
