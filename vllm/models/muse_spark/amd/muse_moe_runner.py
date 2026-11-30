@@ -22,10 +22,15 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
+    FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+    aiter_triton_kernel_w4a16_moe_forward,
 )
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
@@ -76,6 +81,8 @@ from vllm.models.muse_spark.common.moe import (
 from vllm.models.muse_spark.common.ops.fused_finalize import (
     fused_post_expert_finalize,
 )
+
+logger = init_logger(__name__)
 
 _FINALIZE_CHUNK_ELEMS = 32 * 1024 * 1024
 # Below this, one custom all-reduce beats the two-RCCL-kernel RS + AG pair.
@@ -626,6 +633,149 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
         )
 
 
+def _use_w4a16_mxfp4_experts() -> bool:
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942() and rocm_aiter_ops.is_enabled()
+
+
+class MuseSparkAiterW4A16Experts(_RouteOutputHandoff, mk.FusedMoEExpertsModular):
+    """gfx942 MXFP4 experts (AITER Triton W4A16), unweighted output per route."""
+
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        quant_config: FusedMoEQuantConfig,
+    ) -> None:
+        super().__init__(moe_config, quant_config)
+        if not isinstance(quant_config, MuseSparkQuarkOCPMXMoEQuantConfig):
+            raise TypeError(
+                "MuseSparkAiterW4A16Experts requires MuseSparkQuarkOCPMXMoEQuantConfig."
+            )
+        if quant_config.post_expert_norm_fn is None:
+            raise ValueError("Muse Spark post-expert norm is not configured.")
+        try:
+            from aiter.ops.triton.moe.moe_routing import routing
+        except ImportError:
+            from aiter.ops.triton.moe_routing import routing
+        if getattr(routing, "_USE_HERD", False):
+            raise NotImplementedError(
+                "Muse Spark W4A16 MXFP4 experts are incompatible with "
+                "AITER_TRITON_USE_HERD."
+            )
+
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        return True
+
+    @staticmethod
+    def activation_format() -> mk.FusedMoEActivationFormat:
+        return mk.FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        return _use_w4a16_mxfp4_experts()
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return False
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (weight_key, activation_key) == (kMxfp4Static, None)
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return activation == MoEActivation.SILU
+
+    @staticmethod
+    def _supports_parallel_config(
+        moe_parallel_config: FusedMoEParallelConfig,
+    ) -> bool:
+        return not moe_parallel_config.use_ep and moe_parallel_config.dp_size == 1
+
+    def workspace_shapes(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        topk: int,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        activation: MoEActivation,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        return (0,), (0,), (M, topk, K)
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        if apply_router_weight_on_input:
+            raise NotImplementedError(
+                "Muse Spark requires router weights after the post-expert norm."
+            )
+        if expert_map is not None:
+            raise NotImplementedError(
+                "Muse Spark W4A16 MXFP4 experts do not support expert parallelism."
+            )
+
+        num_tokens, top_k = topk_ids.shape
+        hidden_dim = hidden_states.shape[-1]
+        num_routes = num_tokens * top_k
+        expanded_hidden_states = take_expanded(hidden_states, top_k)
+        if expanded_hidden_states is None:
+            expanded_hidden_states = hidden_states.repeat_interleave(top_k, dim=0)
+
+        # One-hot top-1 logits give a unit softmax gate, keeping GEMM2 unweighted.
+        route_logits = torch.zeros(
+            (num_routes, global_num_experts),
+            dtype=expanded_hidden_states.dtype,
+            device=expanded_hidden_states.device,
+        )
+        route_logits.scatter_(1, topk_ids.reshape(num_routes, 1).long(), 1.0)
+
+        route_output = aiter_triton_kernel_w4a16_moe_forward(
+            hidden_states=expanded_hidden_states,
+            w1=w1,
+            w2=w2,
+            gating_output=route_logits,
+            topk=1,
+            renormalize=True,
+            activation=activation,
+            quant_config=self.quant_config,
+            global_num_experts=global_num_experts,
+        )
+        self._park_route_output(route_output.view(num_tokens, top_k, hidden_dim))
+
+    def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
+        quant_config = self.quant_config
+        assert isinstance(quant_config, MuseSparkQuarkOCPMXMoEQuantConfig)
+        assert quant_config.post_expert_norm_fn is not None
+        return MuseSparkTopKWeightAndReduce(
+            quant_config.post_expert_norm_fn,
+            pre_norm_all_reduce=self.moe_config.moe_parallel_config.tp_size > 1,
+            take_route_output=self._take_route_output,
+        )
+
+
 class MuseSparkQuarkW8A8Fp8FusedMoE(QuarkW8A8Fp8MoEMethod):
     """Quark W8A8 FP8 method using route-preserving Triton experts."""
 
@@ -662,7 +812,7 @@ class MuseSparkQuarkW8A8Fp8FusedMoE(QuarkW8A8Fp8MoEMethod):
 
 
 class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
-    """Quark W4A4 method using route-preserving stock AITER experts."""
+    """Quark MXFP4 method: CK W4A4 on gfx950, Triton W4A16 on gfx942."""
 
     def __init__(
         self,
@@ -677,13 +827,30 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
                 "Muse Spark MXFP4 on ROCm requires Quark OCP W4A4 with "
                 f"dynamic MXFP4 activations; got {self.ocp_mx_scheme!r}."
             )
-        if self.mxfp4_backend is not Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
-            raise NotImplementedError(
-                "Muse Spark MXFP4 on ROCm requires the "
-                "AITER_MXFP4_MXFP4 backend; got "
-                f"{self.mxfp4_backend.value}."
+        if self.mxfp4_backend is Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
+            self.experts_cls = MuseSparkAiterExperts
+        elif _use_w4a16_mxfp4_experts() and moe.moe_backend in (
+            "auto",
+            "aiter",
+            "aiter_triton_mxfp4_bf16",
+        ):
+            if moe.moe_parallel_config.use_ep:
+                raise NotImplementedError(
+                    "Muse Spark W4A16 MXFP4 experts on gfx942 do not support "
+                    "expert parallelism."
+                )
+            logger.info_once(
+                "Muse Spark MXFP4 on gfx942: using AITER Triton W4A16 experts "
+                "(replacing %s).",
+                self.mxfp4_backend.value,
             )
-        self.experts_cls = MuseSparkAiterExperts
+            self.mxfp4_backend = Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+            self.experts_cls = MuseSparkAiterW4A16Experts
+        else:
+            raise NotImplementedError(
+                "Muse Spark MXFP4 on ROCm requires AITER_MXFP4_MXFP4 (gfx950) "
+                f"or AITER Triton W4A16 (gfx942); got {self.mxfp4_backend.value}."
+            )
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
@@ -962,6 +1129,7 @@ __all__ = [
     "MuseMoERunner",
     "MuseSparkRouter",
     "MuseSparkAiterExperts",
+    "MuseSparkAiterW4A16Experts",
     "MuseSparkQuarkFp8MoEQuantConfig",
     "MuseSparkQuarkOCPMXFusedMoE",
     "MuseSparkQuarkW8A8Fp8FusedMoE",
