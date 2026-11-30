@@ -517,9 +517,24 @@ def test_chunk_gdn_checkpoints_match_prefix_state(state_dtype: torch.dtype) -> N
     starts = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
     running = torch.tensor([1, 2], dtype=torch.int32)
 
-    def run(tensors, pool, starts, running, **kwargs):
+    def run(
+        tensors, pool, starts, running, checkpoint_offsets=None, checkpoint_slots=None
+    ):
+        q, k, v, g, beta = tensors
         return ops.chunk_gated_delta_rule_cpu(
-            *tensors, pool, True, starts, False, True, running, **kwargs
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pool,
+            True,
+            starts,
+            False,
+            True,
+            running,
+            checkpoint_offsets=checkpoint_offsets,
+            checkpoint_slots=checkpoint_slots,
         )[0]
 
     ref_final = original.clone()
