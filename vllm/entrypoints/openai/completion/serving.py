@@ -7,7 +7,7 @@ import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
-from typing import cast
+from typing import NamedTuple, cast
 
 from fastapi import Request
 
@@ -138,6 +138,14 @@ def _has_untrimmed_source_offsets(tokenizer: TokenizerLike) -> bool:
     return True
 
 
+class _EchoFallback(NamedTuple):
+    special_tokens_mask: list[int]
+    last_source: int
+
+
+_PromptOffsets = list[int] | _EchoFallback | None
+
+
 def _get_prompt_text_offsets(
     tokenizer: TokenizerLike | None,
     token_ids: list[int],
@@ -145,7 +153,7 @@ def _get_prompt_text_offsets(
     *,
     prompt_input: EngineInput | None = None,
     source_text: str | None = None,
-) -> list[int] | None:
+) -> _PromptOffsets:
     """Return prompt starts and the continuation boundary in echoed text."""
     if tokenizer is None or not token_ids:
         return None
@@ -207,7 +215,11 @@ def _get_prompt_text_offsets(
     # tokens can still be matched as zero-width slots.
     if untrimmed_source is None:
         untrimmed_source = _has_untrimmed_source_offsets(tokenizer)
-    if not untrimmed_source and pieces is None:
+    if (
+        not untrimmed_source
+        and pieces is None
+        and set(tokenizer.all_special_ids).isdisjoint(token_ids)
+    ):
         return None
     if untrimmed_source and source_offsets is not None:
         source_mask = [int(start == end == 0) for start, end in source_offsets]
@@ -251,6 +263,12 @@ def _get_prompt_text_offsets(
                     return _get_source_text_offsets(
                         text, encoding_offsets, special_tokens_mask
                     )
+                if any(special_tokens_mask) and 0 in special_tokens_mask:
+                    # Let the formatter use the token strings it already reports.
+                    return _EchoFallback(
+                        special_tokens_mask,
+                        len(token_ids) - 1 - special_tokens_mask[::-1].index(0),
+                    )
     return None
 
 
@@ -261,7 +279,7 @@ async def _get_prompt_text_offsets_async(
     *,
     prompt_input: EngineInput,
     source_text: str | None,
-) -> list[int] | None:
+) -> _PromptOffsets:
     return await make_async(_get_prompt_text_offsets, executor=renderer._executor)(
         renderer.tokenizer,
         token_ids,
@@ -520,7 +538,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
             async for i, res in result_generator:
                 final_res_batch[i] = res
 
-            prompt_text_offsets: list[list[int] | None] = []
+            prompt_text_offsets: list[_PromptOffsets] = []
             for i, final_res in enumerate(final_res_batch):
                 assert final_res is not None
 
@@ -639,7 +657,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
             stream_options, self.enable_force_include_usage
         )
 
-        prompt_text_offsets: dict[int, list[int] | None] = {}
+        prompt_text_offsets: dict[int, _PromptOffsets] = {}
         last_res: RequestOutput | None = None
         first_content_token_ts: float | None = None
         try:
@@ -989,7 +1007,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         *,
         prompt_echo_masks: list[list[bool] | None] | None = None,
-        prompt_text_offsets: list[list[int] | None] | None = None,
+        prompt_text_offsets: list[_PromptOffsets] | None = None,
     ) -> CompletionResponse:
         choices: list[CompletionResponseChoice] = []
         # Echo-only requests still sample one token internally; it is not part
@@ -1177,7 +1195,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
         logprob_token_ids: list[int] | None = None,
         initial_text_offset: int = 0,
         return_as_token_id: bool | None = None,
-        prompt_text_offsets: list[int] | None = None,
+        prompt_text_offsets: _PromptOffsets = None,
         prompt_text_boundary: tuple[int, int] | None = None,
     ) -> CompletionLogProbs:
         """Create logprobs for OpenAI Completion API."""
@@ -1193,6 +1211,10 @@ class OpenAIServingCompletion(GenerateBaseServing):
             if return_as_token_id is not None
             else self.return_tokens_as_token_ids
         )
+        fallback = None
+        if isinstance(prompt_text_offsets, _EchoFallback):
+            fallback = prompt_text_offsets
+            prompt_text_offsets = None
         for i, token_id in enumerate(token_ids):
             step_top_logprobs = top_logprobs[i]
             if step_top_logprobs is None:
@@ -1267,8 +1289,26 @@ class OpenAIServingCompletion(GenerateBaseServing):
             elif len(out_text_offset) == 0:
                 out_text_offset.append(initial_text_offset)
             else:
-                out_text_offset.append(out_text_offset[-1] + last_token_len)
-            last_token_len = len(token)
+                start = out_text_offset[-1] + last_token_len
+                if (
+                    prompt_text_boundary is not None
+                    and not should_return_as_token_id
+                    and i < prompt_text_boundary[0]
+                ):
+                    end = initial_text_offset + prompt_text_boundary[1]
+                    start = (
+                        end
+                        if fallback and i > fallback.last_source
+                        else min(start, end)
+                    )
+                out_text_offset.append(start)
+            last_token_len = (
+                0
+                if fallback
+                and i < len(fallback.special_tokens_mask)
+                and fallback.special_tokens_mask[i]
+                else len(token)
+            )
 
         return CompletionLogProbs(
             text_offset=out_text_offset,
