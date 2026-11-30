@@ -103,7 +103,10 @@ The `check-dead-code` hook runs [`unref`](https://github.com/Apakottur/unref) ov
 Suppress intentional definitions (such as external plugin APIs or GC reference
 pins) inline with `# unref: ignore[<code>]`, and run
 `uvx --from unref==0.6.2 --with regex python tools/pre_commit/check_dead_code.py --prune-allowlist`
-after cleaning up entries in `tools/pre_commit/dead_code_allowlist.txt`.
+after cleaning up entries in `tools/pre_commit/dead_code_allowlist.txt`. If
+concurrent PRs remove a helper's last remaining callers and cause `main` to flag
+it as unused, delete the newly orphaned definition (or add
+`# unref: ignore[<code>]` if intentionally kept).
 
 !!! tip "Tips"
     You can manually run the `pre-commit` hooks using:

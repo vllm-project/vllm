@@ -34,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import regex as re
@@ -194,8 +194,12 @@ RPC_TARGET_PATHS: tuple[str, ...] = (
 
 _FINDING_RE = re.compile(r"^(.+?):(\d+):(\d+): ([a-z][a-z0-9-]*) '(.*)'$")
 _QUALNAME_RE = re.compile(r"^(vllm(?:\.[a-zA-Z0-9_]+)+)\.([A-Za-z_][a-zA-Z0-9_]+)$")
+_SYMBOL_QUALNAME_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"
+)
 _RPC_CALL_RE = re.compile(
-    rb"""(?:collective_rpc|call_utility|instruction\s*=)\s*\(?\s*['"]([a-zA-Z_][a-zA-Z0-9_]*)['"]"""
+    rb"(?:(?:collective_rpc|call_utility)\w*\s*\(\s*(?:method\s*=\s*)?"
+    rb"|instruction\s*=\s*)['\"]([a-zA-Z_][a-zA-Z0-9_]*)['\"]"
 )
 _REGISTER_DECORATOR_RE = re.compile(
     rb"^\s*@([a-zA-Z0-9_.]+\.(?:register_impl|register_fake|register_input_generator))\b",
@@ -206,8 +210,8 @@ ALLOWLIST_HEADER = """# Allowlist for tools/pre_commit/check_dead_code.py
 #
 # Pre-existing unused-code findings under `vllm/` (excluding `vllm/models/`
 # and `vllm/third_party/`), captured when the check was first added so the
-# gate starts green. Entries are line-number-independent `<path>:<code>:<name>`
-# keys and are meant only to shrink over time.
+# gate starts green. Entries are line-number-independent
+# `<path>:<code>:<qualname>` keys and are meant only to shrink over time.
 #
 # Rules:
 #   * Do not add new entries to unblock a PR. Delete the unused code, or add
@@ -217,6 +221,8 @@ ALLOWLIST_HEADER = """# Allowlist for tools/pre_commit/check_dead_code.py
 #       uvx --from unref==0.6.2 --with regex python \\
 #           tools/pre_commit/check_dead_code.py --prune-allowlist
 """
+
+_SCOPE_NODES = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 @dataclass(frozen=True, order=True)
@@ -228,15 +234,18 @@ class Finding:
     col: int
     code: str
     name: str
+    qualname: str = ""
 
     @property
     def key(self) -> str:
-        """Line-number-independent key used in the allowlist."""
-        return f"{self.path}:{self.code}:{self.name}"
+        """Line-number-independent key including owning scope."""
+        symbol = self.qualname or self.name
+        return f"{self.path}:{self.code}:{symbol}"
 
     def format_concise(self) -> str:
-        """Format in standard `path:line:col: code 'name'` style."""
-        return f"{self.path}:{self.line}:{self.col}: {self.code} '{self.name}'"
+        """Format in standard `path:line:col: code 'symbol'` style."""
+        symbol = self.qualname or self.name
+        return f"{self.path}:{self.line}:{self.col}: {self.code} '{symbol}'"
 
 
 def _parse_ast(path: Path) -> ast.Module | None:
@@ -296,20 +305,18 @@ def _extract_tuple_dict_entries(
     for node in tree.body:
         if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Dict):
             continue
-        matched = False
-        for target in node.targets:
-            if not isinstance(target, ast.Name):
-                continue
-            if (
-                match_name is not None
-                and target.id == match_name
+        matched = any(
+            isinstance(target, ast.Name)
+            and (
+                (match_name is not None and target.id == match_name)
                 or (
                     match_suffix is not None
                     and target.id.startswith("_")
                     and target.id.endswith(match_suffix)
                 )
-            ):
-                matched = True
+            )
+            for target in node.targets
+        )
         if not matched:
             continue
         for val in node.value.values:
@@ -329,48 +336,30 @@ def _extract_tuple_dict_entries(
     return entries
 
 
-def extract_dynamic_entrypoints(repo_root: Path) -> set[tuple[str, str]]:
-    """Extract `(module, symbol)` pairs loaded dynamically by vLLM registries."""
-    entries = _extract_pyproject_entrypoints(repo_root)
+def _extract_config_class_map(repo_root: Path) -> set[tuple[str, str]]:
+    tree = _parse_ast(repo_root / "vllm/transformers_utils/configs/__init__.py")
+    if tree is None:
+        return set()
+    entries: set[tuple[str, str]] = set()
+    for node in tree.body:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(
+            node.value, ast.Dict
+        ):
+            continue
+        for k, v in zip(node.value.keys, node.value.values):
+            if (
+                isinstance(k, ast.Constant)
+                and isinstance(v, ast.Constant)
+                and isinstance(k.value, str)
+                and isinstance(v.value, str)
+                and v.value.startswith("vllm.")
+            ):
+                entries.add((v.value, k.value))
+    return entries
 
-    # 1. Model registry (`_*_MODELS` dicts).
-    model_reg = _parse_ast(repo_root / "vllm/model_executor/models/registry.py")
-    if model_reg is not None:
-        entries.update(
-            _extract_tuple_dict_entries(
-                model_reg,
-                pkg_prefix="vllm.model_executor.models",
-                match_suffix="_MODELS",
-            )
-        )
 
-    # 2. Other `(module, class)` dict registries.
-    for rel, var_name, pkg in TUPLE_REGISTRIES:
-        tree = _parse_ast(repo_root / rel)
-        if tree is not None:
-            entries.update(
-                _extract_tuple_dict_entries(tree, pkg_prefix=pkg, match_name=var_name)
-            )
-
-    # 3. Config `_CLASS_TO_MODULE` mapping.
-    cfg_reg = _parse_ast(repo_root / "vllm/transformers_utils/configs/__init__.py")
-    if cfg_reg is not None:
-        for node in cfg_reg.body:
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-                continue
-            if not isinstance(node.value, ast.Dict):
-                continue
-            for k, v in zip(node.value.keys, node.value.values):
-                if (
-                    isinstance(k, ast.Constant)
-                    and isinstance(v, ast.Constant)
-                    and isinstance(k.value, str)
-                    and isinstance(v.value, str)
-                    and v.value.startswith("vllm.")
-                ):
-                    entries.add((v.value, k.value))
-
-    # 4. `register_connector(name, module_path, class_name)` calls.
+def _extract_connector_registrations(repo_root: Path) -> set[tuple[str, str]]:
+    entries: set[tuple[str, str]] = set()
     for rel in CONNECTOR_FACTORY_FILES:
         tree = _parse_ast(repo_root / rel)
         if tree is None:
@@ -390,14 +379,17 @@ def extract_dynamic_entrypoints(repo_root: Path) -> set[tuple[str, str]]:
                     and isinstance(cls_arg.value, str)
                 ):
                     entries.add((mod_arg.value, cls_arg.value))
+    return entries
 
-    # 5. Fully-qualified `"vllm.a.b.Symbol"` strings in registry/selector files.
-    qual_paths = [repo_root / rel for rel in QUALNAME_REGISTRY_FILES]
+
+def _extract_qualname_strings(repo_root: Path) -> set[tuple[str, str]]:
+    paths = [repo_root / rel for rel in QUALNAME_REGISTRY_FILES]
     for rel_dir in QUALNAME_REGISTRY_DIRS:
         dir_path = repo_root / rel_dir
         if dir_path.is_dir():
-            qual_paths.extend(sorted(dir_path.rglob("*.py")))
-    for path in qual_paths:
+            paths.extend(sorted(dir_path.rglob("*.py")))
+    entries: set[tuple[str, str]] = set()
+    for path in paths:
         tree = _parse_ast(path)
         if tree is None:
             continue
@@ -406,8 +398,11 @@ def extract_dynamic_entrypoints(repo_root: Path) -> set[tuple[str, str]]:
                 match = _QUALNAME_RE.match(node.value)
                 if match:
                     entries.add((match.group(1), match.group(2)))
+    return entries
 
-    # 6. Subclasses discovered via `__subclasses__()` in CLI entrypoints.
+
+def _extract_cli_subcommands(repo_root: Path) -> set[tuple[str, str]]:
+    entries: set[tuple[str, str]] = set()
     for rel_dir, base_names in SUBCLASS_DISCOVERY_DIRS:
         dir_path = repo_root / rel_dir
         if not dir_path.is_dir():
@@ -433,6 +428,33 @@ def extract_dynamic_entrypoints(repo_root: Path) -> set[tuple[str, str]]:
                     if bname in base_names:
                         entries.add((rel_mod, node.name))
                         break
+    return entries
+
+
+def extract_dynamic_entrypoints(repo_root: Path) -> set[tuple[str, str]]:
+    """Extract `(module, symbol)` pairs loaded dynamically by vLLM registries."""
+    entries = _extract_pyproject_entrypoints(repo_root)
+
+    model_reg = _parse_ast(repo_root / "vllm/model_executor/models/registry.py")
+    if model_reg is not None:
+        entries.update(
+            _extract_tuple_dict_entries(
+                model_reg,
+                pkg_prefix="vllm.model_executor.models",
+                match_suffix="_MODELS",
+            )
+        )
+    for rel, var_name, pkg in TUPLE_REGISTRIES:
+        tree = _parse_ast(repo_root / rel)
+        if tree is not None:
+            entries.update(
+                _extract_tuple_dict_entries(tree, pkg_prefix=pkg, match_name=var_name)
+            )
+
+    entries.update(_extract_config_class_map(repo_root))
+    entries.update(_extract_connector_registrations(repo_root))
+    entries.update(_extract_qualname_strings(repo_root))
+    entries.update(_extract_cli_subcommands(repo_root))
 
     return {(mod, cls) for mod, cls in entries if _module_exists(repo_root, mod)}
 
@@ -494,6 +516,66 @@ def extract_dynamic_decorators_and_rpcs(
             rpc_names.update(file_rpcs)
 
     return decorators, rpc_names
+
+
+def _enclosing_qualname(
+    tree: ast.Module,
+    lineno: int,
+    code: str,
+    name: str,
+) -> str:
+    """Resolve the enclosing scope prefix for a definition at `lineno`."""
+    if code == "unused-variable":
+        return name
+
+    scopes: list[str] = []
+
+    def _visit(node: ast.AST) -> bool:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, _SCOPE_NODES):
+                start = child.lineno
+                end = child.end_lineno or start
+                if not (start <= lineno <= end):
+                    continue
+                if (
+                    code != "unused-attribute"
+                    and start == lineno
+                    and child.name == name
+                ):
+                    return True
+                if code != "unused-attribute" or isinstance(child, ast.ClassDef):
+                    scopes.append(child.name)
+                _visit(child)
+                return True
+            if _visit(child):
+                return True
+        return False
+
+    _visit(tree)
+    return ".".join((*scopes, name)) if scopes else name
+
+
+def resolve_finding_qualnames(
+    findings: list[Finding],
+    repo_root: Path,
+) -> list[Finding]:
+    """Attach owning-scope qualified names to allowlistable findings."""
+    ast_cache: dict[str, ast.Module | None] = {}
+    resolved: list[Finding] = []
+    for finding in findings:
+        if finding.code not in ALLOWLISTABLE_CODES or finding.qualname:
+            resolved.append(finding)
+            continue
+        if finding.path not in ast_cache:
+            ast_cache[finding.path] = _parse_ast(repo_root / finding.path)
+        tree = ast_cache[finding.path]
+        qualname = (
+            _enclosing_qualname(tree, finding.line, finding.code, finding.name)
+            if tree is not None
+            else finding.name
+        )
+        resolved.append(replace(finding, qualname=qualname))
+    return resolved
 
 
 def _create_isolated_stdlib_venv(base_dir: Path) -> Path:
@@ -631,8 +713,12 @@ def run_unref(repo_root: Path) -> list[Finding]:
                 f"unref failed with exit code {proc.returncode}:\n{proc.stderr}"
             )
 
-    all_findings = parse_unref_output(proc.stdout, repo_root)
-    return [f for f in all_findings if is_enforced_path(f.path)]
+    enforced = [
+        f
+        for f in parse_unref_output(proc.stdout, repo_root)
+        if is_enforced_path(f.path)
+    ]
+    return resolve_finding_qualnames(enforced, repo_root)
 
 
 def load_allowlist(path: Path) -> tuple[set[str], list[str]]:
@@ -648,10 +734,15 @@ def load_allowlist(path: Path) -> tuple[set[str], list[str]]:
         if not line:
             continue
         parts = line.split(":")
-        if len(parts) != 3 or not all(parts) or parts[1] not in ALLOWLISTABLE_CODES:
+        if (
+            len(parts) != 3
+            or not all(parts)
+            or parts[1] not in ALLOWLISTABLE_CODES
+            or _SYMBOL_QUALNAME_RE.match(parts[2]) is None
+        ):
             errors.append(
                 f"{path}:{lineno}: invalid allowlist entry {line!r} "
-                "(expected `<path>:<code>:<name>`)"
+                "(expected `<path>:<code>:<qualname>`)"
             )
             continue
         if not is_enforced_path(parts[0]):

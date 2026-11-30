@@ -15,6 +15,7 @@ from tools.pre_commit.check_dead_code import (
     is_enforced_path,
     load_allowlist,
     parse_unref_output,
+    resolve_finding_qualnames,
 )
 
 
@@ -149,6 +150,13 @@ def test_extract_dynamic_decorators_and_rpcs(tmp_path: Path) -> None:
             "@ir.ops.rms_norm.register_impl('cuda')\n"
             "def _rms_cuda(): pass\n"
             'executor.collective_rpc("set_reclaimable")\n'
+            'executor.collective_rpc(method="kwarg_rpc")\n'
+            'await executor.collective_rpc_async("async_rpc")\n'
+            'await client.call_utility_async("commit_prepared_elastic_ep")\n'
+            "await client.call_utility_all_async(\n"
+            '    "reinitialize_distributed", req\n'
+            ")\n"
+            'await client.call_utility_consensus_async("consensus_op")\n'
             'FaultToleranceRequest(instruction="query_mask")\n'
         ),
     )
@@ -160,7 +168,16 @@ def test_extract_dynamic_decorators_and_rpcs(tmp_path: Path) -> None:
 
     decorators, rpc_names = extract_dynamic_decorators_and_rpcs(tmp_path)
     assert decorators == {"my_op.register_fake", "ir.ops.rms_norm.register_impl"}
-    assert rpc_names == {"set_reclaimable", "query_mask", "ping_worker"}
+    assert rpc_names == {
+        "set_reclaimable",
+        "kwarg_rpc",
+        "async_rpc",
+        "commit_prepared_elastic_ep",
+        "reinitialize_distributed",
+        "consensus_op",
+        "query_mask",
+        "ping_worker",
+    }
 
 
 def test_parse_unref_output_normalizes_paths(tmp_path: Path) -> None:
@@ -205,6 +222,58 @@ def test_evaluate_findings_ratchet_and_ignore_diagnostics() -> None:
     assert stale_keys == ["vllm/b.py:unused-method:already_cleaned"]
 
 
+def test_resolve_finding_qualnames_distinguishes_classes(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "vllm/multi.py",
+        (
+            "MOD_VAR = 1\n"
+            "class First:\n"
+            "    cls_attr = 1\n"
+            "    def __init__(self):\n"
+            "        self.inst_attr = 2\n"
+            "    def render(self):\n"
+            "        def inner():\n"
+            "            pass\n"
+            "class Second:\n"
+            "    def render(self):\n"
+            "        pass\n"
+            "try:\n"
+            "    pass\n"
+            "except Exception:\n"
+            "    class Fallback:\n"
+            "        def recover(self):\n"
+            "            pass\n"
+        ),
+    )
+    raw = [
+        Finding("vllm/multi.py", 1, 1, "unused-variable", "MOD_VAR"),
+        Finding("vllm/multi.py", 3, 5, "unused-attribute", "cls_attr"),
+        Finding("vllm/multi.py", 5, 14, "unused-attribute", "inst_attr"),
+        Finding("vllm/multi.py", 6, 9, "unused-method", "render"),
+        Finding("vllm/multi.py", 7, 13, "unused-function", "inner"),
+        Finding("vllm/multi.py", 10, 9, "unused-method", "render"),
+        Finding("vllm/multi.py", 16, 13, "unused-method", "recover"),
+    ]
+    resolved = resolve_finding_qualnames(raw, tmp_path)
+    assert [f.key for f in resolved] == [
+        "vllm/multi.py:unused-variable:MOD_VAR",
+        "vllm/multi.py:unused-attribute:First.cls_attr",
+        "vllm/multi.py:unused-attribute:First.inst_attr",
+        "vllm/multi.py:unused-method:First.render",
+        "vllm/multi.py:unused-function:First.render.inner",
+        "vllm/multi.py:unused-method:Second.render",
+        "vllm/multi.py:unused-method:Fallback.recover",
+    ]
+    # Allowlisting First.render must NOT mask Second.render in the same file.
+    new_errors, stale = evaluate_findings(
+        [resolved[3], resolved[5]],
+        {"vllm/multi.py:unused-method:First.render"},
+    )
+    assert [f.key for f in new_errors] == ["vllm/multi.py:unused-method:Second.render"]
+    assert stale == []
+
+
 def test_load_allowlist_validates_format_and_scope(tmp_path: Path) -> None:
     allowlist_file = tmp_path / "allowlist.txt"
     allowlist_file.write_text(
@@ -212,6 +281,8 @@ def test_load_allowlist_validates_format_and_scope(tmp_path: Path) -> None:
             "# comment\n"
             "\n"
             "vllm/a.py:unused-function:ok  # inline comment\n"
+            "vllm/a.py:unused-method:MyClass.member\n"
+            "vllm/a.py:unused-method:Bad..Name\n"
             "tests/test_a.py:unused-function:out_of_scope\n"
             "vllm/models/foo/bar.py:unused-function:specialized_model\n"
             "vllm/b.py:invalid-code:bad\n"
@@ -220,8 +291,11 @@ def test_load_allowlist_validates_format_and_scope(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     keys, errors = load_allowlist(allowlist_file)
-    assert keys == {"vllm/a.py:unused-function:ok"}
-    assert len(errors) == 4
+    assert keys == {
+        "vllm/a.py:unused-function:ok",
+        "vllm/a.py:unused-method:MyClass.member",
+    }
+    assert len(errors) == 5
 
 
 def test_repo_allowlist_is_valid_and_sorted() -> None:
