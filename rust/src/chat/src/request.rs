@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use indexmap::IndexMap;
 use llm_multimodal::ImageDetail;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +21,11 @@ use crate::error::{
 use crate::event::{AssistantContentBlock, AssistantMessage};
 use crate::multimodal::InputAudioFormat;
 use crate::{AssistantMessageExt, EffortValue};
+
+/// One RAG document for the chat template, such as its `title` and `text`.
+/// Values are strings, as Python's `dict[str, str]` requires, and keys keep
+/// their order for templates that iterate them.
+pub type ChatDocument = IndexMap<String, String>;
 
 /// Role label for one text-only chat message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -742,7 +748,7 @@ pub struct ChatRequest {
     pub priority: i32,
     /// Documents for RAG (retrieval-augmented generation), passed to the chat
     /// template.
-    pub documents: Option<Vec<Value>>,
+    pub documents: Option<Vec<ChatDocument>>,
     /// Salt for prefix cache isolation in multi-user environments.
     pub cache_salt: Option<String>,
     /// Whether to add special tokens (e.g. BOS) during prompt tokenization.

@@ -29,7 +29,7 @@ use super::format::{
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
 use crate::renderer::hf::{TemplateMessage, TemplateTool};
-use crate::request::ChatMessage;
+use crate::request::{ChatDocument, ChatMessage};
 
 type Result<T> = std::result::Result<T, TemplateError>;
 
@@ -140,7 +140,7 @@ pub(super) struct TemplateContext<'a> {
     pub(super) add_generation_prompt: bool,
     pub(super) continue_final_message: bool,
     pub(super) tools: Option<&'a [TemplateTool]>,
-    pub(super) documents: Option<&'a [serde_json::Value]>,
+    pub(super) documents: Option<&'a [ChatDocument]>,
 }
 
 /// Load chat template from a file (`.jinja` or `.json` containing Jinja).

@@ -1710,7 +1710,7 @@ mod tests {
 
         // Like Python's `merge_kwargs`, an unset request field leaves the kwarg.
         assert_eq!(render(&request), Prompt::Text("nested|True".to_string()));
-        request.documents = Some(vec![json!({"title": "top"})]);
+        request.documents = Some(vec![[("title".to_string(), "top".to_string())].into()]);
         assert_eq!(render(&request), Prompt::Text("top|True".to_string()));
     }
 
