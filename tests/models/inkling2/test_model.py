@@ -197,9 +197,10 @@ def _redraw_attention(model: torch.nn.Module) -> None:
             param.normal_(std=param.shape[-1] ** -0.5, generator=generator)
 
 
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2])
 @pytest.mark.parametrize("prefix_caching", [False, True])
 def test_tiny_looped_model_batch_invariant(
-    tmp_path, monkeypatch, enable_pickle, prefix_caching
+    tmp_path, monkeypatch, enable_pickle, prefix_caching, tensor_parallel_size
 ):
     """With VLLM_BATCH_INVARIANT=1 a request gets the same tokens and logprob
     bits alone and next to other requests, through decode-only steps and
@@ -207,11 +208,14 @@ def test_tiny_looped_model_batch_invariant(
     q/r prologue, AttnRes and GEMM kernels otherwise pick their split or
     tiling from the batch). With prefix caching, a request whose prompt is
     cached prefills only its last few tokens, and its attention must still
-    sum the keys in the order of a full prefill."""
+    sum the keys in the order of a full prefill. At TP=2 the fused all-reduce
+    + conv + mix kernels would pick their path by the step's token count."""
     from vllm.models.inkling2.nvidia.sconv import supports_batch_invariance
 
     if not supports_batch_invariance():
         pytest.skip("Inkling2 batch invariance is validated on A100, H100, B200")
+    if torch.accelerator.device_count() < tensor_parallel_size:
+        pytest.skip(f"needs {tensor_parallel_size} GPUs")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     (tmp_path / "config.json").write_text(json.dumps(TINY_LOOP_CONFIG))
@@ -226,6 +230,7 @@ def test_tiny_looped_model_batch_invariant(
         max_num_seqs=16,
         enable_prefix_caching=prefix_caching,
         limit_mm_per_prompt={"image": 0},
+        tensor_parallel_size=tensor_parallel_size,
     )
     llm.apply_model(_redraw_loop_controllers)
     llm.apply_model(_redraw_attention)
@@ -248,8 +253,9 @@ def test_tiny_looped_model_batch_invariant(
         assert steps(batched[i]) == target, f"target {i} changed with the batch"
     if prefix_caching:
         again = [llm.generate([{"prompt_token_ids": p}], params)[0] for p in targets]
-        # The 200-token target reuses 192 cached tokens and prefills 8.
-        assert again[1].num_cached_tokens == 192
+        # The 200-token target reuses its full cached blocks (64 tokens at
+        # TP=1, 128 at TP=2) and prefills the rest.
+        assert again[1].num_cached_tokens == {1: 192, 2: 128}[tensor_parallel_size]
         for i, target in enumerate(alone):
             assert steps(again[i]) == target, f"target {i} changed with a cache hit"
 
