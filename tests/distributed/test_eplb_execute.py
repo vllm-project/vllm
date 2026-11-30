@@ -855,8 +855,8 @@ def test_async_transfer_layer_without_mtp(
         pytest.skip("NIXL does not support XPU")
     if eplb_communicator == "torch_xccl" and not current_platform.is_xpu():
         pytest.skip("torch_xccl requires XPU")
-    if eplb_communicator == "pynccl" and not torch.cuda.is_available():
-        pytest.skip("pynccl requires CUDA")
+    if eplb_communicator == "pynccl" and not current_platform.is_cuda_alike():
+        pytest.skip("pynccl requires CUDA or ROCm")
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
     if eplb_communicator == "symm_mem":
