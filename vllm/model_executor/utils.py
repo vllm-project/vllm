@@ -232,6 +232,7 @@ def replace_parameter(
     # reload); one on new_tensor (another checkpoint parameter) must not overwrite it.
     # Likewise the reload zero-fill flag: it is declared per parameter.
     new_tensor_attrs.pop("_ckpt", None)
+    new_tensor_attrs.pop("_ckpt_storage", None)
     new_tensor_attrs.pop("fill_on_reload", None)
 
     if isinstance(new_tensor, torch.nn.Parameter):
@@ -298,6 +299,23 @@ def refill_derived(
         return old.copy_(new)
     setattr(obj, name, new)
     return new
+
+
+def retain_checkpoint_storage(param: torch.Tensor) -> None:
+    """Keep `param`'s current storage as its checkpoint storage, for post-load
+    processing that rebinds `.data` to a tensor which cannot be viewed back
+    (another physical format). Call before converting. Direct reload then
+    writes updates there. No-op unless a checkpoint layout was recorded.
+
+    The caller still keeps the runtime address across reloads, e.g. with
+    `refill_derived`.
+    """
+    ckpt = getattr(param, "_ckpt", None)
+    if ckpt is None or hasattr(param, "_ckpt_storage"):
+        return
+    storage = param.untyped_storage()
+    offset = ckpt[1][3] if storage.data_ptr() == ckpt[3] else param.storage_offset()
+    param._ckpt_storage = (storage, offset)
 
 
 def move_parameter(layer: torch.nn.Module, src_name: str, dst_name: str) -> None:
