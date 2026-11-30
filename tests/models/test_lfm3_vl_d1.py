@@ -181,6 +181,7 @@ def test_a_packed_prompt_reads_its_questions_as_a_set(monkeypatch):
         {"state_len": 3, "questions": [[4, 5], [6, 9]]},
         {"state_len": 3, "questions": [[3, 6], [6, 9]]},
         {"state_len": 3, "questions": [[3, 5], [6, 8]]},
+        {"state_len": 3, "questions": [[3, 3], [4, 9]]},
         {"state_len": 0, "questions": [[0, 9]]},
         {"state_len": 3},
         [3, [3, 9]],
@@ -205,3 +206,11 @@ def test_packed_reads_can_score_every_choice_label(tmp_path):
     """A 26-option choice scores 52 label tokens at its slot's row."""
     config = make_vllm_config(tmp_path)
     assert config.model_config.max_logprobs >= 52
+
+
+def test_a_model_without_question_sets_ignores_a_pack(monkeypatch):
+    state, add = make_model_state(monkeypatch, Qwen3_5SlotDecisionModelState)
+    add("pack", 10, question_set=PACK)
+    batch = prefilling(["pack"], [10])
+    assert state._block_ranges(batch) == {0: [(0, 9)]}
+    assert state._set_state_lens(batch) is None
