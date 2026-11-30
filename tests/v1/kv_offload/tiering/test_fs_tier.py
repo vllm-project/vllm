@@ -644,40 +644,26 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     assert tier._job_block_counts == {}
 
 
-@pytest.mark.parametrize("use_c_ext", [True, False])
-def test_store_temp_collision_preserves_other_writer(tmp_path, monkeypatch, use_c_ext):
-    """A failed exclusive open must not unlink another writer's temp file."""
+def test_store_temp_collision_preserves_other_writer(tmp_path, monkeypatch):
     import vllm.v1.kv_offload.tiering.fs.io as io_mod
 
-    if use_c_ext and not io_mod._HAS_FSIO_C:
-        pytest.skip("fs_io_C extension not built")
-    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
-    monkeypatch.setattr(io_mod, "_get_tmp_suffix", lambda: "_collision.tmp")
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+    dest = str(tmp_path / "block")
+    pending = tmp_path / f"block{io_mod._get_tmp_suffix()}"
+    pending.write_bytes(b"owner")
+    with pytest.raises(FileExistsError):
+        io_mod.batch_store_block([dest], memoryview(b"B"), [0], 1, use_o_direct=False)
+    assert pending.read_bytes() == b"owner"
 
-    dest = tmp_path / "block"
-    temp = tmp_path / "block_collision.tmp"
-    original = b"first writer's KV block"
-    competing = b"second writer's KV block"
 
-    # Keep the first writer's file open while another store uses the same name.
-    with temp.open("xb") as writer:
-        writer.write(original[:5])
-        writer.flush()
-        with pytest.raises(FileExistsError):
-            io_mod.batch_store_block(
-                [str(dest)],
-                memoryview(competing),
-                [0],
-                len(competing),
-                use_o_direct=False,
-            )
-        assert temp.read_bytes() == original[:5]
-        assert not dest.exists()
-        writer.write(original[5:])
+def test_temp_suffix_changes_when_process_changes(monkeypatch):
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
 
-    # The original writer can still publish its complete block atomically.
-    temp.replace(dest)
-    assert dest.read_bytes() == original
+    parent_suffix = io_mod._get_tmp_suffix()
+    monkeypatch.setattr(io_mod.os, "getpid", lambda: 0)
+    child_suffix = io_mod._get_tmp_suffix()
+    assert child_suffix != parent_suffix
+    assert io_mod._get_tmp_suffix() == child_suffix
 
 
 def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):

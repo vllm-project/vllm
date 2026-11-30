@@ -5,8 +5,8 @@ import contextlib
 import logging
 import mmap
 import os
-import random
 import threading
+import uuid
 
 try:
     from vllm.fs_io_C import (  # pyright: ignore[reportMissingImports]
@@ -31,11 +31,12 @@ _thread_local = threading.local()
 
 def _get_tmp_suffix() -> str:
     """Generate a thread-local unique suffix for temporary files."""
-    try:
-        return _thread_local.tmp_suffix
-    except AttributeError:
-        _thread_local.tmp_suffix = f"_{random.randint(0, 2**63 - 1)}.tmp"
-        return _thread_local.tmp_suffix
+    # A fork inherits the calling thread's suffix, so renew it in the child.
+    pid = os.getpid()
+    if getattr(_thread_local, "pid", None) != pid:
+        _thread_local.tmp_suffix = f"_{uuid.uuid4().hex}.tmp"
+        _thread_local.pid = pid
+    return _thread_local.tmp_suffix
 
 
 def probe_o_direct(directory: str) -> bool:
