@@ -249,24 +249,45 @@ def test_gemma_rms_norm_mixed_input_weight_dtype(default_vllm_config) -> None:
     assert layer.weight.dtype == torch.float32
     out = layer(x)
 
+    x_fp32 = x.float()
+    weight_fp32 = layer.weight.data.float() + 1.0
+    variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
+    ref = (x_fp32 * torch.rsqrt(variance + layer.variance_epsilon) * weight_fp32).to(
+        x.dtype
+    )
 
-@pytest.mark.parametrize("shape", [(7, 64), (7, 16, 128), (2, 11, 8, 256)])
+    assert out.dtype == x.dtype
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "dtype,shape",
+    [
+        (torch.half, (7, 64)),
+        (torch.half, (7, 16, 128)),
+        (torch.half, (2, 11, 8, 256)),
+        (torch.bfloat16, (7, 64)),
+        (torch.bfloat16, (7, 16, 128)),
+        (torch.bfloat16, (2, 11, 8, 256)),
+        (torch.float, (7, 32)),
+        (torch.float, (7, 16, 64)),
+        (torch.float, (2, 11, 8, 128)),
+    ],
+)
 @pytest.mark.parametrize("has_weight", [True, False])
 @pytest.mark.parametrize("strided_input", [False, True])
-@pytest.mark.parametrize("dtype", DTYPES)
 @torch.inference_mode()
 def test_rms_norm_small_hidden_nd(
     default_vllm_config,
+    dtype: torch.dtype,
     shape: tuple[int, ...],
     has_weight: bool,
     strided_input: bool,
-    dtype: torch.dtype,
 ) -> None:
+    """Exercise all 18 small-hidden sub-warp RMSNorm specializations."""
     set_random_seed(0)
     device = CUDA_DEVICES[0]
     hidden_size = shape[-1]
-    if dtype == torch.float and hidden_size == 256:
-        pytest.skip("float32 hidden_size=256 uses generic rms_norm_kernel")
     layer = RMSNorm(hidden_size, has_weight=has_weight).to(dtype=dtype, device=device)
     if has_weight:
         layer.weight.data.normal_(mean=1.0, std=0.1)
@@ -282,13 +303,3 @@ def test_rms_norm_small_hidden_nd(
     )
     tol = _rms_norm_tolerance(dtype)
     torch.testing.assert_close(out, ref_out, **tol)
-
-    x_fp32 = x.float()
-    weight_fp32 = layer.weight.data.float() + 1.0
-    variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
-    ref = (x_fp32 * torch.rsqrt(variance + layer.variance_epsilon) * weight_fp32).to(
-        x.dtype
-    )
-
-    assert out.dtype == x.dtype
-    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
