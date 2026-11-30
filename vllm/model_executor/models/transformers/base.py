@@ -96,6 +96,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.offloader import BaseOffloader, NoopOffloader, get_offloader
 from vllm.sequence import IntermediateTensors
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 if TYPE_CHECKING:
     from transformers import PreTrainedModel
@@ -233,6 +234,7 @@ class Base(
         self.model_config = vllm_config.model_config
         self.parallel_config = vllm_config.parallel_config
         self.quant_config = vllm_config.quant_config
+        self.head_transform: nn.Module | None = None
 
         self.pp_group = get_pp_group()
         self.tp_group = get_tp_group()
@@ -1088,6 +1090,11 @@ class Base(
                 }
             )
 
+        if self.head_transform is not None:
+            if (buffer := getattr(self, "_drafter_hidden_states", None)) is not None:
+                offset = dbo_current_ubatch_token_offset()
+                buffer[offset : offset + hidden_states.shape[0]].copy_(hidden_states)
+            hidden_states = self.head_transform(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

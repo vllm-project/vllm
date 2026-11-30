@@ -79,10 +79,6 @@ def count_modules(model, cls: type) -> int:
     return sum(isinstance(m, cls) for m in model.modules())
 
 
-def unsupported_lora_modules(model) -> set[str]:
-    return model.lora_manager.unsupported_lora_modules
-
-
 def count_fusers(model) -> dict[str, int]:
     counts = Counter(type(f).__name__ for fs in model.fusers.values() for f in fs)
     return dict(counts)
@@ -201,12 +197,14 @@ OUTPUT_HEAD_KWARGS = dict(
 
 
 @multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("target", ["decoder", "lm_head.dense"])
 @create_new_process_for_each_test("spawn")
 def test_output_head_lora(
     hf_runner: type[HfRunner],
     vllm_runner: type[VllmRunner],
     example_prompts: list[str],
     tmp_path,
+    target: str,
 ) -> None:
     """An adapter on the output embeddings, by their checkpoint name (Ettin's
     `decoder`), applies as in PEFT, also under TP. Layers of the kept head run per
@@ -216,7 +214,7 @@ def test_output_head_lora(
     model = "jhu-clsp/ettin-decoder-17m"
     torch.manual_seed(0)
     # Random rather than zero `lora_B`, so that the adapter changes the logits
-    config = LoraConfig(target_modules=["decoder"], init_lora_weights=False)
+    config = LoraConfig(target_modules=[target], init_lora_weights=False)
     base_model = AutoModelForCausalLM.from_pretrained(model)
     get_peft_model(base_model, config).save_pretrained(tmp_path)
     args = (example_prompts, 8, 5)  # prompts, max tokens, logprobs
@@ -240,12 +238,10 @@ def test_output_head_lora(
         enable_lora=True,
         enable_lora_embedding_modules=True,
     )
-    lora = LoRARequest("decoder", 1, str(tmp_path))
+    lora = LoRARequest(target, 1, str(tmp_path))
     with vllm_runner(model, tensor_parallel_size=2, **kwargs) as vllm_model:
         base_outputs = vllm_model.generate_greedy_logprobs(*args)
         vllm_outputs = vllm_model.generate_greedy_logprobs(*args, lora_request=lora)
-        unsupported = vllm_model.apply_model(unsupported_lora_modules)
-    assert all("output_head.lm_head.dense" in modules for modules in unsupported)
     assert [o[0] for o in vllm_outputs] != [o[0] for o in base_outputs]
     check_logprobs_close(
         outputs_0_lst=hf_outputs, outputs_1_lst=vllm_outputs, name_0="hf", name_1="vllm"

@@ -29,6 +29,7 @@ from transformers import PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -46,6 +47,7 @@ from vllm.model_executor.models.utils import (
 from vllm.transformers_utils.dynamic_module import get_transformers_model_class
 
 from .base import Base
+from .fx_utils import trace_tokenwise_head
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -145,6 +147,7 @@ class OutputHead:
     """Maps the checkpoint names of the head's weights and modules to vLLM's."""
     scale: float = 1.0
     soft_cap: float | None = None
+    token_transform: nn.Module | None = None
 
 
 def _module_renames(renames: dict[str, str]) -> dict[str, str]:
@@ -254,10 +257,38 @@ def probe_output_head(
     return None
 
 
+class _PPMissingLinear(PPMissingLayer, LinearBase):
+    def __init__(self):
+        nn.Module.__init__(self)
+
+
+def split_tokenwise_head(head: OutputHead) -> None:
+    assert head.model is not None
+    projection = nn.Identity()
+    head.output_embeddings.project = projection
+    try:
+        transform, renames = trace_tokenwise_head(head.model, projection)
+    finally:
+        head.output_embeddings.project = None
+
+    moved_modules = _module_renames(
+        {
+            f"output_head.{path}": f"head_transform.{name}"
+            for path, name in renames.items()
+        }
+    )
+    head.weights_mapper |= WeightsMapper(
+        orig_to_new_regex={
+            re.compile(rf"^{re.escape(path)}(?=\.|$)"): target
+            for path, target in moved_modules.items()
+        }
+    )
+    head.token_transform = transform
+    head.model = None
+
+
 class CausalMixin(VllmModelForTextGeneration, Base):
     embedding_modules = {"lm_head": "output_embeddings"}
-    # A kept head runs on one row per sampled token, not per token as LoRA expects
-    lora_unsupported_prefixes = ["output_head."]
     lm_head: nn.Module
     logits_processor: LogitsProcessor
 
@@ -269,7 +300,7 @@ class CausalMixin(VllmModelForTextGeneration, Base):
 
         spec = self._head_spec
         self.output_head: nn.Module | None = None
-        if spec.model is None:
+        if spec.model is None and spec.token_transform is None:
             # Batch-sharded sampling checks for this, and kept heads need the full vocab
             self.compute_logits_local = lambda hidden_states: self.logits_processor(
                 self.lm_head, hidden_states, self.lm_head.bias, skip_gather=True
@@ -278,6 +309,11 @@ class CausalMixin(VllmModelForTextGeneration, Base):
             self.lm_head = PPMissingLayer()
             if spec.model is not None:
                 self.output_head = PPMissingLayer()
+            if spec.token_transform is not None:
+                self.head_transform = PPMissingLayer()
+                for name, layer in spec.token_transform.named_children():
+                    if isinstance(layer, nn.Linear):
+                        self.head_transform.add_module(name, _PPMissingLinear())
             return
 
         vocab_size = self.text_config.vocab_size
@@ -295,7 +331,23 @@ class CausalMixin(VllmModelForTextGeneration, Base):
                 if isinstance(module, VocabParallelEmbedding):
                     self.lm_head = self.lm_head.tie_weights(module)
                     break
-        if (model := spec.model) is not None:
+        if spec.token_transform is not None:
+            self.head_transform = spec.token_transform
+            self.recursive_replace(self.head_transform, prefix="head_transform")
+            self.init_parameters(self.head_transform)
+            drafter = vllm_config.speculative_config
+            if drafter is not None and drafter.uses_target_hidden_states:
+                self.register_buffer(
+                    "_drafter_hidden_states",
+                    torch.empty(
+                        vllm_config.scheduler_config.max_num_batched_tokens,
+                        self.text_config.hidden_size,
+                        dtype=self.model_config.dtype,
+                    ),
+                    persistent=False,
+                )
+                self.get_mtp_target_hidden_states = lambda: self._drafter_hidden_states
+        elif (model := spec.model) is not None:
             # The head runs after the projection, so every rank needs all logits
             self.logits_processor.use_all_gather = True
             spec.output_embeddings.project = self._project
@@ -355,6 +407,8 @@ class CausalMixin(VllmModelForTextGeneration, Base):
         if logit_transform := probe_output_head(output_head, hidden_size):
             output_head.scale, output_head.soft_cap = logit_transform
             output_head.model = None
+        elif self.vllm_config.lora_config is not None:
+            split_tokenwise_head(output_head)
         return output_head
 
     def _project(self, hidden_states: torch.Tensor) -> torch.Tensor:
