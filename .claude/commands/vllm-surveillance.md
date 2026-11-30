@@ -110,6 +110,17 @@ Effet de bord mesuré : les pages tmpfs comptant dans le commit hôte, les 17 Gi
 
 ## (2) Condensation (logs roosync)
 
+**★ Précondition — le build servi contient-il le correctif ? (ajouté 30/11, mesuré).** Une mesure de condensation ne dit **rien** du code si le vintage servi précède le correctif. Vécu le 30/11 : ms#2027 (le correctif #4872) fusionnée à 12:09Z, mais le RSM d'ai-01 servait encore `52a54203` construit la veille 20:53Z ⇒ les deux troncatures du matin (06:31, 07:49) tournaient le code d'avant, et un cycle aurait conclu « le correctif ne marche pas ». Deux commandes, avant tout comptage :
+
+```bash
+D=/d/roo-extensions/mcps/internal/servers/roo-state-manager
+cat $D/build-current; cat "$D/$(cat $D/build-current)/build-info.json" | cut -c1-200
+git -C /d/roo-extensions/mcps/internal fetch -q origin main
+git -C /d/roo-extensions/mcps/internal merge-base --is-ancestor origin/main HEAD && echo "servi = main" || echo "RETARD: $(git -C /d/roo-extensions/mcps/internal rev-list --count HEAD..origin/main) commit(s)"
+```
+
+Le sha de `build-info.json` **est** la réponse (le nom du vintage diffère d'un siège à l'autre ; comparer les sha). S'il est en retard : ne pas mesurer, déployer. `npm --prefix $D run build` publie un vintage immuable, bascule `build-current` atomiquement et le wrapper v5 hot-swappe les hôtes vivants (mesuré 15/15 en quelques secondes, sans redémarrage de session ; fail-safe : une compilation ratée laisse le marqueur en place). Le bump du pointeur parent est ensuite une PR `chore(submodule)` sur roo-extensions.
+
 **Emplacement** : `%TEMP%\roo-state-manager-logs\`. **Il y a un fichier PAR PROCESS RSM** : `roosync-<YYYYMMDD>.log`, puis `roosync-<YYYYMMDD>-1.log`, …, `-201.log`, etc. Le 22/11, on en comptait 324 pour la journée. Le nom suit le démarrage du process, pas minuit. **Un grep sur le seul fichier du jour rend un zéro qui ne mesure rien** : il faut concaténer tous les fichiers du jour, et ceux de la veille.
 
 ```bash
