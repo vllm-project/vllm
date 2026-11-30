@@ -1556,8 +1556,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         embeddings = features.pooler_output
         if self.deepstack_num_levels:
             # Carried alongside the embeddings so the encoder cache keeps them together
-            deepstack = getattr(features, "deepstack_features", None)
-            if not deepstack:
+            if not (deepstack := getattr(features, "deepstack_features", None)):
                 logger.warning_once(
                     "The %s encoder returned no `deepstack_features`, so DeepStack "
                     "features will be ignored and outputs may be degraded.",
