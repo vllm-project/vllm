@@ -160,10 +160,12 @@ steps:
   - tests/compile/test_wrapper.py
   - tests/compile/test_aot_compile.py
   - tests/entrypoints/llm/test_collective_rpc.py
+  - tests/v1/engine/test_engine_core.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s entrypoints/llm/test_collective_rpc.py
+  - pytest -v -s -m distributed v1/engine/test_engine_core.py -k worker_lifecycle_failure
   - pytest -v -s ./compile/test_wrapper.py
   - pytest -v -s ./compile/test_aot_compile.py::test_load_on_another_device
   mirror:
@@ -186,10 +188,12 @@ steps:
       - vllm/v1/worker/
       - tests/compile/test_wrapper.py
       - tests/entrypoints/llm/test_collective_rpc.py
+      - tests/v1/engine/test_engine_core.py
       - tests/distributed/test_pp_transport.py
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s entrypoints/llm/test_collective_rpc.py
+      - pytest -v -s -m distributed v1/engine/test_engine_core.py -k worker_lifecycle_failure
       - pytest -v -s ./compile/test_wrapper.py
       - pytest -v -s distributed/test_pp_transport.py
 

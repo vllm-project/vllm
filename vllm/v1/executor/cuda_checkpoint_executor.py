@@ -46,8 +46,18 @@ def _validate_nccl_checkpoint(worker, suspended):
         )
 
 
+def _validate_nccl_checkpoint_support(worker):
+    try:
+        _validate_nccl_checkpoint(worker, False)
+    except RuntimeError as e:
+        return worker.rank, str(e)
+    return worker.rank, None
+
+
 class CUDACheckpointExecutor(MultiprocExecutor):
     """Use dedicated workers even at TP=1 so failed restoration is terminable."""
+
+    _lifecycle_rpc_timeout = 120
 
     def __init__(self, vllm_config, monitor_workers=True):
         self._checkpoint_lock = threading.RLock()
@@ -225,17 +235,6 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             except Exception:
                 logger.exception("Failed to close CUDA checkpoint helper")
 
-    def _stop_failed(self):
-        self.is_failed = True
-        # Terminate worker processes even if a CUDA API is blocked. Never try
-        # to continue serving a partially checkpointed rank set.
-        super().shutdown()
-        self._close_checkpoint()
-        callback = self.failure_callback
-        if callback is not None:
-            self.failure_callback = None
-            callback()
-
     @_serialized
     def sleep(self, level=1):
         if self.is_failed:
@@ -249,13 +248,12 @@ class CUDACheckpointExecutor(MultiprocExecutor):
         # suspended. Fully wake all tags before starting another checkpoint.
         if "weights" in self.sleeping_tags:
             return
+        if self._use_nccl_suspend:
+            self._validate_lifecycle(_validate_nccl_checkpoint_support)
         if self._checkpoint is None:
             self._checkpoint = CudaProcessCheckpoint(self._record)
+        sleeping_tags = self.sleeping_tags.copy()
         try:
-            if self._use_nccl_suspend:
-                self.collective_rpc(
-                    _validate_nccl_checkpoint, args=(False,), timeout=30
-                )
             super().sleep(level)
             if self._use_nccl_suspend:
                 self.collective_rpc(_validate_nccl_checkpoint, args=(True,), timeout=30)
@@ -264,8 +262,14 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             self._checkpoint.suspend([w.proc.pid for w in self.workers])
             self._checkpoint_active = True
         except Exception:
+            self.sleeping_tags = sleeping_tags
             self._stop_failed()
             raise
+
+    def _on_lifecycle_validation_rpc_error(self) -> None:
+        # Checkpointed workers reject RPCs before broadcasting to any rank.
+        if not self._checkpoint_active:
+            super()._on_lifecycle_validation_rpc_error()
 
     @_serialized
     def wake_up(self, tags=None):
@@ -273,6 +277,7 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             raise RuntimeError("CUDA checkpoint executor failed")
         if tags and any(tag not in self.sleeping_tags for tag in tags):
             raise ValueError("Invalid or already awake sleep tag")
+        sleeping_tags = self.sleeping_tags.copy()
         try:
             if self._checkpoint_active:
                 cast(CudaProcessCheckpoint, self._checkpoint).resume()
@@ -285,6 +290,7 @@ class CUDACheckpointExecutor(MultiprocExecutor):
                     _validate_nccl_checkpoint, args=(False,), timeout=30
                 )
         except Exception:
+            self.sleeping_tags = sleeping_tags
             self._stop_failed()
             raise
 

@@ -284,8 +284,6 @@ class RayExecutorV2(MultiprocExecutor):
     def _init_executor(self) -> None:
         """Initialize the RayExecutorV2 executor."""
         self._finalizer = weakref.finalize(self, self.shutdown)
-        self.is_failed = False
-        self.failure_callback = None
         self.shutting_down = False
         self.shutdown_lock = threading.Lock()
 
@@ -518,16 +516,11 @@ class RayExecutorV2(MultiprocExecutor):
                 executor = self_ref()
                 if not executor:
                     return
-                executor.is_failed = True
                 logger.error(
                     "RayWorkerProc rank=%s died unexpectedly, shutting down executor.",
                     dead_ranks,
                 )
-                executor.shutdown()
-                if executor.failure_callback is not None:
-                    callback = executor.failure_callback
-                    executor.failure_callback = None
-                    callback()
+                executor._stop_failed()
                 return
 
         t = threading.Thread(

@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from concurrent.futures import Future
 from functools import cached_property
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import vllm.envs as envs
@@ -62,6 +63,8 @@ class Executor(ABC):
 
     uses_ray: bool = False  # whether the executor uses Ray for orchestration.
     supports_pp: bool = False  # whether the executor supports PP
+    is_failed: bool = False
+    _lifecycle_rpc_timeout: float | None = None
 
     @staticmethod
     def get_class(vllm_config: VllmConfig) -> type["Executor"]:
@@ -120,6 +123,8 @@ class Executor(ABC):
         self.device_config = vllm_config.device_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        self._failure_lock = Lock()
+        self.failure_callback: FailureCallback | None = None
         self._init_executor()
         self.sleeping_tags: set[str] = set()
         self.kv_output_aggregator: KVOutputAggregator | None = None
@@ -186,11 +191,39 @@ class Executor(ABC):
         """Commit the final size of an extensible KV cache on the workers."""
         self.collective_rpc("extend_kv_cache", args=(num_blocks,))
 
-    def register_failure_callback(self, callback: FailureCallback):  # noqa: B027
+    def register_failure_callback(self, callback: FailureCallback):
         """Register a function to be called if the executor enters a permanent
         failed state.
         """
-        pass
+        with self._failure_lock:
+            if not self.is_failed:
+                self.failure_callback = callback
+                return
+        callback()
+
+    def raise_if_failed(self) -> None:
+        if self.is_failed:
+            raise RuntimeError("Executor failed and must be restarted.")
+
+    def _stop_failed(self) -> None:
+        with self._failure_lock:
+            if self.is_failed:
+                return
+            self.is_failed = True
+            callback, self.failure_callback = self.failure_callback, None
+        try:
+            self._shutdown_on_failure()
+        except Exception:
+            logger.exception("Failed to shut down the executor after a worker failure")
+        finally:
+            if callback is not None:
+                callback()
+
+    def _shutdown_on_failure(self) -> None:
+        """Stop workers owned by the executor before notifying the engine."""
+
+    def _on_lifecycle_validation_rpc_error(self) -> None:
+        """Handle a validation RPC that could not collect all worker replies."""
 
     def determine_available_memory(self) -> list[int]:  # in bytes
         return self.collective_rpc("determine_available_memory")
@@ -434,12 +467,58 @@ class Executor(ABC):
     def is_sleeping(self) -> bool:
         return bool(self.sleeping_tags)
 
+    @property
+    def _lifecycle_worker_count(self) -> int:
+        return self.parallel_config.world_size
+
+    def _lifecycle_rpc(
+        self,
+        method: str | Callable,
+        *,
+        args: tuple = (),
+        kwargs: dict | None = None,
+    ) -> list[Any]:
+        timeout = self._lifecycle_rpc_timeout or envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+        results = self.collective_rpc(
+            method, timeout=timeout, args=args, kwargs=kwargs
+        )
+        expected = self._lifecycle_worker_count
+        if not isinstance(results, list) or len(results) != expected:
+            name = method if isinstance(method, str) else method.__name__
+            raise RuntimeError(f"{name} did not return all {expected} worker replies")
+        self.raise_if_failed()
+        return results
+
+    def _validate_lifecycle(self, method: str | Callable, *args: Any) -> None:
+        try:
+            results = self._lifecycle_rpc(method, args=args)
+        except Exception:
+            self._on_lifecycle_validation_rpc_error()
+            raise
+        errors = [f"rank {rank}: {error}" for rank, error in results if error is not None]
+        if errors:
+            name = method if isinstance(method, str) else method.__name__
+            operation = name.removeprefix("_").removeprefix("validate_")
+            raise ValueError(f"{operation} validation failed: {'; '.join(errors)}")
+
+    def _execute_lifecycle(
+        self, method: str, *, args: tuple = (), kwargs: dict | None = None
+    ) -> None:
+        try:
+            self._lifecycle_rpc(method, args=args, kwargs=kwargs)
+        except Exception:
+            self._stop_failed()
+            raise
+
     def sleep(self, level: int = 1):
+        self.raise_if_failed()
         if "weights" in self.sleeping_tags:
             logger.warning("Executor is already sleeping.")
             return
         time_before_sleep = time.perf_counter()
-        self.collective_rpc("sleep", kwargs=dict(level=level))
+        if level == 2 and self.model_config.sleep_preserve_parameter_names:
+            self._validate_lifecycle("validate_sleep", level)
+        self._execute_lifecycle("sleep", kwargs=dict(level=level))
         time_after_sleep = time.perf_counter()
         self.sleeping_tags |= SLEEP_TAGS
         logger.info(
@@ -447,9 +526,11 @@ class Executor(ABC):
         )
 
     def wake_up(self, tags: list[str] | None = None):
+        self.raise_if_failed()
         if not self.is_sleeping:
             logger.warning("Executor is not sleeping.")
             return
+        tags = tags or None
         if tags:
             for tag in tags:
                 if tag not in self.sleeping_tags:
@@ -458,7 +539,7 @@ class Executor(ABC):
                     )
                     return
         time_before_wakeup = time.perf_counter()
-        self.collective_rpc("wake_up", kwargs=dict(tags=tags))
+        self._execute_lifecycle("wake_up", kwargs=dict(tags=tags))
         time_after_wakeup = time.perf_counter()
         logger.info(
             "It took %.6f seconds to wake up tags %s.",
@@ -466,21 +547,25 @@ class Executor(ABC):
             tags if tags is not None else self.sleeping_tags,
         )
         if tags:
-            for tag in tags:
-                self.sleeping_tags.remove(tag)
+            self.sleeping_tags.difference_update(tags)
         else:
             self.sleeping_tags.clear()
 
-    def discard(self, tags: tuple[str, ...]) -> None:
+    def discard(
+        self, tags: tuple[str, ...], *, before_discard: Callable[[], None] | None = None
+    ) -> None:
+        self.raise_if_failed()
         tags_to_discard = set(tags) - self.sleeping_tags
         if not tags_to_discard:
             logger.warning("Tags %s are already sleeping.", tags)
             return
+        discard_tags = tuple(sorted(tags_to_discard))
+        self._validate_lifecycle("validate_discard", discard_tags)
+        if before_discard is not None:
+            before_discard()
         time_before_discard = time.perf_counter()
-        try:
-            self.collective_rpc("discard", args=(tuple(tags_to_discard),))
-        finally:
-            self.sleeping_tags |= tags_to_discard
+        self._execute_lifecycle("discard", args=(discard_tags,))
+        self.sleeping_tags.update(tags_to_discard)
         time_after_discard = time.perf_counter()
         logger.info(
             "It took %.6f seconds to discard tags %s.",

@@ -68,7 +68,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.executor.abstract import Executor, FailureCallback
+from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.metrics.stats import SchedulerIterationDetails
 from vllm.v1.outputs import (
@@ -158,8 +158,6 @@ class MultiprocExecutor(Executor):
         # Call self.shutdown at exit to clean up
         # and ensure workers will be terminated.
         self._finalizer = weakref.finalize(self, self.shutdown)
-        self.is_failed = False
-        self.failure_callback: FailureCallback | None = None
 
         tp_size, pp_size, pcp_size = self._get_parallel_sizes()
         assert self.world_size == tp_size * pp_size * pcp_size, (
@@ -400,7 +398,6 @@ class MultiprocExecutor(Executor):
             if not _self or getattr(_self, "shutting_down", False):
                 logger.debug("MultiprocWorkerMonitor: shutdown already initiated")
                 return
-            _self.is_failed = True
             proc = next(h.proc for h in workers if h.proc.sentinel == died[0])
             logger.error(
                 "Worker proc %s died unexpectedly (exit code: %s), "
@@ -408,11 +405,7 @@ class MultiprocExecutor(Executor):
                 proc.name,
                 proc.exitcode,
             )
-            _self.shutdown()
-            callback = _self.failure_callback
-            if callback is not None:
-                _self.failure_callback = None
-                callback()
+            _self._stop_failed()
 
         if not inline:
             Thread(
@@ -422,11 +415,12 @@ class MultiprocExecutor(Executor):
 
         monitor_workers()
 
-    def register_failure_callback(self, callback: FailureCallback):
-        if self.is_failed:
-            callback()
-        else:
-            self.failure_callback = callback
+    def _shutdown_on_failure(self) -> None:
+        self.shutdown()
+
+    def _on_lifecycle_validation_rpc_error(self) -> None:
+        # Unread responses could be mistaken for replies to a later RPC.
+        self._stop_failed()
 
     def execute_model(  # type: ignore[override]
         self, scheduler_output: SchedulerOutput, non_block: bool = False
@@ -482,11 +476,10 @@ class MultiprocExecutor(Executor):
     ) -> Any:
         """Returns single result if unique_reply_rank and/or an output
         aggregator is provided, otherwise list."""
+        self.raise_if_failed()
         assert self.rpc_broadcast_mq is not None, (
             "collective_rpc should not be called on follower node"
         )
-        if self.is_failed:
-            raise RuntimeError("Executor failed.")
 
         deadline = None if timeout is None else time.monotonic() + timeout
         kwargs = kwargs or {}

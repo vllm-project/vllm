@@ -62,6 +62,15 @@ class SleepModeBackend(ABC):
         """
         raise NotImplementedError
 
+    @classmethod
+    def discard_unsupported_reason(cls, tags: tuple[str, ...]) -> str | None:
+        """Check discard support without creating or changing an allocator."""
+        if cls.discard is SleepModeBackend.discard:
+            return (
+                f"Sleep-mode backend {cls.__name__!r} does not support selective discard."
+            )
+        return None
+
     def discard(self, tags: tuple[str, ...]) -> None:
         """Discard selected tagged allocations without preserving contents."""
         raise RuntimeError(

@@ -87,6 +87,10 @@ class UniProcExecutor(Executor):
         local_rank = int(device_info[1]) if len(device_info) > 1 else 0
         return distributed_init_method, 0, local_rank
 
+    @property
+    def _lifecycle_worker_count(self) -> int:
+        return 1
+
     def collective_rpc(  # type: ignore[override]
         self,
         method: str | Callable,
@@ -96,6 +100,7 @@ class UniProcExecutor(Executor):
         non_block: bool = False,
         single_value: bool = False,
     ) -> Any:
+        self.raise_if_failed()
         if kwargs is None:
             kwargs = {}
 
@@ -145,9 +150,7 @@ class UniProcExecutor(Executor):
         return self.collective_rpc("take_draft_token_ids", single_value=True)
 
     def check_health(self) -> None:
-        # UniProcExecutor will always be healthy as long as
-        # it's running.
-        return
+        self.raise_if_failed()
 
     def shutdown(self) -> None:
         if worker := self.driver_worker:
