@@ -134,7 +134,7 @@ def test_prefill_exports_conv_window_at_checkpoint():
     if current_platform.is_cpu():
         dispatch_cpu_unquantized_gemm(layer.in_proj, remove_weight=False)
         dispatch_cpu_unquantized_gemm(layer.out_proj, remove_weight=False)
-    assert layer.get_kv_cache_checkpoint_alignment(vllm_config) == 1
+    assert layer.get_cache_checkpoint_alignment() == 1
 
     dim_first = is_conv_state_dim_first()
     shape = (8, DIM, L_CACHE - 1) if dim_first else (8, L_CACHE - 1, DIM)
