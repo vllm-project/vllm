@@ -6,7 +6,7 @@ import json
 import threading
 from cProfile import Profile
 from dataclasses import replace
-from typing import cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from tokenizers import (
@@ -37,10 +37,11 @@ from vllm.entrypoints.openai.completion.serving import (
     _get_prompt_text_offsets,
     _get_prompt_text_offsets_async,
 )
-from vllm.inputs import TokensPrompt, tokens_input
+from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.hf import HfRenderer
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
 from vllm.tokenizers.hf import (
     get_cached_tokenizer,
@@ -145,18 +146,42 @@ def test_echo_offsets_reuse_source_before_singleton_decodes(
 
 
 @pytest.mark.parametrize(
-    "text,options,retain",
+    "text,options,server_default,retain",
     [
-        ("É x", {"echo": True, "logprobs": 0}, True),
-        ("É", {"echo": True}, False),
-        ("É", {"logprobs": 0}, False),
-        ("É", {"echo": True, "logprobs": 0, "return_token_ids": True}, False),
-        ("É", {"echo": True, "logprobs": 0, "return_tokens_as_token_ids": True}, False),
-        ("x x", {"echo": True, "logprobs": 0}, True),
+        ("É x", {"echo": True, "logprobs": 0}, False, True),
+        ("É", {"echo": True}, False, False),
+        ("É", {"logprobs": 0}, False, False),
+        ("É", {"echo": True, "logprobs": 0, "return_token_ids": True}, False, False),
+        (
+            "É",
+            {"echo": True, "logprobs": 0, "return_tokens_as_token_ids": True},
+            False,
+            False,
+        ),
+        ("x x", {"echo": True, "logprobs": 0}, False, True),
+        ("É", {"echo": True, "logprobs": 0}, True, False),
+        (
+            "É x",
+            {"echo": True, "logprobs": 0, "return_tokens_as_token_ids": False},
+            True,
+            True,
+        ),
     ],
-    ids=["normalized", "no-logprobs", "no-echo", "token-ids", "placeholders", "ascii"],
+    ids=[
+        "normalized",
+        "no-logprobs",
+        "no-echo",
+        "token-ids",
+        "placeholders",
+        "ascii",
+        "inherit-ids",
+        "override-text",
+    ],
 )
-def test_echo_tokenization_retains_source_offsets(tmp_path, text, options, retain):
+@pytest.mark.asyncio
+async def test_echo_tokenization_retains_source_offsets(
+    tmp_path, monkeypatch, text, options, server_default, retain
+):
     OPTConfig(vocab_size=5).save_pretrained(tmp_path)
     config = VllmConfig(
         model_config=ModelConfig(model=str(tmp_path), dtype="float32", max_model_len=32)
@@ -167,14 +192,26 @@ def test_echo_tokenization_retains_source_offsets(tmp_path, text, options, retai
         model="m", prompt=text, add_special_tokens=False, **options
     )
     try:
-        params = request.build_tok_params(config.model_config)
-        reference = renderer.tokenize_prompt(
-            {"prompt": text}, replace(params, retain_token_offsets=False)
+        serving = _serving()
+        serving.model_config = config.model_config
+        serving.return_tokens_as_token_ids = server_default
+        monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
+        monkeypatch.setattr(serving, "_preflight", Mock())
+        serving.online_renderer = OnlineRenderer(
+            config.model_config,
+            renderer,
+            request_logger=None,
+            chat_template=None,
+            chat_template_content_format="auto",
         )
-        prompt = cast(TokensPrompt, renderer.tokenize_prompt({"prompt": text}, params))
-        assert {
-            key: value for key, value in prompt.items() if key != "prompt_token_offsets"
-        } == reference
+        generation = await serving.render_completion_request(request)
+        rendered = await serving.online_renderer.render_completion(request)
+        assert isinstance(generation, list) and isinstance(rendered, list)
+        prompt, reference = generation[0], rendered[0]
+        assert prompt["type"] == reference["type"] == "token"
+        assert "prompt_token_offsets" not in reference
+        assert prompt["prompt_token_ids"] == reference["prompt_token_ids"]
+        assert prompt.get("prompt") == reference.get("prompt")
         assert ("prompt_token_offsets" in prompt) == retain
         if retain:
             assert prompt["prompt_token_offsets"] == [(0, 1), (2, 3)]

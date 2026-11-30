@@ -6,7 +6,7 @@
 import time
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 import vllm.envs as envs
 from vllm.config import ModelConfig
@@ -303,6 +303,9 @@ class CompletionRequest(OpenAIBaseModel):
 
     # --8<-- [end:completion-extra-params]
 
+    # Only generation consumes internal source spans for echoed logprobs.
+    _retain_echo_offsets: bool = PrivateAttr(default=False)
+
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
@@ -314,12 +317,7 @@ class CompletionRequest(OpenAIBaseModel):
             max_total_tokens_param="max_model_len",
             max_output_tokens_param="max_tokens",
             return_token_offsets=bool(self.return_token_offsets),
-            retain_token_offsets=bool(
-                self.echo
-                and self.logprobs is not None
-                and not self.return_token_ids
-                and self.return_tokens_as_token_ids is not True
-            ),
+            retain_token_offsets=self._retain_echo_offsets,
         )
 
     # Default sampling parameters for completion requests
