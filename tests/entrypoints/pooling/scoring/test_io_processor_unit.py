@@ -30,13 +30,15 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
-from vllm.entrypoints.pooling.scoring.types import ScoreData, ScoringData
+from vllm.entrypoints.pooling.scoring.types import (
+    ScoreContentPartParam,
+    ScoreData,
+    ScoringData,
+)
 from vllm.entrypoints.pooling.scoring.utils import (
     compress_token_type_ids,
     score_data_to_prompts,
 )
-from vllm.entrypoints.pooling.scoring.types import ScoreContentPartParam, ScoringData
-from vllm.entrypoints.pooling.scoring.utils import compress_token_type_ids
 from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
@@ -285,6 +287,7 @@ def test_truncation_keeps_jinavl_score_token(
     processor.supports_score_template = True
     processor.model = JinaVLForSequenceClassification
     processor.renderer = SimpleNamespace(process_for_engine=lambda prompt, _: prompt)
+
     engine_input = processor.render(
         ScoringRenderParams(
             data_1="a",
@@ -607,6 +610,17 @@ def test_scoring_detects_structured_content_with_saved_template(
         "a", "bc", {}, chat_template_content_format="auto"
     )
     assert prompt == "query:adocument:bc"
+
+    document = "bc"
+    max_chars = 2 * processor.model_config.max_model_len
+    max_chars *= processor.tokenizer.max_chars_per_token
+    # The inputs fit before the saved template adds the role labels.
+    query = "a" * (max_chars - len(document))
+    assert processor.valid_inputs(query, document).data_1 == [query]
+    with pytest.raises(VLLMValidationError, match="Scoring prompt contains"):
+        processor.get_score_prompt(
+            query, document, {}, chat_template_content_format="auto"
+        )
 
 
 # =============================================================================

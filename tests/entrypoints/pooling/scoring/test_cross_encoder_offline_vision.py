@@ -154,11 +154,7 @@ def llm(request, vllm_runner):
             hf_overrides=HF_OVERRIDES,
             chat_template=TEMPLATE,
             **ROCM_ENGINE_KWARGS,
-            **(
-                {"attention_config": {"backend": backend}}
-                if backend != "auto"
-                else {}
-            ),
+            **({"attention_config": {"backend": backend}} if backend != "auto" else {}),
         ) as runner:
             print(f"=== Offline LLM ready with backend: {backend} ===")
             yield weakref.proxy(runner.llm), backend
