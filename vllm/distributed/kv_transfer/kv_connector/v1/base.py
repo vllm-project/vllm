@@ -706,11 +706,15 @@ class KVConnectorBase_V1(ABC):
         return False, None
 
     def get_num_finished_retained_tokens(self, request: "Request") -> int:
-        """Trailing computed tokens of a finished `request` whose attention
-        windows the scheduler keeps when it frees out-of-window blocks before
-        `request_finished`, e.g. for a prompt tail the consumer recomputes.
+        """Return the number of trailing computed tokens whose attention
+        windows must be retained at request completion.
 
-        Only the freeing boundary moves; `request.num_computed_tokens` does not.
+        The scheduler subtracts this non-negative value from the processed
+        token boundary before removing skipped blocks and invoking
+        `request_finished()`.
+
+        This does not change `request.num_computed_tokens` or recover blocks
+        that were freed during earlier scheduling steps.
         """
         return 0
 

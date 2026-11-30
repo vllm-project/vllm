@@ -417,9 +417,13 @@ def test_read_pairs_recomputed_token_window_after_prefix_hit(
     else:
         warmup = _make_request(num_tokens, "warmup", max_tokens=1, **same_prompt)
         scheduler.add_request(warmup)
-        while not warmup.is_finished():
+        # Every step computes at least one prompt token.
+        for _ in range(num_tokens):
             scheduler_output = scheduler.schedule()
             _step(scheduler, scheduler_output, warmup, warmup.num_computed_tokens)
+            if warmup.is_finished():
+                break
+        assert warmup.is_finished()
         p_scheduler, p_block_ids, params = _run_prefill(
             num_tokens, request_id, sliding_window_only, **same_prompt
         )
@@ -453,9 +457,13 @@ def test_handoff_returns_every_block(num_tokens: int, sliding_window_only: bool)
     _, request, scheduler_output = _schedule_decode(
         num_tokens, request_id, params, scheduler=d_scheduler, max_tokens=2
     )
-    while not request.is_finished():
+    # The recompute step samples the first token, then one step per token.
+    for _ in range(request.max_tokens):
         _step(d_scheduler, scheduler_output, request, request.num_computed_tokens)
+        if request.is_finished():
+            break
         scheduler_output = d_scheduler.schedule()
+    assert request.is_finished()
     _release(p_scheduler, request_id)
 
     assert request_id not in p_scheduler.requests
@@ -517,11 +525,12 @@ def test_abort_with_final_prefill_chunk_in_flight(sliding_window_only: bool):
         return published[-1]
 
     p_scheduler.connector.request_finished_all_groups = spy
-    pending = []
-    while request.num_computed_tokens < num_tokens:
-        pending.append((p_scheduler.schedule(), request.num_computed_tokens))
-    assert len(pending) == p_scheduler.vllm_config.max_concurrent_batches
-    assert request.num_in_flight_tokens == num_tokens
+    # As many steps as EngineCore keeps in flight; the last carries the final chunk.
+    pending = [
+        (p_scheduler.schedule(), request.num_computed_tokens)
+        for _ in range(p_scheduler.vllm_config.max_concurrent_batches)
+    ]
+    assert request.num_in_flight_tokens == request.num_computed_tokens == num_tokens
     p_scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert published == [(False, None)]
     for scheduler_output, end in pending:
