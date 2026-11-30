@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The wide KDA layer launch (``mono/wide``, 24, 32, 40, 48, 56 and 64 rows, 8
-rows a request) against the ops vLLM runs for the same spec-verify step, with random
+"""The wide KDA layer launch (``mono/wide``, 2 .. 8 requests of L rows past 16
+rows: L = 8 24 .. 64, L = 6 18 .. 48, L = 5 20 .. 40) against the ops vLLM runs
+for the same spec-verify step, with random
 checkpoint-format weights, on eight GPUs:
 
 - layer A, a run's first launch: AttnRes -> in_proj -> KDA (the conv and SSM
@@ -23,6 +24,8 @@ them against the per-position launches, the stock ReplaySSM verify on the
 launch's own in_proj output, and the commit's fold.
 """
 
+import os
+import sys
 import time
 from functools import partial
 
@@ -46,8 +49,39 @@ from tests.models.kimi_k3.amd_specialized_decode.test_numerics import (
 from tests.utils import multi_gpu_test, multi_process_parallel
 
 bf = torch.bfloat16
-L, NB = 8, 4  # rows a request (DSpark k = 7); AttnRes blocks before the layers
-WIDTHS = (24, 32, 40, 48, 56, 64)
+# rows a request: the tests run at each of WIDE_QS (``wide_q``); a Ray worker
+# imports this module with the test's VLLM_TEST_KIMI_SD_WIDE_Q in its env
+Q_ENV, WIDE_QS = "VLLM_TEST_KIMI_SD_WIDE_Q", (5, 6, 8)
+
+
+def _widths(q: int) -> tuple[int, ...]:
+    """The wide widths at q rows a request: 2 .. 8 requests past 16 rows."""
+    return tuple(q * r for r in range(2, 9) if 16 < q * r <= 64)
+
+
+# rows a request (default DSpark k = 7); AttnRes blocks before the layers
+L, NB = int(os.environ.get(Q_ENV, "8")), 4
+WIDTHS = _widths(L)
+
+
+@pytest.fixture(params=WIDE_QS, ids=lambda q: f"q{q}")
+def wide_q(request, monkeypatch: pytest.MonkeyPatch) -> int:
+    """The test at q rows a request: this module's L and widths, and the env
+    var the Ray workers (started after this) read them from."""
+    q = request.param
+    monkeypatch.setenv(Q_ENV, str(q))
+    mod = sys.modules[__name__]
+    monkeypatch.setattr(mod, "L", q)
+    monkeypatch.setattr(mod, "WIDTHS", _widths(q))
+    monkeypatch.setattr(mod, "DSA_WIDTHS", _widths(q))
+    return q
+
+
+def _say_q(rank: int) -> None:
+    """A worker's q and widths, to check the run took the test's q."""
+    assert int(os.environ.get(Q_ENV, "8")) == L, (L, os.environ.get(Q_ENV))
+    if rank == 0:
+        print(f"wide worker: L={L} widths={WIDTHS}", flush=True)
 
 
 # the launches' (AttnRes blocks before, chained, block-write layer, a run's last):
@@ -100,9 +134,9 @@ def _wide_kda(device, rank, group, launches=2, replay=False):
 
 @needs_gfx950
 @pytest.mark.parametrize("replay", [False, True])
-def test_wide_builds_compile(replay: bool) -> None:
+def test_wide_builds_compile(replay: bool, wide_q: int) -> None:
     """Every wide build of the layers (a run's first launch, a block-write one,
-    a chained one) at 24 .. 64 rows (WIDTHS) compiles in FlyDSL's compile-only
+    a chained one) at every width (WIDTHS) compiles in FlyDSL's compile-only
     mode, per position states and the ReplaySSM ring."""
     kda = _wide_kda(torch.device("cuda"), 0, None, replay=replay)
     for m in WIDTHS:
@@ -286,6 +320,7 @@ def _layer_errs(p, ref, core, cs, rs, prefix, cols=slice(None)):
 @ray.remote(num_gpus=1, max_calls=1)
 def _wide_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port) -> None:
     device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+    _say_q(rank)
     from vllm.distributed import get_tp_group
     from vllm.models.kimi_k3.amd.specialized_decode.mono.wide.common import guard
     from vllm.models.kimi_k3.amd.specialized_decode.runtime import wide as wd
@@ -401,7 +436,9 @@ def _wide_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port) -> 
 
 @needs_gfx950
 @multi_gpu_test(num_gpus=8)
-def test_wide_kda_layers_tp8_match_vllm_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wide_kda_layers_tp8_match_vllm_ops(
+    monkeypatch: pytest.MonkeyPatch, wide_q: int
+) -> None:
     multi_process_parallel(monkeypatch, 8, 1, _wide_worker)
 
 
@@ -529,6 +566,7 @@ def _fold(cs, rs, ring, st1, accepted, S):
 @ray.remote(num_gpus=1, max_calls=1)
 def _ring_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port) -> None:
     device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+    _say_q(rank)
     from vllm.distributed import get_tp_group
     from vllm.models.kimi_k3.amd.ops.kda_replayssm import KDAReplaySSMRing
     from vllm.models.kimi_k3.amd.specialized_decode.mono.wide.k3.kda import (
@@ -546,8 +584,9 @@ def _ring_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port) -> 
     ring_kda = _wide_kda(device, rank, group, replay=True)
     for S, write in [(s, w) for s in WIDTHS for w in (False, True)]:
         R = S // L
-        # a FULL graph pads whole requests: at 64 rows the last one has the null slot
-        live = R - 1 if S == 64 else R
+        # a FULL graph pads whole requests: at the widest width the last one has
+        # the null slot
+        live = R - 1 if WIDTHS[-1] == S else R
         for kda in (full_kda, ring_kda):
             for nvb, t1, wr, g in kda.variants():
                 kda.compile(S, nvb, t1, wr, 1e-5, 1e-5, g)
@@ -657,9 +696,11 @@ def _ring_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port) -> 
 
 @needs_gfx950
 @multi_gpu_test(num_gpus=8)
-def test_wide_ring_tp8_matches_full_state(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The ReplaySSM wide launches (A plain or block-write, B chained; 24 .. 64
-    rows (WIDTHS), a padded request at 64): the states untouched; A (the same
+def test_wide_ring_tp8_matches_full_state(
+    monkeypatch: pytest.MonkeyPatch, wide_q: int
+) -> None:
+    """The ReplaySSM wide launches (A plain or block-write, B chained; every
+    width (WIDTHS), a padded request at the widest): the states untouched; A (the same
     in_proj output in both runs) bit for bit the per-position launch's outputs and
     conv state; A and B's ring as the stock ReplaySSM verify records it on the
     launch's in_proj output, and the commit's fold equal to the per-position
@@ -702,7 +743,7 @@ def test_merge_front_keeps_one_front_pair_copy() -> None:
 
 DSA_CTXS = (1000, 5000, 8000, 2600, 300, 9000, 2047, 17000)  # a request's tokens
 DSA_LAYER = 7
-# the DSA layer's wide widths (8-row requests)
+# the DSA layer's wide widths (L-row requests)
 DSA_WIDTHS = WIDTHS
 # block-table columns past the longest request: the table wider than the
 # front's max_pages (--prefix-match-unit 1280: 16400 vs 16384 at 1M tokens)
@@ -969,6 +1010,7 @@ def _stepped(runner, launch, *args, **kwargs):
 @ray.remote(num_gpus=1, max_calls=1)
 def _chain_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port) -> None:
     device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+    _say_q(rank)
     from vllm.distributed import get_tp_group
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
     from vllm.models.kimi_k3.amd.specialized_decode.mono.wide.common import guard
@@ -1138,8 +1180,10 @@ def _chain_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port) ->
 
 @needs_gfx950
 @multi_gpu_test(num_gpus=8)
-def test_wide_dsa_chain_tp8_matches_vllm_ops(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A wide step's chain at 32 and 64 rows: run A -> B (exit as vLLM's tail)
+def test_wide_dsa_chain_tp8_matches_vllm_ops(
+    monkeypatch: pytest.MonkeyPatch, wide_q: int
+) -> None:
+    """A wide step's chain at every width (DSA_WIDTHS): run A -> B (exit as vLLM's tail)
     -> the DSA layer on dsa_front + K2 (sparse attention, M1b, o_proj, MLP
     AttnRes, latent MoE) -> run C's first launch from K2's prefix_sum and MoE
     output (exit), every stage against vLLM's ops on its own inputs."""
@@ -1147,8 +1191,8 @@ def test_wide_dsa_chain_tp8_matches_vllm_ops(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @needs_gfx950
-def test_wide_dsa_builds_compile() -> None:
-    """The DSA layer's front and K2 builds at 32 and 64 rows (8-row requests)
+def test_wide_dsa_builds_compile(wide_q: int) -> None:
+    """The DSA layer's front and K2 builds at every width (L-row requests)
     compile in FlyDSL's compile-only mode."""
     from types import SimpleNamespace
 

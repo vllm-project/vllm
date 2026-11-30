@@ -1436,7 +1436,16 @@ class WideDsaLayer(DsaM1Layer):
         return tensor_model_parallel_all_reduce(sh)
 
     def unserved(self, step, positions, prefix_sum, block_residual, prefix_delta):
-        return self.layer(positions, prefix_sum, block_residual, prefix_delta)
+        # vLLM's layer on the reduced delta, returning the reduced MoE output (its
+        # fused all-reduce + AttnRes deferral, akr_attnres, stays inside the layer)
+        return self.layer(
+            positions,
+            prefix_sum,
+            block_residual,
+            prefix_delta,
+            prev_partial=False,
+            defer_out=False,
+        )
 
 
 def verify_on() -> bool:
