@@ -360,9 +360,9 @@ def test_rocm_shardq_matches_head_sharded_prefill(
     cudagraph_mode,
 ):
     """ROCM_AITER_MLA_SPARSE token-sharded prefill (ShardQ) matches head-sharded TP."""
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
-    if not on_gfx950() or torch.accelerator.device_count() < 2:
+    if get_cdna_version() != 4 or torch.accelerator.device_count() < 2:
         pytest.skip("needs two gfx950 GPUs for the AITER Triton sparse MLA kernel")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
