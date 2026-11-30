@@ -60,18 +60,23 @@ def quack_swiglu_available() -> bool:
         return False
 
 
-def default_min_tokens() -> int:
+def default_min_tokens(tp_size: int = 1) -> int:
     """Default for `PassConfig.quack_swiglu_min_tokens`. On SM90 the fused
     GEMM wins from about 96-128 rows (warm-L2, multi-layer measurement) and
-    loses 1-5% below that."""
-    return 128 if current_platform.is_device_capability(90) else 16
+    loses 1-5% below that. With tensor parallelism each rank's gate_up shard
+    is narrower, and decode at TP2 only stops losing from 512 tokens."""
+    if current_platform.is_device_capability(90):
+        return 128 if tp_size == 1 else 512
+    return 16
 
 
-def resolved_min_tokens(pass_config) -> int:
+def resolved_min_tokens(vllm_config) -> int:
     """`PassConfig.quack_swiglu_min_tokens`, or the device default when unset.
     The compile-range split and the pass both read it here, so they agree."""
-    value = pass_config.quack_swiglu_min_tokens
-    return value if value is not None else default_min_tokens()
+    value = vllm_config.compilation_config.pass_config.quack_swiglu_min_tokens
+    if value is not None:
+        return value
+    return default_min_tokens(vllm_config.parallel_config.tensor_parallel_size)
 
 
 # SM90 configs per gate_up weight shape (2 * I, K), measured on H100 SXM:

@@ -355,10 +355,11 @@ q_fp8, q_scale, kv_normed = fused_mla_dual_rms_norm_per_token_quant(
 [QuACK](https://github.com/Dao-AILab/quack) gated GEMM, which applies SiLU-and-mul in the GEMM epilogue,
 so the `(num_tokens, 2 * intermediate_size)` tensor is never written to memory.
 
-It applies only to batches of at least `quack_swiglu_min_tokens` tokens (default 16 on SM100/SM103, 128 on SM90): the
-pass adds a compile-range boundary there, and smaller batches compile exactly as without it. It is skipped for quantized
-models and under `VLLM_BATCH_INVARIANT=1`. On SM90 the GEMM configs come from per-weight-shape tables (Qwen3-8B and
-Qwen3-32B gate_up at TP1 and TP2, measured on H100); other shapes use a generic table.
+It applies only to batches of at least `quack_swiglu_min_tokens` tokens (default 16 on SM100/SM103; on SM90, 128, or 512
+with tensor parallelism): the pass adds a compile-range boundary there, and smaller batches compile exactly as without
+it. It is skipped for quantized models and under `VLLM_BATCH_INVARIANT=1`. On SM90 the GEMM configs come from
+per-weight-shape tables (Qwen3-8B and Qwen3-32B gate_up at TP1 and TP2, measured on H100); other shapes use a generic
+table.
 
 ```bash
 vllm serve Qwen/Qwen3-32B -cc.pass_config.fuse_gemm_swiglu_quack=True

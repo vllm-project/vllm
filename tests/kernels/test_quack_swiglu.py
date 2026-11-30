@@ -185,7 +185,7 @@ def test_sm90_per_shape_table_and_fallback():
         default_min_tokens,
     )
 
-    assert default_min_tokens() == 128
+    assert default_min_tokens() == 128 and default_min_tokens(2) == 512
     # Every per-shape table (TP1 and TP2 shards) ends with a catch-all row.
     for key, rows in _SM90_TABLES.items():
         assert rows[-1][0] == 1 << 31, key

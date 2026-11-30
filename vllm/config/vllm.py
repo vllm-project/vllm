@@ -3042,7 +3042,7 @@ class VllmConfig:
                 resolved_min_tokens,
             )
 
-            split = resolved_min_tokens(compilation_config.pass_config) - 1
+            split = resolved_min_tokens(self) - 1
             if compile_range_end is not None and 0 < split < compile_range_end:
                 computed_compile_ranges_endpoints.append(split)
 

@@ -155,6 +155,34 @@ def test_min_tokens_two_still_splits(quack_available):
     assert endpoints is not None and 1 in endpoints
 
 
+def test_min_tokens_default_depends_on_tp_size():
+    """The default scales with tensor parallelism on SM90 only; an explicit
+    quack_swiglu_min_tokens always wins."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.quack_swiglu import (
+        default_min_tokens,
+        resolved_min_tokens,
+    )
+    from vllm.platforms import current_platform
+
+    def cfg(tp, value=None):
+        return SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                pass_config=PassConfig(quack_swiglu_min_tokens=value)
+            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        )
+
+    for tp in (1, 2, 4):
+        assert resolved_min_tokens(cfg(tp)) == default_min_tokens(tp)
+        assert resolved_min_tokens(cfg(tp, value=64)) == 64
+    if current_platform.is_device_capability(90):
+        assert (default_min_tokens(1), default_min_tokens(2)) == (128, 512)
+    else:
+        assert default_min_tokens(1) == default_min_tokens(2) == 16
+
+
 @requires_quack
 def test_default_min_tokens_resolved_in_one_place():
     """With quack_swiglu_min_tokens unset, the range split and the pass both

@@ -288,7 +288,7 @@ class PassConfig:
     """Smallest token count for which `fuse_gemm_swiglu_quack` applies. The
     batch dimension is split into separate compile ranges at this value, so
     smaller batches compile exactly as without the fusion. Defaults to 16 on
-    SM100/SM103 and 128 on SM90."""
+    SM100/SM103; on SM90, 128 without tensor parallelism and 512 with it."""
 
     # ROCm/AITER specific fusions
     fuse_act_padding: bool = None  # type: ignore[assignment]
