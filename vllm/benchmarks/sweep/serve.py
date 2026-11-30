@@ -305,6 +305,43 @@ def run_comb(
     return comb_data
 
 
+@contextlib.contextmanager
+def server_error_handler(
+    *,
+    serve_comb: ParameterSweepItem,
+    experiment_dir: Path,
+    continue_on_error: bool,
+):
+    try:
+        yield
+    except Exception as exc:
+        if not continue_on_error:
+            raise
+        failure_name = sanitize_filename(
+            f"SERVE-{serve_comb.name or 'default'}-failure.json"
+        )
+        failure_path = experiment_dir / failure_name
+        failure_path.parent.mkdir(parents=True, exist_ok=True)
+        failure_path.write_text(
+            json.dumps(
+                {
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "serve_overrides": dict(serve_comb),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        print(
+            "[FAILED SERVER COMBINATION] "
+            f"{serve_comb.name or '(default)'}: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        print(f"Failure details: {failure_path}")
+
+
 def run_combs(
     serve_cmd: list[str],
     bench_cmd: list[str],
@@ -323,8 +360,13 @@ def run_combs(
 ):
     all_data = list[dict[str, object]]()
     for serve_comb in serve_params:
-        try:
-            with server_ctx(
+        with (
+            server_error_handler(
+                serve_comb=serve_comb,
+                experiment_dir=experiment_dir,
+                continue_on_error=continue_on_error,
+            ),
+            server_ctx(
                 serve_cmd,
                 after_bench_cmd,
                 show_stdout=show_stdout,
@@ -333,53 +375,26 @@ def run_combs(
                 experiment_dir=experiment_dir,
                 dry_run=dry_run,
                 server_ready_timeout=server_ready_timeout,
-            ) as server:
-                for bench_comb in bench_params:
-                    base_path = _get_comb_base_path(
-                        experiment_dir, serve_comb, bench_comb
-                    )
+            ) as server,
+        ):
+            for bench_comb in bench_params:
+                base_path = _get_comb_base_path(experiment_dir, serve_comb, bench_comb)
 
-                    comb_data = run_comb(
-                        server,
-                        bench_cmd,
-                        serve_comb=serve_comb,
-                        bench_comb=bench_comb,
-                        link_vars=link_vars,
-                        base_path=base_path,
-                        num_runs=num_runs,
-                        warmup_num_prompts=warmup_num_prompts,
-                        dry_run=dry_run,
-                        continue_on_error=continue_on_error,
-                    )
-
-                    if comb_data is not None:
-                        all_data.extend(comb_data)
-        except Exception as exc:
-            if not continue_on_error:
-                raise
-            failure_name = sanitize_filename(
-                f"SERVE-{serve_comb.name or 'default'}-failure.json"
-            )
-            failure_path = experiment_dir / failure_name
-            failure_path.parent.mkdir(parents=True, exist_ok=True)
-            failure_path.write_text(
-                json.dumps(
-                    {
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                        "serve_overrides": dict(serve_comb),
-                    },
-                    indent=2,
+                comb_data = run_comb(
+                    server,
+                    bench_cmd,
+                    serve_comb=serve_comb,
+                    bench_comb=bench_comb,
+                    link_vars=link_vars,
+                    base_path=base_path,
+                    num_runs=num_runs,
+                    warmup_num_prompts=warmup_num_prompts,
+                    dry_run=dry_run,
+                    continue_on_error=continue_on_error,
                 )
-                + "\n",
-                encoding="utf-8",
-            )
-            print(
-                "[FAILED SERVER COMBINATION] "
-                f"{serve_comb.name or '(default)'}: "
-                f"{type(exc).__name__}: {exc}"
-            )
-            print(f"Failure details: {failure_path}")
+
+                if comb_data is not None:
+                    all_data.extend(comb_data)
 
     if dry_run:
         return None

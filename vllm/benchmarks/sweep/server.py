@@ -18,6 +18,15 @@ from vllm.benchmarks.lib.utils import parse_request_headers
 from vllm.utils.network_utils import join_host_port
 
 
+class _ResetAuthorization(requests.auth.AuthBase):
+    def __init__(self, authorization: str) -> None:
+        self.authorization = authorization
+
+    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
+        request.headers["Authorization"] = self.authorization
+        return request
+
+
 class ServerProcess:
     VLLM_RESET_CACHE_ENDPOINTS = [
         "/reset_prefix_cache",
@@ -218,16 +227,18 @@ class ServerProcess:
         if server_cmd[0].endswith("vllm"):
             server_address = self.server_address
             print(f"Resetting caches at {server_address}")
-            headers = {}
             authorization = self._get_reset_authorization(bench_cmd, server_address)
-            if authorization is not None:
-                headers["Authorization"] = authorization
-            elif api_key := os.environ.get("OPENAI_API_KEY"):
-                headers["Authorization"] = f"Bearer {api_key}"
+            if authorization is None and (api_key := os.environ.get("OPENAI_API_KEY")):
+                authorization = f"Bearer {api_key}"
+            auth = (
+                _ResetAuthorization(authorization)
+                if authorization is not None
+                else None
+            )
 
             for endpoint in self.VLLM_RESET_CACHE_ENDPOINTS:
                 res = self.http.post(
-                    server_address + endpoint, headers=headers, allow_redirects=False
+                    server_address + endpoint, auth=auth, allow_redirects=False
                 )
                 res.raise_for_status()
                 if not 200 <= res.status_code < 300:

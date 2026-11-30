@@ -18,6 +18,7 @@ from .serve import (
     _get_comb_base_path,
     run_comb,
     server_ctx,
+    server_error_handler,
 )
 from .server import ServerProcess
 
@@ -233,16 +234,23 @@ def explore_combs_workloads(
 
     all_data = list[dict[str, object]]()
     for serve_comb in serve_params:
-        with server_ctx(
-            serve_cmd,
-            after_bench_cmd,
-            show_stdout=show_stdout,
-            server_ready_timeout=server_ready_timeout,
-            serve_comb=serve_comb,
-            bench_params=bench_params,
-            experiment_dir=experiment_dir,
-            dry_run=dry_run,
-        ) as server:
+        with (
+            server_error_handler(
+                serve_comb=serve_comb,
+                experiment_dir=experiment_dir,
+                continue_on_error=continue_on_error,
+            ),
+            server_ctx(
+                serve_cmd,
+                after_bench_cmd,
+                show_stdout=show_stdout,
+                server_ready_timeout=server_ready_timeout,
+                serve_comb=serve_comb,
+                bench_params=bench_params,
+                experiment_dir=experiment_dir,
+                dry_run=dry_run,
+            ) as server,
+        ):
             for bench_comb in bench_params:
                 comb_data = explore_comb_workloads(
                     server,
