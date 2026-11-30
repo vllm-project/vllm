@@ -31,6 +31,15 @@ from .ScaledMMLinearKernel import (
 _BLOCK_SIZE_K = 128
 
 
+def _register_bias_fp32(layer: torch.nn.Module) -> None:
+    """fp8_scaled_mm_cpu reads the bias as fp32; keep a converted copy."""
+    if getattr(layer, "bias", None) is not None:
+        layer.register_parameter(
+            "bias_fp32",
+            torch.nn.Parameter(layer.bias.data.float(), requires_grad=False),
+        )
+
+
 class CPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
     @classmethod
     def is_supported(
@@ -276,6 +285,7 @@ class CPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        _register_bias_fp32(layer)
         if getattr(layer, "_cpu_skip_gemm_dispatch", False):
             return
         # Skip the base class process (FP8 padding / fnuz normalization)
@@ -334,7 +344,7 @@ class CPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             params.weight,
             weight_scale,
             list(self.weight_group_shape),
-            bias,
+            layer.bias_fp32 if bias is not None else None,
             x.dtype,
             not getattr(layer, "_cpu_skip_gemm_dispatch", False),  # is_vnni
         )
@@ -415,6 +425,7 @@ class CPUFp8PerTensorScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         replace_parameter(
             layer, w_s_name, torch.nn.Parameter(block_scale, requires_grad=False)
         )
+        _register_bias_fp32(layer)
 
     def apply_weights(
         self,
@@ -432,7 +443,7 @@ class CPUFp8PerTensorScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             weight,
             weight_scale,
             [self._block_size_n, _BLOCK_SIZE_K],
-            bias,
+            layer.bias_fp32 if bias is not None else None,
             x.dtype,
             True,  # is_vnni (weight already prepacked)
         )

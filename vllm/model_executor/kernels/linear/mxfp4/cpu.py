@@ -62,6 +62,12 @@ class CPUMxFp4LinearKernel(MxFp4LinearKernel):
         replace_parameter(
             layer, "weight_scale", torch.ops._C.convert_scale_packed(weight_scale)
         )
+        # The kernel reads the bias as fp32.
+        if getattr(layer, "bias", None) is not None:
+            layer.register_parameter(
+                "bias_fp32",
+                torch.nn.Parameter(layer.bias.data.float(), requires_grad=False),
+            )
 
     def apply_weights(
         self,
@@ -69,11 +75,12 @@ class CPUMxFp4LinearKernel(MxFp4LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if bias is not None:
-            # The kernel reads the bias as fp32.
-            bias = bias.float()
         x_2d = x.reshape(-1, x.shape[-1])
         out = torch.ops._C.mxfp4_scaled_mm_cpu(
-            x_2d, layer.weight, layer.weight_scale, bias, True
+            x_2d,
+            layer.weight,
+            layer.weight_scale,
+            layer.bias_fp32 if bias is not None else None,
+            True,
         )
         return out.reshape(*x.shape[:-1], out.size(-1))

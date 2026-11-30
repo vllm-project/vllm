@@ -322,7 +322,7 @@ def test_cpu_fp8_per_tensor_scaled_mm_kernel(
     x = torch.randn(M, K, dtype=out_dtype) / (K**0.5)
     w_f32 = torch.randn(N, K, dtype=torch.float32) / (K**0.5)
     fp8_weight, scale = quantize_weight_per_tensor_fp8(w_f32)
-    bias = torch.randn(N, dtype=torch.float32) * 0.1 if use_bias else None
+    bias = torch.randn(N, dtype=out_dtype) * 0.1 if use_bias else None
 
     ref_out = ref_fp8_per_tensor_scaled_mm(x, fp8_weight, scale, bias, out_dtype)
 
@@ -347,6 +347,7 @@ def test_cpu_fp8_per_tensor_scaled_mm_kernel(
     layer.register_parameter(
         "weight_scale", torch.nn.Parameter(scale.clone(), requires_grad=False)
     )
+    layer.bias = bias
     kernel.process_weights_after_loading(layer)
 
     kernel_out = kernel.apply_weights(layer, x, bias)
@@ -606,6 +607,7 @@ def test_cpu_mxfp4_linear_kernel(M: int, N: int, K: int, use_bias: bool):
     layer.register_parameter(
         "weight_scale", torch.nn.Parameter(scale.clone(), requires_grad=False)
     )
+    layer.bias = bias
     kernel.process_weights_after_loading(layer)
 
     kernel_out = kernel.apply_weights(layer, x, bias)
