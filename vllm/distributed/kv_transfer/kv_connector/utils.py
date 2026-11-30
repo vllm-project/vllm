@@ -22,7 +22,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 if TYPE_CHECKING:
@@ -524,7 +524,7 @@ def get_current_attn_backend(
 
 def pipeline_stage_layers(kv_cache_config: KVCacheConfig) -> list[list[str]]:
     """Transferred layers of each pipeline stage of the engine, by PP rank."""
-    stage_groups = [
+    stage_groups: list[Sequence[KVCacheGroup]] = [
         stage.kv_cache_groups for stage in kv_cache_config.pipeline_stages
     ] or [kv_cache_config.kv_cache_groups]
     return [
