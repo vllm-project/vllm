@@ -236,6 +236,16 @@ class KVConnectorBase_V1(ABC):
         """
         return self._kv_transfer_config.is_kv_producer
 
+    @property
+    def sends_kv_before_finish(self) -> bool:
+        """Whether this connector may send a request's KV before
+        `request_finished()`, right after the step that wrote it.
+
+        With overlapping batches, the scheduler then defers block frees and
+        does not preempt requests that have a step in flight.
+        """
+        return False
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Whether the connector can follow the KV cache remap of sleep mode."""
