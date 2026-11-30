@@ -974,7 +974,7 @@ def fused_q(
     q_pe_cos_sin_cache: torch.Tensor,
     index_q: torch.Tensor | None,
     index_q_cos_sin_cache: torch.Tensor | None,
-    ql_nope: torch.Tensor,
+    ql_nope: torch.Tensor | None,
     q_scale: torch.Tensor,
     # Index weights
     index_weights: torch.Tensor | None,
@@ -983,12 +983,17 @@ def fused_q(
     has_indexer: bool = True,
     index_rope_interleave: bool = False,
     quantize_mqa: bool = True,
+    mqa_q_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse the MQA-query and indexer-query RoPE/quantization.
 
     Returns `(index_q_fp8, index_weights_out, mqa_q)`. When `quantize_mqa`
     is True (FlashInfer sparse, fp8 query) `mqa_q` is a single fp8 tensor
-    packing `[ql_nope; q_pe]`. When False (FlashMLA sparse, bf16 query) it is
+    packing `[ql_nope; q_pe]`. If `mqa_q_out` is supplied with
+    `ql_nope is None`, the caller has already written FP8 `ql_nope` into
+    `mqa_q_out[:, :, :ql_nope_dim]` (e.g. via fused FP8 `W_UK_T` BMM), so
+    the NoPE quantize/pack stage (`pid == 2`) is skipped entirely.
+    When `quantize_mqa` is False (FlashMLA sparse, bf16 query) `mqa_q` is
     the RoPE'd `q_pe` in bf16; the caller pairs it with `ql_nope` as the
     `(ql_nope, q_pe)` tuple the backend expects.
     """
@@ -996,9 +1001,22 @@ def fused_q(
     assert positions.dtype == torch.int64
     assert q_pe.ndim == 3
     assert q_pe_cos_sin_cache.ndim == 2
-    assert ql_nope.ndim == 3
-    assert ql_nope.shape[:2] == q_pe.shape[:2]
     assert q_scale.dtype == torch.float32 and q_scale.numel() == 1
+
+    skip_mqa_nope = quantize_mqa and mqa_q_out is not None and ql_nope is None
+    if skip_mqa_nope:
+        assert mqa_q_out is not None and mqa_q_out.ndim == 3
+        assert mqa_q_out.dtype == torch.float8_e4m3fn
+        assert mqa_q_out.shape[:2] == q_pe.shape[:2]
+        ql_nope_dim = mqa_q_out.shape[2] - q_pe.shape[2]
+        assert ql_nope_dim > 0
+        ql_nope_arg = _dummy((1, 1, 1), q_pe.dtype, q_pe.device)
+    else:
+        assert ql_nope is not None and ql_nope.ndim == 3
+        assert ql_nope.shape[:2] == q_pe.shape[:2]
+        ql_nope_dim = ql_nope.shape[2]
+        ql_nope_arg = ql_nope
+
     num_tokens = positions.shape[0]
     num_q_heads = q_pe.shape[1]
     # Grid's 3rd dim must cover the MQA-pack heads (pid 0/2 iterate 2 heads
@@ -1018,7 +1036,7 @@ def fused_q(
     # fused_q is shared with the ROCm path, and the CuTeDSL module imports
     # cutlass at module scope, so only reach for it on CUDA.
     cutedsl_kernel: Callable[..., None] | None = None
-    if current_platform.is_cuda():
+    if current_platform.is_cuda() and not skip_mqa_nope:
         from vllm.models.deepseek_v32.nvidia.ops.fused_q_cutedsl import (
             fused_q_cutedsl,
             is_fused_q_cutedsl_supported,
@@ -1027,7 +1045,7 @@ def fused_q(
         if is_fused_q_cutedsl_supported(
             q_pe,
             index_q,
-            ql_nope,
+            ql_nope_arg,
             has_indexer=has_indexer,
             quantize_mqa=quantize_mqa,
         ):
@@ -1035,13 +1053,16 @@ def fused_q(
     grid_heads = max(mqa_grid_heads, num_index_q_heads)
     if quantize_mqa:
         # fp8 path: pack [ql_nope; q_pe] into a single fp8 tensor.
-        mqa_q_fp8 = torch.empty(
-            q_pe.shape[0],
-            q_pe.shape[1],
-            ql_nope.shape[2] + q_pe.shape[2],
-            dtype=_FP8_DTYPE,
-            device=q_pe.device,
-        )
+        if mqa_q_out is not None:
+            mqa_q_fp8 = mqa_q_out
+        else:
+            mqa_q_fp8 = torch.empty(
+                q_pe.shape[0],
+                q_pe.shape[1],
+                ql_nope_dim + q_pe.shape[2],
+                dtype=_FP8_DTYPE,
+                device=q_pe.device,
+            )
         # Placeholder; pid 0 packs q_pe into mqa_q_fp8 instead.
         q_pe_out = mqa_q_fp8
         mqa_q = mqa_q_fp8
@@ -1058,7 +1079,7 @@ def fused_q(
             positions,
             q_pe,
             q_pe_cos_sin_cache,
-            ql_nope,
+            ql_nope_arg,
             q_scale,
             mqa_q,
             index_q,
@@ -1078,7 +1099,8 @@ def fused_q(
     pdl_kwargs = (
         {"USE_PDL": use_pdl, "launch_pdl": True} if use_pdl else {"USE_PDL": use_pdl}
     )
-    _fused_q_kernel[(num_tokens, 3, grid_heads)](
+    grid_y = 2 if skip_mqa_nope else 3
+    _fused_q_kernel[(num_tokens, grid_y, grid_heads)](
         positions,
         q_pe,
         q_pe.stride(0),
@@ -1098,15 +1120,15 @@ def fused_q(
         index_q_fp8.stride(0),
         index_q_fp8.stride(1),
         index_q_head_dim,
-        ql_nope,
-        ql_nope.stride(0),
-        ql_nope.stride(1),
+        ql_nope_arg,
+        ql_nope_arg.stride(0),
+        ql_nope_arg.stride(1),
         mqa_q_fp8,
         mqa_q_fp8.stride(0),
         mqa_q_fp8.stride(1),
         q_scale,
-        ql_nope.shape[2],
-        triton.next_power_of_2(ql_nope.shape[2]),
+        ql_nope_dim,
+        triton.next_power_of_2(ql_nope_dim),
         q_pe_out,
         q_pe_out.stride(0),
         q_pe_out.stride(1),

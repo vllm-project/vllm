@@ -247,6 +247,11 @@ from vllm.model_executor.layers.attention.attention import (
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
 )
+from vllm.model_executor.layers.attention.mla_fp8_bmm import (
+    extract_fp8_block_mla_weights,
+    mla_fp8_w_uk_bmm,
+    mla_fp8_w_uv_bmm,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -502,6 +507,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.dcp_q_replicate = dcp_q_replicate
         self.W_UK_T_dcp_qrep: torch.Tensor | None = None
         self.W_UV_dcp: torch.Tensor | None = None
+        self._fp8_mla_bmm_enabled: bool = False
+        self.W_UK_fp8: torch.Tensor | None = None
+        self.W_UK_scale: torch.Tensor | None = None
+        self.W_UV_fp8: torch.Tensor | None = None
+        self.W_UV_scale: torch.Tensor | None = None
         self.head_size = kv_lora_rank + qk_rope_head_dim
         self.layer_name = prefix
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
@@ -1511,6 +1521,41 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 self.impl._w_scale,  # type: ignore[attr-defined]
             )
             mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
+        elif self._fp8_mla_bmm_enabled:
+            assert self.W_UK_fp8 is not None and self.W_UK_scale is not None
+            N, B, P = mqa_q_nope.shape
+            L = self.kv_lora_rank
+            if self.q_pad_num_heads is not None:
+                mqa_ql_nope = mqa_q_nope.new_empty((self.q_pad_num_heads, B, L))
+                mqa_ql_nope.resize_((N, B, L))
+                mla_fp8_w_uk_bmm(
+                    mqa_q_nope.transpose(0, 1),
+                    self.W_UK_fp8,
+                    self.W_UK_scale,
+                    out=mqa_ql_nope.transpose(0, 1),
+                )
+                mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
+            elif (
+                fp8_attention
+                and self.impl.supports_quant_query_input
+                and mqa_q_pe.shape[-1] > 0
+            ):
+                R = mqa_q_pe.shape[-1]
+                mqa_q_cat = mqa_q_nope.new_empty((B, N, L + R))
+                mla_fp8_w_uk_bmm(
+                    mqa_q_nope.transpose(0, 1),
+                    self.W_UK_fp8,
+                    self.W_UK_scale,
+                    out=mqa_q_cat[..., :L],
+                )
+                mqa_q_cat[..., L:].copy_(mqa_q_pe)
+                mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
+            else:
+                mqa_ql_nope = mla_fp8_w_uk_bmm(
+                    mqa_q_nope.transpose(0, 1),
+                    self.W_UK_fp8,
+                    self.W_UK_scale,
+                )
         else:
             # Pads the head_dim if necessary (for the underlying kernel)
             N, B, P = mqa_q_nope.shape
@@ -1614,6 +1659,53 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     "DCP query replication is not implemented for the aiter "
                     "FP4/FP8 MLA BMM paths."
                 )
+
+        # Fast path: preserve 128x128 block-FP8 kv_b_proj weights as zero-copy
+        # FP8 views for fused Triton BMM kernels instead of dequantizing to
+        # BF16 (avoids 2x weight memory / BW overhead and fuses epilogues).
+        fp8_mla_weights = (
+            extract_fp8_block_mla_weights(
+                self.kv_b_proj,
+                self.num_heads,
+                self.qk_nope_head_dim,
+                self.v_head_dim,
+                self.kv_lora_rank,
+            )
+            if (
+                not self.is_aiter_triton_fp4_bmm_enabled
+                and not self.is_aiter_triton_fp8_bmm_enabled
+                and not self.dcp_q_replicate
+                and not (
+                    self.dcp_manager is not None
+                    and self.dcp_manager.v_up_proj_combine is not None
+                )
+            )
+            else None
+        )
+        if fp8_mla_weights is not None:
+            (
+                self.W_UK_fp8,
+                self.W_UK_scale,
+                self.W_UV_fp8,
+                self.W_UV_scale,
+            ) = fp8_mla_weights
+            self._fp8_mla_bmm_enabled = True
+            logger.info_once(
+                "Using zero-copy FP8 128x128 block-quantized MLA W_UK/W_UV BMM "
+                "(num_heads=%d, nope=%d, v=%d, lora=%d).",
+                self.num_heads,
+                self.qk_nope_head_dim,
+                self.v_head_dim,
+                self.kv_lora_rank,
+            )
+            quant_method = (
+                resolve_quant_method(self.quant_config, self, prefix=self.layer_name)
+                if self.quant_config
+                else None
+            )
+            if not should_load_quant_weights(quant_method):
+                set_default_quant_scales(self, register_buffer=False)
+            return
 
         W_UK, W_UV = split_kv_b_proj(
             self.kv_b_proj,
@@ -1816,6 +1908,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 True,
                 self.impl._w_scale,  # type: ignore[attr-defined]
             )
+        elif self._fp8_mla_bmm_enabled:
+            assert self.W_UV_fp8 is not None and self.W_UV_scale is not None
+            mla_fp8_w_uv_bmm(x.transpose(0, 1), self.W_UV_fp8, self.W_UV_scale, out=out)
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
             torch.bmm(x, self.W_UV, out=out.transpose(0, 1))

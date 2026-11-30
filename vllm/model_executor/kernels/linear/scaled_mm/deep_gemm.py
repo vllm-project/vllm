@@ -11,10 +11,13 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
+    QuantKey,
+    kFp8Dynamic128E8M0Sym,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
+    DeepGemmQuantScaleFMT,
     fp8_gemm_nt,
     is_deep_gemm_e8m0_used,
     is_deep_gemm_fp8_linear_requested,
@@ -51,6 +54,22 @@ class DeepGemmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         if not is_deep_gemm_supported():
             return False, "Currently, only Hopper and Blackwell GPUs are supported."
         return True, None
+
+    def input_quant_key(self) -> QuantKey | None:
+        """Dynamic group-128 UE8M0 activations can be quantized outside the
+        kernel when DeepGEMM consumes packed int32 UE8M0 scales (MN-major,
+        TMA-aligned to 4 rows) with no output token padding."""
+        if (
+            not envs.VLLM_BATCH_INVARIANT
+            and self.use_deep_gemm_e8m0
+            and self.quant_fp8.group_shape == GroupShape(1, 128)
+            and self.quant_fp8.tma_aligned_scales
+            and self.quant_fp8.column_major_scales
+            and self.get_output_padding() is None
+            and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+        ):
+            return kFp8Dynamic128E8M0Sym
+        return None
 
     @classmethod
     def can_implement(cls, config):

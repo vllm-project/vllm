@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MQA_TOPK: bool = True
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
+    VLLM_MLA_FP8_BMM_FUSED: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1122,6 +1123,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default: 512 MB
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
+    ),
+    # Preserve 128x128 block-FP8 kv_b_proj weights as zero-copy FP8 W_UK_T / W_UV
+    # views and use fused Triton BMM kernels (W_UV + o_proj UE8M0 epilogue and
+    # W_UK_T + mqa_q FP8 epilogue) on CUDA SM90+. Set to "0" to disable.
+    "VLLM_MLA_FP8_BMM_FUSED": lambda: bool(
+        int(os.getenv("VLLM_MLA_FP8_BMM_FUSED", "1"))
     ),
     # Per-chunk decode logits budget (MiB) for the SM100 sparse indexer;
     # 0 disables decode chunking.

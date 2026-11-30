@@ -13,6 +13,15 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.mla_fp8_bmm import (
+    mla_fp8_w_uk_bmm,
+    mla_fp8_w_uv_bmm,
+    mla_fp8_w_uv_bmm_fused_ue8m0,
+)
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -20,6 +29,12 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    per_token_group_quant_fp8_packed_for_deepgemm,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128E8M0Sym,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
@@ -283,6 +298,17 @@ class DeepseekV32Attention(MLAAttention):
             rope_parameters=config.rope_parameters,
             is_neox_style=not getattr(config, "indexer_rope_interleave", False),
         )
+        self._fuse_w_uv_o_proj_fp8: bool | None = None
+
+    def _init_fp8_fusion_flags(self) -> None:
+        if self._fuse_w_uv_o_proj_fp8 is not None:
+            return
+        self._fuse_w_uv_o_proj_fp8 = (
+            self._fp8_mla_bmm_enabled
+            and self.v_head_dim % 128 == 0
+            and (self.num_local_heads * self.v_head_dim) % 512 == 0
+            and get_input_quant_key(self.o_proj) == kFp8Dynamic128E8M0Sym
+        )
 
     def _should_prepare_mqa_query(
         self,
@@ -308,6 +334,7 @@ class DeepseekV32Attention(MLAAttention):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        self._init_fp8_fusion_flags()
         # Captured: A-projections (+ indexer A-GEMM on indexer layers).
         qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
         if self.indexer is not None and not self.skip_topk:
@@ -339,11 +366,28 @@ class DeepseekV32Attention(MLAAttention):
             index_weights = None
 
         num_tokens = qkv_lora.shape[0]
-        output = torch.empty(
-            (num_tokens, self.num_local_heads * self.v_head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
+        if self._fuse_w_uv_o_proj_fp8:
+            tma_m_o = ((num_tokens + 3) // 4) * 4
+            o_packs = (self.num_local_heads * self.v_head_dim) // 512
+            o_in_fp8: torch.Tensor | None = torch.empty(
+                (num_tokens, self.num_local_heads * self.v_head_dim),
+                dtype=current_platform.fp8_dtype(),
+                device=hidden_states.device,
+            )
+            o_in_scale_backing: torch.Tensor | None = torch.empty(
+                (o_packs, tma_m_o), dtype=torch.int32, device=hidden_states.device
+            )
+            o_in_scale: torch.Tensor | None = o_in_scale_backing.T[:num_tokens, :]
+            output: torch.Tensor | None = None
+        else:
+            o_in_fp8 = None
+            o_in_scale_backing = None
+            o_in_scale = None
+            output = torch.empty(
+                (num_tokens, self.num_local_heads * self.v_head_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
         forward_context = get_forward_context()
         slot_mapping = forward_context.slot_mapping
         assert isinstance(slot_mapping, dict)
@@ -439,10 +483,34 @@ class DeepseekV32Attention(MLAAttention):
 
         q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        if prepare_mqa_query:
-            ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
-        else:
+        mqa_q_prefill: torch.Tensor | None = None
+        ql_nope: torch.Tensor | None
+        if not prepare_mqa_query:
             ql_nope = q_nope
+        elif self._fp8_mla_bmm_enabled:
+            assert self.W_UK_fp8 is not None and self.W_UK_scale is not None
+            if self._fp8_query:
+                mqa_q_prefill = torch.empty(
+                    (
+                        num_tokens,
+                        self.num_local_heads,
+                        self.kv_lora_rank + self.qk_rope_head_dim,
+                    ),
+                    dtype=current_platform.fp8_dtype(),
+                    device=q_nope.device,
+                )
+                mla_fp8_w_uk_bmm(
+                    q_nope,
+                    self.W_UK_fp8,
+                    self.W_UK_scale,
+                    out=mqa_q_prefill[:, :, : self.kv_lora_rank],
+                    q_scale=self._q_scale,
+                )
+                ql_nope = None
+            else:
+                ql_nope = mla_fp8_w_uk_bmm(q_nope, self.W_UK_fp8, self.W_UK_scale)
+        else:
+            ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
 
         if self.indexer is not None and not self.skip_topk:
             index_q = self.indexer.wq_b(q_c)[0]
@@ -464,6 +532,7 @@ class DeepseekV32Attention(MLAAttention):
             has_indexer=has_indexer,
             index_rope_interleave=self._index_rope_interleave,
             quantize_mqa=self._fp8_query and prepare_mqa_query,
+            mqa_q_out=mqa_q_prefill,
         )
 
         self._sparse_indexer_and_attn(
@@ -479,7 +548,19 @@ class DeepseekV32Attention(MLAAttention):
             ql_nope,
             mqa_q,
             output,
+            o_in_fp8=o_in_fp8,
+            o_in_scale_backing=o_in_scale_backing,
         )
+        if o_in_fp8 is not None and o_in_scale is not None:
+            o_in_qa = QuantizedActivation(
+                o_in_fp8,
+                o_in_scale,
+                hidden_states.dtype,
+                o_in_fp8.shape,
+                kFp8Dynamic128E8M0Sym,
+            )
+            return self.o_proj(o_in_qa)[0]
+        assert output is not None
         return self.o_proj(output)[0]
 
     @eager_break_during_capture
@@ -494,9 +575,11 @@ class DeepseekV32Attention(MLAAttention):
         index_weights_out: torch.Tensor | None,
         kv_c: torch.Tensor | None,
         k_pe: torch.Tensor | None,
-        ql_nope: torch.Tensor,
+        ql_nope: torch.Tensor | None,
         mqa_q: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | None,
+        o_in_fp8: torch.Tensor | None = None,
+        o_in_scale_backing: torch.Tensor | None = None,
     ) -> None:
         if self.indexer is not None and not self.skip_topk:
             assert index_q_fp8 is not None
@@ -543,7 +626,12 @@ class DeepseekV32Attention(MLAAttention):
             self.layer_name
         )
         if attn_metadata is None:
-            output.zero_()
+            if o_in_fp8 is not None and o_in_scale_backing is not None:
+                o_in_fp8.zero_()
+                o_in_scale_backing.zero_()
+            else:
+                assert output is not None
+                output.zero_()
             return
         attn_metadata = cast("MLACommonMetadata", attn_metadata)
         self.impl.prepare_for_batch(attn_metadata)
@@ -573,7 +661,12 @@ class DeepseekV32Attention(MLAAttention):
 
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
         if num_actual == 0:
-            output.zero_()
+            if o_in_fp8 is not None and o_in_scale_backing is not None:
+                o_in_fp8.zero_()
+                o_in_scale_backing.zero_()
+            else:
+                assert output is not None
+                output.zero_()
             return
 
         if self._use_sparse_mha(attn_metadata):
@@ -584,14 +677,34 @@ class DeepseekV32Attention(MLAAttention):
                 else mqa_q
             )
             mha_q = torch.cat((q_nope, mha_q_pe), dim=-1)
-            self.forward_impl(
-                mha_q,
-                kv_c,
-                k_pe.unsqueeze(1),
-                kv_cache,
-                attn_metadata,
-                output,
-            )
+            if o_in_fp8 is not None and o_in_scale_backing is not None:
+                mha_out = torch.empty(
+                    o_in_fp8.shape, dtype=q_nope.dtype, device=q_nope.device
+                )
+                self.forward_impl(
+                    mha_q,
+                    kv_c,
+                    k_pe.unsqueeze(1),
+                    kv_cache,
+                    attn_metadata,
+                    mha_out,
+                )
+                _, mha_scale = per_token_group_quant_fp8_packed_for_deepgemm(
+                    mha_out, 128, out_q=o_in_fp8
+                )
+                o_in_scale_backing[:, : mha_out.shape[0]].copy_(mha_scale.T)
+                if mha_out.shape[0] < o_in_scale_backing.shape[1]:
+                    o_in_scale_backing[:, mha_out.shape[0] :].zero_()
+            else:
+                assert output is not None
+                self.forward_impl(
+                    mha_q,
+                    kv_c,
+                    k_pe.unsqueeze(1),
+                    kv_cache,
+                    attn_metadata,
+                    output,
+                )
             return
 
         if self._fp8_kv_needs_view:
@@ -602,6 +715,7 @@ class DeepseekV32Attention(MLAAttention):
                 :num_actual
             ]
         else:
+            assert ql_nope is not None
             mqa_q_arg = (ql_nope[:num_actual], mqa_q[:num_actual])
 
         shardq = attn_metadata.shardq
@@ -676,14 +790,43 @@ class DeepseekV32Attention(MLAAttention):
         # NOTE(woosuk): While the below does not need to be in the eager region,
         # we put it here to avoid copying the attention output. Move this back to the
         # captured region once forward_mqa supports `out` argument.
-        x = attn_out.view(
-            num_actual, self.num_local_heads, self.kv_lora_rank
-        ).transpose(0, 1)
-        out = (
-            output[:num_actual]
-            .view(num_actual, self.num_local_heads, self.v_head_dim)
-            .transpose(0, 1)
-        )
-        torch.bmm(x, self.W_UV, out=out)
-        if self.use_pcp and num_actual < output.shape[0]:
-            output[num_actual:].zero_()
+        if o_in_fp8 is not None and o_in_scale_backing is not None:
+            assert self.W_UV_fp8 is not None and self.W_UV_scale is not None
+            attn_3d = attn_out.view(num_actual, self.num_local_heads, self.kv_lora_rank)
+            mla_fp8_w_uv_bmm_fused_ue8m0(
+                attn_3d,
+                self.W_UV_fp8,
+                self.W_UV_scale,
+                out_fp8=o_in_fp8[:num_actual],
+                out_scale_backing=o_in_scale_backing,
+            )
+            if num_actual < o_in_fp8.shape[0]:
+                o_in_fp8[num_actual:].zero_()
+                o_in_scale_backing[:, num_actual:].zero_()
+        elif self._fp8_mla_bmm_enabled:
+            assert output is not None
+            assert self.W_UV_fp8 is not None and self.W_UV_scale is not None
+            attn_3d = attn_out.view(num_actual, self.num_local_heads, self.kv_lora_rank)
+            mla_fp8_w_uv_bmm(
+                attn_3d,
+                self.W_UV_fp8,
+                self.W_UV_scale,
+                out=output[:num_actual].view(
+                    num_actual, self.num_local_heads, self.v_head_dim
+                ),
+            )
+            if self.use_pcp and num_actual < output.shape[0]:
+                output[num_actual:].zero_()
+        else:
+            assert output is not None
+            x = attn_out.view(
+                num_actual, self.num_local_heads, self.kv_lora_rank
+            ).transpose(0, 1)
+            out = (
+                output[:num_actual]
+                .view(num_actual, self.num_local_heads, self.v_head_dim)
+                .transpose(0, 1)
+            )
+            torch.bmm(x, self.W_UV, out=out)
+            if self.use_pcp and num_actual < output.shape[0]:
+                output[num_actual:].zero_()
