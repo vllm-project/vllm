@@ -151,6 +151,55 @@ def unicode_accent_server_args(tmp_path_factory):
     return [*UNICODE_SERVER_ARGS, "--tokenizer", str(path)]
 
 
+def _fallback_server_args(tmp_path_factory, with_eos):
+    tokenizer = cast(TokenizersBackend, get_tokenizer("facebook/opt-125m"))
+    backend = Tokenizer.from_str(tokenizer.backend_tokenizer.to_str())
+    backend.normalizer = normalizers.Lowercase()
+    backend.post_processor = processors.Sequence(
+        [
+            processors.ByteLevel(trim_offsets=True),
+            processors.TemplateProcessing(
+                single="</s> $A </s>" if with_eos else "</s> $A",
+                special_tokens=[("</s>", tokenizer.eos_token_id)],
+            ),
+        ]
+    )
+    path = tmp_path_factory.mktemp("unicode-fallback-tokenizer")
+    TokenizersBackend(tokenizer_object=backend).save_pretrained(path)
+    return [*UNICODE_SERVER_ARGS, "--tokenizer", str(path)]
+
+
+@pytest.fixture(scope="module")
+def fallback_bos_args(tmp_path_factory):
+    return _fallback_server_args(tmp_path_factory, False)
+
+
+@pytest.fixture(scope="module")
+def fallback_bos_eos_args(tmp_path_factory):
+    return _fallback_server_args(tmp_path_factory, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server,starts",
+    [
+        (("facebook/opt-125m", "fallback_bos_args"), [0, 0, 1]),
+        (("facebook/opt-125m", "fallback_bos_eos_args"), [0, 0, 1, 3]),
+    ],
+    indirect=["server"],
+    scope="module",
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_echo_fallback_offsets_stay_in_text_order(client, stream, starts):
+    model = (await client.models.list()).data[0].id
+    prompt = "É x"
+    ref, text, offsets, _ = await _get_echo_logprobs(
+        client, model, prompt, stream, 3, {"add_special_tokens": True}
+    )
+    assert text == prompt + ref.text
+    assert offsets == [*starts, *(len(prompt) + o for o in ref.logprobs.text_offset)]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "server",

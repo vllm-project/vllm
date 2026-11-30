@@ -18,7 +18,7 @@ from tokenizers import (
     pre_tokenizers,
     processors,
 )
-from transformers import OPTConfig, TokenizersBackend
+from transformers import CodeGenTokenizer, OPTConfig, TokenizersBackend
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
@@ -418,6 +418,62 @@ def _serving() -> OpenAIServingCompletion:
     serving.system_fingerprint = None
     serving.return_tokens_as_token_ids = False
     return serving
+
+
+def test_custom_decode_fallback_reuses_reported_tokens():
+    backend = Tokenizer(models.BPE({"x": 0, "</s>": 1}, []))
+    backend.normalizer = normalizers.Lowercase()
+    backend.decoder = decoders.ByteLevel()
+    backend.post_processor = processors.Sequence(
+        [
+            processors.ByteLevel(trim_offsets=True),
+            processors.TemplateProcessing(
+                single="</s> $A </s>", special_tokens=[("</s>", 1)]
+            ),
+        ]
+    )
+    tokenizer = CodeGenTokenizer(
+        tokenizer_object=backend, bos_token="</s>", eos_token="</s>"
+    )
+    text = "x" * 127 + "X"
+    ids = tokenizer.encode(text)
+    reported_ids = [*ids, 0]
+    probs = [
+        {i: Logprob(logprob=0.0, decoded_token=backend.id_to_token(i))}
+        for i in reported_ids
+    ]
+    with Profile() as profile:
+        offsets = _get_prompt_text_offsets(tokenizer, ids, text)
+        result = _serving()._create_completion_logprobs(
+            reported_ids,
+            probs,
+            0,
+            tokenizer,
+            prompt_text_offsets=offsets,
+            prompt_text_boundary=(len(ids), len(text)),
+        )
+    assert result.text_offset == [0, *range(len(text)), len(text), len(text)]
+    # The literal match may probe BOS; the fallback must not decode the prompt again.
+    assert (
+        sum(
+            e.callcount
+            for e in profile.getstats()
+            if e.code == tokenizer.decode.__func__.__code__
+        )
+        <= 1
+    )
+
+
+def test_unaligned_echo_offsets_stay_within_boundary():
+    result = _serving()._create_completion_logprobs(
+        token_ids=[token_id for token_id, _ in TOKENS],
+        top_logprobs=[_logprobs(i) for i in range(len(TOKENS))],
+        num_output_top_logprobs=0,
+        tokenizer=None,
+        initial_text_offset=5,
+        prompt_text_boundary=(2, 1),
+    )
+    assert result.text_offset == [5, 6, 6]
 
 
 def _request(stream: bool) -> CompletionRequest:
