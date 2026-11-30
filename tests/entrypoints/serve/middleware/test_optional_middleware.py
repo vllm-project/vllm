@@ -4,12 +4,16 @@
 server arguments, mainly --api-key and --enable-request-id-headers.
 """
 
+import json
+import sys
 from http import HTTPStatus
 
 import pytest
 import requests
 
 from tests.utils import RemoteOpenAIServer
+from vllm.benchmarks.sweep.param_sweep import ParameterSweepItem
+from vllm.benchmarks.sweep.serve import run_comb
 from vllm.benchmarks.sweep.server import ServerProcess
 
 # Use a small embeddings model for faster startup and smaller memory footprint.
@@ -143,6 +147,73 @@ def test_cache_reset_without_developer_mode(
         ]
         * 2
     )
+
+
+@pytest.mark.parametrize(
+    "server", [["--enable-cache-reset", "--api-key", "test"]], indirect=True
+)
+def test_sweep_retries_failed_cleanup_results(server, tmp_path, monkeypatch):
+    """Resume must rerun real inference whose cleanup failed, then publish it."""
+    monkeypatch.setenv("VLLM_USE_RUST_BENCH", "0")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    dataset = tmp_path / "prompts.jsonl"
+    dataset.write_text('{"prompt": "query: hello"}\n')
+    bench_cmd = [
+        "vllm",
+        "bench",
+        "serve",
+        "--model",
+        MODEL_NAME,
+        "--backend",
+        "openai-embeddings",
+        "--endpoint",
+        "/v1/embeddings",
+        "--base-url",
+        server.url_root,
+        "--dataset-name",
+        "custom",
+        "--dataset-path",
+        str(dataset),
+        "--skip-tokenizer-init",
+        "--skip-chat-template",
+        "--num-prompts",
+        "1",
+        "--ready-check-timeout-sec",
+        "0",
+        "--header",
+        "Authorization=Bearer test",
+    ]
+    server_cmd = ["vllm", "serve", MODEL_NAME, "--port", str(server.port)]
+    kwargs = dict(
+        serve_comb=ParameterSweepItem(),
+        bench_comb=ParameterSweepItem(),
+        link_vars=[],
+        base_path=tmp_path / "results",
+        num_runs=2,
+        dry_run=False,
+        continue_on_error=True,
+    )
+    failing = ServerProcess(
+        server_cmd, [sys.executable, "-c", "raise SystemExit(1)"], show_stdout=True
+    )
+    assert run_comb(failing, bench_cmd, **kwargs) == []
+    for number in range(2):
+        assert not (tmp_path / "results" / f"run={number}.json").exists()
+        failure = json.loads(
+            (tmp_path / "results" / f"run={number}.failure.json").read_text()
+        )
+        assert "raise SystemExit(1)" in failure["error"]
+
+    recovered = ServerProcess(server_cmd, [], show_stdout=True)
+    results = run_comb(recovered, bench_cmd, **kwargs)
+    assert [run["run_number"] for run in results] == [0, 1]
+    for number, result in enumerate(results):
+        assert result["completed"] == 1
+        assert (
+            json.loads((tmp_path / "results" / f"run={number}.json").read_text())
+            == result
+        )
+        assert not (tmp_path / "results" / f"run={number}.failure.json").exists()
 
 
 @pytest.mark.asyncio

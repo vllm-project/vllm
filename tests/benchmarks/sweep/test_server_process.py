@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import socket
@@ -11,8 +12,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from vllm.benchmarks.sweep.param_sweep import ParameterSweepItem
-from vllm.benchmarks.sweep.serve import run_comb
+from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
+from vllm.benchmarks.sweep.serve import _comb_needs_server, run_comb
 from vllm.benchmarks.sweep.server import ServerProcess
 
 pytestmark = [
@@ -259,6 +260,7 @@ def test_sweep_reset_uses_benchmark_authorization(
 
     reset_calls = []
     explicit = "Bearer cli=key"
+    inference_calls = []
     reset_authorization = f"Bearer {env_key}" if cross_origin else explicit
 
     async def reset(request):
@@ -272,6 +274,7 @@ def test_sweep_reset_uses_benchmark_authorization(
     async def completions(request):
         if request.headers.getall("Authorization", []) != [explicit]:
             return web.Response(status=401)
+        inference_calls.append(request.path)
         return web.Response(
             content_type="text/event-stream",
             text=(
@@ -337,7 +340,13 @@ def test_sweep_reset_uses_benchmark_authorization(
         with pytest.raises(RuntimeError, match="Prefix cache reset did not succeed"):
             asyncio.run(sweep())
         assert set(reset_calls) == {"/reset_prefix_cache"}
+        assert not (tmp_path / "results" / "run=0.json").exists()
         assert not (tmp_path / "results" / "run=1.json").exists()
+        assert len(inference_calls) == 1
+        reset_succeeds = True
+        resumed = asyncio.run(sweep())
+        assert resumed and resumed[0]["completed"] == 1
+        assert len(inference_calls) == 2, "Resume must rerun the failed measurement"
         return
 
     results = asyncio.run(sweep())
@@ -347,3 +356,82 @@ def test_sweep_reset_uses_benchmark_authorization(
         assert (tmp_path / "results" / "run=0.failure.json").exists()
     else:
         assert results and results[0]["completed"] == 1
+
+
+def test_custom_cleanup_failure_keeps_later_runs_retryable(tmp_path):
+    """Custom hooks retain per-run --continue-on-error behavior and safe resume."""
+    script = tmp_path / "commands.py"
+    events = tmp_path / "events.jsonl"
+    script.write_text("""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+mode, event_path = sys.argv[1:3]
+events = Path(event_path)
+previous = events.read_text().splitlines() if events.exists() else []
+with events.open("a") as f:
+    f.write(json.dumps(mode) + "\\n")
+if mode == "cleanup":
+    sys.exit(sum(json.loads(line) == "cleanup" for line in previous) < 2)
+parser = argparse.ArgumentParser()
+parser.add_argument("--result-dir")
+parser.add_argument("--result-filename")
+args, _ = parser.parse_known_args(sys.argv[3:])
+result = Path(args.result_dir) / args.result_filename
+result.write_text('{"completed": 1}')
+result.with_suffix(".timeline.html").write_text("timeline")
+""")
+    bench_cmd = [sys.executable, str(script), "benchmark", str(events)]
+    server = ServerProcess(
+        ["external-server"],
+        [sys.executable, str(script), "cleanup", str(events)],
+        show_stdout=True,
+    )
+    kwargs = dict(
+        serve_comb=ParameterSweepItem(),
+        bench_comb=ParameterSweepItem(),
+        link_vars=[],
+        base_path=tmp_path / "results",
+        num_runs=3,
+        dry_run=False,
+        continue_on_error=True,
+    )
+    results = run_comb(server, bench_cmd, **kwargs)
+    assert [run["run_number"] for run in results] == [1, 2]
+    assert not (tmp_path / "results" / "run=0.json").exists()
+    assert not (tmp_path / "results" / "run=0.timeline.html").exists()
+    assert (tmp_path / "results" / "run=0.failure.json").exists()
+    assert (tmp_path / "results" / "run=1.timeline.html").read_text() == "timeline"
+    assert _comb_needs_server(
+        ParameterSweepItem(),
+        ParameterSweep([ParameterSweepItem()]),
+        tmp_path / "results",
+    )
+    assert [json.loads(line) for line in events.read_text().splitlines()] == [
+        "benchmark",
+        "cleanup",
+        "cleanup",
+        "benchmark",
+        "cleanup",
+        "benchmark",
+        "cleanup",
+    ]
+    # Older sweep versions could leave a result alongside the failure marker.
+    (tmp_path / "results" / "run=0.json").write_text('{"completed": 999}')
+    resumed = run_comb(server, bench_cmd, **kwargs)
+    assert [run["run_number"] for run in resumed] == [0, 1, 2]
+    assert all(run["completed"] == 1 for run in resumed)
+    assert not (tmp_path / "results" / "run=0.failure.json").exists()
+    assert (tmp_path / "results" / "run=0.timeline.html").read_text() == "timeline"
+    assert not list((tmp_path / "results").glob(".pending-*"))
+    assert not _comb_needs_server(
+        ParameterSweepItem(),
+        ParameterSweep([ParameterSweepItem()]),
+        tmp_path / "results",
+    )
+    assert (
+        sum(json.loads(line) == "benchmark" for line in events.read_text().splitlines())
+        == 4
+    )

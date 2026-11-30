@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import json
 import shlex
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -74,65 +75,63 @@ def run_benchmark(
     output_path: Path,
     dry_run: bool,
 ):
-    benchmark_cmd = [
-        *bench_overrides.apply_to_cmd(bench_cmd),
-        "--percentile-metrics",
-        "ttft,tpot,itl,e2el",
-        "--save-result",
-        "--result-dir",
-        str(output_path.parent),
-        "--result-filename",
-        output_path.name,
-    ]
-
     print("[BEGIN BENCHMARK]")
     print(f"Benchmark overrides: {bench_overrides}")
     print(f"Run Number: {run_number}")
-    print(f"Benchmark command: {benchmark_cmd}")
     print(f"Output file: {output_path}")
 
-    run_data: dict[str, object]
-
-    if output_path.exists():
+    failure_path = output_path.with_name(output_path.stem + ".failure.json")
+    if output_path.exists() and not failure_path.exists():
         print("Found existing results.")
         print("[SKIPPED BENCHMARK]")
-
         with output_path.open("rb") as f:
-            run_data = json.load(f)
             return _update_run_data(
-                run_data,
-                serve_overrides,
-                bench_overrides,
-                run_number,
+                json.load(f), serve_overrides, bench_overrides, run_number
             )
 
-    if server is None:
-        if not dry_run:
-            raise ValueError(f"Cannot find results at {output_path}")
+    if server is None and not dry_run:
+        raise ValueError(f"Cannot find completed results at {output_path}")
 
-        print("[END BENCHMARK]")
-        return None
+    if server is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        tempfile.TemporaryDirectory(dir=output_path.parent, prefix=".pending-")
+        if server is not None
+        else contextlib.nullcontext(str(output_path.parent))
+    ) as result_dir:
+        benchmark_cmd = [
+            *bench_overrides.apply_to_cmd(bench_cmd),
+            "--percentile-metrics",
+            "ttft,tpot,itl,e2el",
+            "--save-result",
+            "--result-dir",
+            result_dir,
+            "--result-filename",
+            output_path.name,
+        ]
+        print(f"Benchmark command: {benchmark_cmd}")
+        if server is None:
+            print("[END BENCHMARK]")
+            return None
 
-    server.run_subcommand(benchmark_cmd)
-    server.after_bench(benchmark_cmd)
+        server.run_subcommand(benchmark_cmd)
+        server.after_bench(benchmark_cmd)
 
-    with output_path.open("rb") as f:
-        run_data = json.load(f)
-
-    run_data = _update_run_data(
-        run_data,
-        serve_overrides,
-        bench_overrides,
-        run_number,
-    )
-
-    with output_path.open("w") as f:
-        json.dump(run_data, f, indent=4)
+        pending_path = Path(result_dir) / output_path.name
+        with pending_path.open("rb") as f:
+            run_data = _update_run_data(
+                json.load(f), serve_overrides, bench_overrides, run_number
+            )
+        with pending_path.open("w") as f:
+            json.dump(run_data, f, indent=4)
+        for artifact in Path(result_dir).iterdir():
+            if artifact != pending_path:
+                artifact.replace(output_path.parent / artifact.name)
+        pending_path.replace(output_path)
+        failure_path.unlink(missing_ok=True)
 
     print("[END BENCHMARK]")
-
     return run_data
 
 
@@ -168,7 +167,9 @@ def _comb_needs_server(
 ):
     for bench_comb in bench_combs:
         base_path = _get_comb_base_path(experiment_dir, serve_comb, bench_comb)
-        if not _get_comb_run_path(base_path, run_number=None).exists():
+        if not _get_comb_run_path(base_path, run_number=None).exists() or any(
+            base_path.glob("*.failure.json")
+        ):
             return True
 
     return False
@@ -267,7 +268,11 @@ def run_comb(
             print(f"[FAILED BENCHMARK] run={run_number}: {type(exc).__name__}: {exc}")
             print(f"Failure details: {failure_path}")
             if server is not None:
-                server.after_bench(bench_overrides.apply_to_cmd(bench_cmd))
+                try:
+                    server.after_bench(bench_overrides.apply_to_cmd(bench_cmd))
+                except Exception:
+                    if not server.after_bench_cmd:
+                        raise
             return None
 
     if warmup_num_prompts > 0:
@@ -570,9 +575,8 @@ class SweepServeArgs:
         parser.add_argument(
             "--resume",
             action="store_true",
-            help="Resume a previous execution of this script, i.e., only run "
-            "parameter combinations for which there are still no output files "
-            "under `output_dir/experiment_name`.",
+            help="Resume a previous execution, reusing completed results and "
+            "retrying missing or failed runs under `output_dir/experiment_name`.",
         )
 
         return parser
