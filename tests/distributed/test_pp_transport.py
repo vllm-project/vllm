@@ -158,14 +158,21 @@ class PPTransportWorker:
             last = pp_group.is_last_rank
             broadcast = CopyEngineBroadcast(
                 pp_group,
-                {"tokens": (torch.int64, MAX_ROWS), "counts": (torch.int32, 2 * MAX_ROWS)},
+                {
+                    "tokens": (torch.int64, MAX_ROWS),
+                    "counts": (torch.int32, 2 * MAX_ROWS),
+                },
             )
             lag = torch.randn(4096, 4096, device="cuda")
             for step in range(STEPS):
                 # The last rank lagging makes the others wait for data (reading
                 # too early sees stale values); another rank lagging makes the
                 # last rank wait before overwriting values it has not read yet.
-                if (step % 7 == 3) if last else (step % 2 == pp_group.rank_in_group % 2):
+                if (
+                    (step % 7 == 3)
+                    if last
+                    else (step % 2 == pp_group.rank_in_group % 2)
+                ):
                     for _ in range(20):
                         lag @ lag
                 n = _rows(step)

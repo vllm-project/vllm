@@ -392,9 +392,7 @@ class _ChainSetup:
     def check_connected(self, physical_devices: list[int]) -> None:
         # Across nodes, only GPUs in one NVLink domain map each other's FABRIC
         # memory, so mapping it checks the same.
-        if self.one_node and not current_platform.is_fully_connected(
-            physical_devices
-        ):
+        if self.one_node and not current_platform.is_fully_connected(physical_devices):
             raise RuntimeError("PP GPUs are not all directly connected")
 
 
