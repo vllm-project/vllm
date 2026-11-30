@@ -167,7 +167,7 @@ class GatedResidual(nn.Module):
                 self.hc_lowrank,
                 32,
                 w_up.dtype,
-                # Not w_up's device: processed-weight loading builds on meta.
+                # Processed-weight loading builds the model on meta.
                 torch.accelerator.current_device_index(),
             )
 
