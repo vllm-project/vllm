@@ -68,7 +68,6 @@ def test_mamba_decode_common_boundary(monkeypatch: pytest.MonkeyPatch):
     """DCP decode retains a state reachable through full attention blocks;
     replaying it produces the same greedy result as a cold prefill."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_FLASHINFER_ALLREDUCE_BACKEND", "trtllm")
     envs.disable_envs_cache()
     engine = LLM(
         model="Qwen/Qwen3.5-0.8B",
