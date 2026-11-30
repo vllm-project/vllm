@@ -92,6 +92,11 @@ You can optionally run an unmeasured warmup before each parameter combination by
 
 You can use `--continue-on-error` to record a failed warmup, benchmark run, or server configuration and continue processing the remaining sweep combinations. Failure details are saved in `.failure.json` files.
 
+Run results become complete only after the benchmark and its cleanup succeed.
+Failed attempts do not publish a new final result file. With `--resume`, runs
+marked by `.failure.json` are retried even if an older result file exists;
+successful retries clear that marker. Partial summaries do not prevent retries.
+
 Both options are also supported by `vllm bench sweep serve_workload`.
 
 When a sweep stops its server, it terminates workers in the same process group,
@@ -119,6 +124,10 @@ cleanup scope.
     further measurements on that server unless cleanup succeeds, including with
     `--continue-on-error`.
     In case you are using a custom `--serve-cmd`, you can override the commands used for resetting the state by setting `--after-bench-cmd`.
+    With `--continue-on-error`, a failing custom hook records a failed run and
+    allows later runs on that server; the hook is responsible for making those
+    runs safe. Built-in reset failures retain the stricter stop-until-cleanup-succeeds
+    behavior described above.
 
 The [Rust benchmark](https://github.com/vllm-project/vllm/tree/main/rust/src/bench)
 also stops its sweep when `--reset-prefix-cache` receives a failed or malformed
