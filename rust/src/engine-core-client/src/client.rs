@@ -608,7 +608,7 @@ impl EngineCoreClient {
     /// Whether every engine runs an activation monitor, so it can return
     /// activation scores.
     pub fn supports_activation_scores(&self) -> bool {
-        (self.engines.iter()).all(|engine| engine.ready_response.activation_score_outputs.is_some())
+        (self.engines.iter()).all(|engine| engine.ready_response.supports_activation_scores)
     }
 
     /// Return the engine-reported effective model dtype.

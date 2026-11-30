@@ -64,8 +64,6 @@ async fn list_models(State(state): State<Arc<RenderState>>) -> Json<ListModelsRe
         root: Some(state.model.clone()),
         parent: None,
         max_model_len: state.max_model_len,
-        // Render-only serving has no engine and so no activation monitor.
-        activation_score_outputs: None,
     });
     let primary = state.served_model_names.primary().to_string();
     let lora_cards = state.lora_modules.iter().map(|module| ModelObject {
@@ -76,7 +74,6 @@ async fn list_models(State(state): State<Arc<RenderState>>) -> Json<ListModelsRe
         root: Some(module.path.clone()),
         parent: Some(module.base_model_name.clone().unwrap_or_else(|| primary.clone())),
         max_model_len: None,
-        activation_score_outputs: None,
     });
     Json(ListModelsResponse {
         object: "list".to_string(),

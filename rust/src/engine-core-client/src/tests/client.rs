@@ -25,8 +25,8 @@ use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, Zmq
 use crate::metrics::SchedulerStatsRecorder;
 use crate::mock_engine::{MockEngineConfig, default_ready_response};
 use crate::protocol::handshake::{
-    ActivationScoreOutput, EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig,
-    PrefixHashConfig, ReadyMessage,
+    EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
+    ReadyMessage,
 };
 use crate::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use crate::protocol::logprobs::MaybeWireLogprobs;
@@ -4436,13 +4436,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         ..ready_response.clone()
     };
     assert_eq!(cuda_ready.kv_cache_device(), "GPU");
-    assert_eq!(
-        ready_response.activation_score_outputs,
-        Some(vec![ActivationScoreOutput {
-            name: "signal".to_string(),
-            score_type: "logit".to_string(),
-        }])
-    );
+    assert!(ready_response.supports_activation_scores);
     assert_eq!(
         ready_response.cache_config_info,
         Some(BTreeMap::from([

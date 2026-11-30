@@ -31,9 +31,7 @@ use vllm_engine_core_client::mock_engine::DEFAULT_MOCK_MAX_MODEL_LEN;
 use vllm_engine_core_client::mock_engine::default_ready_response;
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
-use vllm_engine_core_client::protocol::handshake::{
-    ActivationScoreOutput, EngineCoreReadyResponse,
-};
+use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
 };
@@ -5651,14 +5649,7 @@ async fn openai_non_stream_returns_routed_experts_cut_at_stop_string() {
 /// A ready response from an engine that runs a two-column activation monitor.
 fn activation_monitor_ready_response() -> EngineCoreReadyResponse {
     EngineCoreReadyResponse {
-        activation_score_outputs: Some(
-            ["a", "b"]
-                .map(|name| ActivationScoreOutput {
-                    name: name.to_string(),
-                    score_type: "logit".to_string(),
-                })
-                .to_vec(),
-        ),
+        supports_activation_scores: true,
         ..default_ready_response()
     }
 }
@@ -5755,7 +5746,7 @@ async fn activation_scores_request(
     return_token_ids: bool,
     ready_response: EngineCoreReadyResponse,
 ) -> (StatusCode, Vec<serde_json::Value>) {
-    let has_monitor = ready_response.activation_score_outputs.is_some();
+    let has_monitor = ready_response.supports_activation_scores;
     let mut body = json!({
         "max_tokens": 8,
         "stop": ["!"],
@@ -5878,33 +5869,6 @@ async fn openai_responses_omit_activation_fields_when_absent() {
                 "{endpoint} stream={stream}: {choice}"
             );
         }
-    }
-
-    for (ready_response, listed) in [
-        (default_ready_response(), false),
-        (activation_monitor_ready_response(), true),
-    ] {
-        let (state, _engine_task) = test_admin_state_with_backend_and_engine_script(
-            ready_response,
-            Arc::new(FakeChatBackend::new()),
-            |state| state,
-            |_dealer, _push| boxed_test_future(async {}),
-        )
-        .await;
-        let models = build_router(state)
-            .oneshot(
-                Request::builder().uri("/v1/models").body(Body::empty()).expect("build request"),
-            )
-            .await
-            .expect("call app");
-        let body = to_bytes(models.into_body(), usize::MAX).await.expect("read body");
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-        let card = json["data"][0].as_object().expect("model card");
-        assert_eq!(
-            card.contains_key("activation_score_outputs"),
-            listed,
-            "{json}"
-        );
     }
 }
 
@@ -13203,7 +13167,6 @@ impl Llm for UnavailableLlm {
 /// The facts of a test `Llm` without an engine-core client.
 fn test_llm_info() -> LlmInfo {
     LlmInfo {
-        activation_score_outputs: None,
         max_model_len: 4096,
         model_dtype: None,
         supports_lora: true,

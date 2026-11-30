@@ -565,7 +565,7 @@ class EngineCoreReadyResponse:
     allow_missing_mm_embeddings: bool = False
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
-    activation_score_outputs: list[dict[str, str]] | None = None
+    supports_activation_scores: bool = False
 
 
 ready_response = EngineCoreReadyResponse(
@@ -586,7 +586,7 @@ ready_response = EngineCoreReadyResponse(
     instance_id="test-instance",
     supports_lora=True,
     max_loras=8,
-    activation_score_outputs=[{"name": "signal", "score_type": "logit"}],
+    supports_activation_scores=True,
     weight_transfer_backend="nccl",
     enable_sleep_mode=True,
     supports_draft_weight_updates=True,

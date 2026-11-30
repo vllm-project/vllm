@@ -2246,10 +2246,8 @@ class EngineCoreProc(EngineCore):
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
             device_type=self.vllm_config.device_config.device_type,
-            activation_score_outputs=(
-                self.vllm_config.activation_monitor_config.outputs
-                if self.vllm_config.activation_monitor_config is not None
-                else None
+            supports_activation_scores=(
+                self.vllm_config.activation_monitor_config is not None
             ),
         )
 

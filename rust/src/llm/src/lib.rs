@@ -13,7 +13,6 @@ use tokio::sync::watch;
 use tracing::Span;
 use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
-use vllm_engine_core_client::protocol::handshake::ActivationScoreOutput;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -71,8 +70,6 @@ pub struct LlmInfo {
     /// The engine configuration that the `system_fingerprint` of responses
     /// describes.
     pub fingerprint: LlmFingerprint,
-    /// Activation monitor score columns, when the engine has a monitor.
-    pub activation_score_outputs: Option<Vec<ActivationScoreOutput>>,
 }
 
 /// Token-level generation: a [`GenerateRequest`] in, a [`GenerateOutput`]
@@ -180,7 +177,6 @@ impl EngineCoreLlm {
                 &client.ready_responses(),
                 client.data_parallel_size(),
             ),
-            activation_score_outputs: client.ready_response().activation_score_outputs.clone(),
         };
         let admission = Admission::new(client.model_name(), AdmissionLimits::default());
         Self {

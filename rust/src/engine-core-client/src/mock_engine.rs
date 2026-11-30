@@ -85,7 +85,7 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         allow_missing_mm_embeddings: false,
         max_mm_embeds_per_request: None,
         device_type: None,
-        activation_score_outputs: None,
+        supports_activation_scores: false,
     }
 }
 

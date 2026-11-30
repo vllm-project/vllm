@@ -11,7 +11,6 @@ use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use vllm_chat::{AllowedToolsMode, ChatTool, InputAudioFormat};
-use vllm_engine_core_client::protocol::handshake::ActivationScoreOutput;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_llm::{PromptCacheUsage, TokenUsage};
 
@@ -993,8 +992,6 @@ pub struct ModelObject {
     pub parent: Option<String>,
     /// Maximum context length; `null` for LoRA adapter cards.
     pub max_model_len: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub activation_score_outputs: Option<Vec<ActivationScoreOutput>>,
 }
 
 /// Response body for `GET /v1/models`.
