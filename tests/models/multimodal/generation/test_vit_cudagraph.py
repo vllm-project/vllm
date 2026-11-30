@@ -1183,18 +1183,18 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
                 "model_type": "phi3",
                 "architectures": ["Phi4ForCausalLMV"],
                 "vocab_size": 100352,
-                "hidden_size": 64,
-                "intermediate_size": 128,
+                "hidden_size": 256,
+                "intermediate_size": 512,
                 "num_hidden_layers": 1,
                 "num_attention_heads": 4,
                 "num_key_value_heads": 4,
-                "mm_hidden_size": 64,
+                "mm_hidden_size": 256,
                 "min_num_patches": 64,
                 "max_num_patches": 256,
                 "vision_config": {
                     "model_type": "siglip2_vision_model",
-                    "hidden_size": 64,
-                    "intermediate_size": 128,
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
                     "num_attention_heads": 4,
                     "num_hidden_layers": 3,
                     "patch_size": 16,
@@ -1276,7 +1276,7 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
 
         supported = current_platform.get_supported_vit_attn_backends()
         default_backend = current_platform.get_vit_attn_backend(
-            head_size=16, dtype=dtype
+            head_size=64, dtype=dtype
         )
         backends: list[str] = []
         if default_backend != AttentionBackendEnum.TORCH_SDPA:
