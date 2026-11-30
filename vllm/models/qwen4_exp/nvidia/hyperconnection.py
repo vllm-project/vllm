@@ -211,18 +211,22 @@ class GatedResidual(nn.Module):
         num_tokens = xn.shape[0]
         w_up = self.input_mix_weight_up.weight
         # LoRA wraps the module after __init__; its delta must not be skipped.
-        if isinstance(self.input_mix_weight_up, ReplicatedLinear):
-            if current_platform.is_device_capability_family(100):
-                if self._use_hc_up_gate_mix_tcgen05:
-                    if num_tokens <= 32:
-                        return hc_up_gate_mix_small_m(lowrank, xn, w_up)
-                    return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
-            elif current_platform.is_device_capability(90):
-                if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
-                    return hc_up_gate_mix_small_m(lowrank, xn, w_up)
-                # #66791 built the Triton kernel for long prefill.
-                if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
-                    return hc_up_gate_mix_triton(lowrank, xn, w_up)
+        lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
+        sm100 = current_platform.is_device_capability_family(100)
+        sm90 = current_platform.is_device_capability(90)
+
+        if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
+            if num_tokens <= 32:
+                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+            return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
+
+        if not lora and sm90:
+            if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
+                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+            # #66791 built the Triton kernel for long prefill.
+            if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
+                return hc_up_gate_mix_triton(lowrank, xn, w_up)
+
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
 
