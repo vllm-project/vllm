@@ -57,6 +57,17 @@ def ops_impl(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@pytest.mark.parametrize("shape", [(0, 32), (2, 0)], ids=["zero-tokens", "zero-width"])
+def test_silu_and_mul_quant_empty_input(shape: tuple[int, int]) -> None:
+    x = torch.empty(shape, device="cuda", dtype=torch.float16)
+    scale = torch.ones(1, device=x.device, dtype=torch.float32)
+
+    out = ops_impl(x, scale)
+
+    assert out.shape == (shape[0], shape[1] // 2)
+    assert (scale + 1).item() == 2
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)

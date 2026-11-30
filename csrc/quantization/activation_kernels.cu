@@ -609,6 +609,9 @@ void silu_and_mul_quant(torch::stable::Tensor& out,    // [..., d]
           input.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "Input must be FP16 or BF16");
   STD_TORCH_CHECK(input.size(-1) % 2 == 0);
+  if (input.numel() == 0) {
+    return;
+  }
   LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel);
 }
 
