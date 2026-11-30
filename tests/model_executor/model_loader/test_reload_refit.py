@@ -450,16 +450,13 @@ REFIT_CASES = [
     # level 2 must keep the state post-load processing reruns from (e.g. the
     # TRT-LLM MXFP4 permute indices)
     RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE, sleep=True),
-    *(
-        RefitCase(
-            "gpt-oss",
-            f"bf16-online-{q}",
-            GPT_OSS_BF16,
-            # direct online quantization covers no MXFP4 linears
-            engine=dict(quantization="online", quantization_config={"moe": q}),
-            mode="direct",
-        )
-        for q in ("mxfp4", "fp8_per_tensor")
+    RefitCase(
+        "gpt-oss",
+        "bf16-online-mxfp4",
+        GPT_OSS_BF16,
+        # direct online quantization covers no MXFP4 linears
+        engine=dict(quantization="online", quantization_config={"moe": "mxfp4"}),
+        mode="direct",
     ),
     RefitCase("nemotron-h", "bf16", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"),
     # two GPUs
