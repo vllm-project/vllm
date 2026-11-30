@@ -193,6 +193,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     maybe_build_ubatch_runner,
 )
+from vllm.v1.worker.gpu.word_align import WordAlignCapturer
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.replayssm_utils import get_replayssm_block_copy_tensors
 from vllm.v1.worker.utils import (
@@ -357,6 +358,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 device=self.device,
             )
 
+        self.word_align = WordAlignCapturer()
+
         # Samplers and decode_query_len created in load_model() after
         # model_state exists (num_new_sampled_tokens_per_step from ModelState).
         self.sampler: Sampler | None = None
@@ -471,6 +474,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.pp_handler.relay_positions = (
                 self.model_state.positions_depend_on_encoder
             )
+
+        # Must run before graph capture so the compiled decoder includes the
+        # cross-attention capture op.
+        self.word_align.init(self)
 
         self.decode_query_len = (
             self.num_speculative_steps
@@ -1268,6 +1275,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
+        self.word_align.remove_request(req_id)
         self.draft_tokens_handler.discard(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
@@ -1358,6 +1366,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 req_index, new_req_data.block_ids, overwrite=True
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
+            self.word_align.add_request(
+                req_id, new_req_data.sampling_params, prompt_len
+            )
 
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
                 assert self.sampler is not None
@@ -1963,6 +1974,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
+            # Route this step's cross-attention capture rows; must follow
+            # prepare_inputs, which fills the positions buffer it indexes by.
+            self.word_align.before_forward(input_batch)
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
@@ -2384,6 +2398,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            word_align_fn=self.word_align.make_readout_fn(),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
