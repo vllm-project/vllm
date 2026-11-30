@@ -134,7 +134,8 @@ def stream_wrappers_worker_fn():
 
 
 @pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="Need at least 2 CUDA GPUs to run the test."
+    torch.accelerator.device_count() < 2,
+    reason="Need at least 2 CUDA GPUs to run the test.",
 )
 def test_pynccl_stream_wrappers():
     distributed_run(stream_wrappers_worker_fn, 2)
@@ -522,7 +523,8 @@ def batch_p2p_worker_fn():
 
 
 @pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="Need at least 2 CUDA GPUs to run the test."
+    torch.accelerator.device_count() < 2,
+    reason="Need at least 2 CUDA GPUs to run the test.",
 )
 def test_pynccl_batch_rejects_invalid_stream_before_group():
     distributed_run(batch_p2p_worker_fn, 2)
