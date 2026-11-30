@@ -56,6 +56,9 @@ class SendBlockMeta:
     # timeout.
     aborted: asyncio.Event = field(default_factory=asyncio.Event)
     kv_checksums: bytes | None = None
+    cancelled: bool = False
+    # Armed before request_finished(): completion is reported on commit.
+    awaiting_commit: bool = False
 
 
 @dataclass(slots=True)
@@ -72,6 +75,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         # See comments in MooncakeBootstrapServer.
         self.reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]] = defaultdict(dict)
         self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
+        # P side: prompt blocks whose last prefill chunk runs this step, sent
+        # once its forward completes; committed or cancelled after finish.
+        self.reqs_to_arm: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
+        self.reqs_to_commit: set[TransferId] = set()
         self.reqs_not_processed: set[TransferId] = set()
         # KV checksums of finished reqs_to_send, sent to D with their KV.
         self.kv_checksums: dict[ReqId, bytes] = {}
