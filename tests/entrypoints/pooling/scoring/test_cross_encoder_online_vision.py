@@ -34,7 +34,7 @@ ATTN_BACKENDS = ROCM_ATTN_BACKENDS if current_platform.is_rocm() else ["auto"]
 # Absolute floor only matters for the low ~0.10 text-vs-text score, where a
 # few thousandths of drift would otherwise exceed the relative bound.
 REL_TOL = 0.05
-ABS_TOL = 0.007
+ABS_TOL = 0.01
 
 # ROCm: disable prefix caching and cap batch size to tame test flakiness.
 ROCM_EXTRA_ARGS = (

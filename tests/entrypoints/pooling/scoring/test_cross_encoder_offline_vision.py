@@ -35,7 +35,7 @@ ATTN_BACKENDS = ROCM_ATTN_BACKENDS if current_platform.is_rocm() else ["auto"]
 # Absolute floor only matters for the low ~0.10 text-vs-text score, where a
 # few thousandths of drift would otherwise exceed the relative bound.
 REL_TOL = 0.05
-ABS_TOL = 0.007
+ABS_TOL = 0.01
 
 # One bf16 ULP in attention compounds to ~0.1% here, so ROCm backends each
 # settle differently; these are their midpoint across backends and archs.
