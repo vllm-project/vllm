@@ -11,7 +11,7 @@ The identity covers the target model:
 | `code` | The vLLM version |
 | `libraries` | The Transformers version |
 
-Settings that change only placement or rounding order are not part of it, so engines may still differ in them: tensor parallel size, block size, KV cache layout, the attention backend and its kernel settings, compilation and CUDA graph settings, memory limits, the scheduler, and the speculative decoding configuration. The connectors check layout, block size and draft model compatibility themselves. Settings left on `auto`, such as `indexer_kv_dtype`, count as `auto`, even though engines on different hardware can resolve them to different values.
+Settings that change only placement or rounding order are not part of it, so engines may still differ in them: tensor parallel size, block size, KV cache layout, the attention backend and its kernel settings, compilation and CUDA graph settings, memory limits, the scheduler, and the speculative decoding configuration. NIXL checks layout, block size and the draft model itself. The offloading tiers keep files apart by block size and canonical pages by format, so engines that share direct pages must use the same KV cache layout. Settings left on `auto`, such as `indexer_kv_dtype`, count as `auto`, even though engines on different hardware can resolve them to different values.
 
 ## Weights
 

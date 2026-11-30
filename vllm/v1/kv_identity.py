@@ -37,8 +37,9 @@ MODEL_FACTORS_OUTSIDE_KV = frozenset(
         "renderer_num_workers",
     }
 )
-# Block size and layout are checked by the connectors, which support engines
-# that differ in them.
+# Block size and layout place the KV bytes without changing them. NIXL checks
+# both, and offloading keeps files apart by block size and canonical pages by
+# format.
 CACHE_FACTORS_OUTSIDE_KV = frozenset(
     {
         "block_size",
