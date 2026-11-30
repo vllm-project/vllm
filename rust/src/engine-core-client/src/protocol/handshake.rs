@@ -183,8 +183,10 @@ pub struct EngineCoreReadyResponse {
     /// metrics.
     #[serde(default)]
     pub kv_cache_metrics: bool,
+    /// Whether the engine runs an activation monitor, so it can return
+    /// activation scores.
     #[serde(default)]
-    pub activation_score_outputs: Option<Vec<ActivationScoreOutput>>,
+    pub supports_activation_scores: bool,
 }
 
 impl EngineCoreReadyResponse {
@@ -198,13 +200,6 @@ impl EngineCoreReadyResponse {
             Some(device_type) => device_type.to_uppercase(),
         }
     }
-}
-
-/// One activation monitor score column.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivationScoreOutput {
-    pub name: String,
-    pub score_type: String,
 }
 
 fn supports_prompt_logprobs_default() -> bool {

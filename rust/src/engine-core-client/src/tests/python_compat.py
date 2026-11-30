@@ -594,7 +594,7 @@ class EngineCoreReadyResponse:
     device_type: str | None = None
     kv_connectors: list[str] = field(default_factory=list)
     kv_cache_metrics: bool = False
-    activation_score_outputs: list[dict[str, str]] | None = None
+    supports_activation_scores: bool = False
 
 
 ready_response = EngineCoreReadyResponse(
@@ -615,7 +615,7 @@ ready_response = EngineCoreReadyResponse(
     instance_id="test-instance",
     supports_lora=True,
     max_loras=8,
-    activation_score_outputs=[{"name": "signal", "score_type": "logit"}],
+    supports_activation_scores=True,
     weight_transfer_backend="nccl",
     enable_sleep_mode=True,
     supports_draft_weight_updates=True,
