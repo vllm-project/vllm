@@ -93,6 +93,7 @@ class OpenAIServingDecisions(BaseServingDecisions):
                 priority=0,
                 cache_salt=request.cache_salt,
                 trace_headers=trace_headers,
+                data_parallel_rank=self._get_data_parallel_rank(raw_request),
             )
         except StructuredDecisionError as exc:
             return self.create_error_response(exc)
