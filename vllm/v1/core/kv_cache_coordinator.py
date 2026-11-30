@@ -382,6 +382,11 @@ class KVCacheCoordinator(ABC):
             manager.reset_prefix_cache()
         return True
 
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Publish retained checkpoint keys without releasing their blocks."""
+        for manager in self.single_type_managers:
+            manager.cache_blocks_on_free(request)
+
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
 
