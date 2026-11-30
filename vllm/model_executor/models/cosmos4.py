@@ -1,24 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cosmos4 text backbone for vLLM, following ``modeling_cosmos4.py`` of imaginaire4 MR !16745.
+"""Cosmos4 text backbone for vLLM, following ``modeling_cosmos4.py`` of imaginaire4
+MR !16745.
 
-* Attention: GQA, per-head QK RMSNorm, one sink logit per query head. Five sliding-window
-  layers (window 512, RoPE) then one full layer without position encoding.
+* Attention: GQA, per-head QK RMSNorm, one sink logit per query head. Five
+  sliding-window layers (window 512, RoPE) then one full layer without position
+  encoding.
 * Layer 0 is a dense SwiGLU. Every other layer is a latent MoE: an fp32 sigmoid router
-  selects ``top_k(s + bias)`` and weights by ``s / sum(s) * routed_scaling_factor``; tokens
-  are projected to the latent width, run through the routed experts, RMS-normalized and
-  projected back; one shared expert runs on the full hidden state.
+  selects ``top_k(s + bias)`` and weights by ``s / sum(s) * routed_scaling_factor``;
+  tokens are projected to the latent width, run through the routed experts,
+  RMS-normalized and projected back; one shared expert runs on the full hidden state.
 
 Two checkpoint layouts load (query head ``h`` uses KV head ``h // groups``):
 
-* split: ``{q,k,v}_proj``, ``{gate,up}_proj``, experts ``gate_proj``/``up_proj`` ``[E, I, L]``;
+* split: ``{q,k,v}_proj``, ``{gate,up}_proj``, experts
+  ``gate_proj``/``up_proj`` ``[E, I, L]``;
 * fused, as saved by the MR's classes: ``qkv_proj`` in Megatron's per-KV-group row order
   ``[Hkv, Hq/Hkv + 2, hd]`` and ``gate_up_proj`` = ``[gate; up]``.
 
 Tensor parallelism splits the attention heads, the dense/shared SwiGLU widths and every
-routed expert's width across ranks; the router, the latent projections, the embedding and
-the LM head are replicated. With ``--enable-expert-parallel`` whole experts are placed on
-ranks instead. No pipeline parallelism.
+routed expert's width across ranks; the router, the latent projections, the embedding
+and the LM head are replicated. With ``--enable-expert-parallel`` whole experts are
+placed on ranks instead. No pipeline parallelism.
 """
 
 import re
@@ -28,14 +31,23 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-from vllm.model_executor.layers.linear import ColumnParallelLinear, QKVParallelLinear, RowParallelLinear
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader, make_attention_sink
-from vllm.v1.attention.backend import AttentionType
-
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.model_loader.weight_utils import (
+    default_weight_loader,
+    make_attention_sink,
+)
 from vllm.transformers_utils.configs.cosmos4 import Cosmos4TextConfig
+from vllm.v1.attention.backend import AttentionType
 
 SLIDING_ATTENTION = "sliding_attention"
 
@@ -55,64 +67,97 @@ class Cosmos4RMSNorm(nn.Module):
 
 
 class Cosmos4MLP(nn.Module):
-    """SwiGLU with the product computed in fp32 and rounded once (dense layer and shared expert)."""
+    """SwiGLU with the product computed in fp32 and rounded once (dense layer and
+    shared expert)."""
 
-    def __init__(self, hidden_size: int, intermediate_size: int, prefix: str) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        prefix: str,
+        quant_config: QuantizationConfig | None,
+    ) -> None:
         super().__init__()
-        self.gate_proj = ColumnParallelLinear(
-            hidden_size, intermediate_size, bias=False, return_bias=False, prefix=f"{prefix}.gate_proj"
-        )
-        self.up_proj = ColumnParallelLinear(
-            hidden_size, intermediate_size, bias=False, return_bias=False, prefix=f"{prefix}.up_proj"
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden_size,
+            [intermediate_size, intermediate_size],
+            bias=False,
+            return_bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.gate_up_proj",
         )
         self.down_proj = RowParallelLinear(
-            intermediate_size, hidden_size, bias=False, return_bias=False, prefix=f"{prefix}.down_proj"
+            intermediate_size,
+            hidden_size,
+            bias=False,
+            return_bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.down_proj",
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # [N,D]
-        gate = self.gate_proj(x).to(torch.float32)  # [N,I/tp]
-        up = self.up_proj(x).to(torch.float32)
+        gate, up = self.gate_up_proj(x).float().chunk(2, dim=-1)
         return self.down_proj((F.silu(gate) * up).to(x.dtype))
 
 
 class Cosmos4Router(nn.Module):
     def __init__(self, config: Cosmos4TextConfig) -> None:
         super().__init__()
-        self.top_k = config.num_experts_per_tok
-        self.norm_topk_prob = config.norm_topk_prob
-        self.routed_scaling_factor = config.routed_scaling_factor
-        self.weight = nn.Parameter(torch.empty(config.num_experts, config.hidden_size), requires_grad=False)
-        # Selection-only bias, kept in fp32: rounding it changes which experts are selected.
-        self.expert_bias = nn.Parameter(torch.zeros(config.num_experts, dtype=torch.float32), requires_grad=False)
+        self.weight = nn.Parameter(
+            torch.empty(config.num_experts, config.hidden_size), requires_grad=False
+        )
+        # Selection-only bias, kept in fp32: rounding it changes which experts are
+        # selected.
+        self.expert_bias = nn.Parameter(
+            torch.zeros(config.num_experts, dtype=torch.float32), requires_grad=False
+        )
 
     def logits(self, x: torch.Tensor) -> torch.Tensor:  # [N,D] -> [N,E] fp32
         return F.linear(x.to(torch.float32), self.weight.to(torch.float32))
 
-    def route(
-        self, hidden_states: torch.Tensor, gating_output: torch.Tensor, topk: int, renormalize: bool
-    ) -> tuple[torch.Tensor, torch.Tensor]:  # [N,K] fp32, [N,K]
-        del hidden_states, renormalize
-        scores = torch.sigmoid(gating_output.to(torch.float32))  # [N,E]
-        indices = torch.topk(scores + self.expert_bias.to(torch.float32), topk, dim=-1).indices  # [N,K]
-        weights = scores.gather(-1, indices)  # [N,K]
-        if self.norm_topk_prob and topk > 1:
-            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-        return weights * self.routed_scaling_factor, indices
-
 
 class Cosmos4MoE(nn.Module):
-    def __init__(self, config: Cosmos4TextConfig, prefix: str) -> None:
+    def __init__(
+        self,
+        config: Cosmos4TextConfig,
+        prefix: str,
+        quant_config: QuantizationConfig | None,
+    ) -> None:
         super().__init__()
-        if config.scoring_func != "sigmoid" or not config.router_bias_for_selection_only:
+        if (
+            config.scoring_func != "sigmoid"
+            or not config.router_bias_for_selection_only
+        ):
             raise ValueError("Cosmos4 routing is sigmoid with a selection-only bias")
         self.router = Cosmos4Router(config)
-        self.latent_down_proj = nn.Linear(config.hidden_size, config.moe_latent_size, bias=False)
-        self.latent_norm: nn.Module = (
-            Cosmos4RMSNorm(config.moe_latent_size, config.rms_norm_eps) if config.use_latent_norm else nn.Identity()
+        self.latent_down_proj = ReplicatedLinear(
+            config.hidden_size,
+            config.moe_latent_size,
+            bias=False,
+            return_bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.latent_down_proj",
         )
-        self.latent_up_proj = nn.Linear(config.moe_latent_size, config.hidden_size, bias=False)
+        self.latent_norm: nn.Module = (
+            Cosmos4RMSNorm(config.moe_latent_size, config.rms_norm_eps)
+            if config.use_latent_norm
+            else nn.Identity()
+        )
+        self.latent_up_proj = ReplicatedLinear(
+            config.moe_latent_size,
+            config.hidden_size,
+            bias=False,
+            return_bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.latent_up_proj",
+        )
         self.shared_expert: Cosmos4MLP | None = (
-            Cosmos4MLP(config.hidden_size, config.shared_expert_intermediate_size, f"{prefix}.shared_expert")
+            Cosmos4MLP(
+                config.hidden_size,
+                config.shared_expert_intermediate_size,
+                f"{prefix}.shared_expert",
+                quant_config,
+            )
             if config.num_shared_experts
             else None
         )
@@ -121,14 +166,19 @@ class Cosmos4MoE(nn.Module):
             top_k=config.num_experts_per_tok,
             hidden_size=config.moe_latent_size,
             intermediate_size=config.moe_intermediate_size,
-            renormalize=config.norm_topk_prob,
-            custom_routing_function=self.router.route,
+            renormalize=config.norm_topk_prob and config.num_experts_per_tok > 1,
+            scoring_func=config.scoring_func,
+            e_score_correction_bias=self.router.expert_bias,
+            routed_scaling_factor=config.routed_scaling_factor,
+            quant_config=quant_config,
             activation="silu",
             prefix=f"{prefix}.experts",
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # [N,D]
-        routed = self.experts(hidden_states=self.latent_down_proj(x), router_logits=self.router.logits(x))  # [N,L]
+        routed = self.experts(
+            hidden_states=self.latent_down_proj(x), router_logits=self.router.logits(x)
+        )  # [N,L]
         output = self.latent_up_proj(self.latent_norm(routed))
         if self.shared_expert is not None:
             output = output + self.shared_expert(x)
@@ -136,15 +186,21 @@ class Cosmos4MoE(nn.Module):
 
 
 class Cosmos4Attention(nn.Module):
-    def __init__(self, config: Cosmos4TextConfig, layer_idx: int, vllm_config: VllmConfig, prefix: str) -> None:
+    def __init__(
+        self,
+        config: Cosmos4TextConfig,
+        layer_idx: int,
+        vllm_config: VllmConfig,
+        prefix: str,
+    ) -> None:
         super().__init__()
         self.head_dim = config.head_dim
         sliding = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.use_rope = sliding or config.full_attention_rope
         self.rope_theta = float(config.rope_theta)
         bias = config.attention_bias
-        # Each rank holds Hq/tp consecutive query heads and their KV heads (one replicated KV
-        # head per rank when tp exceeds the KV head count).
+        # Each rank holds Hq/tp consecutive query heads and their KV heads (one
+        # replicated KV head per rank when tp exceeds the KV head count).
         self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
             self.head_dim,
@@ -152,6 +208,7 @@ class Cosmos4Attention(nn.Module):
             config.num_key_value_heads,
             bias=bias,
             return_bias=False,
+            quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
         self.o_proj = RowParallelLinear(
@@ -159,18 +216,25 @@ class Cosmos4Attention(nn.Module):
             config.hidden_size,
             bias=bias,
             return_bias=False,
+            quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.o_proj",
         )
         self.num_heads = self.qkv_proj.num_heads
         self.num_kv_heads = self.qkv_proj.num_kv_heads
         self.q_norm: nn.Module = (
-            Cosmos4RMSNorm(self.head_dim, config.rms_norm_eps) if config.use_qk_norm else nn.Identity()
+            Cosmos4RMSNorm(self.head_dim, config.rms_norm_eps)
+            if config.use_qk_norm
+            else nn.Identity()
         )
         self.k_norm: nn.Module = (
-            Cosmos4RMSNorm(self.head_dim, config.rms_norm_eps) if config.use_qk_norm else nn.Identity()
+            Cosmos4RMSNorm(self.head_dim, config.rms_norm_eps)
+            if config.use_qk_norm
+            else nn.Identity()
         )
         # Checkpoint name: ``sink_logit``.
-        self.sinks = make_attention_sink(self.num_heads) if config.use_attention_sinks else None
+        self.sinks = (
+            make_attention_sink(self.num_heads) if config.use_attention_sinks else None
+        )
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -178,55 +242,89 @@ class Cosmos4Attention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             cache_config=vllm_config.cache_config,
             quant_config=vllm_config.quant_config,
-            # vLLM's window counts the query itself: keys q-511..q, Megatron's --window-size 511,0.
+            # vLLM's window counts the query itself: keys q-511..q, Megatron's
+            # --window-size 511,0.
             per_layer_sliding_window=config.sliding_window if sliding else None,
             attn_type=AttentionType.DECODER,
             prefix=f"{prefix}.attn",
             sinks=self.sinks,
         )
 
-    def _rotate(self, states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:  # [N,H,hd]
+    def _rotate(
+        self, states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:  # [N,H,hd]
         states32 = states.to(torch.float32)
         first, second = states32.chunk(2, dim=-1)
-        return (states32 * cos + torch.cat((-second, first), dim=-1) * sin).to(states.dtype)
+        return (states32 * cos + torch.cat((-second, first), dim=-1) * sin).to(
+            states.dtype
+        )
 
-    def forward(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:  # [N,D], [N]
+    def forward(
+        self, x: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:  # [N,D], [N]
         num_tokens = x.shape[0]
         query, key, value = self.qkv_proj(x).split(
-            [self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim, self.num_kv_heads * self.head_dim],
+            [
+                self.num_heads * self.head_dim,
+                self.num_kv_heads * self.head_dim,
+                self.num_kv_heads * self.head_dim,
+            ],
             dim=-1,
         )
         query = self.q_norm(query.view(num_tokens, self.num_heads, self.head_dim))
         key = self.k_norm(key.view(num_tokens, self.num_kv_heads, self.head_dim))
         if self.use_rope:
-            exponents = torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=x.device) / self.head_dim
-            freqs = positions.to(torch.float32).unsqueeze(-1) * (1.0 / (self.rope_theta**exponents))  # [N,hd/2]
+            exponents = (
+                torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=x.device)
+                / self.head_dim
+            )
+            freqs = positions.to(torch.float32).unsqueeze(-1) * (
+                1.0 / (self.rope_theta**exponents)
+            )  # [N,hd/2]
             emb = torch.cat((freqs, freqs), dim=-1).unsqueeze(1)  # [N,1,hd]
             cos, sin = emb.cos(), emb.sin()
             query, key = self._rotate(query, cos, sin), self._rotate(key, cos, sin)
-        output = self.attn(query.reshape(num_tokens, -1), key.reshape(num_tokens, -1), value)
+        output = self.attn(
+            query.reshape(num_tokens, -1), key.reshape(num_tokens, -1), value
+        )
         return self.o_proj(output.reshape(num_tokens, -1))
 
 
 class Cosmos4DecoderLayer(nn.Module):
-    def __init__(self, config: Cosmos4TextConfig, layer_idx: int, vllm_config: VllmConfig, prefix: str) -> None:
+    def __init__(
+        self,
+        config: Cosmos4TextConfig,
+        layer_idx: int,
+        vllm_config: VllmConfig,
+        prefix: str,
+    ) -> None:
         super().__init__()
-        self.self_attn = Cosmos4Attention(config, layer_idx, vllm_config, f"{prefix}.self_attn")
+        self.self_attn = Cosmos4Attention(
+            config, layer_idx, vllm_config, f"{prefix}.self_attn"
+        )
         self.mlp: nn.Module = (
-            Cosmos4MLP(config.hidden_size, config.intermediate_size, f"{prefix}.mlp")
+            Cosmos4MLP(
+                config.hidden_size,
+                config.intermediate_size,
+                f"{prefix}.mlp",
+                vllm_config.quant_config,
+            )
             if layer_idx in config.mlp_only_layers
-            else Cosmos4MoE(config, f"{prefix}.mlp")
+            else Cosmos4MoE(config, f"{prefix}.mlp", vllm_config.quant_config)
         )
         self.input_layernorm = Cosmos4RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.post_attention_layernorm = Cosmos4RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = Cosmos4RMSNorm(
+            config.hidden_size, config.rms_norm_eps
+        )
 
     def forward(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         x = x + self.self_attn(self.input_layernorm(x), positions)
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
+@support_torch_compile
 class Cosmos4TextModel(nn.Module):
-    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: Cosmos4TextConfig = vllm_config.model_config.hf_config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
@@ -237,7 +335,10 @@ class Cosmos4TextModel(nn.Module):
         self.norm = Cosmos4RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     def forward(
-        self, input_ids: torch.Tensor | None, positions: torch.Tensor, inputs_embeds: torch.Tensor | None
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
     ) -> torch.Tensor:
         x = inputs_embeds if inputs_embeds is not None else self.embed_tokens(input_ids)
         for layer in self.layers:
@@ -245,17 +346,33 @@ class Cosmos4TextModel(nn.Module):
         return self.norm(x)
 
 
-_EXPERT_TENSOR = re.compile(r"(.*\.mlp\.experts)\.(gate_proj|up_proj|down_proj|gate_up_proj)$")
-_QKV = re.compile(r"(.*\.self_attn)\.(q|k|v|qkv)_proj\.(weight|bias)$")
-_FUSED_GATE_UP = re.compile(r"(.*)\.gate_up_proj\.weight$")
+_EXPERT_TENSOR = re.compile(
+    r"(.*\.mlp\.experts)\.(gate_proj|up_proj|down_proj|gate_up_proj)$"
+)
+_EXPERT_QUANTIZED = re.compile(
+    r"(.*\.mlp\.experts)\.(\d+)\.(gate|up|down)_proj\."
+    r"(weight|weight_scale|weight_scale_2|input_scale)"
+)
+_QKV = re.compile(
+    r"(.*\.self_attn)\.(q|k|v|qkv)_proj\."
+    r"(weight|bias|weight_scale|weight_scale_2|input_scale)$"
+)
+_SPLIT_GATE_UP = re.compile(r"(.*)\.(gate_proj|up_proj)\.(\w+)$")
 
 
 class Cosmos4ForCausalLM(nn.Module):
+    packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         self.config: Cosmos4TextConfig = vllm_config.model_config.hf_config
-        self.model = Cosmos4TextModel(vllm_config, f"{prefix}model" if not prefix else f"{prefix}.model")
-        self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
+        self.model = Cosmos4TextModel(
+            vllm_config=vllm_config,
+            prefix=f"{prefix}model" if not prefix else f"{prefix}.model",
+        )
+        self.lm_head = nn.Linear(
+            self.config.hidden_size, self.config.vocab_size, bias=False
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_tokens(input_ids)
@@ -276,7 +393,7 @@ class Cosmos4ForCausalLM(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         loaded: set[str] = set()
-        expert_parts: dict[str, set[str]] = {}
+        loaded_parts: dict[str, set[str]] = {}
 
         def load(target: str, tensor: torch.Tensor, *args: object) -> None:
             param = params[target]
@@ -284,21 +401,38 @@ class Cosmos4ForCausalLM(nn.Module):
             loaded.add(target)
 
         for name, tensor in weights:
+            if (match := _EXPERT_QUANTIZED.fullmatch(name)) is not None:
+                base, expert_id, projection, kind = match.groups()
+                shard = {"gate": "w1", "up": "w3", "down": "w2"}[projection]
+                fused = "w2" if shard == "w2" else "w13"
+                target = f"{base}.routed_experts.{fused}_{kind}"
+                load(target, tensor, target, shard, int(expert_id))
+                continue
             if (match := _EXPERT_TENSOR.fullmatch(name)) is not None:
                 base, kind = match.groups()
-                # Per expert, so the FusedMoE loader takes this rank's width slice (TP) or skips
-                # experts placed on other ranks (EP). gate/up are [E,I,L], down is [E,L,I].
+                # Per expert, so the FusedMoE loader takes this rank's width slice (TP)
+                # or skips experts placed on other ranks (EP). gate/up are [E,I,L], down
+                # is [E,L,I].
                 parts = (
                     dict(zip(("w1", "w3"), tensor.chunk(2, dim=1), strict=True))
                     if kind == "gate_up_proj"
-                    else {{"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}[kind]: tensor}
+                    else {
+                        {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}[
+                            kind
+                        ]: tensor
+                    }
                 )
                 experts = self.get_submodule(f"{base}.routed_experts")
                 for shard_id, part in parts.items():
-                    target = f"{base}.routed_experts.{'w2_weight' if shard_id == 'w2' else 'w13_weight'}"
+                    target = (
+                        f"{base}.routed_experts."
+                        f"{'w2_weight' if shard_id == 'w2' else 'w13_weight'}"
+                    )
                     for expert_id in range(part.shape[0]):
-                        experts.weight_loader(params[target], part[expert_id], target, shard_id, expert_id)
-                    done = expert_parts.setdefault(target, set())
+                        experts.weight_loader(
+                            params[target], part[expert_id], target, shard_id, expert_id
+                        )
+                    done = loaded_parts.setdefault(target, set())
                     done.add(shard_id)
                     if done >= ({"w2"} if shard_id == "w2" else {"w1", "w3"}):
                         loaded.add(target)
@@ -309,7 +443,8 @@ class Cosmos4ForCausalLM(nn.Module):
                 if proj != "qkv":
                     load(target, tensor, proj)
                     continue
-                # Megatron ``linear_qkv`` rows [Hkv, Hq/Hkv + 2, hd]: per KV group its query heads, key, value.
+                # Megatron ``linear_qkv`` rows [Hkv, Hq/Hkv + 2, hd]: per KV group its
+                # query heads, key, value.
                 hkv, hd = self.config.num_key_value_heads, self.config.head_dim
                 groups = self.config.num_attention_heads // hkv
                 rows = tensor.view(hkv, groups + 2, hd, *tensor.shape[1:])
@@ -317,9 +452,15 @@ class Cosmos4ForCausalLM(nn.Module):
                 load(target, rows[:, groups].reshape(-1, *tensor.shape[1:]), "k")
                 load(target, rows[:, groups + 1].reshape(-1, *tensor.shape[1:]), "v")
                 continue
-            if (match := _FUSED_GATE_UP.fullmatch(name)) is not None:  # [2I,D] = [gate; up]
-                for proj, part in zip(("gate_proj", "up_proj"), tensor.chunk(2, dim=0), strict=True):
-                    load(f"{match[1]}.{proj}.weight", part)
+            if (match := _SPLIT_GATE_UP.fullmatch(name)) is not None:
+                base, proj, kind = match.groups()
+                target = f"{base}.gate_up_proj.{kind}"
+                param = params[target]
+                param.weight_loader(param, tensor, 0 if proj == "gate_proj" else 1)
+                parts = loaded_parts.setdefault(target, set())
+                parts.add(proj)
+                if len(parts) == 2:
+                    loaded.add(target)
                 continue
             load(name.replace(".self_attn.sink_logit", ".self_attn.sinks"), tensor)
         return loaded
