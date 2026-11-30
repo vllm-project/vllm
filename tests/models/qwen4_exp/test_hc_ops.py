@@ -16,8 +16,8 @@ from vllm.models.qwen4_exp.nvidia.ops.hc import (
     hc_down_silu_sm100,
     hc_gate_mix,
     hc_silu,
-    hc_up_gate_mix_sm90,
-    hc_up_gate_mix_sm100,
+    hc_up_gate_mix_tcgen05,
+    hc_up_gate_mix_triton,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
@@ -38,14 +38,10 @@ requires_sm90 = pytest.mark.skipif(
     not current_platform.has_device_capability(90),
     reason="fused HC down+SiLU requires SM90+",
 )
-requires_hc_up_gate_mix_sm100 = pytest.mark.skipif(
+requires_tcgen05 = pytest.mark.skipif(
     not current_platform.is_device_capability_family(100)
     or not hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix"),
-    reason="hc_up_gate_mix_sm100 requires an SM100-family build",
-)
-requires_hc_up_gate_mix_sm90 = pytest.mark.skipif(
-    not current_platform.is_device_capability(90),
-    reason="hc_up_gate_mix_sm90 requires SM90",
+    reason="hc_up_gate_mix_tcgen05 requires an SM100-family build",
 )
 
 
@@ -221,12 +217,15 @@ SMALL_M = [1, 9, 17, 32, 64]
     "kernel,num_tokens,shape",
     [
         pytest.param(
-            hc_up_gate_mix_sm100, m, MODEL_SHAPE, marks=requires_hc_up_gate_mix_sm100
+            hc_up_gate_mix_tcgen05,
+            m,
+            MODEL_SHAPE,
+            marks=requires_tcgen05,
         )
         for m in LARGE_M
     ]
     + [
-        pytest.param(hc_up_gate_mix_sm90, m, s, marks=requires_hc_up_gate_mix_sm90)
+        pytest.param(hc_up_gate_mix_triton, m, s)
         for m in LARGE_M
         for s in (MODEL_SHAPE, OTHER_SHAPE)
     ]

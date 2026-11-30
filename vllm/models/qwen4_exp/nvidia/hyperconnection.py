@@ -51,10 +51,10 @@ from .ops.hc import (
     hc_down_silu_sm100_supported,
     hc_gate_mix,
     hc_silu,
-    hc_up_gate_mix_sm90,
-    hc_up_gate_mix_sm90_supported,
-    hc_up_gate_mix_sm100,
-    hc_up_gate_mix_sm100_supported,
+    hc_up_gate_mix_tcgen05,
+    hc_up_gate_mix_tcgen05_supported,
+    hc_up_gate_mix_triton,
+    hc_up_gate_mix_triton_supported,
 )
 
 
@@ -154,13 +154,16 @@ class GatedResidual(nn.Module):
         self._use_hc_up_gate_mix_small_m = not batch_invariant and (
             hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
         )
-        self._use_hc_up_gate_mix_sm100 = not batch_invariant and (
-            hc_up_gate_mix_sm100_supported(w_up, self.hc_count)
+        self._use_hc_up_gate_mix_tcgen05 = not batch_invariant and (
+            hc_up_gate_mix_tcgen05_supported(w_up, self.hc_count)
         )
-        self._use_hc_up_gate_mix_sm90 = not batch_invariant and (
-            hc_up_gate_mix_sm90_supported(w_up, self.hc_count)
+        self._use_hc_up_gate_mix_triton = not batch_invariant and (
+            hc_up_gate_mix_triton_supported(w_up, self.hc_count)
         )
-        if self._use_hc_up_gate_mix_small_m:
+        if self._use_hc_up_gate_mix_small_m and (
+            current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability(90)
+        ):
             # Covers M <= 32, the largest threshold in _up_gate_mix.
             hc_up_gate_mix_small_m.register_warmup(
                 self.hidden_size,
@@ -204,36 +207,22 @@ class GatedResidual(nn.Module):
         return hc_silu(lowrank, self.hc_count), injection
 
     def _up_gate_mix(self, lowrank: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
-        """Up projection, sigmoid gate and gated mean over the HC streams.
-
-        Thresholds are from the decode chain (PDL span through the next GEMM).
-        """
-        # LoRA wraps the module after __init__, so this can't be folded into
-        # the init-time flags; the wrapper's delta must not be skipped.
-        if not self._use_hc_up_gate_mix_small_m or not isinstance(
-            self.input_mix_weight_up, ReplicatedLinear
-        ):
-            return self._up_gate_mix_unfused(lowrank, xn)
-
+        """Up projection, sigmoid gate and gated mean over the HC streams."""
         num_tokens = xn.shape[0]
         w_up = self.input_mix_weight_up.weight
-        if self._use_hc_up_gate_mix_sm100:
-            # B300: the small-M kernel beats tcgen05 through M=32, ties to 44.
-            if num_tokens <= 32:
-                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
-            return hc_up_gate_mix_sm100(lowrank, xn, w_up)
-
-        # H200: the small-M kernel wins through M=16 (unmeasured elsewhere).
-        if num_tokens <= 16:
-            return hc_up_gate_mix_small_m(lowrank, xn, w_up)
-        # The SM90 Triton kernel targets long prefill (#66791).
-        if self._use_hc_up_gate_mix_sm90 and num_tokens >= 512:
-            return hc_up_gate_mix_sm90(lowrank, xn, w_up)
-        return self._up_gate_mix_unfused(lowrank, xn)
-
-    def _up_gate_mix_unfused(
-        self, lowrank: torch.Tensor, xn: torch.Tensor
-    ) -> torch.Tensor:
+        # LoRA wraps the module after __init__; its delta must not be skipped.
+        if isinstance(self.input_mix_weight_up, ReplicatedLinear):
+            if current_platform.is_device_capability_family(100):
+                if self._use_hc_up_gate_mix_tcgen05:
+                    if num_tokens <= 32:
+                        return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+                    return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
+            elif current_platform.is_device_capability(90):
+                if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
+                    return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+                # #66791 built the Triton kernel for long prefill.
+                if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
+                    return hc_up_gate_mix_triton(lowrank, xn, w_up)
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
 
