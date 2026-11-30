@@ -838,6 +838,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Maximum wall-clock seconds for Python pooling API preprocessing, including
     # time waiting for preprocessing workers. An expired request receives HTTP
     # 500 before model execution. A running worker can finish after the deadline.
+    # Synchronous IOProcessor plugin hooks finish before the deadline is checked.
     # Non-positive values disable the timeout (default: 0).
     "VLLM_POOLING_PREPROCESSING_TIMEOUT_S": lambda: float(
         os.environ.get("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "0")

@@ -30,6 +30,7 @@ from vllm.renderers.chat_utils.item_tracker import (
 from vllm.utils.async_utils import make_async, merge_async_iterators
 
 from ...serve.engine.protocol import ErrorResponse
+from ..pooling.protocol import IOProcessorRequest
 from ..types import AnyPoolingRequest, AnyRenderParam, PoolingServeContext
 from .io_processor import PoolingIOProcessor
 
@@ -61,10 +62,14 @@ class PoolingBaseServing(ABC, BaseServing):
         self.chat_template_config = chat_template_config
         self.trust_request_mm_kwargs = chat_template_config.trust_request_mm_kwargs
 
-        # Shared thread pool executor for preprocessing and postprocessing.
         self._executor: Executor = self.renderer._executor
+        postprocessing_executor = (
+            self.renderer.pooling_postprocessing_executor
+            if envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0
+            else self._executor
+        )
         self._postprocessing_async = make_async(
-            self._postprocessing, executor=self._executor
+            self._postprocessing, executor=postprocessing_executor
         )
 
     async def __call__(
@@ -122,7 +127,10 @@ class PoolingBaseServing(ABC, BaseServing):
         self, io_processor: PoolingIOProcessor, ctx: PoolingServeContext
     ):
         budgets = MediaRequestBudgets()
-        if envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0:
+        # Plugin preprocessing runs serially on the serving thread.
+        if envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0 and not isinstance(
+            ctx.request, IOProcessorRequest
+        ):
             requests = await asyncio.get_running_loop().run_in_executor(
                 self._executor, self._get_render_requests, io_processor, ctx, budgets
             )
