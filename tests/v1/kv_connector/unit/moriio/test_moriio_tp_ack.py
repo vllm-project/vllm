@@ -784,6 +784,7 @@ def _consumer_worker(events: list[str], mode: MoRIIOMode) -> MoRIIOConnectorWork
     worker.is_producer = False
     worker.mode = mode
     worker.moriio_config = SimpleNamespace(transfer_timeout=30.0)
+    worker._write_recv_tracker = None
     worker._eager_handshaked_engines = {"127.0.0.1:6000"}
     worker._remote_agents = {}
     worker._ready_requests = queue.Queue()
