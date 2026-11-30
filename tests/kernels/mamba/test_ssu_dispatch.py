@@ -21,6 +21,7 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     selective_state_update,
 )
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -153,7 +154,7 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
         block_stride_alignment=16,
     )
     # Hybrid models pad the Mamba page to the attention page, a multiple of 16.
-    spec = replace(spec, page_size_padded=-(-spec.page_size_bytes // 16) * 16 + 128)
+    spec = replace(spec, page_size_padded=round_up(spec.page_size_bytes, 16) + 128)
     vllm_config = SimpleNamespace(
         cache_config=CacheConfig(),
         attention_config=SimpleNamespace(hisparse_config=None),

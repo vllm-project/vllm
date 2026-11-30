@@ -224,10 +224,11 @@ class MambaStateShapeCalculator:
         """Append the physical ReplaySSM ring shapes `(x, B, dt)` and the
         per-slot ring trackers `(ring_start, num_committed)`.
 
-        The fp32 dt ring goes last: FlashInfer reads the state and the x and B
-        rings with 16-byte copies, while dt needs only 4-byte alignment. With dt
-        last, every 16-byte-sensitive state starts at a multiple of 16 bytes for
-        the supported head_dim / d_state values, without padding.
+        The fp32 dt ring goes after the x and B rings: FlashInfer reads the
+        state and the x and B rings with 16-byte copies, while dt and the
+        trackers need only 4-byte alignment. With dt after them, every
+        16-byte-sensitive state starts at a multiple of 16 bytes for the
+        supported head_dim / d_state values, without padding.
 
         `base_shapes[1]` is `(nheads // tp, head_dim, state_size)`;
         B_cache extends `n_groups` for head shards as in `mamba2_state_shape`.

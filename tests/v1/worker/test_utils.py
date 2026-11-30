@@ -1598,15 +1598,15 @@ def test_bind_and_copy_replayssm_cache_by_group(monkeypatch, layout):
     for index, state in enumerate(states, start=1):
         assert torch.all(state[1] == index)
     assert all(torch.all(state[2] == 99) for state in mixers[1].kv_cache)
-    # The ring trackers are page state 5, so a plain page copy moves them.
-    mixers[0].kv_cache[5][1] = torch.tensor([7, 8], dtype=torch.int32)
+    # The ring trackers are the last page state, so a plain page copy moves them.
+    mixers[0].kv_cache[-1][1] = torch.tensor([7, 8], dtype=torch.int32)
     before = {name: page.clone() for name, page in pages.items()}
     copy_kv_cache_blocks_inplace(runner_pages, 4, [KVCacheBlockCopy(1, 3)])
     for name, page in pages.items():
         assert torch.equal(page[3], before[name][1])
         assert torch.equal(page[:3], before[name][:3])
-    assert mixers[0].kv_cache[5][3].tolist() == [7, 8]
-    assert torch.all(mixers[1].kv_cache[5][2] == 99)
+    assert mixers[0].kv_cache[-1][3].tolist() == [7, 8]
+    assert torch.all(mixers[1].kv_cache[-1][2] == 99)
 
     clear_layer_kv_caches(mixers)
     for mixer in mixers:

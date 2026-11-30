@@ -47,15 +47,15 @@ class MambaBase(AttentionLayerBase):
         self.kv_cache = tuple(states)
 
     # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
-    # page state 5, after the conv and SSM states and the three rings. These
+    # the last page state, after the conv and SSM states and the three rings. These
     # are page-strided views, and every layer's page holds its own copy.
     @property
     def _replayssm_ring_start(self) -> torch.Tensor:
-        return self.kv_cache[5][:, 0]
+        return self.kv_cache[-1][:, 0]
 
     @property
     def _replayssm_prev_num_accepted(self) -> torch.Tensor:
-        return self.kv_cache[5][:, 1]
+        return self.kv_cache[-1][:, 1]
 
     @abstractmethod
     def get_state_shape(self) -> Iterable[tuple[int, ...]]:
@@ -96,6 +96,9 @@ class MambaBase(AttentionLayerBase):
             dtypes=self.get_state_dtype(),
             block_size=mamba_block_size,
             page_size_padded=page_size_padded,
+            # FlashInfer ReplaySSM reads states with 16-byte copies; keep every
+            # block's page 16-byte aligned in block-outer layouts too.
+            block_stride_alignment=16 if self.use_flashinfer_replayssm else None,
             mamba_type=self.mamba_type,
             tp_replicated=self.is_kv_cache_tp_replicated,
         )

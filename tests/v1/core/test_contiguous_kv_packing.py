@@ -159,17 +159,20 @@ def _mamba_states(cache, spec):
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLHNC])
 def test_replayssm_low_head_packed_alignment(layout):
-    # Two-head STP has a 136-byte dt ring. It goes last, so the states before
-    # it stay 16-byte aligned without padding between states.
+    # The page `MambaBase.get_kv_cache_config` builds with FlashInfer ReplaySSM
+    # for two-head STP: conv, ssm, x, B, a 136-byte dt ring and the trackers.
+    # dt goes after x and B, so the states FlashInfer reads with 16-byte
+    # copies (ssm, x, B) stay aligned without padding between states.
     spec = MambaSpec(
         block_size=16,
-        shapes=((3, 384), (2, 64, 128), (2, 17, 64), (1, 17, 128), (2, 17)),
+        shapes=((3, 384), (2, 64, 128), (2, 17, 64), (1, 17, 128), (2, 17), (2,)),
         dtypes=(
             torch.bfloat16,
             torch.float16,
             torch.bfloat16,
             torch.bfloat16,
             torch.float32,
+            torch.int32,
         ),
         block_stride_alignment=16,
     )
@@ -198,8 +201,12 @@ def test_replayssm_low_head_packed_alignment(layout):
         for state in layer_states:
             assert state[0].is_contiguous()
             assert state.stride(0) * state.element_size() % 16 == 0
+        # FlashInfer reads ssm, x and B with 16-byte copies; dt and the
+        # trackers need only 4-byte alignment.
+        for index, state in enumerate(layer_states):
+            alignment = 16 if index in (1, 2, 3) else 4
             for slot in range(config.num_blocks):
-                assert state[slot].data_ptr() % 16 == 0
+                assert state[slot].data_ptr() % alignment == 0
     for index, state in enumerate((*states[0], *states[1]), start=1):
         state[1].fill_(index)
     for index, state in enumerate((*states[0], *states[1]), start=1):

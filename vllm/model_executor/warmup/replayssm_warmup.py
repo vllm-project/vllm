@@ -71,7 +71,7 @@ def _temporary_replayssm_autotune_state(
         if not isinstance(module, MambaMixer2) or not module.use_replayssm:
             continue
         assert module.replayssm_buffer_len is not None
-        # The ring trackers are page state 5: cleared with the other states.
+        # The ring trackers are the last page state: cleared with the other states.
         for tensor in module.kv_cache:
             if tensor.numel():
                 # Overlaid groups may start at the same address with different

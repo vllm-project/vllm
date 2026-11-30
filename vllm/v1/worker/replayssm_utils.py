@@ -26,7 +26,7 @@ def assign_replayssm_decode_planners(
     """Pick, per cache group, the layer that plans each Triton decode step, and
     bind the stochastic-rounding seed slots of the FlashInfer ReplaySSM layers.
 
-    The ring trackers live in each layer's Mamba page (state 5), so block copies,
+    The ring trackers live in each layer's Mamba page (the last state), so block copies,
     the align pre-copy and KV cache accounting handle them like the rings.
     """
     seeded: list[str] = []
@@ -508,9 +508,9 @@ class ReplaySSMModelContext:
             block_tables=block_tables,
             block_table_ptrs=_cuda_i64_ptrs(block_tables),
             block_table_strides=_cuda_i64_slot_strides(block_tables),
-            tracker_ptrs=_cuda_i64_ptrs([m.kv_cache[5] for m in mixers]),
+            tracker_ptrs=_cuda_i64_ptrs([m.kv_cache[-1] for m in mixers]),
             tracker_slot_strides=_cuda_i64_slot_strides(
-                [m.kv_cache[5] for m in mixers]
+                [m.kv_cache[-1] for m in mixers]
             ),
             layer_offsets=torch.tensor(
                 layer_offsets[:-1], dtype=torch.int32, device=device

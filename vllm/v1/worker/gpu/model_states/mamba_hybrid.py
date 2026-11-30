@@ -187,7 +187,7 @@ class MambaHybridModelState(DefaultModelState):
         """Prepare each request's Mamba slot before the forward.
 
         Copy from the worker's previous live column to its actual new column.
-        ReplaySSM also migrates its shared trackers. Dummy runs skip this.
+        Dummy runs skip this.
         """
         if not self.prefix_caching:
             return

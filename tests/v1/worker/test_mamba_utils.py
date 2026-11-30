@@ -22,6 +22,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     is_conv_state_dim_first,
 )
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
@@ -607,6 +608,29 @@ def test_replayssm_rejects_incompatible_ring_geometry_before_materialization():
         )
 
 
+def test_flashinfer_replayssm_rejects_misaligned_page_layout():
+    # The 8-byte conv state puts the SSM state 8 bytes into the page, which
+    # FlashInfer's 16-byte copies cannot read.
+    mixer = _TestReplaySSMMixer()
+    mixer.prefix = "layers.0.mixer"
+    spec = MambaSpec(
+        block_size=16,
+        shapes=mixer.get_state_shape(),
+        dtypes=mixer.get_state_dtype(),
+        page_size_padded=128,
+    )
+    mixer.bind_kv_cache(torch.zeros((3, 1, 1, 128), dtype=torch.int8))
+    mixer.A = -torch.ones(1)
+    mixer.replayssm_buffer_len = 16
+
+    with pytest.raises(ValueError, match="16-byte-aligned ssm state"):
+        ReplaySSMModelContext.create(
+            [([mixer], spec, torch.zeros((1, 1), dtype=torch.int32))],
+            max_num_reqs=1,
+            materialize_prefixes=False,
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize(
     (
@@ -652,7 +676,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
         block_stride_alignment=16,
     )
     # Hybrid models pad the Mamba page to the attention page, a multiple of 16.
-    spec = replace(spec, page_size_padded=-(-spec.page_size_bytes // 16) * 16 + 128)
+    spec = replace(spec, page_size_padded=round_up(spec.page_size_bytes, 16) + 128)
     config = SimpleNamespace(
         cache_config=CacheConfig(),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -756,7 +780,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
             )
             torch.testing.assert_close(tensor[4], source[index][4], rtol=0, atol=0)
             if index > 0:
-                # Including the in-page trackers (state 5).
+                # Including the in-page trackers (the last state).
                 torch.testing.assert_close(
                     tensor[destination_slot], source[index][source_slot], rtol=0, atol=0
                 )
