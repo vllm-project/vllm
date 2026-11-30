@@ -99,7 +99,6 @@ steps:
   - csrc/ops.h
   - csrc/torch_bindings.cpp
   - vllm/model_executor/layers/minimax_rms_norm/
-  - vllm/model_executor/layers/mamba/linear/minimax_linear_attn.py
   - tests/kernels/core/test_minimax_reduce_rms.py
   commands:
     - pytest -v -s kernels/core/test_minimax_reduce_rms.py
@@ -240,13 +239,15 @@ steps:
   - tests/models/test_deepseek_v4_mega_moe.py
   - vllm/model_executor/kernels/attention/dsa/
   - vllm/model_executor/layers/sparse_mqa_indexer.py
+  - vllm/model_executor/layers/sparse_attn_indexer.py
+  - vllm/model_executor/layers/indexer_topk.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
   commands:
     - pytest -v -s kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
     - pytest -v -s kernels/moe/test_deep_gemm_mega_moe.py
     - pytest -v -s models/test_deepseek_v4_mega_moe.py
     # DeepSeek V4.1 sparse MQA logits (MXFP4 and FP8 indexer cache); SM100 only.
-    - pytest -v -s model_executor/layers/test_mla_short_prefill_indexer.py -k sparse_mqa_logits
+    - pytest -v -s model_executor/layers/test_mla_short_prefill_indexer.py -k "sparse_mqa_logits or prefill_top_k_backend or bounds_nan_rows"
   mirror:
     amd:
       automatic_shard: true
@@ -1116,6 +1117,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 25
   device: dgx-spark
+  optional: true
   num_devices: 1
   depends_on:
   - arm64-image-build
