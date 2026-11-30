@@ -30,12 +30,12 @@ PREFIX_LM_SALT = "prefix-lm:"
 
 
 PREFIX_LM_SET = "prefix_lm_set"
-
-MAX_SET_QUESTIONS = 128
-"""The most questions one `PREFIX_LM_SET` pack holds."""
 """`SamplingParams.extra_args` key of a whole-prompt PrefixLM request packed as
 a question set: `{"state_len": S, "questions": [[start, end], ...]}`, inclusive
 ranges that tile the prompt after its first S tokens."""
+
+MAX_SET_QUESTIONS = 128
+"""The most questions one `PREFIX_LM_SET` pack holds."""
 
 
 def prefix_lm_set(
