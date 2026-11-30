@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import Executor, Future
 from typing import Any
@@ -26,6 +26,8 @@ logger = init_logger(__name__)
 
 _MAX_PENDING_EVENTS = 4096
 _RESERVATION_REAP_INTERVAL_SECONDS = 1
+_ADDRESS_IDLE_TTL_SECONDS = 300.0
+_MAX_CACHED_ADDRESSES = 256
 
 
 ControlRequest = dict[str, Any]
@@ -33,44 +35,97 @@ ControlResponse = dict[str, Any]
 
 
 class ControlClient:
-    """Send control requests through reusable, thread-local REQ sockets."""
+    """Send control requests through pooled REQ sockets.
 
-    def __init__(self, timeout_ms: int) -> None:
+    A REQ socket serves one request at a time, so each request checks a socket
+    out of the idle pool and returns it afterwards.  Sockets and topologies of
+    addresses that went quiet (e.g. a replaced Consumer pod) are released after
+    `idle_ttl_s`, and at most `max_addresses` of each are kept.
+    """
+
+    def __init__(
+        self,
+        timeout_ms: int,
+        *,
+        idle_ttl_s: float = _ADDRESS_IDLE_TTL_SECONDS,
+        max_addresses: int = _MAX_CACHED_ADDRESSES,
+    ) -> None:
         self._context = zmq.Context()
         self._timeout_ms = timeout_ms
-        self._local = threading.local()
-        self._topologies: dict[str, list[str]] = {}
+        self._idle_ttl_s = idle_ttl_s
+        self._max_addresses = max_addresses
+        self._lock = threading.Lock()
+        # Both tables are ordered from least to most recently used and hold
+        # (last_used, value) pairs.
+        self._idle_sockets: OrderedDict[str, tuple[float, list[zmq.Socket]]] = (
+            OrderedDict()
+        )
+        self._topologies: OrderedDict[str, tuple[float, list[str]]] = OrderedDict()
         self._closed = False
 
-    def _sockets(self) -> dict[str, zmq.Socket]:
-        sockets = getattr(self._local, "sockets", None)
-        if sockets is None:
-            sockets = {}
-            self._local.sockets = sockets
-        return sockets
+    def _pop_stale(self, table: OrderedDict[str, tuple[float, Any]]) -> list[Any]:
+        """Remove entries that are too old or exceed the cap; needs the lock."""
+        now = time.monotonic()
+        stale = []
+        while table:
+            last_used, _ = next(iter(table.values()))
+            if len(table) <= self._max_addresses and (
+                now - last_used < self._idle_ttl_s
+            ):
+                break
+            stale.append(table.popitem(last=False)[1][1])
+        return stale
 
-    def _discard(self, addr: str) -> None:
-        socket = self._sockets().pop(addr, None)
-        if socket is not None:
-            socket.close(linger=0)
-
-    def _exchange(self, addr: str, payload: ControlRequest) -> ControlResponse:
-        sockets = self._sockets()
-        socket = sockets.get(addr)
-        if socket is None:
-            socket = self._context.socket(zmq.REQ)
+    def _new_socket(self, addr: str) -> zmq.Socket:
+        socket = self._context.socket(zmq.REQ)
+        try:
             socket.setsockopt(zmq.IPV6, 1)
             socket.setsockopt(zmq.RCVTIMEO, self._timeout_ms)
             socket.setsockopt(zmq.SNDTIMEO, self._timeout_ms)
             socket.setsockopt(zmq.LINGER, 0)
             socket.connect(addr)
-            sockets[addr] = socket
+        except Exception:
+            socket.close(linger=0)
+            raise
+        return socket
+
+    def _checkout(self, addr: str) -> zmq.Socket:
+        with self._lock:
+            stale = self._pop_stale(self._idle_sockets)
+            entry = self._idle_sockets.get(addr)
+            socket = None
+            if entry is not None:
+                socket = entry[1].pop()
+                if not entry[1]:
+                    del self._idle_sockets[addr]
+        for sockets in stale:
+            for old in sockets:
+                old.close(linger=0)
+        return socket if socket is not None else self._new_socket(addr)
+
+    def _checkin(self, addr: str, socket: zmq.Socket) -> None:
+        with self._lock:
+            pooled = not self._closed
+            if pooled:
+                _, sockets = self._idle_sockets.pop(addr, (0.0, []))
+                sockets.append(socket)
+                self._idle_sockets[addr] = (time.monotonic(), sockets)
+            stale = self._pop_stale(self._idle_sockets)
+        if not pooled:
+            socket.close(linger=0)
+        for sockets in stale:
+            for old in sockets:
+                old.close(linger=0)
+
+    def _exchange(self, addr: str, payload: ControlRequest) -> ControlResponse:
+        socket = self._checkout(addr)
         try:
             socket.send_json(payload)
             response = socket.recv_json()
         except Exception:
-            self._discard(addr)
+            socket.close(linger=0)
             raise
+        self._checkin(addr, socket)
         assert isinstance(response, dict)
         return response
 
@@ -81,8 +136,11 @@ class ControlClient:
         return response.get("result")
 
     def discover_shards(self, base_addr: str) -> list[str] | None:
-        if base_addr in self._topologies:
-            return self._topologies[base_addr]
+        with self._lock:
+            entry = self._topologies.pop(base_addr, None)
+            if entry is not None:
+                self._topologies[base_addr] = (time.monotonic(), entry[1])
+                return entry[1]
         try:
             reply = self.request(base_addr, {"op": "peers"})
             ports = reply.get("ports") if isinstance(reply, dict) else None
@@ -97,13 +155,19 @@ class ControlClient:
                 exc_info=True,
             )
             return None
-        self._topologies[base_addr] = shards
+        with self._lock:
+            self._topologies.pop(base_addr, None)
+            self._topologies[base_addr] = (time.monotonic(), shards)
+            self._pop_stale(self._topologies)
         return shards
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._idle_sockets.clear()
+            self._topologies.clear()
         self._context.destroy(linger=0)
 
 
