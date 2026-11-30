@@ -165,9 +165,9 @@ Start from `.github/PULL_REQUEST_TEMPLATE.md`, retaining its sections and checkl
 
 #### 4.1: Description and Context
 
-Ensure the PR description opens with a 1-2 line summary of Details: the problem (for bug fixes, its cause) and how the change addresses it, so reviewers understand the change before reading the evidence. This section should link relevant issues, predecessor/blocking PRs, and provide any necessary context for the changes.
+Ensure the PR description opens with a 1-2 line statement of the problem and its cause (for features, the motivation) and how the change addresses it. A summary of only the mechanical change hides the crux from reviewers. This section should link relevant issues, predecessor/blocking PRs, and provide any necessary context for the changes.
 
-Keep Claims to a few concrete bullets and explain motivation briefly. Keep explanations in Details and Validation concise too, while retaining the evidence, root cause, tradeoffs, and limitations needed to assess the change. Link full logs or use collapsible HTML details for lengthy supporting material rather than polluting the main narrative.
+Keep Claims to a few concrete, verifiable bullets that do not restate the Overview. Keep explanations in Validation and Details concise too, while retaining the evidence, root cause, tradeoffs, and limitations needed to assess the change. Link full logs or use collapsible HTML details for lengthy supporting material rather than polluting the main narrative.
 
 #### 4.2: Claims and Supporting Evidence
 
@@ -192,7 +192,7 @@ Present main and PR results with full commands (including server startup), commi
 
 #### 4.3: Root-Cause Analysis
 
-When fixing bugs or issues, provide a clear root-cause analysis. Explain what caused the problem, how it was identified, and why the chosen solution effectively addresses it. A patch which resolves the issue without a proper root-cause analysis may lead to recurring problems and increased maintenance overhead.
+When fixing bugs or issues, provide a clear root-cause analysis: state the cause in the Overview and give the full analysis in Details. Explain what caused the problem, how it was identified, and why the chosen solution effectively addresses it. A patch which resolves the issue without a proper root-cause analysis may lead to recurring problems and increased maintenance overhead.
 
 For fixes that involve disaggregated prefill/decode (PD) logic, such as the NIXL connector (`vllm/distributed/kv_transfer/kv_connector/v1/nixl/`), make a best effort to include a minimal example of the flow being changed and/or the initial flow that caused the failure. A short numbered sequence (or diagram) of a request's path across the P and D instances, e.g. scheduler admission, prefill execution, KV transfer registration and write, decode-side read, token generation, lets reviewers trace the root cause and the fix without reconstructing the distributed flow from the diff. Keep the example minimal: only the steps and components involved in the change. See the [disaggregated prefill](../../../docs/features/disagg_prefill.md), [NIXL KV push](../../../docs/design/nixl_kv_push_connector.md), and [NIXL KV cache lease](../../../docs/design/nixl_kv_cache_lease.md) docs for the flows involved.
 
