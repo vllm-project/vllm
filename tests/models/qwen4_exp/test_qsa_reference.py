@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import dataclasses
 import itertools
 import math
 from types import SimpleNamespace
@@ -24,7 +25,11 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    MLAAttentionSpec,
+)
 from vllm.v1.worker.utils import clear_layer_kv_caches
 
 from ...utils import create_new_process_for_each_test
@@ -647,6 +652,96 @@ def test_qsa_compressed_metadata_keeps_dummy_slots_inert() -> None:
     assert metadata.slot_mapping.tolist() == [-1] * 8
     assert metadata.visible_blocks.tolist() == [1, 1, 1, 2, 2, 2, 2, 3]
     assert metadata.k_work_metadata.tolist() == [[0, 0], [2, 0], [2, 1], [-1, -1]]
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("kind", ["circular", "compressed", "uncompressed"])
+def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
+    """Captured update_draft_decode_metadata() matches build() on new live inputs."""
+    num_reqs = 8
+    device = torch.device("cuda")
+    spec = (
+        AttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=128,
+            head_size_v=0,
+            dtype=torch.bfloat16,
+        )
+        if kind == "circular"
+        else MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            tokens_per_state=4 if kind == "compressed" else 1,
+        )
+    )
+    cfg = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64, max_num_seqs=16),
+    )
+
+    def new_builder() -> QSAIndexerMetadataBuilder:
+        return QSAIndexerMetadataBuilder(spec, ["indexer"], cfg, device)  # type: ignore[arg-type]
+
+    assert QSAIndexerMetadataBuilder.supports_draft_decode_metadata_update
+    builder = new_builder()
+
+    qsl = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
+    seq_lens = torch.empty(num_reqs, dtype=torch.int32, device=device)
+    slots = torch.empty(num_reqs, dtype=torch.int64, device=device)
+    block_table = torch.empty(num_reqs, 16, dtype=torch.int32, device=device)
+
+    def make_common(live: int, base: int, unmap_req0: bool) -> CommonAttentionMetadata:
+        """`live` real requests padded to `num_reqs`, written into the same buffers."""
+        qsl_cpu = torch.arange(num_reqs + 1, dtype=torch.int32).clamp_max(live)
+        qsl.copy_(qsl_cpu)
+        pad = [0] * (num_reqs - live)
+        seq_lens.copy_(torch.tensor([base + 37 * i for i in range(live)] + pad))
+        live_slots = [1000 + 3 * i for i in range(live)]
+        if unmap_req0:
+            live_slots[0] = -1
+        slots.copy_(torch.tensor(live_slots + [-1] * (num_reqs - live)))
+        block_table.copy_(torch.randint(1, 1 << 12, block_table.shape))
+        return CommonAttentionMetadata(
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl_cpu,
+            seq_lens=seq_lens,
+            num_reqs=num_reqs,
+            num_actual_tokens=num_reqs,
+            max_query_len=1,
+            max_seq_len=1024,  # The decode-only update leaves it unchanged.
+            block_table_tensor=block_table,
+            slot_mapping=slots,
+        )
+
+    metadata = builder.build(0, make_common(num_reqs, 128, False))
+    builder.update_draft_decode_metadata(metadata)  # Compile before capture.
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        builder.update_draft_decode_metadata(metadata)
+
+    fields = [f.name for f in dataclasses.fields(metadata)]
+    # Outputs the replay must rewrite; uncompressed slot_mapping aliases the input.
+    outputs = ["token_to_req", "logical_positions", "visible_blocks", "k_work_metadata"]
+    if kind != "uncompressed":
+        outputs.append("slot_mapping")
+    for live, base, unmap_req0 in ((5, 200, True), (5, 204, False), (8, 208, False)):
+        common = make_common(live, base, unmap_req0)
+        for name in outputs:
+            getattr(metadata, name).fill_(1 << 20)
+        graph.replay()
+        torch.accelerator.synchronize()
+        expected = new_builder().build(0, common)
+        for name in fields:
+            actual, want = getattr(metadata, name), getattr(expected, name)
+            if isinstance(want, torch.Tensor):
+                assert torch.equal(actual, want), name
+            else:
+                assert actual == want, name
 
 
 @requires_qsa_kernels
