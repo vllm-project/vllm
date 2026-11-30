@@ -6,6 +6,7 @@ paths, on random weights at the real shapes (vllm/models/kimi_k3/amd/akr_*.py):
   embed   `akr_embed.install` vs `VocabParallelEmbedding.forward` (eager + graph replay)
   lmhead  `akr_lmhead` all-gather mode (target eager, draft in a graph) and owner mode
           (`owned_logits`) vs `LogitsProcessor` (GEMM + all-gather)
+  lmhead_chunk  target calls past the 256 receive rows (mns 128, nst 4: up to 640)
   ctx     `akr_draft.ContextProj` (eager + graph path) vs context_proj + context_norm
           (the preview draft)
   ctx_release  the same on the release draft's `fc` + `hidden_norm`: the stored rows
@@ -13,7 +14,7 @@ paths, on random weights at the real shapes (vllm/models/kimi_k3/amd/akr_*.py):
           projection matches the stock one
 
 Run (spawns 8 ranks, needs 8 GPUs):
-    python tests/kernels/models/amd/akr_nonlayer_8rank.py [embed lmhead ctx ctx_release]
+    python tests/kernels/models/amd/akr_nonlayer_8rank.py [embed lmhead lmhead_chunk]
 """
 
 import sys
@@ -470,11 +471,67 @@ def test_ctx_release(rank):
     return "ctx_release ok"
 
 
+def test_lmhead_chunk(rank):
+    """At mns 128 / nst 4, target calls of 257..640 rows run as exchanges of <= 256
+    rows into one output and match GEMM + all-gather; above 640 rows and the draft
+    above 256 rows stay stock; a chunked result outlives the next exchanges."""
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+    from vllm.models.kimi_k3.amd import akr_lmhead
+
+    torch.manual_seed(200 + rank)
+    lm_head = ParallelLMHead(VOCAB, HIDDEN)
+    lm_head.weight.data.copy_(
+        (torch.randn_like(lm_head.weight, dtype=torch.float32) * 0.02).to(
+            torch.bfloat16
+        )
+    )
+    lp = LogitsProcessor(VOCAB)
+    cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=128),
+        speculative_config=SimpleNamespace(num_speculative_tokens=4),
+    )
+    assert akr_lmhead.setup("target", lm_head, lp, cfg)
+    assert akr_lmhead.setup("draft", lm_head, lp, cfg)
+    ex = akr_lmhead._state["target"]
+    assert (ex.max_rows, ex.chunk_rows) == (256, 640)
+    torch.manual_seed(5)
+    for rows in (255, 256, 257, 300, 384, 512, 513, 640):
+        x = torch.randn(rows, HIDDEN, device="cuda").to(torch.bfloat16)
+        ref = lp(lm_head, x)
+        out = akr_lmhead.logits("target", lm_head, x)
+        assert out is not None and out.shape == ref.shape == (rows, VOCAB)
+        cos, rel = _cos_rel(out, ref)
+        assert cos > 0.99999 and rel < 2e-3, (rows, cos, rel)
+    for rows in (641, 1024):
+        x = torch.randn(rows, HIDDEN, device="cuda").to(torch.bfloat16)
+        assert akr_lmhead.logits("target", lm_head, x) is None, rows
+    x = torch.randn(257, HIDDEN, device="cuda").to(torch.bfloat16)
+    assert akr_lmhead.logits("draft", lm_head, x) is None
+    # the chunked result is its own tensor: later exchanges leave it intact
+    x1 = torch.randn(600, HIDDEN, device="cuda").to(torch.bfloat16)
+    r1 = akr_lmhead.logits("target", lm_head, x1)
+    for rows in (200, 40, 400):
+        akr_lmhead.logits(
+            "target",
+            lm_head,
+            torch.randn(rows, HIDDEN, device="cuda").to(torch.bfloat16),
+        )
+    assert _cos_rel(r1, lp(lm_head, x1))[0] > 0.99999
+    # repeated chunked calls back to back (buffer reuse across ranks)
+    for i in range(20):
+        xi = torch.randn(640 - 37 * (i % 3), HIDDEN, device="cuda").to(torch.bfloat16)
+        oi = akr_lmhead.logits("target", lm_head, xi)
+        assert _cos_rel(oi, lp(lm_head, xi))[0] > 0.99999, i
+    return "lmhead chunk ok"
+
+
 TESTS = {
     "embed": test_embed,
     "lmhead": test_lmhead,
     "lmhead_capacity": test_lmhead_capacity,
     "lmhead_capacity240": lambda rank: test_lmhead_capacity(rank, 240),
+    "lmhead_chunk": test_lmhead_chunk,
     "ctx": test_ctx,
     "ctx_release": test_ctx_release,
 }

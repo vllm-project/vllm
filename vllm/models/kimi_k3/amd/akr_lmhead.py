@@ -15,12 +15,20 @@ alternate (a fast sender never overwrites rows a slow rank still reads); the ret
 logits are a view of the receive buffer, valid until the second next exchange. The
 draft's, captured in a graph, always uses buffer 0 (its logits are consumed by the
 Markov chain before the next target step, whose collectives order every rank's read
-before any rank's next draft exchange) and has that one buffer only. Above the
-communicator's rows (prefill steps, prompt logprobs), for a call the entry rejects
-(`logits_gemm_exchange_unsupported_reason`) or for a scaled / soft-capped / non-bf16
-head the stock path runs. The split-K GEMM bands share one workspace per device and
-spin-wait for their partner workgroup: they need the stream to themselves (the model's
-aux streams are idle there) and all 256 workgroups co-resident.
+before any rank's next draft exchange) and has that one buffer only.
+
+The receive buffers hold at most `MAX_ROWS` (256) rows. A target call of more rows, up
+to its largest decode step (`max_num_seqs * (k + 1)`), runs as exchanges of at most 256
+rows (`row_chunks`) on the alternating buffers, each copied into its rows of one
+output. The draft's one buffer cannot take this (a fast rank's next exchange would
+overwrite rows a slow rank has not copied yet), so its calls above 256 rows stay on
+the stock path. Above the largest decode step (prefill steps, prompt logprobs), for a
+call the entry rejects (`logits_gemm_exchange_unsupported_reason`) or for a scaled /
+soft-capped / non-bf16 head the stock path runs.
+
+The split-K GEMM bands share one workspace per device and spin-wait for their partner
+workgroup: they need the stream to themselves (the model's aux streams are idle there)
+and all 256 workgroups co-resident.
 """
 
 from typing import Any
@@ -45,8 +53,17 @@ def _lib():
 class _Exchange:
     """One communicator + its alternating buffer + the persistent helper tensors."""
 
-    def __init__(self, name: str, comm, max_rows: int, device: torch.device):
+    def __init__(
+        self,
+        name: str,
+        comm,
+        max_rows: int,
+        device: torch.device,
+        chunk_rows: int | None = None,
+    ):
         self.name, self.max_rows, self.comm = name, max_rows, comm
+        # the most rows a call takes: above max_rows as calls of max_rows rows
+        self.chunk_rows = max(max_rows, chunk_rows or 0)
         self.rank = akr_nonlayer.tp_group().rank_in_group
         self.arange = torch.arange(MAX_ROWS, dtype=torch.int64, device=device)
         self.buf = 0
@@ -132,10 +149,15 @@ def head_supported(lm_head, logits_processor) -> bool:
     return ok[key]
 
 
-def _rows_for_target(vllm_config) -> int:
+def _decode_rows_target(vllm_config) -> int:
+    """Logits rows of the target's largest decode step."""
     spec = vllm_config.speculative_config
     k = 0 if spec is None else spec.num_speculative_tokens
-    return min(MAX_ROWS, vllm_config.scheduler_config.max_num_seqs * (k + 1))
+    return vllm_config.scheduler_config.max_num_seqs * (k + 1)
+
+
+def _rows_for_target(vllm_config) -> int:
+    return min(MAX_ROWS, _decode_rows_target(vllm_config))
 
 
 def _rows_for_draft(vllm_config) -> int:
@@ -180,14 +202,22 @@ def setup(kind: str, lm_head, logits_processor, vllm_config) -> bool:
     ):
         return False
     comm = lib.logits_exchange_comm(g.rank_in_group, g.cpu_group, w.device, **kw)
-    ex = _Exchange(kind, comm, rows, w.device)
+    # calls past the buffer rows need two buffers to alternate (`_chunked`)
+    chunk_rows = (
+        _decode_rows_target(vllm_config)
+        if kind == "target" and kw["buffers"] >= 2
+        else rows
+    )
+    ex = _Exchange(kind, comm, rows, w.device, chunk_rows)
     ex.warm_up(w, owner=kind == "target" and akr_nonlayer.switch("SHARDED"))
     _state[kind] = ex
     gb = kw["buffers"] * ex.max_rows * lm_head.org_vocab_size * 2 / 2**30
     logger.info(
-        "amd_kernels lm_head exchange (%s): max %d rows, %.3f GB receive buffers per "
-        "rank",
+        "amd_kernels lm_head exchange (%s): max %d rows a call (%d in calls of %d), "
+        "%.3f GB receive buffers per rank",
         kind,
+        ex.max_rows,
+        ex.chunk_rows,
         ex.max_rows,
         gb,
     )
@@ -202,8 +232,10 @@ def logits(kind: str, lm_head, normed: torch.Tensor) -> torch.Tensor | None:
         return None
     rows = normed.shape[0]
     # Slicing arange can hide oversized prompt batches from the entry's row gate.
-    if not 1 <= rows <= ex.max_rows:
+    if not 1 <= rows <= ex.chunk_rows:
         return None
+    if rows > ex.max_rows:
+        return _chunked(ex, lm_head, normed)
     buf = 0 if kind == "draft" else ex.buf
     reason = _lib().logits_gemm_exchange_unsupported_reason(
         ex.comm, normed, lm_head.weight, ex.arange[:rows], None, buf
@@ -211,6 +243,35 @@ def logits(kind: str, lm_head, normed: torch.Tensor) -> torch.Tensor | None:
     if akr_config.call_unsupported("gemm", reason):
         return None
     return ex.all_gather(normed, lm_head.weight, 0 if kind == "draft" else None)
+
+
+def _chunked(ex: _Exchange, lm_head, normed: torch.Tensor) -> torch.Tensor | None:
+    """`logits` of more rows than the receive buffers hold: exchanges of at most
+    `max_rows` rows on the alternating buffers, each copied into its rows of one
+    output. A rank finishes exchange i + 1 only after every rank pushed its rows of
+    it, which each rank does after copying exchange i out (same stream), so the
+    exchange i + 2 into the same buffer never overwrites rows not yet copied. Every
+    call is checked before the first one runs (None: stock path for all rows)."""
+    lib = _lib()
+    calls = akr_nonlayer.row_chunks(normed.shape[0], ex.max_rows)
+    for i, (s, e) in enumerate(calls):
+        reason = lib.logits_gemm_exchange_unsupported_reason(
+            ex.comm,
+            normed[s:e],
+            lm_head.weight,
+            ex.arange[: e - s],
+            None,
+            ex.buf ^ (i & 1),
+        )
+        if akr_config.call_unsupported("gemm", reason):
+            return None
+    out = None
+    for s, e in calls:
+        part = ex.all_gather(normed[s:e], lm_head.weight)
+        if out is None:
+            out = part.new_empty(normed.shape[0], part.shape[1])
+        out[s:e].copy_(part)
+    return out
 
 
 def owned_logits(

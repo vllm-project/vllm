@@ -290,12 +290,14 @@ def setup(spec, model) -> None:
     if on_qkv:
         n = _install_qkv(model)
         if n:
+            akr_nonlayer.installed("DQKV", n)
             logger.info(
                 "amd_kernels drafter: fused q / k norm + RoPE + KV insert on %d layers",
                 n,
             )
     if on_ctx and not akr_nonlayer.blocked("DCTXKV", _ctx_reason(model)):
         model.model.precompute_and_store_context_kv = ContextKv(model.model)  # type: ignore[method-assign]
+        akr_nonlayer.installed("DCTXKV")
         logger.info(
             "amd_kernels drafter: context K norm + RoPE + KV inserts of %d layers "
             "in one launch",

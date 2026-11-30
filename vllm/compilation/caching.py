@@ -569,6 +569,27 @@ def reconstruct_serializable_fn_from_mega_artifact(
     return fn
 
 
+# Choices a model makes while it loads that change its modules after the config is
+# fixed (for example a layer swapped for a fused kernel when a start-up check
+# passes). VllmConfig.compute_hash() cannot see them, so the model records them here
+# before its first forward, and they key the compile caches of this process. A value
+# must be JSON-serializable and the same on every rank.
+_load_time_factors: dict[str, object] = {}
+
+
+def set_load_time_factor(name: str, value: object) -> None:
+    """Record the load-time choice `name` (replaces an earlier value)."""
+    _load_time_factors[name] = value
+
+
+def load_time_factors() -> list[str]:
+    """The hash of the recorded choices, or [] when there are none (the cache key
+    of a model that records nothing does not change)."""
+    if not _load_time_factors:
+        return []
+    return [hash_factors(dict(_load_time_factors))]
+
+
 def aot_compile_hash_factors(vllm_config: VllmConfig) -> list[str]:
     factors = []
     # 0. factors come from the env, for example, The values of
@@ -584,6 +605,9 @@ def aot_compile_hash_factors(vllm_config: VllmConfig) -> list[str]:
     # 2. inductor factors if applicable
     if envs.VLLM_USE_MEGA_AOT_ARTIFACT:
         factors.extend(get_inductor_factors())
+
+    # 3. load-time choices that change the modules (set_load_time_factor)
+    factors.extend(load_time_factors())
 
     return factors
 
