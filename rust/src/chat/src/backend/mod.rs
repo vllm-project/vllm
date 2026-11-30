@@ -55,12 +55,6 @@ pub trait ChatBackend: Send + Sync {
     fn reasoning_parser_name(&self) -> Option<&str> {
         None
     }
-
-    /// Whether this backend separates reasoning without a configured reasoning
-    /// parser, as native Harmony does for GPT-OSS.
-    fn parses_reasoning_natively(&self) -> bool {
-        false
-    }
 }
 
 /// Shared trait-object form of [`ChatBackend`].

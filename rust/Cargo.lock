@@ -5925,7 +5925,6 @@ dependencies = [
  "libc",
  "llm-multimodal",
  "openssl",
- "oss-harmony",
  "prost",
  "prost-types",
  "rmp-serde",

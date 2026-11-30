@@ -465,12 +465,6 @@ impl ChatLlm {
         self.processor.backend.reasoning_parser_name()
     }
 
-    /// Whether chat output for this model separates reasoning from content,
-    /// through a reasoning parser or the backend's native parsing.
-    pub fn parses_reasoning(&self) -> bool {
-        self.reasoning_parser_name().is_some() || self.processor.backend.parses_reasoning_natively()
-    }
-
     /// Render, tokenize, and submit one chat request.
     pub async fn chat(&self, request: ChatRequest) -> Result<ChatEventStream> {
         let mut streams = self.chat_n(request, NonZeroU32::MIN).await?;

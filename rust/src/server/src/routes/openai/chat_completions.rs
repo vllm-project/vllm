@@ -82,12 +82,7 @@ pub async fn chat_completions(
         .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
         .await;
 
-    let mut prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
-    // Like Python, drop activation scores from the whole response when the
-    // output parser separates reasoning (a registry parser or native Harmony)
-    // and reasoning is hidden, so no row ever describes a hidden token.
-    prepared.options.hide_activation_scores =
-        !prepared.options.include_reasoning && state.chat.parses_reasoning();
+    let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
     validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
     validate_max_output_tokens(
         "max_completion_tokens",
@@ -226,7 +221,6 @@ async fn collect_chat_completion(
         is_named_tool_choice,
         // Ignored: the engine returns rows only when the request asked.
         return_activation_scores: _,
-        hide_activation_scores,
     }: ResponseOptions,
 ) -> Result<ChatCompletionResponse, ApiError> {
     let return_tokens_as_token_ids =
@@ -368,9 +362,7 @@ async fn collect_chat_completion(
             stop_reason,
             token_ids: (return_token_ids && include_output_metadata).then_some(token_ids),
             activation_scores: activation_scores_json(
-                activation_scores
-                    .as_ref()
-                    .filter(|_| include_output_metadata && !hide_activation_scores),
+                activation_scores.as_ref().filter(|_| include_output_metadata),
             )?,
             routed_experts,
             weight_versions: weight_versions.filter(|_| return_weight_versions),
@@ -419,7 +411,6 @@ async fn chat_completion_chunk_stream(
         return_tokens_as_token_ids,
         return_weight_versions,
         return_activation_scores,
-        hide_activation_scores,
         is_named_tool_choice,
     }: ResponseOptions,
     mut y: TryYielder<ChatCompletionStreamResponse, ApiError>,
@@ -547,9 +538,7 @@ async fn chat_completion_chunk_stream(
                     .and_then(|token_ids| return_token_ids.then_some(token_ids))
                     .filter(|t| !t.is_empty());
                 let openai_activation_scores = activation_scores_json(
-                    activation_scores
-                        .as_ref()
-                        .filter(|_| include_metadata && !hide_activation_scores),
+                    activation_scores.as_ref().filter(|_| include_metadata),
                 )?;
                 if let Some(pending_chunk) = pending_chunk.as_mut() {
                     pending_chunk.logprobs = openai_logprobs;

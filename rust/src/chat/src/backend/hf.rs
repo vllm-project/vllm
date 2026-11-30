@@ -222,10 +222,6 @@ impl ChatBackend for HfChatBackend {
             OutputParsers::Default(parsers) => parsers.reasoning_parser_name(),
         }
     }
-
-    fn parses_reasoning_natively(&self) -> bool {
-        matches!(self.output_parsers, OutputParsers::Harmony)
-    }
 }
 
 /// Load the Hugging Face text and chat backends for the given model id.

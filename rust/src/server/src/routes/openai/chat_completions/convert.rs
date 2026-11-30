@@ -67,9 +67,6 @@ pub(super) struct ResponseOptions {
     pub is_named_tool_choice: bool,
     /// Whether the caller asked for activation monitor scores.
     pub return_activation_scores: bool,
-    /// Whether to drop activation scores from the whole response. Set by the
-    /// handler, which knows whether the model's output parser hides reasoning.
-    pub hide_activation_scores: bool,
 }
 
 /// Validate and lower one OpenAI chat completion request into the internal chat
@@ -251,7 +248,6 @@ pub(super) fn prepare_chat_request(
             return_weight_versions: request.return_weight_versions.unwrap_or(false),
             is_named_tool_choice,
             return_activation_scores,
-            hide_activation_scores: false,
         },
         chat_request,
     })

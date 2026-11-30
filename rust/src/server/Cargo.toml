@@ -63,7 +63,6 @@ async-trait.workspace = true
 bytes.workspace = true
 clap.workspace = true
 expect-test.workspace = true
-openai-harmony.workspace = true
 prost.workspace = true
 serial_test.workspace = true
 tempfile.workspace = true

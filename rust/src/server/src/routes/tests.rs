@@ -25,8 +25,7 @@ use tower::{Service as _, ServiceExt as _};
 use vllm_chat::{
     ChatBackend, ChatContent, ChatContentPart, ChatLlm, ChatMessage, ChatRenderer, ChatRequest,
     ChatRequestProcessor, ChatTextBackend, DefaultChatOutputProcessor, DynChatOutputProcessor,
-    DynChatRenderer, HarmonyChatOutputProcessor, NewChatOutputProcessorOptions, ParserSelection,
-    ResolvedParsers,
+    DynChatRenderer, NewChatOutputProcessorOptions, ParserSelection, ResolvedParsers,
 };
 use vllm_engine_core_client::mock_engine::DEFAULT_MOCK_MAX_MODEL_LEN;
 use vllm_engine_core_client::mock_engine::default_ready_response;
@@ -62,7 +61,7 @@ use vllm_metrics::METRICS;
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, TextBackend, TextLlm, TextRequestProcessor};
 use vllm_tokenizer::test_utils::TestTokenizer;
-use vllm_tokenizer::{Tokenizer, TokenizerError, UnavailableTokenizer};
+use vllm_tokenizer::{Tokenizer as _, UnavailableTokenizer};
 use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
@@ -469,8 +468,6 @@ struct FakeChatBackend {
     parsers: ResolvedParsers,
     /// A tokenizer replacing [`fake_chat_tokenizer`].
     tokenizer: Option<Arc<TestTokenizer>>,
-    /// Parse output with native Harmony and its vocabulary, like GPT-OSS.
-    harmony: bool,
 }
 
 /// Synthetic BOS id used when `add_special_tokens` is true in tests.
@@ -505,15 +502,6 @@ impl FakeChatBackend {
         }
     }
 
-    /// A GPT-OSS-like backend: native Harmony output parsing with no
-    /// reasoning parser from the registry.
-    fn harmony() -> Self {
-        Self {
-            harmony: true,
-            ..Self::with_model_id("openai/gpt-oss-20b")
-        }
-    }
-
     fn without_tokenizer() -> Self {
         Self {
             skip_tokenizer_init: true,
@@ -538,7 +526,6 @@ impl FakeChatBackend {
             chat_renderer: None,
             parsers,
             tokenizer: None,
-            harmony: false,
         }
     }
 
@@ -587,9 +574,6 @@ impl TextBackend for FakeChatBackend {
         if let Some(tokenizer) = &self.tokenizer {
             return tokenizer.clone();
         }
-        if self.harmony {
-            return Arc::new(HarmonyTestTokenizer);
-        }
         Arc::new(fake_chat_tokenizer())
     }
 
@@ -616,9 +600,6 @@ impl ChatBackend for FakeChatBackend {
         request: &mut ChatRequest,
         options: NewChatOutputProcessorOptions,
     ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        if self.harmony {
-            return Ok(Box::new(HarmonyChatOutputProcessor::new(request)?));
-        }
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
             &self.parsers,
@@ -633,67 +614,6 @@ impl ChatBackend for FakeChatBackend {
     fn reasoning_parser_name(&self) -> Option<&str> {
         self.parsers.reasoning_parser_name()
     }
-
-    fn parses_reasoning_natively(&self) -> bool {
-        self.harmony
-    }
-}
-
-fn harmony_encoding() -> &'static openai_harmony::HarmonyEncoding {
-    static ENCODING: std::sync::LazyLock<openai_harmony::HarmonyEncoding> =
-        std::sync::LazyLock::new(|| {
-            openai_harmony::load_harmony_encoding(
-                openai_harmony::HarmonyEncodingName::HarmonyGptOss,
-            )
-            .expect("load harmony encoding")
-        });
-    &ENCODING
-}
-
-/// The GPT-OSS vocabulary, so the Harmony fake backend decodes its tokens.
-struct HarmonyTestTokenizer;
-
-impl Tokenizer for HarmonyTestTokenizer {
-    fn encode(&self, text: &str, _add_special_tokens: bool) -> vllm_tokenizer::Result<Vec<u32>> {
-        Ok(harmony_encoding().tokenizer().encode_with_special_tokens(text))
-    }
-
-    fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
-        Ok(harmony_encoding().tokenizer().encode_ordinary(text))
-    }
-
-    fn decode(
-        &self,
-        token_ids: &[u32],
-        _skip_special_tokens: bool,
-    ) -> vllm_tokenizer::Result<String> {
-        let bytes = harmony_encoding().tokenizer().decode_bytes(token_ids).map_err(|error| {
-            TokenizerError::Backend {
-                message: error.to_string(),
-            }
-        })?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    fn token_to_id(&self, _token: &str) -> Option<u32> {
-        None
-    }
-
-    fn id_to_token(&self, _id: u32) -> Option<String> {
-        None
-    }
-}
-
-/// Harmony completion tokens for `messages`, without the assistant prefix
-/// that the prompt already ends with.
-fn harmony_completion_tokens(messages: &[openai_harmony::chat::Message]) -> Vec<u32> {
-    use openai_harmony::chat::{Message, Role};
-    let encoding = harmony_encoding();
-    let prefix = encoding
-        .render_conversation_for_completion(std::iter::empty::<&Message>(), Role::Assistant, None)
-        .unwrap();
-    let rendered = encoding.render_conversation(messages.iter(), None).unwrap();
-    rendered[prefix.len()..].to_vec()
 }
 
 impl ChatRenderer for FakeChatBackend {
@@ -6166,109 +6086,78 @@ async fn openai_rejects_activation_scores_without_monitor() {
     }
 }
 
-/// Like Python, a chat request that hides reasoning gets no activation scores
-/// at all, streaming or not, even for the visible content after the reasoning:
-/// the policy is per response, not per update. Covers a reasoning parser from
-/// the registry (Qwen3) and native Harmony (GPT-OSS), which has none.
+/// Activation scores follow the metadata gating of `token_ids`: with hidden
+/// reasoning, streamed updates that touch the reasoning carry neither, while
+/// purely visible updates carry both, and a collected response that produced
+/// reasoning carries neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn openai_chat_hidden_reasoning_drops_all_activation_scores() {
-    use openai_harmony::chat::{Message, Role};
-
-    let harmony_reasoning =
-        harmony_completion_tokens(&[
-            Message::from_role_and_content(Role::Assistant, "think").with_channel("analysis")
-        ]);
-    let harmony_all = harmony_completion_tokens(&[
-        Message::from_role_and_content(Role::Assistant, "think").with_channel("analysis"),
-        Message::from_role_and_content(Role::Assistant, "the answer is here").with_channel("final"),
-    ]);
-    let (harmony_answer, harmony_tail) = harmony_all[harmony_reasoning.len()..]
-        .split_at(harmony_all.len() - harmony_reasoning.len() - 2);
+async fn openai_chat_activation_scores_follow_token_id_metadata() {
     // Separate batches, so the last one is a purely visible update.
-    let cases = [
-        (
-            FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
-            vec![
-                token_ids("<think>think</think>"),
-                bytes_to_token_ids(b"ans"),
-                bytes_to_token_ids(b"wer"),
-            ],
-            "answer",
-        ),
-        (
-            FakeChatBackend::harmony(),
-            vec![
-                harmony_reasoning.clone(),
-                harmony_answer.to_vec(),
-                harmony_tail.to_vec(),
-            ],
-            "the answer is here",
-        ),
+    let batches = vec![
+        token_ids("<think>think</think>"),
+        bytes_to_token_ids(b"ans"),
+        bytes_to_token_ids(b"wer"),
     ];
-    for (backend, batches, answer) in cases {
-        for (stream, include_reasoning) in [(true, false), (false, false), (true, true)] {
-            let case = format!(
-                "{} stream={stream} include_reasoning={include_reasoning}",
-                backend.model_id
-            );
-            let batches = batches.clone();
-            let body = json!({
-                "model": "Qwen/Qwen1.5-0.5B-Chat",
-                "stream": stream,
-                "include_reasoning": include_reasoning,
-                "return_activation_scores": true,
-                "messages": [{"role": "user", "content": "hello"}]
-            });
-            let (status, choices) = openai_choices_from_engine_script(
-                "/v1/chat/completions",
-                body,
-                activation_monitor_ready_response(),
-                backend.clone(),
-                move |dealer, push| {
-                    boxed_test_future(async move {
-                        let add = recv_engine_message(dealer).await;
-                        let request = decode_add_request(&add);
-                        let last = batches.len() - 1;
-                        for (i, token_ids) in batches.into_iter().enumerate() {
-                            let finish_reason =
-                                (i == last).then_some(EngineCoreFinishReason::Length);
-                            send_outputs(
-                                push,
-                                RequestBatchOutputs {
-                                    outputs: vec![scored_output(
-                                        &request.request_id,
-                                        token_ids,
-                                        finish_reason,
-                                    )],
-                                    ..Default::default()
-                                }
-                                .into(),
-                            )
-                            .await;
-                        }
-                    })
-                },
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{case}");
-            let content: String = choices
-                .iter()
-                .filter_map(|choice| {
-                    choice["delta"]["content"].as_str().or(choice["message"]["content"].as_str())
+    let num_tokens: usize = batches.iter().map(Vec::len).sum();
+    for (stream, include_reasoning) in [(true, false), (false, false), (true, true)] {
+        let case = format!("stream={stream} include_reasoning={include_reasoning}");
+        let batches = batches.clone();
+        let body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": stream,
+            "include_reasoning": include_reasoning,
+            "return_token_ids": true,
+            "return_activation_scores": true,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let (status, choices) = openai_choices_from_engine_script(
+            "/v1/chat/completions",
+            body,
+            activation_monitor_ready_response(),
+            FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
+            move |dealer, push| {
+                boxed_test_future(async move {
+                    let add = recv_engine_message(dealer).await;
+                    let request = decode_add_request(&add);
+                    let last = batches.len() - 1;
+                    for (i, token_ids) in batches.into_iter().enumerate() {
+                        let finish_reason = (i == last).then_some(EngineCoreFinishReason::Length);
+                        send_outputs(
+                            push,
+                            RequestBatchOutputs {
+                                outputs: vec![scored_output(
+                                    &request.request_id,
+                                    token_ids,
+                                    finish_reason,
+                                )],
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .await;
+                    }
                 })
-                .collect();
-            assert_eq!(content, answer, "{case}");
-            let num_rows: usize = choices
-                .iter()
-                .filter_map(|choice| choice["activation_scores"].as_array())
-                .map(Vec::len)
-                .sum();
-            if include_reasoning {
-                assert!(num_rows > 0, "{case}: scores missing: {choices:?}");
-            } else {
-                assert_eq!(num_rows, 0, "{case}: {choices:?}");
-            }
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{case}");
+        let content: String = choices
+            .iter()
+            .filter_map(|choice| {
+                choice["delta"]["content"].as_str().or(choice["message"]["content"].as_str())
+            })
+            .collect();
+        assert_eq!(content, "answer", "{case}");
+        let count = |field: &str| -> usize {
+            choices.iter().filter_map(|choice| choice[field].as_array()).map(Vec::len).sum()
+        };
+        let num_rows = count("activation_scores");
+        assert_eq!(num_rows, count("token_ids"), "{case}: {choices:?}");
+        match (stream, include_reasoning) {
+            (true, false) => assert!(0 < num_rows && num_rows < num_tokens, "{case}: {choices:?}"),
+            (false, false) => assert_eq!(num_rows, 0, "{case}: {choices:?}"),
+            (_, true) => assert_eq!(num_rows, num_tokens, "{case}: {choices:?}"),
         }
     }
 }
