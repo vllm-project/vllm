@@ -218,6 +218,9 @@ class DeepseekV41DFlySpeculator(HYV4DFlySpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
         config = self._draft_vllm_config
+        config.parallel_config.enable_expert_parallel = (
+            vllm_config.parallel_config.enable_expert_parallel
+        )
         config.parallel_config.is_moe_model = True
         config.parallel_config.enable_eplb = False
         config.parallel_config.eplb_config = copy(config.parallel_config.eplb_config)

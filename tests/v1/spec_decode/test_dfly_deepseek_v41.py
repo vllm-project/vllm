@@ -104,7 +104,7 @@ def checkpoint_configs(tmp_path):
     return target_path, draft_path
 
 
-def _engine_config(paths, **spec_options):
+def _engine_config(paths, *, parallel_options=None, **spec_options):
     target, draft = paths
     return EngineArgs(
         model=str(target),
@@ -116,6 +116,7 @@ def _engine_config(paths, **spec_options):
         max_num_batched_tokens=128,
         enforce_eager=True,
         speculative_config={"method": "dfly", "model": str(draft), **spec_options},
+        **(parallel_options or {}),
     ).create_engine_config()
 
 
@@ -139,6 +140,25 @@ def test_standalone_checkpoint_uses_draft_experts_and_normalized_target_hidden(
     assert spec.draft_model_config.get_num_layers(spec.draft_parallel_config) == 3
     assert not needs_mtp_hidden_buffer(spec)
     assert config.model_config.hf_config.n_routed_experts == 384
+
+
+def test_draft_keeps_target_data_and_expert_parallelism(checkpoint_configs):
+    from vllm.models.deepseek_v41.nvidia.dfly_speculator import (
+        DeepseekV41DFlySpeculator,
+    )
+
+    config = _engine_config(
+        checkpoint_configs,
+        parallel_options={"data_parallel_size": 8, "enable_expert_parallel": True},
+    )
+    speculator = DeepseekV41DFlySpeculator(config, torch.device("cpu"))
+    parallel = speculator.attn_vllm_config.parallel_config
+    assert parallel.data_parallel_size == 8
+    assert parallel.tensor_parallel_size == 1
+    assert parallel.enable_expert_parallel
+    assert parallel.is_moe_model
+    assert not parallel.enable_eplb
+    assert config.parallel_config.enable_expert_parallel
 
 
 @torch.inference_mode()
