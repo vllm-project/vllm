@@ -3,8 +3,10 @@
 
 import os
 import tempfile
+from typing import Protocol
 
 from prometheus_client import REGISTRY, CollectorRegistry, multiprocess
+from prometheus_client.core import GaugeMetricFamily
 from prometheus_client.registry import Collector
 
 from vllm.logger import init_logger
@@ -14,7 +16,13 @@ logger = init_logger(__name__)
 # Global temporary directory for prometheus multiprocessing
 _prometheus_multiproc_dir: tempfile.TemporaryDirectory | None = None
 
-# Collectors each process serves from its own state, also in multiprocess mode.
+# Temporary workaround for prometheus_client multiprocess mode (see
+# prometheus/client_python#720 and prometheus/client_python#916): mmap-backed
+# gauges cannot drop removed label series, so evicted series linger forever.
+# Collectors registered here are served from this process's in-memory state
+# alongside MultiProcessCollector. Caveats: `/metrics?name[]` filtering does
+# not see collectors on this sub-registry, and state is process-local (not
+# preserved if a stat logger is recreated).
 _process_local_registry = CollectorRegistry()
 
 
@@ -59,13 +67,59 @@ def get_prometheus_registry() -> CollectorRegistry:
 
 
 def register_process_local_collector(collector: Collector) -> None:
-    """Register a collector whose samples this process computes from its own
-    state. With a multiprocess registry its series are not written to the
-    shared files, so a series it stops yielding is dropped from /metrics."""
+    """Register a collector served from this process's in-memory state.
+
+    Workaround for prometheus_client multiprocess mode not supporting series
+    removal (prometheus/client_python#720, #916). When PROMETHEUS_MULTIPROC_DIR
+    is set, the collector is attached to `_process_local_registry` instead of
+    writing to shared mmap files, so series it stops yielding disappear from
+    `/metrics`.
+    """
     if os.getenv("PROMETHEUS_MULTIPROC_DIR") is not None:
         _process_local_registry.register(collector)
     else:
         REGISTRY.register(collector)
+
+
+class PresenceGauge(Protocol):
+    """A gauge whose series exist (value 1) only while present in the latest
+    per-engine snapshot."""
+
+    def __init__(
+        self, name: str, documentation: str, labelnames: list[str]
+    ) -> None: ...
+
+    def set_series(self, engine_idx: int, series: set[tuple[str, ...]]) -> None:
+        """Replace `engine_idx`'s active set of label value tuples."""
+        ...
+
+
+class ProcessLocalPresenceGaugeCollector(Collector):
+    """In-memory gauge collector for presence series (value 1 while present).
+
+    Registered via `register_process_local_collector` to work around
+    prometheus_client multiprocess mode not dropping removed gauge series
+    (prometheus/client_python#720, #916).
+    """
+
+    def __init__(self, name: str, documentation: str, labelnames: list[str]):
+        self._name = name
+        self._documentation = documentation
+        self._labelnames = labelnames
+        self._series: dict[int, set[tuple[str, ...]]] = {}
+        register_process_local_collector(self)
+
+    def set_series(self, engine_idx: int, series: set[tuple[str, ...]]) -> None:
+        self._series[engine_idx] = series
+
+    def collect(self):
+        family = GaugeMetricFamily(
+            self._name, self._documentation, labels=self._labelnames
+        )
+        for series in self._series.values():
+            for labels in sorted(series):
+                family.add_metric(labels, 1)
+        yield family
 
 
 def unregister_vllm_metrics():

@@ -219,7 +219,11 @@ def test_lora_loaded_series_follow_eviction(api_server_count: int):
 
         samples = _samples_after(
             server,
-            lambda s: len(_loaded(s, "0")) == 3 and s.get(("num_gpu", "0")) == 2,
+            lambda s: (
+                s.get(("count", "0", "load"), 0) >= len(adapters) + 1
+                and len(_loaded(s, "0")) == 3
+                and s.get(("num_gpu", "0")) == 2
+            ),
         )
         series = {key: value for key, value in samples.items() if key[0] == "loaded"}
         assert set(series.values()) == {1}, series
