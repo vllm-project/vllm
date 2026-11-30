@@ -605,7 +605,9 @@ def test_frontend_endpoint_carries_the_same_stream(random_port, tmp_path):
     )
     config._frontend_endpoint = frontend_endpoint
     publisher = EventPublisherFactory.create(config, DP_RANK)
-    assert publisher.get_publisher_config()._frontend_endpoint == frontend_endpoint
+    resolved = publisher.get_publisher_config()
+    assert isinstance(resolved, KVEventsConfig)
+    assert resolved._frontend_endpoint == frontend_endpoint
 
     user = MockSubscriber(f"tcp://127.0.0.1:{random_port}", topic="kv")
     frontend = MockSubscriber(frontend_endpoint, topic="kv")
