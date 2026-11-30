@@ -145,9 +145,15 @@ def sort_tokens_by_expert(
     flat_ids = ids.reshape(-1)
     n = flat_ids.numel()
     device = ids.device
-    safe_ids = torch.where(flat_ids >= 0, flat_ids, num_experts)
+    safe_ids = torch.where(
+        (flat_ids >= 0) & (flat_ids < num_experts), flat_ids, num_experts
+    )
     perm = torch.argsort(safe_ids, stable=True).to(torch.int32)
-    counts = torch.bincount(safe_ids, minlength=num_experts + 1)[:num_experts]
+    counts = torch.zeros(num_experts + 1, dtype=torch.int32, device=device)
+    counts.scatter_add_(
+        0, safe_ids.to(torch.int64), torch.ones_like(safe_ids, dtype=torch.int32)
+    )
+    counts = counts[:num_experts]
     offsets = torch.zeros(num_experts + 1, dtype=torch.int32, device=device)
     offsets[1:] = torch.cumsum(counts, 0, dtype=torch.int32)
     rows = torch.arange(n, dtype=torch.int32, device=device)
