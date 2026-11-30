@@ -389,6 +389,8 @@ class RefitCase:
     # level-2 sleep before each reload, waking weights before and the KV
     # cache after it, as RL colocated with training does
     sleep: bool = False
+    # online quantization reloads directly only when asked
+    mode: str = "auto"
 
     @property
     def tp(self) -> int:
@@ -429,6 +431,7 @@ DEEPSEEK_V3_FP8 = f"{DEEPSEEK_V3}-FP8_DYNAMIC"
 
 NIGHTLY = (pytest.mark.slow_test,)  # CI runs these in the nightly step only
 GPT_OSS = "openai/gpt-oss-20b"
+GPT_OSS_BF16 = "unsloth/gpt-oss-20b-BF16"
 # pinned: the only TRT-LLM MXFP4 reload coverage, not left to the oracle
 TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trtllm"})
 
@@ -446,6 +449,16 @@ REFIT_CASES = [
     # level 2 must keep the state post-load processing reruns from (e.g. the
     # TRT-LLM MXFP4 permute indices)
     RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE, sleep=True),
+    *(
+        RefitCase(
+            "gpt-oss",
+            f"bf16-online-{q}",
+            GPT_OSS_BF16,
+            engine=dict(quantization=q),
+            mode="direct",
+        )
+        for q in ("mxfp4", "fp8_per_tensor")
+    ),
     RefitCase("nemotron-h", "bf16", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"),
     # two GPUs
     *(
@@ -522,7 +535,7 @@ async def test_refit_equals_fresh(
 
     result: dict[str, object] = {"unchanged_in_b": unchanged}
     # the default mode: direct with weight updates
-    async with _engine(folder_a, case, "auto", monkeypatch) as engine:
+    async with _engine(folder_a, case, case.mode, monkeypatch) as engine:
         cold_a_tokens = await _generate(engine, case)
         cold_a, ptrs, walked = zip(*await _rpc(engine, _inspect, True))
         result["walk_found_off_registry"] = list(walked)

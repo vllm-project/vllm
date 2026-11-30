@@ -223,7 +223,7 @@ class GptOssRoutedExperts(RoutedExperts):
 
     @staticmethod
     def _copy_to_expert(expert_data: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        if expert_data.numel() == loaded_weight.numel() == 1:
+        if loaded_weight.numel() == 1:  # e.g. one FP8 scale for both w1 and w3
             expert_data.copy_(loaded_weight.reshape(()))
             return
         while loaded_weight.ndim > expert_data.ndim and loaded_weight.shape[-1] == 1:
@@ -244,20 +244,7 @@ class GptOssRoutedExperts(RoutedExperts):
             loaded_weight = torch.zeros_like(loaded_weight)
         self._copy_to_expert(expert_data, loaded_weight)
 
-    def _load_unquantized_expert(
-        self,
-        expert_data: torch.Tensor,
-        loaded_weight: torch.Tensor,
-        shard_id: str,
-    ) -> None:
-        if shard_id == "gpt_oss_w13":
-            loaded_weight = self._narrow_for_rank(loaded_weight, 1)
-        else:
-            loaded_weight = self._narrow_for_rank(loaded_weight, 0)
-        loaded_weight = loaded_weight.t().contiguous()
-        self._copy_to_expert(expert_data, loaded_weight)
-
-    def _load_packed_expert(
+    def _load_expert_weight(
         self,
         expert_data: torch.Tensor,
         loaded_weight: torch.Tensor,
@@ -326,20 +313,46 @@ class GptOssRoutedExperts(RoutedExperts):
             return False if return_success else None
 
         expert_data = param.data[expert_id]
-        weight_dtype = getattr(self.quant_method, "weight_dtype", "")
-        quant_method_name = self.quant_method.__class__.__name__
-
         if weight_name.endswith("_bias"):
             self._load_expert_bias(expert_data, loaded_weight, shard_id)
-        elif weight_dtype in _MXFP4_WEIGHT_DTYPES or quant_method_name in (
-            "CompressedTensorsW4A4Nvfp4MoEMethod",
-            "Nvfp4OnlineMoEMethod",
-            "CompressedTensorsWNA16MoEMethod",
-        ):
-            self._load_packed_expert(expert_data, loaded_weight, weight_name, shard_id)
         else:
-            self._load_unquantized_expert(expert_data, loaded_weight, shard_id)
+            self._load_expert_weight(expert_data, loaded_weight, weight_name, shard_id)
         return True if return_success else None
+
+    def _checkpoint_is_transposed(self) -> bool:
+        """Whether checkpoint expert weights arrive as (in, out), not (out, in)."""
+        if getattr(self, "quantizes_on_load", False):
+            return True  # BF16 that online quantization reads as (out, in)
+        weight_dtype = getattr(self.quant_method, "weight_dtype", "")
+        return weight_dtype not in _MXFP4_WEIGHT_DTYPES and (
+            self.quant_method.__class__.__name__
+            not in (
+                "CompressedTensorsW4A4Nvfp4MoEMethod",
+                "Nvfp4OnlineMoEMethod",
+                "CompressedTensorsWNA16MoEMethod",
+            )
+        )
+
+    def load_expert(
+        self,
+        param_name: str,
+        loaded_weight: torch.Tensor,
+        shard_id: str,
+        expert_id: int,
+    ) -> bool:
+        """Load one checkpoint expert tensor through its parameter's loader."""
+        param = getattr(self, param_name)
+        if not param_name.endswith("_bias") and self._checkpoint_is_transposed():
+            # before the loader, as online quantization wraps it
+            loaded_weight = loaded_weight.t()
+        return param.weight_loader(
+            param,
+            loaded_weight,
+            weight_name=param_name,
+            shard_id=shard_id,
+            expert_id=expert_id,
+            return_success=True,
+        )
 
 
 class MLPBlock(torch.nn.Module):
@@ -490,12 +503,6 @@ class GptOssModel(nn.Module, EagleModelMixin):
             self.norm = RMSNorm(self.config.hidden_size, eps=1e-5)
         else:
             self.norm = PPMissingLayer()
-        # its expert loading writes BF16 into the experts outside their loaders
-        if any(getattr(m, "quantizes_on_load", False) for m in self.modules()):
-            raise NotImplementedError(
-                "gpt-oss does not support online quantization with "
-                "VLLM_RELOAD_MODE=direct"
-            )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], self.config.hidden_size
         )
@@ -1159,24 +1166,6 @@ class GptOssModel(nn.Module, EagleModelMixin):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
-        use_ep = self.parallel_config.enable_expert_parallel
-
-        # In MoE, we need to flatten the tensor parallel size across the data
-        # parallel size when EP is disabled.
-        tp_size, tp_rank = FusedMoEParallelConfig.flatten_tp_across_dp_and_pcp(
-            tp_size=get_tensor_model_parallel_world_size(),
-            dp_size=get_dp_group().world_size,
-            dp_rank=get_dp_group().rank_in_group,
-            pcp_size=get_pcp_group().world_size,
-            pcp_rank=get_pcp_group().rank_in_group,
-        )
-
-        intermediate_size = self.config.intermediate_size
-        per_rank_intermediate_size = cdiv(intermediate_size, tp_size)
-        # Calculate common slicing bounds for current rank
-        tp_rank_start = tp_rank * per_rank_intermediate_size
-        tp_rank_end = min((tp_rank + 1) * per_rank_intermediate_size, intermediate_size)
-
         # Use centralized weight remapping for MoE expert parameters.
         # The MoERunner refactor moved expert params under
         # `mlp.experts.routed_experts.*`; this remaps checkpoint names so
@@ -1189,54 +1178,10 @@ class GptOssModel(nn.Module, EagleModelMixin):
             if self._try_load_streamed_expert(name, weight, params_dict, loaded_params):
                 continue
 
-            if ".w13_weight" in name:
-                # Handle MLP gate and up projection weights
-                # Extract gate and up projection parts
-                if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
-                else:
-                    narrow_weight = weight[:, :, 2 * tp_rank_start : 2 * tp_rank_end]
-
-                narrow_weight = narrow_weight.permute(0, 2, 1).contiguous()
-                param = params_dict[name]
-
-                param.copy_(narrow_weight)
-                loaded_params.add(name)
-                continue
-            elif ".w2_weight" in name:
-                # Handle MLP down projection weights
-                if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
-                else:
-                    narrow_weight = weight[:, tp_rank_start:tp_rank_end, :]
-                narrow_weight = narrow_weight.permute(0, 2, 1).contiguous()
-                param = params_dict[name]
-
-                param.copy_(narrow_weight)
-                loaded_params.add(name)
-                continue
-            elif ".w13_bias" in name:
-                # Handle MLP gate and up projection biases
-                # Extract gate and up projection bias parts
-                if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
-                else:
-                    narrow_weight = weight[:, 2 * tp_rank_start : 2 * tp_rank_end]
-
-                param = params_dict[name]
-                param.copy_(narrow_weight)
-                loaded_params.add(name)
-                continue
-            elif ".w2_bias" in name:
-                # Handle MLP down projection bias
-                if use_ep:
-                    weight = weight[ep_rank_start:ep_rank_end, ...]
-                else:
-                    # (only load on rank 0 to avoid duplication)
-                    if tp_rank != 0:
-                        weight = torch.zeros_like(weight)
-                param = params_dict[name]
-                param.copy_(weight)
+            if (expert := self._fused_expert_param(name)) is not None:
+                experts, param_name, shard_id = expert
+                for expert_id, expert_weight in enumerate(weight):
+                    experts.load_expert(param_name, expert_weight, shard_id, expert_id)
                 loaded_params.add(name)
                 continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
@@ -1286,30 +1231,31 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 return expert_id, fused_name, shard_id
         return None
 
-    @classmethod
+    def _fused_expert_param(
+        self, name: str
+    ) -> tuple[GptOssRoutedExperts, str, str] | None:
+        """The experts module, parameter and shard of a fused-expert key."""
+        module_name, _, param_name = name.rpartition(".")
+        shard_id = _GPT_OSS_STREAMED_EXPERT_SUFFIX_TO_SHARD.get(param_name)
+        if shard_id is None or ".mlp.experts." not in name:
+            return None
+        return self.get_submodule(module_name), param_name, shard_id
+
     def _try_load_streamed_expert(
-        cls,
+        self,
         name: str,
         loaded_weight: torch.Tensor,
         params_dict: dict[str, torch.nn.Parameter],
         loaded_params: set[str],
     ) -> bool:
-        expert_info = cls._get_streamed_expert_info(name, params_dict)
+        expert_info = self._get_streamed_expert_info(name, params_dict)
         if expert_info is None:
             return False
 
         expert_id, fused_name, shard_id = expert_info
-        param = params_dict[fused_name]
-        weight_loader = typing.cast(Callable[..., bool], param.weight_loader)
-        success = weight_loader(
-            param,
-            loaded_weight,
-            weight_name=fused_name,
-            shard_id=shard_id,
-            expert_id=expert_id,
-            return_success=True,
-        )
-        if success:
+        module_name, param_name = fused_name.rsplit(".", 1)
+        experts = self.get_submodule(module_name)
+        if experts.load_expert(param_name, loaded_weight, shard_id, expert_id):
             loaded_params.add(fused_name)
         return True
 
