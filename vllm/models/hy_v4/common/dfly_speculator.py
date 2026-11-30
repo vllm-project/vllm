@@ -22,7 +22,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
-from vllm.v1.worker.gpu.dp_utils import DPSyncState
+from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
@@ -361,9 +361,16 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             metadata, slots = self._query_attention_state(
                 desc, torch.zeros(batch, dtype=torch.int32, device="cpu")
             )
+            num_tokens_across_dp = (
+                torch.full((self.dp_size,), count, dtype=torch.int32)
+                if self._draft_vllm_config.parallel_config.is_moe_model
+                else None
+            )
 
             def forward(cg_mode: CUDAGraphMode) -> None:
-                self._run_query_model(count, metadata, slots, cg_mode)
+                self._run_query_model(
+                    count, metadata, slots, cg_mode, num_tokens_across_dp
+                )
 
             return forward
 
@@ -493,6 +500,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         metadata: dict[str, Any] | None,
         slots: dict[str, torch.Tensor] | None,
         cg_mode: CUDAGraphMode,
+        num_tokens_across_dp: torch.Tensor | None = None,
     ) -> None:
         assert self.query_model is not None
         batch = count // self.num_query_per_req
@@ -511,6 +519,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             metadata,
             self._draft_vllm_config,
             num_tokens=count,
+            num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cg_mode,
             batch_descriptor=BatchDescriptor(num_tokens=count),
             slot_mapping=slots,
@@ -544,19 +553,44 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         batch = input_batch.num_reqs
+        draft_dp_size = (
+            self.dp_size if self._draft_vllm_config.parallel_config.is_moe_model else 1
+        )
+        if draft_dp_size == 1:
+            dp_sync_state = None
+        if dummy_run and dp_sync_state is not None:
+            batch = min(batch, dp_sync_state.num_reqs)
         query_width = self.num_query_per_req
         count = batch * query_width
+        batch_sync = None
+        if dp_sync_state is not None:
+            batch_sync, count = self._build_uniform_batch_dp_sync(
+                dp_sync_state, batch, query_width
+            )
         if count > self.max_num_tokens:
             raise ValueError("DFly query block exceeds max_num_batched_tokens")
         result = self.draft_tokens[:batch]
-        if batch == 0 or num_speculative_tokens == 0:
+        if (
+            count == 0
+            or num_speculative_tokens == 0
+            or (batch_sync is not None and batch_sync.skip_drafts)
+        ):
             return result.fill_(-1)
         assert self.reuse is not None
-        descriptor = BatchExecutionDescriptor(CUDAGraphMode.NONE, count, batch)
-        if not dummy_run and self.cudagraph_manager is not None:
-            descriptor = self.cudagraph_manager.dispatch(
-                batch, count, uniform_token_count=query_width, num_active_loras=0
-            )
+        descriptor, batch_sync = dispatch_cg_and_sync_dp(
+            self.cudagraph_manager,
+            batch,
+            count,
+            uniform_token_count=query_width,
+            dp_size=draft_dp_size,
+            dp_rank=self.dp_rank,
+            need_eager=(
+                is_profile
+                or self.cudagraph_manager is None
+                or (dummy_run and dp_sync_state is None)
+            ),
+            dp_sync_state=batch_sync,
+        )
         padded_count = descriptor.num_tokens
         assert padded_count % query_width == 0
         padded_batch = padded_count // query_width
@@ -599,6 +633,10 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             self.cudagraph_manager.run_fullgraph(descriptor)
         else:
             self._run_query_model(
-                padded_count, metadata, draft_slots, descriptor.cg_mode
+                padded_count,
+                metadata,
+                draft_slots,
+                descriptor.cg_mode,
+                batch_sync.num_tokens_across_dp if batch_sync is not None else None,
             )
         return result

@@ -155,7 +155,6 @@ class DeepseekV41DFlySpeculatorConfig(DFlySpeculatorConfig):
             "pipeline_parallel_size",
             "prefill_context_parallel_size",
             "decode_context_parallel_size",
-            "data_parallel_size",
         ):
             if getattr(parallel, field) != 1:
                 raise ValueError(f"DeepSeek-V4.1 DFly2 requires {field}=1")
