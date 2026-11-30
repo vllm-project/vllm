@@ -3682,6 +3682,7 @@ class Scheduler(SchedulerInterface):
                 0, request.num_computed_tokens - request.num_in_flight_tokens
             ),
             num_prompt_tokens=request.num_prompt_tokens,
+            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
         )
 
         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
