@@ -4,6 +4,7 @@ import bisect
 import inspect
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -925,6 +926,265 @@ def test_engram_head_shards_reconstruct_checkpoint(
         torch.testing.assert_close(
             module.embed(ids), padded[rank * chunk : (rank + 1) * chunk], rtol=0, atol=0
         )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA host prefetch")
+@pytest.mark.parametrize("sort_rows", [False, True])
+@pytest.mark.parametrize(
+    "fmt", ["fp8", "software_fp8", "packed_fp8", "packed_fp8_wide", "packed_fp4"]
+)
+@pytest.mark.parametrize("mode", ["ready", "late", "wrong_hash"])
+def test_engram_host_prefetch_matches_regular_lookup(sort_rows, fmt, mode):
+    """Use staging only for matching rows; preserve the regular lookup bits."""
+    from vllm.triton_utils import tl
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    torch.manual_seed(0)
+    packed = fmt in ("packed_fp8", "packed_fp8_wide")
+    packed_fp4 = fmt == "packed_fp4"
+    # GPUs below SM89 decode E4M3 from uint8 rows.
+    software_fp8 = fmt == "software_fp8"
+    byte_rows = packed_fp4 or software_fp8
+    word = tl.uint64 if fmt == "packed_fp8_wide" else tl.uint8
+    rows, tokens, heads, dim = 4096, 17, 24, 256
+    row_bytes = dim // 2 if packed_fp4 else dim
+    weight = torch.empty(rows, row_bytes, dtype=torch.uint8, pin_memory=True)
+    weight.random_(0, 256 if packed_fp4 else 120)
+    scales = torch.empty(rows, dim // 32, dtype=torch.uint8, pin_memory=True)
+    scales.random_(120, 134)
+    ids = torch.randint(0, rows, (tokens, 2, heads), device="cuda", dtype=torch.int32)
+    ids = ids[:, 1]  # Strided like one layer's slice of the hash matrix.
+    ids[0, 0], ids[-1, -1] = -1, rows
+    flat = ids.flatten()
+    cpu_rows = flat.clamp(0, rows - 1).cpu().long()
+    staged_u8 = weight[cpu_rows].cuda()
+    staged = staged_u8 if byte_rows else staged_u8.view(torch.float8_e4m3fn)
+    staged_scales = scales[cpu_rows].cuda()
+    staged_hashes = flat.clone()
+    ready = torch.tensor([int(mode != "late")], device="cuda", dtype=torch.int64)
+    if mode == "late":
+        staged_u8.zero_()
+    elif mode == "wrong_hash":
+        staged_hashes[::7] += 1
+        staged_u8[::7] = 0
+
+    ordered, destination = ids, ids
+    if sort_rows:
+        ordered, destination = flat.sort()
+        destination = destination.int()
+    width = dim + dim // 32 if packed else dim
+    expected = torch.empty(
+        tokens,
+        heads,
+        width,
+        device="cuda",
+        dtype=torch.uint8 if packed else torch.bfloat16,
+    )
+    actual = torch.empty_like(expected)
+    weight_uva = get_accelerator_view_from_cpu_tensor(
+        weight if byte_rows else weight.view(torch.float8_e4m3fn)
+    )
+    scales_uva = get_accelerator_view_from_cpu_tensor(scales)
+
+    def lookup(out, **kwargs):
+        engram_ops._engram_lookup_kernel[(4,)](
+            weight_uva,
+            scales_uva,
+            ordered,
+            destination,
+            out,
+            0,
+            rows,
+            flat.numel(),
+            *ids.stride(),
+            HEAD_START=0,
+            LOCAL_HEADS=heads,
+            TOTAL_HEADS=heads,
+            DIM=dim,
+            QUANT_BLOCK=32,
+            BLOCK_R=16,
+            GRID=4,
+            SORTED=sort_rows,
+            PACKED=packed,
+            OUT_STRIDE=out.stride(0),
+            WORD=word,
+            PACKED_FP4=packed_fp4,
+            SOFTWARE_FP8=software_fp8,
+            **kwargs,
+        )
+
+    lookup(expected)
+    torch.accelerator.synchronize()
+    if mode == "ready":
+        # A fallback-only implementation must fail even when outputs look correct.
+        weight.zero_()
+    lookup(
+        actual,
+        prefetch_values=staged,
+        prefetch_scales=staged_scales,
+        prefetch_ids=staged_hashes,
+        prefetch_ready=ready,
+        prefetch_token=1,
+        prefetch_sorted=sort_rows,
+    )
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_engram_host_prefetch_hashes_match_gpu():
+    """Host prefetch stages the rows the GPU hashes to, across chunk lookback
+    and prompt-start padding; hashes past the table stage nothing."""
+    multipliers = engram_ops.compute_hash_multipliers((1,), 4, 50)
+    primes = torch.tensor([[[97, 89], [83, 79], [73, 71]]])
+    offsets = torch.tensor([[0, 97, 186, 269, 348, 421]])
+    tables_meta = (
+        torch.arange(50, dtype=torch.int32, device="cuda"),
+        multipliers.cuda(),
+        primes.cuda(),
+        offsets.cuda(),
+    )
+    prompts = [list(range(30, 39)), list(range(40, 46)), list(range(23, 30))]
+    starts, counts, back = [0, 4, 1], [5, 2, 6], 3
+    requests = [
+        (
+            prompt[start : start + count],
+            start,
+            [prompt[start - 1 - j] if start > j else -1 for j in range(back)],
+        )
+        for prompt, start, count in zip(prompts, starts, counts)
+    ]
+    expected = torch.cat(_hash_ids(requests, tables_meta))[:, 0]
+    expected = expected.flatten().cpu().numpy()
+
+    histories = [np.array(prompt, np.int32) for prompt in prompts]
+    window = engram_ops._prefetch_window(histories, starts, counts, back)
+    assert engram_ops._prefetch_window(histories, [4], [6], back) is None
+    rng = np.random.default_rng(0)
+    weight = rng.integers(0, 256, (400, 8), dtype=np.uint8)
+    scales = rng.integers(0, 256, (400, 1), dtype=np.uint8)
+    values = np.zeros((expected.size, 8), np.uint8)
+    staged_scales = np.zeros((expected.size, 1), np.uint8)
+    hashes = np.zeros(expected.size, np.int32)
+    counts_arr = np.array(counts, np.int64)
+    base = engram_ops._prefetch_window_base(counts_arr, back)
+    w_src, v_dst = engram_ops._as_u64_rows(weight, values)
+    s_src, s_dst = engram_ops._as_u64_rows(scales, staged_scales)
+    prepare = engram_ops._build_prefetch_gather()
+    # Test multi-chunk gather (matching _upload's chunked H2D pipeline).
+    mid = int(counts_arr.sum()) // 2
+    for tok_start, tok_end in ((0, mid), (mid, int(counts_arr.sum()))):
+        prepare(
+            window,
+            base,
+            np.arange(50, dtype=np.int64),
+            0,
+            multipliers[0].numpy(),
+            primes[0].numpy(),
+            offsets[0].numpy(),
+            w_src,
+            s_src,
+            v_dst,
+            s_dst,
+            hashes,
+            tok_start,
+            tok_end,
+        )
+
+    in_table = expected < len(weight)
+    assert in_table.any() and not in_table.all()
+    np.testing.assert_array_equal(hashes, np.where(in_table, expected, -1))
+    np.testing.assert_array_equal(values[in_table], weight[expected[in_table]])
+    np.testing.assert_array_equal(staged_scales[in_table], scales[expected[in_table]])
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA host prefetch")
+def test_engram_host_prefetch_lifecycle():
+    """Two layers over three chunked prompt steps reuse both staging slots and
+    read only staged rows, bitwise equal to the regular lookup; close twice."""
+    heads, ngram = 8, 4
+    tables_meta = (
+        torch.arange(50, dtype=torch.int32, device="cuda"),
+        engram_ops.compute_hash_multipliers((1, 2), ngram, 50).cuda(),
+        torch.full((2, ngram - 1, heads), 97, device="cuda"),
+        (torch.arange((ngram - 1) * heads, device="cuda") * 97).repeat(2, 1),
+    )
+    state = _hash_state()
+    state.token_map, state.multipliers, state.primes, state.offsets = tables_meta
+    state.pad_id = 0
+    layers = []
+    for index in range(2):
+        layer = Engram.__new__(Engram)
+        torch.nn.Module.__init__(layer)
+        layer.layer_hash_index, layer.use_sequence_parallel = index, False
+        emb = layer.embed_tokens = _make_embedding(cpu_offload=True)
+        # An unsharded table from hash 0; the last columns hash past its end.
+        emb.vocab_start_idx, emb.vocab_end_idx = 0, emb.weight.shape[0]
+        emb.row_bytes = emb.dim
+        with torch.device("cuda"):
+            layer._init_staging(16, emb.dim)
+        layers.append(layer)
+    prefetch = engram_ops.EngramHostPrefetch(
+        torch.nn.ModuleList([state, *layers]), threads=2, max_graph_tokens=0
+    )
+    # _hash_ids treats tokens 14 and 22 as image tokens; avoid them.
+    prompts = {"a": list(range(30, 42)), "b": [*range(23, 30), *range(40, 45)]}
+    new_reqs = [
+        SimpleNamespace(req_id=r, prefill_token_ids=p) for r, p in prompts.items()
+    ]
+    slots = []
+    for step, bounds in enumerate(
+        [((0, 5), (0, 4)), ((5, 9), (4, 8)), ((9, 12), (8, 12))]
+    ):
+        requests = [
+            (p[s:e], s, [p[s - 1 - j] if s > j else -1 for j in range(ngram - 1)])
+            for p, (s, e) in zip(prompts.values(), bounds)
+        ]
+        hashes = torch.cat(_hash_ids(requests, tables_meta))
+        n = hashes.shape[0]
+        expected = [torch.empty_like(layer.staged_rows[:n]) for layer in layers]
+        for i, layer in enumerate(layers):
+            layer.embed_tokens.lookup(hashes[:, i], expected[i])
+        torch.accelerator.synchronize()
+
+        prefetch.begin_step(
+            SimpleNamespace(
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+                scheduled_new_reqs=new_reqs if step == 0 else [],
+            )
+        )
+        batch = SimpleNamespace(
+            num_tokens=n,
+            num_scheduled_tokens=[e - s for s, e in bounds],
+            idx_mapping_np=np.arange(2),
+            req_ids=list(prompts),
+        )
+        prefetch.submit(batch, np.array([s for s, _ in bounds], np.int32))
+        slot = prefetch.pending
+        assert slot is not None and slot.future is not None
+        slots.append(slot)
+        slot.future.result()
+        prefetch.stream.synchronize()
+
+        # Zero the host tables, so any regular read would show up as zeros.
+        tables = [layer.embed_tokens.weight.view(torch.uint8) for layer in layers]
+        saved = [table.clone() for table in tables]
+        for table in tables:
+            table.zero_()
+        for i, layer in enumerate(layers):
+            layer.prepare_embeddings(hashes[:, i])
+        actual = [layer.embed(hashes[:, i]) for i, layer in enumerate(layers)]
+        torch.accelerator.synchronize()
+        for table, original in zip(tables, saved):
+            table.copy_(original)
+        for got, want in zip(actual, expected):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+
+    assert slots[0] is slots[2] and slots[1] is not slots[0]
+    assert prefetch.stats["submitted"] == 3
+    prefetch.close()
+    prefetch.close()
+    assert all(layer._host_prefetch is None for layer in layers)
 
 
 @pytest.mark.skipif(

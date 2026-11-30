@@ -17,6 +17,8 @@ streams tokens chunk-by-chunk:
   which the runner reads from its device-resident token history.
 """
 
+import collections
+import concurrent.futures
 import ctypes
 import mmap
 import os
@@ -26,6 +28,8 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -63,6 +67,10 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
 
 logger = init_logger(__name__)
 
@@ -543,6 +551,7 @@ _SORTED_IS_CONSTEXPR = tl.constexpr(
         "ids_stride_t",
         "ids_stride_h",
         "GRID",
+        "prefetch_token",
         *(() if _SORTED_IS_CONSTEXPR else ("SORTED",)),
     ]
 )
@@ -571,6 +580,12 @@ def _engram_lookup_kernel(
     WORD: tl.constexpr = tl.uint8,
     PACKED_FP4: tl.constexpr = False,
     SOFTWARE_FP8: tl.constexpr = False,
+    prefetch_values=None,
+    prefetch_scales=None,
+    prefetch_ids=None,
+    prefetch_ready=None,
+    prefetch_token=0,
+    prefetch_sorted: tl.constexpr = None,
 ):
     """Gather FP8 or MXFP4 rows as dequantized BF16, or FP8 rows as packed
     values/scales (copied WORD at a time).
@@ -587,7 +602,8 @@ def _engram_lookup_kernel(
     for base in tl.range(tl.program_id(0) * BLOCK_R, num_rows, GRID * BLOCK_R):
         rows = base + tl.arange(0, BLOCK_R)
         valid = rows < num_rows
-        if SORTED:
+        # Prefetch variants specialize on the row order; SORTED may be runtime.
+        if SORTED if prefetch_sorted is None else prefetch_sorted:
             local = tl.load(ids + rows, mask=valid, other=-1).to(tl.int64)
             dst = tl.load(sorted_dst + rows, mask=valid, other=0).to(tl.int32)
             owned = (local >= 0) & (local < vocab_end - vocab_start)
@@ -605,6 +621,14 @@ def _engram_lookup_kernel(
             local = index - vocab_start
         local = tl.where(owned, local, 0)
         ROW_BYTES: tl.constexpr = DIM // 2 if PACKED_FP4 else DIM
+        if prefetch_values is not None:
+            # Read per tile, so rows uploaded mid-lookup serve the later tiles.
+            ready = tl.load(prefetch_ready, volatile=True) == prefetch_token
+            dst = dst.to(tl.int64)
+            staged = tl.load(
+                prefetch_ids + dst, owned & ready, other=-1, cache_modifier=".cg"
+            )
+            hit = staged == local + vocab_start
         if PEER_ROWS:
             # `weight` holds each rank's buffer: PEER_ROWS rows, then scales.
             owner = local // PEER_ROWS
@@ -619,6 +643,11 @@ def _engram_lookup_kernel(
             row_weight, row_scales = weight, scales
         row_weight += local * ROW_BYTES
         row_scales += local * (DIM // QUANT_BLOCK)
+        if prefetch_values is not None:
+            row_weight = tl.where(hit, prefetch_values + dst * ROW_BYTES, row_weight)
+            row_scales = tl.where(
+                hit, prefetch_scales + dst * (DIM // QUANT_BLOCK), row_scales
+            )
         if PACKED:
             # Copy values and scales WORD at a time: one memory request a word.
             word_bytes: tl.constexpr = WORD.primitive_bitwidth // 8
@@ -1258,7 +1287,13 @@ class ParallelEngramEmbedding(nn.Module):
         return self._views
 
     def lookup(
-        self, indices: torch.Tensor, out: torch.Tensor, background: bool = False
+        self,
+        indices: torch.Tensor,
+        out: torch.Tensor,
+        background: bool = False,
+        prefetched: tuple[torch.Tensor, ...] | None = None,
+        prefetch_token: int = 0,
+        staged_ready: bool = False,
     ) -> None:
         """Look up local heads into BF16, or packed FP8 bytes followed by scales.
 
@@ -1270,10 +1305,12 @@ class ParallelEngramEmbedding(nn.Module):
         if not rows:
             return
         weight, scales = self._storage()
+        hp_values, hp_scales, hp_ids, hp_ready = prefetched or (None,) * 4
         ids_stride_t, ids_stride_h = indices.stride()
         sort_min_rows, _ = _engram_lookup_thresholds(indices.device)
         sort = (
-            self._uses_small_host_pages
+            not staged_ready
+            and self._uses_small_host_pages
             and sort_min_rows is not None
             and rows >= sort_min_rows
         )
@@ -1332,6 +1369,16 @@ class ParallelEngramEmbedding(nn.Module):
             PACKED_FP4=self.packed_fp4,
             SOFTWARE_FP8=software_fp8,
             WORD=tl.uint64 if wide else tl.uint8,
+            prefetch_values=None
+            if hp_values is None
+            else hp_values
+            if (self.packed_fp4 or software_fp8)
+            else hp_values.view(torch.float8_e4m3fn),
+            prefetch_scales=hp_scales,
+            prefetch_ids=hp_ids,
+            prefetch_ready=hp_ready,
+            prefetch_token=prefetch_token,
+            prefetch_sorted=sort if prefetched is not None else None,
             num_warps=8 if block_r == 128 else 4,
         )
 
@@ -1698,6 +1745,8 @@ class Engram(nn.Module):
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
     # group's.
     _gather_columns: Callable[[torch.Tensor], torch.Tensor] | None = None
+    _host_prefetch: "EngramHostPrefetch | None" = None
+    _host_hashes: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -1791,6 +1840,12 @@ class Engram(nn.Module):
         consume them; DP-sharded tables take the group's gathered hash IDs."""
         rows = self.staged_rows[: hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
+        hp = self._host_prefetch
+        if hp is not None and hp.covers(hash_ids.shape[0]):
+            # Looked up in _ready_rows so the host worker can overlap with
+            # preceding decoder layers without contending for SMs or PCIe.
+            self._host_hashes = hash_ids
+            return
         if self._prefetch_stream is None:
             self.embed_tokens.lookup(hash_ids, rows)
         else:
@@ -1826,7 +1881,10 @@ class Engram(nn.Module):
         torch.cuda.current_stream().wait_event(event)
 
     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
-        if self._prefetch_done is not None:
+        if self._host_hashes is not None:
+            assert self._host_prefetch is not None
+            self._host_prefetch.lookup(self)
+        elif self._prefetch_done is not None:
             self._finish_prefetch(self._prefetch_done)
         if self.embed_tokens.dp_size > 1:
             slot = engram_gathered_num_tokens()
@@ -1947,3 +2005,442 @@ class Engram(nn.Module):
             num_warps=num_warps,
         )
         return output
+
+
+# Pipeline CPU gather with H2D DMA in chunks of this many tokens so large
+# prefills overlap host gather with PCIe transfer.
+_PREFETCH_CHUNK_TOKENS = 4096
+
+
+def _as_u64_rows(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """View 2-D byte rows as uint64 words when 8-byte aligned and contiguous."""
+    if (
+        src.ndim == 2
+        and dst.ndim == 2
+        and src.shape[1] == dst.shape[1]
+        and src.shape[1] % 8 == 0
+        and src.flags.c_contiguous
+        and dst.flags.c_contiguous
+        and (src.ctypes.data | dst.ctypes.data) % 8 == 0
+    ):
+        return src.view(np.uint64), dst.view(np.uint64)
+    return src, dst
+
+
+def _prefetch_window_base(counts: np.ndarray, back: int) -> np.ndarray:
+    """Index of each batch token inside the lookback-padded window."""
+    total = int(counts.sum())
+    req_idx = np.repeat(np.arange(counts.shape[0], dtype=np.int64), counts)
+    return np.arange(total, dtype=np.int64) + (req_idx + 1) * back
+
+
+def _build_prefetch_gather() -> Callable[..., None]:
+    """Build the nogil parallel hash-and-gather function.
+
+    Hashes outside the table are stored as -1, so their lookups miss."""
+    import numba
+
+    @numba.njit(nogil=True, parallel=True)
+    def prepare(
+        window,
+        base,
+        token_map,
+        pad_id,
+        mult,
+        primes,
+        offsets,
+        weight,
+        scales,
+        out_v,
+        out_s,
+        out_h,
+        tok_start,
+        tok_end,
+    ):
+        ngram = mult.shape[0]
+        heads = primes.shape[1]
+        cols = (ngram - 1) * heads
+        words = weight.shape[1]
+        scale_words = scales.shape[1]
+        num_rows = weight.shape[0]
+        for i in numba.prange(tok_start, tok_end):
+            b = base[i]
+            rolling = np.int64(0)
+            row0 = i * cols
+            for shift in range(ngram):
+                tok = window[b - shift]
+                v = token_map[tok] if tok >= 0 else np.int64(pad_id)
+                # Non-negative, so % agrees with the GPU's truncating modulo.
+                rolling ^= v * mult[shift]
+                if shift > 0:
+                    c_base = (shift - 1) * heads
+                    for h in range(heads):
+                        c = c_base + h
+                        r = rolling % primes[shift - 1, h] + offsets[c]
+                        out_h[row0 + c] = r if 0 <= r < num_rows else -1
+            for c in range(cols):
+                r = out_h[row0 + c]
+                if r >= 0:
+                    for w in range(words):
+                        out_v[row0 + c, w] = weight[r, w]
+            for c in range(cols):
+                r = out_h[row0 + c]
+                if r >= 0:
+                    for sw in range(scale_words):
+                        out_s[row0 + c, sw] = scales[r, sw]
+
+    return prepare
+
+
+def _prefetch_window(
+    histories: list[np.ndarray | None], starts: list[int], counts: list[int], back: int
+) -> np.ndarray | None:
+    """Each request's chunk after its `back` preceding tokens, -1 before the
+    prompt; None when a request's tokens are unknown."""
+    pieces = []
+    for tokens, start, count in zip(histories, starts, counts):
+        if tokens is None or start + count > len(tokens):
+            return None
+        pieces.append(np.full(max(0, back - start), -1, np.int32))
+        pieces.append(tokens[max(0, start - back) : start + count])
+    return np.concatenate(pieces)
+
+
+@dataclass(slots=True)
+class _EngramPrefetchSlot:
+    host: list[tuple[torch.Tensor, ...]]
+    device: list[tuple[torch.Tensor, ...]]
+    uploaded: list[torch.cuda.Event]
+    consumed: list[torch.cuda.Event]
+    upload_submitted: list[int]
+    token: int = 0
+    num_tokens: int = 0
+    future: concurrent.futures.Future | None = None
+
+
+class EngramHostPrefetch:
+    """Hashes and gathers prompt rows on the CPU ahead of eager prefill, then
+    stages them on the GPU for the Engram lookups of that step."""
+
+    def __init__(self, model: nn.Module, threads: int, max_graph_tokens: int):
+        import numba
+
+        modules = list(model.modules())
+        state = next((m for m in modules if isinstance(m, NgramHashState)), None)
+        layers = sorted(
+            (m for m in modules if isinstance(m, Engram)),
+            key=lambda m: m.layer_hash_index,
+        )
+        # EngramConfig admits only unsharded CPU tables, though
+        # dp_shared_memory can still fall back to sharded tables at load time.
+        assert state is not None and layers
+        assert [m.layer_hash_index for m in layers] == list(range(len(layers)))
+        if not all(
+            m.embed_tokens.cpu_offload
+            and m.embed_tokens.dp_size == m.embed_tokens.tp_size == 1
+            and m._batch is None
+            for m in layers
+        ):
+            raise ValueError(
+                "host_prefetch_threads requires unsharded CPU-offloaded Engram "
+                "tables (dp_shared_memory may have fallen back to sharded tables)"
+            )
+        self.layers = layers
+        self.capacity = min(m.staged_rows.shape[0] for m in layers)
+        self.max_graph_tokens = max_graph_tokens
+        self.token_map = state.token_map.cpu().numpy().astype(np.int64)
+        self.pad_id = state.pad_id
+        self.params = list(
+            zip(
+                state.multipliers.cpu().numpy(),
+                state.primes.cpu().numpy(),
+                state.offsets.cpu().numpy(),
+            )
+        )
+        self.ngram = self.params[0][0].shape[0]
+        self.device = layers[0].staged_rows.device
+        self.stream = torch.cuda.Stream(device=self.device)
+        self.slots = [self._allocate() for _ in range(2)]
+        self.stream.wait_stream(torch.cuda.current_stream(self.device))
+        self.tokens: dict[str, np.ndarray] = {}
+        self.token = 0
+        self.pending: _EngramPrefetchSlot | None = None
+        self.stats: collections.Counter[str] = collections.Counter()
+        # Dummy runs never take this path, so compile its lookup variants now.
+        sort_min_rows, _ = _engram_lookup_thresholds(self.device)
+        emb = layers[0].embed_tokens
+        sorted_tokens = triton.cdiv(sort_min_rows or 1, emb.part_n_hash_cols)
+        large_tokens = triton.cdiv(128 * emb._num_sms, emb.part_n_hash_cols)
+        ready_modes = (False, True) if sort_min_rows is not None else (False,)
+        for n in {
+            1,
+            min(sorted_tokens, self.capacity),
+            min(large_tokens, self.capacity),
+        }:
+            dummy = torch.zeros(
+                n, emb.n_hash_cols, dtype=torch.int32, device=self.device
+            )
+            for staged_ready in ready_modes:
+                emb.lookup(
+                    dummy,
+                    layers[0].staged_rows[:n],
+                    prefetched=self.slots[0].device[0],
+                    staged_ready=staged_ready,
+                )
+        self.prepare = _build_prefetch_gather()
+        if threads > numba.config.NUMBA_NUM_THREADS:
+            logger.warning_once(
+                "Capping Engram host prefetch at NUMBA_NUM_THREADS=%d threads",
+                numba.config.NUMBA_NUM_THREADS,
+            )
+            threads = numba.config.NUMBA_NUM_THREADS
+        device_index = self.device.index
+
+        def init_worker() -> None:
+            numba.set_num_threads(threads)
+            torch.accelerator.set_device_index(device_index)
+
+        self.pool = concurrent.futures.ThreadPoolExecutor(
+            1, thread_name_prefix="engram", initializer=init_worker
+        )
+        try:
+            self.pool.submit(
+                self._upload,
+                self.slots[0],
+                np.full(self.ngram, -1, np.int32),
+                np.array([1], np.int64),
+                self.slots[0].consumed,
+            ).result()
+            self.stream.synchronize()
+        except Exception:
+            self.pool.shutdown(wait=True)
+            self.stream.synchronize()
+            raise
+        for layer in layers:
+            layer._host_prefetch = self
+
+    def _allocate(self) -> _EngramPrefetchSlot:
+        host, device = [], []
+        for layer in self.layers:
+            emb = layer.embed_tokens
+            rows = self.capacity * emb.n_hash_cols
+            specs = (
+                ((rows, emb.row_bytes), torch.uint8),
+                ((rows, emb.dim // emb.block_size), torch.uint8),
+                ((rows,), torch.int32),
+                ((1,), torch.int64),
+            )
+            buffers = tuple(
+                torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+                for shape, dtype in specs
+            )
+            host.append(buffers)
+            device.append(
+                tuple(torch.empty_like(t, device=self.device) for t in buffers)
+            )
+            device[-1][2].fill_(-1)
+            device[-1][3].fill_(-1)
+        return _EngramPrefetchSlot(
+            host,
+            device,
+            [torch.cuda.Event() for _ in self.layers],
+            [torch.cuda.Event() for _ in self.layers],
+            [-1 for _ in self.layers],
+        )
+
+    def covers(self, num_tokens: int) -> bool:
+        """Whether a lookup of `num_tokens` rows belongs to the pending step."""
+        return (
+            self.pending is not None
+            and self.pending.num_tokens <= num_tokens <= self.capacity
+        )
+
+    def begin_step(self, scheduler_output: "SchedulerOutput | None") -> None:
+        """Retire the previous step; track prompts unless this is a dummy run."""
+        self.token += 1
+        # Each lookup records its own consumption; skipped layers read nothing.
+        self.pending = None
+        for layer in self.layers:
+            layer._host_hashes = None
+        for slot in self.slots:
+            if slot.future is not None and slot.future.done():
+                self._retire(slot)
+        if scheduler_output is None:
+            return
+        for req_id in scheduler_output.finished_req_ids | (
+            scheduler_output.preempted_req_ids or set()
+        ):
+            self.tokens.pop(req_id, None)
+        for req in scheduler_output.scheduled_new_reqs:
+            self.tokens[req.req_id] = np.asarray(req.prefill_token_ids, dtype=np.int32)
+
+    def submit(self, batch: "BatchReqState", num_computed_tokens: np.ndarray) -> None:
+        """Hash and gather this batch's rows in the background when eligible.
+
+        `num_computed_tokens` is indexed by request state slot."""
+        from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
+
+        n = batch.num_tokens
+        if not self.max_graph_tokens < n <= self.capacity:
+            self.stats["ineligible"] += 1
+            return
+        # One worker runs tasks in order, so the older slot frees first.
+        slot = self.slots[0]
+        if slot.future is not None and not slot.future.done():
+            self.stats["busy"] += 1
+            return
+        self._retire(slot)
+        counts = np.asarray(batch.num_scheduled_tokens, dtype=np.int64)
+        if counts.sum() != n:
+            self.stats["unknown_tokens"] += 1
+            return
+        starts = num_computed_tokens[batch.idx_mapping_np]
+        window = _prefetch_window(
+            [self.tokens.get(req) for req in batch.req_ids],
+            starts.tolist(),
+            counts.tolist(),
+            self.ngram - 1,
+        )
+        # Image tokens are dead on the GPU; larger ids would index past the map.
+        if (
+            window is None
+            or window.max() >= len(self.token_map)
+            or (window == IMAGE_SENTINEL_BASE_ID).any()
+        ):
+            self.stats["unknown_tokens"] += 1
+            return
+        self.stats["submitted"] += 1
+        previous = slot.consumed
+        slot.consumed = [torch.cuda.Event() for _ in self.layers]
+        self.slots.append(self.slots.pop(0))
+        self.token += 1
+        slot.token, slot.num_tokens = self.token, n
+        self.pending = slot
+        slot.future = self.pool.submit(self._upload, slot, window, counts, previous)
+
+    def _upload(
+        self,
+        slot: _EngramPrefetchSlot,
+        window: np.ndarray,
+        counts: np.ndarray,
+        previous: list[torch.cuda.Event],
+    ) -> None:
+        num_tokens = int(counts.sum())
+        base = _prefetch_window_base(counts, self.ngram - 1)
+        with torch.inference_mode():
+            for i, layer in enumerate(self.layers):
+                if slot.token != self.token:
+                    return
+                # Stable per-slot events retain the last actual DMA fence,
+                # including when an intervening task exits without uploading.
+                slot.uploaded[i].synchronize()
+                if slot.token != self.token:
+                    return
+                emb = layer.embed_tokens
+                values, scales, hashes, flag = slot.host[i]
+                d_values, d_scales, d_hashes, d_flag = slot.device[i]
+                rows = num_tokens * emb.n_hash_cols
+                # Read per task: weight reloads may replace the storage.
+                w_src, v_dst = _as_u64_rows(
+                    emb.weight.data.view(torch.uint8).numpy(),
+                    values.numpy()[:rows],
+                )
+                s_src, s_dst = _as_u64_rows(
+                    emb.weight_scale_inv.data.numpy(),
+                    scales.numpy()[:rows],
+                )
+                h_dst = hashes.numpy()[:rows]
+                waited = False
+                completed = False
+                try:
+                    for tok_start in range(0, num_tokens, _PREFETCH_CHUNK_TOKENS):
+                        if slot.token != self.token:
+                            return
+                        tok_end = min(num_tokens, tok_start + _PREFETCH_CHUNK_TOKENS)
+                        # A failure leaves this layer's marker unpublished and
+                        # reaches the runner thread through the future.
+                        self.prepare(
+                            window,
+                            base,
+                            self.token_map,
+                            self.pad_id,
+                            *self.params[i],
+                            w_src,
+                            s_src,
+                            v_dst,
+                            s_dst,
+                            h_dst,
+                            tok_start,
+                            tok_end,
+                        )
+                        if slot.token != self.token:
+                            return
+                        r0 = tok_start * emb.n_hash_cols
+                        r1 = tok_end * emb.n_hash_cols
+                        with torch.cuda.stream(self.stream):
+                            if not waited:
+                                self.stream.wait_event(previous[i])
+                                waited = True
+                            d_values[r0:r1].copy_(values[r0:r1], non_blocking=True)
+                            d_scales[r0:r1].copy_(scales[r0:r1], non_blocking=True)
+                            d_hashes[r0:r1].copy_(hashes[r0:r1], non_blocking=True)
+                    flag.numpy()[0] = slot.token
+                    # The lookup trusts staged rows once it reads this marker,
+                    # so stream order must land it after the rows.
+                    with torch.cuda.stream(self.stream):
+                        d_flag.copy_(flag, non_blocking=True)
+                    completed = True
+                finally:
+                    if waited:
+                        slot.uploaded[i].record(self.stream)
+                        if completed:
+                            slot.upload_submitted[i] = slot.token
+
+    def lookup(self, layer: "Engram") -> None:
+        slot, index = self.pending, layer.layer_hash_index
+        assert slot is not None and layer._host_hashes is not None
+        hashes, layer._host_hashes = layer._host_hashes, None
+        staged_ready = (
+            slot.upload_submitted[index] == slot.token and slot.uploaded[index].query()
+        )
+        layer.embed_tokens.lookup(
+            hashes,
+            layer.staged_rows[: hashes.shape[0]],
+            prefetched=slot.device[index],
+            prefetch_token=slot.token,
+            staged_ready=staged_ready,
+        )
+        slot.consumed[index].record(torch.cuda.current_stream(self.device))
+        if layer is self.layers[-1]:
+            self.pending = None
+
+    @staticmethod
+    def _retire(slot: _EngramPrefetchSlot) -> None:
+        # Clear first, so a task's error is raised only once.
+        future, slot.future = slot.future, None
+        if future is not None:
+            future.result()
+
+    def drain(self) -> None:
+        """Wait out in-flight uploads, e.g. before sleep releases the buffers."""
+        self.token += 1  # Stops in-flight tasks at their next layer.
+        concurrent.futures.wait(
+            [slot.future for slot in self.slots if slot.future is not None]
+        )
+        self.stream.synchronize()
+        for slot in self.slots:
+            self._retire(slot)
+
+    def close(self) -> None:
+        logger.debug("Engram host prefetch steps: %s", dict(self.stats))
+        try:
+            self.drain()
+        finally:
+            self.pool.shutdown()
+            for layer in self.layers:
+                layer._host_prefetch = None
+                layer._host_hashes = None
+            self.pending = None
+            self.layers.clear()
+            self.slots.clear()
+            self.tokens.clear()
