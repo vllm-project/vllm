@@ -228,7 +228,6 @@ _EMBEDDING_MODELS = {
     "Gemma3TextModel": ("gemma3", "Gemma3Model"),
     "GteModel": ("bert_with_rope", "SnowflakeGteNewModel"),
     "GteNewModel": ("bert_with_rope", "GteNewModel"),
-    "JinaEmbeddingsV5Model": ("jina", "JinaEmbeddingsV5Model"),
     "Lfm2BidirectionalModel": ("lfm2", "Lfm2BidirectionalModel"),
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
     "ModernBertModel": ("modernbert", "ModernBertModel"),
