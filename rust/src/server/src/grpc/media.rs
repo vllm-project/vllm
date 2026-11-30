@@ -153,26 +153,23 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
 }
 
 /// Convert one prepared feature into the preprocessed-media form returned by
-/// `Render`. Metadata contains only the processor fields that stay on CPU.
+/// `Render`. Metadata mode includes only the processor fields that stay on CPU.
 pub(super) fn feature_to_proto(
     feature: MmFeatureSpec,
     payload: RenderMmPayload,
 ) -> Result<pb::MediaItem, Status> {
-    let metadata = match payload {
-        RenderMmPayload::None => None,
-        RenderMmPayload::Tensors | RenderMmPayload::Metadata => feature
-            .data
-            .as_ref()
-            .and_then(metadata_from_kwargs)
-            .map(|data| crate::mm_wire::encode_kwargs(&data).map_err(Status::internal))
-            .transpose()?,
-    };
     let kwargs = match payload {
         RenderMmPayload::Tensors => feature
             .data
             .map(|data| crate::mm_wire::encode_kwargs(&data).map_err(Status::internal))
             .transpose()?,
-        RenderMmPayload::Metadata | RenderMmPayload::None => None,
+        RenderMmPayload::Metadata => feature
+            .data
+            .as_ref()
+            .and_then(keep_on_cpu_kwargs)
+            .map(|data| crate::mm_wire::encode_kwargs(&data).map_err(Status::internal))
+            .transpose()?,
+        RenderMmPayload::None => None,
     };
     let is_embed = match &feature.mm_position.is_embed {
         Some(mask) => crate::mm_wire::mask_to_bools(mask).map_err(Status::internal)?,
@@ -192,20 +189,19 @@ pub(super) fn feature_to_proto(
                 length: feature.mm_position.length as u64,
                 mm_hash: feature.mm_hash,
                 is_embed,
-                metadata,
             },
         )),
         ..Default::default()
     })
 }
 
-fn metadata_from_kwargs(kwargs: &MmKwargsItem) -> Option<MmKwargsItem> {
-    let metadata: MmKwargsItem = kwargs
+fn keep_on_cpu_kwargs(kwargs: &MmKwargsItem) -> Option<MmKwargsItem> {
+    let kwargs: MmKwargsItem = kwargs
         .iter()
         .filter(|(_, elem)| keep_on_cpu(&elem.field))
         .map(|(key, elem)| (key.clone(), elem.clone()))
         .collect();
-    (!metadata.is_empty()).then_some(metadata)
+    (!kwargs.is_empty()).then_some(kwargs)
 }
 
 fn keep_on_cpu(field: &MmField) -> bool {
@@ -413,13 +409,11 @@ mod tests {
         let none = preprocessed_features(&none);
 
         assert!(tensors.kwargs.is_some());
-        assert_eq!(metadata.kwargs, None);
+        assert!(metadata.kwargs.is_some());
         assert_eq!(none.kwargs, None);
-        assert_eq!(none.metadata, None);
-        assert_eq!(tensors.metadata, metadata.metadata);
 
         let full = crate::mm_wire::decode_kwargs(tensors.kwargs.as_ref().unwrap()).unwrap();
-        let metadata = crate::mm_wire::decode_kwargs(metadata.metadata.as_ref().unwrap()).unwrap();
+        let metadata = crate::mm_wire::decode_kwargs(metadata.kwargs.as_ref().unwrap()).unwrap();
         assert_eq!(full.len(), 2);
         assert_eq!(metadata.keys().collect::<Vec<_>>(), vec!["image_grid_thw"]);
     }

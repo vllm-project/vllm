@@ -1116,7 +1116,6 @@ async fn generate_forwards_preprocessed_multimodal_features() {
                         length: 2,
                         mm_hash: Some("image-hash-a".to_string()),
                         is_embed: vec![true, false],
-                        metadata: None,
                     },
                 )),
                 mime_type: String::new(),
@@ -1168,7 +1167,6 @@ fn preprocessed_grpc_media(
                 length,
                 mm_hash: Some(identifier.to_string()),
                 is_embed: Vec::new(),
-                metadata: None,
             },
         )),
         mime_type: String::new(),
@@ -4262,6 +4260,7 @@ async fn render_raw_chat_uses_proto_mm_payload_only() {
     for (mode, json_mode, return_mm_kwargs, includes_kwargs) in [
         (pb::MmPayload::Unspecified, "none", false, true),
         (pb::MmPayload::Tensors, "none", false, true),
+        (pb::MmPayload::Metadata, "none", false, true),
         (pb::MmPayload::None, "tensors", true, false),
     ] {
         let body = serde_json::json!({
@@ -4306,7 +4305,7 @@ async fn render_raw_chat_uses_proto_mm_payload_only() {
 }
 
 #[tokio::test]
-async fn render_raw_chat_metadata_payload_returns_processor_metadata_without_kwargs() {
+async fn render_raw_chat_metadata_payload_returns_keep_on_cpu_kwargs() {
     let body = serde_json::json!({
         "model": "render-model",
         "messages": [{"role": "user", "content": [
@@ -4331,8 +4330,7 @@ async fn render_raw_chat_metadata_payload_returns_processor_metadata_without_kwa
     let Some(pb::media_item::Source::Features(features)) = &item.source else {
         panic!("expected preprocessed features");
     };
-    assert_eq!(features.kwargs, None);
-    let metadata = crate::mm_wire::decode_kwargs(features.metadata.as_ref().unwrap()).unwrap();
+    let metadata = crate::mm_wire::decode_kwargs(features.kwargs.as_ref().unwrap()).unwrap();
     assert_eq!(metadata.keys().collect::<Vec<_>>(), vec!["image_grid_thw"]);
 }
 

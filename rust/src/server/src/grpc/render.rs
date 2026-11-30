@@ -296,7 +296,7 @@ fn validate_metadata_payload(
     for item in media {
         let metadata = matches!(
             &item.source,
-            Some(pb::media_item::Source::Features(features)) if features.metadata.is_some()
+            Some(pb::media_item::Source::Features(features)) if features.kwargs.is_some()
         );
         has_metadata
             .entry(item.modality)

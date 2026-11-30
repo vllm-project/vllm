@@ -302,7 +302,8 @@ message MediaItem {
 }
 
 // Engine-ready multimodal features produced by a version-compatible frontend.
-// `kwargs` is the MessagePack wire representation of one MmKwargsItem.
+// `kwargs` is the MessagePack wire representation of one MmKwargsItem. A
+// metadata-only Render response contains only its keep-on-CPU fields.
 message PreprocessedMediaFeatures {
   // Required inline payload. Cache-only references are not accepted.
   optional bytes kwargs = 1;
@@ -311,8 +312,4 @@ message PreprocessedMediaFeatures {
   uint64 length = 4;
   optional string mm_hash = 5;
   repeated bool is_embed = 6;
-  // MessagePack-encoded processor metadata (for example `image_grid_thw`).
-  // It is the keep-on-CPU subset of `kwargs`, and lets a prefill worker place
-  // encoder embeddings received through an external transfer mechanism.
-  optional bytes metadata = 7;
 }
