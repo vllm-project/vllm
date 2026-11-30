@@ -2589,9 +2589,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         memory is reclaimable when running in the same process."""
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
-        if self.engram_prefetch is not None:
-            self.engram_prefetch.close()
+        if (engram_prefetch := self.engram_prefetch) is not None:
+            # Detach first: a worker error must not skip the rest of shutdown.
             self.engram_prefetch = None
+            try:
+                engram_prefetch.close()
+            except Exception:
+                logger.exception("Engram host prefetch failed during shutdown")
         torch.accelerator.synchronize()
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:

@@ -17,6 +17,7 @@ streams tokens chunk-by-chunk:
   which the runner reads from its device-resident token history.
 """
 
+import collections
 import concurrent.futures
 import ctypes
 import mmap
@@ -2164,6 +2165,7 @@ class EngramHostPrefetch:
         self.tokens: dict[str, np.ndarray] = {}
         self.token = 0
         self.pending: _EngramPrefetchSlot | None = None
+        self.stats: collections.Counter[str] = collections.Counter()
         # Dummy runs never take this path, so compile its lookup variants now.
         sort_min_rows, _ = _engram_lookup_thresholds(self.device)
         emb = layers[0].embed_tokens
@@ -2186,7 +2188,12 @@ class EngramHostPrefetch:
                     staged_ready=staged_ready,
                 )
         self.prepare = _build_prefetch_gather()
-        threads = min(threads, numba.config.NUMBA_NUM_THREADS)
+        if threads > numba.config.NUMBA_NUM_THREADS:
+            logger.warning_once(
+                "Capping Engram host prefetch at NUMBA_NUM_THREADS=%d threads",
+                numba.config.NUMBA_NUM_THREADS,
+            )
+            threads = numba.config.NUMBA_NUM_THREADS
         device_index = self.device.index
 
         def init_worker() -> None:
@@ -2275,14 +2282,17 @@ class EngramHostPrefetch:
 
         n = batch.num_tokens
         if not self.max_graph_tokens < n <= self.capacity:
+            self.stats["ineligible"] += 1
             return
         # One worker runs tasks in order, so the older slot frees first.
         slot = self.slots[0]
         if slot.future is not None and not slot.future.done():
+            self.stats["busy"] += 1
             return
         self._retire(slot)
         counts = np.asarray(batch.num_scheduled_tokens, dtype=np.int64)
         if counts.sum() != n:
+            self.stats["unknown_tokens"] += 1
             return
         starts = num_computed_tokens[batch.idx_mapping_np]
         window = _prefetch_window(
@@ -2297,7 +2307,9 @@ class EngramHostPrefetch:
             or window.max() >= len(self.token_map)
             or (window == IMAGE_SENTINEL_BASE_ID).any()
         ):
+            self.stats["unknown_tokens"] += 1
             return
+        self.stats["submitted"] += 1
         previous = slot.consumed
         slot.consumed = [torch.cuda.Event() for _ in self.layers]
         self.slots.append(self.slots.pop(0))
@@ -2345,28 +2357,22 @@ class EngramHostPrefetch:
                         if slot.token != self.token:
                             return
                         tok_end = min(num_tokens, tok_start + _PREFETCH_CHUNK_TOKENS)
-                        try:
-                            self.prepare(
-                                window,
-                                base,
-                                self.token_map,
-                                self.pad_id,
-                                *self.params[i],
-                                w_src,
-                                s_src,
-                                v_dst,
-                                s_dst,
-                                h_dst,
-                                tok_start,
-                                tok_end,
-                            )
-                        except Exception:
-                            if slot.token == 0:  # Init warmup must fail loudly.
-                                raise
-                            logger.exception(
-                                "Engram host prefetch gather failed at layer %d", i
-                            )
-                            return
+                        # A failure leaves this layer's marker unpublished and
+                        # reaches the runner thread through the future.
+                        self.prepare(
+                            window,
+                            base,
+                            self.token_map,
+                            self.pad_id,
+                            *self.params[i],
+                            w_src,
+                            s_src,
+                            v_dst,
+                            s_dst,
+                            h_dst,
+                            tok_start,
+                            tok_end,
+                        )
                         if slot.token != self.token:
                             return
                         r0 = tok_start * emb.n_hash_cols
@@ -2379,6 +2385,8 @@ class EngramHostPrefetch:
                             d_scales[r0:r1].copy_(scales[r0:r1], non_blocking=True)
                             d_hashes[r0:r1].copy_(hashes[r0:r1], non_blocking=True)
                     flag.numpy()[0] = slot.token
+                    # The lookup trusts staged rows once it reads this marker,
+                    # so stream order must land it after the rows.
                     with torch.cuda.stream(self.stream):
                         d_flag.copy_(flag, non_blocking=True)
                     completed = True
@@ -2424,6 +2432,7 @@ class EngramHostPrefetch:
             self._retire(slot)
 
     def close(self) -> None:
+        logger.debug("Engram host prefetch steps: %s", dict(self.stats))
         try:
             self.drain()
         finally:

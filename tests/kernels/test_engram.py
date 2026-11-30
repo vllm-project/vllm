@@ -1097,6 +1097,96 @@ def test_engram_host_prefetch_hashes_match_gpu():
     np.testing.assert_array_equal(staged_scales[in_table], scales[expected[in_table]])
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA host prefetch")
+def test_engram_host_prefetch_lifecycle():
+    """Two layers over three chunked prompt steps reuse both staging slots and
+    read only staged rows, bitwise equal to the regular lookup; close twice."""
+    heads, ngram = 8, 4
+    tables_meta = (
+        torch.arange(50, dtype=torch.int32, device="cuda"),
+        engram_ops.compute_hash_multipliers((1, 2), ngram, 50).cuda(),
+        torch.full((2, ngram - 1, heads), 97, device="cuda"),
+        (torch.arange((ngram - 1) * heads, device="cuda") * 97).repeat(2, 1),
+    )
+    state = _hash_state()
+    state.token_map, state.multipliers, state.primes, state.offsets = tables_meta
+    state.pad_id = 0
+    layers = []
+    for index in range(2):
+        layer = Engram.__new__(Engram)
+        torch.nn.Module.__init__(layer)
+        layer.layer_hash_index, layer.use_sequence_parallel = index, False
+        emb = layer.embed_tokens = _make_embedding(cpu_offload=True)
+        # An unsharded table from hash 0; the last columns hash past its end.
+        emb.vocab_start_idx, emb.vocab_end_idx = 0, emb.weight.shape[0]
+        emb.row_bytes = emb.dim
+        with torch.device("cuda"):
+            layer._init_staging(16, emb.dim)
+        layers.append(layer)
+    prefetch = engram_ops.EngramHostPrefetch(
+        torch.nn.ModuleList([state, *layers]), threads=2, max_graph_tokens=0
+    )
+    # _hash_ids treats tokens 14 and 22 as image tokens; avoid them.
+    prompts = {"a": list(range(30, 42)), "b": [*range(23, 30), *range(40, 45)]}
+    new_reqs = [
+        SimpleNamespace(req_id=r, prefill_token_ids=p) for r, p in prompts.items()
+    ]
+    slots = []
+    for step, bounds in enumerate(
+        [((0, 5), (0, 4)), ((5, 9), (4, 8)), ((9, 12), (8, 12))]
+    ):
+        requests = [
+            (p[s:e], s, [p[s - 1 - j] if s > j else -1 for j in range(ngram - 1)])
+            for p, (s, e) in zip(prompts.values(), bounds)
+        ]
+        hashes = torch.cat(_hash_ids(requests, tables_meta))
+        n = hashes.shape[0]
+        expected = [torch.empty_like(layer.staged_rows[:n]) for layer in layers]
+        for i, layer in enumerate(layers):
+            layer.embed_tokens.lookup(hashes[:, i], expected[i])
+        torch.accelerator.synchronize()
+
+        prefetch.begin_step(
+            SimpleNamespace(
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+                scheduled_new_reqs=new_reqs if step == 0 else [],
+            )
+        )
+        batch = SimpleNamespace(
+            num_tokens=n,
+            num_scheduled_tokens=[e - s for s, e in bounds],
+            idx_mapping_np=np.arange(2),
+            req_ids=list(prompts),
+        )
+        prefetch.submit(batch, np.array([s for s, _ in bounds], np.int32))
+        slot = prefetch.pending
+        assert slot is not None and slot.future is not None
+        slots.append(slot)
+        slot.future.result()
+        prefetch.stream.synchronize()
+
+        # Zero the host tables, so any regular read would show up as zeros.
+        tables = [layer.embed_tokens.weight.view(torch.uint8) for layer in layers]
+        saved = [table.clone() for table in tables]
+        for table in tables:
+            table.zero_()
+        for i, layer in enumerate(layers):
+            layer.prepare_embeddings(hashes[:, i])
+        actual = [layer.embed(hashes[:, i]) for i, layer in enumerate(layers)]
+        torch.accelerator.synchronize()
+        for table, original in zip(tables, saved):
+            table.copy_(original)
+        for got, want in zip(actual, expected):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+
+    assert slots[0] is slots[2] and slots[1] is not slots[0]
+    assert prefetch.stats["submitted"] == 3
+    prefetch.close()
+    prefetch.close()
+    assert all(layer._host_prefetch is None for layer in layers)
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
 )

@@ -127,12 +127,13 @@ read host rows at far higher bandwidth, so prefetch would mostly add CPU
 gather work and host memory traffic.
 
 Prefetch applies to prompt-only steps larger than the maximum prefill CUDA
-graph capture size. Steps containing image markers or unknown token history
-use the regular lookup. The GPU reads a staged row only when its step marker
-and hash match; otherwise it reads the host table without waiting for the
-worker. When both staging slots are busy, that step also uses the regular
-lookup. CPU gather failures are logged and use the regular lookup for
-unpublished layers. CUDA errors are surfaced on the runner thread.
+graph capture size. For those steps every Engram layer looks up its rows when
+the layer runs, giving the worker the time of the preceding decoder layers.
+Steps containing image markers or unknown token history use the regular
+lookup. The GPU reads a staged row only when its step marker and hash match;
+otherwise it reads the host table without waiting for the worker. When both
+staging slots are busy, that step also uses the regular lookup. Worker errors
+are surfaced on the runner thread.
 
 Each rank reserves two slots in both pinned host memory and GPU memory.
 Per memory type, this costs approximately
