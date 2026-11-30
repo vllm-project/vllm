@@ -260,14 +260,6 @@ pub struct EngineUnsupportedArgs {
     #[arg(long)]
     pub media_io_kwargs: Option<Unsupported>,
 
-    /// The size (in GiB) of the multi-modal processor cache.
-    #[arg(long)]
-    pub mm_processor_cache_gb: Option<Unsupported>,
-
-    /// Type of cache to use for the multi-modal preprocessor/mapper.
-    #[arg(long)]
-    pub mm_processor_cache_type: Option<Unsupported>,
-
     /// Hash algorithm to use for multi-modal input caching. Use `"sha256"` or
     /// `"sha512"` for FIPS-compliant deployments.
     #[arg(long)]
@@ -419,6 +411,12 @@ pub struct ServerUnsupportedArgs {
     /// through `VLLM_MAX_TOKENIZE_TOKENS`.
     #[arg(long, env = "VLLM_MAX_TOKENIZE_TOKENS")]
     pub max_tokenize_tokens: Option<Unsupported>,
+
+    /// Enable `features.kwargs_refs` in `/inference/v1/generate`, which loads
+    /// processed multimodal tensors that clients upload to an S3-compatible
+    /// store.
+    #[arg(long)]
+    pub mm_tensor_refs_config: Option<Unsupported>,
 
     /// Enable offline FastAPI documentation for air-gapped environments.
     /// Uses vendored static assets bundled with vLLM.
