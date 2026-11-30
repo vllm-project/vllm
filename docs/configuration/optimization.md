@@ -478,6 +478,11 @@ data than the cache budget. Cached tensors and prompt updates needed by the
 request remain referenced while its inputs are merged, even if they are evicted
 from the LRU. The budget limits cache storage, not transient per-request memory.
 
+Requests that carry different `cache_salt` values do not share cache entries.
+Set `mm_cache_salt_isolation=False` to share them across salts; see
+[Isolation with `cache_salt`](../usage/security.md#isolation-with-cache_salt)
+before you do.
+
 If you do not benefit much from the cache, you can disable both IPC
 and processor caching completely via `mm_processor_cache_gb=0`.
 

@@ -79,7 +79,12 @@ pub async fn generate(
     let mm_cache = state.chat.mm_cache_pins();
     let mm_features = state
         .chat
-        .prepare_media(media, &mut body.token_ids, mm_cache.as_ref())
+        .prepare_media(
+            media,
+            &mut body.token_ids,
+            mm_cache.as_ref(),
+            body.cache_salt.as_deref(),
+        )
         .instrument(vllm_chat::mm_request_span(&request_context.request_id))
         .await
         .map_err(|e| {
