@@ -8,7 +8,7 @@ We currently support the following OpenAI APIs:
 
 - [Completions API](./openai_compatible_server.md#completions-api) (`/v1/completions`)
     - Only applicable to [text generation models](../../models/generative_models.md).
-    - *Note: `suffix` parameter is not supported.*
+    - *Note: `suffix` parameter is only supported by models with fill-in-the-middle rendering, such as DeepSeek V4.*
 - [Chat Completions API](./openai_compatible_server.md#chat-api) (`/v1/chat/completions`)
     - Only applicable to [text generation models](../../models/generative_models.md) with a [chat template](#chat-template).
     - *Note: `user` parameter is ignored.*
@@ -28,6 +28,9 @@ We currently support the following OpenAI APIs:
 ## Anthropic APIs
 
 - Anthropic messages API (`/v1/messages`, `/v1/messages/count_tokens`)
+    - `max_tokens=0` (Anthropic's prompt-cache pre-warming request) is rejected
+      with a 400. vLLM samples at least one token per request, so warm the cache
+      with `max_tokens=1` instead.
 
 ## Cohere APIs
 
@@ -90,6 +93,30 @@ For further details on speech to text, please refer to [this page](speech_to_tex
 - `/load` - Server load metrics
 - `/v1/models` - List available models
 - `/health` - Health check
+- `/health_generate` - Generation readiness check, see [below](#generation-readiness-check)
+
+### Generation readiness check
+
+`/health` checks that the API server and engine processes are alive. `/health_generate` also checks that every engine rank can run the model right now. It returns 200 when the server can serve generation, and 503 with a JSON body otherwise:
+
+```json
+{"status": "not_ready", "reason": "probe_timeout", "message": "...", "engine_ranks": [1], "timeout_s": 20.0}
+```
+
+| Reason | Meaning |
+| :---- | :---- |
+| `engine_dead` | An engine process has died. |
+| `sleeping` | An engine rank is sleeping or paused, e.g. during a weight sync. |
+| `probe_timeout` | An engine rank did not answer in time. Its busy loop is blocked, e.g. in a hung collective, or a single step is taking longer than the timeout. |
+| `probe_failed` | The GPU probe on an idle engine rank raised an error. |
+
+A busy engine rank is reported ready without extra GPU work. An idle rank runs one dummy forward pass on every worker. For MoE models with data parallelism, idle ranks only check that the engine answers, because a dummy batch outside a DP wave could deadlock.
+
+The `timeout_s` query parameter sets how long to wait for each engine rank before reporting `probe_timeout` (default 20 s), e.g. `/health_generate?timeout_s=10`.
+
+Use `/health_generate` for readiness checks and keep `/health` for liveness checks, so that a sleeping or temporarily slow server is taken out of rotation instead of restarted. `/health_generate` is not authenticated with `--api-key`, like `/health`.
+
+While elastic EP is scaling, the server answers every request, including `/health_generate`, with a 503 and an `{"error": ...}` body instead. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve `/health_generate` yet.
 
 ### Metrics APIs
 
@@ -126,7 +153,7 @@ For further details on profiling vLLM, please refer to [this page](../../contrib
 
 ## Scale-Out APIs
 
-Scale-out APIs are disabled by default on `vllm serve`. Set `--enable-scale-out` to register the endpoints below. The dedicated `vllm launch render` and `vllm serve --tokens-only` modes always register their required endpoints regardless of `--enable-scale-out`.
+Scale-out APIs are disabled by default on `vllm serve`. Set `--enable-scale-out` to register the endpoints below; `VLLM_SERVER_DEV_MODE=1` also turns it on unless `--disable-scale-out` is passed. The dedicated `vllm launch render` and `vllm serve --tokens-only` modes always register their required endpoints regardless of `--enable-scale-out`.
 
 ### Tokens IN <> Tokens OUT APIs
 
@@ -190,6 +217,11 @@ own instance ID. The orchestrator still launches joiners and controls routing.
 `POST /is_scaling_elastic_ep` reports the latest operation's ID, epoch, phase,
 requested and effective DP sizes, topology certainty, and error.
 
+The instance ID identifies one client's runtime lifetime. Even at the same URL,
+the server can restart or an endpoint can be replaced between a status read and
+submission, or before a delayed retry arrives. The precondition rejects work
+intended for the previous runtime; it is not authentication or proof of readiness.
+
 Replaying the latest operation with the same target returns its active or terminal
 status without repeating the resize. A conflicting target or operation, or a stale
 instance precondition, returns HTTP 409. A target already equal to the current DP
@@ -197,18 +229,23 @@ size remains a no-op; status describes the last actual resize. This API retains
 only the latest operation, so controllers must finish reconciling it before
 starting another.
 
-When `topology_known` is false, the effective size is the last known size.
-Further operations are rejected; replaying the failed operation remains available
-for observation. Restart the runtime before issuing another resize. Inference
+When `topology_known` is false, the effective size is the last known size. This
+is normal while a commit is active: continue observing or replaying that
+operation. After a failed operation with unknown topology, further operations
+are rejected; replaying the failed operation remains available for observation.
+Restart or recover the runtime before issuing another resize. Inference
 admission remains closed after commit failure, while health and status remain
 queryable. These fields do not provide an engine recovery mechanism.
 
 ### Bounded external scaling submission
 
-Use `POST /submit_elastic_ep` when your orchestrator must return before joining
-engines start or a collective finishes. This opt-in route requires externally
-managed Elastic EP; synchronous `/scale_elastic_ep` and Ray callers keep their
-existing behavior.
+Set `"blocking": false` on `POST /scale_elastic_ep` when your orchestrator must
+return before joining engines start or a collective finishes. `blocking`
+defaults to true. Nonblocking submission requires externally managed Elastic EP
+and the Python frontend; existing synchronous and Ray callers keep their behavior.
+Nonblocking requests require `operation_id`, `expected_instance_id`,
+`base_topology_token`, and `new_data_parallel_size`. The HTTP `drain_timeout`
+defaults to 120 seconds in both modes.
 
 Read `POST /is_scaling_elastic_ep` on each existing client and retain its
 `instance_id` and opaque `topology_token`. Send the same operation and target to
@@ -216,6 +253,7 @@ every existing client, with that client's original instance and token:
 
 ```json
 {
+  "blocking": false,
   "operation_id": "resize-42",
   "expected_instance_id": "<this client's instance_id>",
   "base_topology_token": "<this client's topology_token>",
@@ -230,6 +268,9 @@ HTTP connection. Status exposes the retained `local_submission`, including the
 owned `first_rank`/`local_size`, execution progress and error. Observe collective
 completion and every client's finished receipt, then check inference readiness.
 Serving readiness remains engine/runtime-owned, not an orchestrator grant.
+An active replay does not finish local participation. Successful local execution
+records its finished receipt before any later status read, so a failed poll does
+not turn a completed resize into an unresolved local submission.
 
 After a timeout or lost response, replay the identical body with its original
 instance and token. A terminal replay returns HTTP 200; conflicting reuse or a
@@ -265,7 +306,7 @@ When using the flag VLLM_SERVER_DEV_MODE=1, you enable development endpoints.
 
 ### Weight Transfer APIs (RL Training)
 
-For further details on Weight Transfer, please refer to [this page](../../training/weight_transfer/README.md).
+For further details on Weight Transfer, please refer to [this page](../../training/weight_updates/README.md).
 
 - `/pause` - Pause generation (causes denial of service)
 - `/resume` - Resume generation
@@ -311,6 +352,10 @@ and all chat requests will error.
 ```bash
 vllm serve <model> --chat-template ./path-to-chat-template.jinja
 ```
+
+With `--tokenizer-mode cohere`, configure custom templates with
+`--chat-template`. This mode rejects template source in HTTP requests,
+even when `--trust-request-chat-template` is enabled.
 
 vLLM community provides a set of chat templates for popular models. You can find them under the [examples](../../../examples) directory.
 

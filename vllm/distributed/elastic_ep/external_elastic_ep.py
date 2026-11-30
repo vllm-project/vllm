@@ -31,7 +31,7 @@ logger = init_logger(__name__)
 POLL_BACKOFF_STEPS_S = (0.1, 0.2, 0.4, 0.8)
 
 
-class ExternalElasticEPScalePhase(str, enum.Enum):
+class ExternalElasticEPScalePhase(enum.StrEnum):
     """Lifecycle phases shared for an epoch-scoped external EEP operation.
 
     These values are stored in the control and reconfiguration stores and
@@ -106,7 +106,7 @@ class ExternalElasticEPScaleStatus(msgspec.Struct):
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class ExternalElasticEPScaleUpHandshakeMetadata:
     engine_metadata: EngineHandshakeMetadata
     num_redundant_experts: int
@@ -248,7 +248,7 @@ class ExternalElasticEPScaleUpHandshakeServer:
             self.started_event.set()
 
 
-@dataclass
+@dataclass(slots=True)
 class _PreparedExternalElasticEPScale:
     control_store: Any
     reconfig_store: Any
@@ -445,12 +445,17 @@ class ExternalElasticEPScaleCoordinator:
     def get_status(self) -> ExternalElasticEPScaleStatus:
         store = self._get_reconfig_store()
         committed_key = self.key("committed_epoch")
-        committed = (
-            store.get(committed_key) if store.check([committed_key]) else b"initial"
-        )
-        status = self._read_status(store)
-        after = store.get(committed_key) if store.check([committed_key]) else b"initial"
-        if committed != after:
+        for _ in range(3):
+            committed = (
+                store.get(committed_key) if store.check([committed_key]) else b"initial"
+            )
+            status = self._read_status(store)
+            after = (
+                store.get(committed_key) if store.check([committed_key]) else b"initial"
+            )
+            if committed == after:
+                break
+        else:
             raise RuntimeError(
                 "External Elastic EP topology changed during observation."
             )
@@ -579,11 +584,6 @@ class ExternalElasticEPScaleCoordinator:
                     f"{status.requested_data_parallel_size}."
                 )
             return status
-        if not status.topology_known:
-            raise ExternalElasticEPScaleConflict(
-                "External Elastic EP topology is unknown after a failed operation; "
-                "restart or recover the runtime before scaling again."
-            )
         if (
             operation_id is None
             and status.active
@@ -594,6 +594,11 @@ class ExternalElasticEPScaleCoordinator:
             raise ExternalElasticEPScaleConflict(
                 f"Operation {status.operation_id} is already active for data "
                 f"parallel size {status.requested_data_parallel_size}."
+            )
+        if not status.topology_known:
+            raise ExternalElasticEPScaleConflict(
+                "External Elastic EP topology is unknown after a failed operation; "
+                "restart or recover the runtime before scaling again."
             )
         return status
 

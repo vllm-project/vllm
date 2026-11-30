@@ -4,6 +4,7 @@
 from collections.abc import Awaitable
 
 from fastapi.responses import JSONResponse
+from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 # Process-local states used to pause serving during scaling and after this rank
@@ -50,10 +51,12 @@ class ScalingMiddleware:
         # waiting for the external orchestrator to remove its process.
         rank_retired = get_elastic_ep_rank_retired()
         serving_paused = get_scaling_elastic_ep() or rank_retired
-        scale_request = scope["path"] in {"/scale_elastic_ep", "/submit_elastic_ep"}
+        # Strip root_path the same way the router does.
+        url_path = get_route_path(scope)
+        scale_request = url_path == "/scale_elastic_ep"
         if (
             serving_paused
-            and scope["path"] not in _SCALING_OBSERVABILITY_PATHS
+            and url_path not in _SCALING_OBSERVABILITY_PATHS
             and not scale_request
         ):
             error = (

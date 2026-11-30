@@ -33,29 +33,6 @@ def engine_client(request: Request) -> EngineClient:
 router = APIRouter()
 
 
-@router.post("/submit_elastic_ep", dependencies=[Depends(validate_json_request)])
-async def submit_elastic_ep(raw_request: Request):
-    try:
-        body = await raw_request.json()
-        target = msgspec.convert(body, type=ExternalElasticEPResizeRequest, strict=True)
-        receipt = await engine_client(raw_request).submit_elastic_ep(target)
-    except (json.JSONDecodeError, msgspec.ValidationError, ValueError) as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except ExternalElasticEPScaleConflict as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    except TimeoutError as error:
-        raise HTTPException(
-            status_code=504,
-            detail=(
-                "Acceptance response unavailable; "
-                "observe or replay the identical request."
-            ),
-        ) from error
-    return JSONResponse(
-        msgspec.to_builtins(receipt), status_code=200 if receipt.finished else 202
-    )
-
-
 def _optional_identifier(body: dict, name: str) -> str | None:
     value = body.get(name)
     if value is None:
@@ -79,6 +56,7 @@ def _status_payload(status: ExternalElasticEPScaleStatus) -> dict:
     dependencies=[Depends(validate_json_request)],
     responses={
         HTTPStatus.OK.value: {"model": dict},
+        HTTPStatus.ACCEPTED.value: {"model": dict},
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.CONFLICT.value: {"model": ErrorResponse},
         HTTPStatus.REQUEST_TIMEOUT.value: {"model": ErrorResponse},
@@ -91,6 +69,11 @@ async def scale_elastic_ep(raw_request: Request):
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail="Invalid JSON format") from e
 
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object")
+    blocking = body.get("blocking", True)
+    if type(blocking) is not bool:
+        raise HTTPException(status_code=400, detail="blocking must be a boolean")
     new_data_parallel_size = body.get("new_data_parallel_size")
     drain_timeout = body.get("drain_timeout", 120)  # Default 2 minutes
     operation_id = _optional_identifier(body, "operation_id")
@@ -105,19 +88,30 @@ async def scale_elastic_ep(raw_request: Request):
             status_code=400, detail="new_data_parallel_size is required"
         )
 
-    if not isinstance(new_data_parallel_size, int) or new_data_parallel_size <= 0:
+    if type(new_data_parallel_size) is not int or new_data_parallel_size <= 0:
         raise HTTPException(
             status_code=400,
             detail="new_data_parallel_size must be a positive integer",
         )
 
-    if not isinstance(drain_timeout, int) or drain_timeout <= 0:
+    if type(drain_timeout) is not int or drain_timeout <= 0:
         raise HTTPException(
             status_code=400, detail="drain_timeout must be a positive integer"
         )
 
     client = engine_client(raw_request)
     try:
+        if not blocking:
+            target = msgspec.convert(
+                {"drain_timeout": drain_timeout, **body},
+                type=ExternalElasticEPResizeRequest,
+                strict=True,
+            )
+            receipt = await client.submit_elastic_ep(target)
+            return JSONResponse(
+                msgspec.to_builtins(receipt),
+                status_code=200 if receipt.finished else 202,
+            )
         status = await client.scale_elastic_ep(
             new_data_parallel_size,
             drain_timeout,
@@ -141,12 +135,20 @@ async def scale_elastic_ep(raw_request: Request):
     except ExternalElasticEPScaleConflict as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except TimeoutError as e:
+        if not blocking:
+            raise HTTPException(
+                status_code=504,
+                detail=(
+                    "Acceptance response unavailable; "
+                    "observe or replay the identical request."
+                ),
+            ) from e
         raise HTTPException(
             status_code=408,
             detail="Scale failed due to request drain timeout "
             f"after {drain_timeout} seconds",
         ) from e
-    except ValueError as e:
+    except (ValueError, msgspec.ValidationError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.error("Scale failed: %s", e)
