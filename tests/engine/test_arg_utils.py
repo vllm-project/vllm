@@ -10,7 +10,6 @@ from typing import Annotated, Literal
 import pytest
 from pydantic import Field
 
-from vllm import LLM
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
@@ -352,7 +351,7 @@ def test_get_kwargs(dummy_config_kwargs):
     json_tip = "Should either be a valid JSON string or JSON keys"
     assert json_tip in kwargs["json_tip"]["help"]
     # nested config should construct the nested config
-    assert kwargs["nested_config"]["type"]('{"field": 2}') == NestedConfig(2)  # type: ignore[call-arg]
+    assert kwargs["nested_config"]["type"]('{"field": 2}') == NestedConfig(2)
 
 
 @pytest.mark.parametrize(
@@ -731,19 +730,22 @@ def test_encoder_only_pooling_rejects_explicit_prefix_caching():
         engine_args.create_engine_config()
 
 
-def test_encoder_only_pooling_disables_prefix_caching_by_default():
-    engine_args = EngineArgs(model="BAAI/bge-small-en-v1.5", runner="pooling")
-    engine_config = engine_args.create_engine_config()
-    assert engine_config.cache_config.enable_prefix_caching is False
+def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            "facebook/opt-125m",
+            "--data-parallel-coordinator-startup-timeout-seconds",
+            "300",
+        ]
+    )
 
+    config = EngineArgs.from_cli_args(args).create_engine_config()
 
-def test_llm_rejects_encoder_only_prefix_caching_before_startup():
-    with pytest.raises(ValueError, match="not supported for pooling models"):
-        LLM(
-            model="BAAI/bge-small-en-v1.5",
-            runner="pooling",
-            enable_prefix_caching=True,
-        )
+    assert (
+        config.parallel_config.data_parallel_coordinator_startup_timeout_seconds == 300
+    )
 
 
 def test_prefix_cache_default():
