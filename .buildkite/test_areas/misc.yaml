@@ -1042,11 +1042,13 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/models/kimi_k3/
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - pytest -v -s tests/v1/determinism/test_batch_invariance.py
+    - pytest -v -s tests/v1/determinism/test_kda_align_numerics.py
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py
     - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
@@ -1055,6 +1057,8 @@ steps:
     - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
+    - pytest -v -s tests/v1/determinism/test_batch_invariance.py
+    - pytest -v -s tests/v1/determinism/test_batch_invariance.py
   mirror:
     amd:
       label: ":amd: (MI355) Batch Invariance"
