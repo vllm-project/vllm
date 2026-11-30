@@ -147,24 +147,24 @@ two PCIe-only NVIDIA GPUs on a single node. Use `nvidia-smi topo -p2p r` and
 When peer access is unavailable and all-reduce runs through NCCL, small
 collectives can add substantial latency to each decode step.
 
-One TP=8 run on NVIDIA L4 GPUs with NCCL 2.30.7 measured 108 µs for an 8 KiB
-all-reduce with the default Tree/Simple selection and 33 µs when forcing
-Ring/LL. The measurements apply to that setup. See the
-[benchmark report](https://github.com/vllm-project/vllm/issues/70861).
+One TP=8 run on eight NVIDIA L4 GPUs with NCCL 2.30.7 measured 108 µs for an
+8 KiB all-reduce with the default Tree/Simple selection. With the settings
+below, NCCL selected Ring/LL for the same operation and took 33 µs. See the
+[benchmark report](https://github.com/vllm-project/vllm/issues/70861) and
+[tested configuration](https://github.com/vllm-project/vllm/pull/70871#issuecomment-7290429414).
 
-If profiling shows this bottleneck, compare NCCL's default selection with
-Ring scoped to all-reduce. NCCL 2.24 and later support this syntax. Set `MODEL`
-to the model ID or path used for the baseline run.
+If profiling shows this bottleneck, compare these settings against NCCL's
+defaults on your deployment. Set `MODEL` to the model ID or path used for the
+baseline run.
 
 ```bash
-NCCL_ALGO=allreduce:ring vllm serve "$MODEL" --tensor-parallel-size 8
+NCCL_ALGO=Ring NCCL_PROTO=LL,Simple vllm serve "$MODEL" --tensor-parallel-size 8
 ```
 
-Keep `NCCL_PROTO` unset so NCCL can still select a protocol for each operation.
-Forcing `LL` can improve latency for small decode collectives at the cost of
-bandwidth for larger prefill collectives. Use the same model, tensor-parallel
-size, and workload in both runs, and compare time to first token and time per
-output token using [`vllm bench serve`](../benchmarking/cli.md). See the
+`NCCL_PROTO=LL,Simple` keeps the Simple protocol available for larger prefill
+collectives. Forcing `LL` alone can slow prefill. Use the same model,
+tensor-parallel size, and workload in both runs, and compare time to first token
+and time per output token using [`vllm bench serve`](../benchmarking/cli.md). See the
 [NCCL environment variable reference](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-algo).
 
 ### Pipeline Parallelism (PP)
