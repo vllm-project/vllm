@@ -27,6 +27,11 @@ pytestmark = pytest.mark.cpu_test
 LOOKUP_TIMEOUT_S = 0.5
 
 
+def _hit_length(result: MooncakeLookupResult | None) -> int:
+    assert result is not None
+    return result.hit_length
+
+
 def _make_config(**extra_config) -> VllmConfig:
     return VllmConfig(
         device_config=DeviceConfig("cpu"),
@@ -92,7 +97,7 @@ def test_slow_lookup_returns_miss_and_recovers_without_stale_reply(
         result = requests.submit(_resolve_lookup, client, "slow", mode).result(5)
     assert result.hit_length == 0
     assert client.circuit_breaker.is_open
-    assert client.lookup("skip", 128, []).hit_length == 0
+    assert _hit_length(client.lookup("skip", 128, [])) == 0
     # The open breaker skips the lookup without sending it.
     [slow] = peer.wait_for_requests(1)
 
@@ -103,7 +108,7 @@ def test_slow_lookup_returns_miss_and_recovers_without_stale_reply(
         assert time.monotonic() < deadline
         threading.Event().wait(0.001)
     peer.responder = lambda _: hit(16)
-    assert client.lookup("recovered", 128, []).hit_length == 16
+    assert _hit_length(client.lookup("recovered", 128, [])) == 16
     assert not client.circuit_breaker.is_open
     assert len(peer.requests) == 2
 
@@ -135,7 +140,7 @@ def test_server_error_or_expiry_returns_miss(
 ) -> None:
     client, peer = lookup_service
     peer.responder = lambda _: (status, b"")
-    assert client.lookup("req", 128, []).hit_length == 0
+    assert _hit_length(client.lookup("req", 128, [])) == 0
     # Expiring while queued on rank 0 says nothing about the store.
     assert client.circuit_breaker.is_open == counts_as_failure
 
@@ -159,8 +164,8 @@ def test_lookup_after_close_is_a_quiet_miss(
 ) -> None:
     client, peer = lookup_service
     client.close()
-    assert client.lookup("req", 128, []).hit_length == 0
-    assert client.lookup("req", 128, [], non_block=True).hit_length == 0
+    assert _hit_length(client.lookup("req", 128, [])) == 0
+    assert _hit_length(client.lookup("req", 128, [], non_block=True)) == 0
     assert not client.circuit_breaker.is_open
     assert not peer.requests
 
@@ -212,7 +217,9 @@ def test_failed_lookup_counts_once_toward_threshold(
     client, _ = lookup_service
     # The peer sends no replies; each request times out once.
     for index in range(3):
-        assert client.lookup(f"failed-{index}", 128, []).hit_length == 0
+        result = client.lookup(f"failed-{index}", 128, [])
+        assert result is not None
+        assert result.hit_length == 0
         assert client.circuit_breaker.is_open == (index == 2)
 
 
@@ -224,10 +231,10 @@ def test_cached_hit_does_not_reset_newer_failures(
     peer.responder = lambda request: hit(16) if len(peer.requests) == 1 else None
     assert _resolve_lookup(client, "cached", "async").hit_length == 16
     for index in range(3):
-        assert client.lookup(f"failed-{index}", 128, []).hit_length == 0
+        assert _hit_length(client.lookup(f"failed-{index}", 128, [])) == 0
         assert client.circuit_breaker.is_open == (index == 2)
         if index < 2:
-            assert client.lookup("cached", 128, [], non_block=True).hit_length == 16
+            assert _hit_length(client.lookup("cached", 128, [], non_block=True)) == 16
 
 
 # ------------------------------------------------------------------
@@ -310,7 +317,7 @@ def test_server_skips_lookup_queued_past_its_deadline(
     # Queued on the server behind "busy"; rank 0 expires it just before the
     # client would give up, so the client gets a miss but no failure.
     started = time.monotonic()
-    assert client.lookup("queued", 128, []).hit_length == 0
+    assert _hit_length(client.lookup("queued", 128, [])) == 0
     assert time.monotonic() - started < LOOKUP_TIMEOUT_S
     assert client.circuit_breaker._failures == 0
     release.set()
@@ -329,7 +336,7 @@ def test_server_skips_lookup_that_waited_out_a_reset(
     store_worker.lookup.return_value = MooncakeLookupResult(16)
     with server._store_lock.exclusive():
         # A worker picks this up at once, then waits for the reset to end.
-        assert client.lookup("held", 128, []).hit_length == 0
+        assert _hit_length(client.lookup("held", 128, [])) == 0
     # One worker, so this runs once "held" has been handled.
     done = threading.Event()
     server._lookup_tasks.submit(done.set)
@@ -347,7 +354,7 @@ def test_reset_gives_up_when_saves_do_not_drain(
     store_worker.store.remove_all.assert_not_called()
     # Lookups are not left blocked behind the abandoned reset.
     store_worker.lookup.return_value = MooncakeLookupResult(8)
-    assert client.lookup("after", 128, []).hit_length == 8
+    assert _hit_length(client.lookup("after", 128, [])) == 8
 
 
 def test_reset_gives_up_on_a_stuck_lookup(
@@ -359,7 +366,7 @@ def test_reset_gives_up_on_a_stuck_lookup(
     with server._store_lock.shared():
         assert not server._reset_store(deadline=time.monotonic() + 0.1)
         # Lookups are not held off behind the abandoned reset.
-        assert client.lookup("after", 128, []).hit_length == 8
+        assert _hit_length(client.lookup("after", 128, [])) == 8
     store_worker.store.remove_all.assert_not_called()
 
 
@@ -410,9 +417,9 @@ def test_server_answers_after_a_failed_lookup(
         ValueError("bad lookup"),
         MooncakeLookupResult(8),
     ]
-    assert client.lookup("bad", 128, []).hit_length == 0
+    assert _hit_length(client.lookup("bad", 128, [])) == 0
     client.circuit_breaker.record_success()
-    assert client.lookup("good", 128, []).hit_length == 8
+    assert _hit_length(client.lookup("good", 128, [])) == 8
 
 
 def test_server_reports_a_failed_store_check_as_an_error(
@@ -421,7 +428,7 @@ def test_server_reports_a_failed_store_check_as_an_error(
     _, client, store_worker = lookup_server
     # The store worker returns None when the store cannot answer for every key.
     store_worker.lookup.return_value = None
-    assert client.lookup("req", 128, []).hit_length == 0
+    assert _hit_length(client.lookup("req", 128, [])) == 0
     # Unlike an expiry, this says the store is unhealthy.
     assert client.circuit_breaker._failures == 1
 
