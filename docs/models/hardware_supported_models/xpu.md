@@ -44,6 +44,12 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 | Qwen/Qwen1.5-32B-Chat                           | QwenForCausalLM                                  | BF16/Online FP8       |
 | RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic | LlamaForCausalLM                                 | FP8                   |
 
+Reflection Beam 1.0 (`BeamForCausalLM`, with its DFlash2 drafter) is
+experimental on XPU: its kernels are tested, and BF16 / FP8 models initialize
+and generate with dummy weights; accuracy is not validated yet. Its ModelOpt
+NVFP4 experts run a W4A16 Triton kernel (BF16 activations), tested at the layer
+level only.
+
 ### Multimodal Language Models
 
 | Model                         | Architecture                         | Dtype           |

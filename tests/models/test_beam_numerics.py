@@ -7,6 +7,22 @@ import torch
 
 from vllm.platforms import current_platform
 
+# The Beam kernels run on CUDA, ROCm (`amd/`) and XPU (`xpu/`).
+requires_gpu = pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA, ROCm or XPU required",
+)
+DEVICE = current_platform.device_type
+
+
+def _accelerator():
+    """`torch.cuda` or `torch.xpu`: streams and graph capture."""
+    return torch.xpu if current_platform.is_xpu() else torch.cuda
+
+
+def _device_graph():
+    return torch.xpu.XPUGraph() if current_platform.is_xpu() else torch.cuda.CUDAGraph()
+
 
 def _torch_rms_norm(x, weight, eps):
     y = x.float()
@@ -52,7 +68,7 @@ def test_softcap_rounds_into_original_logits_without_touching_padding(dtype, row
     from vllm.models.beam import beam_softcap_logits
 
     torch.manual_seed(42)
-    storage = torch.randn(rows, 264, device="cuda", dtype=dtype) * (cap * 3)
+    storage = torch.randn(rows, 264, device=DEVICE, dtype=dtype) * (cap * 3)
     logits = storage[:, :257]
     if rows:
         logits[0, :6] = torch.tensor(
@@ -84,8 +100,8 @@ def test_dense_activation_rounds_after_product(default_vllm_config, dtype, rows,
     from vllm.models.beam import beam_silu_mul
 
     torch.manual_seed(42)
-    x = torch.randn(rows, 2 * width, device="cuda", dtype=dtype) * 4
-    expected = torch.empty(rows, width, device="cuda", dtype=torch.float32)
+    x = torch.randn(rows, 2 * width, device=DEVICE, dtype=dtype) * 4
+    expected = torch.empty(rows, width, device=DEVICE, dtype=torch.float32)
     if rows:
         torch.ops._C.silu_and_mul(expected, x.float())
     actual = beam_silu_mul(x)
@@ -100,7 +116,7 @@ def test_dense_activation_rounds_after_product(default_vllm_config, dtype, rows,
         assert error <= expected.norm() * 1e-5
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("shape", [(33, 513), (17, 6, 128)])
 @torch.inference_mode()
@@ -108,16 +124,16 @@ def test_fused_norm_preserves_fp32_affine_for_strided_rows(dtype, shape):
     """QKV slices and near-epsilon values retain the reference's FP32 affine."""
     from vllm.models.beam import beam_rms_norm
 
-    generator = torch.Generator(device="cuda").manual_seed(42)
+    generator = torch.Generator(device=DEVICE).manual_seed(42)
     storage = torch.randn(
         (*shape[:-1], shape[-1] + 64),
-        device="cuda",
+        device=DEVICE,
         dtype=dtype,
         generator=generator,
     )
     x = storage[..., 1 : shape[-1] + 1]
     x[::2].mul_(1e-3)
-    weight = torch.randn(shape[-1], device="cuda", dtype=dtype, generator=generator)
+    weight = torch.randn(shape[-1], device=DEVICE, dtype=dtype, generator=generator)
     expected = _torch_rms_norm(x, weight, 1e-6)
     actual = beam_rms_norm(x, weight, 1e-6)
     # FP32 reduction trees may differ; allow one BF16 ULP after final rounding.
@@ -129,7 +145,7 @@ def test_fused_norm_preserves_fp32_affine_for_strided_rows(dtype, shape):
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("shape", [(0, 5120), (33, 513)])
 @pytest.mark.parametrize("next_", [False, True])
@@ -139,13 +155,13 @@ def test_norm_residual_norm_preserves_intermediate_rounding(dtype, shape, next_)
     from vllm.models.beam import beam_norm_residual_norm
 
     torch.manual_seed(42)
-    x = torch.randn(shape[0], shape[1] + 32, device="cuda", dtype=dtype)[
+    x = torch.randn(shape[0], shape[1] + 32, device=DEVICE, dtype=dtype)[
         :, 1 : shape[1] + 1
     ]
     residual = torch.randn_like(x)
     x[::2].mul_(1e-3)
-    post_weight = torch.randn(shape[1], device="cuda", dtype=dtype)
-    next_weight = torch.randn(shape[1], device="cuda", dtype=dtype) if next_ else None
+    post_weight = torch.randn(shape[1], device=DEVICE, dtype=dtype)
+    next_weight = torch.randn(shape[1], device=DEVICE, dtype=dtype) if next_ else None
     scales = (0.125, 0.9682458365518543)
     original_x, original_residual = x.clone(), residual.clone()
     args = (
@@ -195,7 +211,7 @@ def _separate_qk_norm_rope(
     return q, k
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("rows", [0, 1, 17, 512, 2049])
 @pytest.mark.parametrize("packed", [False, True])
@@ -204,10 +220,10 @@ def test_output_gate_preserves_activation_dtype_rounding(dtype, rows, packed):
     from vllm.models.beam import beam_output_gate
 
     torch.manual_seed(42)
-    x = torch.randn(rows, 768, device="cuda", dtype=dtype)
-    gate = torch.randn(rows, 1792 if packed else 768, device="cuda", dtype=dtype) * 8
+    x = torch.randn(rows, 768, device=DEVICE, dtype=dtype)
+    gate = torch.randn(rows, 1792 if packed else 768, device=DEVICE, dtype=dtype) * 8
     gate = gate[:, -768:]
-    weight = torch.randn(6, device="cuda", dtype=dtype)
+    weight = torch.randn(6, device=DEVICE, dtype=dtype)
     # Preserve each activation-dtype operation in the parent implementation.
     g = gate.view(rows, 6, 128) + weight[None, :, None]
     expected = x * torch.sigmoid(g.reshape_as(gate))
@@ -215,7 +231,7 @@ def test_output_gate_preserves_activation_dtype_rounding(dtype, rows, packed):
     torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-7)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("rotary_dim,neox", [(0, True), (128, True), (64, False)])
 @pytest.mark.parametrize("head_dim,q_heads,k_heads", [(128, 6, 1), (80, 4, 2)])
@@ -229,13 +245,13 @@ def test_qk_norm_rope_keeps_norm_rounding_and_fp32_rotation(
     rows = 17
     rotary_dim = min(rotary_dim, head_dim)
     sizes = (q_heads * head_dim, k_heads * head_dim, k_heads * head_dim)
-    qkv = torch.randn(rows, sum(sizes) + 1, device="cuda", dtype=dtype)[:, 1:]
+    qkv = torch.randn(rows, sum(sizes) + 1, device=DEVICE, dtype=dtype)[:, 1:]
     q, k, _ = qkv.split(sizes, -1)
     q[::2].mul_(1e-3)
-    qw = torch.randn(head_dim, device="cuda", dtype=dtype)
-    kw = torch.randn(head_dim, device="cuda", dtype=dtype)
-    positions = torch.arange(rows, device="cuda") * 3
-    angle = torch.randn(max(1, rows * 3), rotary_dim // 2, device="cuda")
+    qw = torch.randn(head_dim, device=DEVICE, dtype=dtype)
+    kw = torch.randn(head_dim, device=DEVICE, dtype=dtype)
+    positions = torch.arange(rows, device=DEVICE) * 3
+    angle = torch.randn(max(1, rows * 3), rotary_dim // 2, device=DEVICE)
     cache = torch.cat((angle.cos(), angle.sin()), -1)
     args = (q, k, qw, kw, 1e-6, positions, cache, head_dim, rotary_dim, neox)
     expected = _separate_qk_norm_rope(*args)
@@ -246,7 +262,7 @@ def test_qk_norm_rope_keeps_norm_rounding_and_fp32_rotation(
         )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("rows", [1, 8, 513, 2049])
 @pytest.mark.parametrize("kv_heads", [1, 2])
 @pytest.mark.parametrize("nhd", [False, True])
@@ -258,19 +274,19 @@ def test_qk_norm_rope_inserts_only_mapped_kv(rows, kv_heads, nhd, rotary_dim, ne
 
     torch.manual_seed(42)
     sizes = (6 * kv_heads * 128, kv_heads * 128, kv_heads * 128)
-    qkv = torch.randn(rows, sum(sizes) + 1, device="cuda", dtype=torch.bfloat16)[:, 1:]
+    qkv = torch.randn(rows, sum(sizes) + 1, device=DEVICE, dtype=torch.bfloat16)[:, 1:]
     q, k, v = qkv.split(sizes, -1)
-    weight = torch.randn(128, device="cuda")
-    positions = torch.arange(rows, device="cuda")
-    rope = torch.randn(rows, rotary_dim, device="cuda") if rotary_dim else None
+    weight = torch.randn(128, device=DEVICE)
+    positions = torch.arange(rows, device=DEVICE)
+    rope = torch.randn(rows, rotary_dim, device=DEVICE) if rotary_dim else None
     args = (q, k, weight, weight, 1e-6, positions, rope, 128, rotary_dim, neox)
     pages = (rows + 127) // 128 + 1
     shape = (pages, 128, kv_heads, 256) if nhd else (pages, kv_heads, 128, 256)
-    cache = torch.zeros(shape, device="cuda", dtype=q.dtype)
+    cache = torch.zeros(shape, device=DEVICE, dtype=q.dtype)
     if nhd:
         cache = cache.transpose(1, 2)
     live = max(1, rows - 1)
-    slots = torch.randperm(pages * 128, device="cuda")[:live].clone()
+    slots = torch.randperm(pages * 128, device=DEVICE)[:live].clone()
     if live > 1:
         slots[-1] = -1
 
@@ -281,12 +297,12 @@ def test_qk_norm_rope_inserts_only_mapped_kv(rows, kv_heads, nhd, rotary_dim, ne
 
     fused()
     torch.accelerator.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = _device_graph()
+    with _accelerator().graph(graph):
         actual = fused()
     # Mutate both data and metadata after capture, including a previously skipped slot.
     qkv.add_(0.125)
-    slots.copy_(torch.randperm(pages * 128, device="cuda")[:live])
+    slots.copy_(torch.randperm(pages * 128, device=DEVICE)[:live])
     if live > 1:
         slots[0] = -1
     cache.zero_()
@@ -306,7 +322,7 @@ def test_qk_norm_rope_inserts_only_mapped_kv(rows, kv_heads, nhd, rotary_dim, ne
     torch.testing.assert_close(cache, reference_cache, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_ssmax_fuses_after_norm_rounding_and_scales_only_queries(dtype):
@@ -314,11 +330,11 @@ def test_ssmax_fuses_after_norm_rounding_and_scales_only_queries(dtype):
 
     torch.manual_seed(42)
     positions = torch.tensor(
-        [0, 1, 15, 2047, 2048, 16384, 100000, 1048575], device="cuda"
+        [0, 1, 15, 2047, 2048, 16384, 100000, 1048575], device=DEVICE
     )
-    qkv = torch.randn(len(positions), 1025, device="cuda", dtype=dtype)[:, 1:]
+    qkv = torch.randn(len(positions), 1025, device=DEVICE, dtype=dtype)[:, 1:]
     q, k, _ = qkv.split((768, 128, 128), -1)
-    qw, kw = [torch.randn(128, device="cuda", dtype=dtype) for _ in range(2)]
+    qw, kw = [torch.randn(128, device=DEVICE, dtype=dtype) for _ in range(2)]
     args = (q, k, qw, kw, 1e-6, positions, None, 128, 0, True)
     actual = beam_qk_norm_rope(*args, ssmax=True)
     expected = _separate_qk_norm_rope(*args, ssmax=True)
@@ -332,21 +348,21 @@ def test_ssmax_fuses_after_norm_rounding_and_scales_only_queries(dtype):
         )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("rotary_dim", [0, 128])
 @torch.inference_mode()
 def test_attention_fusions_replay_with_changed_positions_and_gates(rotary_dim):
     from vllm.models.beam import beam_output_gate, beam_qk_norm_rope
 
     torch.manual_seed(42)
-    qkv = torch.randn(17, 1025, device="cuda", dtype=torch.bfloat16)[:, 1:]
+    qkv = torch.randn(17, 1025, device=DEVICE, dtype=torch.bfloat16)[:, 1:]
     q, k, _ = qkv.split((768, 128, 128), -1)
-    positions = torch.arange(17, device="cuda")
-    angle = torch.randn(128, 64, device="cuda")
+    positions = torch.arange(17, device=DEVICE)
+    angle = torch.randn(128, 64, device=DEVICE)
     cache = torch.cat((angle.cos(), angle.sin()), -1)
     gate = torch.randn_like(q)
-    weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
-    bias = torch.randn(6, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(128, device=DEVICE, dtype=torch.bfloat16)
+    bias = torch.randn(6, device=DEVICE, dtype=torch.bfloat16)
 
     def run():
         nq, nk = beam_qk_norm_rope(
@@ -363,12 +379,12 @@ def test_attention_fusions_replay_with_changed_positions_and_gates(rotary_dim):
         )
         return beam_output_gate(nq, gate, bias, num_heads=6, head_dim=128), nk
 
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
+    stream = _accelerator().Stream()
+    stream.wait_stream(_accelerator().current_stream())
+    with _accelerator().stream(stream):
         run()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    graph = _device_graph()
+    with _accelerator().graph(graph, stream=stream):
         captured = run()
     graph.replay()
     torch.accelerator.synchronize()
@@ -382,7 +398,7 @@ def test_attention_fusions_replay_with_changed_positions_and_gates(rotary_dim):
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("rotary_dim", [0, 128])
 @pytest.mark.parametrize("insert_kv", [False, True])
 @torch.inference_mode()
@@ -400,7 +416,7 @@ def test_fused_kernels_reuse_specializations_across_token_counts(
         beam_softcap_logits,
     )
 
-    device = "cuda"
+    device = DEVICE
     dtype = torch.bfloat16
     rows = 8193
     qkv = torch.randn(rows, 1024, device=device, dtype=dtype)
@@ -448,7 +464,7 @@ def test_fused_kernels_reuse_specializations_across_token_counts(
 
     def unexpected_compile(**kwargs):
         if kwargs["fn"].module.startswith(
-            ("vllm.models.beam.amd", "vllm.models.beam.nvidia")
+            ("vllm.models.beam.amd", "vllm.models.beam.nvidia", "vllm.models.beam.xpu")
         ):
             pytest.fail(f"Unexpected shape specialization: {kwargs['fn'].name}")
 

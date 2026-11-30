@@ -831,6 +831,32 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
     def get_min_capability(cls) -> int:
         return 75
 
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> "QuantizeMethodBase | None":
+        # XPU has no native NVFP4 MoE kernel. The emulation backend runs there
+        # but is not validated, so a `modelopt_fp4` checkpoint's experts do not
+        # select it automatically. A model with its own XPU experts sets its own
+        # `FusedMoEMethodCls` (e.g. `vllm/models/beam/xpu/nvfp4.py`).
+        if (
+            current_platform.is_xpu()
+            and isinstance(layer, RoutedExperts)
+            and self.FusedMoEMethodCls is ModelOptNvFp4FusedMoE
+            and layer.moe_config.moe_backend == "auto"
+            and not self.is_layer_excluded(prefix)
+        ):
+            from vllm.model_executor.layers.quantization.online.requantization import (
+                is_requantization_source,
+            )
+
+            if not is_requantization_source():
+                raise NotImplementedError(
+                    "ModelOpt NVFP4 MoE has no automatic backend on XPU; "
+                    "`--moe-backend emulation` selects the dequantizing Triton "
+                    "emulation, which is not validated on XPU."
+                )
+        return super().get_quant_method(layer, prefix)
+
     @classmethod
     def override_quantization_method(
         cls, hf_quant_cfg, user_quant, hf_config=None

@@ -66,7 +66,8 @@ TINY_CONFIG = {
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="Beam targets CUDA and ROCm"
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Beam targets CUDA, ROCm and XPU",
 )
 @pytest.mark.usefixtures("enable_pickle")
 @pytest.mark.parametrize(

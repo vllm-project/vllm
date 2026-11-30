@@ -44,3 +44,52 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/models/language/pooling/test_auto_prefix_cache_support.py'
+
+- label: ":intel: (BMG) Beam"
+  key: beam-xpu
+  timeout_in_minutes: 40
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  # The XPU package and the shared modules it imports; `nvidia/` and `amd/`
+  # are not imported on XPU.
+  source_file_dependencies:
+  - vllm/models/beam/__init__.py
+  - vllm/models/beam/xpu/
+  - vllm/transformers_utils/configs/beam.py
+  - vllm/model_executor/layers/quantization/modelopt.py
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/triton_moe.py
+  - vllm/model_executor/layers/fused_moe/moe_align_block_size.py
+  - vllm/model_executor/layers/fused_moe/modular_kernel.py
+  - vllm/model_executor/layers/fused_moe/config.py
+  - vllm/model_executor/layers/fused_moe/utils.py
+  - vllm/model_executor/layers/fused_moe/fused_moe.py
+  - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+  - vllm/model_executor/models/qwen3_dflash.py
+  - vllm/v1/worker/gpu/spec_decode/
+  - vllm/v1/attention/backends/flash_attn.py
+  - vllm/triton_utils/
+  - vllm/model_executor/models/qwen3_dflash2.py
+  - vllm/platforms/xpu.py
+  - requirements/xpu.txt
+  - tests/models/beam/xpu/
+  - tests/models/test_beam_numerics.py
+  - tests/models/test_beam_construction.py
+  - tests/v1/spec_decode/test_dflash2.py
+  commands:
+    - >-
+      pytest -v -s
+      tests/models/beam/xpu
+      tests/models/test_beam_numerics.py
+      tests/models/test_beam_construction.py
+      tests/v1/spec_decode/test_dflash2.py
+    # Descriptor vs pointer loads at one tile: the first config of the tuned
+    # launches, without timing.
+    - >-
+      VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s
+      tests/models/beam/xpu/test_moe.py::test_descriptor_loads_match_pointer_loads_bitwise

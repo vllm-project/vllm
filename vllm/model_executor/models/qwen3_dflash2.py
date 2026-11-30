@@ -151,7 +151,9 @@ def _grouped_conv(
     group_size: int,
     taps: int,
 ) -> torch.Tensor:
-    if hidden_states.is_cuda:
+    # The Triton kernel runs on CUDA, ROCm and XPU; the torch path below rounds
+    # every intermediate to the activation dtype.
+    if hidden_states.is_cuda or hidden_states.is_xpu:
         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
 
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
@@ -417,7 +419,7 @@ def _score_edges(
     anchor_token_ids: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
-    if candidate_ids.is_cuda:
+    if candidate_ids.is_cuda or candidate_ids.is_xpu:
         return torch.ops.vllm.dflash2_score_edges(
             predecessor_table,
             successor_table,
