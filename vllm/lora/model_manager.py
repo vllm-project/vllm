@@ -797,7 +797,7 @@ class LoRAModelManager:
         sharded MoE wrappers additionally require the dummy rank to be divisible
         by tensor parallel size because they shard W13 along the rank axis.
         """
-        max_rank = self.lora_config.max_lora_rank
+        max_rank: int = self.lora_config.max_lora_rank
         expert_rank = self.lora_config.max_expert_lora_rank
         if expert_rank is not None and any(
             isinstance(module, FusedMoEWithLoRA) for module in self.modules.values()
@@ -963,14 +963,13 @@ class LoRAModelManager:
                 else:
                     self._slice_moe_lora_ep(lora_model, module, module_name)
 
-            if (
-                self.lora_config.max_expert_lora_rank is not None
-                and isinstance(module, FusedMoEWithLoRA)
+            if self.lora_config.max_expert_lora_rank is not None and isinstance(
+                module, FusedMoEWithLoRA
             ):
                 weights = self._get_lora_layer_weights(lora_model, module_name)
                 if weights is None:
                     continue
-                ranks = []
+                ranks: list[int] = []
                 for factors, axis in ((weights.lora_a, -2), (weights.lora_b, -1)):
                     tensors = factors if isinstance(factors, list) else [factors]
                     ranks.extend(t.shape[axis] for t in tensors if t is not None)
