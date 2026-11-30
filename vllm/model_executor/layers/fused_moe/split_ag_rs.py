@@ -35,7 +35,7 @@ def _make_comm_stream(device: torch.device) -> torch.cuda.ExternalStream:
     create.argtypes = [ctypes.POINTER(pointer), ctypes.c_uint32, words]
     destroy = lib.hipStreamDestroy
     destroy.argtypes = [pointer]
-    with torch.cuda.device(device):
+    with torch.accelerator.device_index(device.index):
         compute = torch.cuda.current_stream(device)
         count = (
             torch.cuda.get_device_properties(device).multi_processor_count + 31
@@ -210,7 +210,7 @@ def try_split(
         or getattr(kernel.fused_experts, "_lora_context", None) is not None
     ):
         return None
-    sizes = ctx.dp_metadata.get_chunk_sizes_across_dp_rank()
+    sizes = ctx.dp_metadata.local_sizes
     if not _supports_layout(sizes, hidden.shape[-1], hidden.element_size()):
         return None
     ep = get_ep_group()
