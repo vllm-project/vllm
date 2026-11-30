@@ -436,6 +436,10 @@ class XPUPlatformBase(Platform):
                     "VLLM_BATCH_INVARIANT."
                 )
 
+        cache_config = vllm_config.cache_config
+        if cache_config.enable_extensible_kv_cache is None:
+            cache_config.enable_extensible_kv_cache = False
+
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
             compilation_config.compile_sizes = []
