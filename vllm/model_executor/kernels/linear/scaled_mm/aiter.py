@@ -281,9 +281,8 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
 
         from vllm.platforms.rocm import get_cdna_version
 
-        # shuffle_weight asserts K % 32 == 0. On CDNA3 the bpreshuffle FP8
-        # GEMM also returns NaN or wrong values at K % 64 == 32:
-        # https://github.com/ROCm/aiter/issues/8523
+        # shuffle_weight needs K % 32 == 0; CDNA3 hipb_mm is wrong at
+        # K % 64 == 32 (ROCm/aiter#8523).
         k_align = 64 if get_cdna_version() == 3 else 32
         if not (N >= 16 and N % 16 == 0 and K % k_align == 0):
             return (
