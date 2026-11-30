@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.utils import create_new_process_for_each_test
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -1088,6 +1089,90 @@ def test_gfx942_dsa_topk_kernel_selection(monkeypatch) -> None:
 
     _enable_gfx942_dsa_topk(monkeypatch, enabled=False)
     assert is_supported(**long_row) is False
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
+def test_gfx942_flydsl_decode_topk_warmup_keys(monkeypatch) -> None:
+    """The FlyDSL decode top-k warmup takes one row and the most decode rows
+    the gate admits, only where the gate can pick FlyDSL."""
+    from vllm import _aiter_ops
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        _GFX942_FLYDSL_DECODE_TOP_K_KERNEL as kernel,
+    )
+
+    _enable_gfx942_dsa_topk(monkeypatch)
+    max_rows = _aiter_ops._GFX942_DSA_FLYDSL_MAX_DECODE_ROWS
+    min_len = _aiter_ops._GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN
+    decode = dict(topk_tokens=2048, compress_ratio=1, width=262_144, max_rows=256)
+
+    def warmed_rows(**kwargs) -> list[int]:
+        return [key.num_rows for key in kernel.get_warmup_keys(**kwargs)]
+
+    assert warmed_rows(**decode) == [1, 256]
+    assert warmed_rows(**dict(decode, max_rows=1)) == [1]
+    assert warmed_rows(**dict(decode, max_rows=4 * max_rows)) == [1, max_rows]
+    for kwargs in (
+        dict(decode, width=min_len - 1),
+        dict(decode, compress_ratio=4),
+        dict(decode, topk_tokens=512),
+    ):
+        assert warmed_rows(**kwargs) == [], kwargs
+
+    _enable_gfx942_dsa_topk(monkeypatch, enabled=False)
+    assert warmed_rows(**decode) == []
+    _enable_aiter_topk(monkeypatch)
+    assert warmed_rows(**decode) == []
+
+
+@create_new_process_for_each_test("spawn")
+def _run_gfx942_flydsl_decode_topk_warmup() -> None:
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.utils import jit_monitor
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    flydsl_builds: list[str] = []
+
+    def record(*, backend: str, fn_name: str, **_) -> None:
+        if backend == "FlyDSL":
+            flydsl_builds.append(fn_name)
+
+    jit_monitor._handle_jit_event = record
+    jit_monitor.activate()
+    init_workspace_manager(torch.device("cuda"))
+
+    top_k, width, max_rows = 2048, 262_144, 256
+    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.warmup(
+        topk_tokens=top_k, compress_ratio=1, width=width, max_rows=max_rows
+    )
+    assert flydsl_builds, "the JIT monitor saw no FlyDSL build during warmup"
+    flydsl_builds.clear()
+
+    with torch.inference_mode():
+        for rows in (1, 2, 152, 153, max_rows):
+            logits = torch.randn(rows, width, device="cuda")
+            seq_lens = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+            indices = torch.empty(rows, top_k, dtype=torch.int32, device="cuda")
+            rocm_aiter_ops.indexer_top_k_decode(logits, 1, seq_lens, indices, top_k)
+        torch.accelerator.synchronize()
+    assert not flydsl_builds, flydsl_builds
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
+def test_gfx942_flydsl_decode_topk_warmup_covers_decode(monkeypatch, tmp_path) -> None:
+    """After warmup, no decode batch builds a FlyDSL module, from an empty
+    FlyDSL cache. On 304 CUs AITER moves from its split kernel to its one-block
+    body above 152 rows."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
+        pytest.skip("Requires gfx942 at 304 CUs and AITER's FlyDSL top-k")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "flydsl"))
+    _run_gfx942_flydsl_decode_topk_warmup()
 
 
 def test_aiter_c4a_topk_kernel_selection(monkeypatch) -> None:
