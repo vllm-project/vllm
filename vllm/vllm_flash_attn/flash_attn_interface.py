@@ -312,6 +312,22 @@ def flash_attn_varlen_func(
     assert block_table is None or seqused_k is not None, (
         "seqused_k must be provided if block_table is provided"
     )
+    if (
+        block_table is not None
+        and block_table.ndim == 2
+        and k.ndim == 4
+        and isinstance(max_seqlen_k, int)
+        and not isinstance(max_seqlen_k, bool)
+    ):
+        max_addressable_seqlen_k = block_table.shape[1] * k.shape[1]
+        if max_seqlen_k > max_addressable_seqlen_k:
+            raise ValueError(
+                f"Paged KV cache: max_seqlen_k ({max_seqlen_k}) exceeds the "
+                "capacity addressable by block_table "
+                f"(block_table.shape[1] * page_size = "
+                f"{block_table.shape[1]} * {k.shape[1]} = "
+                f"{max_addressable_seqlen_k})."
+            )
 
     # custom op does not support non-tuple input
     real_window_size: tuple[int, int]
