@@ -282,10 +282,8 @@ def test_bailing_prefill_exports_state_at_checkpoint():
         MambaPrefillCheckpointMetadata,
     )
     from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
+        jit_linear_forward_prefix,
         linear_attention_prefill_and_mix,
-    )
-    from vllm.model_executor.layers.mamba.linear.minimax_linear_attn import (
-        MiniMaxText01LinearKernel,
     )
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -318,7 +316,7 @@ def test_bailing_prefill_exports_state_at_checkpoint():
             slope,
             256,
             decode_fn=lambda q, *_: q.new_zeros(num_decodes, heads * dim),
-            prefix_fn=MiniMaxText01LinearKernel.jit_linear_forward_prefix,
+            prefix_fn=jit_linear_forward_prefix,
         )
         return out[num_decodes:], kv_cache.clone()
 
