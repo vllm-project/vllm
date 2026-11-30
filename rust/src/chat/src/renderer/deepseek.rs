@@ -6,20 +6,19 @@
 //! Official Python reference:
 //! <https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/encoding/encoding_dsv4.py>
 
-mod writer;
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use llm_multimodal::DEEPSEEK_V41_IMAGE_PLACEHOLDER;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use serde_json_fmt::JsonFormat;
 
 use vllm_text::Prompt;
+use vllm_text::tokenizer::DynTokenizer;
 
-use self::writer::DsPromptWriter;
-pub(super) use self::writer::SpecialTokenizer;
 use super::MediaPartSource;
+use super::prompt_writer::{PromptWriter, SpecialTokenizer};
 use crate::EffortValue;
 use crate::error::{Error, Result, bail_invalid_messages};
 use crate::reasoning::ReasoningControl;
@@ -37,6 +36,33 @@ const ASSISTANT_SP_TOKEN: &str = "<｜Assistant｜>";
 const FIM_BEGIN_TOKEN: &str = "<｜fim▁begin｜>";
 const FIM_HOLE_TOKEN: &str = "<｜fim▁hole｜>";
 const FIM_END_TOKEN: &str = "<｜fim▁end｜>";
+
+/// Special tokens the V4.1 template writes.
+const TEMPLATE_TOKENS: [&str; 9] = [
+    BOS_TOKEN,
+    EOS_TOKEN,
+    SYSTEM_SP_TOKEN,
+    USER_SP_TOKEN,
+    ASSISTANT_SP_TOKEN,
+    THINKING_START_TOKEN,
+    THINKING_END_TOKEN,
+    DSML_TOKEN,
+    DEEPSEEK_V41_IMAGE_PLACEHOLDER,
+];
+
+/// Grounding tokens, the only special tokens replayed assistant text keeps,
+/// as deepseek-recipe's `ASSISTANT_SPECIAL_TOKENS`.
+const GROUNDING_TOKENS: [&str; 8] = [
+    "<｜ref｜>",
+    "<｜/ref｜>",
+    "<｜box｜>",
+    "<｜/box｜>",
+    "<｜point｜>",
+    "<｜/point｜>",
+    "<｜polygon｜>",
+    "<｜/polygon｜>",
+];
+
 const REASONING_EFFORT_HIGH: &str = concat!(
     "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n",
     "You MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\n",
@@ -90,6 +116,11 @@ struct RenderedToolSchema<'a> {
     description: Option<&'a str>,
     parameters: &'a Value,
     strict: Option<bool>,
+}
+
+/// Tokenizer for the V4.1 template tokens and the grounding tokens.
+pub(super) fn special_tokenizer(tokenizer: DynTokenizer) -> Result<SpecialTokenizer> {
+    SpecialTokenizer::new(tokenizer, &TEMPLATE_TOKENS, &GROUNDING_TOKENS)
 }
 
 /// Fill-in-the-middle prompt, as vLLM's Python `DeepseekV4Renderer` renders a
@@ -146,7 +177,7 @@ pub(super) fn render_request_with_media_order(
         last_user_like_message_index,
         dialect,
     );
-    let mut out = DsPromptWriter::new(tokenizer);
+    let mut out = PromptWriter::new(tokenizer);
     out.control(BOS_TOKEN);
     let mut media_order = Vec::new();
     if dialect == DsDialect::V41
@@ -486,11 +517,7 @@ fn next_rendered_entry(
 }
 
 /// Render the tool preamble shown to the model for one DeepSeek dialect.
-fn render_tools(
-    out: &mut DsPromptWriter<'_>,
-    tools: &[ChatTool],
-    dialect: DsDialect,
-) -> Result<()> {
+fn render_tools(out: &mut PromptWriter<'_>, tools: &[ChatTool], dialect: DsDialect) -> Result<()> {
     let tool_calls_tag = dialect.tool_calls_tag();
     let invoke_tag = dialect.invoke_tag();
     let parameter_tag = dialect.parameter_tag();
@@ -538,7 +565,7 @@ Otherwise, output directly after </think> with tool calls or final response.
 }
 
 /// Serialize one typed tool schema into the JSON shape embedded in the prompt.
-fn render_tool_schema(out: &mut DsPromptWriter<'_>, tool: &ChatTool) -> Result<()> {
+fn render_tool_schema(out: &mut PromptWriter<'_>, tool: &ChatTool) -> Result<()> {
     out.ordinary(&json_dumps(&RenderedToolSchema {
         name: &tool.name,
         description: tool.description.as_deref(),
@@ -557,7 +584,7 @@ fn is_deferred(tool: &ChatTool) -> bool {
 /// turn with the referenced tools' schemas, as deepseek-recipe does for tools
 /// found by tool search. References keep their order, duplicates included.
 fn write_updated_tool_schemas(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     request: &ChatRequest,
     message_index: usize,
 ) -> Result<()> {
@@ -590,7 +617,7 @@ fn write_updated_tool_schemas(
 
 /// Render a system turn, optionally followed by the V4 tool preamble.
 fn render_system_message(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     content: Option<(usize, &ChatContent)>,
     tools: &[ChatTool],
     dialect: DsDialect,
@@ -608,7 +635,7 @@ fn render_system_message(
 
 /// Developer messages are rendered as user-like turns with optional tools.
 fn render_developer_message(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     message_index: usize,
     content: &ChatContent,
     tools: &[ChatTool],
@@ -630,7 +657,7 @@ fn render_developer_message(
 
 /// Render contiguous user and tool-response messages as one V4 user turn.
 fn render_user_content_block(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     messages: &[ChatMessage],
     message_index: usize,
     tool_call_order: &HashMap<String, usize>,
@@ -705,7 +732,7 @@ fn sorted_tool_response_indices(
 
 /// Render one tool response payload inside a V4 `<tool_result>` block.
 fn write_tool_result(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     content: &ChatContent,
     dialect: DsDialect,
     message_index: usize,
@@ -719,7 +746,7 @@ fn write_tool_result(
 
 /// Append the assistant transition token after a user-like or system turn.
 fn write_assistant_transition(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     opens_thinking: bool,
@@ -735,7 +762,7 @@ fn write_assistant_transition(
 /// Render one assistant turn, including optional reasoning, DSML tool calls,
 /// and the trailing EOS marker.
 fn render_assistant_message(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     emit_thinking_block: bool,
     append_eos: bool,
     content: &[AssistantContentBlock],
@@ -772,7 +799,7 @@ fn render_assistant_message(
 
 /// Render one assistant tool call in DSML XML-like format.
 fn render_tool_call(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     tool_call: &AssistantToolCall,
     dialect: DsDialect,
 ) -> Result<()> {
@@ -790,7 +817,7 @@ fn render_tool_call(
 /// String values are emitted raw with `string="true"`, while all other JSON
 /// values are rendered with JSON syntax and `string="false"`.
 fn encode_arguments_to_dsml(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     tool_call: &AssistantToolCall,
     dialect: DsDialect,
 ) -> Result<()> {
@@ -842,7 +869,7 @@ fn encode_arguments_to_dsml(
 /// position unconditionally (matching the Python encoding's
 /// `IMAGE_PLACEHOLDER`); other dialects reject multimodal parts.
 fn write_chat_content(
-    out: &mut DsPromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     content: &ChatContent,
     dialect: DsDialect,
     message_index: usize,
@@ -857,7 +884,7 @@ fn write_chat_content(
                 }
                 match part {
                     ChatContentPart::ImageUrl { .. } if dialect == DsDialect::V41 => {
-                        out.image();
+                        out.control(DEEPSEEK_V41_IMAGE_PLACEHOLDER);
                         media_order.push(MediaPartSource {
                             message_index,
                             content_part_index: index,
@@ -873,7 +900,7 @@ fn write_chat_content(
 }
 
 /// Write all reasoning blocks in encounter order.
-fn write_assistant_reasoning(out: &mut DsPromptWriter<'_>, content: &[AssistantContentBlock]) {
+fn write_assistant_reasoning(out: &mut PromptWriter<'_>, content: &[AssistantContentBlock]) {
     for block in content {
         if let AssistantContentBlock::Reasoning { text } = block {
             out.assistant(text);
@@ -883,7 +910,7 @@ fn write_assistant_reasoning(out: &mut DsPromptWriter<'_>, content: &[AssistantC
 
 /// Write all visible assistant text blocks in encounter order, joined by a
 /// blank line like any other content parts.
-fn write_assistant_text(out: &mut DsPromptWriter<'_>, content: &[AssistantContentBlock]) {
+fn write_assistant_text(out: &mut PromptWriter<'_>, content: &[AssistantContentBlock]) {
     let texts = content.iter().filter_map(|block| match block {
         AssistantContentBlock::Text { text } => Some(text.as_str()),
         _ => None,
