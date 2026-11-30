@@ -44,6 +44,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     flashinfer_trtllm_fused_allreduce_norm,
     fused_allreduce_gemma_rms_norm,
@@ -124,6 +125,7 @@ from vllm.model_executor.models.utils import (
     spec_decode_needs_target_embed,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.platforms import current_platform
@@ -138,6 +140,7 @@ from .ops.fused_norm_quant import (
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
+from .sequence_parallel import CudaSPFusion, ResidualSPModelMixin, ag_gemm, gemm_rs
 
 
 def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
@@ -293,8 +296,10 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         vllm_config: VllmConfig,
         layer_type: str,
         prefix: str = "",
+        sp_fusion: CudaSPFusion | None = None,
     ) -> None:
         super(Qwen3NextDecoderLayer, self).__init__()
+        self.sp_fusion = sp_fusion if sp_fusion is not None else CudaSPFusion()
 
         config = vllm_config.model_config.hf_text_config
         model_config = vllm_config.model_config
@@ -417,6 +422,58 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 ),
             )
 
+    def _gdn_sp_output(self, x: torch.Tensor) -> torch.Tensor:
+        return gemm_rs(self.linear_attn.out_proj, x, self.sp_fusion.gemm_rs)
+
+    def _forward_residual_sp(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        positions: torch.Tensor,
+        num_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
+        if self.layer_type == "linear_attention":
+            # Both GDN input projections consume the same gathered stream.
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+            hidden_states = self.linear_attn.forward_cuda(
+                hidden_states, output_projection=self._gdn_sp_output
+            )
+        else:
+            attn = self.self_attn
+            qkv = ag_gemm(
+                attn.qkv_proj, hidden_states, num_tokens, self.sp_fusion.ag_gemm
+            )
+            q, k, v, gate = attn._project_qkv_gate(qkv, positions)
+            hidden_states = attn.attn(q, k, v)
+            if gate is not None:
+                hidden_states = fused_sigmoid_gate_mul(hidden_states, gate)
+            hidden_states = gemm_rs(attn.o_proj, hidden_states, self.sp_fusion.gemm_rs)
+
+        if self.layer_scale:
+            hidden_states = hidden_states * (
+                self.attn_layer_scale.to(hidden_states.dtype)[0] + 1
+            )
+
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        assert isinstance(self.mlp, Qwen3NextMLP)
+        gate_up = ag_gemm(
+            self.mlp.gate_up_proj, hidden_states, num_tokens, self.sp_fusion.ag_gemm
+        )
+        hidden_states = gemm_rs(
+            self.mlp.down_proj, self.mlp.act_fn(gate_up), self.sp_fusion.gemm_rs
+        )
+        if self.layer_scale:
+            hidden_states = hidden_states * (
+                self.ffn_layer_scale.to(hidden_states.dtype)[0] + 1
+            )
+        return hidden_states, residual
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -424,6 +481,11 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         positions: torch.Tensor,
         **kwargs: object,
     ):
+        sp_num_tokens = kwargs.pop("sp_num_tokens", None)
+        if isinstance(sp_num_tokens, int):
+            return self._forward_residual_sp(
+                hidden_states, residual, positions, sp_num_tokens
+            )
         if self.use_attn_reduce_scatter_for_moe:
             return super().forward(hidden_states, residual, positions, **kwargs)
 
@@ -485,7 +547,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         return hidden_states, residual
 
 
-class Qwen3_5Model(nn.Module, EagleModelMixin):
+class Qwen3_5Model(nn.Module, EagleModelMixin, ResidualSPModelMixin):
     # Qwen3.5 ships the GDN in_proj checkpoints separately (qwen3-next
     # pre-fuses them); fuse them on top of the qwen3-next QKV/gate_up mapping.
     hf_to_vllm_mapper = Qwen3NextModel.hf_to_vllm_mapper | WeightsMapper(
@@ -525,11 +587,14 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        self._init_residual_sp(vllm_config)
+
         def get_layer(prefix: str):
             return Qwen3_5DecoderLayer(
                 vllm_config,
                 layer_type=config.layer_types[extract_layer_index(prefix)],
                 prefix=prefix,
+                sp_fusion=self.residual_sp_fusion,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -576,6 +641,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         if (
             residual is not None
             and self.mlp_output_is_partial
+            and self.residual_sp_num_tokens is None
             and layer_idx in self.aux_hidden_state_layers
         ):
             # hidden_states is an un-reduced TP partial; the aux capture needs
@@ -604,7 +670,10 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             residual = intermediate_tensors["residual"]
 
         full_num_tokens = positions.shape[-1]
-        if self.use_sequence_parallel and get_pp_group().is_first_rank:
+        self._update_residual_sp(full_num_tokens)
+        residual_sp_active = self.residual_sp_num_tokens is not None
+        use_sequence_parallel = self.use_sequence_parallel or residual_sp_active
+        if use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
@@ -616,6 +685,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
                 positions=positions,
                 hidden_states=hidden_states,
                 residual=residual,
+                sp_num_tokens=self.residual_sp_num_tokens,
             )
             self._maybe_add_hidden_state(
                 aux_hidden_states, layer_idx + 1, hidden_states, residual
@@ -625,7 +695,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
-        if self.mlp_output_is_partial:
+        if self.mlp_output_is_partial and not residual_sp_active:
             # The last layer's MLP/MoE output is an un-reduced TP partial;
             # fuse its all-reduce into the final norm.
             hidden_states, _ = fused_allreduce_gemma_rms_norm(
@@ -633,7 +703,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             )
         else:
             hidden_states, _ = self.norm(hidden_states, residual)
-        if self.use_sequence_parallel:
+        if use_sequence_parallel:
             if aux_hidden_states:
                 hidden_size = hidden_states.shape[-1]
                 hidden_states = torch.cat([hidden_states, *aux_hidden_states], dim=-1)
