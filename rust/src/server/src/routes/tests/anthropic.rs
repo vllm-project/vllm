@@ -239,6 +239,46 @@ async fn messages_and_count_tokens_share_schema_validation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn messages_with_media_use_default_mm_lora() {
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png",
+        "data": TINY_PNG_DATA_URI.strip_prefix("data:image/png;base64,").unwrap()
+    }});
+    let cases = [
+        (json!([{"role": "user", "content": [image]}]), Some("image")),
+        (
+            json!([
+                {"role": "user", "content": "Weather?"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "weather", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": [image]}]}
+            ]),
+            Some("image"),
+        ),
+        (json!([{"role": "user", "content": "hello"}]), None),
+    ];
+    let expected_loras = cases.each_ref().map(|(_, lora)| *lora);
+    let (mut app, engine_task) = test_app_with_default_image_lora(expected_loras, |request| {
+        if request.lora_request.is_some() {
+            let features = request.mm_features.as_ref().unwrap();
+            assert_eq!(features.len(), 1);
+            assert_eq!(features[0].modality, MmModality::Image);
+            assert!(features[0].data.as_ref().is_some_and(|data| !data.is_empty()));
+        }
+    })
+    .await;
+
+    for (messages, expected_lora) in cases {
+        let model = "Qwen/Qwen1.5-0.5B-Chat";
+        let body = json!({"model": model, "messages": messages, "max_tokens": 8});
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["model"], expected_lora.unwrap_or(model));
+    }
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn messages_forwards_watermarking_and_custom_args_to_engine() {
     let custom_args = json!({"session_id": "body-session", "example_arg": ["label", 42, 0.5]});
     let mut body = messages_request();
