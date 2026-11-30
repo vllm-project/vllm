@@ -2,11 +2,11 @@
 
 ## Overview
 
-<!-- State the problem and its cause (for features and refactors, the motivation; for performance, the bottleneck), then how this change addresses it. Do not just describe the change. For bug fixes, give the root-cause analysis here: what caused the problem, how it was identified, and why the fix addresses it. Keep it concise. Link relevant issues and PRs. -->
+<!-- State the problem and its cause (for features and refactors, the motivation; for performance, the bottleneck), then how this change addresses it. For bug fixes, give the root-cause analysis here: what caused the problem, how it was identified, and why the fix addresses it. Keep it concise. Link relevant issues and PRs. -->
 
 ## Claims
 
-<!-- State the accomplishments in a few concrete, verifiable bullets: speedups, feature support, bug fixes, etc. Do not restate the Overview. -->
+<!-- State the accomplishments in a few concrete, verifiable bullets: speedups, feature support, bug fixes, etc. -->
 
 ## Validation
 
