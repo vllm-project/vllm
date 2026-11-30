@@ -35,7 +35,7 @@ use crate::lora::LoraModelResolution;
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
     ChatCompletionStreamChoice, ChatCompletionStreamPrompt, ChatCompletionStreamResponse,
-    ChatMessageDelta,
+    ChatMessageDelta, StreamUsage,
 };
 use crate::routes::openai::utils::choices::{
     ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
@@ -184,7 +184,11 @@ impl ChoiceChunk for ChatCompletionStreamResponse {
 
     fn final_usage_mut(&mut self) -> Option<&mut Usage> {
         // OpenAI's final usage chunk is the one chunk without choices.
-        self.choices.is_empty().then_some(self.usage.as_mut()).flatten()
+        if self.choices.is_empty() {
+            self.usage.as_mut().map(StreamUsage::usage_mut)
+        } else {
+            None
+        }
     }
 
     fn clear_metrics(&mut self) {
@@ -434,7 +438,7 @@ async fn chat_completion_chunk_stream(
         ($chunk:expr) => {{
             let mut chunk = $chunk;
             if include_continuous_usage {
-                chunk.usage = Some(continuous_usage.to_usage());
+                chunk.usage = Some(StreamUsage::Full(continuous_usage.to_usage()));
             }
             y.yield_ok(chunk).await;
         }};
@@ -694,7 +698,7 @@ fn usage_chunk(
     system_fingerprint: Option<String>,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
-    chunk.usage = Some(usage);
+    chunk.usage = Some(StreamUsage::Final(usage));
     chunk.metrics = metrics.map(Into::into);
     chunk.system_fingerprint = system_fingerprint;
     chunk
@@ -984,6 +988,24 @@ mod tests {
         ApiServerOptions, ChatCompletionStreamResponse, ResponseOptions, StreamResponseEnvelope,
         block_delta_chunk, chat_completion_chunk_stream, final_chunk,
     };
+
+    #[test]
+    fn final_chunk_serializes_null_kv_without_params() {
+        let chunk = final_chunk(
+            &stream_envelope(),
+            FinishReason::stop_eos(),
+            false,
+            None,
+            None,
+        )
+        .expect("finish reason is valid");
+        let value = serde_json::to_value(&chunk).expect("chunk serializes");
+        assert_eq!(
+            value.get("kv_transfer_params"),
+            Some(&json!(null)),
+            "{value}"
+        );
+    }
 
     /// Terminal usage with the given engine-level counts and zero reasoning tokens.
     fn done_usage(
@@ -2036,5 +2058,86 @@ mod tests {
                 assert_eq!(json["completion_tokens_details"], expected);
             }
         }
+    }
+
+    /// Python serializes the choice-less terminal usage chunk with
+    /// `exclude_none=True`, so unset `*_details` are omitted there, while usage
+    /// attached to chunks that carry choices keeps them as explicit `null`.
+    #[tokio::test]
+    async fn usage_chunk_omits_unset_details_only_without_choices() {
+        let stream = stream::iter(vec![
+            Ok(ChatEvent::Start {
+                prompt_token_ids: vec![].into(),
+                prompt_logprobs: None,
+            }),
+            Ok(ChatEvent::BlockDelta {
+                index: 0,
+                kind: AssistantBlockKind::Text,
+                delta: "answer".to_string(),
+                token_count: None,
+            }),
+            Ok(ChatEvent::Done {
+                message: Default::default(),
+                usage: done_usage(1, 1, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
+                finish_reason: FinishReason::stop_eos(),
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
+            }),
+        ]);
+
+        let chunks = chat_completion_chunk_stream(
+            stream,
+            None,
+            "chatcmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            false,
+            ResponseOptions {
+                include_usage: true,
+                include_continuous_usage: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("stream chunks");
+
+        let values = chunks
+            .iter()
+            .map(|chunk| serde_json::to_value(chunk).expect("serialize chunk"))
+            .collect::<Vec<_>>();
+
+        let terminal = values.last().expect("terminal chunk");
+        assert!(
+            terminal["choices"].as_array().expect("choices").is_empty(),
+            "{terminal}"
+        );
+        assert_eq!(
+            terminal["usage"],
+            json!({"prompt_tokens": 1, "total_tokens": 2, "completion_tokens": 1}),
+            "{terminal}"
+        );
+
+        let with_choices = values
+            .iter()
+            .find(|value| {
+                !value["choices"].as_array().expect("choices").is_empty()
+                    && value.get("usage").is_some()
+            })
+            .expect("continuous usage chunk");
+        assert_eq!(
+            with_choices["usage"]["completion_tokens_details"],
+            json!(null),
+            "{with_choices}"
+        );
     }
 }
