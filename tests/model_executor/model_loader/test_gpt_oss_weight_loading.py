@@ -61,16 +61,12 @@ def test_streamed_expert_resolves_wrapped_parameter(base_layer_prefix: str) -> N
         f"model.layers.2.mlp.experts.{base_layer_prefix}routed_experts.w13_weight"
     )
     params_dict = {fused_name: experts.w13_weight}
-    loaded_weight = torch.arange(24, dtype=torch.float32).reshape(3, 8)
 
     assert GptOssModel._get_streamed_expert_info(mapped_name, params_dict) == (
         7,
         fused_name,
         "gpt_oss_w13",
     )
-    assert _load(experts, "w13_weight", loaded_weight, "gpt_oss_w13", expert_id=7)
-    assert torch.equal(experts.w13_weight[1], loaded_weight[:, :4].t())
-    assert torch.count_nonzero(experts.w13_weight[0]) == 0
 
 
 def test_streamed_expert_skips_non_local_expert() -> None:

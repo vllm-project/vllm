@@ -341,6 +341,8 @@ class GptOssRoutedExperts(RoutedExperts):
         expert_id: int,
     ) -> bool:
         """Load one checkpoint expert tensor through its parameter's loader."""
+        if self._map_global_expert_id_to_local_expert_id(expert_id) == -1:
+            return False  # before online quantization does any work
         param = getattr(self, param_name)
         if not param_name.endswith("_bias") and self._checkpoint_is_transposed():
             # before the loader, as online quantization wraps it
@@ -503,6 +505,16 @@ class GptOssModel(nn.Module, EagleModelMixin):
             self.norm = RMSNorm(self.config.hidden_size, eps=1e-5)
         else:
             self.norm = PPMissingLayer()
+        # its loader skips the 128 -> 64 scale-grid refinement of FP8 blocks
+        if any(
+            getattr(m, "quantizes_on_load", False)
+            and getattr(m.quant_method, "block_quant", False)
+            for m in self.modules()
+        ):
+            raise NotImplementedError(
+                "gpt-oss does not support online FP8 block quantization with "
+                "VLLM_RELOAD_MODE=direct"
+            )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], self.config.hidden_size
         )
@@ -1158,8 +1170,6 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
     def _load_weights_other(
         self,
-        ep_rank_end: int,
-        ep_rank_start: int,
         weights: Iterable[tuple[str, torch.Tensor]],
         stacked_params_mapping: list[tuple[str, str, str]],
     ) -> set[str]:
@@ -1239,7 +1249,8 @@ class GptOssModel(nn.Module, EagleModelMixin):
         shard_id = _GPT_OSS_STREAMED_EXPERT_SUFFIX_TO_SHARD.get(param_name)
         if shard_id is None or ".mlp.experts." not in name:
             return None
-        return self.get_submodule(module_name), param_name, shard_id
+        experts = typing.cast(GptOssRoutedExperts, self.get_submodule(module_name))
+        return experts, param_name, shard_id
 
     def _try_load_streamed_expert(
         self,
@@ -1254,7 +1265,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
         expert_id, fused_name, shard_id = expert_info
         module_name, param_name = fused_name.rsplit(".", 1)
-        experts = self.get_submodule(module_name)
+        experts = typing.cast(GptOssRoutedExperts, self.get_submodule(module_name))
         if experts.load_expert(param_name, loaded_weight, shard_id, expert_id):
             loaded_params.add(fused_name)
         return True
@@ -1310,8 +1321,6 @@ class GptOssModel(nn.Module, EagleModelMixin):
             )
         else:
             return self._load_weights_other(
-                ep_rank_end,
-                ep_rank_start,
                 weights,
                 stacked_params_mapping,
             )
