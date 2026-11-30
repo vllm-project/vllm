@@ -1116,6 +1116,7 @@ async fn generate_forwards_preprocessed_multimodal_features() {
                         length: 2,
                         mm_hash: Some("image-hash-a".to_string()),
                         is_embed: vec![true, false],
+                        metadata: None,
                     },
                 )),
                 mime_type: String::new(),
@@ -1167,6 +1168,7 @@ fn preprocessed_grpc_media(
                 length,
                 mm_hash: Some(identifier.to_string()),
                 is_embed: Vec::new(),
+                metadata: None,
             },
         )),
         mime_type: String::new(),
@@ -4304,8 +4306,39 @@ async fn render_raw_chat_uses_proto_mm_payload_only() {
 }
 
 #[tokio::test]
+async fn render_raw_chat_metadata_payload_returns_processor_metadata_without_kwargs() {
+    let body = serde_json::json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}},
+            {"type": "text", "text": "Describe"}
+        ]}],
+    });
+    let rendered = render_raw(
+        &multimodal_render_service(),
+        pb::RenderRequest {
+            api: pb::Api::Chat as i32,
+            body: serde_json::to_vec(&body).unwrap(),
+            mm_payload: pb::MmPayload::Metadata as i32,
+        },
+    )
+    .await
+    .expect("Qwen test processor has keep-on-CPU metadata");
+
+    let [item] = rendered.media.as_slice() else {
+        panic!("expected one image")
+    };
+    let Some(pb::media_item::Source::Features(features)) = &item.source else {
+        panic!("expected preprocessed features");
+    };
+    assert_eq!(features.kwargs, None);
+    let metadata = crate::mm_wire::decode_kwargs(features.metadata.as_ref().unwrap()).unwrap();
+    assert_eq!(metadata.keys().collect::<Vec<_>>(), vec!["image_grid_thw"]);
+}
+
+#[tokio::test]
 async fn render_raw_chat_rejects_unknown_mm_payload() {
-    for mm_payload in [3, 999] {
+    for mm_payload in [4, 999] {
         let status = render_raw(
             &render_service(),
             pb::RenderRequest {

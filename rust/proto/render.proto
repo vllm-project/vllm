@@ -46,7 +46,9 @@ enum MmPayload {
   MM_PAYLOAD_TENSORS = 1;
   // Keep hashes and placeholder ranges, without inline kwargs tensors.
   MM_PAYLOAD_NONE = 2;
-  // TODO: MM_PAYLOAD_METADATA, matching Python's mm_payload: "metadata" (#65018).
+  // Keep hashes, placeholder ranges, and processor metadata, without inline
+  // kwargs tensors. This is for encode/prefill disaggregation.
+  MM_PAYLOAD_METADATA = 3;
 }
 
 message RenderRequest {
@@ -69,10 +71,11 @@ message RenderResponse {
   //   constraint: the body's, or the output grammar the tool-call parser built
   //   around it.
   // - `media` holds the preprocessed media items, ordered by their placeholder
-  //   ranges in `token_ids`. Their inline kwargs total at most 16 MiB, the
-  //   most Inference.Generate accepts; larger media fail with
-  //   RESOURCE_EXHAUSTED. Such responses exceed the 4 MiB default receive
-  //   limit of many gRPC clients.
+  //   ranges in `token_ids`. TENSORS includes inline kwargs, METADATA includes
+  //   only the processor metadata that prefill needs, and NONE includes neither.
+  //   Inline kwargs total at most 16 MiB, the most Inference.Generate accepts;
+  //   larger media fail with RESOURCE_EXHAUSTED. Such responses exceed the 4
+  //   MiB default receive limit of many gRPC clients.
   // - `engine_reasoning_gate` carries the reasoning state of the prompt and
   //   the chat template kwargs that rendered it.
   // - The sampling, decoding and stopping settings are those of the body,

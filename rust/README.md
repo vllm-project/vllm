@@ -213,8 +213,13 @@ Pass `--grpc-port` to also serve the `vllm.Render` gRPC service on `--host`.
 `Render.RenderChat` accepts a typed chat request; `Render.Render` accepts a raw
 JSON body with `API_CHAT`. The raw RPC's `mm_payload` enum alone controls media
 output: unspecified and `MM_PAYLOAD_TENSORS` include inline tensors;
-`MM_PAYLOAD_NONE` retains hashes and placeholder ranges only. JSON
-`mm_payload` and `return_mm_kwargs` do not select the gRPC output mode.
+`MM_PAYLOAD_METADATA` includes processor metadata such as `image_grid_thw`,
+but not tensors; and `MM_PAYLOAD_NONE` retains hashes and placeholder ranges
+only. `METADATA` is for encode/prefill disaggregation and requires metadata for
+every media modality. JSON `mm_payload` and `return_mm_kwargs` do not select
+the gRPC output mode. Only `TENSORS` media can be forwarded directly to
+`Inference.Generate`; metadata-only media needs the worker-side support tracked
+in #66093.
 
 `Render.Render` returns the `GenerateRequest` to send to `Inference.Generate`:
 prompt token IDs, the structured-output constraint, reasoning gate,

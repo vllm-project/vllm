@@ -4,6 +4,7 @@
 //! gRPC `Render` service: engine-free chat rendering, the gRPC
 //! counterpart of the HTTP render API.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -107,11 +108,11 @@ async fn render(
         }
     }
 
-    let omit_media_kwargs =
-        match enum_from_proto::<pb::MmPayload>(request.mm_payload, "mm_payload")? {
-            pb::MmPayload::Unspecified | pb::MmPayload::Tensors => false,
-            pb::MmPayload::None => true,
-        };
+    let media_payload = match enum_from_proto::<pb::MmPayload>(request.mm_payload, "mm_payload")? {
+        pb::MmPayload::Unspecified | pb::MmPayload::Tensors => media::RenderMmPayload::Tensors,
+        pb::MmPayload::Metadata => media::RenderMmPayload::Metadata,
+        pb::MmPayload::None => media::RenderMmPayload::None,
+    };
 
     // Parse exactly as the HTTP extractor does, so a body gets the same result
     // and error on both protocols.
@@ -134,7 +135,7 @@ async fn render(
         engine_reasoning_gate,
         media,
         generation,
-    } = prepare_and_render_chat(state, chat_request, None, omit_media_kwargs).await?;
+    } = prepare_and_render_chat(state, chat_request, None, media_payload).await?;
     let mut generate_request = pb::GenerateRequest {
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
             ids: prompt_token_ids,
@@ -172,7 +173,11 @@ async fn render_chat(
         state,
         chat_request,
         requested_structured_output,
-        omit_media_kwargs,
+        if omit_media_kwargs {
+            media::RenderMmPayload::None
+        } else {
+            media::RenderMmPayload::Tensors
+        },
     )
     .await?;
 
@@ -198,7 +203,7 @@ async fn prepare_and_render_chat(
     state: &impl RenderContext,
     chat_request: ChatRequest,
     requested_structured_output: Option<pb::StructuredOutput>,
-    omit_media_kwargs: bool,
+    media_payload: media::RenderMmPayload,
 ) -> Result<RenderedChat, Status> {
     let structured_outputs = chat_request.sampling_params.structured_outputs.clone();
 
@@ -219,8 +224,9 @@ async fn prepare_and_render_chat(
     }
     let mut text_request = prepared.text_request;
     let media: Vec<pb::MediaItem> = (prepared.generate_request.mm_features.into_iter().flatten())
-        .map(|feature| media::feature_to_proto(feature, !omit_media_kwargs))
+        .map(|feature| media::feature_to_proto(feature, media_payload))
         .try_collect()?;
+    validate_metadata_payload(&media, media_payload)?;
     // Fail here rather than in Inference.Generate, which rejects the same media.
     media::check_inline_kwargs_size(
         media
@@ -276,6 +282,34 @@ async fn prepare_and_render_chat(
         media,
         generation,
     })
+}
+
+fn validate_metadata_payload(
+    media: &[pb::MediaItem],
+    payload: media::RenderMmPayload,
+) -> Result<(), Status> {
+    if payload != media::RenderMmPayload::Metadata {
+        return Ok(());
+    }
+
+    let mut has_metadata = HashMap::<i32, bool>::new();
+    for item in media {
+        let metadata = matches!(
+            &item.source,
+            Some(pb::media_item::Source::Features(features)) if features.metadata.is_some()
+        );
+        has_metadata
+            .entry(item.modality)
+            .and_modify(|present| *present |= metadata)
+            .or_insert(metadata);
+    }
+    if has_metadata.values().all(|present| *present) {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(
+            "mm_payload=METADATA requires metadata for every media modality; render with TENSORS instead",
+        ))
+    }
 }
 
 // ========================================================================================
@@ -603,5 +637,24 @@ mod tests {
                 tonic::Code::InvalidArgument
             );
         }
+    }
+
+    #[test]
+    fn metadata_payload_rejects_a_modality_without_metadata() {
+        let media = [pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::Features(
+                pb::PreprocessedMediaFeatures {
+                    identifier: "image".to_owned(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        }];
+
+        let error = validate_metadata_payload(&media, media::RenderMmPayload::Metadata)
+            .expect_err("metadata is missing");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("requires metadata"));
     }
 }

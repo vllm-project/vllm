@@ -50,16 +50,20 @@ Choose returned multimodal data with the **proto `mm_payload` field**:
 | Value | Returned media |
 | --- | --- |
 | `MM_PAYLOAD_UNSPECIFIED` (default) | Same as `MM_PAYLOAD_TENSORS`. |
-| `MM_PAYLOAD_TENSORS` | Preprocessed inline tensors, hashes, and placeholder ranges. |
+| `MM_PAYLOAD_TENSORS` | Preprocessed inline tensors, processor metadata when available, hashes, and placeholder ranges. |
+| `MM_PAYLOAD_METADATA` | Processor metadata, hashes, and placeholder ranges, without inline tensors. |
 | `MM_PAYLOAD_NONE` | Hashes and placeholder ranges, without inline tensors. |
 
 The JSON body's `mm_payload` and `return_mm_kwargs` fields do not select the
 gRPC output mode. `MM_PAYLOAD_NONE` is useful for routing on the prompt layout;
 its media cannot be forwarded directly to `Inference.Generate` without tensor
-data. Metadata-only mode is currently available on the Python HTTP render routes
-([#65018](https://github.com/vllm-project/vllm/pull/65018)). The Rust gRPC
-service rejects unknown enum values. The existing typed `Render.RenderChat` RPC keeps its
-`omit_media_kwargs` boolean unchanged.
+data. `MM_PAYLOAD_METADATA` contains the MessagePack-encoded, `keep_on_cpu`
+subset of each processor item (for example `image_grid_thw`). It is intended
+for encode/prefill disaggregation, rejects a request with a modality that has
+no metadata, and cannot yet be forwarded to `Inference.Generate`; worker-side
+support is tracked in #66093. The service rejects unknown enum values. The
+existing typed `Render.RenderChat` RPC keeps its `omit_media_kwargs` boolean
+unchanged.
 
 The response returns `generate_request`, the `GenerateRequest` to send to
 `Inference.Generate`. It holds the prompt token IDs, the effective

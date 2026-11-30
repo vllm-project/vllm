@@ -10,7 +10,9 @@ use tonic::Status;
 use url::Url;
 use vllm_chat::MediaContentPart;
 use vllm_chat::multimodal::MultimodalInput;
-use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
+use vllm_engine_core_client::protocol::multimodal::{
+    MmFeatureSpec, MmField, MmKwargsItem, MmModality, PlaceholderRange,
+};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 
 use super::convert::proto_struct_to_json;
@@ -18,6 +20,14 @@ use super::pb;
 
 /// Maximum total serialized kwargs size accepted in one gRPC request.
 const MAX_INLINE_MM_BYTES: usize = 16 * 1024 * 1024;
+
+/// The media portion selected for a raw `Render` response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RenderMmPayload {
+    Tensors,
+    Metadata,
+    None,
+}
 
 /// Adapt a request containing either raw media or preprocessed features.
 ///
@@ -142,16 +152,27 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
     Ok(fps)
 }
 
-/// Convert one prepared feature into the preprocessed-media form accepted by
-/// [`from_proto`]. Without `include_kwargs`, the processed tensors are left
-/// out and only the hash and placeholder range remain.
+/// Convert one prepared feature into the preprocessed-media form returned by
+/// `Render`. Metadata contains only the processor fields that stay on CPU.
 pub(super) fn feature_to_proto(
     feature: MmFeatureSpec,
-    include_kwargs: bool,
+    payload: RenderMmPayload,
 ) -> Result<pb::MediaItem, Status> {
-    let kwargs = match feature.data.filter(|_| include_kwargs) {
-        Some(data) => Some(crate::mm_wire::encode_kwargs(&data).map_err(Status::internal)?),
-        None => None,
+    let metadata = match payload {
+        RenderMmPayload::None => None,
+        RenderMmPayload::Tensors | RenderMmPayload::Metadata => feature
+            .data
+            .as_ref()
+            .and_then(metadata_from_kwargs)
+            .map(|data| crate::mm_wire::encode_kwargs(&data).map_err(Status::internal))
+            .transpose()?,
+    };
+    let kwargs = match payload {
+        RenderMmPayload::Tensors => feature
+            .data
+            .map(|data| crate::mm_wire::encode_kwargs(&data).map_err(Status::internal))
+            .transpose()?,
+        RenderMmPayload::Metadata | RenderMmPayload::None => None,
     };
     let is_embed = match &feature.mm_position.is_embed {
         Some(mask) => crate::mm_wire::mask_to_bools(mask).map_err(Status::internal)?,
@@ -171,10 +192,28 @@ pub(super) fn feature_to_proto(
                 length: feature.mm_position.length as u64,
                 mm_hash: feature.mm_hash,
                 is_embed,
+                metadata,
             },
         )),
         ..Default::default()
     })
+}
+
+fn metadata_from_kwargs(kwargs: &MmKwargsItem) -> Option<MmKwargsItem> {
+    let metadata: MmKwargsItem = kwargs
+        .iter()
+        .filter(|(_, elem)| keep_on_cpu(&elem.field))
+        .map(|(key, elem)| (key.clone(), elem.clone()))
+        .collect();
+    (!metadata.is_empty()).then_some(metadata)
+}
+
+fn keep_on_cpu(field: &MmField) -> bool {
+    match field {
+        MmField::Batched(field) => field.keep_on_cpu,
+        MmField::Flat(field) => field.keep_on_cpu,
+        MmField::Shared(field) => field.keep_on_cpu,
+    }
 }
 
 /// Reject inline kwargs totalling more than one gRPC request may carry.
@@ -326,6 +365,69 @@ mod tests {
                 },
             )),
             ..Default::default()
+        }
+    }
+
+    fn feature_with_metadata() -> MmFeatureSpec {
+        MmFeatureSpec {
+            data: Some(BTreeMap::from([
+                (
+                    "pixel_values".to_owned(),
+                    MmFieldElem {
+                        data: Some(MmKwargValue::Tensor(
+                            WireTensor::from_f32(vec![2], vec![1.0, 2.0]).unwrap(),
+                        )),
+                        field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+                    },
+                ),
+                (
+                    "image_grid_thw".to_owned(),
+                    MmFieldElem {
+                        data: Some(MmKwargValue::Tensor(
+                            WireTensor::from_i64(vec![3], vec![1, 16, 16]).unwrap(),
+                        )),
+                        field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+                    },
+                ),
+            ])),
+            modality: MmModality::Image,
+            identifier: "image-id".to_owned(),
+            mm_hash: Some("image-hash".to_owned()),
+            mm_position: PlaceholderRange {
+                offset: 3,
+                length: 4,
+                is_embed: None,
+            },
+        }
+    }
+
+    #[test]
+    fn render_payloads_split_processor_metadata_from_tensors() {
+        let tensors = feature_to_proto(feature_with_metadata(), RenderMmPayload::Tensors).unwrap();
+        let metadata =
+            feature_to_proto(feature_with_metadata(), RenderMmPayload::Metadata).unwrap();
+        let none = feature_to_proto(feature_with_metadata(), RenderMmPayload::None).unwrap();
+
+        let tensors = preprocessed_features(&tensors);
+        let metadata = preprocessed_features(&metadata);
+        let none = preprocessed_features(&none);
+
+        assert!(tensors.kwargs.is_some());
+        assert_eq!(metadata.kwargs, None);
+        assert_eq!(none.kwargs, None);
+        assert_eq!(none.metadata, None);
+        assert_eq!(tensors.metadata, metadata.metadata);
+
+        let full = crate::mm_wire::decode_kwargs(tensors.kwargs.as_ref().unwrap()).unwrap();
+        let metadata = crate::mm_wire::decode_kwargs(metadata.metadata.as_ref().unwrap()).unwrap();
+        assert_eq!(full.len(), 2);
+        assert_eq!(metadata.keys().collect::<Vec<_>>(), vec!["image_grid_thw"]);
+    }
+
+    fn preprocessed_features(item: &pb::MediaItem) -> &pb::PreprocessedMediaFeatures {
+        match item.source.as_ref() {
+            Some(pb::media_item::Source::Features(features)) => features,
+            _ => panic!("expected preprocessed features"),
         }
     }
 

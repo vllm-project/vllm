@@ -311,4 +311,8 @@ message PreprocessedMediaFeatures {
   uint64 length = 4;
   optional string mm_hash = 5;
   repeated bool is_embed = 6;
+  // MessagePack-encoded processor metadata (for example `image_grid_thw`).
+  // It is the keep-on-CPU subset of `kwargs`, and lets a prefill worker place
+  // encoder embeddings received through an external transfer mechanism.
+  optional bytes metadata = 7;
 }
