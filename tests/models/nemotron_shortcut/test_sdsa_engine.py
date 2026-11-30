@@ -26,6 +26,34 @@ rng = random.Random(0)
 # Two prompts of at most K tokens, and one of 3K tokens, prefilled in chunks.
 # The last token id is the image token, so the prompts do not use it.
 PROMPTS = [[rng.randrange(VOCAB - 1) for _ in range(n)] for n in (300, K - 8, 3000)]
+# Decode context parallelism: two long prompts and a short one, then two that
+# share the first one's prefix.
+LONG = [[rng.randrange(VOCAB - 1) for _ in range(n)] for n in (3000, 2500, 300)]
+SHARED = [
+    LONG[0][:2560] + [rng.randrange(VOCAB - 1) for _ in range(n)] for n in (99, 120)
+]
+
+
+def save_tiny_checkpoint(path) -> None:
+    """The model's config.json: 2 x (3 GDP layers, an attention layer), MTP."""
+    # No MoE layers: router near-ties would flip experts between the two runs.
+    layers = ["linear_attention"] * 3 + ["full_attention"]
+    text = make_config(
+        layer_types=layers * 2,
+        vocab_size=VOCAB,
+        hidden_size=1024,
+        num_attention_heads=8,
+        head_dim=256,
+        # GDP's kernels take 64-dim heads and 128-dim keys.
+        gdp_num_heads=8,
+        gdp_num_groups=8,
+        gdp_head_dim=64,
+        gdp_key_head_dim=128,
+        max_position_embeddings=4096,
+        num_nextn_predict_layers=1,
+        tie_word_embeddings=False,
+    )
+    save_checkpoint_config(path, text, image_token_id=VOCAB - 1)
 
 
 def refit_weight_buckets(model: torch.nn.Module) -> None:
@@ -44,6 +72,7 @@ def refit_weight_buckets(model: torch.nn.Module) -> None:
 def run(path, index_topk, **kwargs) -> tuple[list, dict]:
     """Greedy outputs for PROMPTS at TP2, with SDSA (`index_topk`) or full
     attention (None), and the engine's metrics."""
+    generate = kwargs.pop("generate", None)  # outputs of other prompts
     with VllmRunner(
         str(path),
         trust_remote_code=True,  # the checkpoint's config is remote code
@@ -63,6 +92,8 @@ def run(path, index_topk, **kwargs) -> tuple[list, dict]:
         vllm.llm.apply_model(realistic_weights)
         if index_topk is not None:
             vllm.llm.apply_model(refit_weight_buckets)
+        if generate is not None:
+            return generate(vllm.llm), {m.name: m for m in vllm.llm.get_metrics()}
         params = SamplingParams(
             temperature=0, max_tokens=256, logprobs=5, prompt_logprobs=0
         )
@@ -86,24 +117,7 @@ def test_sdsa_engine(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     # apply_model sends realistic_weights to the workers by pickle.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    # No MoE layers: router near-ties would flip experts between the two runs.
-    layers = ["linear_attention"] * 3 + ["full_attention"]
-    text = make_config(
-        layer_types=layers * 2,
-        vocab_size=VOCAB,
-        hidden_size=1024,
-        num_attention_heads=8,
-        head_dim=256,
-        # GDP's kernels take 64-dim heads and 128-dim keys.
-        gdp_num_heads=8,
-        gdp_num_groups=8,
-        gdp_head_dim=64,
-        gdp_key_head_dim=128,
-        max_position_embeddings=4096,
-        num_nextn_predict_layers=1,
-        tie_word_embeddings=False,
-    )
-    save_checkpoint_config(tmp_path, text, image_token_id=VOCAB - 1)
+    save_tiny_checkpoint(tmp_path)
 
     mtp = {"method": "mtp", "num_speculative_tokens": 2}
     sdsa, metrics = run(tmp_path, K, speculative_config=mtp)
@@ -125,3 +139,82 @@ def test_sdsa_engine(tmp_path, monkeypatch) -> None:
         name_1="full",
     )
     assert metrics["vllm:spec_decode_num_accepted_tokens"].value > 0
+
+
+def long_then_shared(llm) -> list:
+    """Greedy outputs of LONG (chunked; prompt logprobs, prefill rows, for all
+    but the first: a request with them reads no cache), then of SHARED, which
+    hit the first one's cached prefix and prefill in one step past the prefill
+    gather's capacity under DCP (so as one-row decodes)."""
+    greedy = dict(temperature=0, max_tokens=48, logprobs=1)
+    params = [SamplingParams(**greedy)]
+    params += [SamplingParams(**greedy, prompt_logprobs=0) for _ in range(2)]
+    outputs = llm.generate([{"prompt_token_ids": p} for p in LONG], params)
+    shared = [{"prompt_token_ids": p} for p in SHARED]
+    return outputs + llm.generate(shared, SamplingParams(**greedy))
+
+
+def run_dcp(path, dcp: int) -> tuple[list, dict]:
+    """long_then_shared over `dcp` DCP ranks, with MTP, FULL decode CUDA
+    graphs and prefix caching."""
+    return run(
+        path,
+        K,
+        generate=long_then_shared,
+        decode_context_parallel_size=dcp,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 2},
+        # Decode steps of 1 to 4 requests verifying 2 drafts each.
+        compilation_config={
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
+            "cudagraph_capture_sizes": [3, 6, 9, 12],
+        },
+        kernel_config={"enable_jit_warmup": True},  # as served
+    )
+
+
+def test_sdsa_engine_dcp(tmp_path, monkeypatch) -> None:
+    """Two DCP ranks match tensor parallelism alone. Under DCP a decode row's
+    attention is each rank's over its keys, a BF16 partial merged by LSE in
+    FP32, so a decode logprob moves by a few BF16 roundings through the layers:
+    within 0.1, 0.02 on average, on the tokens both greedy runs agree on (they
+    may part after a near-tie). Prefill rows attend over the context gathered
+    from the ranks as TP does: their logprobs move only where the batches do
+    (MTP acceptance), within the 0.05 of a kernel change. Both runs hit the
+    prefix cache and accept drafts."""
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    save_tiny_checkpoint(tmp_path)
+    tp, tp_metrics = run_dcp(tmp_path, 1)
+    dcp, dcp_metrics = run_dcp(tmp_path, 2)
+
+    errors, generated = [], 0
+    for x, y in zip(tp, dcp):
+        x, y = x.outputs[0], y.outputs[0]
+        generated += len(x.token_ids)
+        for i, (u, v) in enumerate(zip(x.token_ids, y.token_ids)):
+            if u != v:
+                break
+            errors.append(abs(x.logprobs[i][u].logprob - y.logprobs[i][v].logprob))
+    error = torch.tensor(errors + [0.0])  # a 0 keeps max() defined
+    # Prompt logprobs of the second and third prompts (the first has none).
+    pairs = zip(tp[1:3], dcp[1:3])
+    prompt = torch.cat(
+        [(prompt_logprobs(x) - prompt_logprobs(y)).abs() for x, y in pairs]
+    )
+    print(
+        f"DCP vs TP: {len(errors)} of {generated} generated tokens agree; their "
+        f"logprob error max {error.max():.4f} mean {error[:-1].mean():.4f}; "
+        f"prompt logprob error max {prompt.max():.4f} mean {prompt.mean():.4f}"
+    )
+    for name, metrics in (("TP", tp_metrics), ("TP + DCP", dcp_metrics)):
+        hits = metrics["vllm:prefix_cache_hits"].value
+        accepted = metrics["vllm:spec_decode_num_accepted_tokens"].value
+        print(f"{name}: {hits} prefix cache hit tokens, {accepted} accepted drafts")
+    assert 2 * len(errors) >= generated
+    assert error.max() < 0.1 and error[:-1].mean() < 0.02
+    assert prompt.max() < 0.05
+    for metrics in (tp_metrics, dcp_metrics):
+        assert metrics["vllm:prefix_cache_hits"].value > 0
+        assert metrics["vllm:spec_decode_num_accepted_tokens"].value > 0

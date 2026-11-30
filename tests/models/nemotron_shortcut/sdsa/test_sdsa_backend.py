@@ -95,7 +95,7 @@ class SdsaFixture:
     """One SDSA layer set up as a worker does, with `history`: 3 requests' keys and
     values at every position, and 7 spare pages per request, as next to Mamba."""
 
-    def __init__(self, config, sdsa_config=NVFP4_KEYS, slack=0) -> None:
+    def __init__(self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True) -> None:
         self.config, self.sdsa, self.slack = config, sdsa_config, slack
         heads = config.model_config.get_num_attention_heads(config.parallel_config)
         tokens = config.scheduler_config.max_num_batched_tokens
@@ -146,7 +146,8 @@ class SdsaFixture:
             )
         with set_forward_context(None, config):  # the profiling run
             self.layer(*self.split_inputs(tokens))
-        current_workspace_manager().lock()
+        if lock:  # else the caller locks it, once every layer has profiled
+            current_workspace_manager().lock()
 
     def split_inputs(self, rows: int) -> list[torch.Tensor]:
         """The layer's inputs: indexer query and key, core query, key, value."""
