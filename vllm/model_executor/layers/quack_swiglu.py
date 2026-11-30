@@ -160,9 +160,12 @@ direct_register_custom_op(
 # blocked scale atom, so activations and outputs are passed without copies.
 #
 # Contract:
-# - Numerics: SiLU-and-mul and the FP4 quantization run on the FP32
-#   accumulator instead of a BF16-rounded GEMM output, so codes differ from
-#   the unfused path in ~1% of elements; error vs FP32 is the same.
+# - Numerics: on older QuACK (the interleaved-copy path) gate/up and the
+#   SiLU-and-mul result are rounded to BF16 where the unfused path rounds, so
+#   the output is byte-identical to it. QuACK's concat path (gemm_act) has no
+#   such rounding: SiLU-and-mul reads the FP32 accumulator, ~1% of FP4 codes
+#   differ, with the same error vs FP32. Some checkpoints are sensitive to
+#   that difference (Llama-3.1-8B-Instruct-FP4: GSM8K -6 pt).
 # - Weights: QuACK >= the release with `quack.blockscaled.interleave_gated_scale`
 #   reads the [gate; up] weight values in place (concat_layout) and needs a
 #   one-time interleaved copy of the block scales only (1/8 of the weight
@@ -511,14 +514,24 @@ def release_freed_nvfp4_weights(model: torch.nn.Module) -> None:
 @functools.cache
 def _legacy_nvfp4_mod():
     """SwiGLU + alpha + NVFP4 postact for QuACK releases without the
-    gemm_act quantized-postact path (interleaved weight only)."""
+    gemm_act quantized-postact path (interleaved weight only).
+
+    Rounds where the unfused path does: gate and up to BF16 (the GEMM output
+    dtype) before SiLU, and the product to BF16 before it is quantized. The
+    output is then byte-identical to the two replaced ops."""
+    from cutlass import BFloat16, Float32
     from quack.activation import gate_fn_map
     from quack.epilogue.frontend import gemm_epilogue
-    from quack.epilogue.math import unpack
+    from quack.epilogue.math import F2, unpack
     from quack.epilogue.ops import Scalar, TileStore
     from quack.epilogue.quantize_out import BlockScaleFactorStore
 
     swiglu = gate_fn_map["swiglu"]
+
+    def bf16(v):
+        if isinstance(v, tuple):
+            return F2(bf16(v[0]), bf16(v[1]))
+        return v.to(BFloat16).to(Float32)
 
     @gemm_epilogue(
         outputs=(
@@ -534,7 +547,7 @@ def _legacy_nvfp4_mod():
     )
     def swiglu_alpha_nvfp4(acc, alpha):
         gate, up = unpack(acc * alpha)
-        return {"postact": swiglu(gate, up)}
+        return {"postact": bf16(swiglu(bf16(gate), bf16(up)))}
 
     return swiglu_alpha_nvfp4
 

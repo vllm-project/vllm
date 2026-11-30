@@ -147,7 +147,8 @@ def test_numerics_vs_fp32_and_unfused(K, inter, M):
     qu, sfu = _unfused(M, inter, xq, xsf, wq, wsf, alpha, gs)
     err = _rel(_dequant(q, sf, M, inter, gs), ref)
     err_unfused = _rel(_dequant(qu, sfu, M, inter, gs), ref)
-    # Quantizes the FP32 accumulator instead of a BF16-rounded GEMM output.
+    # The concat path quantizes the FP32 accumulator instead of a BF16-rounded
+    # GEMM output; the interleaved-copy path is byte-identical (test below).
     assert err <= 1.02 * err_unfused + 1e-4
     assert (q.view(torch.uint8) == qu.view(torch.uint8)).float().mean() > 0.95
 
@@ -611,6 +612,27 @@ def test_no_operand_for_mlps_the_pass_cannot_rewrite(monkeypatch):
     assert not built(gemma, *both)
     assert not built("silu", model.gate_up_proj)
     assert built("silu", *both)
+
+
+@pytest.mark.parametrize("K,inter", [(1024, 3072), (4096, 14336)])
+@pytest.mark.parametrize("M", [128, 129, 255, 256, 511, 512, 513, 777])
+def test_interleaved_copy_path_is_byte_identical_to_unfused(M, K, inter, monkeypatch):
+    """The path for QuACK releases without the concat gemm_act (e.g. 0.6.5)
+    rounds gate/up and the SiLU-and-mul result to BF16 where the unfused path
+    does, so its output bytes equal the two replaced ops' at every M, across
+    the 128-row tiles and the M = 512 config switch."""
+    from vllm.model_executor.layers import quack_swiglu
+
+    monkeypatch.setattr(quack_swiglu, "_quack_has_concat_quant_postact", lambda: False)
+    xq, xsf, wq, wsf, alpha, _, gs = _setup(M, K, inter, seed=M)
+    q, sf = _fused(M, inter, xq, xsf, wq, wsf, alpha, gs)
+    qu, sfu = _unfused(M, inter, xq, xsf, wq, wsf, alpha, gs)
+    assert torch.equal(q.view(torch.uint8), qu.view(torch.uint8))
+    rows, cols = M, inter // 16
+    assert torch.equal(
+        _scales_full(sf, M, inter)[:rows, :cols],
+        _scales_full(sfu, M, inter)[:rows, :cols],
+    )
 
 
 def test_concat_output_scale_paths_agree(monkeypatch):
