@@ -271,7 +271,7 @@ class HcUpGateMixSmallMKernel(VllmCuTeDSLJitKernel[CompileKey]):
         )
 
     def compile(self, key: CompileKey) -> None:
-        with torch.cuda.device(key[-1]):
+        with torch.accelerator.device_index(key[-1]):
             super().compile(key)
 
     @kernel_launcher
