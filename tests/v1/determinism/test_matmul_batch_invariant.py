@@ -212,6 +212,40 @@ def test_mm_out_dtype_batch_invariance():
 
 
 @skip_unsupported
+@requires_matmul_overrides
+@pytest.mark.usefixtures("batch_invariant_mode")
+def test_addmm_out_dtype_batch_invariance():
+    """`torch.addmm(bias, x, w, out_dtype=torch.float32)` (e.g. Inkling 2's
+    DSpark Markov head) takes the batch-invariant matmul, with a row bias
+    (fused into the kernel) or a full fp32 addend."""
+    torch.manual_seed(42)
+    a = torch.randn((64, 4608), dtype=torch.bfloat16, device=DEVICE_TYPE)
+    w = torch.randn((768, 4608), dtype=torch.bfloat16, device=DEVICE_TYPE) * 0.02
+    row_bias = torch.randn(768, dtype=torch.float32, device=DEVICE_TYPE)
+    addend = torch.randn((64, 768), dtype=torch.float32, device=DEVICE_TYPE)
+    for bias in (row_bias, addend):
+        batch_output = torch.addmm(bias, a, w.t(), out_dtype=torch.float32)
+        assert batch_output.dtype == torch.float32
+        for rows in (1, 8):
+            torch.testing.assert_close(
+                torch.addmm(
+                    bias[:rows] if bias.dim() == 2 else bias,
+                    a[:rows],
+                    w.t(),
+                    out_dtype=torch.float32,
+                ),
+                batch_output[:rows],
+                rtol=0,
+                atol=0,
+            )
+        out = torch.empty_like(batch_output)
+        torch.addmm(bias, a, w.t(), out_dtype=torch.float32, out=out)
+        assert torch.equal(out, batch_output)
+    with pytest.raises(RuntimeError, match="same as input dtype or fp32"):
+        torch.addmm(row_bias, a, w.t(), out_dtype=torch.float16)
+
+
+@skip_unsupported
 @pytest.mark.skipif(current_platform.is_xpu(), reason="bmm is not overridden on XPU")
 @pytest.mark.usefixtures("batch_invariant_mode")
 def test_bmm_out_dtype_batch_invariance():

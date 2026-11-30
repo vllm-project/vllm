@@ -988,9 +988,12 @@ def _addmm_fused_bias(bias, beta, alpha, n):
     return bias if beta == 1 else bias.float() * beta
 
 
-def _addmm_impl(bias, a, b, beta, alpha, out):
+def _addmm_impl(bias, a, b, beta, alpha, out, out_dtype=None):
     fused_bias = _addmm_fused_bias(bias, beta, alpha, b.shape[1])
-    result = mm_batch_invariant(a, b, bias=fused_bias)
+    if out_dtype is None:
+        result = mm_batch_invariant(a, b, bias=fused_bias)
+    else:
+        result = matmul_persistent(a, b, bias=fused_bias, out_dtype=out_dtype)
     if fused_bias is None:
         if alpha != 1:
             result = result * alpha
@@ -1017,6 +1020,11 @@ def mm_out_batch_invariant(a, b, *, out):
 
 def addmm_out_batch_invariant(bias, a, b, *, beta=1, alpha=1, out):
     return _addmm_impl(bias, a, b, beta, alpha, out)
+
+
+def addmm_dtype_batch_invariant(bias, a, b, out_dtype, *, beta=1, alpha=1, out=None):
+    _check_out_dtype(a, b, out_dtype, out)
+    return _addmm_impl(bias, a, b, beta, alpha, out, out_dtype)
 
 
 def bmm_dtype_batch_invariant(a, b, out_dtype, *, out=None):
@@ -1452,6 +1460,12 @@ def enable_batch_invariant_mode():
                 "aten::mm.dtype_out", mm_dtype_batch_invariant, key
             )
             _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, key)
+            _batch_invariant_LIB.impl(
+                "aten::addmm.dtype", addmm_dtype_batch_invariant, key
+            )
+            _batch_invariant_LIB.impl(
+                "aten::addmm.dtype_out", addmm_dtype_batch_invariant, key
+            )
             _batch_invariant_LIB.impl("aten::mm.out", mm_out_batch_invariant, key)
             _batch_invariant_LIB.impl("aten::addmm.out", addmm_out_batch_invariant, key)
             _batch_invariant_LIB.impl("aten::matmul", matmul_batch_invariant, key)
