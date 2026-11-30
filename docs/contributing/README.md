@@ -99,7 +99,8 @@ integration, use the configuration files in `tools/pre_commit/`:
 `--config tools/pre_commit/.markdownlint.yaml` for markdownlint-cli2.
 
 The `check-dead-code` hook runs [`unref`](https://github.com/Apakottur/unref) over
-`vllm/` (excluding `vllm/models/` and `vllm/third_party/` in the initial rollout).
+`vllm/` (excluding `vllm/models/**/specialized_decode/`,
+`vllm/models/**/amd/mono/`, and third-party code in the initial rollout).
 Suppress intentional definitions (such as external plugin APIs or GC reference
 pins) inline with `# unref: ignore[<code>]`, and run
 `uvx --from unref==0.6.2 --with regex python tools/pre_commit/check_dead_code.py --prune-allowlist`

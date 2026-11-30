@@ -30,9 +30,13 @@ def _write(root: Path, rel: str, text: str) -> None:
     [
         ("vllm/utils/foo.py", True),
         ("vllm/model_executor/models/llama.py", True),
+        ("vllm/models/deepseek_v4/common/model.py", True),
         ("vllm/v1/core/sched/scheduler.py", True),
         ("tests/test_foo.py", False),
-        ("vllm/models/deepseek_v4/common/model.py", False),
+        ("vllm/models/glm5next/nvidia/specialized_decode/primitives.py", False),
+        ("vllm/models/mistral/mistral_large4/amd/specialized_decode/ops.py", False),
+        ("vllm/models/deepseek_v4/amd/mono/attention/device.py", False),
+        ("vllm/models/kimi_k3/nvidia/ops/third_party/foo.py", False),
         ("vllm/third_party/pynvml.py", False),
         ("benchmarks/benchmark_serving.py", False),
         ("tools/pre_commit/check_dead_code.py", False),
@@ -284,7 +288,8 @@ def test_load_allowlist_validates_format_and_scope(tmp_path: Path) -> None:
             "vllm/a.py:unused-method:MyClass.member\n"
             "vllm/a.py:unused-method:Bad..Name\n"
             "tests/test_a.py:unused-function:out_of_scope\n"
-            "vllm/models/foo/bar.py:unused-function:specialized_model\n"
+            "vllm/models/foo/nvidia/specialized_decode/bar.py:unused-function:spec\n"
+            "vllm/models/foo/amd/mono/bar.py:unused-function:mono\n"
             "vllm/b.py:invalid-code:bad\n"
             "malformed_line\n"
         ),
@@ -295,7 +300,7 @@ def test_load_allowlist_validates_format_and_scope(tmp_path: Path) -> None:
         "vllm/a.py:unused-function:ok",
         "vllm/a.py:unused-method:MyClass.member",
     }
-    assert len(errors) == 5
+    assert len(errors) == 6
 
 
 def test_repo_allowlist_is_valid_and_sorted() -> None:

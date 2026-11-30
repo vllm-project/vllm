@@ -8,9 +8,9 @@ and `examples/`) keep shared helpers alive.
 
 Round 1 enforces findings under `vllm/` while excluding:
 - `tests/` (scanned for references, not reported)
-- `vllm/models/` (specialized modeling files; scanned for references, not
-  reported)
-- `vllm/third_party/` (vendored third-party code)
+- `vllm/models/**/specialized_decode/` and `vllm/models/**/amd/mono/` (scanned
+  for references, not reported)
+- `vllm/third_party/` and `**/third_party/` (vendored third-party code)
 
 Pre-existing findings captured when this check was introduced live in
 `tools/pre_commit/dead_code_allowlist.txt` so the gate starts green and only
@@ -42,14 +42,16 @@ import regex as re
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ALLOWLIST_PATH = Path(__file__).resolve().parent / "dead_code_allowlist.txt"
 
-# Round 1 enforcement scope: check core `vllm/` while excluding specialized
-# modeling directories (`vllm/models/`) and vendored third-party code.
-# `tests/` and `vllm/models/` remain part of the `unref` scan so their
-# references still count as uses of shared `vllm/` definitions.
+# Round 1 enforcement scope: check `vllm/` while excluding specialized decode
+# / AMD mono kernel trees and vendored third-party code. `tests/` and excluded
+# model trees remain part of the `unref` scan so their references still count
+# as uses of shared `vllm/` definitions.
 ENFORCED_PREFIXES: tuple[str, ...] = ("vllm/",)
-EXCLUDED_REPORT_PREFIXES: tuple[str, ...] = (
-    "vllm/models/",
-    "vllm/third_party/",
+EXCLUDED_REPORT_PREFIXES: tuple[str, ...] = ("vllm/third_party/",)
+EXCLUDED_REPORT_SUBPATHS: tuple[str, ...] = (
+    "/specialized_decode/",
+    "/amd/mono/",
+    "/third_party/",
 )
 
 # Directories omitted from `unref` scanning entirely (vendored / separate pkgs).
@@ -208,9 +210,10 @@ _REGISTER_DECORATOR_RE = re.compile(
 
 ALLOWLIST_HEADER = """# Allowlist for tools/pre_commit/check_dead_code.py
 #
-# Pre-existing unused-code findings under `vllm/` (excluding `vllm/models/`
-# and `vllm/third_party/`), captured when the check was first added so the
-# gate starts green. Entries are line-number-independent
+# Pre-existing unused-code findings under `vllm/` (excluding
+# `vllm/models/**/specialized_decode/`, `vllm/models/**/amd/mono/`, and
+# third-party code), captured when the check was first added so the gate
+# starts green. Entries are line-number-independent
 # `<path>:<code>:<qualname>` keys and are meant only to shrink over time.
 #
 # Rules:
@@ -670,7 +673,9 @@ def is_enforced_path(rel_path: str) -> bool:
     """Return True if `rel_path` falls inside Round 1 enforcement scope."""
     if not any(rel_path.startswith(prefix) for prefix in ENFORCED_PREFIXES):
         return False
-    return not any(rel_path.startswith(prefix) for prefix in EXCLUDED_REPORT_PREFIXES)
+    if any(rel_path.startswith(prefix) for prefix in EXCLUDED_REPORT_PREFIXES):
+        return False
+    return not any(sub in rel_path for sub in EXCLUDED_REPORT_SUBPATHS)
 
 
 def run_unref(repo_root: Path) -> list[Finding]:
