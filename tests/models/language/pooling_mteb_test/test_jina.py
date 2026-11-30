@@ -75,7 +75,9 @@ def test_embed_models_mteb(hf_runner, vllm_runner, model_info: EmbedModelInfo) -
     prompt_prefix: str | None = "Document: " if "v5" in model_info.name else None
 
     def hf_model_callback(model):
-        if "v3" in model_info.name:
+        if prompt_prefix:
+            model.encode = partial(model.encode, prompt=prompt_prefix)
+        else:
             model.encode = partial(model.encode, task="text-matching")
 
     mteb_test_embed_models(

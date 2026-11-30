@@ -1456,7 +1456,14 @@ class _ModelRegistry:
                     "'auto_map' (relevant if the model is custom)."
                 )
 
-        assert issubclass(model_module, transformers.PreTrainedModel)
+        if not issubclass(model_module, transformers.PreTrainedModel):
+            if model_config.model_impl != "transformers":
+                return None
+
+            raise ValueError(
+                f"{model_module.__name__!r} is not a Transformers `PreTrainedModel`."
+            )
+
         transformers_model_cls: type[transformers.PreTrainedModel] = model_module
         if not (
             transformers_model_cls.is_backend_compatible()
