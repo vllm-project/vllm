@@ -27,7 +27,7 @@ inline void pack_vnni_Nx32(
     const scalar_t* __restrict__ src,
     const index_t* __restrict__ ind,
     int N,
-    int ld_src,
+    int64_t ld_src,
     int ld_dst0,
     int ld_dst1,
     bool convert_v) {
@@ -79,7 +79,7 @@ void pack_vnni(
     int N,
     int K,
     int Kv,
-    int ld_src,
+    int64_t ld_src,
     int ld_dst0,
     int ld_dst1) {
 #if defined(CPU_CAPABILITY_AVX512)
