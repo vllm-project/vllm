@@ -1154,6 +1154,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
+    compact_invalid_topk: bool = False
 
     def __init__(
         self,
@@ -1230,7 +1231,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         vllm_config = get_current_vllm_config()
         self.owns_indexer: bool = indexer is not None
-        self.compact_invalid_topk: bool = False
+        self.compact_invalid_topk = False
         self.dcp_scores = getattr(indexer, "dcp_scores", None)
         self.index_epoch: int = _index_epoch(
             self.topk_indices_buffer, self.owns_indexer
