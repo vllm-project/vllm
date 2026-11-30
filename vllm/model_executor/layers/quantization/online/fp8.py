@@ -968,7 +968,11 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
                 "the scales within a %dx%d block span more than FP8 holds with one "
                 "power-of-two block scale.",
                 num_rounded,
-                w13_weight[:num_routed].numel() + w2_weight[:num_routed].numel(),
+                # Weights of the routed experts, without the zero padding of the shard.
+                num_routed
+                * (self.moe.w13_num_shards + 1)
+                * layer.moe_config.hidden_dim_unpadded
+                * layer.moe_config.intermediate_size_per_partition_unpadded,
                 *block_size,
                 scope="process",
             )

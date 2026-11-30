@@ -19,6 +19,7 @@ from tests.quantization.utils import (
     _test_online_quant_peak_mem_impl,
     is_quant_method_supported,
     load_model_without_vllm_runner,
+    materialize_requantization_source,
     quant_config_args,
 )
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
@@ -182,14 +183,12 @@ from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.model_loader.base_loader import log_online_quantization
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.reload.layerwise import (
-    _get_original_loader,
     finalize_layerwise_processing,
     finalize_layerwise_reload,
     get_layerwise_info,
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
-from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.granitemoe import (
     GraniteMoeModel,
@@ -879,7 +878,7 @@ def test_online_block_fp8_requantization_removes_source_scales(
         )
         # The serialized weights start on the meta device: without materializing
         # them, the fills below are no-ops and kernels (deep_gemm) see meta tensors.
-        _materialize_requantization_source(layer)
+        materialize_requantization_source(layer)
         with torch.no_grad():
             layer.weight.fill_(1)
             layer.weight_scale.fill_(127)  # E8M0 encoding of scale 1.
@@ -984,22 +983,6 @@ def _serialize_nvfp4_experts(
         torch.stack(block_scales),
         torch.stack(reconstructed_weights),
     )
-
-
-def _materialize_requantization_source(layer: torch.nn.Module) -> None:
-    """Materialize the serialized (meta) weights of an online MoE layer and drop its
-    layerwise tracking, as the layerwise loader does once a layer is fully loaded,
-    for tests that load or process the layer by hand."""
-    for name, parameter in list(layer.named_parameters(recurse=False)):
-        if parameter.is_meta:
-            setattr(layer, name, materialize_meta_tensor(parameter))
-            # Parameters created without a loader were wrapped around the default.
-            original_loader = _get_original_loader(parameter)
-            if original_loader is default_weight_loader:
-                del layer._parameters[name].weight_loader
-            else:
-                layer._parameters[name].weight_loader = original_loader
-    get_layerwise_info(layer).reset()
 
 
 def _make_nvfp4_moe_source(source_format: str, moe, monkeypatch):
@@ -1148,7 +1131,7 @@ def test_weight_loading_requantization(
         layer = RowParallelLinear(output_size=64, **kwargs)
     else:
         layer = ColumnParallelLinear(output_size=64, **kwargs)
-    _materialize_requantization_source(layer)
+    materialize_requantization_source(layer)
     target = layer.quant_method
     # Online processing must remain assigned to the requested target.
     assert isinstance(target, Fp8PtpcOnlineLinearMethod)
@@ -1275,7 +1258,7 @@ def test_weight_loading_requantization_moe(
         )
 
     layer = make_layer()
-    _materialize_requantization_source(layer)
+    materialize_requantization_source(layer)
     target = layer.quant_method
     # Construction must select the override, not execute the checkpoint method.
     assert isinstance(target, Fp8PerTensorOnlineMoEMethod)
@@ -1547,7 +1530,7 @@ def test_online_requantized_moe_reload(
             params_dtype=torch.bfloat16,
             weight_loader=default_weight_loader,
         )
-        _materialize_requantization_source(layer)
+        materialize_requantization_source(layer)
         record_metadata_for_reloading(layer)
         return layer, method
 
@@ -3669,7 +3652,7 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
         # The block size the FP8 source sets on the layer describes the serialized
         # weights: the target must not inherit it in its kernel selection.
         assert source_layer.weight_block_size != block
-        _materialize_requantization_source(source_layer)
+        materialize_requantization_source(source_layer)
         assert source_layer.w13_weight.dtype == torch.float8_e4m3fn
 
         w13_fp8 = (

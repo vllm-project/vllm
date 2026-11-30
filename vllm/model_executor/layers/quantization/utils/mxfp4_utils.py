@@ -566,7 +566,8 @@ def dequantize_mxfp4_weight(
         weight: `[..., N, K // 2]` packed E2M1 values, low nibble first.
         scale: `[..., N, K // 32]` E8M0 scales.
         out_dtype: The dequantized dtype. bf16 and fp32 hold every value within
-            their range exactly.
+            their range exactly; in fp16 the smallest values underflow to zero
+            without an error.
 
     Returns:
         `[..., N, K]` values, with negative zero mapped to positive zero.

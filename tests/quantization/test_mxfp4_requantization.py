@@ -10,7 +10,10 @@ import pytest
 import torch
 
 import vllm.model_executor.layers.quantization.online.fp8 as online_fp8
-from tests.quantization.utils import quant_config_args
+from tests.quantization.utils import (
+    materialize_requantization_source,
+    quant_config_args,
+)
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config.kernel import KernelConfig
@@ -172,8 +175,6 @@ def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
     """MXFP4 experts targeted by `fp8_per_block` keep every weight value when the
     E8M0 scales of a 128x128 block span at most 2**14 (113 to 127). A wider span
     rounds values, and the conversion warns with their number."""
-    from tests.quantization.test_online import _materialize_requantization_source
-
     # Triton keeps the natural weight layout, so values compare directly.
     default_vllm_config.kernel_config = KernelConfig(moe_backend="triton")
     quant_config = Mxfp4Config()
@@ -195,7 +196,7 @@ def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
         method = layer.quant_method
         assert isinstance(method, online_fp8.Fp8PerBlockOnlineMoEMethod)
         assert isinstance(method.requantization_source, Mxfp4MoEMethod)
-        _materialize_requantization_source(layer)
+        materialize_requantization_source(layer)
 
         source = {}
         for name in ("w13", "w2"):
@@ -228,4 +229,6 @@ def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
     if min_e8m0 == 113:
         assert rounded == 0 and not warnings
     else:
-        assert rounded > 0 and f"rounded {rounded} of" in warnings[0]
+        # The total counts the routed weights without the shard's zero padding.
+        total = 3 * num_experts * hidden_size * intermediate_size
+        assert rounded > 0 and f"rounded {rounded} of {total} routed" in warnings[0]
