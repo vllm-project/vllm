@@ -874,6 +874,35 @@ def test_candidate_blocks_to_sparse_indices_matches_reference(
     assert not end_buf[1 - end_offset :: 2].any()
 
 
+def test_prefill_top_k_backend(monkeypatch):
+    """Prefill ranks BF16 logits with DeepSelect wherever it runs (SM100/SM103)
+    for 'deep_select', and for 'auto' except in batch-invariant mode; FP32
+    logits, DCP and the other backends keep the FP32 per-row top-k."""
+    from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
+        has_deep_select,
+    )
+    from vllm.model_executor.layers.indexer_topk import (
+        _HAS_DEEP_SELECT_C,
+        SparseIndexerTopk,
+    )
+
+    available = _HAS_DEEP_SELECT_C and has_deep_select()
+    bf16 = torch.zeros(4, 2048, dtype=torch.bfloat16)
+
+    def takes(backend, logits=bf16, dcp_world_size=1):
+        selector = SparseIndexerTopk(backend)
+        return selector.prefill_takes_bf16_logits(logits, 512, dcp_world_size)
+
+    assert takes("auto") == available
+    assert takes("deep_select") == available
+    assert not takes("auto", logits=bf16.float())
+    assert not takes("auto", dcp_world_size=2)
+    assert not takes("persistent")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    assert not takes("auto")
+    assert takes("deep_select") == available
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_sparse_topk_remap_bounds_nan_rows():
     """DeepSelect writes an out-of-range sentinel to slot 0 of NaN rows (the
@@ -905,6 +934,31 @@ def test_sparse_topk_remap_bounds_nan_rows():
         col_indices=cols,
     )
     assert (cols[1:, 0] >= width).all() and (out[1:, 0] == -1).all()
+    assert (out[0] >= 0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_deep_select_topk_bounds_nan_rows():
+    """DeepSelect writes an out-of-range index to slot 0 of NaN rows (the rest
+    is left untouched); `mask_out_of_range` turns it into -1."""
+    from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
+        has_deep_select,
+    )
+    from vllm.model_executor.layers.indexer_topk import deep_select_topk
+
+    if not has_deep_select():
+        pytest.skip("DeepSelect extension (vllm._deepselect_C) required")
+    rows, width, topk = 4, 2048, 512
+    logits = torch.randn(rows, width, dtype=torch.bfloat16, device="cuda")
+    logits[1:, :16] = float("nan")
+    row_ends = torch.tensor(
+        [width, width, width // 2, topk + 1], dtype=torch.int32, device="cuda"
+    )
+    out = torch.full((rows, topk), -1, dtype=torch.int32, device="cuda")
+
+    deep_select_topk(logits, topk, end=row_ends, output_idx=out, mask_out_of_range=True)
+    assert (out[1:, 0] == -1).all()
+    assert (out < row_ends.unsqueeze(1)).all()
     assert (out[0] >= 0).all()
 
 
@@ -1365,7 +1419,11 @@ def test_candidate_indexer_matches_dense(
     )
 
     torch.manual_seed(43)
-    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
+    # Plan a large dense chunk, then exercise its budgeted fallback below.
+    monkeypatch.setenv(
+        "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB",
+        "16" if batch_kind == "full_prefill" else "1",
+    )
     LlamaConfig(
         architectures=["LlamaForCausalLM"],
         hidden_size=128,
@@ -1447,9 +1505,26 @@ def test_candidate_indexer_matches_dense(
             slot_mapping={},
         )
         with override_forward_context(context):
-            expected = sparse_indexer.SparseAttnIndexer.forward_cuda(
-                indexer, hidden, q, None, weights
-            ).clone()
+            live_before_window: list[int] = []
+            with monkeypatch.context() as memory_check:
+                if batch_kind == "full_prefill":
+                    memory_check.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
+                    dense_logits = sparse_indexer.fp8_fp4_mqa_logits
+
+                    def record_live_memory(*args, **kwargs):
+                        live_before_window.append(torch.accelerator.memory_allocated())
+                        return dense_logits(*args, **kwargs)
+
+                    memory_check.setattr(
+                        sparse_indexer, "fp8_fp4_mqa_logits", record_live_memory
+                    )
+                expected = sparse_indexer.SparseAttnIndexer.forward_cuda(
+                    indexer, hidden, q, None, weights
+                ).clone()
+            if batch_kind == "full_prefill":
+                # The previous 1 MiB logits window must not survive into the next.
+                assert len(live_before_window) > 1
+                assert max(live_before_window) - live_before_window[0] < 512 * 1024
             actual = indexer(hidden, q, None, weights).clone()
             # A later consumer reuses the prepared pages but has different Q.
             actual_second = indexer(hidden, q.flip(0), None, weights).clone()
