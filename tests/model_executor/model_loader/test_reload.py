@@ -1533,6 +1533,8 @@ def test_direct_reload_keeps_lm_head_untied(vllm_runner, monkeypatch, tmp_path):
     [
         # unquantized fused MoE: the CPU experts pad and prepack their weights
         ("axolotl-ai-co/tiny-mixtral-30m", "float32"),
+        # MLA: on AMX CPUs, attention packs kv_b_proj and empties its weight
+        ("vllm/tiny-random-DeepseekV2ForCausalLM", "bfloat16"),
     ],
 )
 def test_cpu_reload_matches_cold_start(model, dtype, vllm_runner, tmp_path):
