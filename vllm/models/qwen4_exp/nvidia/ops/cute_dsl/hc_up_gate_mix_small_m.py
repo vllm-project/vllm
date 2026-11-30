@@ -2,8 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused small-M HyperConnection up-projection + sigmoid + 4-stream mean in CuTe DSL.
 
-Each CTA covers 16 hidden columns across 4 streams (one warp/stream) for one to four
-groups of eight token rows, preloading weights into registers before the PDL wait.
+Each CTA covers 16 hidden columns of all 4 streams (one warp per stream) and
+`ceil(M / 16)` groups of eight token rows, so M is split over at most two CTAs.
+Each warp preloads its weight rows into registers before the PDL wait.
+
+Limits, from #66865's design (only the first and the shape/dtype ones are checked):
+- M <= 64 (MAX_ROWS): at most 4 row groups per CTA. Each group adds 8 FP32
+  registers per thread and each 16 rows a compiled variant. Dispatch uses M <= 32.
+- Registers: the preloaded weights take rank / 4 registers per thread (80 at
+  rank 320) of a 128-register budget (4 CTAs per SM), so much larger ranks spill.
+- Shared memory: about M * rank bytes per CTA (22 KB at M = 64, rank 320).
+- rank % 32 == 0 (32-wide K tiles), hidden % 16 == 0, fp16 or bf16, SM80+ (PDL
+  on SM90+).
 """
 
 from typing import Any
@@ -27,7 +37,7 @@ STREAMS = 4
 COLUMNS = 16  # hidden columns per CTA (MMA M=16)
 THREADS = 32 * STREAMS  # one warp per stream
 GROUP_ROWS = 8  # token rows per MMA (MMA N=8)
-MAX_ROWS = 64
+MAX_ROWS = 64  # 4 row groups per CTA x 2 CTAs; see the module docstring
 _DTYPES = {torch.bfloat16: BFloat16, torch.float16: Float16}
 
 
