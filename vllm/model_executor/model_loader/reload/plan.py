@@ -286,14 +286,14 @@ def _write(
         raise Fallback("copies into a tensor that is not a checkpoint tensor")
     if 0 in copy.shape:
         return None, ()
-    # A plan replays copies, not a loader's re-view of its destination
-    # (`param.data = <view in another dtype>`).
+    # A plan replays copies, not a loader's view of its destination in
+    # another dtype (`param.data = <view>`, or a temporary view).
     for t in targets.by_storage[copy.storage]:
         overlaps = t.byte_offset < copy.byte_stop and copy.byte_offset < t.byte_stop
         if overlaps and t.dtype != copy.dtype:
             raise Fallback(
-                f"copies into a {t.dtype} checkpoint tensor viewed as {copy.dtype} "
-                "(its loader re-views it in another dtype, which a plan cannot replay)"
+                f"copies into a {t.dtype} checkpoint tensor through a {copy.dtype} "
+                "view, which a plan cannot replay"
             )
     containing = targets.containing(copy.storage, copy.byte_offset, copy.byte_stop)
     if not containing:
