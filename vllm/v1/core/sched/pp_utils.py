@@ -22,6 +22,7 @@ class PPMicrobatchCap:
         self.min_tokens = min_tokens
         # (num_tokens, prefix-cache hit, probed cached prefix) of waiting requests.
         self._cached_tokens = weakref.WeakKeyDictionary[Request, tuple[int, int, int]]()
+        self._cache_invalidation_count = 0
 
     @classmethod
     def create(cls, scheduler: "Scheduler", pp_size: int) -> "PPMicrobatchCap | None":
@@ -59,6 +60,15 @@ class PPMicrobatchCap:
             if request.num_computed_tokens >= request.num_prompt_tokens
             and not scheduler._needs_no_more_steps(request)
         )
+        # The extension probe detects new cached blocks, but it does not
+        # inspect the prefix we already counted.
+        invalidation_count = (
+            scheduler.kv_cache_manager.block_pool.prefix_cache_invalidation_count
+        )
+        if invalidation_count != self._cache_invalidation_count:
+            self._cached_tokens.clear()
+            self._cache_invalidation_count = invalidation_count
+
         for request in itertools.chain(*waiting_queues):
             if prefill >= budget * self.pp_size:
                 break  # cap already at the full budget

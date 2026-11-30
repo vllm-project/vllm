@@ -947,6 +947,40 @@ def test_pp_microbatch_cap_cached_backlog(monkeypatch: pytest.MonkeyPatch):
     assert looked_up == ids + ["r2", "r3"]
 
 
+@pytest.mark.parametrize("invalidate", ["eviction", "reset"])
+def test_pp_microbatch_cap_rechecks_lost_prefix(invalidate: str):
+    scheduler = _create_async_pp_scheduler(
+        num_spec=0, pp_size=4, num_blocks=26, enable_prefix_caching=True
+    )
+    cache = scheduler.kv_cache_manager
+    cap = _pp_cap(scheduler, 16)
+    seed, waiter = create_requests(
+        2, 400, max_tokens=1, same_prompt=True, req_ids=["seed", "waiter"]
+    )
+
+    # Fill the cache before activating the reduced microbatch cap.
+    cap.min_tokens = 512
+    scheduler.add_request(seed)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"seed": 400}
+    scheduler.update_from_output(output, _make_model_runner_output(output))
+    assert seed.is_finished()
+    cap.min_tokens = 16
+
+    scheduler.add_request(waiter)
+    assert cache.get_num_cached_tokens(waiter) == 384
+    assert cap.apply(512) == 16
+    if invalidate == "reset":
+        assert scheduler.reset_prefix_cache()
+    else:
+        # A new allocation takes every usable block, evicting the seed.
+        _, pressure = create_requests(2, 400, req_ids=["unused", "pressure"])
+        assert cache.allocate_slots(pressure, 400, delay_cache_blocks=True) is not None
+        cache.free(pressure)
+    assert cache.get_num_cached_tokens(waiter) == 0
+    assert scheduler.schedule().num_scheduled_tokens == {"waiter": 100}
+
+
 def test_pp_microbatch_cap_skips_decode_only_steps():
     """Without a prefill to split the cap is the full budget, so steps with only
     decodes don't scan the running requests."""
