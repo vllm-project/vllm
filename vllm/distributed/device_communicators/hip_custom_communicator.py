@@ -595,21 +595,33 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
     picks: dict[TunedInput, Config] = {}
     for i, k in enumerate(raw["picks"]):
         where = f"the tuned table: picks[{i}]"
-        at = k.get("config")
+        ats = k.get("configs")
         if not (
-            list(k) == ["input", "config"]
+            list(k) == ["input", "configs"]
             and isinstance(k["input"], int)
             and 0 <= k["input"] < len(raw["inputs"])
-            and isinstance(at, int)
-            and 0 <= at < len(configs)
+            and isinstance(ats, list)
+            and all(isinstance(at, int) and 0 <= at < len(configs) for at in ats)
         ):
             logger.error(
                 "HipCustomCommunicator open: %s: %s",
                 Error.tuned_table_unsound.name,
-                f"{where}: {k} names no one input and its config",
+                f"{where}: {k} names no one input and its configs",
             )
             return Error.tuned_table_unsound
         e = raw["inputs"][k["input"]]
+        tokens = e.get("tokens")
+        if not (
+            isinstance(tokens, list)
+            and len(tokens) == len(ats)
+            and all(isinstance(t, int) for t in tokens)
+        ):
+            logger.error(
+                "HipCustomCommunicator open: %s: %s",
+                Error.tuned_table_unsound.name,
+                f"{where}: a config for each of its input's tokens, not {ats}",
+            )
+            return Error.tuned_table_unsound
         name = str(e.get("op", "")).removeprefix(_QUALIFIED)
         if not str(e.get("op", "")).startswith(_QUALIFIED) or name not in get_args(Op):
             logger.error(
@@ -634,45 +646,46 @@ def _table_of(tables: Any, path: Path, arch: str) -> TunedTable | Error:
                 f"{where}: a residual (a bool) is all_reduce_add_rms_norm's alone: {e}",
             )
             return Error.tuned_table_unsound
-        if e.get("hidden", 0) < 1 or e.get("tokens", 0) < 1:
+        if e.get("hidden", 0) < 1 or not tokens or min(tokens) < 1:
             logger.error(
                 "HipCustomCommunicator open: %s: %s",
                 Error.tuned_table_unsound.name,
                 f"{where}: no width or no tokens",
             )
             return Error.tuned_table_unsound
-        tuned = TunedInput(
-            op=cast(Op, name),
-            residual=e.get("residual"),
-            mode=e["mode"],
-            world=e["world"],
-            hidden=e["hidden"],
-            tokens=e["tokens"],
-            dtype=e["dtype"],
-        )
-        if tuned in picks:
-            logger.error(
-                "HipCustomCommunicator open: %s: %s",
-                Error.tuned_table_unsound.name,
-                f"{where}: {tuned} is tuned twice",
+        for token, at in zip(tokens, ats):
+            tuned = TunedInput(
+                op=cast(Op, name),
+                residual=e.get("residual"),
+                mode=e["mode"],
+                world=e["world"],
+                hidden=e["hidden"],
+                tokens=token,
+                dtype=e["dtype"],
             )
-            return Error.tuned_table_unsound
-        config = configs[at]
-        if config.kernel != name:
-            logger.error(
-                "HipCustomCommunicator open: %s: %s",
-                Error.tuned_table_unsound.name,
-                f"{where}: its config is {config.kernel}'s, not {name}'s",
-            )
-            return Error.tuned_table_unsound
-        if tuned.mode == "exact" and config.quantization != "exact":
-            logger.error(
-                "HipCustomCommunicator open: %s: %s",
-                Error.tuned_table_unsound.name,
-                f"{where}: an exact input moves INT4",
-            )
-            return Error.tuned_table_unsound
-        picks[tuned] = config
+            if tuned in picks:
+                logger.error(
+                    "HipCustomCommunicator open: %s: %s",
+                    Error.tuned_table_unsound.name,
+                    f"{where}: {tuned} is tuned twice",
+                )
+                return Error.tuned_table_unsound
+            config = configs[at]
+            if config.kernel != name:
+                logger.error(
+                    "HipCustomCommunicator open: %s: %s",
+                    Error.tuned_table_unsound.name,
+                    f"{where}: its config is {config.kernel}'s, not {name}'s",
+                )
+                return Error.tuned_table_unsound
+            if tuned.mode == "exact" and config.quantization != "exact":
+                logger.error(
+                    "HipCustomCommunicator open: %s: %s",
+                    Error.tuned_table_unsound.name,
+                    f"{where}: an exact input moves INT4",
+                )
+                return Error.tuned_table_unsound
+            picks[tuned] = config
     for name in get_args(Op):
         for residual in (False, True) if name == "all_reduce_add_rms_norm" else (None,):
             for world in sorted({i.world for i in picks}):

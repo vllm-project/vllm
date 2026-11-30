@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import TYPE_CHECKING
 
 import torch
 from torch.distributed import ProcessGroup
@@ -25,11 +24,6 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
-
-if TYPE_CHECKING:
-    from vllm.distributed.device_communicators.hip_custom_communicator import (
-        HipCustomCommunicator,
-    )
 
 logger = init_logger(__name__)
 
@@ -103,6 +97,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
             FlashInferPcieIpcAllReduce,
         )
+        from vllm.distributed.device_communicators.hip_custom_communicator import (
+            HipCustomCommunicator,
+        )
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
@@ -144,7 +141,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
             )
 
-        # HipCustomCommunicator is opt-in and takes the all-reduces it admits first.
+        # HipCustomCommunicator is opt-in and, when chosen, takes the all-reduces.
         if (
             use_custom_allreduce
             and register
@@ -152,48 +149,48 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and current_platform.is_rocm()
             and envs.VLLM_ROCM_USE_HIP_CUSTOM_COMMUNICATOR
         ):
-            from vllm.distributed.device_communicators import hip_custom_communicator
-
-            communicator = hip_custom_communicator.HipCustomCommunicator(
+            self.hip_custom_communicator = HipCustomCommunicator(
                 cpu_group=self.cpu_group,
                 device_group=self.device_group,
                 device=self.device,
             )
-            if not communicator.disabled:
-                self.hip_custom_communicator = communicator
-        if self.hip_custom_communicator is None:
-            if (
-                self.use_flashinfer_pcie_ipc_allreduce
-                and self.world_size > 1
-                and self.device_group is not None
-            ):
-                self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(
-                    group=self.device_group,
-                    tune_group=self.cpu_group,
-                    device=self.device,
-                )
+        elif (
+            self.use_flashinfer_pcie_ipc_allreduce
+            and self.world_size > 1
+            and self.device_group is not None
+        ):
+            self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(
+                group=self.device_group,
+                tune_group=self.cpu_group,
+                device=self.device,
+            )
 
-            if self.use_aiter_allreduce and self.world_size > 1:
-                self.aiter_ar_comm = AiterCustomAllreduce(
-                    group=self.cpu_group,
-                    device=self.device,
-                    register_graph_buffers=register,
-                )
+        if (
+            self.use_aiter_allreduce
+            and self.world_size > 1
+            and self.hip_custom_communicator is None
+        ):
+            self.aiter_ar_comm = AiterCustomAllreduce(
+                group=self.cpu_group,
+                device=self.device,
+                register_graph_buffers=register,
+            )
 
-            if (
-                use_custom_allreduce
-                and self.aiter_ar_comm is None
-                and self.world_size > 1
-            ):
-                self.ca_comm = CustomAllreduce(
-                    group=self.cpu_group,
-                    device=self.device,
-                    symm_mem_enabled=(
-                        self.symm_mem_comm is not None
-                        and not self.symm_mem_comm.disabled
-                    ),
-                    register_graph_buffers=register,
-                )
+        if (
+            use_custom_allreduce
+            and self.aiter_ar_comm is None
+            and self.world_size > 1
+            and self.hip_custom_communicator is None
+        ):
+            # Initialize a custom fast all-reduce implementation.
+            self.ca_comm = CustomAllreduce(
+                group=self.cpu_group,
+                device=self.device,
+                symm_mem_enabled=(
+                    self.symm_mem_comm is not None and not self.symm_mem_comm.disabled
+                ),
+                register_graph_buffers=register,
+            )
 
         # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
         # AITER requires a torch.distributed-registered group and exchanges IPC
@@ -909,8 +906,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.hip_custom_communicator is not None:
             self.hip_custom_communicator.close()
             self.hip_custom_communicator = None
-        if self.qr_comm is not None:
-            self.qr_comm = None
         if self.ca_comm is not None:
             self.ca_comm = None
         if self.aiter_ar_comm is not None:
