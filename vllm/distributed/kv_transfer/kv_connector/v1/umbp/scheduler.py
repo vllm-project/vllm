@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -69,6 +70,12 @@ logger = init_logger(__name__)
 _LAZY_RETRY_INITIAL_S = 0.1
 _LAZY_RETRY_MAX_S = 5.0
 _LAZY_RECHECK_S = 1.0
+# touch_gpu_hits: a block touched less than this ago is not sent again.
+_TOUCH_DEDUP_S = 5.0
+_TOUCH_RECENT_MAX = 65536
+# Keys queued behind an in-flight touch; the oldest are dropped beyond it.
+_TOUCH_MAX_PENDING_KEYS = 65536
+_TOUCH_FAILURE_LOG_INTERVAL_S = 60.0
 
 
 @lru_cache(maxsize=8192)
@@ -282,6 +289,18 @@ class UMBPStoreConnectorScheduler:
         self.enable_lookup = bool(extra.get("enable_lookup", True))
         self.lookup_async = bool(extra.get("lookup_async", False))
         self.save_decode_cache = bool(extra.get("save_decode_cache", False))
+        # A request's GPU prefix hit marks the same blocks as just used in the
+        # pool, as SimpleCPUOffloadConnector refreshes its CPU copies, so a
+        # prefix the GPU keeps serving is not the pool's next eviction victim.
+        self.touch_gpu_hits = bool(extra.get("touch_gpu_hits", False))
+        self._touch_enabled = self.touch_gpu_hits
+        # GPU prefix-hit tokens of waiting requests, consumed on admission.
+        self._touch_local_tokens: dict[str, int] = {}
+        self._touch_pending: list[str] = []
+        # (group, block hash) -> when last queued, oldest first.
+        self._touch_recent: OrderedDict[tuple[int, bytes], float] = OrderedDict()
+        self._touch_future: Future[int] | None = None
+        self._touch_last_failure_log = float("-inf")
         # A kv_consumer only restores from the pool, as with other store
         # connectors; it never offloads its own KV.
         self.store_enabled = getattr(transfer_config, "kv_role", None) != "kv_consumer"
@@ -460,6 +479,12 @@ class UMBPStoreConnectorScheduler:
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
+        if self._touch_enabled:
+            # Refreshed on every lookup of a waiting request.
+            if num_computed_tokens > 0:
+                self._touch_local_tokens[request.request_id] = num_computed_tokens
+            else:
+                self._touch_local_tokens.pop(request.request_id, None)
         if not self.enable_lookup:
             return 0, False
         if self.runtime is None:
@@ -726,11 +751,18 @@ class UMBPStoreConnectorScheduler:
         num_external_tokens: int,
     ) -> None:
         self._requests[request.request_id] = request
+        local_tokens = self._touch_local_tokens.pop(request.request_id, 0)
         block_groups = blocks.get_block_ids(
             group_ids=self.kv_cache_config.prefix_cacheable_group_ids
         )
         if not block_groups:
             return
+        if local_tokens and self._touch_enabled:
+            try:
+                self._queue_touch(request, local_tokens, block_groups)
+            except Exception as exc:
+                # A recency hint must never fail an admission.
+                self._log_touch_failure(exc)
         tracker = self._tracker_for_request(request.request_id)
         # Core passes the request's whole table on every admission. A request
         # whose load failed is recomputed into newly allocated blocks.
@@ -768,6 +800,7 @@ class UMBPStoreConnectorScheduler:
             self._load_specs.pop(request_id, None)
             self._request_trackers.pop(request_id, None)
             self._requests.pop(request_id, None)
+            self._touch_local_tokens.pop(request_id, None)
             pending = self._pending_lookups.pop(request_id, None)
             if pending is not None:
                 pending.future.cancel()
@@ -987,7 +1020,102 @@ class UMBPStoreConnectorScheduler:
                         self._gpu_block_pool.blocks[block_id]
                         for block_id in dict.fromkeys(plan.block_id for plan in plans)
                     )
+        if self._touch_enabled:
+            self._flush_touches()
         return meta
+
+    def _queue_touch(
+        self, request: Request, local_tokens: int, block_groups: Sequence[list[int]]
+    ) -> None:
+        """Queue the pool keys of an admitted request's GPU prefix hit."""
+        if self.codec is None:
+            return
+        now = time.monotonic()
+        recent = self._touch_recent
+        while recent and now - next(iter(recent.values())) >= _TOUCH_DEDUP_S:
+            recent.popitem(last=False)
+        local = local_tokens // self.hash_block_size * self.hash_block_size
+        hashes = request.block_hashes
+        keys: list[str] = []
+        for group_id, block_ids in zip(
+            self.kv_cache_config.prefix_cacheable_group_ids, block_groups
+        ):
+            if group_id in self._boundary_handoff_groups:
+                continue
+            group_block_size = self.group_block_sizes[group_id]
+            num_blocks = min(
+                local // group_block_size,
+                len(block_ids),
+                len(hashes) * self.hash_block_size // group_block_size,
+            )
+            if num_blocks <= 0:
+                continue
+            indices = range(num_blocks)
+            # Only blocks a store could have written.
+            mask = self._store_mask(request, group_id, indices)
+            # Tail first: the pool makes the last key the most recent, so the
+            # head of the prefix outlives its tail, as core frees a request.
+            for index in reversed(indices):
+                if block_ids[index] == NULL_BLOCK_ID or (
+                    mask is not None and not mask[index]
+                ):
+                    continue
+                block_hash = self._object_hash_at_token_end(
+                    hashes, (index + 1) * group_block_size
+                )
+                identity = (group_id, block_hash)
+                if identity in recent:
+                    continue
+                recent[identity] = now
+                keys.extend(_rank_keys(self.codec, self.topology, block_hash, group_id))
+        while len(recent) > _TOUCH_RECENT_MAX:
+            recent.popitem(last=False)
+        if keys:
+            self._touch_pending.extend(keys)
+            overflow = len(self._touch_pending) - _TOUCH_MAX_PENDING_KEYS
+            if overflow > 0:
+                del self._touch_pending[:overflow]
+
+    def _flush_touches(self) -> None:
+        """Send the queued keys unless the previous touch is still running."""
+        future = self._touch_future
+        if future is not None:
+            if not future.done():
+                return
+            self._touch_future = None
+            try:
+                moved = future.result()
+            except Exception as exc:
+                self._log_touch_failure(exc)
+            else:
+                logger.debug("UMBP touch moved %d pool copies", moved)
+        if not self._touch_pending or self.runtime is None:
+            return
+        keys, self._touch_pending = self._touch_pending, []
+        touch = getattr(self.runtime, "touch_async", None)
+        try:
+            future = touch(keys) if callable(touch) else None
+        except Exception as exc:
+            self._log_touch_failure(exc)
+            return
+        if future is None:
+            self._touch_enabled = False
+            self._touch_local_tokens.clear()
+            self._touch_recent.clear()
+            logger.warning(
+                "UMBP touch_gpu_hits is disabled: the %s runtime cannot touch "
+                "the pool (needs the standalone runtime and a MORI client "
+                "with batch_touch)",
+                type(self.runtime).__name__,
+            )
+            return
+        self._touch_future = future
+
+    def _log_touch_failure(self, exc: Exception) -> None:
+        now = time.monotonic()
+        if now - self._touch_last_failure_log >= _TOUCH_FAILURE_LOG_INTERVAL_S:
+            self._touch_last_failure_log = now
+            logger.warning("UMBP touch of GPU prefix hits failed: %s", exc)
 
     def _prepare_lazy_store_plans(
         self,
@@ -1640,6 +1768,7 @@ class UMBPStoreConnectorScheduler:
         self._pending_loads.pop(request.request_id, None)
         self._load_specs.pop(request.request_id, None)
         self._requests.pop(request.request_id, None)
+        self._touch_local_tokens.pop(request.request_id, None)
         pending = self._pending_lookups.pop(request.request_id, None)
         if pending is not None:
             pending.future.cancel()
@@ -2070,6 +2199,8 @@ class UMBPStoreConnectorScheduler:
         self._lazy_prefix_chains_by_block.clear()
         cleared = True if self.runtime is None else self.runtime.clear()
         if cleared:
+            self._touch_pending.clear()
+            self._touch_recent.clear()
             self._event_objects.clear()
             self._pending_event_objects.clear()
             if self._event_lookup is not None:
