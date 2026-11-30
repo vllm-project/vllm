@@ -22,6 +22,7 @@ from tests.utils import RemoteOpenAIServer
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed.elastic_ep.bootstrap import (
     ExternalElasticEPBootstrapServer,
+    ExternalElasticEPLaunch,
     prepare_external_elastic_ep_launch,
 )
 from vllm.distributed.elastic_ep.external_elastic_ep import (
@@ -166,7 +167,7 @@ def test_external_elastic_ep_auto_bootstrap_uses_native_scale_handshake(
         expected_new_ranks=list(range(2, target_size)),
         addresses=EngineZmqAddresses(inputs=["tcp://127.0.0.1:12348"], outputs=[]),
         bootstrap=request,
-        num_redundant_experts=0,
+        num_redundant_experts=32,
         elastic_ep_max_dp_size=max(4, target_size),
     )
     monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
@@ -197,6 +198,7 @@ def test_external_elastic_ep_auto_bootstrap_uses_native_scale_handshake(
         assert launch.data_parallel_size == target_size
         assert launch.first_rank == rank
         assert launch.scale_up
+        assert launch.num_redundant_experts == 32
         assert args.enable_fault_tolerance is enable_fault_tolerance
         for engine_rank in range(rank, rank + local_size):
             with (
@@ -329,28 +331,26 @@ def test_external_lb_elastic_ep_local_range_config(
         num_experts_per_tok=2,
         vocab_size=128,
     ).save_pretrained(tmp_path)
-    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "0")
-    config = (
-        EngineArgs(
-            model=str(tmp_path),
-            elastic_ep_auto_bootstrap=True,
-            elastic_ep_initial_dp_size=8,
-            elastic_ep_max_dp_size=8 + (local_size or 1),
-            **(
-                {"elastic_ep_allocation_index": 0}
-                if indexed
-                else {"data_parallel_rank": 0}
-            ),
-            data_parallel_size_local=local_size,
-            nnodes=nnodes,
-            enable_elastic_ep=True,
-            enable_expert_parallel=True,
-            enable_eplb=True,
-            eplb_config={"use_async": False},
-        )
-        .create_engine_config()
-        .parallel_config
+    monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
+    args = EngineArgs(
+        model=str(tmp_path),
+        elastic_ep_auto_bootstrap=True,
+        elastic_ep_initial_dp_size=8,
+        elastic_ep_max_dp_size=8 + (local_size or 1),
+        **(
+            {"elastic_ep_allocation_index": 0} if indexed else {"data_parallel_rank": 0}
+        ),
+        data_parallel_size_local=local_size,
+        nnodes=nnodes,
+        enable_elastic_ep=True,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config={"use_async": False},
     )
+    config = args.create_engine_config().parallel_config
+    repeated = args.create_engine_config().parallel_config
+    assert repeated.data_parallel_size == config.data_parallel_size
+    assert "VLLM_ELASTIC_EP_SCALE_UP_LAUNCH" not in os.environ
     assert config.data_parallel_size == 8
     assert config.data_parallel_rank == 0
     resolved_local_size = local_size or 1
@@ -359,6 +359,47 @@ def test_external_lb_elastic_ep_local_range_config(
     assert config.data_parallel_hybrid_lb is (1 < resolved_local_size < 8)
     assert config.elastic_ep_auto_bootstrap
     assert config.uses_external_elastic_ep
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Real EngineArgs with EPLB requires a CUDA-like platform",
+)
+def test_external_lb_elastic_ep_joiner_config_uses_discovered_expert_layout(
+    tmp_path, monkeypatch
+):
+    """Resolve the live expert layout before validating a joiner's config."""
+    Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"], num_experts=16
+    ).save_pretrained(tmp_path)
+    launch = ExternalElasticEPLaunch(
+        data_parallel_size=3,
+        scale_up=True,
+        first_rank=2,
+        num_redundant_experts=8,
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.elastic_ep.bootstrap.prepare_external_elastic_ep_launch",
+        lambda args: launch,
+    )
+    monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
+    args = EngineArgs(
+        model=str(tmp_path),
+        elastic_ep_auto_bootstrap=True,
+        elastic_ep_initial_dp_size=2,
+        elastic_ep_max_dp_size=3,
+        data_parallel_rank=2,
+        enable_elastic_ep=True,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config={"num_redundant_experts": 0, "use_async": False},
+    )
+    for _ in range(2):
+        config = args.create_engine_config().parallel_config
+        assert config.data_parallel_size == 3
+        assert config.eplb_config.num_redundant_experts == 8
+        assert config.is_elastic_ep_scale_up_launch
+        assert "VLLM_ELASTIC_EP_SCALE_UP_LAUNCH" not in os.environ
 
 
 @pytest.mark.parametrize("enable_fault_tolerance", [False, True])
@@ -398,7 +439,7 @@ def test_external_elastic_ep_packed_fault_tolerance_requires_separate_support(
 ):
     """Packed bootstrap cannot enable a first-engine-only recovery client."""
     Qwen3MoeConfig(architectures=["Qwen3MoeForCausalLM"]).save_pretrained(tmp_path)
-    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "0")
+    monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
     args = EngineArgs(
         model=str(tmp_path),
         elastic_ep_auto_bootstrap=True,
@@ -413,8 +454,10 @@ def test_external_elastic_ep_packed_fault_tolerance_requires_separate_support(
         enable_fault_tolerance=True,
         all2all_backend="nixl_ep",
     )
-    with pytest.raises(ValueError, match="Fault tolerance requires external"):
-        args.create_engine_config()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Fault tolerance requires external"):
+            args.create_engine_config()
+        assert "VLLM_ELASTIC_EP_SCALE_UP_LAUNCH" not in os.environ
 
 
 @pytest.mark.asyncio
@@ -501,30 +544,40 @@ async def test_external_elastic_ep_local_range_routes_after_old_size_stats():
                 assert client.lb_engines == expected_counts
                 assert client.engine_ranks_managed == [2, 3]
         finally:
-            client.shutdown()
-            await asyncio.gather(
+            tasks = (
                 client.resources.stats_update_task,
                 client.resources.output_queue_task,
+            )
+            client.shutdown()
+            await asyncio.gather(
+                *tasks,
                 return_exceptions=True,
             )
             client.resources.ctx.term()
 
 
+@pytest.mark.parametrize("first_rank,local_size,initial_size", [(1, 1, 2), (4, 2, 6)])
 def test_external_elastic_ep_auto_bootstrap_preserves_initial_rank_connection(
     monkeypatch,
+    first_rank,
+    local_size,
+    initial_size,
 ):
     """Discovery must not compete with an EngineCore's ZMQ routing identity."""
     port = get_open_port()
     address = f"tcp://127.0.0.1:{port}"
-    rank_identity = (1).to_bytes(2, "little")
-    responder = ExternalElasticEPBootstrapServer(2, [0, 1], scale_up=False)
+    rank_identity = first_rank.to_bytes(2, "little")
+    responder = ExternalElasticEPBootstrapServer(
+        initial_size, range(initial_size), scale_up=False
+    )
     args = EngineArgs(
         elastic_ep_auto_bootstrap=True,
-        elastic_ep_initial_dp_size=2,
-        data_parallel_rank=1,
+        elastic_ep_initial_dp_size=initial_size,
+        data_parallel_rank=first_rank,
+        data_parallel_size_local=local_size,
         data_parallel_address="127.0.0.1",
         data_parallel_rpc_port=port,
-        elastic_ep_max_dp_size=4,
+        elastic_ep_max_dp_size=initial_size + local_size,
         enable_elastic_ep=True,
         enable_expert_parallel=True,
         enable_eplb=True,
@@ -548,14 +601,16 @@ def test_external_elastic_ep_auto_bootstrap_preserves_initial_rank_connection(
         assert identity != rank_identity
         responder.reply(listener, identity, msgspec.msgpack.decode(payload))
         launch = launch_request.result(timeout=5)
-        assert launch.data_parallel_size == 2
+        assert launch.data_parallel_size == initial_size
+        assert launch.local_size == local_size
         assert not launch.scale_up
         assert launch.identity is not None
         engine.send(msgspec.msgpack.encode({"bootstrap": launch.identity}))
         assert listener.poll(5000)
         identity, payload = listener.recv_multipart()
         assert identity == rank_identity
-        responder.validate(1, msgspec.msgpack.decode(payload)["bootstrap"])
+        for rank in range(first_rank, first_rank + local_size):
+            responder.validate(rank, msgspec.msgpack.decode(payload)["bootstrap"])
 
 
 class DictStore:
@@ -690,6 +745,7 @@ class ExternalLBServerManager:
         rank: int,
         dp_size: int | None = None,
         elastic_ep_scale_up_launch: bool = False,
+        extra_args: list[str] | None = None,
     ) -> tuple[RemoteOpenAIServer, list[str]]:
         """Start one externally managed DP rank."""
         dp_size = self.dp_size if dp_size is None else dp_size
@@ -730,6 +786,8 @@ class ExternalLBServerManager:
             )
         if elastic_ep_scale_up_launch:
             env_dict["VLLM_ELASTIC_EP_SCALE_UP_LAUNCH"] = "1"
+        if extra_args:
+            server_args.extend(extra_args)
 
         server = RemoteOpenAIServer(
             self.model_name,
@@ -949,6 +1007,14 @@ def test_external_lb_elastic_ep_scale_up(
                 rank=2,
                 dp_size=None if auto_bootstrap else 3,
                 elastic_ep_scale_up_launch=not auto_bootstrap,
+                # Manual joiners must supply the resized expert layout;
+                # automatic bootstrap discovers it from the active resize.
+                extra_args=None
+                if auto_bootstrap
+                else [
+                    "--eplb-config",
+                    '{"communicator":"pynccl","num_redundant_experts":32,"use_async":false}',
+                ],
             )
 
             for request in scale_requests:
@@ -975,11 +1041,24 @@ def test_external_lb_elastic_ep_scale_up(
 
 
 @pytest.mark.parametrize(
-    "first_ranks,local_size",
-    [((0, 2), 2), ((0,), 4)],
-    ids=["hybrid-local-ranges", "internal-local-range"],
+    "rank_ranges,indexed",
+    [
+        (((0, 2), (2, 2)), False),
+        (((0, 2), (2, 2)), True),
+        (((0, 4),), False),
+        (((0, 4),), True),
+        (((0, 3), (3, 1)), False),
+        (((0, 1), (1, 3)), False),
+    ],
+    ids=[
+        "hybrid-explicit",
+        "hybrid-indexed",
+        "internal-explicit",
+        "internal-indexed",
+        "uneven-3-1",
+        "uneven-1-3",
+    ],
 )
-@pytest.mark.parametrize("indexed", [False, True], ids=["explicit", "indexed"])
 @pytest.mark.distributed(num_gpus=4)
 @pytest.mark.skipif(
     TP_SIZE != 1 or current_platform.device_count() < 4,
@@ -990,7 +1069,7 @@ def test_external_lb_elastic_ep_scale_up(
     reason="Automatic Elastic EP bootstrap requires the Python frontend",
 )
 def test_external_lb_elastic_ep_bootstrap_local_range(
-    default_server_args, first_ranks, local_size, indexed
+    default_server_args, rank_ranges, indexed
 ):
     """A client independently routes inference to every engine it bootstraps."""
     server_args = [
@@ -1002,8 +1081,6 @@ def test_external_lb_elastic_ep_bootstrap_local_range(
         "4",
         "--elastic-ep-max-dp-size",
         "4",
-        "--data-parallel-size-local",
-        str(local_size),
         "--data-parallel-address",
         "127.0.0.1",
         "--data-parallel-rpc-port",
@@ -1020,7 +1097,8 @@ def test_external_lb_elastic_ep_bootstrap_local_range(
     ]
     servers: list[RemoteOpenAIServer] = []
 
-    def start_client(first_rank: int):
+    def start_client(rank_range: tuple[int, int]):
+        first_rank, local_size = rank_range
         identity_args = (
             ["--elastic-ep-allocation-index", str(first_rank // local_size)]
             if indexed
@@ -1028,7 +1106,12 @@ def test_external_lb_elastic_ep_bootstrap_local_range(
         )
         server = RemoteOpenAIServer(
             ELASTIC_EP_MODEL_NAME,
-            [*server_args, *identity_args],
+            [
+                *server_args,
+                *identity_args,
+                "--data-parallel-size-local",
+                str(local_size),
+            ],
             env_dict={
                 "VLLM_SERVER_DEV_MODE": "1",
                 current_platform.device_control_env_var: ",".join(
@@ -1041,17 +1124,18 @@ def test_external_lb_elastic_ep_bootstrap_local_range(
         return server
 
     try:
-        with ThreadPoolExecutor(max_workers=len(first_ranks)) as executor:
-            clients = list(executor.map(start_client, first_ranks))
-        for first_rank, server in zip(first_ranks, clients):
+        with ThreadPoolExecutor(max_workers=len(rank_ranges)) as executor:
+            clients = list(executor.map(start_client, rank_ranges))
+        for (first_rank, local_size), server in zip(rank_ranges, clients):
             config = _get_parallel_config(server)
             assert config["data_parallel_size"] == 4
             assert config["data_parallel_rank"] == first_rank
             assert config["data_parallel_size_local"] == local_size
             assert config["_api_process_count"] == 1
-            response = _send_scale_command(server, 2)
-            assert response.status_code == 400
-            assert "multi-rank resize coordination" in response.text
+            if local_size > 1:
+                response = _send_scale_command(server, 2)
+                assert response.status_code == 400
+                assert "multi-rank resize coordination" in response.text
 
             ranks = range(first_rank, first_rank + local_size)
             with server.get_client() as client:
@@ -1073,8 +1157,8 @@ def test_external_lb_elastic_ep_bootstrap_local_range(
                         assert time.monotonic() < deadline, (actual, expected)
                         time.sleep(0.1)
                     print(f"Client {first_rank}, local rank {local_rank}: {actual}")
-            assert not config["data_parallel_external_lb"]
-            assert config["data_parallel_hybrid_lb"] is (local_size < 4)
+            assert config["data_parallel_external_lb"] is (local_size == 1)
+            assert config["data_parallel_hybrid_lb"] is (1 < local_size < 4)
     finally:
         RemoteOpenAIServer.shutdown_many(servers)
 

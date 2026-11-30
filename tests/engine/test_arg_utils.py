@@ -54,11 +54,17 @@ def test_optional_type():
     assert optional_type_func("42") == 42
 
 
-def test_external_elastic_ep_initial_dp_size_cli():
+@pytest.mark.parametrize("options", [[], ["--data-parallel-size", "1"], ["-dp=1"]])
+def test_external_elastic_ep_initial_dp_size_cli(options):
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = EngineArgs.from_cli_args(
         parser.parse_args(
-            ["--elastic-ep-auto-bootstrap", "--elastic-ep-initial-dp-size", "2"]
+            [
+                "--elastic-ep-auto-bootstrap",
+                "--elastic-ep-initial-dp-size",
+                "2",
+                *options,
+            ]
         )
     )
 
@@ -82,33 +88,38 @@ def test_external_elastic_ep_cli_uses_parallel_config_defaults():
 @pytest.mark.parametrize(
     "options",
     [
-        ["--data-parallel-size", "1", "--elastic-ep-initial-dp-size", "2"],
+        ["--data-parallel-size", "2", "--elastic-ep-initial-dp-size", "2"],
         ["--elastic-ep-initial-dp-size", "2", "-dp", "2"],
     ],
 )
-def test_external_elastic_ep_initial_dp_size_conflicts_with_explicit_size(
-    options, capsys
-):
+def test_external_elastic_ep_initial_dp_size_conflicts_with_explicit_size(options):
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
 
-    with pytest.raises(SystemExit):
-        parser.parse_args(options)
+    with pytest.raises(ValueError, match="cannot be used with"):
+        EngineArgs.from_cli_args(
+            parser.parse_args(["--elastic-ep-auto-bootstrap", *options])
+        )
 
-    assert "not allowed with argument" in capsys.readouterr().err
 
-
-def test_external_elastic_ep_initial_dp_size_conflicts_in_config(tmp_path, capsys):
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_external_elastic_ep_initial_dp_size_in_config(tmp_path, dp_size):
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
-        "model: dummy\ndata-parallel-size: 1\nelastic-ep-initial-dp-size: 2\n"
+        f"model: dummy\ndata-parallel-size: {dp_size}\n"
+        "elastic-ep-auto-bootstrap: true\nelastic-ep-initial-dp-size: 2\n"
     )
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     parser.add_argument("--config")
 
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--config", str(config_file)])
-
-    assert "not allowed with argument" in capsys.readouterr().err
+    if dp_size == 1:
+        args = EngineArgs.from_cli_args(
+            parser.parse_args(["--config", str(config_file)])
+        )
+        assert args.data_parallel_size == 1
+        assert args.elastic_ep_initial_dp_size == 2
+    else:
+        with pytest.raises(ValueError, match="cannot be used with"):
+            EngineArgs.from_cli_args(parser.parse_args(["--config", str(config_file)]))
 
 
 @pytest.mark.parametrize(
@@ -519,7 +530,7 @@ def test_get_kwargs(dummy_config_kwargs):
     json_tip = "Should either be a valid JSON string or JSON keys"
     assert json_tip in kwargs["json_tip"]["help"]
     # nested config should construct the nested config
-    assert kwargs["nested_config"]["type"]('{"field": 2}') == NestedConfig(2)  # type: ignore[call-arg]
+    assert kwargs["nested_config"]["type"]('{"field": 2}') == NestedConfig(2)
 
 
 @pytest.mark.parametrize(
@@ -886,6 +897,24 @@ def test_multi_node_world_size_includes_pcp():
     )
     vllm_config = engine_args.create_engine_config()
     assert vllm_config.parallel_config.world_size == 2
+
+
+def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            "facebook/opt-125m",
+            "--data-parallel-coordinator-startup-timeout-seconds",
+            "300",
+        ]
+    )
+
+    config = EngineArgs.from_cli_args(args).create_engine_config()
+
+    assert (
+        config.parallel_config.data_parallel_coordinator_startup_timeout_seconds == 300
+    )
 
 
 def test_prefix_cache_default():
@@ -1305,7 +1334,10 @@ class TestDpDeviceIdSharding:
         from vllm.entrypoints.launchers.dp_supervisor import _build_device_ids
 
         args = argparse.Namespace(
-            tensor_parallel_size=2, pipeline_parallel_size=1, device_ids=None
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            device_ids=None,
         )
         assert _build_device_ids(args, local_rank=0) == [0, 1]
         assert _build_device_ids(args, local_rank=1) == [2, 3]
@@ -1317,12 +1349,41 @@ class TestDpDeviceIdSharding:
         from vllm.entrypoints.launchers.dp_supervisor import _build_device_ids
 
         args = argparse.Namespace(
-            tensor_parallel_size=2, pipeline_parallel_size=1, device_ids=[4, 5, 6, 7]
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            device_ids=[4, 5, 6, 7],
         )
         assert _build_device_ids(args, local_rank=0) == [4, 5]
         assert _build_device_ids(args, local_rank=1) == [6, 7]
         with pytest.raises(ValueError, match="needs devices"):
             _build_device_ids(args, local_rank=2)
+
+    def test_dp_supervisor_device_ids_accounts_for_pcp(self):
+        """Each DP child needs TP * PP * PCP devices."""
+        import argparse
+
+        from vllm.entrypoints.launchers.dp_supervisor import _build_device_ids
+
+        args = argparse.Namespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=2,
+            device_ids=None,
+        )
+        assert _build_device_ids(args, local_rank=0) == [0, 1, 2, 3]
+        assert _build_device_ids(args, local_rank=1) == [4, 5, 6, 7]
+
+        args_with_ids = argparse.Namespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=2,
+            device_ids=[0, 1, 2, 3, 4, 5, 6, 7],
+        )
+        assert _build_device_ids(args_with_ids, local_rank=0) == [0, 1, 2, 3]
+        assert _build_device_ids(args_with_ids, local_rank=1) == [4, 5, 6, 7]
+        with pytest.raises(ValueError, match="needs devices"):
+            _build_device_ids(args_with_ids, local_rank=2)
 
     def test_dp_rank_shards_user_assigned_gpu_ids(self):
         """get_physical_gpu_ids_for_local_dp_rank slices the user-provided

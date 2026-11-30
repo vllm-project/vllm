@@ -61,6 +61,7 @@ All2AllBackend = Literal[
     "moonep",
     "mori",
     "nixl_ep",
+    "mooncake_ep",
     "allgather_reducescatter",
     "alltoall_batched",
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
@@ -209,9 +210,9 @@ class EPLBConfig:
     Interval for logging the balancedness.
     """
     use_async: bool = True
-    """
-    Whether to use non-blocking EPLB.
-    """
+    """Whether to use non-blocking EPLB. Async policy computation runs in a
+    persistent CPU subprocess per worker. The policy and its CPU inputs must
+    be serializable. Synchronous and profiling calls stay in the worker."""
 
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
@@ -271,6 +272,12 @@ class ParallelConfig:
     """IP of the data parallel master."""
     data_parallel_rpc_port: int = Field(default=29550, ge=1, le=65535)
     """Fixed port for data parallel messaging, shared by all nodes."""
+    data_parallel_coordinator_startup_timeout_seconds: int = Field(
+        default=120, gt=0, le=2_147_483
+    )
+    """Seconds the frontend waits for the DP coordinator to report its ZMQ
+    socket addresses at startup. The wait must fit in a signed 32-bit
+    millisecond count."""
     dp_sync_interval: int = Field(default=16, ge=1)
     """Steps between DP finish-sync all-reduces; must match across DP ranks."""
     data_parallel_master_port: int = 29500
@@ -352,6 +359,7 @@ class ParallelConfig:
       EPv1 otherwise, picking the EPv1 inter-node kernel from the token budget
       (see `VLLM_MORI_DISPATCH_INTER_KERNEL_SWITCH_THRESHOLD`)
     - "nixl_ep": Use nixl-ep kernels
+    - "mooncake_ep": Use Mooncake EP low-latency kernels with elastic buffers
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
@@ -387,12 +395,12 @@ class ParallelConfig:
     """Enable elastic expert parallelism with stateless NCCL groups for DP/EP."""
     elastic_ep_auto_bootstrap: bool = False
     """Resolve initial or joining external EP startup through rank zero's
-    handshake. Requires `--elastic-ep-initial-dp-size` instead of
-    `--data-parallel-size`. Disabled by default."""
+    handshake. Requires `--elastic-ep-initial-dp-size`; leave
+    `--data-parallel-size` at 1. Disabled by default."""
     elastic_ep_initial_dp_size: int | None = Field(default=None, ge=2)
     """Initial DP world size for automatic Elastic EP bootstrap. Leave unchanged
     for append joiners; their live size is discovered before engine creation.
-    Cannot be combined with `--data-parallel-size`. Unset by default."""
+    `--data-parallel-size` must remain at 1. Unset by default."""
     elastic_ep_allocation_index: int | None = Field(default=None, ge=0)
     """Zero-based allocation index for automatic Elastic EP bootstrap. The first
     DP rank is this index times `--data-parallel-size-local` (default: one).
@@ -562,6 +570,9 @@ class ParallelConfig:
     _external_elastic_ep_bootstrap: tuple[str, str] | None = None
     """Automatic launch's handshake token and process identity, not membership."""
 
+    _external_elastic_ep_scale_up: bool | None = None
+    """Discovered launch mode. None retains the manual-launch environment flag."""
+
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
@@ -609,12 +620,12 @@ class ParallelConfig:
     Block_size should be divisible by cp_kv_cache_interleave_size.
 
     When --cp-kv-cache-interleave-size is omitted (None), the interleave size
-    is resolved automatically based on NIXL transfer requirements.
+    is resolved automatically based on NIXL or MoRIIO transfer requirements.
     Explicit settings take priority.
     """
 
     _allow_auto_resolve_cp_interleave_size: bool = True
-    """Whether NIXL may select the interleave size automatically."""
+    """Whether NIXL or MoRIIO may select the interleave size automatically."""
 
     data_parallel_index: int = Field(init=False)
     """Equal to the data parallel rank but not used for torch process groups
@@ -875,6 +886,12 @@ class ParallelConfig:
         )
 
     @property
+    def is_elastic_ep_scale_up_launch(self) -> bool:
+        if self._external_elastic_ep_scale_up is not None:
+            return self._external_elastic_ep_scale_up
+        return envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+
+    @property
     def cpu_distributed_timeout(self) -> timedelta | None:
         seconds = self.cpu_distributed_timeout_seconds
         return timedelta(seconds=seconds) if seconds is not None else None
@@ -1013,6 +1030,7 @@ class ParallelConfig:
                 "mori_low_latency",
                 "mori",
                 "nixl_ep",
+                "mooncake_ep",
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
@@ -1035,6 +1053,7 @@ class ParallelConfig:
             in (
                 "deepep_low_latency",
                 "nixl_ep",
+                "mooncake_ep",
                 "alltoall_batched",
             )
             and self.enable_expert_parallel
@@ -1167,10 +1186,12 @@ class ParallelConfig:
             "_data_parallel_master_port_list",
             "_coord_store_port",
             "_external_elastic_ep_bootstrap",
+            "_external_elastic_ep_scale_up",
             "elastic_ep_auto_bootstrap",
             "elastic_ep_initial_dp_size",
             "elastic_ep_allocation_index",
             "data_parallel_rpc_port",
+            "data_parallel_coordinator_startup_timeout_seconds",
             "rank",
             "master_addr",
             "master_port",

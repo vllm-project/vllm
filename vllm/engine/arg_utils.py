@@ -41,6 +41,7 @@ from vllm.config import (
     ConfigType,
     DeviceConfig,
     DiffusionConfig,
+    ECEventsConfig,
     ECTransferConfig,
     EncoderCacheManagerConfig,
     EngramConfig,
@@ -117,6 +118,7 @@ from vllm.config.scheduler import SchedulerPolicy
 from vllm.config.utils import get_field, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
+from vllm.distributed.elastic_ep.bootstrap import ExternalElasticEPLaunch
 from vllm.logger import configure_logging_if_needed, init_logger, suppress_logging
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.plugins import load_general_plugins
@@ -252,10 +254,13 @@ def collection_to_kwargs(type_hints: set[TypeHint], type: TypeHint) -> dict[str,
         )
         elem_type = str
 
-    return {
+    kwargs = {
         "type": elem_type,
         "nargs": "+" if type is not tuple or Ellipsis in types else len(types),
     }
+    if get_origin(elem_type) is Literal:
+        kwargs.update(literal_to_kwargs({elem_type}))
+    return kwargs
 
 
 def is_not_builtin(type_hint: TypeHint) -> bool:
@@ -530,6 +535,9 @@ class EngineArgs:
     data_parallel_size_local: int | None = None
     data_parallel_address: str | None = None
     data_parallel_rpc_port: int | None = None
+    data_parallel_coordinator_startup_timeout_seconds: int = (
+        ParallelConfig.data_parallel_coordinator_startup_timeout_seconds
+    )
     data_parallel_hybrid_lb: bool = False
     data_parallel_external_lb: bool = False
     data_parallel_multi_port_external_lb: bool = False
@@ -551,6 +559,9 @@ class EngineArgs:
     elastic_ep_auto_bootstrap: bool = ParallelConfig.elastic_ep_auto_bootstrap
     elastic_ep_initial_dp_size: int | None = ParallelConfig.elastic_ep_initial_dp_size
     elastic_ep_allocation_index: int | None = ParallelConfig.elastic_ep_allocation_index
+    _external_elastic_ep_launch: ExternalElasticEPLaunch | None = dataclasses.field(
+        default=None, init=False, repr=False
+    )
     enable_dbo: bool = ParallelConfig.enable_dbo
     ubatch_size: int = ParallelConfig.ubatch_size
     dbo_decode_token_threshold: int = ParallelConfig.dbo_decode_token_threshold
@@ -595,6 +606,7 @@ class EngineArgs:
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
+    pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
     max_num_seqs: int | None = None
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
     max_num_inflight_kv_loads: int | None = SchedulerConfig.max_num_inflight_kv_loads
@@ -679,9 +691,11 @@ class EngineArgs:
     max_lora_rank: MaxLoRARanks = LoRAConfig.max_lora_rank
     default_mm_loras: dict[str, str] | None = LoRAConfig.default_mm_loras
     fully_sharded_loras: bool = LoRAConfig.fully_sharded_loras
+    lora_split_k_reduction: Literal["atomic", "kernel"] = LoRAConfig.split_k_reduction
     max_cpu_loras: int | None = LoRAConfig.max_cpu_loras
     lora_dtype: str | torch.dtype | None = LoRAConfig.lora_dtype
     lora_target_modules: list[str] | None = LoRAConfig.target_modules
+    enable_lora_embedding_modules: bool = LoRAConfig.enable_embedding_modules
     enable_tower_connector_lora: bool = LoRAConfig.enable_tower_connector_lora
     specialize_active_lora: bool = LoRAConfig.specialize_active_lora
     enable_mixed_moe_lora_format: bool = LoRAConfig.enable_mixed_moe_lora_format
@@ -776,6 +790,7 @@ class EngineArgs:
     kv_transfer_config: KVTransferConfig | None = None
     kv_events_config: KVEventsConfig | None = None
 
+    ec_events_config: ECEventsConfig | None = None
     ec_transfer_config: ECTransferConfig | None = None
     ec_manager_config: EncoderCacheManagerConfig = get_field(
         VllmConfig, "ec_manager_config"
@@ -1271,13 +1286,12 @@ class EngineArgs:
             "-pcp",
             **parallel_kwargs["prefill_context_parallel_size"],
         )
-        dp_size_group = parallel_group.add_mutually_exclusive_group()
-        dp_size_group.add_argument(
+        parallel_group.add_argument(
             "--data-parallel-size",
             "-dp",
             **parallel_kwargs["data_parallel_size"],
         )
-        dp_size_group.add_argument(
+        parallel_group.add_argument(
             "--elastic-ep-initial-dp-size",
             **parallel_kwargs["elastic_ep_initial_dp_size"],
         )
@@ -1316,6 +1330,10 @@ class EngineArgs:
             type=int,
             help="Fixed port for data parallel RPC communication. All nodes "
             "must use the same port.",
+        )
+        parallel_group.add_argument(
+            "--data-parallel-coordinator-startup-timeout-seconds",
+            **parallel_kwargs["data_parallel_coordinator_startup_timeout_seconds"],
         )
         parallel_group.add_argument(
             "--data-parallel-backend",
@@ -1666,6 +1684,9 @@ class EngineArgs:
         lora_group.add_argument("--max-loras", **lora_kwargs["max_loras"])
         lora_group.add_argument("--max-lora-rank", **lora_kwargs["max_lora_rank"])
         lora_group.add_argument(
+            "--lora-split-k-reduction", **lora_kwargs["split_k_reduction"]
+        )
+        lora_group.add_argument(
             "--lora-dtype",
             **lora_kwargs["lora_dtype"],
         )
@@ -1679,6 +1700,10 @@ class EngineArgs:
         )
         lora_group.add_argument(
             "--lora-target-modules", **lora_kwargs["target_modules"]
+        )
+        lora_group.add_argument(
+            "--enable-lora-embedding-modules",
+            **lora_kwargs["enable_embedding_modules"],
         )
         lora_group.add_argument("--default-mm-loras", **lora_kwargs["default_mm_loras"])
         lora_group.add_argument(
@@ -1826,6 +1851,10 @@ class EngineArgs:
             "--long-prefill-token-threshold-adaptive",
             **scheduler_kwargs["long_prefill_token_threshold_adaptive"],
         )
+        scheduler_group.add_argument(
+            "--pp-microbatch-min-tokens",
+            **scheduler_kwargs["pp_microbatch_min_tokens"],
+        )
         # multi-step scheduling has been removed; corresponding arguments
         # are no longer supported.
         scheduler_group.add_argument(
@@ -1945,6 +1974,7 @@ class EngineArgs:
             "--kv-transfer-config", **vllm_kwargs["kv_transfer_config"]
         )
         vllm_group.add_argument("--kv-events-config", **vllm_kwargs["kv_events_config"])
+        vllm_group.add_argument("--ec-events-config", **vllm_kwargs["ec_events_config"])
         vllm_group.add_argument(
             "--ec-transfer-config", **vllm_kwargs["ec_transfer_config"]
         )
@@ -2323,6 +2353,7 @@ class EngineArgs:
         current_platform.validate_environ(self.fail_on_environ_validation)
 
         bootstrap_identity = None
+        bootstrap_scale_up = None
         if self.elastic_ep_auto_bootstrap:
             if headless:
                 raise ValueError(
@@ -2332,13 +2363,18 @@ class EngineArgs:
                 prepare_external_elastic_ep_launch,
             )
 
-            launch = prepare_external_elastic_ep_launch(self)
+            launch = self._external_elastic_ep_launch
+            if launch is None:
+                launch = prepare_external_elastic_ep_launch(self)
+                self._external_elastic_ep_launch = launch
             self.data_parallel_size = launch.data_parallel_size
             self.data_parallel_size_local = launch.local_size
             if launch.first_rank is not None:
                 self.data_parallel_rank = launch.first_rank
             bootstrap_identity = launch.identity
-            os.environ["VLLM_ELASTIC_EP_SCALE_UP_LAUNCH"] = str(int(launch.scale_up))
+            bootstrap_scale_up = launch.scale_up
+            if launch.num_redundant_experts is not None:
+                self.eplb_config.num_redundant_experts = launch.num_redundant_experts
 
         # Check if the model is a speculator and override model/tokenizer/config
         # BEFORE creating ModelConfig, so the config is created with the target model
@@ -2669,6 +2705,9 @@ class EngineArgs:
             cpu_distributed_timeout_seconds=self.cpu_distributed_timeout_seconds,
             data_parallel_master_ip=data_parallel_address,
             data_parallel_rpc_port=data_parallel_rpc_port,
+            data_parallel_coordinator_startup_timeout_seconds=(
+                self.data_parallel_coordinator_startup_timeout_seconds
+            ),
             data_parallel_backend=self.data_parallel_backend,
             data_parallel_hybrid_lb=self.data_parallel_hybrid_lb,
             is_moe_model=model_config.is_moe,
@@ -2683,6 +2722,7 @@ class EngineArgs:
             elastic_ep_allocation_index=self.elastic_ep_allocation_index,
             elastic_ep_max_dp_size=self.elastic_ep_max_dp_size,
             _external_elastic_ep_bootstrap=bootstrap_identity,
+            _external_elastic_ep_scale_up=bootstrap_scale_up,
             enable_dbo=self.enable_dbo,
             enable_shm_tensor_arena=self.enable_shm_tensor_arena,
             ubatch_size=self.ubatch_size,
@@ -2777,6 +2817,7 @@ class EngineArgs:
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),
+            pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
@@ -2800,8 +2841,10 @@ class EngineArgs:
                 max_loras=self.max_loras,
                 default_mm_loras=self.default_mm_loras,
                 fully_sharded_loras=self.fully_sharded_loras,
+                split_k_reduction=self.lora_split_k_reduction,
                 lora_dtype=self.lora_dtype,
                 target_modules=self.lora_target_modules,
+                enable_embedding_modules=self.enable_lora_embedding_modules,
                 enable_tower_connector_lora=self.enable_tower_connector_lora,
                 specialize_active_lora=self.specialize_active_lora,
                 enable_mixed_moe_lora_format=self.enable_mixed_moe_lora_format,
@@ -3015,6 +3058,7 @@ class EngineArgs:
             compilation_config=compilation_config,
             kv_transfer_config=self.kv_transfer_config,
             kv_events_config=self.kv_events_config,
+            ec_events_config=self.ec_events_config,
             ec_transfer_config=self.ec_transfer_config,
             ec_manager_config=self.ec_manager_config,
             reasoning_config=self.reasoning_config,

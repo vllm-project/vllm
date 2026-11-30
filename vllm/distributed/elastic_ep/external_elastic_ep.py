@@ -82,7 +82,10 @@ class ExternalElasticEPScaleUpHandshakeServer:
         self.handshake_address = handshake_address
         self.expected_new_ranks = set(expected_new_ranks)
         self.launch_bootstrap = ExternalElasticEPBootstrapServer(
-            bootstrap.new_data_parallel_size, expected_new_ranks, scale_up=True
+            bootstrap.new_data_parallel_size,
+            expected_new_ranks,
+            scale_up=True,
+            num_redundant_experts=num_redundant_experts,
         )
         self.addresses = addresses
         self.bootstrap = bootstrap
