@@ -25,6 +25,12 @@ def check_attention_cp_compatibility(
     pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
     dcp_size = vllm_config.parallel_config.decode_context_parallel_size
     interleave_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    # A P/D producer finishes every remote-decode request after its first
+    # token, so it never verifies draft tokens over the interleaved KV.
+    kv_producer_only = (
+        kv_transfer_config is not None and kv_transfer_config.kv_role == "kv_producer"
+    )
     if pcp_size * dcp_size > 1:
         layer_type = cast(type[Any], AttentionLayerBase)
         layers = get_layers_from_vllm_config(vllm_config, layer_type)
@@ -42,10 +48,23 @@ def check_attention_cp_compatibility(
                 continue
             if not check_pcp and layer_impl.dcp_world_size == 1:
                 continue
-            if vllm_config.speculative_config is not None and interleave_size > 1:
-                assert layer_impl.supports_mtp_with_cp_non_trivial_interleave_size, (
+            if (
+                vllm_config.speculative_config is not None
+                and interleave_size > 1
+                and not layer_impl.supports_mtp_with_cp_non_trivial_interleave_size
+            ):
+                assert kv_producer_only, (
                     "MTP with cp_kv_cache_interleave_size > 1 is not "
                     f"supported in {layer_impl.__class__.__name__}."
+                )
+                logger.info_once(
+                    "kv_producer instance: allowing cp_kv_cache_interleave_size=%d "
+                    "with speculative decoding on %s, which does not support "
+                    "draft verification at this interleave. Remote-decode "
+                    "requests stop after their first token; requests decoded "
+                    "on this instance itself would verify drafts unvalidated.",
+                    interleave_size,
+                    layer_impl.__class__.__name__,
                 )
             if dcp_size > 1:
                 assert layer_impl.need_to_return_lse_for_decode, (

@@ -668,6 +668,15 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def take_failed_requests(self) -> set[str]:
+        """Requests the connector refused before any KV moved.
+
+        Scheduler-side. The scheduler finishes them with an error; the
+        connector skips them in ``get_num_new_matched_tokens`` (returns None)
+        until then. Called once per step.
+        """
+        return set()
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.
 

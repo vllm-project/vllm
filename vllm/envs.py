@@ -329,6 +329,9 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
+    VLLM_MORIIO_READ_SKIP_LOCAL_HIT: bool = True
+    VLLM_MORIIO_LOG_READ_BYTES: bool = False
+    VLLM_MORIIO_DCP_FANOUT_DIRECT: bool = False
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
     VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
@@ -2207,6 +2210,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the Mooncake bootstrap server.
     "VLLM_MOONCAKE_CONNECTOR_TIMEOUT": lambda: float(
         os.getenv("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "30.0")
+    ),
+    # MoRIIO READ with Mamba + several attention groups: skip the
+    # full-attention blocks the decode's local prefix cache already holds.
+    # Set to 0 to read every prompt block from the prefill again.
+    "VLLM_MORIIO_READ_SKIP_LOCAL_HIT": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_READ_SKIP_LOCAL_HIT", "1"))
+    ),
+    # MoRIIO READ consumer: log one line per request (TP rank 0) with the
+    # blocks and bytes read per KV cache group and the scheduler's local-hit /
+    # external token counts.
+    "VLLM_MORIIO_LOG_READ_BYTES": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_LOG_READ_BYTES", "0"))
+    ),
+    # MoRIIO READ, DCP1 decode under a DCP-sharded prefill: 1 = every decode
+    # rank reads each DCP-sharded block from the prefill rank holding it
+    # (needs RDMA between every pair of NICs). 0 = each decode rank reads the
+    # blocks of its peer prefill rank and the TP group broadcasts them.
+    "VLLM_MORIIO_DCP_FANOUT_DIRECT": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_DCP_FANOUT_DIRECT", "0"))
     ),
     # Port used for Mooncake handshake between remote agents.
     "VLLM_MOONCAKE_BOOTSTRAP_PORT": lambda: int(

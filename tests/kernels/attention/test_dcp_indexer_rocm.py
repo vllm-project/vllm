@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("world_size", [2, 8])
-@pytest.mark.parametrize("interleave", [1, 16])
+@pytest.mark.parametrize("interleave", [1, 16, 1280])
 @pytest.mark.parametrize("with_offsets", [False, True])
 def test_global_candidates_match_score_and_token_order(
     world_size, interleave, with_offsets

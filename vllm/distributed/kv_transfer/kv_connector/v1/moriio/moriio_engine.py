@@ -1308,12 +1308,16 @@ class MoRIIOWrapper:
         )
         transfer_id = data["transfer_id"]
         consumer_tp_size = int(data.get("consumer_tp_size", 1))
-        if consumer_tp_size <= 0:
+        readers = int(data.get("readers", 0))
+        if consumer_tp_size <= 0 or readers < 0:
             raise MoRIIOError(
-                f"Invalid consumer_tp_size in release message: {consumer_tp_size}"
+                f"Invalid consumer_tp_size {consumer_tp_size} / readers "
+                f"{readers} in release message"
             )
         with self.lock:
-            self.done_req_ids.append(MoRIIOTransferAck(transfer_id, consumer_tp_size))
+            self.done_req_ids.append(
+                MoRIIOTransferAck(transfer_id, consumer_tp_size, readers)
+            )
             self.done_remote_allocate_req_dict.pop(transfer_id, None)
             self._mark_transfer_terminal_locked(transfer_id)
 

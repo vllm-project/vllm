@@ -18,6 +18,8 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    is_full_attention_spec,
+    iter_layer_specs,
 )
 
 
@@ -87,6 +89,23 @@ def _prompt_block_span(
     ):
         start = max(0, num_prompt_tokens - spec.num_retained_tokens) // block_size
     return start, end, block_size
+
+
+def num_locally_cached_read_blocks(
+    group_spec: KVCacheSpec, num_local_hit_tokens: int, dcp_size: int
+) -> int:
+    """Leading blocks of a group's READ span that the consumer's prefix cache
+    already holds.
+
+    Only full-attention groups keep every block below the local hit. A sliding
+    window's blocks there can be retired, or lag the full-attention hit, so its
+    retained window is always read.
+    """
+    if num_local_hit_tokens <= 0 or not is_full_attention_spec(group_spec):
+        return 0
+    spec = next(iter(iter_layer_specs(group_spec)))
+    block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
+    return num_local_hit_tokens // block_size
 
 
 class LayerTransferGeometry(NamedTuple):

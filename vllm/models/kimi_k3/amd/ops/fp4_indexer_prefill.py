@@ -409,9 +409,9 @@ def prefill_indexer(
             numRows=end - start,
             stride0=logits.stride(0),
             stride1=logits.stride(1),
-            # DCP assigns each query to one rank and shares its selected IDs.
-            # Only replicated queries need identical tie-breaking on each rank.
-            stable=world == 1,
+            # Every rank scores the same global key order, so a stable
+            # selection is the DCP1 one at any DCP size.
+            stable=True,
             k=out.shape[1],
         )
         # The public Kimi indexer output uses sequence-relative global IDs.

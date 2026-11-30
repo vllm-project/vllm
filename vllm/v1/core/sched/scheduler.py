@@ -1319,6 +1319,31 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
+                        if (
+                            partial_tail
+                            and hit_diverged
+                            and not self.kv_cache_manager.covers_computed_tokens(
+                                new_computed_blocks, block_aligned_local
+                            )
+                        ):
+                            # Another attention group (e.g. a draft's sliding
+                            # window) stops short of the aligned endpoint a
+                            # longer remote hit trims to, and only Mamba state
+                            # comes from the connector: reconcile first.
+                            (
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                request.shared_prefix_boundary,
+                            ) = self.kv_cache_manager.get_computed_blocks(
+                                request, max_cache_hit_length
+                            )
+                            hit_diverged = False
+                            partial_tail = (
+                                num_new_local_computed_tokens % self.block_size
+                            )
+                            block_aligned_local = (
+                                num_new_local_computed_tokens - partial_tail
+                            )
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, block_aligned_local
@@ -2756,6 +2781,8 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_mismatch_reqs.clear()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             error_req_ids.update(failed_kv_load_req_ids)
+        if self.connector is not None:
+            error_req_ids.update(self.connector.take_failed_requests())
         if self.ec_connector is not None:
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.

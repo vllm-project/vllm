@@ -59,6 +59,9 @@ def _positive_finite_timeout(name: str, value: Any) -> float:
 class MoRIIOTransferAck(NamedTuple):
     transfer_id: TransferId
     consumer_tp_size: int = 1
+    # Releases the producer rank gets for this transfer; 0 derives the count
+    # from the two TP sizes.
+    readers: int = 0
 
 
 @dataclass
@@ -161,6 +164,9 @@ class MoRIIOAgentMetadata(
     # Tokens per block of each attention layer. Hybrid models size attention
     # blocks to the recurrent-state page, which depends on the TP size.
     attention_block_sizes: dict[str, int] = {}
+    # How DCP-sharded layers spread tokens over this engine's DCP ranks.
+    dcp_size: int = 1
+    cp_kv_cache_interleave_size: int = 1
 
 
 class RoleManager:
@@ -533,6 +539,15 @@ def get_peer_zmq_from_request_id(request_id: str, is_producer: bool) -> str | No
     return m.group(1)
 
 
+# kv_transfer_params key a READ consumer adds to its own snapshot (see
+# ReqMeta.read_tokens).
+READ_TOKENS_KEY = "_moriio_read_tokens"
+# kv_transfer_params keys of a READ consumer that fans its DCP-sharded groups
+# out over the producer's DCP ranks (see ReqMeta.remote_dcp_size).
+REMOTE_DCP_KEY = "_moriio_remote_dcp_size"
+READ_SOURCES_KEY = "_moriio_read_sources"
+
+
 @dataclass
 class ReqMeta:
     """Metadata for a single request."""
@@ -555,6 +570,15 @@ class ReqMeta:
     multi_pod_hosts: list[str] = field(default_factory=list)
     # Per-pod DP size; 0 means fallback to remote_dp_size.
     remote_dp_size_local: int = 0
+    # READ consumer, VLLM_MORIIO_LOG_READ_BYTES only: (prompt, local hit,
+    # external) tokens of the scheduler step that planned the read.
+    read_tokens: tuple[int, int, int] | None = None
+    # READ consumer at DCP1 under a DCP-sharded producer: the producer's DCP
+    # size; 1 reads every group from the peer TP rank.
+    remote_dcp_size: int = 1
+    # Per payload group, the producer TP rank each block is read from; an
+    # empty list reads the group from the peer TP rank.
+    read_sources: list[list[int]] | None = None
 
 
 class MoRIIOConnectorMetadata(KVConnectorMetadata):
@@ -676,6 +700,9 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
             remote_dp_rank=kv_transfer_params.get("remote_dp_rank", 0),
             multi_pod_hosts=_pod_hosts,
             remote_dp_size_local=_remote_dp_size_local,
+            read_tokens=kv_transfer_params.get(READ_TOKENS_KEY),
+            remote_dcp_size=int(kv_transfer_params.get(REMOTE_DCP_KEY) or 1),
+            read_sources=kv_transfer_params.get(READ_SOURCES_KEY),
         )
         if write_mode:
             self.reqs_to_save[request_id] = _req
