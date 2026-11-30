@@ -311,6 +311,16 @@ class GenerateRequest(BaseModel):
     placeholders. With `features`, these placeholders must follow the
     last `features` range, which is left as is."""
 
+    mm_processor_kwargs: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """Overrides used when processing raw content_parts."""
+
+    media_io_kwargs: dict[str, dict[str, Any]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """Per-modality media loading overrides for raw content_parts."""
+
     _metadata_only_requires_transfer: ClassVar[bool] = True
 
     @model_validator(mode="after")
@@ -351,6 +361,19 @@ class GenerateRequest(BaseModel):
             "In streaming mode, this metadata is included only in the first chunk."
         ),
     )
+
+    return_prompt_features: bool = Field(
+        default=False,
+        description=(
+            "For non-streaming raw multimodal requests, return the expanded "
+            "prompt token IDs and metadata-only features for an EC consumer."
+        ),
+    )
+
+    encode_media_fragment: Literal["image", "audio", "video"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """Modality of the independent markers in an encoder fan-out fragment."""
 
     output_mode: OutputMode = Field(
         default="tokens",
@@ -421,6 +444,7 @@ class GenerateRequest(BaseModel):
         PrivateAttr(default=None)
     )
     _response_mm_hashes: dict[str, list[str]] | None = PrivateAttr(default=None)
+    _response_prompt_features: MultiModalFeatures | None = PrivateAttr(default=None)
 
     @model_validator(mode="wrap")
     @classmethod
@@ -707,6 +731,13 @@ class GenerateResponseBase(BaseModel):
     back with `mm_placeholders` as `features` to reuse the items without
     `kwargs_data`."""
     metrics: PerRequestMetrics | None = None
+    features: MultiModalFeatures | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    media_fragment: Literal[True] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """The worker accepted independent markers; the caller assembles the layout."""
 
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,
