@@ -111,6 +111,92 @@ CASES = {
         "\nChecking now.",
         ["Paris"],
     ),
+    # An opener on its own line is a call only if a call object follows it.
+    "opener_line_without_call": (
+        "To call a tool, write:\n<tool_call>\nthen the JSON object. DONE",
+        "",
+        "To call a tool, write:\n<tool_call>\nthen the JSON object. DONE",
+        [],
+    ),
+    "opener_and_closer_lines_without_call": (
+        "The frame is:\n<tool_call>\n(the JSON)\n</tool_call>\nThat is all.",
+        "",
+        "The frame is:\n<tool_call>\n(the JSON)\n</tool_call>\nThat is all.",
+        [],
+    ),
+    "opener_line_in_reasoning": (
+        "<think>\nIt starts with\n<tool_call>\nthen JSON.\n</think>\nDONE",
+        "It starts with\n<tool_call>\nthen JSON.",
+        "DONE",
+        [],
+    ),
+    # Ripple closes reasoning before calling, so a call inside reasoning is a
+    # quoted example.
+    "call_format_quoted_in_reasoning": (
+        "<think>\nThe call looks like:"
+        + _call("Paris")
+        + "\nSo I answer.\n</think>\nDONE",
+        "The call looks like:" + _call("Paris") + "\nSo I answer.",
+        "DONE",
+        [],
+    ),
+    # Reasoning left open with the output ending in calls: real calls.
+    "call_ends_unclosed_reasoning": (
+        "<think>\nNeed the tool." + _call("Paris"),
+        "Need the tool.",
+        "",
+        ["Paris"],
+    ),
+    "calls_end_unclosed_reasoning": (
+        "<think>\nNeed both." + _call("Paris") + _call("Rome"),
+        "Need both.",
+        "",
+        ["Paris", "Rome"],
+    ),
+    "call_quoted_then_reasoning_closes": (
+        "<think>\nLike:" + _call("Paris") + "\n</think>\nDONE",
+        "Like:" + _call("Paris"),
+        "DONE",
+        [],
+    ),
+    "truncated_after_opener": (
+        "Checking.\n<tool_call>\n",
+        "",
+        "Checking.\n<tool_call>\n",
+        [],
+    ),
+    "call_after_closed_fence": (
+        "Code:\n```python\nprint(1)\n```" + _call("Paris"),
+        "",
+        "Code:\n```python\nprint(1)\n```",
+        ["Paris"],
+    ),
+    # The reasoning closer needs a newline beside it to end reasoning.
+    "think_end_mentioned_in_reasoning": (
+        "<think>\nIt closes with `</think>` then answers.\n</think>\nDONE",
+        "It closes with `</think>` then answers.",
+        "DONE",
+        [],
+    ),
+    # The reasoning opener mentioned inside reasoning is reasoning text.
+    "think_start_mentioned_in_reasoning": (
+        "<think>\nThe content is A <think> B.\n</think>\nDONE",
+        "The content is A <think> B.",
+        "DONE",
+        [],
+    ),
+    "think_end_glued_to_answer": (
+        "<think>\nCompute.\n</think>The answer is 391.",
+        "Compute.",
+        "The answer is 391.",
+        [],
+    ),
+    "reasoning_tags_in_tool_arguments": (
+        _call("<think> and </think>"),
+        "",
+        "",
+        ["<think> and </think>"],
+    ),
 }
 
 
@@ -171,7 +257,16 @@ def test_streaming_matches_parse(parser_cls, tokenizer, case, chunk_size):
 
 @pytest.mark.parametrize(
     "case",
-    ["direct_answer", "reasoning", "literal_think_tag", "reasoning_then_literal_tags"],
+    [
+        "direct_answer",
+        "reasoning",
+        "literal_think_tag",
+        "reasoning_then_literal_tags",
+        "opener_line_in_reasoning",
+        "think_end_mentioned_in_reasoning",
+        "call_format_quoted_in_reasoning",
+        "call_quoted_then_reasoning_closes",
+    ],
 )
 def test_streaming_without_tool_parser(tokenizer, case):
     # Without --enable-auto-tool-choice no tool parser is composed, so the
