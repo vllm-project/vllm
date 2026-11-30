@@ -216,8 +216,7 @@ async fn remote_generation_preserves_each_callers_routing_headers() -> Result<()
             "8",
             "--forward-request-header=X-Route",
             "--forward-request-header=x-route",
-            "--forward-request-header",
-            "x-request-id",
+            "--forward-request-header=x-region",
         ],
     )?;
     let http = wait_for_server(&mut frontend, &socket).await?;
@@ -240,8 +239,7 @@ async fn remote_generation_preserves_each_callers_routing_headers() -> Result<()
         }),
         ..Default::default()
     });
-    rpc.metadata_mut().insert("x-route", "third".parse()?);
-    rpc.metadata_mut().insert("x-request-id", "original-id".parse()?);
+    rpc.metadata_mut().insert("x-region", "west".parse()?);
     rpc.metadata_mut().insert("x-unlisted", "private".parse()?);
     // Both callers stay in flight until the worker has seen all three submissions.
     let mut observed = Vec::new();
@@ -259,19 +257,15 @@ async fn remote_generation_preserves_each_callers_routing_headers() -> Result<()
     let expected = [
         (21, &["first", "second"][..], None),
         (22, &["first", "second"][..], None),
-        (23, &["third"][..], Some("original-id")),
+        (23, &[][..], Some("west")),
     ];
-    for ((prompt, headers), (expected_prompt, routes, request_id)) in
-        observed.into_iter().zip(expected)
+    for ((prompt, headers), (expected_prompt, routes, region)) in observed.into_iter().zip(expected)
     {
         assert_eq!(prompt, expected_prompt);
         let values: Vec<_> =
             headers.get_all("x-route").iter().map(|v| v.to_str().unwrap()).collect();
         assert_eq!(values, routes);
-        assert_eq!(
-            headers.get("x-request-id").map(|v| v.to_str().unwrap()),
-            request_id
-        );
+        assert_eq!(headers.get("x-region").map(|v| v.to_str().unwrap()), region);
         assert!(headers.get("x-unlisted").is_none());
     }
     frontend.kill().await?;

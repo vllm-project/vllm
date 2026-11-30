@@ -263,10 +263,8 @@ With `--tokens-only`, the same handler is also served at `POST /abort_requests` 
 
 ## Rust frontend with a remote generation worker
 
-Set `--remote-generation-url` to the worker’s gRPC address. This requires `--max-model-len` to be the worker’s effective context limit in tokens. Use the same model on both sides. The frontend and worker can use different `--served-model-name` aliases for that model.
+Set `--remote-generation-url` to the worker’s gRPC address. This requires `--max-model-len` to be the worker’s effective context limit in tokens. Use the same model on both sides. The frontend and worker can use different `--served-model-name` aliases for that model. To forward selected headers as gRPC metadata, repeat `--forward-request-header NAME` for each header.
 
 ```bash
 vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-model-len 512
 ```
-
-By default, the frontend forwards no caller headers. Use `--forward-request-header x-request-id` to pass the caller’s request ID to the worker as gRPC metadata. Repeat the flag for each additional header.
