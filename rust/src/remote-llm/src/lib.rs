@@ -6,16 +6,19 @@
 mod convert;
 
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use tokio_util::task::AbortOnDropHandle;
-use tonic::{
-    Code, Request, Status,
-    transport::{Channel, Endpoint},
-};
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Status};
+use tonic_health::ServingStatus;
+use tonic_health::pb::HealthCheckRequest;
+use tonic_health::pb::health_client::HealthClient;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
@@ -44,13 +47,14 @@ impl GrpcLlm {
     ) -> std::result::Result<Self, tonic::transport::Error> {
         Ok(Self::new(
             Endpoint::from_shared(url)?.connect_lazy(),
-            max_model_len.get(),
+            max_model_len,
         ))
     }
 
-    pub fn new(channel: Channel, max_model_len: u32) -> Self {
+    /// Generate over `channel`, using the caller's context limit.
+    pub fn new(channel: Channel, max_model_len: NonZeroU32) -> Self {
         let info = LlmInfo {
-            max_model_len,
+            max_model_len: max_model_len.get(),
             model_dtype: None,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
@@ -58,19 +62,21 @@ impl GrpcLlm {
             fingerprint: None,
         };
         let (ready, readiness) = watch::channel(false);
-        let mut health = tonic_health::pb::health_client::HealthClient::new(channel.clone());
+        let mut health = HealthClient::new(channel.clone());
         let readiness_task = tokio::spawn(async move {
+            let period = Duration::from_secs(1);
+            let mut ticks = interval(period);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
-                let mut request = Request::new(tonic_health::pb::HealthCheckRequest {
+                ticks.tick().await;
+                let request = HealthCheckRequest {
                     service: "vllm.Inference".to_owned(),
-                });
-                request.set_timeout(std::time::Duration::from_secs(1));
-                let result =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), health.check(request))
-                        .await;
-                let serving = matches!(result, Ok(Ok(reply)) if reply.get_ref().status == tonic_health::ServingStatus::Serving as i32);
+                };
+                let serving = matches!(
+                    timeout(period, health.check(request)).await,
+                    Ok(Ok(reply)) if reply.get_ref().status == ServingStatus::Serving as i32
+                );
                 ready.send_if_modified(|current| std::mem::replace(current, serving) != serving);
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
         Self {
@@ -88,12 +94,15 @@ impl Llm for GrpcLlm {
     fn info(&self) -> &LlmInfo {
         &self.info
     }
+
     fn subscribe_health(&self) -> watch::Receiver<bool> {
         self.health.subscribe()
     }
+
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.readiness.clone()
     }
+
     async fn generate_n(
         &self,
         mut request: GenerateRequest,
@@ -113,11 +122,13 @@ impl Llm for GrpcLlm {
             generate_outputs_from_proto(external_request_id, frames).boxed(),
         ])
     }
+
     async fn abort(&self, _external_ids: &[String]) -> Result<()> {
         Err(Error::Unsupported {
             field: "abort by request ID",
         })
     }
+
     async fn shutdown(self: Box<Self>) -> Result<()> {
         Ok(())
     }

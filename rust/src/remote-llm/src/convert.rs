@@ -4,7 +4,6 @@
 //! Conversion from internal token requests to gRPC protobuf types.
 
 use serde_json::Value;
-use thiserror_ext::AsReport as _;
 use uuid::Uuid;
 use vllm_llm::{Error as LlmError, GenerateRequest};
 use vllm_proto as pb;
@@ -69,8 +68,8 @@ pub(crate) fn to_grpc_request(
                 .thinking_token_budget
                 .map(i64::try_from)
                 .transpose()
-                .map_err(|error| LlmError::Remote {
-                    message: error.to_report_string(),
+                .map_err(|_| LlmError::Unsupported {
+                    field: "thinking_token_budget above i64::MAX",
                 })?,
             ..Default::default()
         }),

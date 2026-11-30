@@ -1684,6 +1684,9 @@ impl ServeArgs {
         self.runtime.server_config(listener_mode, grpc_listener_mode)
     }
 
+    /// The context limit for `--remote-generation-url`. Without an engine to
+    /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
+    /// rejected.
     pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
         self.managed_engine
             .max_model_len
