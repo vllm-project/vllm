@@ -2969,14 +2969,8 @@ class NixlBaseConnectorWorker:
             )
 
     def _accepts_mm_inputs(self) -> bool:
-        """Whether this instance can compute multimodal tokens: it runs the
-        encoder, or (EPD) gets the embeddings from an EC connector."""
         mm_config = self.vllm_config.model_config.multimodal_config
-        if mm_config is None:
-            return False
-        ec_config = self.vllm_config.ec_transfer_config
-        is_ec_consumer = ec_config is not None and ec_config.is_ec_consumer
-        return not mm_config.language_model_only or is_ec_consumer
+        return mm_config is not None and not mm_config.language_model_only
 
     def _validate_remote_mm_inputs(self, nixl_agent_meta: NixlAgentMetadata) -> None:
         """Refuse to pair a text-only instance with one that takes multimodal

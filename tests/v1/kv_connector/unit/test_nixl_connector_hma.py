@@ -2009,7 +2009,6 @@ def test_handshake_refuses_text_only_peer_with_mm_tail(
             multimodal_config=SimpleNamespace(language_model_only=local_lmo)
         ),
         num_reprefillable_tokens=reprefillable,
-        ec_transfer_config=None,
     )
     worker.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[SimpleNamespace(prefix_replay_tokens=0)]
@@ -2023,28 +2022,6 @@ def test_handshake_refuses_text_only_peer_with_mm_tail(
             worker._validate_remote_mm_inputs(meta)
     else:
         worker._validate_remote_mm_inputs(meta)
-
-
-@pytest.mark.cpu_test
-def test_handshake_accepts_text_only_ec_consumer():
-    """A --language-model-only instance that gets embeddings from an EC
-    connector can compute multimodal tokens, so it is not refused."""
-    worker = object.__new__(NixlConnectorWorker)
-    worker.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            multimodal_config=SimpleNamespace(language_model_only=True)
-        ),
-        num_reprefillable_tokens=0,
-        ec_transfer_config=SimpleNamespace(is_ec_consumer=True),
-    )
-    worker.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(prefix_replay_tokens=0)]
-    )
-    worker._has_mamba = True
-    meta = MagicMock(spec=NixlAgentMetadata)
-    meta.accepts_mm_inputs = True
-    meta.engine_id = "remote"
-    worker._validate_remote_mm_inputs(meta)
 
 
 @pytest.mark.cpu_test
