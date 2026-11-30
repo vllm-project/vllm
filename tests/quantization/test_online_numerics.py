@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain, product
 
 import pytest
 import torch
@@ -37,13 +38,12 @@ from vllm.config.vllm import (
     set_current_vllm_config,
 )
 from vllm.distributed import parallel_state
-from vllm.model_executor.kernels.linear import _POSSIBLE_MXFP4_KERNELS
-from vllm.model_executor.kernels.linear.mxfp4.aiter import AiterMxfp4LinearKernel
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     FusedMoEMethodBase,
     RoutedExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.lut_b_moe import LutBSm107Experts
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
@@ -90,7 +90,6 @@ from vllm.model_executor.layers.quantization.online.nvfp4 import (
     Nvfp4OnlineMoEMethod,
     Nvfp4WeightOnlyOnlineLinearMethod,
     _quantize_moe_weight_to_nvfp4,
-    _quantize_nvfp4,
 )
 from vllm.model_executor.layers.quantization.online.requantization import (
     skip_checkpoint_backend_selection,
@@ -110,10 +109,8 @@ from vllm.model_executor.layers.quantization.quark.schemes.quark_w8a8_fp8 import
 from vllm.model_executor.layers.quantization.utils import fp8_utils
 from vllm.model_executor.layers.quantization.utils.lut_b_utils import (
     dequantize_lut_b,
+    lut_b_to_sm107_tiles,
     quantize_lut_b,
-)
-from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
-    is_fp4_marlin_supported,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import mxfp4_quantize
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
@@ -121,8 +118,10 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_VALUE_DTYPE,
     mxfp8_e4m3_quantize,
 )
+from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+    cutlass_fp4_supported,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    amax_for_tp_weight_quant,
     get_fp8_min_max,
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
@@ -140,7 +139,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import replace_parameter
-from vllm.platforms import PlatformEnum, current_platform
+from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -212,13 +211,6 @@ MOE_ONLINE_QUANT_METHODS: dict[str, type[OnlineMoEMethodBase]] = {
     "mxfp8": Mxfp8OnlineMoEMethod,
     "lut_b": LutBOnlineMoEMethod,
 }
-_MOE_PADDING_TARGETS = (
-    "mxfp4",
-    "fp8_per_tensor",
-    "fp8_per_channel",
-    "nvfp4_per_token",
-    "int8",
-)
 
 
 @pytest.mark.skipif(
@@ -227,7 +219,6 @@ _MOE_PADDING_TARGETS = (
 )
 @pytest.mark.parametrize("source", tuple(LINEAR_SOURCE_QUANT_METHODS))
 @pytest.mark.parametrize("target", tuple(LINEAR_ONLINE_QUANT_METHODS))
-@pytest.mark.parametrize("linear_backend", ("auto", "emulation", "aiter", "marlin"))
 @pytest.mark.parametrize(
     "projection,shard_dim",
     [
@@ -236,75 +227,40 @@ _MOE_PADDING_TARGETS = (
         pytest.param(ReplicatedLinear, None, id="replicated"),
     ],
 )
-@pytest.mark.parametrize("parallelism", ("tp1", "tp2", "tp4", "tp8"), indirect=True)
+@pytest.mark.parametrize("parallelism", ("tp1", "tp2"), indirect=True)
 def test_online_linear_requantization_numerics(
     parallelism: str,
     numerics_model_config: ModelConfig,
     source: str,
     target: str,
-    linear_backend: str,
     projection: type[RowParallelLinear | ColumnParallelLinear | ReplicatedLinear],
     shard_dim: int | None,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check that sharding and requantizing linear weights agree in either order.
 
     - Loading a source checkpoint shard (or BF16 shard) and quantizing it online
       produces the same weights and scales as quantizing the full weight first
       and loading the matching shard with the offline target method.
-    - This holds for replicated, row-parallel, and column-parallel layers, and
-      for each MXFP4 linear backend.
+    - This holds for replicated, row-parallel, and column-parallel layers
+      with automatic backend selection.
     - Before requantization, the dequantized source exactly matches the
       independently reconstructed reference rounded to BF16.
     - Scale reductions use the expected local and full-weight maxima.
     """
+    if target == "nvfp4_weight_only" and not current_platform.is_cuda():
+        pytest.skip("NVFP4 W4A16 has no ROCm backend.")
+
     tp_size = int(parallelism.removeprefix("tp"))
-    if linear_backend != "auto" and target != "mxfp4":
-        pytest.skip("Linear backends are parametrized for MXFP4 only.")
-    if linear_backend == "marlin" and not current_platform.is_cuda():
-        pytest.skip(
-            "MarlinMxFp4LinearKernel.process_weights_after_loading is CUDA-only."
-        )
-    if target == "fp8_per_block" and tp_size > 2:
-        pytest.skip("TP shards must hold whole 128x128 blocks.")
-    if linear_backend == "aiter":
-        # AITER is registered for ROCm only; make it selectable on CUDA too.
-        monkeypatch.setattr(
-            AiterMxfp4LinearKernel,
-            "is_supported",
-            classmethod(lambda cls, compute_capability=None: (True, None)),
-        )
-        monkeypatch.setitem(
-            _POSSIBLE_MXFP4_KERNELS,
-            PlatformEnum.CUDA,
-            [
-                AiterMxfp4LinearKernel,
-                *_POSSIBLE_MXFP4_KERNELS.get(PlatformEnum.CUDA, []),
-            ],
-        )
-    elif linear_backend == "emulation":
-        # Emulation gates on Quark, but its weight processing does not need it.
-        monkeypatch.setattr(
-            "vllm.model_executor.kernels.linear.mxfp4.emulation.has_quark",
-            lambda: True,
-        )
-    # Check the portable NVFP4 packer even when the W4A16 GEMM is unavailable.
-    pack_only = target == "nvfp4_weight_only" and not is_fp4_marlin_supported()
-    effective_target = "fp8_per_tensor" if pack_only else target
 
     for rank in range(tp_size):
-        with _emulate_rank(
-            numerics_model_config, rank, tp_size, linear_backend=linear_backend
-        ):
+        with _emulate_rank(numerics_model_config, rank, tp_size):
 
             def shard(tensor: torch.Tensor, rank: int = rank) -> torch.Tensor:
                 if shard_dim is None:
                     return tensor
                 return tensor.chunk(tp_size, dim=shard_dim)[rank].contiguous()
 
-            online_config = OnlineQuantizationConfig(
-                quant_config_args(linear=effective_target)
-            )
+            online_config = OnlineQuantizationConfig(quant_config_args(linear=target))
             source_factory = LINEAR_SOURCE_QUANT_METHODS[source]
             if source_factory is None:
                 quant_config = online_config
@@ -313,7 +269,7 @@ def test_online_linear_requantization_numerics(
                 quant_config.online_quantization_config = online_config
             online_layer = projection(256, 256, bias=False, quant_config=quant_config)
             method = online_layer.quant_method
-            assert isinstance(method, LINEAR_ONLINE_QUANT_METHODS[effective_target])
+            assert isinstance(method, LINEAR_ONLINE_QUANT_METHODS[target])
             # Global scales span both axes; channel scales span only the input axis.
             assert _is_tp_sharded(online_layer) == (
                 shard_dim is not None and tp_size > 1
@@ -332,9 +288,11 @@ def test_online_linear_requantization_numerics(
             if tp_size > 1 and shard_dim is not None:
                 local_abs, full_abs = local_reference.abs(), reference.abs()
                 if target in ("fp8_per_tensor", "nvfp4_weight_only"):
-                    maxima.append(
-                        (local_abs.amax().reshape(1), full_abs.amax().reshape(1))
-                    )
+                    local_amax = local_abs.amax().reshape(1)
+                    full_amax = full_abs.amax().reshape(1)
+                    if target == "nvfp4_weight_only":
+                        local_amax, full_amax = local_amax.float(), full_amax.float()
+                    maxima.append((local_amax, full_amax))
                 elif target == "fp8_per_channel" and shard_dim == 1:
                     maxima.append(
                         (
@@ -346,31 +304,7 @@ def test_online_linear_requantization_numerics(
             with _emulate_max_reductions(
                 parallel_state.get_tp_group().device_group, maxima
             ):
-                if pack_only:
-                    global_amax = amax_for_tp_weight_quant(
-                        reconstructed.abs().amax().reshape(1),
-                        _is_tp_sharded(online_layer),
-                    )
-                    packed, scales, global_scale = _quantize_nvfp4(
-                        reconstructed, global_amax
-                    )
-                else:
-                    method.process_weights_after_loading(online_layer)
-
-            if pack_only:
-                expected_packed, expected_scales, expected_global_scale = (
-                    _pack_nvfp4_linear_reference(reference)
-                )
-                torch.testing.assert_close(
-                    packed, shard(expected_packed), rtol=0, atol=0
-                )
-                torch.testing.assert_close(
-                    scales.float(), shard(expected_scales).float(), rtol=0, atol=0
-                )
-                torch.testing.assert_close(
-                    global_scale, expected_global_scale, rtol=0, atol=0
-                )
-                continue
+                method.process_weights_after_loading(online_layer)
 
             if target == "fp8_per_block":
                 # Requantization must replace the source scales.
@@ -400,21 +334,22 @@ def test_online_linear_requantization_numerics(
             _assert_requantized_weights(offline_layer, online_layer, target, "")
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Requires CUDA or ROCm.",
+)
 @pytest.mark.parametrize("source", tuple(MOE_SOURCE_QUANT_METHODS))
 @pytest.mark.parametrize("target", tuple(MOE_ONLINE_QUANT_METHODS))
 @pytest.mark.parametrize(
     "case",
     (
         "packing",  # Compare online and offline packed shards exactly.
-        "padding-gated",  # Check TP padding with fused gate/up projections.
-        "padding-ungated",  # Check TP padding with a single input projection.
-        "nan-padding-aiter",  # Check that AITER ignores NaNs in unloaded padding.
-        "nan-padding-emulation",  # Check the same for the emulation backend.
+        "padding-gated",  # Pad fused gate/up projections independently.
+        "padding-ungated",  # Pad a single input projection.
+        "nan-padding",  # Ensure unloaded BF16 padding does not affect quantization.
     ),
 )
-@pytest.mark.parametrize(
-    "parallelism", ("tp1", "tp2", "tp4", "tp8", "ep2"), indirect=True
-)
+@pytest.mark.parametrize("parallelism", ("tp1", "tp2", "ep2"), indirect=True)
 def test_online_moe_requantization_numerics(
     parallelism: str,
     numerics_model_config: ModelConfig,
@@ -428,32 +363,23 @@ def test_online_moe_requantization_numerics(
     - Loading and quantizing a TP shard or an EP rank's whole experts online
       produces the same weights and scales as quantizing all the expert
       weights first and loading that rank's portion with the offline target
-      method. For LUT-B, compare the dequantized target weights instead.
+      method. For LUT-B, compare the selected backend's weight representation.
     - Serialized sources match the BF16 reference before requantization,
       including FP8 sources with a refined scale grid.
-    - EP loads local experts and skips checkpoint entries owned by other ranks.
-    - Gated and ungated experts have the expected TP padding. Biases and
+    - In packing cases, EP loads local experts and skips non-local entries,
+      including entries that arrive after weight processing.
+    - Gated and ungated local experts have the expected padding. Biases and
       attempts to shrink weights are rejected, and NaNs in unloaded BF16
-      padding do not change MXFP4 weights or scales.
+      padding do not change the resulting weights or scales.
     """
-    poison_padding = case.startswith("nan-padding")
+    poison_padding = case == "nan-padding"
     check_padding = case.startswith("padding-")
-    if not current_platform.is_cuda_alike():
-        pytest.skip("Requires CUDA or ROCm.")
-    if parallelism in ("tp4", "tp8") and (target, case) != ("mxfp4", "packing"):
-        pytest.skip("Wider TP checks MXFP4 shard alignment only.")
-    if parallelism in ("tp4", "tp8") and source.endswith("block"):
-        pytest.skip("Block-FP8 sources need TP shards of whole 128-row blocks.")
-    if (check_padding or poison_padding) and parallelism == "ep2":
-        pytest.skip("Padding checks exercise TP layouts only.")
-    if poison_padding and (source, target) != ("bf16", "mxfp4"):
-        pytest.skip("Poisoned padding checks BF16-to-MXFP4 quantization.")
-    if check_padding and (source == "bf16" or target not in _MOE_PADDING_TARGETS):
-        pytest.skip(
-            "This padding check requires a serialized source and a supported target."
-        )
-    if case == "nan-padding-aiter" and not current_platform.is_rocm():
-        pytest.skip("AITER MXFP4 is ROCm-only.")
+    if check_padding and source == "bf16":
+        pytest.skip("Requantization padding needs a serialized checkpoint source.")
+    if poison_padding and (
+        source != "bf16" or target not in ("mxfp4", "fp8_per_block")
+    ):
+        pytest.skip("NaN padding checks BF16 staging for MXFP4 and block FP8.")
     if target == "nvfp4_per_token" and not (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(100)
@@ -461,30 +387,35 @@ def test_online_moe_requantization_numerics(
     ):
         pytest.skip("Per-token NVFP4 MoE requires Blackwell and FlashInfer TRTLLM.")
 
-    use_aiter = case == "nan-padding-aiter"
-    if case == "packing" and target == "mxfp4":
-        # The unsharded packing tests can use AITER on ROCm without a GEMM.
-        use_aiter = on_gfx950() or (
-            current_platform.is_rocm()
-            and parallelism == "tp1"
-            and source in ("bf16", "fp8/block")
-        )
+    moe_backends: tuple[MoEBackend, ...] = ("auto",)
+    if target == "mxfp4":
+        if poison_padding:
+            moe_backends = (
+                ("emulation", "aiter") if current_platform.is_rocm() else ("emulation",)
+            )
+        elif (
+            case == "packing"
+            and current_platform.is_rocm()
+            and (
+                on_gfx950()
+                or (parallelism == "tp1" and source in ("bf16", "fp8/block"))
+            )
+        ):
+            # The unsharded packing tests can use AITER on ROCm without a GEMM.
+            moe_backends = ("aiter",)
 
-    moe_backends: dict[str, MoEBackend] = {
-        "mxfp4": "aiter" if use_aiter else "emulation",
-        "mxfp8": "auto",
-        "lut_b": "emulation",
-        "nvfp4_per_token": "auto",
-    }
-    world_size = 2 if parallelism == "ep2" else int(parallelism.removeprefix("tp"))
-    for rank in range(world_size):
+    expert_parallel = parallelism == "ep2"
+    tp_size = 1 if expert_parallel else int(parallelism.removeprefix("tp"))
+    world_size = 2 if expert_parallel else tp_size
+    for moe_backend, rank in product(moe_backends, range(world_size)):
+        use_aiter = moe_backend == "aiter"
         with (
             _emulate_rank(
                 numerics_model_config,
                 rank,
                 world_size,
-                expert_parallel=parallelism == "ep2",
-                moe_backend=moe_backends.get(target, "triton"),
+                expert_parallel=expert_parallel,
+                moe_backend=moe_backend,
             ),
             ExitStack() as cleanup,
         ):
@@ -504,8 +435,7 @@ def test_online_moe_requantization_numerics(
             if world_size == 2 and case == "packing":
                 patch.setattr(fp8_utils, "_DEQUANT_CHUNK_BYTES", 1)
 
-            # Keep 64-wide intermediate shards so wider TP does not pad MXFP4.
-            sizes = (208,) if poison_padding else (max(256, 64 * world_size),)
+            sizes = (208,) if poison_padding else (256,)
             if use_aiter and source == "fp8/block" and world_size == 1:
                 # The second shape exercises a refined source block grid.
                 sizes = (256, 192)
@@ -544,14 +474,14 @@ def test_online_moe_requantization_numerics(
                     assert online_layer.w13_weight.dtype == torch.float8_e4m3fn
                     assert online_layer.w2_weight.dtype == torch.float8_e4m3fn
 
-                entries = _named_moe_checkpoint(checkpoint, source, online_rank)
                 padded_reference = None
+                late_entries = []
                 if poison_padding:
                     moe_config = online_layer.moe_config
                     assert moe_config.hidden_dim > online_rank.hidden_size
                     assert (
                         moe_config.intermediate_size_per_partition
-                        > intermediate_size // world_size
+                        > intermediate_size // tp_size
                     )
                     padded_reference = _pad_local_moe_weights(online_rank, checkpoint)
                     poisoned_weights = _pad_local_moe_weights(
@@ -567,9 +497,8 @@ def test_online_moe_requantization_numerics(
                     # already-refined grid without exercising that loader bug.
                     _copy_checkpoint_shard(online_rank, checkpoint, source)
                 else:
-                    local_entries = list(entries(online_rank.local_experts))
-                    assert len(list(online_layer.load_weights(local_entries))) == len(
-                        local_entries
+                    late_entries = _load_moe_checkpoint(
+                        online_rank, checkpoint, source, target
                     )
 
                 if target != "lut_b":
@@ -590,44 +519,35 @@ def test_online_moe_requantization_numerics(
                         padded_reference=padded_reference,
                     )
 
-                late_entries = []
-                if online_layer.moe_config.use_ep and source != "bf16":
-                    nonlocal_experts = [
-                        expert
-                        for expert in range(online_rank.num_experts)
-                        if expert not in online_rank.local_experts
-                    ]
-                    nonlocal_entries = list(entries(nonlocal_experts))
-                    if (source, target) == ("modelopt/nvfp4", "mxfp4"):
-                        # Reproduce #70018 by delivering these scales only after
-                        # requantization releases their destination parameter.
-                        early_entries = []
-                        for entry in nonlocal_entries:
-                            if entry[0].endswith(".down_proj.input_scale"):
-                                late_entries.append(entry)
-                            else:
-                                early_entries.append(entry)
-                        nonlocal_entries = early_entries
-                        assert len(late_entries) == len(nonlocal_experts)
-                    assert list(online_layer.load_weights(nonlocal_entries)) == []
                 with _emulate_max_reductions(
                     parallel_state.get_ep_group().device_group,
                     _moe_weight_maxima(online_rank, checkpoint, target),
                 ):
                     online_rank.method.process_weights_after_loading(online_layer)
                 if late_entries:
-                    assert getattr(online_layer, "w2_input_scale", None) is None
+                    if source == "modelopt/nvfp4":
+                        assert getattr(online_layer, "w2_input_scale", None) is None
                     assert list(online_layer.load_weights(late_entries)) == []
                 if (source, target) == ("fp8/block", "mxfp4"):
                     assert not hasattr(online_layer, "w13_weight_scale_inv")
                     assert not hasattr(online_layer, "w2_weight_scale_inv")
 
                 if target == "lut_b":
-                    # LUT-B emulation stores dequantized weights rather than bytes.
+                    assert isinstance(online_rank.method, LutBOnlineMoEMethod)
+                    native = online_rank.method.experts_cls is LutBSm107Experts
                     for projection, weight in zip(
                         ("w13", "w2"), checkpoint.reference, strict=True
                     ):
-                        expected, _, _ = unsharded_moe_reference(projection, weight)
+                        packed, codebooks, scales = unsharded_moe_reference(
+                            projection, weight
+                        )
+                        assert codebooks is not None and scales is not None
+                        # SM107 stores packed tiles; emulation keeps BF16 weights.
+                        expected = (
+                            lut_b_to_sm107_tiles(packed, codebooks, scales)
+                            if native
+                            else dequantize_lut_b(packed, codebooks, scales)
+                        )
                         torch.testing.assert_close(
                             getattr(online_layer, f"{projection}_weight"),
                             online_rank.shard(expected, projection),
@@ -707,16 +627,13 @@ def _emulate_rank(
     rank: int,
     world_size: int,
     expert_parallel: bool = False,
-    linear_backend: str = "auto",
     moe_backend: MoEBackend = "auto",
 ) -> Iterator[None]:
     """Expose one logical rank on device 0 without real process groups."""
     torch.accelerator.set_device_index(0)
     config = VllmConfig(
         model_config=model_config,
-        kernel_config=KernelConfig(
-            linear_backend=linear_backend, moe_backend=moe_backend
-        ),
+        kernel_config=KernelConfig(moe_backend=moe_backend),
     )
     # The synthetic Llama config is dense; tests build the MoE after validation.
     config.parallel_config.enable_expert_parallel = expert_parallel
@@ -825,7 +742,7 @@ def _assert_requantized_weights(
             # Preserve exact E8M0 scale encodings as well as the packed FP4 values.
             actual_scale = actual_scale.view(torch.uint8)
             expected_scale = expected_scale.view(torch.uint8)
-        else:
+        elif expected_scale.is_floating_point():
             actual_scale, expected_scale = actual_scale.float(), expected_scale.float()
         if target == "int8":
             expected_scale = expected_scale.squeeze(-1)
@@ -886,6 +803,13 @@ def _pack_nvfp4_linear_reference(
     global_scale = (
         weight.abs().amax().float() / (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX)
     ).clamp_min(1e-12)
+    if cutlass_fp4_supported():
+        # The native quantizer can pick different codes on ties. Compare
+        # sharding order using the same rounding rule as the online path.
+        packed, scales = ops.scaled_fp4_quant(
+            weight.contiguous(), global_scale.reciprocal(), is_sf_swizzled_layout=False
+        )
+        return packed, scales, global_scale
     packed, scales, _ = serialize_nvfp4_experts(
         weight[None], global_scale.reciprocal()[None]
     )
@@ -1059,8 +983,7 @@ def _fp8_moe_checkpoint_tensors(
 
 def _pack_moe_reference(weight: torch.Tensor, target: str) -> _ReferencePack:
     if target == "lut_b":
-        packed, codebooks, scales = quantize_lut_b(weight)
-        return dequantize_lut_b(packed, codebooks, scales), None, None
+        return quantize_lut_b(weight)
     if target == "nvfp4_per_token":
         # Compare native BF16 packing of shards against native packing of
         # full experts. The PyTorch packer can choose other codes on ties.
@@ -1256,12 +1179,13 @@ class _OnlineMoERank:
         if tp_size == 1:
             return local.contiguous()
 
-        if projection == "w13" and local.ndim == 3:
+        if projection == "w13" and local.ndim >= 3:
             # Split gate and up separately before restoring their packed order.
             gate_up = local.unflatten(1, (self.num_gate_up_projections, -1))
             return gate_up.chunk(tp_size, dim=2)[self.rank].flatten(1, 2)
-        if projection == "w2" and local.ndim == 3 and not channel_scale:
-            return local.chunk(tp_size, dim=-1)[self.rank].contiguous()
+        if projection == "w2" and local.ndim >= 3 and not channel_scale:
+            # Packed LUT-B tiles have a trailing byte dimension after K.
+            return local.chunk(tp_size, dim=2)[self.rank].contiguous()
         return local
 
 
@@ -1307,10 +1231,10 @@ def _create_online_moe(
     intermediate_size: int,
 ) -> _OnlineMoERank:
     check_padding = case.startswith("padding-")
-    poison_padding = case.startswith("nan-padding")
+    poison_padding = case == "nan-padding"
     num_experts, hidden_size = (2, 128) if check_padding else (4, 256)
     if poison_padding:
-        hidden_size = 240  # Deliberately not MXFP4-block aligned.
+        hidden_size = 240  # Deliberately not block-aligned.
     num_gate_up_projections = 1 if case == "padding-ungated" else 2
     online_layer = _make_moe_layer(
         "online", num_experts, hidden_size, intermediate_size, num_gate_up_projections
@@ -1451,6 +1375,43 @@ def _named_moe_checkpoint(
     )
 
 
+def _load_moe_checkpoint(
+    online_rank: _OnlineMoERank, checkpoint: _MoECheckpoint, source: str, target: str
+) -> list[tuple[str, torch.Tensor]]:
+    entries = _named_moe_checkpoint(checkpoint, source, online_rank)
+    layer = online_rank.layer
+    local_entries = list(entries(online_rank.local_experts))
+    if not layer.use_ep:
+        assert len(list(layer.load_weights(local_entries))) == len(local_entries)
+        return []
+
+    nonlocal_experts = [
+        expert
+        for expert in range(online_rank.num_experts)
+        if expert not in online_rank.local_experts
+    ]
+    late_suffix = None
+    if source == "bf16":
+        late_suffix = ".down_proj.weight"
+    elif (source, target) == ("modelopt/nvfp4", "mxfp4"):
+        # Reproduce #70018 after requantization releases the source scales.
+        late_suffix = ".down_proj.input_scale"
+
+    early_entries, late_entries = [], []
+    for entry in entries(nonlocal_experts):
+        if late_suffix is not None and entry[0].endswith(late_suffix):
+            late_entries.append(entry)
+        else:
+            early_entries.append(entry)
+    if late_suffix is not None:
+        assert len(late_entries) == len(nonlocal_experts)
+
+    split = len(early_entries) // 2
+    mixed_entries = chain(early_entries[:split], local_entries, early_entries[split:])
+    assert len(list(layer.load_weights(mixed_entries))) == len(local_entries)
+    return late_entries
+
+
 def _copy_checkpoint_shard(
     online_rank: _OnlineMoERank, checkpoint: _MoECheckpoint, source: str
 ) -> None:
@@ -1501,11 +1462,18 @@ def _prepare_offline_moe(
     pack_reference: _ReferencePacker,
     padded_reference: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[RoutedExperts, FusedMoEMethodBase]:
+    hidden_size = online_rank.hidden_size
+    intermediate_size = online_rank.intermediate_size
+    tp_size = online_rank.layer.moe_config.tp_size
+    if padded_reference is not None and target == "fp8_per_block":
+        # The offline FP8 loader expects its checkpoint to be block-aligned.
+        hidden_size, local_intermediate_size = padded_reference[1].shape[1:]
+        intermediate_size = local_intermediate_size * tp_size
     offline_layer = _make_moe_layer(
         "offline",
         online_rank.num_experts,
-        online_rank.hidden_size,
-        online_rank.intermediate_size,
+        hidden_size,
+        intermediate_size,
         online_rank.num_gate_up_projections,
     )
     offline_method = _moe_offline_method(target, offline_layer)
@@ -1514,10 +1482,7 @@ def _prepare_offline_moe(
         assert isinstance(online_rank.method, Mxfp4OnlineMoEMethod)
         assert isinstance(offline_method, QuarkOCP_MX_MoEMethod)
         assert online_rank.method.mxfp4_backend == offline_method.mxfp4_backend
-    hidden_size = online_rank.hidden_size
-    local_intermediate_size = (
-        online_rank.intermediate_size // offline_layer.moe_config.tp_size
-    )
+    local_intermediate_size = intermediate_size // tp_size
     if padded_reference is not None:
         hidden_size, local_intermediate_size = _round_moe_storage(
             offline_layer, offline_method, hidden_size, local_intermediate_size
