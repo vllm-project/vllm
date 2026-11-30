@@ -5535,7 +5535,11 @@ async fn openai_return_weight_versions_reports_spans_on_final_choice() {
                     } else {
                         None
                     };
-                    assert_eq!(finished[0].get("weight_versions"), expected.as_ref(), "{case}");
+                    assert_eq!(
+                        finished[0].get("weight_versions"),
+                        expected.as_ref(),
+                        "{case}"
+                    );
                     for choice in unfinished {
                         assert_eq!(choice.get("weight_versions"), None, "{case}");
                     }
