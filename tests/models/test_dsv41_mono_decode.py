@@ -1000,6 +1000,7 @@ def test_rocm_attention_wo_a_with_online_quant(
     )
     from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
     from vllm.models.deepseek_v41.amd import rocm
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
     from vllm.models.deepseek_v41.quant_config import (
         DeepseekV4FP8Config,
         _mxfp8_linear_method_cls,
@@ -1036,8 +1037,14 @@ def test_rocm_attention_wo_a_with_online_quant(
     if cdna_version == 3:
         assert type(wo_a.quant_method) is _mxfp8_linear_method_cls()
     else:
+
+        def build_wo_a(self, *args, **kwargs):
+            torch.nn.Module.__init__(self)
+            self.wo_a = wo_a
+
+        monkeypatch.setattr(DeepseekV4Attention, "__init__", build_wo_a)
         with pytest.raises(ValueError, match="only supported on CDNA3"):
-            rocm._refuse_requantized_wo_a(wo_a)
+            attn_cls(default_vllm_config)
 
 
 def test_cdna4_monokernel_refuses_requantized_linears():
