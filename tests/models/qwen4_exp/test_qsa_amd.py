@@ -5,6 +5,7 @@ import inspect
 import itertools
 import math
 import sys
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -1519,7 +1520,7 @@ class _FakeAiter:
         self.slot_calls: list[SimpleNamespace] = []
         self.problems: list[SimpleNamespace] = []
         self.ops: list[SimpleNamespace] = []
-        self.warmup = None
+        self.warmup: Callable[..., Any] | None = None
 
     def is_qsa_sparse_prefill_available(self):
         return True
@@ -1555,6 +1556,7 @@ class _FakeAiter:
         kwargs["out"].fill_(1)
 
     def qsa_sparse_prefill_warmup(self, run, **kwargs):
+        assert self.warmup is not None
         return self.warmup(run, **kwargs)
 
 
