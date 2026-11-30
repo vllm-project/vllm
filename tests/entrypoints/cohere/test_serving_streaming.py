@@ -999,6 +999,50 @@ class TestChatCompletionStreamToV2:
         }
 
     @pytest.mark.asyncio
+    async def test_logprobs_split_when_reasoning_and_content_share_a_chunk(self):
+        serving = _serving(is_reasoning_model=True)
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(
+                reasoning="thought",
+                content="answer",
+                logprobs=[
+                    ("<|START_THINKING|>", -0.01),
+                    ("thought", -0.1),
+                    ("<|END_THINKING|>", -0.02),
+                    ("answer", -0.2),
+                ],
+                token_ids=[10, 11, 12, 13],
+            ),
+            _make_chunk(omit_choices=True),
+        ]
+
+        frames = await _drain(serving, items)
+        deltas = [
+            ev
+            for ev in (_parse_event(frame) for frame in frames[:-1])
+            if ev["type"] == "content-delta"
+        ]
+
+        assert [
+            delta["delta"]["message"]["content"].get("thinking") for delta in deltas
+        ] == [
+            "thought",
+            None,
+        ]
+        assert deltas[0]["logprobs"] == {
+            "text": "thought",
+            "token_ids": [10, 11],
+            "logprobs": [-0.01, -0.1],
+        }
+        assert deltas[1]["delta"]["message"]["content"]["text"] == "answer"
+        assert deltas[1]["logprobs"] == {
+            "text": "answer",
+            "token_ids": [12, 13],
+            "logprobs": [-0.02, -0.2],
+        }
+
+    @pytest.mark.asyncio
     async def test_logprobs_discarded_for_tool_plan_and_tool_calls(self):
         serving = _serving(is_reasoning_model=False)
         items = [
