@@ -3,7 +3,7 @@
 """MXFP4 MoE weights as a source for online block-FP8 requantization."""
 
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -113,12 +113,8 @@ def test_dequantize_mxfp4_moe_weights_covers_every_expert(monkeypatch) -> None:
     [(torch.float8_e4m3fn, 448.0), (torch.float8_e4m3fnuz, 224.0)],
 )
 def test_power_of_two_block_fp8_keeps_mxfp4_exact(
-    monkeypatch, fp8_dtype: torch.dtype, fp8_max: float
+    fp8_dtype: torch.dtype, fp8_max: float
 ) -> None:
-    monkeypatch.setattr(
-        online_fp8, "current_platform", SimpleNamespace(fp8_dtype=lambda: fp8_dtype)
-    )
-    monkeypatch.setattr(online_fp8, "get_fp8_min_max", lambda: (-fp8_max, fp8_max))
     # A TP shard of 288 channels padded to 384, with E8M0 spanning 14 per block.
     weight, scale = _mxfp4(288, 256, 113, 127)
     weight[0, 0] = 0x77  # 6 * 2**0 sets the block maximum
@@ -129,7 +125,7 @@ def test_power_of_two_block_fp8_keeps_mxfp4_exact(
     values[:288] = dequantize_mxfp4_weight(weight, scale, torch.bfloat16)
 
     quantized, block_scale, rounded = online_fp8._per_block_cast_to_fp8_pow2(
-        values, [128, 128]
+        values, [128, 128], fp8_dtype=fp8_dtype, fp8_max=fp8_max
     )
 
     assert quantized.dtype == fp8_dtype and block_scale.shape == (3, 2)

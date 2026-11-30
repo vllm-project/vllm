@@ -119,19 +119,32 @@ def _fp8_quant_per_channel(weight: torch.Tensor, scale: torch.Tensor) -> torch.T
 
 
 def _per_block_cast_to_fp8_pow2(
-    x: torch.Tensor, block_size: list[int]
+    x: torch.Tensor,
+    block_size: list[int],
+    *,
+    fp8_dtype: torch.dtype | None = None,
+    fp8_max: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Block-quantize a 2D weight to FP8 with power-of-two scales.
 
     Values with power-of-two group scales, such as MXFP4, stay exact when the
     exponents within a block span no more than the FP8 format.
 
+    Args:
+        x: The 2D weight.
+        block_size: `[block_m, block_n]`.
+        fp8_dtype: The FP8 dtype; the platform's by default.
+        fp8_max: The largest FP8 magnitude used for scaling; the platform's by
+            default.
+
     Returns:
         The FP8 weight, its block scales and the number of values FP8 rounded.
 
     """
-    fp8_dtype = current_platform.fp8_dtype()
-    _, fp8_max = get_fp8_min_max()
+    if fp8_dtype is None:
+        fp8_dtype = current_platform.fp8_dtype()
+    if fp8_max is None:
+        _, fp8_max = get_fp8_min_max()
     m, n = x.shape
     block_m, block_n = block_size
     padded = x.new_zeros(

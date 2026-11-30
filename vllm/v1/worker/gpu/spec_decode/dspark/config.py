@@ -18,13 +18,17 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 
 
+# DeepSeek-V4(.1) DSpark drafts reuse the target's config and checkpoint.
+_DEEPSEEK_MODEL_TYPES = ("deepseek_v4", "deepseek_v41")
+
+
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
     """Return whether a DSpark draft should register with EPLB here."""
     if current_platform.is_rocm():
         return False
-    return getattr(draft_model_config.hf_config, "model_type", None) in (
-        "deepseek_v4",
-        "deepseek_v41",
+    return (
+        getattr(draft_model_config.hf_config, "model_type", None)
+        in _DEEPSEEK_MODEL_TYPES
     )
 
 
@@ -94,7 +98,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             # MiniMax-M3 ships the draft as a standalone checkpoint
             return spec.get_subfolder_checkpoint("dspark")
         # DeepSeek DSpark's embedded weights must follow a pinned target.
-        if target.hf_config.model_type in ("deepseek_v4", "deepseek_v41"):
+        if target.hf_config.model_type in _DEEPSEEK_MODEL_TYPES:
             if spec.revision is None:
                 spec.revision = target.revision
             return target.model
@@ -110,7 +114,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     def configure(cls, spec: "SpeculativeConfig") -> None:
         target = spec.target_model_config
         inherit = (
-            target.hf_config.model_type in ("deepseek_v4", "deepseek_v41")
+            target.hf_config.model_type in _DEEPSEEK_MODEL_TYPES
             and spec.model == target.model
             and spec.quantization is None
         )
