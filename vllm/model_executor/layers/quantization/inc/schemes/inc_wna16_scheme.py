@@ -25,13 +25,13 @@ XPU_WNA16_SUPPORTED_BITS = {2, 4}
 # 5/6/7-bit biased scalar types also fall back to humming at kernel selection.
 CUDA_HUMMING_SUPPORTED_BITS = {2, 3, 5, 6, 7}
 
-# Linear backends served by oneDNN int4 GEMMs rather than ARK through
-# VLLM_XPU_INC_WNA16_BACKEND. MoE backends are selected separately.
+# Backends selectable through VLLM_XPU_INC_WNA16_BACKEND that are served by the
+# oneDNN int4 GEMMs rather than by ARK. These only cover int4.
 XPU_ONEDNN_BACKENDS = ("w4a16", "w4a8")
 
 
 def _check_xpu_w4a8_supported(layer_config: "INCLayerConfig", prefix: str) -> None:
-    """Raise unless `int4_gemm_w4a8` can serve this linear layer.
+    """Raise unless `int4_gemm_w4a8` can serve this layer.
 
     The backend is requested explicitly, so an unusable configuration is an
     error rather than something to silently fall back from.
@@ -169,42 +169,19 @@ class INCWna16Scheme(INCScheme):
 
             backend = envs.VLLM_XPU_INC_WNA16_BACKEND
             if backend not in XPU_ONEDNN_BACKENDS:
-                from vllm.model_executor.layers.quantization.moe_wna16 import (
-                    MoeWNA16Config,
-                )
-
-                group_size = layer_config.group_size
-                assert isinstance(group_size, int), (
-                    "WNA16 only supports integer group_size."
-                )
-
-                def make_moe_config() -> MoeWNA16Config:
-                    return MoeWNA16Config.from_config(
-                        {
-                            "quant_method": "gptq",
-                            "bits": layer_config.bits,
-                            "group_size": group_size,
-                            "sym": layer_config.sym,
-                            "lm_head": False,
-                        }
-                    )
-
                 is_ark_available, ark_error, ark, _ = get_ark_state()
                 xpu_lib = getattr(ark, "xpu_lib", None) if ark is not None else None
                 ark_moe_error = ark_error or "ARK MoE kernels are unavailable"
+                method_cls: type[INCARKWNA16MoEMethod] | None = None
 
-                if backend == "ark":
+                if backend == "ark" and envs.VLLM_XPU_INC_WNA16_MOE_W4A8 == "1":
                     from .inc_w4a8_moe import (
                         INCARKW4A8MoEMethod,
                         check_xpu_moe_w4a8_supported,
                         has_ark_w4a8_moe_kernel,
                     )
 
-                    is_ark_w4a8_moe_available = has_ark_w4a8_moe_kernel(
-                        is_ark_available,
-                        ark,
-                    )
-                    if not is_ark_w4a8_moe_available:
+                    if not has_ark_w4a8_moe_kernel(is_ark_available, ark):
                         logger.debug(
                             "ARK W4A8 MoE kernels are unavailable for layer %s; "
                             "falling back to ARK WNA16 MoE. Error: %s",
@@ -213,11 +190,7 @@ class INCWna16Scheme(INCScheme):
                         )
                     else:
                         try:
-                            check_xpu_moe_w4a8_supported(
-                                layer,
-                                layer_config,
-                                prefix,
-                            )
+                            check_xpu_moe_w4a8_supported(layer, layer_config, prefix)
                         except NotImplementedError as exc:
                             logger.debug(
                                 "ARK W4A8 MoE is unsupported for layer %s; "
@@ -226,28 +199,49 @@ class INCWna16Scheme(INCScheme):
                                 exc,
                             )
                         else:
-                            return INCARKW4A8MoEMethod(
-                                make_moe_config(),
-                                layer.moe_config,
+                            from vllm.model_executor.offloader.base import (
+                                NoopOffloader,
+                                get_offloader,
                             )
 
-                is_ark_moe_available = (
-                    is_ark_available
+                            if not isinstance(get_offloader(), NoopOffloader):
+                                raise NotImplementedError(
+                                    "ARK W4A8 MoE does not support CPU weight "
+                                    "offloading. Unset "
+                                    "VLLM_XPU_INC_WNA16_MOE_W4A8 to use W4A16."
+                                )
+                            method_cls = INCARKW4A8MoEMethod
+
+                if (
+                    method_cls is None
+                    and is_ark_available
                     and ark is not None
-                    and xpu_lib is not None
                     and hasattr(ark, "MoeSymmetricGemm")
-                )
-                if backend == "ark" and not is_ark_moe_available:
+                    and xpu_lib is not None
+                ):
+                    method_cls = INCARKWNA16MoEMethod
+
+                if method_cls is not None:
+                    from vllm.model_executor.layers.quantization.moe_wna16 import (
+                        MoeWNA16Config,
+                    )
+
+                    moe_config = MoeWNA16Config.from_config(
+                        {
+                            "quant_method": "gptq",
+                            "bits": layer_config.bits,
+                            "group_size": layer_config.group_size,
+                            "sym": layer_config.sym,
+                            "lm_head": False,
+                        }
+                    )
+                    return method_cls(moe_config, layer.moe_config)
+
+                if backend == "ark":
                     raise NotImplementedError(
                         "VLLM_XPU_INC_WNA16_BACKEND=ark was requested but "
                         f"ARK MoE kernels are unavailable: {ark_moe_error}. "
                         f"Layer: {prefix}."
-                    )
-
-                if is_ark_moe_available:
-                    return INCARKWNA16MoEMethod(
-                        make_moe_config(),
-                        layer.moe_config,
                     )
 
                 logger.info(

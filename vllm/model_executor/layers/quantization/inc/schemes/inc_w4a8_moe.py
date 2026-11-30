@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
 
+from vllm import envs
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
@@ -54,7 +56,7 @@ def _tensor_parallel_world_size() -> int:
 
 
 def _w4a8_eager_prepack_enabled() -> bool:
-    value = os.environ.get("ARK_MOE_W4A8_EAGER_PREPACK", "")
+    value = envs.ARK_MOE_W4A8_EAGER_PREPACK
     normalized = value.strip().lower()
     if normalized in _EAGER_PREPACK_FORCE_VALUES:
         return True
@@ -73,9 +75,7 @@ def _w4a8_eager_prepack_enabled() -> bool:
 
 
 def _moe_auto_decode_max_total_tokens() -> int:
-    value = os.environ.get("ARK_MOE_AUTO_DECODE_MAX_TOKENS")
-    if value is None:
-        return _MOE_AUTO_DECODE_MAX_TOTAL_TOKENS
+    value = envs.ARK_MOE_AUTO_DECODE_MAX_TOKENS
     try:
         threshold = int(value.strip())
     except ValueError:
@@ -102,23 +102,27 @@ def _first_attention_metadata():
     return None
 
 
-def _prefill_decode_split(num_rows: int) -> tuple[int, int] | None:
+def _moe_phase_rows(num_rows: int, top_k: int) -> tuple[tuple[int, int, bool], ...]:
+    if (
+        is_forward_context_available()
+        and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+    ):
+        return ((0, num_rows, False),)
     metadata = _first_attention_metadata()
-    if metadata is None:
-        return None
-
     num_decode_tokens = getattr(metadata, "num_decode_tokens", None)
     num_prefill_tokens = getattr(metadata, "num_prefill_tokens", None)
-    if num_decode_tokens is None or num_prefill_tokens is None:
-        return None
-
-    num_decode_tokens = int(num_decode_tokens)
-    num_prefill_tokens = int(num_prefill_tokens)
-    if num_decode_tokens < 0 or num_prefill_tokens < 0:
-        return None
-    if num_decode_tokens + num_prefill_tokens != num_rows:
-        return None
-    return num_decode_tokens, num_prefill_tokens
+    if num_decode_tokens is not None and num_prefill_tokens is not None:
+        split = int(num_decode_tokens)
+        if 0 <= split <= num_rows and int(num_prefill_tokens) == num_rows - split:
+            return tuple(
+                (start, end, prefill)
+                for start, end, prefill in (
+                    (0, split, False),
+                    (split, num_rows, True),
+                )
+                if end > start
+            )
+    return ((0, num_rows, num_rows * top_k > _moe_auto_decode_max_total_tokens()),)
 
 
 def _effective_moe_group_size(
@@ -190,7 +194,6 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
     log_message = "Selected ARK XPU mixed W4A8/W4A16 MoE method."
     prefill_kernel_log_message = "Using ARK XPU W4A8 MoE kernel."
     decode_kernel_log_message = "Using ARK XPU W4A16 MoE kernel."
-    _eager_prepack_layer_count = 0
 
     def __init__(
         self,
@@ -198,10 +201,6 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
         moe: FusedMoEConfig,
     ) -> None:
         super().__init__(quant_config, moe)
-        self.w13_moe_w4a8: tuple[torch.Tensor, torch.Tensor, int] | None = None
-        self.w2_moe_w4a8: tuple[torch.Tensor, torch.Tensor, int] | None = None
-        self.w13_moe_w4a16: tuple[torch.Tensor, torch.Tensor, int] | None = None
-        self.w2_moe_w4a16: tuple[torch.Tensor, torch.Tensor, int] | None = None
         self.w13_moe_w4a8_prepacked: tuple[torch.Tensor, torch.Tensor, int] | None = (
             None
         )
@@ -212,80 +211,52 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
         del xpu_lib
         return has_ark_w4a8_moe_kernel(is_available, ark)
 
-    @staticmethod
-    def _signed_w4a8_qweight(qweight: torch.Tensor) -> torch.Tensor:
-        qweight = qweight.detach()
-        if qweight.is_contiguous():
-            qweight.bitwise_xor_(0x88)
-            return qweight
-        return torch.bitwise_xor(qweight.contiguous(), 0x88)
-
-    @staticmethod
-    def _contiguous_tensor(tensor: torch.Tensor) -> torch.Tensor:
-        tensor = tensor.detach()
-        if tensor.is_contiguous():
-            return tensor
-        return tensor.contiguous()
-
-    def _make_moe_weight(
-        self,
-        qweight: torch.Tensor,
-        scales: torch.Tensor,
-        group_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        signed_qweight = self._signed_w4a8_qweight(qweight)
-        contiguous_scales = self._contiguous_tensor(scales)
-        return signed_qweight, contiguous_scales, group_size
+    def create_weights(self, layer, *args, **kwargs) -> None:
+        super().create_weights(layer, *args, **kwargs)
+        layer.process_weights_after_loading = partial(self._refresh_prepacks, layer)
 
     def process_weights_after_loading(self, layer) -> None:
-        self._setup_common_moe_state(layer)
+        if self.activation is None:
+            self._setup_common_moe_state(layer)
 
-        w13_qweight, w13_scales, group_size = self._make_moe_weight(
-            layer.w13_qweight,
-            layer.w13_scales,
-            layer.group_size,
-        )
-        replace_parameter(layer, "w13_qweight", w13_qweight)
-        replace_parameter(layer, "w13_scales", w13_scales)
+        for prefix in ("w13", "w2"):
+            weight_name, scale_name = f"{prefix}_qweight", f"{prefix}_scales"
+            qweight = layer.get_parameter(weight_name).detach().contiguous()
+            scales = layer.get_parameter(scale_name).detach().contiguous()
+            replace_parameter(layer, weight_name, qweight.bitwise_xor_(0x88))
+            replace_parameter(layer, scale_name, scales)
 
-        w2_qweight, w2_scales, _ = self._make_moe_weight(
-            layer.w2_qweight,
-            layer.w2_scales,
-            layer.group_size,
-        )
-        replace_parameter(layer, "w2_qweight", w2_qweight)
-        replace_parameter(layer, "w2_scales", w2_scales)
-
-        w13_packed = (layer.w13_qweight, layer.w13_scales, group_size)
-        w2_packed = (layer.w2_qweight, layer.w2_scales, group_size)
-        self.w13_moe_w4a8 = w13_packed
-        self.w2_moe_w4a8 = w2_packed
-        self.w13_moe_w4a16 = w13_packed
-        self.w2_moe_w4a16 = w2_packed
-        self.w13_moe_w4a8_prepacked = None
-        self.w2_moe_w4a8_prepacked = None
-
-        if _w4a8_eager_prepack_enabled():
-            type(self)._eager_prepack_layer_count += 1
-            layer_count = type(self)._eager_prepack_layer_count
-            logger.info(
-                "ARK W4A8 MoE eager prepack started for layer %d: w13=%s, w2=%s",
-                layer_count,
-                tuple(w13_packed[0].shape),
-                tuple(w2_packed[0].shape),
+    def _refresh_prepacks(self, layer) -> None:
+        """Build eager packs or refresh existing packs after either reload format."""
+        eager = _w4a8_eager_prepack_enabled()
+        if eager or self.w13_moe_w4a8_prepacked is not None:
+            self.w13_moe_w4a8_prepacked = self._refresh_w4a8_prepack(
+                (layer.w13_qweight, layer.w13_scales, layer.group_size),
+                self.w13_moe_w4a8_prepacked,
             )
-            self.w13_moe_w4a8_prepacked = self._prepack_w4a8_moe_weight(w13_packed)
-            self.w2_moe_w4a8_prepacked = self._prepack_w4a8_moe_weight(w2_packed)
-            logger.info(
-                "ARK W4A8 MoE eager prepack finished for layer %d",
-                layer_count,
+        if eager or self.w2_moe_w4a8_prepacked is not None:
+            self.w2_moe_w4a8_prepacked = self._refresh_w4a8_prepack(
+                (layer.w2_qweight, layer.w2_scales, layer.group_size),
+                self.w2_moe_w4a8_prepacked,
             )
 
-    def _check_moe_weights_loaded(self) -> None:
-        assert self.w13_moe_w4a8 is not None
-        assert self.w2_moe_w4a8 is not None
-        assert self.w13_moe_w4a16 is not None
-        assert self.w2_moe_w4a16 is not None
+    def _refresh_w4a8_prepack(
+        self,
+        packed: tuple[torch.Tensor, torch.Tensor, int],
+        previous: tuple[torch.Tensor, torch.Tensor, int] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        fresh = self._prepack_w4a8_moe_weight(packed)
+        if previous is None:
+            return fresh
+        if previous[2] != fresh[2] or any(
+            (old.shape, old.stride(), old.dtype, old.device)
+            != (new.shape, new.stride(), new.dtype, new.device)
+            for old, new in zip(previous[:2], fresh[:2])
+        ):
+            raise RuntimeError("ARK W4A8 MoE reload cannot change the prepack layout.")
+        previous[0].copy_(fresh[0])
+        previous[1].copy_(fresh[1])
+        return previous
 
     def _prepack_w4a8_moe_weight(
         self,
@@ -302,12 +273,9 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
         self,
         x: torch.Tensor,
         rows_per_expert: torch.Tensor,
-        packed: tuple[torch.Tensor, torch.Tensor, int],
-        prepacked: tuple[torch.Tensor, torch.Tensor, int] | None,
+        prepacked: tuple[torch.Tensor, torch.Tensor, int],
     ) -> torch.Tensor:
         logger.info_once(self.prefill_kernel_log_message)
-        if prepacked is None:
-            prepacked = self._prepack_w4a8_moe_weight(packed)
         weights_s8, wscales, block = prepacked
         return self.ark.moe_gemm_w4a8(
             x,
@@ -335,49 +303,29 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
             group_size=group_size,
         )
 
-    def _apply_w13_moe(
+    def _apply_expert_gemm(
         self,
+        layer,
         x: torch.Tensor,
         rows_per_expert: torch.Tensor,
+        *,
+        gate_up: bool,
     ) -> torch.Tensor:
-        if self._use_w4a8_for_current_apply:
-            assert self.w13_moe_w4a8 is not None
-            if self.w13_moe_w4a8_prepacked is None and (
-                x.device.type != "xpu" or not torch.xpu.is_current_stream_capturing()
-            ):
-                self.w13_moe_w4a8_prepacked = self._prepack_w4a8_moe_weight(
-                    self.w13_moe_w4a8
-                )
-            return self._apply_w4a8_moe_prefill(
-                x,
-                rows_per_expert,
-                self.w13_moe_w4a8,
-                self.w13_moe_w4a8_prepacked,
-            )
-        assert self.w13_moe_w4a16 is not None
-        return self._apply_w4a16_moe_decode(x, rows_per_expert, self.w13_moe_w4a16)
-
-    def _apply_w2_moe(
-        self,
-        x: torch.Tensor,
-        rows_per_expert: torch.Tensor,
-    ) -> torch.Tensor:
-        if self._use_w4a8_for_current_apply:
-            assert self.w2_moe_w4a8 is not None
-            if self.w2_moe_w4a8_prepacked is None and (
-                x.device.type != "xpu" or not torch.xpu.is_current_stream_capturing()
-            ):
-                self.w2_moe_w4a8_prepacked = self._prepack_w4a8_moe_weight(
-                    self.w2_moe_w4a8
-                )
-            return self._apply_w4a8_moe_prefill(
-                x,
-                rows_per_expert,
-                self.w2_moe_w4a8,
-                self.w2_moe_w4a8_prepacked,
-            )
-        assert self.w2_moe_w4a16 is not None
-        return self._apply_w4a16_moe_decode(x, rows_per_expert, self.w2_moe_w4a16)
+        qweight, scales = (
+            (layer.w13_qweight, layer.w13_scales)
+            if gate_up
+            else (layer.w2_qweight, layer.w2_scales)
+        )
+        packed = qweight, scales, layer.group_size
+        if not self._use_w4a8_for_current_apply:
+            return self._apply_w4a16_moe_decode(x, rows_per_expert, packed)
+        prepack_name = "w13_moe_w4a8_prepacked" if gate_up else "w2_moe_w4a8_prepacked"
+        prepacked = getattr(self, prepack_name)
+        if prepacked is None:
+            prepacked = self._prepack_w4a8_moe_weight(packed)
+            if x.device.type != "xpu" or not torch.xpu.is_current_stream_capturing():
+                setattr(self, prepack_name, prepacked)
+        return self._apply_w4a8_moe_prefill(x, rows_per_expert, prepacked)
 
     def _apply_with_prefill_kernel(
         self,
@@ -412,35 +360,13 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
         shared_experts,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
-        split = _prefill_decode_split(x.shape[0])
-        if split is None:
-            use_w4a8_prefill = (
-                x.shape[0] * topk_ids.shape[1] > _moe_auto_decode_max_total_tokens()
-            )
+        num_rows = x.shape[0]
+        if num_rows == 0:
+            return torch.empty_like(x)
+        phase_rows = _moe_phase_rows(num_rows, topk_ids.shape[1])
+        if len(phase_rows) == 1:
             return self._apply_with_prefill_kernel(
-                use_w4a8_prefill,
-                layer,
-                x,
-                topk_weights,
-                topk_ids,
-                shared_experts,
-                shared_experts_input,
-            )
-
-        num_decode_tokens, num_prefill_tokens = split
-        if num_decode_tokens == 0:
-            return self._apply_with_prefill_kernel(
-                True,
-                layer,
-                x,
-                topk_weights,
-                topk_ids,
-                shared_experts,
-                shared_experts_input,
-            )
-        if num_prefill_tokens == 0:
-            return self._apply_with_prefill_kernel(
-                False,
+                phase_rows[0][2],
                 layer,
                 x,
                 topk_weights,
@@ -450,27 +376,14 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
             )
 
         output = torch.empty_like(x)
-        decode_output = self._apply_with_prefill_kernel(
-            False,
-            layer,
-            x[:num_decode_tokens],
-            topk_weights[:num_decode_tokens],
-            topk_ids[:num_decode_tokens],
-            shared_experts,
-            shared_experts_input,
-        )
-        output[:num_decode_tokens].copy_(decode_output)
-        del decode_output
-
-        prefill_output = self._apply_with_prefill_kernel(
-            True,
-            layer,
-            x[num_decode_tokens:],
-            topk_weights[num_decode_tokens:],
-            topk_ids[num_decode_tokens:],
-            shared_experts,
-            shared_experts_input,
-        )
-        output[num_decode_tokens:].copy_(prefill_output)
-        del prefill_output
+        for start, end, prefill in phase_rows:
+            output[start:end] = self._apply_with_prefill_kernel(
+                prefill,
+                layer,
+                x[start:end],
+                topk_weights[start:end],
+                topk_ids[start:end],
+                shared_experts,
+                shared_experts_input,
+            )
         return output

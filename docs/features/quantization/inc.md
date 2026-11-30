@@ -74,6 +74,30 @@ vllm serve Intel/DeepSeek-R1-0528-Qwen3-8B-int4-AutoRound \
     --max-model-len 4096
 ```
 
+### ARK MoE precision on Intel XPU
+
+`VLLM_XPU_INC_WNA16_BACKEND=ark` keeps W4A16 MoE by default. Set
+`VLLM_XPU_INC_WNA16_MOE_W4A8=1` to also use W4A8. The INT8 prepack adds
+roughly 2x the packed INT4 expert-weight storage. Unsupported layers fall
+back to W4A16 when available. Mixed precision does not support CPU weight
+offloading.
+
+With explicit phase counts, prefill uses W4A8 and decode uses W4A16. With
+`TRITON_ATTN`, or when counts are otherwise unavailable, an eager batch uses
+W4A8 only when `num_rows * top_k` exceeds `ARK_MOE_AUTO_DECODE_MAX_TOKENS`
+(default `128`). XPU graphs use W4A16.
+
+Prepack is lazy by default. `ARK_MOE_W4A8_EAGER_PREPACK=1` enables it at
+load time for tensor parallel size greater than one; `force` enables it
+at any size. Existing packs are refreshed in place on reload.
+
+```bash
+VLLM_XPU_INC_WNA16_BACKEND=ark VLLM_XPU_INC_WNA16_MOE_W4A8=1 \
+vllm serve /path/to/autoround-int4-moe-checkpoint \
+  --attention-backend TRITON_ATTN --enforce-eager \
+  --max-model-len 4096
+```
+
 ## Evaluating the Quantized Model with vLLM
 
 ```bash

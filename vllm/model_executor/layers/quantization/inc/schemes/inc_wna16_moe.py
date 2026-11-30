@@ -244,33 +244,17 @@ class INCARKWNA16MoEMethod(MoeWNA16Method):
             topk_weights.device,
         )
 
-    def _check_moe_weights_loaded(self) -> None:
-        assert self.w13_moe is not None
-        assert self.w2_moe is not None
-
-    def _apply_w13_moe(
+    def _apply_expert_gemm(
         self,
+        layer,
         x: torch.Tensor,
         rows_per_expert: torch.Tensor,
+        *,
+        gate_up: bool,
     ) -> torch.Tensor:
-        assert self.w13_moe is not None
-        return self.w13_moe.apply(
-            x,
-            rows_per_expert,
-            phase="auto",
-        )
-
-    def _apply_w2_moe(
-        self,
-        x: torch.Tensor,
-        rows_per_expert: torch.Tensor,
-    ) -> torch.Tensor:
-        assert self.w2_moe is not None
-        return self.w2_moe.apply(
-            x,
-            rows_per_expert,
-            phase="auto",
-        )
+        gemm = self.w13_moe if gate_up else self.w2_moe
+        assert gemm is not None
+        return gemm.apply(x, rows_per_expert, phase="auto")
 
     def apply(
         self,
@@ -281,7 +265,7 @@ class INCARKWNA16MoEMethod(MoeWNA16Method):
         shared_experts,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
-        del layer, shared_experts, shared_experts_input
+        del shared_experts, shared_experts_input
 
         num_rows, hidden_size = x.shape
         topk = topk_ids.shape[1]
@@ -303,7 +287,6 @@ class INCARKWNA16MoEMethod(MoeWNA16Method):
         assert self.global_num_experts is not None
         assert self.remap_hidden_states_op is not None
         assert self.moe_gather_op is not None
-        self._check_moe_weights_loaded()
         assert self.activation is not None
 
         remapped_hidden_states = torch.empty(
@@ -329,9 +312,8 @@ class INCARKWNA16MoEMethod(MoeWNA16Method):
             local_experts_num=self.local_num_experts,
         )
 
-        gemm1_output = self._apply_w13_moe(
-            remapped_hidden_states,
-            rows_per_expert,
+        gemm1_output = self._apply_expert_gemm(
+            layer, remapped_hidden_states, rows_per_expert, gate_up=True
         )
 
         act_output = gemm1_output.new_empty(
@@ -345,9 +327,8 @@ class INCARKWNA16MoEMethod(MoeWNA16Method):
             activation_config=self.activation_config,
         )
 
-        gemm2_output = self._apply_w2_moe(
-            act_output,
-            rows_per_expert,
+        gemm2_output = self._apply_expert_gemm(
+            layer, act_output, rows_per_expert, gate_up=False
         )
 
         self.moe_gather_op(

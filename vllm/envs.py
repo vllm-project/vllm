@@ -350,6 +350,9 @@ if TYPE_CHECKING:
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = True
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
+    VLLM_XPU_INC_WNA16_MOE_W4A8: Literal["auto", "0", "1"] = "auto"
+    ARK_MOE_W4A8_EAGER_PREPACK: str = ""
+    ARK_MOE_AUTO_DECODE_MAX_TOKENS: str = "128"
     VLLM_LORA_ENABLE_DUAL_STREAM: bool = False
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
@@ -2424,6 +2427,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Which one is fastest is device-dependent, so this is left as an opt-in.
     "VLLM_XPU_INC_WNA16_BACKEND": env_with_choices(
         "VLLM_XPU_INC_WNA16_BACKEND", "auto", ["auto", "ark", "w4a16", "w4a8"]
+    ),
+    # Select the MoE precision under VLLM_XPU_INC_WNA16_BACKEND=ark on XPU.
+    # "auto" (default) keeps the memory-light ARK W4A16 MoE path, so existing
+    # "ark" deployments do not grow expert-weight storage. "1" opts into the
+    # mixed W4A8/W4A16 MoE path (W4A8 prefill + W4A16 decode), which serves a
+    # full INT8 expert copy alongside the INT4 weights for faster prefill.
+    # "0" forces the W4A16 MoE path even when W4A8 is available.
+    "VLLM_XPU_INC_WNA16_MOE_W4A8": env_with_choices(
+        "VLLM_XPU_INC_WNA16_MOE_W4A8", "auto", ["auto", "0", "1"]
+    ),
+    # Prepack during load instead of first use. True values enable this for TP
+    # greater than one; force/always also enable it on a single rank.
+    "ARK_MOE_W4A8_EAGER_PREPACK": lambda: os.getenv("ARK_MOE_W4A8_EAGER_PREPACK", ""),
+    # Routed-token cutoff when the scheduler's phase metadata is unavailable.
+    "ARK_MOE_AUTO_DECODE_MAX_TOKENS": lambda: os.getenv(
+        "ARK_MOE_AUTO_DECODE_MAX_TOKENS", "128"
     ),
     # Enable simple KV offload.
     "VLLM_USE_SIMPLE_KV_OFFLOAD": lambda: bool(
