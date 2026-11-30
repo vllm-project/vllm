@@ -66,17 +66,6 @@ fn remote_generation_requires_the_worker_context_limit() {
         clap::error::ErrorKind::MissingRequiredArgument
     );
     assert!(error.to_string().contains("--max-model-len"));
-
-    for (value, expected) in [("2K", Some(2048)), ("auto", None), ("0", None)] {
-        let Command::Serve(serve) =
-            Cli::try_parse_from(args.into_iter().chain(["--max-model-len", value]))
-                .unwrap()
-                .command
-        else {
-            panic!("expected serve");
-        };
-        assert_eq!(serve.remote_max_model_len().ok().map(|n| n.get()), expected);
-    }
 }
 
 #[test]

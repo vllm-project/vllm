@@ -122,7 +122,7 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
             "--remote-generation-url",
             &format!("http://127.0.0.1:{grpc_port}"),
             "--max-model-len",
-            "512",
+            "5",
         ],
     )?;
     let client = wait_for_server(&mut frontend, &frontend_socket).await?;
@@ -132,7 +132,7 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
         .json(&json!({
             "model": "chat",
             "prompt": [21, 43],
-            "max_tokens": 3,
+            "max_tokens": 4,
             "seed": 9_007_199_254_740_993_i64,
             "return_token_ids": true
         }))
