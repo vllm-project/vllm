@@ -38,7 +38,6 @@ impl TestLlm {
         let shut_down = Arc::new(AtomicBool::new(false));
         let llm = Self {
             info: LlmInfo {
-                activation_score_outputs: None,
                 max_model_len: 4096,
                 model_dtype: None,
                 supports_lora: false,

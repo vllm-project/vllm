@@ -2313,10 +2313,8 @@ class EngineCoreProc(EngineCore):
             ),
             device_type=self.vllm_config.device_config.device_type,
             kv_cache_groups=self._kv_cache_group_metadata(),
-            activation_score_outputs=(
-                self.vllm_config.activation_monitor_config.outputs
-                if self.vllm_config.activation_monitor_config is not None
-                else None
+            supports_activation_scores=(
+                self.vllm_config.activation_monitor_config is not None
             ),
         )
 
