@@ -29,7 +29,8 @@ THREADS = 32 * STREAMS  # one warp per stream
 GROUP_ROWS = 8  # token rows per MMA (MMA N=8)
 MAX_ROWS = 64
 # Largest M dispatched here when a fused large-M kernel takes over above it.
-# Measured on B300 only; the kernel runs on SM80+, where this is unmeasured.
+# Measured on B300 and H200 (wins or ties the unfused chain through M=48 on
+# both); the kernel also runs on other SM80+ GPUs, unmeasured.
 DISPATCH_MAX_M = 48
 _DTYPES = {torch.bfloat16: BFloat16, torch.float16: Float16}
 
