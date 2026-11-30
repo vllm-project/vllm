@@ -6,6 +6,9 @@ import torch
 import torch.nn.functional as F
 
 from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu import hc_down_silu
+from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_up_gate_mix import (
+    hc_up_gate_mix as cutedsl_hc_up_gate_mix,
+)
 from vllm.models.qwen4_exp.nvidia.ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -50,6 +53,10 @@ requires_hc_down_silu_sm100 = pytest.mark.skipif(
     not current_platform.is_device_capability_family(100)
     or not hasattr(torch.ops._C, "qwen4_exp_hc_down_silu"),
     reason="fused HC down+SiLU SM100 requires an SM100-family build",
+)
+requires_sm80 = pytest.mark.skipif(
+    not current_platform.has_device_capability(80),
+    reason="CuTeDSL hc_up_gate_mix requires SM80+",
 )
 
 
@@ -204,10 +211,16 @@ def test_hc_down_silu_sm100(num_tokens: int) -> None:
     torch.testing.assert_close(actual_inj, expected_inj, atol=1e-2, rtol=1e-2)
 
 
-@requires_hc_up_gate_mix
 # Cover the serving cutoff and the Blackwell CTA-pair boundary.
-@pytest.mark.parametrize("num_tokens", [1, 512, 1023, 1599, 1600, 4097])
-def test_hc_up_gate_mix(num_tokens: int) -> None:
+@pytest.mark.parametrize(
+    "kernel,num_tokens",
+    [
+        pytest.param(hc_up_gate_mix, m, marks=requires_hc_up_gate_mix)
+        for m in [1, 512, 1023, 1599, 1600, 4097]
+    ]
+    + [pytest.param(cutedsl_hc_up_gate_mix, 17, marks=requires_sm80)],
+)
+def test_hc_up_gate_mix(kernel, num_tokens: int) -> None:
     # lowrank is a column slice of the merged down+inject output, as in the model.
     gen = torch.Generator(device="cuda").manual_seed(0)
     kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
@@ -216,7 +229,7 @@ def test_hc_up_gate_mix(num_tokens: int) -> None:
     xn = torch.randn(num_tokens, HYPER_HIDDEN_SIZE, **kwargs)
     w_up = torch.randn(HYPER_HIDDEN_SIZE, LORA_RANK, **kwargs) * LORA_RANK**-0.5
 
-    actual = hc_up_gate_mix(lowrank, xn, w_up)
+    actual = kernel(lowrank, xn, w_up)
     expected = hc_gate_mix(xn, F.linear(lowrank, w_up), HC)
 
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)

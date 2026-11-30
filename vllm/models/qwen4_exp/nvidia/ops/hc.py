@@ -187,6 +187,9 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
 # On B300 the fused kernel beats the GEMM + hc_gate_mix chain from M ~ 32
 # on (CUPTI, cold L2): 5.5x at M=32, ~5x at M=192.
 MIN_FUSED_UP_M = 48
+# On SM100-family GPUs, CuTe-DSL hc_up_gate_mix beats both the stock path and
+# the tcgen05 hc_up_gate_mix through M=48.
+SM100_HC_UP_GATE_MIX_MAX_M = 48
 
 
 # Benchmarked on the full PDL chain (not isolated kernels), so the crossover
