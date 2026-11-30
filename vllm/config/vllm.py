@@ -125,6 +125,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "KimiK3MTPModel",
         "KimiK31ForConditionalGeneration",
         "KimiLinearForCausalLM",
+        "MiniCPM5MoEForCausalLM",
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
         "MistralLarge4ForCausalLM",
@@ -3713,7 +3714,8 @@ class VllmConfig:
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
-        """Resolve the NIXL P/D DCP interleave from the global KV cache groups.
+        """Resolve the NIXL and MoRIIO P/D DCP interleave from the global KV
+        cache groups.
 
         Called once by the engine core before profiling; workers only assign the
         result via `set_kv_cache_layout`.
@@ -3740,7 +3742,20 @@ class VllmConfig:
                 "deprecated when PCP is fully supported."
             )
 
-        if not self.kv_transfer_config.has_connector("NixlPullConnector"):
+        if self.kv_transfer_config.has_connector("MoRIIOConnector"):
+            # MoRIIO copies each group of interleaved tokens separately. ROCm's
+            # MLA backend needs interleave 1 for speculative decoding with DCP.
+            if (
+                self.speculative_config is not None
+                or self.parallel_config.dcp_kv_cache_interleave_size > 1
+            ):
+                return
+            # Recurrent-state groups are not split by DCP and can have block
+            # sizes that do not divide the attention block size.
+            kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
+            if not kv_cache_groups:
+                return
+        elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
             return
         if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
             return
