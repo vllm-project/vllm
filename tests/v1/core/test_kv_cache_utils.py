@@ -3,8 +3,10 @@
 import copy
 import hashlib
 import importlib
+import json
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, get_args, get_type_hints
 
@@ -36,7 +38,12 @@ from vllm.config import (
 from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
-from vllm.distributed.kv_events import KVEventBatch
+from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVEventBatch,
+)
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -1259,6 +1266,45 @@ def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
         "KV cache events changed: update the decoder in "
         "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
         "in rust/proto/kv_events.proto, then this list."
+    )
+
+
+def test_kv_event_batch_matches_rust_frontend_vector():
+    """Keep the Rust frontend's KV event decoder fixture pinned to the real
+    Python `msgspec` wire encoding."""
+    vector_path = (
+        Path(__file__).resolve().parents[3]
+        / "rust"
+        / "src"
+        / "engine-core-client"
+        / "src"
+        / "tests"
+        / "kv_event_batch_vector.json"
+    )
+    batch = KVEventBatch(
+        1.5,
+        [
+            BlockStored(
+                [2**64 - 1, -7, b"\xab\xcd"],
+                None,
+                [1, 70000],
+                1,
+                None,
+                "GPU",
+                None,
+                [("salt", b"digest", ("img", 3)), None, None],
+            ),
+            BlockRemoved([7], "GPU"),
+            AllBlocksCleared(),
+        ],
+        0,
+    )
+    assert json.loads(vector_path.read_text()) == {
+        "msgpack_hex": msgspec.msgpack.encode(batch).hex()
+    }, (
+        "KVEventBatch wire encoding changed: update "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and "
+        "rust/src/engine-core-client/src/tests/kv_event_batch_vector.json."
     )
 
 
