@@ -117,8 +117,7 @@ torch.accelerator.get_memory_info = get_mem_info_wrapper
 def _wrap_empty_cache(empty_cache):
     def empty_cache_and_wait() -> None:
         empty_cache()
-        # Level Zero returns freed memory to the driver asynchronously; wait so
-        # that a following get_memory_info() does not under-report free memory.
+        # Freed memory is reported with a delay after empty_cache() returns.
         time.sleep(0.1)
 
     return empty_cache_and_wait
