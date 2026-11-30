@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -157,6 +157,7 @@ class SchedulerInterface(ABC):
         self,
         request_ids: str | Iterable[str] | None,
         finished_status: "RequestStatus",
+        stopped_output_lengths: Mapping[str, int] | None = None,
     ) -> "list[Request]":
         """Finish the requests in the scheduler's internal queue. If the request
         is not in the queue, this method will do nothing for that request.
@@ -169,6 +170,8 @@ class SchedulerInterface(ABC):
         Args:
             request_ids: A single or a list of request IDs, or None to finish all.
             finished_status: The finished status of the given requests.
+            stopped_output_lengths: The number of output tokens returned for
+                each request the frontend stopped at a stop string.
 
         Returns:
             List of requests that were aborted. Will not include any that were

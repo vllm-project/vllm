@@ -3,11 +3,12 @@
 import itertools
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from math import lcm
 from typing import Any
 
+from vllm.activation_monitors.connector import ActivationSidecarConnector
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -509,6 +510,13 @@ class Scheduler(SchedulerInterface):
             else None
         )
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
+        monitor_config = vllm_config.activation_monitor_config
+        self.num_activation_outputs = (
+            len(monitor_config.spec.outputs) if monitor_config is not None else 0
+        )
+        self.activation_sidecar: ActivationSidecarConnector | None = None
+        if monitor_config is not None and monitor_config.sidecar is not None:
+            self.activation_sidecar = ActivationSidecarConnector(monitor_config)
 
         self._pause_state: PauseState = PauseState.UNPAUSED
 
@@ -2547,6 +2555,8 @@ class Scheduler(SchedulerInterface):
             stopped = False
             new_logprobs = None
             new_sampling_mask = None
+            new_activation_scores = None
+            error = None
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             kv_transfer_params = None
@@ -2607,6 +2617,37 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.FINISHED_ERROR
                 request.resumable = False
                 stopped = True
+
+            params = request.sampling_params
+            if new_token_ids and params is not None and params.return_activation_scores:
+                activation_scores = model_runner_output.activation_scores
+                if activation_scores is not None:
+                    new_activation_scores = activation_scores.slice_request(
+                        req_index, len(new_token_ids), self.num_activation_outputs
+                    )
+                if new_activation_scores is None:
+                    logger.error(
+                        "Malformed activation scores for request %s. "
+                        "Terminating request.",
+                        req_id,
+                    )
+                    # Never return tokens without their scores.
+                    new_token_ids = []
+                    request.status = RequestStatus.FINISHED_ERROR
+                    request.resumable = False
+                    stopped = True
+                    error = RequestError(
+                        code="activation_monitor_error",
+                        message="The activation monitor returned malformed scores",
+                    )
+
+            if (
+                self.activation_sidecar is not None
+                and model_runner_output.activation_features is not None
+            ):
+                self.activation_sidecar.take_output(
+                    request, model_runner_output.activation_features, req_index
+                )
 
             routed_experts = None
             should_emit_output = bool(
@@ -2690,6 +2731,7 @@ class Scheduler(SchedulerInterface):
                         finish_reason=finish_reason,
                         new_logprobs=new_logprobs,
                         new_sampling_mask=new_sampling_mask,
+                        new_activation_scores=new_activation_scores,
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         prompt_token_id_logprobs=prompt_token_id_logprobs,
                         pooling_output=pooler_output,
@@ -2707,6 +2749,7 @@ class Scheduler(SchedulerInterface):
                         routed_experts=routed_experts,
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
+                        error=error,
                     )
                 )
             else:
@@ -3213,6 +3256,8 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            if self.activation_sidecar is not None:
+                self.activation_sidecar.add_request(request)
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
@@ -3235,7 +3280,10 @@ class Scheduler(SchedulerInterface):
                 self.ec_connector.on_new_request(request)
 
     def finish_requests(
-        self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
+        self,
+        request_ids: str | Iterable[str] | None,
+        finished_status: RequestStatus,
+        stopped_output_lengths: Mapping[str, int] | None = None,
     ) -> list[Request]:
         """Handles the finish signal from outside the scheduler.
 
@@ -3265,6 +3313,16 @@ class Scheduler(SchedulerInterface):
         for req_id in request_ids:
             request = self.requests.get(req_id)
             if request is None or request.is_finished():
+                if (
+                    self.activation_sidecar is not None
+                    and stopped_output_lengths
+                    and req_id in stopped_output_lengths
+                ):
+                    # Finished here before the frontend matched a stop string
+                    # in the same step's tokens.
+                    self.activation_sidecar.request_trimmed(
+                        req_id, stopped_output_lengths[req_id]
+                    )
                 # Invalid request ID.
                 continue
 
@@ -3298,6 +3356,10 @@ class Scheduler(SchedulerInterface):
                 self.failed_recving_kv_req_ids.discard(request.request_id)
 
             request.status = finished_status
+            if stopped_output_lengths:
+                request.stopped_output_len = stopped_output_lengths.get(
+                    request.request_id
+                )
             self._free_request(request, delay_free_blocks=delay_free_blocks)
             if delay_free_blocks:
                 self._aborted_kv_loads.add(request.request_id)
@@ -3311,6 +3373,8 @@ class Scheduler(SchedulerInterface):
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
+        if self.activation_sidecar is not None:
+            self.activation_sidecar.request_finished(request)
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
@@ -3635,6 +3699,8 @@ class Scheduler(SchedulerInterface):
             self.ec_event_publisher.shutdown()
         if self.connector is not None:
             self.connector.shutdown()
+        if self.activation_sidecar is not None:
+            self.activation_sidecar.shutdown()
 
         if self.ec_connector is not None:
             self.ec_connector.shutdown()

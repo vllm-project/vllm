@@ -268,6 +268,52 @@ class ECConnectorOutput:
         )
 
 
+@dataclass
+class ActivationScores:
+    """Activation monitor scores for every logits row of a step."""
+
+    # [total_num_logits, num_outputs] float32
+    scores: np.ndarray
+    # [num_reqs + 1] offset of each request's first logits row
+    cu_num_logits: np.ndarray
+
+    def slice_request(
+        self, req_idx: int, num_tokens: int, num_outputs: int
+    ) -> np.ndarray | None:
+        """Return the request's first `num_tokens` score rows, or None unless
+        its logits rows hold that many finite rows of width `num_outputs`."""
+        if (
+            req_idx + 1 >= len(self.cu_num_logits)
+            or self.scores.ndim != 2
+            or self.scores.shape[1] != num_outputs
+        ):
+            return None
+        start, end = (int(i) for i in self.cu_num_logits[req_idx : req_idx + 2])
+        if not 0 <= start <= end - num_tokens or end > len(self.scores):
+            return None
+        rows = self.scores[start : start + num_tokens]
+        return rows if np.isfinite(rows).all() else None
+
+
+@dataclass
+class ActivationFeatures:
+    """minGRU features of every scheduled row of a step, for the sidecar
+    activation monitor scorer."""
+
+    # [num_tokens, feature_size * itemsize] raw bytes of the probe's
+    # compute dtype, which NumPy may not have (bfloat16).
+    rows: np.ndarray
+    # [num_reqs] position of each request's first row
+    token_starts: np.ndarray
+    # [num_reqs + 1] row offset of each request
+    query_start_loc: np.ndarray
+
+    def slice_request(self, req_idx: int) -> tuple[int, np.ndarray]:
+        """Return the request's first position and its rows."""
+        start, end = self.query_start_loc[req_idx : req_idx + 2]
+        return int(self.token_starts[req_idx]), self.rows[start:end]
+
+
 # ModelRunnerOutput is serialized and sent to the scheduler process.
 # This is expensive for torch.Tensor so prefer to use list instead.
 @dataclass(slots=True)
@@ -325,6 +371,12 @@ class ModelRunnerOutput:
 
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
+
+    # ``None`` when no activation monitor is configured.
+    activation_scores: ActivationScores | None = None
+
+    # ``None`` unless a sidecar activation monitor is configured.
+    activation_features: ActivationFeatures | None = None
 
     @staticmethod
     def with_kv_conn_output_only(

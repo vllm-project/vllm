@@ -43,6 +43,7 @@ from vllm.utils.network_utils import (
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
     FT_STATUS_CALL_ID,
+    AbortPayload,
     CheckpointState,
     EEPNotificationType,
     EngineCoreOutputs,
@@ -54,6 +55,7 @@ from vllm.v1.engine import (
     ReconfigureDistributedRequest,
     ReconfigureRankType,
     UtilityOutput,
+    make_abort_payload,
 )
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
@@ -257,7 +259,14 @@ class EngineCoreClient(ABC):
     async def get_weight_version_async(self) -> str:
         raise NotImplementedError
 
-    def abort_requests(self, request_ids: list[str]) -> None:
+    def abort_requests(
+        self,
+        request_ids: list[str],
+        stopped_output_lengths: dict[str, int] | None = None,
+    ) -> None:
+        """Abort requests. `stopped_output_lengths` holds the number of output
+        tokens returned for each request the frontend stopped at a stop
+        string."""
         raise NotImplementedError
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
@@ -358,7 +367,11 @@ class EngineCoreClient(ABC):
     async def checkpoint_state_async(self) -> tuple[CheckpointState, str | None]:
         raise NotImplementedError
 
-    async def abort_requests_async(self, request_ids: list[str]) -> None:
+    async def abort_requests_async(
+        self,
+        request_ids: list[str],
+        stopped_output_lengths: dict[str, int] | None = None,
+    ) -> None:
         raise NotImplementedError
 
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
@@ -442,9 +455,15 @@ class InprocClient(EngineCoreClient):
         req, request_wave = self.engine_core.preprocess_add_request(request)
         self.engine_core.add_request(req, request_wave)
 
-    def abort_requests(self, request_ids: list[str]) -> None:
+    def abort_requests(
+        self,
+        request_ids: list[str],
+        stopped_output_lengths: dict[str, int] | None = None,
+    ) -> None:
         if len(request_ids) > 0:
-            self.engine_core.abort_requests(request_ids)
+            self.engine_core.abort_requests(
+                make_abort_payload(request_ids, stopped_output_lengths)
+            )
 
     def shutdown(self, timeout: float | None = None) -> None:
         if self._finalizer.detach() is not None:
@@ -1104,9 +1123,16 @@ class SyncMPClient(MPClient):
             self.engines_running = True
         self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
 
-    def abort_requests(self, request_ids: list[str]) -> None:
+    def abort_requests(
+        self,
+        request_ids: list[str],
+        stopped_output_lengths: dict[str, int] | None = None,
+    ) -> None:
         if request_ids and not self.resources.engine_dead:
-            self._send_input(EngineCoreRequestType.ABORT, request_ids)
+            self._send_input(
+                EngineCoreRequestType.ABORT,
+                make_abort_payload(request_ids, stopped_output_lengths),
+            )
 
     def profile(
         self,
@@ -1383,9 +1409,16 @@ class AsyncMPClient(MPClient):
         await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
         self._ensure_output_queue_task()
 
-    async def abort_requests_async(self, request_ids: list[str]) -> None:
+    async def abort_requests_async(
+        self,
+        request_ids: list[str],
+        stopped_output_lengths: dict[str, int] | None = None,
+    ) -> None:
         if request_ids and not self.resources.engine_dead:
-            await self._send_input(EngineCoreRequestType.ABORT, request_ids)
+            await self._send_input(
+                EngineCoreRequestType.ABORT,
+                make_abort_payload(request_ids, stopped_output_lengths),
+            )
 
     async def pause_scheduler_async(
         self, mode: PauseMode = "abort", clear_cache: bool = True
@@ -1972,7 +2005,11 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             )
             self.eep_scaling_cache = None
 
-    async def abort_requests_async(self, request_ids: list[str]) -> None:
+    async def abort_requests_async(
+        self,
+        request_ids: list[str],
+        stopped_output_lengths: dict[str, int] | None = None,
+    ) -> None:
         if not request_ids or self.resources.engine_dead:
             return
 
@@ -1982,7 +2019,9 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             and (engine := self.reqs_in_flight.get(req_id))
         ):
             # Fast-path common case.
-            await self._abort_requests(request_ids, engine)
+            await self._abort_requests(
+                make_abort_payload(request_ids, stopped_output_lengths), engine
+            )
             return
 
         by_engine = defaultdict[EngineIdentity, list[str]](list)
@@ -1995,11 +2034,17 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                     by_engine[engine].append(req_id)
             elif engine := self.reqs_in_flight.get(req_id):
                 by_engine[engine].append(req_id)
+            elif stopped_output_lengths and req_id in stopped_output_lengths:
+                # Finished on tokens past its stop string; any engine can
+                # report the trimmed output length.
+                by_engine[self.core_engines[0]].append(req_id)
         for engine, req_ids in by_engine.items():
-            await self._abort_requests(req_ids, engine)
+            await self._abort_requests(
+                make_abort_payload(req_ids, stopped_output_lengths), engine
+            )
 
     async def _abort_requests(
-        self, request_ids: list[str], engine: EngineIdentity
+        self, request_ids: AbortPayload, engine: EngineIdentity
     ) -> None:
         await self._send_input(EngineCoreRequestType.ABORT, request_ids, engine)
 

@@ -23,7 +23,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -63,7 +63,10 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
-from vllm.model_executor.models.interfaces import requires_raw_input_tokens
+from vllm.model_executor.models.interfaces import (
+    requires_raw_input_tokens,
+    supports_eagle3,
+)
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -203,6 +206,9 @@ from vllm.v1.worker.utils import (
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.activation_monitor import ActivationMonitorRunner
+
 logger = init_logger(__name__)
 
 
@@ -317,6 +323,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Speculative decoding.
         self.speculator = None
         self.use_aux_hidden_state_outputs = False
+        self.activation_monitor: ActivationMonitorRunner | None = None
+        self._drafter_aux_indices: tuple[int, ...] | None = None
+        self._monitor_aux_indices: tuple[int, ...] | None = None
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
                 self.speculator = init_speculator(
@@ -432,13 +441,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model, self.vllm_config, self.device
                 )
 
-            if self.use_aux_hidden_state_outputs:
-                assert self.speculative_config is not None
-                set_eagle3_aux_hidden_state_layers(
-                    self.model, self.speculative_config, self.use_pp
+            monitor_layers: tuple[int, ...] = ()
+            if self.vllm_config.activation_monitor_config is not None:
+                from vllm.v1.worker.gpu.activation_monitor import (
+                    init_activation_monitor,
                 )
+
+                self.activation_monitor = init_activation_monitor(
+                    self.model, self.vllm_config, self.device
+                )
+                monitor_layers = self.activation_monitor.monitor.aux_layers
+
+            spec_config = self.speculative_config
+            if spec_config is not None and spec_config.uses_aux_hidden_states:
+                indices = set_eagle3_aux_hidden_state_layers(
+                    self.model,
+                    spec_config,
+                    self.use_pp,
+                    additional_layers=monitor_layers,
+                )
+                if indices is not None:
+                    self._drafter_aux_indices, self._monitor_aux_indices = indices
                 if self.pp_handler is not None:
                     self.pp_handler.configure_aux_hidden_state_relay(self.model)
+            elif monitor_layers:
+                assert supports_eagle3(self.model)
+                self.model.set_aux_hidden_state_layers(monitor_layers)
+                self.use_aux_hidden_state_outputs = True
             if isinstance(self.speculator, DraftModelSpeculator):
                 with self.draft_context(), self.jit_warmup_registry.activate():
                     self.speculator.load_model(self.model)
@@ -1042,7 +1071,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata=attn_metadata,
                     slot_mappings=slot_mappings_by_layer,
                     last_hidden_states=spec_hidden_states,
-                    aux_hidden_states=aux_hidden_states,
+                    aux_hidden_states=self.get_drafter_aux_hidden_states(
+                        aux_hidden_states
+                    ),
                     num_sampled=torch.ones(
                         input_batch.num_reqs, dtype=torch.int32, device=self.device
                     ),
@@ -1269,6 +1300,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
         self.draft_tokens_handler.discard(req_id)
+        if self.activation_monitor is not None:
+            self.activation_monitor.remove_request(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
@@ -1358,6 +1391,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 req_index, new_req_data.block_ids, overwrite=True
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
+
+            if self.activation_monitor is not None:
+                self.activation_monitor.add_request(req_id, sampling_params)
 
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
                 assert self.sampler is not None
@@ -2274,6 +2310,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )[: input_batch.num_tokens]
         return None
 
+    def get_drafter_aux_hidden_states(
+        self, aux_hidden_states: list[torch.Tensor] | None
+    ) -> list[torch.Tensor] | None:
+        """Select the target's aux outputs that belong to the drafter."""
+        if self.activation_monitor is None:
+            return aux_hidden_states
+        if self._drafter_aux_indices is None:
+            return None
+        assert aux_hidden_states is not None
+        return [aux_hidden_states[i] for i in self._drafter_aux_indices]
+
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(
@@ -2330,6 +2377,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        activation_scores = activation_cu_num_logits = activation_features = None
+        if self.activation_monitor is not None:
+            assert aux_hidden_states is not None
+            monitor_states = aux_hidden_states
+            if self._monitor_aux_indices is not None:
+                monitor_states = [
+                    aux_hidden_states[i] for i in self._monitor_aux_indices
+                ]
+            if self.activation_monitor.monitor.exports_features:
+                activation_features = self.activation_monitor.capture(
+                    monitor_states, input_batch
+                )
+            elif (
+                scored := self.activation_monitor.score(
+                    monitor_states, input_batch, num_sampled
+                )
+            ) is not None:
+                activation_scores, activation_cu_num_logits = scored
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2384,6 +2449,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            activation_scores=activation_scores,
+            activation_cu_num_logits=activation_cu_num_logits,
+            activation_features=activation_features,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -2438,7 +2506,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata,
                     slot_mappings_by_layer,
                     spec_hidden_states,
-                    aux_hidden_states,
+                    self.get_drafter_aux_hidden_states(aux_hidden_states),
                     num_sampled,
                     num_rejected,
                     self.req_states.last_sampled_tokens,

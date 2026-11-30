@@ -133,6 +133,12 @@ class HarmonyParser(DelegatingParser):
         self._current_message_tokens: list[int] = []
 
     @property
+    def separates_reasoning(self) -> bool:
+        # The analysis channel never reaches the content, even without a
+        # reasoning parser.
+        return True
+
+    @property
     def _harmony_parser(self) -> StreamableParser:
         """Lazily initializes the Harmony parser."""
         if self._parser is None:
