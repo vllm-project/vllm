@@ -10,6 +10,7 @@ from .prefix_lm_utils import PrefixLMMixin
 
 class Lfm3VlD1ModelState(PrefixLMMixin, MambaHybridModelState):
     ranges_with_media = True
+    question_sets = True
 
 
 class Lfm3VlForD1Decision(Lfm3VlForConditionalGeneration):
