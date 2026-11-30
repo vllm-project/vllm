@@ -34,7 +34,18 @@ Sorted alphabetically by GitHub handle:
 - [@TheEpicDolphin](https://github.com/TheEpicDolphin): Spec decode
 - [@varun-sundar-rabindranath](https://github.com/varun-sundar-rabindranath): KV cache offloading, LoRA
 - [@vllmellm](https://github.com/vllmellm)
-- [@wangxiyuan](https://github.com/wangxiyuan): Platform, KV cache, Mooncake
+
+### Receiving Review Requests
+
+The active reviewer list does not automatically subscribe reviewers to
+pull requests. Reviewers should add their GitHub handle to the relevant
+paths in [CODEOWNERS](https://github.com/vllm-project/vllm/blob/main/.github/CODEOWNERS)
+for the areas they actively review. You do not need to be a committer to be
+listed in CODEOWNERS.
+
+CODEOWNERS entries control review routing and automatic review requests;
+they do not grant committer or merge authority. Keep entries scoped to the
+areas you actively review to avoid unnecessary review requests.
 
 ## The Reviewer Role
 
