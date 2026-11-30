@@ -245,3 +245,36 @@ def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_c
     if cache_dtype == torch.float32:
         _assert_gptj_fp64_rotation(out_query, query, saved_table, positions)
         _assert_gptj_fp64_rotation(out_key, key, saved_table, positions)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("is_neox", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("head_size,rotary_dim", [(128, 128), (192, 64)])
+@pytest.mark.parametrize("num_tokens", [1, 17, 256])
+@torch.inference_mode()
+def test_rotary_embedding_out_vec8_fastpath(
+    is_neox: bool,
+    dtype: torch.dtype,
+    head_size: int,
+    rotary_dim: int,
+    num_tokens: int,
+) -> None:
+    """Exercise vectorized out-of-place RoPE including partial-rotary tail copy."""
+    set_random_seed(0)
+    num_heads, num_kv_heads = 32, 8
+    positions = torch.randint(0, 4096, (num_tokens,), device="cuda")
+    cos_sin_cache = torch.randn(4096, rotary_dim, dtype=dtype, device="cuda")
+    query = torch.randn(num_tokens, num_heads, head_size, dtype=dtype, device="cuda")
+    key = torch.randn(num_tokens, num_kv_heads, head_size, dtype=dtype, device="cuda")
+
+    ref_q, ref_k = query.clone(), key.clone()
+    ops.rotary_embedding(positions, ref_q, ref_k, head_size, cos_sin_cache, is_neox)
+
+    out_q = torch.empty_like(query)
+    out_k = torch.empty_like(key)
+    ops.rotary_embedding_out(
+        positions, query, key, out_q, out_k, head_size, cos_sin_cache, is_neox
+    )
+    torch.testing.assert_close(out_q, ref_q, atol=0, rtol=0)
+    torch.testing.assert_close(out_k, ref_k, atol=0, rtol=0)
