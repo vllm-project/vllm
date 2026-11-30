@@ -68,7 +68,6 @@ def test_mamba_decode_partial_attention_key(monkeypatch: pytest.MonkeyPatch):
     """A partial attention key reaches the latest retained Mamba decode state;
     replaying it produces the same greedy result as a cold prefill."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_FLASHINFER_ALLREDUCE_BACKEND", "trtllm")
     envs.disable_envs_cache()
     engine = LLM(
         model="Qwen/Qwen3.5-0.8B",
