@@ -1266,7 +1266,7 @@ class Lfm3VlForD1DecisionConfig(Lfm3VlForConditionalGenerationConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         vllm_config.cache_config.enable_prefix_caching = False
-        verify_prefix_lm_serving(vllm_config)
+        verify_prefix_lm_serving(vllm_config, media=True)
 
 
 class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
@@ -1803,14 +1803,17 @@ class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
         verify_prefix_lm_serving(vllm_config)
 
 
-def verify_prefix_lm_serving(vllm_config: "VllmConfig") -> None:
-    """Configure a PrefixLM model to prefill each prompt in one step."""
+def verify_prefix_lm_serving(vllm_config: "VllmConfig", media: bool = False) -> None:
+    """Configure a PrefixLM model to prefill each prompt in one step. With
+    `media`, prompts with multimodal inputs keep their prefix length too."""
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
     scheduler_config = vllm_config.scheduler_config
     prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
+    if media:
+        prefix_lm += "Media"
     prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
     unsupported = {
         "KV transfer connectors": vllm_config.kv_transfer_config,
