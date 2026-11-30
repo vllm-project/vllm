@@ -142,7 +142,6 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import PlatformEnum, current_platform
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
-from vllm.utils.import_utils import has_quark
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -223,8 +222,8 @@ _MOE_PADDING_TARGETS = (
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda_alike() or current_platform.is_fp8_fnuz(),
-    reason="Offline FP8 comparison uses the E4M3FN checkpoint format.",
+    not current_platform.is_cuda_alike(),
+    reason="Requires CUDA or ROCm.",
 )
 @pytest.mark.parametrize("source", tuple(LINEAR_SOURCE_QUANT_METHODS))
 @pytest.mark.parametrize("target", tuple(LINEAR_ONLINE_QUANT_METHODS))
@@ -404,11 +403,11 @@ def test_online_linear_requantization_numerics(
 @pytest.mark.parametrize(
     "case",
     (
-        "packing",
-        "padding-gated",
-        "padding-ungated",
-        "nan-padding-aiter",
-        "nan-padding-emulation",
+        "packing",  # Compare online and offline packed shards exactly.
+        "padding-gated",  # Check TP padding with fused gate/up projections.
+        "padding-ungated",  # Check TP padding with a single input projection.
+        "nan-padding-aiter",  # Check that AITER ignores NaNs in unloaded padding.
+        "nan-padding-emulation",  # Check the same for the emulation backend.
     ),
 )
 @pytest.mark.parametrize(
@@ -453,10 +452,6 @@ def test_online_moe_requantization_numerics(
         )
     if case == "nan-padding-aiter" and not current_platform.is_rocm():
         pytest.skip("AITER MXFP4 is ROCm-only.")
-    if source != "bf16" and current_platform.is_fp8_fnuz():
-        pytest.skip("Offline FP8 comparisons use the E4M3FN checkpoint format.")
-    if case == "packing" and target == "mxfp4" and not on_gfx950() and not has_quark():
-        pytest.skip("MXFP4 MoE emulation requires Quark.")
     if target == "nvfp4_per_token" and not (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(100)
@@ -464,9 +459,14 @@ def test_online_moe_requantization_numerics(
     ):
         pytest.skip("Per-token NVFP4 MoE requires Blackwell and FlashInfer TRTLLM.")
 
-    use_aiter = case == "nan-padding-aiter" or (
-        case == "packing" and target == "mxfp4" and on_gfx950()
-    )
+    use_aiter = case == "nan-padding-aiter"
+    if case == "packing" and target == "mxfp4":
+        # The unsharded packing tests can use AITER on ROCm without a GEMM.
+        use_aiter = on_gfx950() or (
+            current_platform.is_rocm()
+            and parallelism == "tp1"
+            and source in ("bf16", "fp8/block")
+        )
 
     world_size = 2 if parallelism == "ep2" else int(parallelism.removeprefix("tp"))
     for rank in range(world_size):
@@ -485,7 +485,7 @@ def test_online_moe_requantization_numerics(
             patch = cleanup.enter_context(pytest.MonkeyPatch.context())
             if use_aiter:
                 _enable_aiter_mxfp4_moe(patch)
-            elif poison_padding:
+            elif target == "mxfp4" and not check_padding:
                 # Weight packing does not need Quark's inference runtime.
                 patch.setattr(
                     "vllm.model_executor.layers.fused_moe.experts."
@@ -502,11 +502,22 @@ def test_online_moe_requantization_numerics(
                 sizes = (256, 192)
             for intermediate_size in sizes:
                 online_rank = _create_online_moe(
-                    source, target, rank, world_size, case, intermediate_size
+                    source,
+                    target,
+                    rank,
+                    world_size,
+                    case,
+                    intermediate_size,
+                    use_aiter=use_aiter,
                 )
                 online_layer = online_rank.layer
+                if use_aiter:
+                    assert isinstance(online_rank.method, Mxfp4OnlineMoEMethod)
+                    assert online_rank.method.mxfp4_backend.name.startswith("AITER_")
                 checkpoint = _make_moe_checkpoint(
-                    source, online_rank, vary_scales=poison_padding
+                    source,
+                    online_rank,
+                    vary_scales=(source, target) == ("bf16", "mxfp4"),
                 )
                 if check_padding:
                     _copy_checkpoint_shard(online_rank, checkpoint, source)
@@ -517,14 +528,18 @@ def test_online_moe_requantization_numerics(
                     )
                     continue
 
-                if intermediate_size == 192:
-                    # The source refines its scale grid without configuring the target.
+                if (source, target) == ("fp8/block", "mxfp4"):
                     source_method = online_rank.method.requantization_source
                     assert isinstance(source_method, Fp8MoEMethod)
-                    assert source_method.scale_block_size != [128, 128]
+                    if intermediate_size == 192:
+                        assert source_method.scale_block_size != [128, 128]
+                    else:
+                        assert source_method.scale_block_size == [128, 128]
                     assert online_rank.method.uses_meta_device
-                    assert online_layer.weight_block_size != [128, 128]
+                    # The source grid must not override the target's MXFP4 block.
+                    assert online_layer.weight_block_size == [1, 32]
                     assert online_layer.w13_weight.dtype == torch.float8_e4m3fn
+                    assert online_layer.w2_weight.dtype == torch.float8_e4m3fn
 
                 entries = _named_moe_checkpoint(checkpoint, source, online_rank)
                 padded_reference = None
@@ -600,7 +615,7 @@ def test_online_moe_requantization_numerics(
                 if late_entries:
                     assert getattr(online_layer, "w2_input_scale", None) is None
                     assert list(online_layer.load_weights(late_entries)) == []
-                if intermediate_size == 192:
+                if (source, target) == ("fp8/block", "mxfp4"):
                     assert not hasattr(online_layer, "w13_weight_scale_inv")
                     assert not hasattr(online_layer, "w2_weight_scale_inv")
 
@@ -765,6 +780,16 @@ def _offline_quantize(
     return torch.stack(values), scale_tensor
 
 
+def _encode_fp8_reference_for_checkpoint(
+    weight: torch.Tensor, scales: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if weight.dtype != torch.float8_e4m3fnuz:
+        return weight, scales
+    # The loader expects E4M3FN on disk. FNUZ values up to 224 map exactly
+    # to twice their magnitude in FN, so halve the scales to compensate.
+    return (weight.float() * 2).to(torch.float8_e4m3fn), scales * 0.5
+
+
 def _assert_requantized_weights(
     offline_layer: torch.nn.Module,
     online_layer: torch.nn.Module,
@@ -778,6 +803,8 @@ def _assert_requantized_weights(
             actual = fix_negative_zeros(actual.view(torch.uint8))
             expected = fix_negative_zeros(expected.view(torch.uint8))
         elif expected.is_floating_point():
+            if target.startswith("fp8_") and current_platform.is_fp8_fnuz():
+                assert actual.dtype == expected.dtype == torch.float8_e4m3fnuz
             actual, expected = actual.float(), expected.float()
         # Compare after kernel layout conversion, not just canonical packing.
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -885,6 +912,9 @@ def _prepare_offline_linear(
         return offline_layer, offline_layer.quant_method
 
     reference_weights, reference_scales = _offline_quantize(reference, target)
+    reference_weights, reference_scales = _encode_fp8_reference_for_checkpoint(
+        reference_weights, reference_scales
+    )
     offline_layer = projection(input_size, output_size, bias=False)
     if target == "mxfp4":
         checkpoint = QuarkOCP_MX(
@@ -1268,6 +1298,7 @@ def _create_online_moe(
     world_size: int,
     case: str,
     intermediate_size: int,
+    use_aiter: bool,
 ) -> _OnlineMoERank:
     check_padding = case.startswith("padding-")
     poison_padding = case.startswith("nan-padding")
@@ -1276,14 +1307,12 @@ def _create_online_moe(
         hidden_size = 240  # Deliberately not MXFP4-block aligned.
     num_gate_up_projections = 1 if case == "padding-ungated" else 2
     backends: dict[str, MoEBackend] = {
-        "mxfp4": "aiter" if on_gfx950() else "emulation",
+        "mxfp4": "aiter" if use_aiter else "emulation",
         "mxfp8": "auto",
         "lut_b": "emulation",
         "nvfp4_per_token": "auto",
     }
     backend = backends.get(target, "triton")
-    if poison_padding:
-        backend = "aiter" if case == "nan-padding-aiter" else "emulation"
     online_layer = _make_moe_layer(
         "online",
         num_experts,
@@ -1527,6 +1556,7 @@ def _prepare_offline_moe(
             else _pack_moe_reference(weight, target)
         )
         assert scales is not None
+        packed, scales = _encode_fp8_reference_for_checkpoint(packed, scales)
         if global_scale is not None:
             if projection == "w13":
                 global_scale = global_scale[:, None].expand(-1, 2)
