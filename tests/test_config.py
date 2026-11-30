@@ -3472,6 +3472,57 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 
 
 @pytest.mark.skip_global_cleanup
+def test_draft_without_eplb_support_is_configured_without_eplb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """MoE layers read EPLB from the config, so the config of a draft that
+    cannot register with EPLB (here a dense EAGLE-3 draft) must not carry the
+    target's EPLB settings."""
+    from transformers import LlamaConfig
+
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
+    draft_path = tmp_path / "draft"
+    _write_json(
+        draft_path / "config.json",
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=128,
+            max_position_embeddings=2048,
+        ).to_dict(),
+    )
+    target_parallel_config = _eplb_parallel_config(6)
+    target_model_config.verify_with_parallel_config(target_parallel_config)
+
+    speculative_config = SpeculativeConfig(
+        method="eagle3",
+        model=str(draft_path),
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=target_parallel_config,
+    )
+    assert not speculative_config.draft_model_config.is_moe
+    target_vllm_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=target_parallel_config,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=speculative_config,
+    )
+
+    draft_vllm_config = speculative_config.apply_draft_overrides(target_vllm_config)
+
+    assert not draft_vllm_config.parallel_config.enable_eplb
+    assert draft_vllm_config.parallel_config.eplb_config.num_redundant_experts == 0
+    assert target_parallel_config.enable_eplb
+    assert target_parallel_config.eplb_config.num_redundant_experts == 6
+
+
+@pytest.mark.skip_global_cleanup
 def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

@@ -42,7 +42,7 @@ def _get_dspark_parallel_config(
     enable_draft_eplb = (
         parallel_config.enable_eplb and draft_enable_eplb and supports_eplb
     )
-    if parallel_config.enable_eplb and draft_enable_eplb and not supports_eplb:
+    if parallel_config.enable_eplb and not supports_eplb:
         logger.warning_once(
             "EPLB is disabled for the DSpark draft model (%s). EPLB remains "
             "enabled for the target model.",

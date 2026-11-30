@@ -14,8 +14,13 @@ steps:
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_utils.py
   - tests/distributed/test_eplb_extension_hooks.py
+  - tests/kernels/moe/utils.py
+  - tests/single_rank_group.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/models/interfaces.py
+  - vllm/v1/worker/gpu/eplb_utils.py
   commands:
   - pytest -v -s tests/distributed/test_eplb_algo.py
   - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
@@ -35,9 +40,14 @@ steps:
       - tests/distributed/test_eplb_algo.py
       - tests/distributed/test_eplb_utils.py
       - tests/distributed/test_eplb_extension_hooks.py
+      - tests/kernels/moe/utils.py
+      - tests/single_rank_group.py
       - vllm/config/parallel.py
       - vllm/platforms/interface.py
       - vllm/platforms/rocm.py
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/model_executor/models/interfaces.py
+      - vllm/v1/worker/gpu/eplb_utils.py
 
 - label: ":nvidia: (L4) [Nightly] EPLB Execution"
   key: eplb-execution
@@ -84,7 +94,13 @@ steps:
   source_file_dependencies:
   - vllm/model_executor/model_loader/default_loader.py
   - vllm/model_executor/model_loader/ep_weight_filter.py
+  - vllm/model_executor/model_loader/base_loader.py
+  - vllm/model_executor/models/granitemoe.py
   - vllm/distributed/eplb
+  - vllm/model_executor/layers/fused_moe/layer.py
+  - vllm/model_executor/layers/fused_moe/routed_experts.py
+  - vllm/model_executor/models/interfaces.py
+  - vllm/v1/worker/gpu/eplb_utils.py
   - tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
   commands:
   - pytest -v -s tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
@@ -101,7 +117,13 @@ steps:
       source_file_dependencies:
       - vllm/model_executor/model_loader/default_loader.py
       - vllm/model_executor/model_loader/ep_weight_filter.py
+      - vllm/model_executor/model_loader/base_loader.py
+      - vllm/model_executor/models/granitemoe.py
       - vllm/distributed/eplb
+      - vllm/model_executor/layers/fused_moe/layer.py
+      - vllm/model_executor/layers/fused_moe/routed_experts.py
+      - vllm/model_executor/models/interfaces.py
+      - vllm/v1/worker/gpu/eplb_utils.py
       - tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
       - vllm/platforms/rocm.py
 

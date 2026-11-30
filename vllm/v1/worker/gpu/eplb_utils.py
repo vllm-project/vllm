@@ -15,7 +15,9 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
     get_mixture_of_experts_model,
+    is_mixture_of_experts,
 )
+from vllm.utils import is_moe_layer
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -42,6 +44,21 @@ def draft_model_supports_eplb(
     return type(speculative_config.speculator_config).supports_draft_eplb(
         speculative_config.draft_model_config
     )
+
+
+def _disable_unregistered_eplb_layers(model: Any) -> None:
+    """Run MoE layers built for EPLB without it when the model is not registered."""
+    if not isinstance(model, nn.Module):
+        return
+    for module in model.modules():
+        if (
+            is_moe_layer(module)
+            and module.eplb_state is not None
+            and module.eplb_state.expert_load_view is None
+        ):
+            module.router.eplb_state = None
+            # The generic MixtureOfExperts view of the model is now stale.
+            model.__dict__.pop("_eplb_layers_moe", None)
 
 
 def step_eplb_after(*, is_dummy: bool = False) -> Callable:
@@ -93,6 +110,7 @@ class EPLBController:
         self.state: EplbState | None = None
         self.suppressed = False
         self._has_registered_models = False
+        self._unregistered_drafts: list[nn.Module] = []
 
     @contextmanager
     def suppress(self) -> Generator[None]:
@@ -117,6 +135,7 @@ class EPLBController:
             self.state.stop_async_loop()
         self.state = None
         self._has_registered_models = False
+        self._unregistered_drafts = []
         if self.parallel_config.enable_eplb:
             self.state = EplbState(self.parallel_config, self.device)
 
@@ -131,13 +150,23 @@ class EPLBController:
             speculator is None
             or not hasattr(speculator, "model")
             or not self.parallel_config.enable_eplb
-            or load_dummy_weights
         ):
             return False
 
         draft_model = speculator.model
-        draft_moe_model = get_mixture_of_experts_model(draft_model)
-        if not draft_model_supports_eplb(speculative_config, draft_moe_model):
+        draft_moe_model = (
+            None if load_dummy_weights else get_mixture_of_experts_model(draft_model)
+        )
+        if (
+            not draft_model_supports_eplb(speculative_config, draft_moe_model)
+            # Elastic EP rejects only drafts that implement MixtureOfExperts.
+            or (
+                self.parallel_config.enable_elastic_ep
+                and not is_mixture_of_experts(draft_model)
+            )
+        ):
+            # Disabled after the target registers, as a draft may share its layers.
+            self._unregistered_drafts.append(draft_model)
             return False
         assert draft_moe_model is not None
 
@@ -162,11 +191,43 @@ class EPLBController:
         return True
 
     def maybe_register_model(self, model: nn.Module, model_config: ModelConfig) -> bool:
+        try:
+            return self._maybe_register_model(model, model_config)
+        finally:
+            for draft_model in self._unregistered_drafts:
+                _disable_unregistered_eplb_layers(draft_model)
+            self._unregistered_drafts = []
+
+    def _maybe_register_model(
+        self, model: nn.Module, model_config: ModelConfig
+    ) -> bool:
         if not self.parallel_config.enable_eplb:
             return False
 
         moe_model = get_mixture_of_experts_model(model)
+        moe_layers = (
+            [module for module in model.modules() if is_moe_layer(module)]
+            if isinstance(model, nn.Module)
+            else []
+        )
+        without_eplb = [layer for layer in moe_layers if layer.eplb_state is None]
+        if moe_layers and (moe_model is None or without_eplb):
+            msg = f"EPLB does not support {type(model).__name__}"
+            if without_eplb:
+                msg += (
+                    f": {len(without_eplb)} MoE layer(s) were built without it, "
+                    f"e.g. {without_eplb[0].layer_name}"
+                )
+            if self.parallel_config.enable_elastic_ep:
+                raise ValueError(f"{msg}; elastic EP requires EPLB in every MoE layer.")
+            if moe_model is None:
+                logger.warning(
+                    "%s; running it without EPLB, so its redundant expert slots "
+                    "stay unused.",
+                    msg,
+                )
         if moe_model is None:
+            _disable_unregistered_eplb_layers(model)
             return False
 
         logger.info_once(
@@ -174,6 +235,7 @@ class EPLBController:
         )
         assert self.state is not None
         self.state.add_model(moe_model, model_config)
+        _disable_unregistered_eplb_layers(model)
         self._has_registered_models = True
         return True
 

@@ -98,6 +98,41 @@ def make_dummy_moe_config(
     )
 
 
+def make_eplb_vllm_config(num_redundant_experts: int = 0) -> VllmConfig:
+    """A default config with EPLB enabled, as `--enable-eplb` leaves it."""
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.enable_eplb = True
+    vllm_config.parallel_config.eplb_config.num_redundant_experts = (
+        num_redundant_experts
+    )
+    return vllm_config
+
+
+def make_moe_layer(
+    vllm_config: VllmConfig,
+    num_experts: int = 4,
+    intermediate_size: int = 256,
+    prefix: str = "model.layers.0.mlp.experts",
+    **kwargs,
+) -> MoERunner:
+    """A real unquantized MoE layer built the way a model builds it.
+
+    Needs parallel groups, e.g. `override_parallel_groups(SingleRankGroup())`.
+    """
+    with set_current_vllm_config(vllm_config):
+        return FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=2,
+            hidden_size=128,
+            intermediate_size=intermediate_size,
+            params_dtype=torch.float32,
+            dp_size=1,
+            pcp_size=1,
+            prefix=prefix,
+            **kwargs,
+        )
+
+
 def triton_moe(
     a: torch.Tensor,
     w1: torch.Tensor,

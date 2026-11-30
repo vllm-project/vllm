@@ -386,6 +386,8 @@ class MLPBlock(torch.nn.Module):
             activation="swigluoai",
             is_sequence_parallel=self.is_sequence_parallel,
             routed_experts_cls=GptOssRoutedExperts,
+            # Loads each rank's contiguous slice of experts itself.
+            enable_eplb=False,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

@@ -139,6 +139,12 @@ def unsupported(vllm_config) -> str | None:
             "TP other than 1/8/16 (1/4/8/16 with expert parallelism)",
         ),
         (parallel.pipeline_parallel_size != 1, "pipeline parallelism"),
+        # The decode kernels read the routed expert weights in logical order.
+        (
+            parallel.enable_eplb
+            and vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe",
+            "EPLB on MoE backends other than MegaMoE",
+        ),
         # Expert parallel: DEP (TP1 attention per DP rank: runtime.dep) or the hybrid
         # (TP-G attention groups, routed experts EP over every rank: runtime.hybrid),
         # both over MegaMoE; TP8 / TP16 without EP run their TP-sharded MoE providers.

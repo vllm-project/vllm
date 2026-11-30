@@ -38,6 +38,7 @@ from typing_extensions import TypeIs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.interfaces_base import VllmModel
+from vllm.utils import is_moe_layer
 from vllm.utils.collection_utils import common_prefix
 from vllm.utils.func_utils import supports_kw
 
@@ -1197,14 +1198,103 @@ def get_mixture_of_experts_model(model: object) -> MixtureOfExperts | None:
     if isinstance(model, SupportsMultiModal):
         try:
             mm_language_model = model.get_language_model()
-            return (
-                mm_language_model if is_mixture_of_experts(mm_language_model) else None
-            )
+            if is_mixture_of_experts(mm_language_model):
+                return mm_language_model
         except NotImplementedError:
             logger.info_once("Cannot fetch language_model from MultiModal model")
-            return None
+
+    if isinstance(model, nn.Module):
+        return _EplbLayersMixtureOfExperts.of(model)
 
     return None
+
+
+class _EplbLayersMixtureOfExperts(MixtureOfExperts):
+    """`MixtureOfExperts` derived from a model's EPLB-enabled MoE layers.
+
+    Serves models that don't implement `MixtureOfExperts` themselves: the MoE
+    layers already know their expert counts, weights and EPLB state.
+    """
+
+    def __init__(self, moe_layers: list["MoERunner"]):
+        moe_config = moe_layers[0].moe_config
+        num_logical = moe_config.num_logical_experts
+        num_physical = moe_config.num_experts
+        num_local = moe_config.num_local_experts
+        self.moe_layers = moe_layers
+        self.expert_weights = []
+        self.num_moe_layers = len(moe_layers)
+        self.num_expert_groups = (
+            getattr(moe_layers[0].routed_experts, "num_expert_group", None) or 1
+        )
+        self.num_logical_experts = num_logical
+        self.num_routed_experts = num_logical
+        self.num_shared_experts = 0
+        self.num_physical_experts = num_physical
+        self.num_local_physical_experts = num_local
+        self.num_redundant_experts = num_physical - num_logical
+
+    @classmethod
+    def of(cls, model: nn.Module) -> "_EplbLayersMixtureOfExperts | None":
+        """The cached instance for `model`, or None if EPLB can't serve it."""
+        if "_eplb_layers_moe" not in model.__dict__:
+            model.__dict__["_eplb_layers_moe"] = cls._build(model)
+        return model.__dict__["_eplb_layers_moe"]
+
+    @classmethod
+    def _build(cls, model: nn.Module) -> "_EplbLayersMixtureOfExperts | None":
+        moe_layers = [module for module in model.modules() if is_moe_layer(module)]
+        eplb_layers = [layer for layer in moe_layers if layer.eplb_state is not None]
+        if not eplb_layers:
+            return None
+        if any(
+            layer.routed_experts.expert_map_manager.num_fused_shared_experts > 0
+            for layer in eplb_layers
+        ):
+            # Their redundant slots aren't filled from the checkpoint.
+            logger.warning(
+                "EPLB is disabled for %s: its MoE layers fuse shared experts.",
+                type(model).__name__,
+            )
+            return None
+        if len(eplb_layers) < len(moe_layers):
+            logger.warning(
+                "EPLB is disabled for %s: only some of its MoE layers support it.",
+                type(model).__name__,
+            )
+            return None
+        # EplbState sizes one transfer buffer for all layers.
+        layouts = {
+            (
+                layer.moe_config.num_logical_experts,
+                layer.moe_config.num_experts,
+                layer.moe_config.num_local_experts,
+                tuple(
+                    (name, tuple(param.shape))
+                    for name, param in layer.routed_experts.named_parameters()
+                ),
+            )
+            for layer in eplb_layers
+        }
+        if len(layouts) > 1:
+            logger.warning(
+                "EPLB is disabled for %s: its MoE layers differ in expert counts "
+                "or expert weight shapes.",
+                type(model).__name__,
+            )
+            return None
+        return cls(eplb_layers)
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        assert self.num_local_physical_experts == num_local_physical_experts
+        self.num_physical_experts = num_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for layer in self.moe_layers:
+            layer.update_expert_map()
 
 
 def is_mixture_of_experts(model: object) -> TypeIs[MixtureOfExperts]:

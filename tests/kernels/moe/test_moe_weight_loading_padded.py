@@ -18,12 +18,21 @@ import torch
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
+from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.fused_moe.router.router_factory import (
+    create_fused_moe_router,
+)
+from vllm.model_executor.layers.fused_moe.router.router_factory import (
+    create_fused_moe_router,
+)
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
 
-from .utils import make_dummy_moe_config
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+
+from .utils import make_dummy_moe_config, make_eplb_vllm_config, make_moe_layer
 
 
 class TestGetHiddenDim:
@@ -872,3 +881,103 @@ class TestPerTensorScaleCoercion:
         # numel > 1 must fail loudly instead of silently picking an element.
         with pytest.raises(RuntimeError):
             RoutedExperts._to_scalar(torch.tensor([0.1, 0.2]))
+
+
+class TestEplbSettingsFromConfig:
+    """`FusedMoEFactory` takes the EPLB settings a model doesn't forward from
+    the config."""
+
+    NUM_EXPERTS = 4
+    HIDDEN = 128
+    INTERMEDIATE = 256
+
+    @pytest.mark.parametrize("num_redundant", [2, 4, 8])
+    @pytest.mark.parametrize("plumbed", [False, True])
+    @override_parallel_groups(SingleRankGroup())
+    def test_stacked_checkpoint_fills_every_physical_slot(
+        self, num_redundant: int, plumbed: bool
+    ):
+        """A model that never forwards the EPLB settings (`plumbed=False`)
+        gets the redundant slots from the config, and they load from their
+        logical expert."""
+        kwargs = (
+            dict(enable_eplb=True, num_redundant_experts=num_redundant)
+            if plumbed
+            else {}
+        )
+        moe = make_moe_layer(make_eplb_vllm_config(num_redundant), **kwargs)
+        experts = moe.routed_experts
+        assert moe.eplb_state is not None
+        # An unfilled slot stays NaN, which compares unequal to everything.
+        experts.w13_weight.data.fill_(torch.nan)
+        experts.w2_weight.data.fill_(torch.nan)
+        generator = torch.Generator(device="cpu").manual_seed(0)
+        hidden, inter = self.HIDDEN, self.INTERMEDIATE
+        gate_up = torch.randn(self.NUM_EXPERTS, 2 * inter, hidden, generator=generator)
+        down = torch.randn(self.NUM_EXPERTS, hidden, inter, generator=generator)
+
+        loaded = set(
+            experts.load_weights([("gate_up_proj", gate_up), ("down_proj", down)])
+        )
+
+        assert loaded == {"w13_weight", "w2_weight"}
+        physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
+            self.NUM_EXPERTS, num_redundant
+        )
+        assert experts.w13_weight.shape[0] == len(physical_to_logical)
+        assert experts.w2_weight.shape[0] == len(physical_to_logical)
+        w13, w2 = experts.w13_weight.data.cpu(), experts.w2_weight.data.cpu()
+        for physical, logical in enumerate(physical_to_logical):
+            torch.testing.assert_close(
+                w2[physical, :hidden, :inter], down[logical], rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                w13[physical, :inter, :hidden], gate_up[logical, :inter], rtol=0, atol=0
+            )
+
+    @pytest.mark.parametrize(
+        "kwargs,num_physical",
+        [
+            (dict(enable_eplb=True), 8),
+            (dict(num_redundant_experts=0), 4),
+            (dict(num_redundant_experts=2), 6),
+        ],
+    )
+    @override_parallel_groups(SingleRankGroup())
+    def test_layer_forwarding_one_setting_takes_the_other_from_the_config(
+        self, kwargs: dict, num_physical: int
+    ):
+        moe = make_moe_layer(make_eplb_vllm_config(4), **kwargs)
+
+        assert moe.eplb_state is not None
+        assert moe.routed_experts.w13_weight.shape[0] == num_physical
+        assert moe.routed_experts.w2_weight.shape[0] == num_physical
+
+    @pytest.mark.parametrize("enable_eplb_in_config", [False, True])
+    @override_parallel_groups(SingleRankGroup())
+    def test_layer_without_eplb_allocates_no_redundant_experts(
+        self, enable_eplb_in_config: bool
+    ):
+        """A model that opts out (GPT-OSS, Inkling) or a config with EPLB off
+        gets exactly the checkpoint's experts."""
+        vllm_config = make_eplb_vllm_config(4)
+        vllm_config.parallel_config.enable_eplb = enable_eplb_in_config
+        kwargs = dict(enable_eplb=False) if enable_eplb_in_config else {}
+        moe = make_moe_layer(vllm_config, **kwargs)
+
+        assert moe.eplb_state is None
+        assert moe.routed_experts.w13_weight.shape[0] == self.NUM_EXPERTS
+        assert moe.routed_experts.w2_weight.shape[0] == self.NUM_EXPERTS
+
+    @override_parallel_groups(SingleRankGroup())
+    def test_layer_with_its_own_router_gets_no_eplb_from_the_config(self):
+        """A router the model supplies carries no EPLB state, so nothing would
+        route to redundant experts."""
+        router = create_fused_moe_router(top_k=2, global_num_experts=self.NUM_EXPERTS)
+
+        moe = make_moe_layer(make_eplb_vllm_config(4), router=router)
+
+        assert moe.router is router
+        assert moe.eplb_state is None
+        assert moe.routed_experts.w13_weight.shape[0] == self.NUM_EXPERTS
+        assert moe.routed_experts.w2_weight.shape[0] == self.NUM_EXPERTS

@@ -351,13 +351,18 @@ class ElasticEPScalingExecutor:
         ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
 
         model = self.worker.model_runner.get_model()
+        expert_weights = [
+            module.get_expert_weights()
+            for module in model.modules()
+            if is_moe_layer(module)
+        ]
         for new_worker_rank in sorted(ranks_to_send):
             batch_transfer_weights(
                 model=model,
                 is_sender=True,
                 peer_rank=new_worker_rank,
                 dp_group=standby_dp_group,
-                expert_weights=model.expert_weights,
+                expert_weights=expert_weights,
             )
         torch.accelerator.synchronize()
 
@@ -556,7 +561,7 @@ class ElasticEPScalingExecutor:
         )
         eplb_state.reconfigure_physical_expert_slots(model_config, num_physical_experts)
 
-        model = self.worker.model_runner.get_model()
+        model = eplb_model_state.model
         model.expert_weights = []
         with set_current_vllm_config(self.worker.vllm_config):
             model.set_eplb_state(

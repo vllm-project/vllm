@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from inspect import signature
 from itertools import zip_longest
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -169,8 +169,11 @@ def reload_experts_from_disk(
         initialize_layerwise_reload,
     )
     from vllm.model_executor.model_loader.reload.utils import get_layer_tensors
+    from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
 
-    moe_layers = list(model.moe_layers)
+    moe_model = get_mixture_of_experts_model(model)
+    assert moe_model is not None
+    moe_layers: list[Any] = list(moe_model.moe_layers)
     prefix_renames = getattr(
         getattr(model, "hf_to_vllm_mapper", None), "orig_to_new_prefix", {}
     )
