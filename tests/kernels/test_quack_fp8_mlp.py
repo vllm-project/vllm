@@ -4,6 +4,8 @@
 expansion, bit-identical small-M fallback, numerics against an FP32 reference
 at every M bucket, and CUDA-graph capture."""
 
+import gc
+
 import pytest
 import torch
 
@@ -293,6 +295,76 @@ def test_post_load_hook_walks_deepgemm_layers(flag):
     with set_current_vllm_config(config):
         qm.refresh_fp8_mlp_weights(model)
     assert all((k in qm._WEIGHTS) == flag for k in keys)
+
+
+def _hooked_model(seed: int):
+    from vllm.config import CompilationConfig, PassConfig, VllmConfig
+
+    (wg, sg, _), (wd, sd, _) = _mlp(1024, 3072, seed=seed, register=False)
+    model = torch.nn.Module()
+    model.gate_up = _Layer("m.mlp.gate_up_proj", wg, sg)
+    model.down = _Layer("m.mlp.down_proj", wd, sd)
+    model.gate_up.quant_method = _QuantMethod()
+    model.down.quant_method = _QuantMethod()
+    keys = [(wg.data_ptr(), sg.data_ptr()), (wd.data_ptr(), sd.data_ptr())]
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            pass_config=PassConfig(fuse_gemm_swiglu_quack=True)
+        )
+    )
+    return model, keys, config, (wg, sg, wd, sd)
+
+
+def test_operands_are_released_when_no_graph_has_the_op(caplog_vllm):
+    """A model whose compiled graph does not have the block-FP8 MLP pattern
+    (the pass rewrote nothing) never runs the op: the operands built at load
+    are released, with one warning, and a later weight reload does not build
+    them again. The op then runs the DeepGEMM path. Another model in the same
+    process is not affected, in either direction."""
+    from vllm.config import set_current_vllm_config
+
+    model, keys, config, (wg, sg, wd, sd) = _hooked_model(seed=21)
+    used_model, used_keys, _, used = _hooked_model(seed=22)
+    with set_current_vllm_config(config):
+        qm.refresh_fp8_mlp_weights(model)
+        qm.refresh_fp8_mlp_weights(used_model)
+        assert all(k in qm._WEIGHTS for k in keys + used_keys)
+        nbytes = qm._operand_nbytes(qm._WEIGHTS[k] for k in keys)
+
+        # Any call counts, also one below the threshold.
+        x = torch.randn(4, 1024, device="cuda", dtype=torch.bfloat16)
+        torch.ops.vllm.quack_fp8_mlp(x, *used, 128)
+
+        with caplog_vllm.at_level("WARNING", logger=qm.logger.name):
+            assert qm.release_unused_fp8_mlp_weights(used_model) == 0
+            assert qm.release_unused_fp8_mlp_weights(model) == nbytes > 0
+            assert qm.release_unused_fp8_mlp_weights(model) == 0
+        assert not any(k in qm._WEIGHTS for k in keys)
+        assert all(k in qm._WEIGHTS for k in used_keys)
+        warnings = [r for r in caplog_vllm.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1 and "Released" in warnings[0].getMessage()
+
+        qm.refresh_fp8_mlp_weights(model)  # reload: not built again
+        assert not any(k in qm._WEIGHTS for k in keys)
+        # A model loaded afterwards gets its operands.
+        later_model, later_keys, _, _ = _hooked_model(seed=23)
+        qm.refresh_fp8_mlp_weights(later_model)
+        assert all(k in qm._WEIGHTS for k in later_keys)
+
+    x = torch.randn(256, 1024, device="cuda", dtype=torch.bfloat16)
+    out = torch.ops.vllm.quack_fp8_mlp(x, wg, sg, wd, sd, 0)
+    torch.testing.assert_close(out, qm._deepgemm_mlp(x, wg, sg, wd, sd, False))
+
+
+def test_used_mark_goes_with_the_weight():
+    (wg, sg, _), (wd, sd, _) = _mlp(1024, 3072, seed=24)
+    x = torch.randn(4, 1024, device="cuda", dtype=torch.bfloat16)
+    torch.ops.vllm.quack_fp8_mlp(x, wg, sg, wd, sd, 128)
+    key = (wg.data_ptr(), sg.data_ptr())
+    assert key in qm._USED
+    _LAYERS.clear()
+    gc.collect()
+    assert key not in qm._USED
 
 
 def test_finalize_model_weights_runs_the_hook(monkeypatch):

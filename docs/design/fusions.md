@@ -369,7 +369,8 @@ bit-identical results; the dispatch is inside the op, so no compile range is add
 Memory: the MXFP8 scales add 1/32 of the MLP weight size. On `quack-kernels==0.6.5` the flag also keeps one interleaved
 copy of every gate_up weight (the size of the FP8 gate_up weights again: 3.4 GiB for Qwen3-8B-FP8, 15.6 GiB for
 Qwen3-32B-FP8), which comes out of the KV cache budget; the size is logged at load time. QuACK releases with the
-concat layout for gated weights need no copy.
+concat layout for gated weights need no copy. These operands are built at load, before the graph is compiled; if
+no MLP of the model turns out to have the pattern, they are released with a warning before the KV cache is sized, so the KV cache gets that memory back.
 
 ```bash
 vllm serve Qwen/Qwen3-32B -cc.pass_config.fuse_gemm_swiglu_quack=True

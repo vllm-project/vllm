@@ -24,6 +24,9 @@ Contract:
   copy of every gate_up weight is kept as well (the size of the FP8 gate_up
   weights again: 3.4 GiB for Qwen3-8B-FP8, 15.6 GiB for Qwen3-32B-FP8).
   That memory comes out of the KV cache budget.
+  If a model's fused op has not run in the worker's profile run (no graph
+  of the model has the MLP pattern), its derived tensors are released again
+  before the KV cache is sized (`release_unused_fp8_mlp_weights`).
   The derived tensors belong to layers named `gate_up_proj` / `down_proj`
   with weights on the GPU: built by the post-load hook
   (`refresh_fp8_mlp_weights`), refreshed in place on a reload into the same
@@ -237,8 +240,27 @@ def _build_operand(w: torch.Tensor, ws: torch.Tensor, gated: bool):
     return op
 
 
+# Registry keys of the gate_up weights the fused op was called with: the
+# graph of the model that owns them has the op.
+_USED: set[tuple[int, int]] = set()
+# Marks a model whose operands were released because its graph never ran the
+# op; later weight reloads then do not build them again.
+_UNUSED_ATTR = "_quack_fp8_mlp_unused"
+
+
+def _operand_nbytes(entries) -> int:
+    """Bytes the derived operands add: MXFP8 scales, and on QuACK releases
+    without `interleave_gated_scale` the interleaved gate_up copies."""
+    return sum(
+        op.scale.nbytes
+        + (op.qdata.nbytes if op.qdata.data_ptr() != w.data_ptr() else 0)
+        for w, _, op, _ in entries
+    )
+
+
 def _drop_weight(holder: list) -> None:
     if holder[0] is not None:
+        _USED.discard(holder[0])
         _WEIGHTS.pop(holder[0], None)
 
 
@@ -325,7 +347,7 @@ def refresh_fp8_mlp_weights(model: torch.nn.Module) -> None:
     and reload path (checkpoint, layerwise, kernel-format in place,
     preprocessed weights), when each layer's weights are in their final
     storage."""
-    if not _fusion_enabled():
+    if not _fusion_enabled() or model.__dict__.get(_UNUSED_ATTR):
         return
     before = set(_WEIGHTS)
     for layer in model.modules():
@@ -335,13 +357,7 @@ def refresh_fp8_mlp_weights(model: torch.nn.Module) -> None:
             prepare_fp8_mlp_weight(layer, w, ws)
     new = [v for k, v in _WEIGHTS.items() if k not in before]
     if new:
-        # MXFP8 scales; on QuACK releases without `interleave_gated_scale`
-        # also an interleaved copy of every gate_up weight.
-        nbytes = sum(
-            op.scale.nbytes
-            + (op.qdata.nbytes if op.qdata.data_ptr() != w.data_ptr() else 0)
-            for w, _, op, _ in new
-        )
+        nbytes = _operand_nbytes(new)
         logger.info(
             "QuACK FP8 MLP: built MXFP8 weight operands for %d block-FP8 linear "
             "layers (%.2f GiB%s).",
@@ -351,6 +367,45 @@ def refresh_fp8_mlp_weights(model: torch.nn.Module) -> None:
             if _quack_has_concat_quant_postact()
             else ", incl. gate_up weight copies",
         )
+
+
+def release_unused_fp8_mlp_weights(model: torch.nn.Module) -> int:
+    """Release the derived operands of `model` if its fused op never ran;
+    returns the bytes freed.
+
+    Called by the worker after the profile run, which compiles the model and
+    runs it once, and before the KV cache is sized; the worker takes the
+    freed bytes off the profiled transient peak, so the KV cache gets them
+    (with a fixed `kv_cache_memory_bytes`, the size stays as given).
+
+    The pass applies on every compile range, so if the op did not run then,
+    no graph of this model has the block-FP8 MLP pattern (the pass rewrote
+    nothing, or the model is not compiled) and the operands built at load
+    would only take memory from the KV cache.
+    """
+    holders = [
+        holder
+        for layer in model.modules()
+        if (holder := layer.__dict__.get("_quack_fp8_mlp_key")) is not None
+        and holder[0] in _WEIGHTS
+    ]
+    if not holders or any(holder[0] in _USED for holder in holders):
+        return 0
+    nbytes = _operand_nbytes(_WEIGHTS[holder[0]] for holder in holders)
+    for holder in holders:
+        _drop_weight(holder)
+        holder[0] = None
+    model.__dict__[_UNUSED_ATTR] = True
+    torch.accelerator.empty_cache()
+    logger.warning(
+        "QuACK FP8 MLP: fuse_gemm_swiglu_quack is on, but no MLP of this model "
+        "was rewritten (its compiled graph does not have the block-FP8 MLP "
+        "pattern). Released the MXFP8 weight operands of %d linear layers "
+        "(%.2f GiB) built at load; the model runs the DeepGEMM path.",
+        len(holders),
+        nbytes / (1 << 30),
+    )
+    return nbytes
 
 
 def release_freed_fp8_mlp_weights(model: torch.nn.Module) -> None:
@@ -448,6 +503,9 @@ def _quack_fp8_mlp_impl(
     min_tokens: int = 0,
     silu_custom_op: bool = False,
 ) -> torch.Tensor:
+    key = (w_gate_up.data_ptr(), ws_gate_up.data_ptr())
+    if key in _WEIGHTS:
+        _USED.add(key)
     M = x.shape[0]
     W_gate_up = W_down = None
     if (
