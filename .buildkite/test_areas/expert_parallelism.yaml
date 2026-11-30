@@ -14,6 +14,9 @@ steps:
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_utils.py
   - tests/distributed/test_eplb_extension_hooks.py
+  - tests/distributed/test_eplb_quant_scale_consistency.py
+  - vllm/model_executor/layers/quantization/utils/humming/
+  - vllm/utils/humming.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
   commands:
@@ -21,6 +24,7 @@ steps:
   - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
   - pytest -v -s tests/distributed/test_eplb_utils.py
   - pytest -v -s tests/distributed/test_eplb_extension_hooks.py
+  - pytest -v -s tests/distributed/test_eplb_quant_scale_consistency.py -k humming
   mirror:
     amd:
       automatic_shard: true
