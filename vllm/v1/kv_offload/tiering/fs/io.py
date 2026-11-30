@@ -31,12 +31,11 @@ _thread_local = threading.local()
 
 def _get_tmp_suffix() -> str:
     """Generate a thread-local unique suffix for temporary files."""
-    # A fork inherits the calling thread's suffix, so renew it in the child.
-    pid = os.getpid()
-    if getattr(_thread_local, "pid", None) != pid:
+    try:
+        return _thread_local.tmp_suffix
+    except AttributeError:
         _thread_local.tmp_suffix = f"_{uuid.uuid4().hex}.tmp"
-        _thread_local.pid = pid
-    return _thread_local.tmp_suffix
+        return _thread_local.tmp_suffix
 
 
 def probe_o_direct(directory: str) -> bool:
@@ -113,8 +112,7 @@ def _store_block(
     # indices; the raw memoryview may be multi-dimensional with itemsize > 1.
     view_slice = buffer.cast("B")[offset : offset + block_size]
     o_direct = O_DIRECT if use_o_direct else 0
-    # Only clean up after acquiring our own temp file. A failed exclusive open
-    # can mean that another writer is still using this path.
+    # Only clean up after acquiring our own temp file.
     fd = os.open(
         tmp_path,
         os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TRUNC | o_direct,
