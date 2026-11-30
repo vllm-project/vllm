@@ -495,6 +495,9 @@ class Attention(nn.Module, AttentionLayerBase):
                 compilation_config.static_forward_context,
             )
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        # A split KV producer runs attention with its reader's logits-row
+        # metadata. Cache updates and connector callbacks use its own name.
+        self.fast_prefill_reader_layer_name: str | None = None
         # Set by models that write KV before calling attention with key=None.
         self.kv_cache_update_bypass = False
         # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window
@@ -853,6 +856,10 @@ def unified_attention_with_output(
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
+    if self.fast_prefill_reader_layer_name is not None:
+        attn_metadata, self, kv_cache, _ = get_attention_context(
+            self.fast_prefill_reader_layer_name
+        )
 
     self.impl.forward(
         self,

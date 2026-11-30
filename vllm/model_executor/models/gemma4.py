@@ -580,9 +580,6 @@ class Gemma4Attention(nn.Module):
             mm_prefix_clamp_sliding_window=self.is_sliding,
             prefix=f"{prefix}.attn",
         )
-        # Set by Gemma4Model when this layer's K/V are cached by
-        # `forward_kv_only` and its attention only runs on the logits rows.
-        self.kv_reader: Attention | None = None
 
     def forward_kv_only(
         self,
@@ -623,24 +620,18 @@ class Gemma4Attention(nn.Module):
         hidden_states: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        if self.is_kv_shared_layer:
-            # Shared KV: only Q is projected; K/V come from the target layer.
-            q, _ = self.q_proj(hidden_states)
+        if self.is_kv_shared_layer or self.attn.fast_prefill_reader_layer_name:
+            if self.is_kv_shared_layer:
+                q, _ = self.q_proj(hidden_states)
+            else:
+                # The split producer already cached K/V for the full prompt.
+                qkv, _ = self.qkv_proj(hidden_states)
+                q = qkv[..., : self.q_size]
             q = q.unflatten(-1, (self.num_heads, self.head_dim))
             q = self.q_norm(q)
             q = q.flatten(-2, -1)
             q, _ = self.rotary_emb(positions, q, None)
             attn_output = self.attn(q, None, None)
-        elif self.kv_reader is not None:
-            # K/V were cached by `forward_kv_only`: only Q is needed, and
-            # attention goes through a KV-shared layer reading this cache.
-            qkv, _ = self.qkv_proj(hidden_states)
-            q = qkv[..., : self.q_size]
-            q = q.unflatten(-1, (self.num_heads, self.head_dim))
-            q = self.q_norm(q)
-            q = q.flatten(-2, -1)
-            q, _ = self.rotary_emb(positions, q, None)
-            attn_output = self.kv_reader(q, None, None)
         else:
             # For k_eq_v, K weights are loaded into both K and V slots of
             # qkv_proj, so V == K automatically.
@@ -1271,8 +1262,9 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         if kv_reader is not None:
             split_idx -= 1
             kv_only_layer = self.layers[split_idx]
-            # Not a submodule: the reader is owned by its own layer.
-            object.__setattr__(kv_only_layer.self_attn, "kv_reader", kv_reader)
+            kv_only_layer.self_attn.attn.fast_prefill_reader_layer_name = (
+                kv_reader.layer_name
+            )
 
         # Layers 0..(K-1) are self-decoder layers in YOCO
         with set_model_tag("self_decoder"):

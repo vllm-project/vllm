@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+from pathlib import Path
 
 import pytest
 import torch
 
 from vllm import LLM, SamplingParams
-from vllm.config import CompilationConfig, CompilationMode
+from vllm.config import CompilationConfig, CompilationMode, KVTransferConfig
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.model_executor.models.gemma4 import Gemma4SelfDecoderLayers
 from vllm.platforms import current_platform
@@ -155,6 +156,13 @@ def _random_dummy_weights(seed: int):
     return init
 
 
+def _gemma4_has_split_layer(model: torch.nn.Module) -> bool:
+    return any(
+        isinstance(m, Gemma4SelfDecoderLayers) and m.kv_only_layer is not None
+        for m in model.modules()
+    )
+
+
 def _gemma4_first_token_logprobs(
     monkeypatch: pytest.MonkeyPatch,
     prompts: list[list[int]],
@@ -181,22 +189,16 @@ def _gemma4_first_token_logprobs(
         gpu_memory_utilization=0.3,
         seed=SEED,
     )
-    is_split = any(
-        llm.apply_model(
-            lambda model: any(
-                isinstance(m, Gemma4SelfDecoderLayers) and m.kv_only_layer is not None
-                for m in model.modules()
-            )
-        )
-    )
+    is_split = any(llm.apply_model(_gemma4_has_split_layer))
     outputs = llm.generate(
         [{"prompt_token_ids": prompt} for prompt in prompts],
         SamplingParams(temperature=0.0, max_tokens=1, logprobs=8),
     )
-    logprobs = [
-        {token: lp.logprob for token, lp in output.outputs[0].logprobs[0].items()}
-        for output in outputs
-    ]
+    logprobs = []
+    for output in outputs:
+        token_logprobs = output.outputs[0].logprobs
+        assert token_logprobs is not None
+        logprobs.append({token: lp.logprob for token, lp in token_logprobs[0].items()})
     del llm
     cleanup_dist_env_and_memory()
     return is_split, logprobs
@@ -247,3 +249,48 @@ def test_gemma4_kv_sharing_fast_prefill_split_last_layer(
         if atol is not None:
             for token in shared:
                 assert actual_lps[token] == pytest.approx(expected_lps[token], abs=atol)
+
+
+@use_fork_for_test
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only test")
+def test_gemma4_split_layer_restores_external_prefix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """A layerwise connector can reload the K/V written by the split layer."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.dummy_loader.initialize_single_dummy_weight",
+        _random_dummy_weights(SEED),
+    )
+    llm = LLM(
+        model=GEMMA4_MODEL,
+        hf_overrides=_tiny_gemma4,
+        load_format="dummy",
+        language_model_only=True,
+        max_model_len=64,
+        gpu_memory_utilization=0.3,
+        enforce_eager=True,
+        attention_backend="TRITON_ATTN",
+        block_size=16,
+        enable_prefix_caching=True,
+        kv_sharing_fast_prefill=True,
+        disable_hybrid_kv_cache_manager=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="ExampleConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        ),
+    )
+    assert any(llm.apply_model(_gemma4_has_split_layer))
+    prompt = list(range(1000, 1034))
+    sampling = SamplingParams(temperature=0, max_tokens=1, logprobs=8)
+    llm.generate([prompt], sampling)
+    (resident,) = llm.generate([prompt], sampling)
+    assert llm.reset_prefix_cache(reset_connector=False)
+    (restored,) = llm.generate([prompt], sampling)
+
+    # Both passes process the same two suffix tokens after a 32-token hit.
+    assert resident.num_cached_tokens == restored.num_cached_tokens == 32
+    assert resident.outputs[0].logprobs is not None
+    assert resident.outputs[0].logprobs == restored.outputs[0].logprobs
