@@ -540,6 +540,7 @@ pub(super) fn kv_event_source(response: &EngineCoreReadyResponse) -> Option<pb::
         buffer_steps: config.buffer_steps,
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
+        enable_kv_event_metadata: config.enable_kv_event_metadata,
     })
 }
 

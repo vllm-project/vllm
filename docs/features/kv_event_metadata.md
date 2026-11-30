@@ -28,10 +28,14 @@ vllm serve <model> \
 
 The setting is fixed at initialization. Set it to `false` and restart to restore
 the legacy event format. When upgrading from a version that published metadata
-automatically, explicitly set it to `true` to retain that metadata. The existing runtime KV event
-configuration query reports its actual value together with resolved publisher
-endpoints, including ports selected by `tcp://*:0` and data-parallel rank port
-offsets. No additional discovery endpoint is introduced.
+automatically, explicitly set it to `true` to retain that metadata.
+
+On both the Python and Rust frontends, `GET /kv_event_sources` returns the
+resolved publisher endpoints for each data-parallel rank, including ports
+selected by `tcp://*:0` and rank-specific port offsets. A rank's configuration
+includes `"enable_kv_event_metadata": true` only when enabled. A missing field
+means metadata is disabled. The Rust gRPC method `GetKvEventSources` exposes
+the same setting as a boolean on each returned source.
 
 ## Event fields and compatibility
 
@@ -80,8 +84,12 @@ identical timestamps or sequence numbers across separate runs.
 Consumers must treat the complete `source_id` as an opaque identifier.
 Indices refer to configuration positions. Repeated connector types have
 separate identities, and a child that contributes no events keeps its position.
-An opaque plugin composite is one source unless it exposes the supported
-MultiConnector child boundary; vLLM does not inspect arbitrary plugin internals.
+A composite plugin that manages its own event stream is one source. For example,
+if a `MultiConnector` subclass overrides `take_events()`, it filters or
+aggregates the original child events in both modes. By default its output is
+attributed to the configured composite, such as `connector/1`. A subclass that
+tracks which child produced each output can implement `take_events_with_metadata()`
+to report those sources.
 Framework attribution overrides a producer-supplied source without changing the
 producer's original event object.
 

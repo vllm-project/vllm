@@ -172,8 +172,6 @@ def test_kv_event_metadata_live_and_replay(vllm_runner, metadata):
     try:
         with vllm_runner(
             MODEL_NAME,
-            max_model_len=256,
-            block_size=16,
             enable_prefix_caching=True,
             gpu_memory_utilization=0.10,
             enforce_eager=True,
@@ -186,13 +184,15 @@ def test_kv_event_metadata_live_and_replay(vllm_runner, metadata):
                 **({} if metadata is None else {"enable_kv_event_metadata": metadata}),
             },
         ) as runner:
+            block_size = runner.llm.llm_engine.vllm_config.cache_config.block_size
+            target_tokens = list(range(4 * block_size))
             # A received warm-up event proves the PUB subscription is active.
             # The target generation below runs exactly once after this exchange.
             deadline = time.monotonic() + 30
             warmup_token = 100
             while time.monotonic() < deadline:
                 runner.llm.generate(
-                    {"prompt_token_ids": [warmup_token] * 32},
+                    {"prompt_token_ids": [warmup_token] * (2 * block_size)},
                     SamplingParams(temperature=0, max_tokens=1),
                 )
                 warmup_token += 1
@@ -202,7 +202,7 @@ def test_kv_event_metadata_live_and_replay(vllm_runner, metadata):
             else:
                 pytest.fail("KV event subscription did not become ready")
             outputs = runner.llm.generate(
-                {"prompt_token_ids": list(range(64))},
+                {"prompt_token_ids": target_tokens},
                 SamplingParams(temperature=0, max_tokens=2),
             )
             assert len(outputs) == 1 and outputs[0].outputs[0].token_ids
@@ -216,7 +216,7 @@ def test_kv_event_metadata_live_and_replay(vllm_runner, metadata):
                     event
                     for event in batch.events
                     if isinstance(event, BlockStored)
-                    and event.token_ids[:16] == list(range(16))
+                    and event.token_ids[:block_size] == target_tokens[:block_size]
                 ]
                 if stored:
                     break

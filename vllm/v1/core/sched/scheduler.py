@@ -25,8 +25,6 @@ from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import (
-    BlockRemoved,
-    BlockStored,
     EventPublisherFactory,
     KVEventBatch,
     KVEventSource,
@@ -2827,16 +2825,9 @@ class Scheduler(SchedulerInterface):
 
         # publish collected KV cache events
         if events:
-            if not self.enable_kv_event_metadata:
-                for index, event in enumerate(events):
-                    if isinstance(event, (BlockStored, BlockRemoved)):
-                        if event.source is not None or event.sharing_scope is not None:
-                            events[index] = replace_event(
-                                event, source=None, sharing_scope=None
-                            )
-                    elif event.source is not None:
-                        events[index] = replace_event(event, source=None)
             batch = KVEventBatch(ts=time.time(), events=events)
+            if not self.enable_kv_event_metadata:
+                batch.omit_metadata()
             self.kv_event_publisher.publish(batch)
 
         # Updates dropped at turn end follow the turn's final output.

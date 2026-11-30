@@ -176,6 +176,19 @@ class AllBlocksCleared(KVCacheEvent):
 class KVEventBatch(EventBatch):
     events: list[BlockStored | BlockRemoved | AllBlocksCleared]
 
+    def omit_metadata(self) -> None:
+        """Remove opt-in fields from this batch without mutating producer events."""
+        for index, event in enumerate(self.events):
+            if (
+                isinstance(event, (BlockStored, BlockRemoved))
+                and event.sharing_scope is not None
+            ):
+                self.events[index] = msgspec.structs.replace(
+                    event, source=None, sharing_scope=None
+                )
+            elif event.source is not None:
+                self.events[index] = msgspec.structs.replace(event, source=None)
+
 
 class KVEventAggregator:
     """Aggregates KV events across multiple workers.

@@ -208,9 +208,21 @@ class OpaqueEventTestConnector(EventTestConnector):
             yield from connector.take_events()
 
 
+class CPUOnlyMultiConnector(MultiConnector):
+    def take_events(self):
+        for event in dict.fromkeys(super().take_events()):
+            if isinstance(event, (BlockStored, BlockRemoved)) and event.medium == "CPU":
+                yield event
+            elif isinstance(event, AllBlocksCleared):
+                yield AllBlocksCleared(source=KVEventSource("producer-supplied"))
+
+
 KVConnectorFactory.register_connector("EventAlias", __name__, "EventTestConnector")
 KVConnectorFactory.register_connector(
     "OpaqueAlias", __name__, "OpaqueEventTestConnector"
+)
+KVConnectorFactory.register_connector(
+    "CPUOnlyMultiConnector", __name__, "CPUOnlyMultiConnector"
 )
 
 
@@ -290,12 +302,15 @@ def test_connector_metadata_copies_events_and_reuses_configured_source():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "nested", [None, "MultiConnector", "LastHandshakeMultiConnector"]
+)
 def test_multi_connector_metadata_preserves_config_positions_and_drain_order(nested):
     children = [_event_connector_config(), _event_connector_config()]
     if nested:
         children[1] = {
-            "kv_connector": "MultiConnector",
+            "kv_connector": nested,
+            "kv_connector_module_path": __name__,
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
                 "connectors": [
@@ -364,14 +379,33 @@ def test_opaque_connector_metadata_does_not_infer_internal_source_paths():
     assert event.source.source_id == "producer-supplied"
 
 
+@pytest.mark.cpu_test
+def test_nested_custom_multi_connector_events_use_its_configured_position():
+    child = {
+        **_event_connector_config("CPUOnlyMultiConnector"),
+        "kv_connector_extra_config": {"connectors": [_event_connector_config()]},
+    }
+    connector = _event_test_connector([_event_connector_config(), child])
+    connector.sub_connectors[1].sub_connectors[0].add_event(AllBlocksCleared())
+    assert list(connector.take_events_with_metadata()) == [
+        AllBlocksCleared(source=KVEventSource("connector/1", "CPUOnlyMultiConnector"))
+    ]
+
+
 def publish_test_events_with_scheduler(
-    tmp_path, originals, metadata, *, native_stores=False, publisher_name=None
+    tmp_path,
+    originals,
+    metadata,
+    *,
+    native_stores=False,
+    publisher_name=None,
+    connector_name="MultiConnector",
 ):
     """Publish real producer events through scheduler collection and ZMQ replay."""
     from uuid import uuid4
 
     config = create_vllm_config(
-        kv_connector="MultiConnector",
+        kv_connector=connector_name,
         kv_connector_extra_config={
             "connectors": [_event_connector_config(), _event_connector_config()]
         },
@@ -497,6 +531,27 @@ def test_scheduler_metadata_attributes_native_and_connector_events(
             )
     assert [msgspec.msgpack.encode(event) for event in originals] == original_bytes
     assert all(event.source.source_id == "producer-supplied" for event in originals)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("metadata", [False, True])
+def test_scheduler_metadata_preserves_multi_connector_event_filter(tmp_path, metadata):
+    batch = publish_test_events_with_scheduler(
+        tmp_path,
+        [
+            BlockRemoved([1], "CPU", source=KVEventSource("producer-supplied")),
+            BlockRemoved([2], "STORAGE"),
+            AllBlocksCleared(),
+        ],
+        metadata,
+        connector_name="CPUOnlyMultiConnector",
+    )
+    source = KVEventSource("connector/0", "CPUOnlyMultiConnector") if metadata else None
+    assert batch.events == [
+        AllBlocksCleared(source=KVEventSource("cache_manager") if metadata else None),
+        BlockRemoved([1], "CPU", source=source),
+        AllBlocksCleared(source=source),
+    ]
 
 
 @pytest.mark.cpu_test
