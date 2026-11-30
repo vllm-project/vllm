@@ -41,6 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_stage import PeerStageSource
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
@@ -157,6 +158,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_worker is not None:
             return self.connector_worker.build_connector_worker_meta()
         return None
+
+    def get_peer_stage_source(self) -> PeerStageSource | None:
+        return self.connector_scheduler
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None

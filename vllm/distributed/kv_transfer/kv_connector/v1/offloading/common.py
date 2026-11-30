@@ -10,6 +10,11 @@ from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, StoreTrigger
 
 ReqId = str
 
+# The req id of a peer-stage load: a CPU-to-GPU copy for a peer's lookup. No
+# request has this id, so the worker must not report it as a finished or failed
+# recv, and the scheduler must not look it up in its request state.
+PEER_STAGE_REQ_ID: ReqId = "__peer_stage__"
+
 
 @dataclass(slots=True)
 class DirectionalTransferStats:

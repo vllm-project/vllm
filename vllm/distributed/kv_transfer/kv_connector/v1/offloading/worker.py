@@ -10,6 +10,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     derive_canonical_mappings,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    PEER_STAGE_REQ_ID,
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
@@ -64,7 +65,8 @@ class OffloadingConnectorWorker:
             )
         )
 
-        # job_id -> req_id for in-flight loads (None for sync loads).
+        # job_id -> req_id for in-flight loads (None for sync loads,
+        # PEER_STAGE_REQ_ID for a peer stage, which no request waits on).
         self._load_jobs: dict[int, ReqId | None] = {}
         self._failed_recving: set[ReqId] = set()
         self._unsubmitted_store_jobs: list[
@@ -274,6 +276,9 @@ class OffloadingConnectorWorker:
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
+            if entry.req_id == PEER_STAGE_REQ_ID:
+                # Never sync: that would block the step and raise on failure.
+                assert not entry.sync
             if entry.sync:
                 # Its request already runs this step: no finished_recving.
                 sync_job_ids.add(job_id)
@@ -320,6 +325,10 @@ class OffloadingConnectorWorker:
             if not transfer_result.success:
                 self._connector_worker_meta.mark_completed(job_id, success=False)
                 req_id = self._load_jobs.pop(job_id, None)
+                if req_id == PEER_STAGE_REQ_ID:
+                    # Reported in failed_jobs; the scheduler trims the pin.
+                    logger.warning("KV offload peer stage load job %d failed", job_id)
+                    continue
                 if is_load and req_id is None:
                     # Its request already ran this step on the unloaded KV,
                     # which failed_recving cannot undo.
@@ -343,7 +352,7 @@ class OffloadingConnectorWorker:
 
             self._connector_worker_meta.mark_completed(job_id)
             req_id = self._load_jobs.pop(job_id, None)
-            if req_id is not None:
+            if req_id is not None and req_id != PEER_STAGE_REQ_ID:
                 finished_recving.add(req_id)
 
         return set(), finished_recving

@@ -12,6 +12,7 @@ from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    PEER_STAGE_REQ_ID,
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
@@ -38,6 +39,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
     OnHandoffStoreHandler,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_stage import StagePlan
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -62,6 +64,7 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
     TierFilter,
     TierMatcher,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -175,6 +178,22 @@ def _create_req_context(
         load_tier_filter=load_filter,
         _scheduler=scheduler,
     )
+
+
+# A peer-stage lookup reads only the CPU tier.
+_CPU_ONLY = TierFilter(matchers=(TierMatcher(medium=Medium.CPU),))
+
+
+@dataclass(slots=True)
+class _StageState:
+    """What `plan_peer_stage` keeps in `StagePlan.state`."""
+
+    req_context: ReqContext
+    # The chunks the copy reads, protected until it is done.
+    keys: tuple[OffloadKey, ...]
+    src_spec: LoadStoreSpec
+    # Index (in the request's blocks) of the first block the copy fills.
+    first_block: int
 
 
 @dataclass(slots=True)
@@ -337,6 +356,26 @@ class OffloadingConnectorScheduler:
         # Track loaded chunks to avoid redundant loads.
         self._chunks_being_loaded: set[OffloadKey] | None = (
             set() if vllm_config.cache_config.enable_prefix_caching else None
+        )
+
+        # Peer-stage loads (see plan_peer_stage). Jobs submitted since the last
+        # build_connector_meta, with their destination blocks; job id -> state
+        # for every one not yet reported; results not yet taken.
+        self._peer_stage_queue: dict[int, TransferJob] = {}
+        self._peer_stage_jobs: dict[int, tuple[str, _StageState]] = {}
+        self._peer_stage_results: dict[str, bool] = {}
+        # The one group a peer stage can copy: a single full-attention group
+        # whose chunks are keyed by block hashes of the GPU block size.
+        groups = self.config.kv_group_configs
+        self._peer_stage_group: GroupOffloadConfig | None = (
+            groups[0]
+            if len(groups) == 1
+            and groups[0].sliding_window_size_in_chunks is None
+            and not groups[0].requires_cow_source
+            and groups[0].tokens_per_block == self.config.tokens_per_hash
+            and self.config.dcp_world_size == 1
+            and not self.config.supports_partial_tail
+            else None
         )
 
         # Job ID counter shared by loads and stores.
@@ -1253,6 +1292,163 @@ class OffloadingConnectorScheduler:
             self._chunks_being_loaded.update(keys_to_load)
         req_status.partial_tail_boundary = None
 
+    # ------------------------------------------------------------------
+    # PeerStageSource: copy CPU chunks into GPU blocks for a peer's lookup
+    # ------------------------------------------------------------------
+
+    @contextmanager
+    def _stage_region(self) -> Generator[None]:
+        """The manager lock for one peer-stage call: joins the step's region if
+        one is open (the NIXL connector builds its metadata inside schedule()),
+        else a short one. Never opens a region that outlives the call."""
+        if self._step_region is not None:
+            yield
+        else:
+            with self._manager_locked():
+                yield
+
+    @property
+    def can_stage(self) -> bool:
+        return self._peer_stage_group is not None and self.access_mode.can_read
+
+    def plan_peer_stage(
+        self,
+        stage_id: str,
+        block_hashes: Sequence[Any],
+        start_block: int,
+        gpu_cached: Sequence[bool],
+        max_staged_blocks: int,
+    ) -> StagePlan | None:
+        """See `PeerStageSource.plan_peer_stage`.
+
+        Chunks are keyed by their last block's hash. Per chunk from `start_block`:
+        one whose needed blocks are all GPU-cached loads nothing (pinned in
+        place, and it ends the copied run); else the chunk must be in the CPU
+        tier. In the run's first chunk, leading GPU-cached blocks are skipped
+        through `block_indices` and everything from the first other block on is
+        copied; in later chunks every block is copied, since the load fills one
+        contiguous run of blocks.
+        """
+        group = self._peer_stage_group
+        if (
+            group is None
+            or not self._offloading_enabled
+            or not self.can_stage
+            or max_staged_blocks <= 0
+        ):
+            return None
+        blocks_per_chunk = self.config.blocks_per_chunk
+        end = start_block + min(len(gpu_cached), len(block_hashes) - start_block)
+        req_context = ReqContext(req_id=stage_id, load_tier_filter=_CPU_ONLY)
+        stage: list[bool] = []
+        keys: list[OffloadKey] = []
+        first_staged: int | None = None
+        run_closed = False
+        stop_reason = "end"
+        num_staged = 0
+        # Lookup through prepare_load under one lock region: no eviction in
+        # between.
+        with self._stage_region():
+            self.manager.on_new_request(req_context)
+            pos = start_block
+            while pos < end:
+                chunk = pos // blocks_per_chunk
+                chunk_end = min((chunk + 1) * blocks_per_chunk, end)
+                flags = gpu_cached[pos - start_block : chunk_end - start_block]
+                if all(flags):
+                    run_closed |= first_staged is not None
+                    stage.extend([False] * len(flags))
+                    pos = chunk_end
+                    continue
+                last_hash = (chunk + 1) * blocks_per_chunk - 1
+                if run_closed or last_hash >= len(block_hashes):
+                    stop_reason = "miss"
+                    break
+                key = make_offload_key(block_hashes[last_hash], group.group_idx)
+                # RETRY and HIT_PENDING end the walk too: not ready now.
+                if self.manager.lookup(key, req_context) is not LookupResult.HIT:
+                    stop_reason = "miss"
+                    break
+                leading = (
+                    next(i for i, cached in enumerate(flags) if not cached)
+                    if first_staged is None
+                    else 0
+                )
+                new = len(flags) - leading
+                if num_staged + new > max_staged_blocks:
+                    stop_reason = "cap"
+                    break
+                if first_staged is None:
+                    first_staged = pos + leading
+                stage.extend([False] * leading + [True] * new)
+                num_staged += new
+                keys.append(key)
+                pos = chunk_end
+            if first_staged is None:
+                self.manager.on_request_finished(req_context)
+                return None
+            src_spec = self.manager.prepare_load(keys, req_context)
+        state = _StageState(req_context, tuple(keys), src_spec, first_staged)
+        return StagePlan(
+            stage_id=stage_id,
+            stage=stage,
+            staged_bytes=(
+                num_staged * group.tokens_per_block * self.config.kv_bytes_per_token
+            ),
+            stop_reason=stop_reason,
+            state=state,
+        )
+
+    def submit_peer_stage(self, plan: StagePlan, dst_block_ids: list[int]) -> None:
+        """Queue the copy as an async load under `PEER_STAGE_REQ_ID`.
+
+        The destination blocks come from the block pool without being queued
+        for zeroing (`take_new_block_ids`), so no zeroing lands after the copy.
+        A block freed by a preemption in the same schedule() may still have its
+        old zeroing queued, but the load stream waits on the compute stream
+        (`transfer_async`), so that finishes first.
+        """
+        state: _StageState = plan.state
+        assert len(dst_block_ids) == plan.num_staged
+        job_id = self._generate_job_id()
+        self._peer_stage_queue[job_id] = TransferJob(
+            req_id=PEER_STAGE_REQ_ID,
+            src_spec=state.src_spec,
+            dst_spec=GPULoadStoreSpec(
+                dst_block_ids,
+                group_sizes=[len(dst_block_ids)],
+                block_indices=[state.first_block],
+            ),
+        )
+        self._peer_stage_jobs[job_id] = (plan.stage_id, state)
+        self._job_statuses[job_id] = TransferJobStatus(
+            req_id=PEER_STAGE_REQ_ID,
+            pending_count=self.config.num_workers,
+            keys=state.keys,
+            is_store=False,
+        )
+
+    def abandon_peer_stage(self, plan: StagePlan) -> None:
+        state: _StageState = plan.state
+        with self._stage_region():
+            self.manager.complete_load(state.keys, state.req_context)
+            self.manager.on_request_finished(state.req_context)
+
+    def take_peer_stage_results(self) -> dict[str, bool]:
+        results, self._peer_stage_results = self._peer_stage_results, {}
+        return results
+
+    def _complete_peer_stage(self, job_id: int, job_status: TransferJobStatus) -> None:
+        stage_id, state = self._peer_stage_jobs.pop(job_id)
+        if job_status.failed:
+            logger.warning(
+                "KV offload load job %d for peer stage %s failed.", job_id, stage_id
+            )
+        self.manager.complete_load(state.keys, state.req_context)
+        self.manager.on_request_finished(state.req_context)
+        self._peer_stage_results[stage_id] = not job_status.failed
+        del self._job_statuses[job_id]
+
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""
         # new_block_ids_end[req_id][i] = end of pre-existing block_ids for
@@ -1406,6 +1602,13 @@ class OffloadingConnectorScheduler:
                 _RESET_FENCE_WARN_S,
             )
         self._update_req_states(scheduler_output)
+        # Peer-stage copies go out now, and their destination blocks count as
+        # allocated: a pending store of a block reused for one is flushed first.
+        for job_id, job in self._peer_stage_queue.items():
+            assert isinstance(job.dst_spec, GPULoadStoreSpec)
+            self._current_batch_allocated_block_ids.update(job.dst_spec.block_ids)
+            self._current_batch_load_jobs[job_id] = job
+        self._peer_stage_queue = {}
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
@@ -1566,6 +1769,11 @@ class OffloadingConnectorScheduler:
                     self._reset_fence[job_id] -= count
                     if self._reset_fence[job_id] <= 0:
                         del self._reset_fence[job_id]
+                        # Every worker is done with it, so a peer stage's
+                        # blocks may be freed. A flushed copy counts as failed.
+                        stale_stage = self._peer_stage_jobs.pop(job_id, None)
+                        if stale_stage is not None:
+                            self._peer_stage_results[stale_stage[0]] = False
                         if not self._reset_fence:
                             self.manager.on_reset_flushed()
                             logger.info(
@@ -1587,6 +1795,9 @@ class OffloadingConnectorScheduler:
             assert job_status.pending_count == 0
             self._step_state.mark_stale()
 
+            if job_id in self._peer_stage_jobs:
+                self._complete_peer_stage(job_id, job_status)
+                continue
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
                 if job_status.failed:
@@ -1735,6 +1946,18 @@ class OffloadingConnectorScheduler:
             self._reset_cache()
 
     def _reset_cache(self) -> None:
+        # Peer-stage copies not yet sent to the workers are dropped: their CPU
+        # chunks are gone. Those in flight are flushed below, and reported
+        # failed once every worker has reported them.
+        # Their synthetic requests end here, queued or in flight, so the
+        # manager does not keep state for them across the reset.
+        for _, state in self._peer_stage_jobs.values():
+            self.manager.on_request_finished(state.req_context)
+        for job_id in self._peer_stage_queue:
+            self._peer_stage_results[self._peer_stage_jobs.pop(job_id)[0]] = False
+            del self._job_statuses[job_id]
+        self._peer_stage_queue = {}
+
         # Flush all in-flight jobs
         self._current_batch_jobs_to_flush.update(self._job_statuses.keys())
 

@@ -47,6 +47,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
     scheduler as scheduler_module,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    PEER_STAGE_REQ_ID,
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     TransferJob,
@@ -7497,3 +7498,338 @@ def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
         make_offload_key(request.block_hashes[boundary // 4 - 1], g) in offered
         for g in [0, 1]
     )
+
+
+# ---------------------------------------------------------------------------
+# PeerStageSource: CPU chunks copied into GPU blocks for a peer's lookup
+# ---------------------------------------------------------------------------
+
+STAGE_HASHES = [BlockHash(b"h%d" % i) for i in range(10)]
+
+
+def _stage_key(block_idx: int) -> OffloadKey:
+    return make_offload_key(STAGE_HASHES[block_idx], 0)
+
+
+class _RecordingLock:
+    """The manager lock, logging into the same list as the manager calls."""
+
+    def __init__(self, log: list[str]):
+        self.log = log
+
+    def __enter__(self):
+        self.log.append("enter")
+
+    def __exit__(self, *exc):
+        self.log.append("exit")
+
+
+def _make_peer_stage_scheduler(
+    chunk_hits: dict[int, LookupResult] | None = None, blocks_per_chunk: int = 2
+) -> tuple[OffloadingConnectorScheduler, list[str]]:
+    """A scheduler over one full-attention group with `blocks_per_chunk`-block
+    chunks. `chunk_hits` is the lookup result per chunk (default MISS); the
+    returned log records the manager lock and the calls a plan makes."""
+    vllm_config = _make_vllm_config(
+        extra_config={
+            "blocks_per_chunk": blocks_per_chunk,
+            "offload_prompt_only": False,
+        }
+    )
+    vllm_config.speculative_config = None
+    vllm_config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True, publisher="null"
+    )
+    kv_cache_config = _make_kv_cache_config()
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    assert scheduler._peer_stage_group is not None
+
+    log: list[str] = []
+    manager = _as_mock(scheduler.manager)
+    manager.lock = _RecordingLock(log)
+    hits = {
+        _stage_key(chunk * blocks_per_chunk + blocks_per_chunk - 1): result
+        for chunk, result in (chunk_hits or {}).items()
+    }
+
+    def lookup(key, req_context):
+        log.append("lookup")
+        return hits.get(key, LookupResult.MISS)
+
+    manager.lookup.side_effect = lookup
+
+    def on_new_request(ctx):
+        log.append("on_new_request")
+        return RequestOffloadingContext()
+
+    manager.on_new_request.side_effect = on_new_request
+    prepare_load = manager.prepare_load
+
+    def logged_prepare_load(keys, ctx):
+        log.append("prepare_load")
+        return prepare_load(keys, ctx)
+
+    manager.prepare_load = logged_prepare_load
+    return scheduler, log
+
+
+HIT = LookupResult.HIT
+
+
+@pytest.mark.parametrize(
+    (
+        "start",
+        "gpu_cached",
+        "chunk_hits",
+        "max_staged",
+        "stage",
+        "first_block",
+        "keys",
+        "stop",
+    ),
+    [
+        # The GPU run ended mid-chunk 0 (blocks_per_chunk=2): the load starts at
+        # block 1 and block_indices skips the chunk's first block. It stops at
+        # chunk 3, which misses.
+        (
+            1,
+            [False] * 6,
+            {0: HIT, 1: HIT, 2: HIT},
+            99,
+            [True] * 5,
+            1,
+            [1, 3, 5],
+            "miss",
+        ),
+        # Not ready: the walk stops, whether RETRY or HIT_PENDING.
+        (
+            0,
+            [False] * 6,
+            {0: HIT, 1: LookupResult.RETRY, 2: HIT},
+            99,
+            [True] * 2,
+            0,
+            [1],
+            "miss",
+        ),
+        (
+            0,
+            [False] * 6,
+            {0: LookupResult.HIT_PENDING, 1: HIT},
+            99,
+            None,
+            None,
+            [],
+            None,
+        ),
+        # A chunk that is all on GPU loads nothing, needs no CPU copy, and ends
+        # the copied run: a later CPU chunk is not staged.
+        (
+            2,
+            [False, False, True, True, False, False],
+            {1: HIT, 3: HIT},
+            99,
+            [True, True, False, False],
+            2,
+            [3],
+            "miss",
+        ),
+        # The cap on staged blocks stops the walk at a whole chunk.
+        (0, [False] * 6, {0: HIT, 1: HIT, 2: HIT}, 3, [True, True], 0, [1], "cap"),
+        # Every position handled.
+        (0, [False] * 4, {0: HIT, 1: HIT}, 99, [True] * 4, 0, [1, 3], "end"),
+        # Positions past the known hashes are not walked.
+        (8, [False, False, False], {4: HIT}, 99, [True, True], 8, [9], "end"),
+    ],
+)
+def test_plan_peer_stage_walks_the_cpu_tier(
+    start, gpu_cached, chunk_hits, max_staged, stage, first_block, keys, stop
+):
+    scheduler, log = _make_peer_stage_scheduler(chunk_hits)
+    manager = _as_mock(scheduler.manager)
+
+    plan = scheduler.plan_peer_stage(
+        "pin-1", STAGE_HASHES, start, gpu_cached, max_staged
+    )
+
+    if stage is None:
+        assert plan is None
+        # Nothing was protected, and the synthetic request is closed again.
+        assert "prepare_load" not in log
+        manager.on_request_finished.assert_called_once()
+        return
+    assert plan is not None and plan.stage_id == "pin-1"
+    assert plan.stage == stage and plan.num_staged == sum(stage)
+    assert plan.stop_reason == stop
+    config = scheduler.config
+    assert plan.staged_bytes == plan.num_staged * 16 * config.kv_bytes_per_token
+    assert plan.state.first_block == first_block
+    assert plan.state.keys == tuple(_stage_key(i) for i in keys)
+    # One lock region from lookup through prepare_load.
+    assert log[0] == "enter" and log[-1] == "exit" and log.count("enter") == 1
+    assert log.index("prepare_load") > max(
+        i for i, entry in enumerate(log) if entry == "lookup"
+    )
+    assert scheduler._step_region is None
+
+
+def test_can_stage_follows_layout_and_access_mode():
+    scheduler, _ = _make_peer_stage_scheduler()
+    assert scheduler.can_stage
+    scheduler.access_mode = OffloadAccessMode.WRITE
+    assert not scheduler.can_stage
+    scheduler.access_mode = OffloadAccessMode.READWRITE
+    scheduler._peer_stage_group = None
+    assert not scheduler.can_stage
+
+
+def test_plan_peer_stage_skips_chunks_it_cannot_serve():
+    scheduler, log = _make_peer_stage_scheduler({0: HIT})
+    # Nothing to copy at all: no lookup, no manager call.
+    assert scheduler.plan_peer_stage("p", STAGE_HASHES, 0, [True, True], 9) is None
+    assert scheduler.plan_peer_stage("p", STAGE_HASHES, 0, [False] * 2, 0) is None
+    scheduler._offloading_enabled = False
+    assert scheduler.plan_peer_stage("p", STAGE_HASHES, 0, [False] * 2, 9) is None
+    scheduler._offloading_enabled = True
+    scheduler._peer_stage_group = None
+    assert scheduler.plan_peer_stage("p", STAGE_HASHES, 0, [False] * 2, 9) is None
+    assert "lookup" not in log
+
+
+def test_plan_peer_stage_joins_the_step_region():
+    scheduler, log = _make_peer_stage_scheduler({0: HIT})
+    scheduler._acquire_step()  # inside schedule(): the lock is already held
+    plan = scheduler.plan_peer_stage("p", STAGE_HASHES, 0, [False, False], 9)
+    assert plan is not None
+    # No second lock, and the region is the step's to close.
+    assert log.count("enter") == 1 and "exit" not in log
+    assert scheduler._step_region is not None
+    scheduler._release_step()
+    assert log[-1] == "exit"
+
+
+def test_abandon_peer_stage_unprotects():
+    scheduler, log = _make_peer_stage_scheduler({0: HIT, 1: HIT})
+    manager = _as_mock(scheduler.manager)
+    plan = scheduler.plan_peer_stage("p", STAGE_HASHES, 0, [False] * 4, 9)
+    assert plan is not None
+
+    scheduler.abandon_peer_stage(plan)
+
+    ctx = plan.state.req_context
+    manager.complete_load.assert_called_once_with(plan.state.keys, ctx)
+    manager.on_request_finished.assert_called_once_with(ctx)
+    assert not scheduler._job_statuses and not scheduler._peer_stage_queue
+    assert ctx.load_tier_filter.allows(Medium.CPU, None)
+    assert not ctx.load_tier_filter.allows(Medium.STORAGE, None)
+    # A later step emits nothing for it.
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata) and not meta.load_jobs
+
+
+def _submit_stage(scheduler, dst_ids, start=1, num_blocks=6):
+    plan = scheduler.plan_peer_stage(
+        "pin-1", STAGE_HASHES, start, [False] * num_blocks, 99
+    )
+    assert plan is not None
+    scheduler.submit_peer_stage(plan, dst_ids)
+    return plan
+
+
+def test_peer_stage_job_goes_out_next_step_as_an_async_load():
+    scheduler, log = _make_peer_stage_scheduler({0: HIT, 1: HIT, 2: HIT})
+    # A pending store of block 20, a block the staged pin just took over.
+    scheduler._block_id_to_pending_jobs = {20: {7}}
+    plan = _submit_stage(scheduler, [20, 21, 22, 23, 24])
+
+    ((job_id, status),) = scheduler._job_statuses.items()
+    assert status.req_id == PEER_STAGE_REQ_ID and not status.is_store
+    assert status.pending_count == scheduler.config.num_workers
+    assert status.keys == plan.state.keys
+
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    job = meta.load_jobs[job_id]
+    assert job.req_id == PEER_STAGE_REQ_ID and not job.sync
+    assert job.src_spec is plan.state.src_spec
+    assert isinstance(job.dst_spec, GPULoadStoreSpec)
+    assert list(job.dst_spec.block_ids) == [20, 21, 22, 23, 24]
+    assert (job.dst_spec.group_sizes, job.dst_spec.block_indices) == ([5], [1])
+    # Its destination blocks count as allocated: the store that reads block 20
+    # is flushed before the copy overwrites it.
+    assert meta.jobs_to_flush == {7}
+    # The engine keeps stepping until the job reports.
+    assert scheduler.has_pending_push_work()
+    # Once only.
+    nxt = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(nxt, OffloadingConnectorMetadata) and not nxt.load_jobs
+
+
+@pytest.mark.parametrize(
+    ("reports", "failed", "result"),
+    [
+        ([1], set(), True),
+        ([1, 1], set(), True),
+        ([1], {0}, False),
+    ],
+)
+def test_peer_stage_completes_after_every_worker_reports(reports, failed, result):
+    scheduler, _ = _make_peer_stage_scheduler({0: HIT, 1: HIT, 2: HIT})
+    scheduler.config = scheduler.config._replace(num_workers=len(reports))
+    manager = _as_mock(scheduler.manager)
+    plan = _submit_stage(scheduler, [20, 21, 22, 23, 24])
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    (job_id,) = scheduler._job_statuses
+
+    for i, count in enumerate(reports):
+        assert scheduler.take_peer_stage_results() == {}
+        # No request has this id: the scheduler never looks it up.
+        scheduler.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={job_id: count},
+                    failed_jobs=failed if i == 0 else set(),
+                )
+            )
+        )
+
+    assert scheduler.take_peer_stage_results() == {"pin-1": result}
+    assert scheduler.take_peer_stage_results() == {}
+    ctx = plan.state.req_context
+    manager.complete_load.assert_called_once_with(plan.state.keys, ctx)
+    assert not scheduler._job_statuses and not scheduler._req_status
+
+
+def test_cache_reset_fails_peer_stage_copies_once_workers_report():
+    scheduler, _ = _make_peer_stage_scheduler({0: HIT, 1: HIT, 2: HIT})
+    manager = _as_mock(scheduler.manager)
+    # One copy in flight, and one queued that no step has sent yet.
+    _submit_stage(scheduler, [20, 21, 22, 23, 24])
+    (in_flight_job,) = scheduler._job_statuses
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    queued = scheduler.plan_peer_stage("pin-2", STAGE_HASHES, 0, [False] * 2, 99)
+    assert queued is not None
+    scheduler.submit_peer_stage(queued, [30, 31])
+
+    scheduler.reset_cache()
+
+    # The queued copy is dropped at once; the one in flight is reported failed
+    # only after its worker is done writing.
+    assert scheduler.take_peer_stage_results() == {"pin-2": False}
+    assert not scheduler._peer_stage_queue
+    # Both synthetic requests ended before the manager reset, none leaks.
+    names = [c[0] for c in manager.mock_calls]
+    assert names.count("on_request_finished") == 2
+    assert max(i for i, n in enumerate(names) if n == "on_request_finished") < (
+        names.index("reset_cache")
+    )
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={in_flight_job: 1}
+            )
+        )
+    )
+    assert scheduler.take_peer_stage_results() == {"pin-1": False}
+    manager.complete_load.assert_not_called()

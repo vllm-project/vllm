@@ -11,6 +11,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group_from_specs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    PEER_STAGE_REQ_ID,
     OffloadingConnectorMetadata,
     TransferJob,
 )
@@ -153,11 +154,13 @@ def _store_metadata(job_id: int) -> OffloadingConnectorMetadata:
     )
 
 
-def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetadata:
+def _load_metadata(
+    job_id: int, sync: bool = False, req_id: str = "req"
+) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={
             job_id: TransferJob(
-                req_id="req",
+                req_id=req_id,
                 src_spec=LoadStoreSpec(),
                 dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
                 sync=sync,
@@ -302,15 +305,24 @@ def test_start_kv_transfers_non_writer_still_submits_load():
     assert worker.build_connector_worker_meta() is None
 
 
-@pytest.mark.parametrize("sync", [False, True])
-def test_load_completion(sync: bool):
+@pytest.mark.parametrize(
+    ("sync", "req_id", "recving"),
+    [
+        (False, "req", {"req"}),
+        (True, "req", set()),
+        # A peer stage: an async load that no request waits on.
+        (False, PEER_STAGE_REQ_ID, set()),
+    ],
+)
+def test_load_completion(sync: bool, req_id: str, recving: set[str]):
     """Sync loads are submitted expedited and waited on, skip
-    finished_recving, and count as loads."""
+    finished_recving, and count as loads. A peer stage's load is async and is
+    never reported as a finished recv."""
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     )
 
-    worker.start_kv_transfers(_load_metadata(11, sync=sync))
+    worker.start_kv_transfers(_load_metadata(11, sync=sync, req_id=req_id))
 
     assert worker.worker is not None
     worker.worker.submit_load.assert_called_once()
@@ -324,7 +336,7 @@ def test_load_completion(sync: bool):
     worker.worker.get_finished.return_value = [
         TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
     ]
-    assert worker.get_finished(set()) == (set(), set() if sync else {"req"})
+    assert worker.get_finished(set()) == (set(), recving)
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {11: 1}
@@ -366,20 +378,26 @@ def test_failed_store_is_dropped_and_still_completes():
     assert meta.failed_jobs == {11}
 
 
-def test_failed_load_fails_its_request():
+@pytest.mark.parametrize(
+    ("req_id", "failed_reqs"),
+    [("req", {"req"}), (PEER_STAGE_REQ_ID, set())],
+)
+def test_failed_load_fails_its_request(req_id: str, failed_reqs: set[str]):
     """A failed load leaves undefined KV in its destination blocks.
 
     The request is reported as finished, per the base contract, and as failed,
-    which the scheduler handles for any number of KV cache groups.
+    which the scheduler handles for any number of KV cache groups. A peer
+    stage has no request: its failure only goes to the scheduler in
+    failed_jobs, without raising.
     """
     worker, _ = _make_worker(_kv_cache_config(1))
-    worker.start_kv_transfers(_load_metadata(12))
+    worker.start_kv_transfers(_load_metadata(12, req_id=req_id))
     worker.worker.get_finished.return_value = _failed(12)
 
     _, finished_recving = worker.get_finished(set())
 
-    assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == {"req"}
+    assert finished_recving == failed_reqs
+    assert worker.take_failed_recving() == failed_reqs
     assert worker.take_failed_recving() == set()
     meta = worker.build_connector_worker_meta()
     assert meta is not None
@@ -395,6 +413,16 @@ def test_failed_sync_load_raises():
 
     with pytest.raises(RuntimeError, match="sync load job 13 failed"):
         worker.get_finished(set())
+
+
+def test_peer_stage_load_is_never_sync():
+    """A sync load would block the step and raise on failure."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    with pytest.raises(AssertionError):
+        worker.start_kv_transfers(
+            _load_metadata(14, sync=True, req_id=PEER_STAGE_REQ_ID)
+        )
+    worker.worker.submit_load.assert_not_called()
 
 
 def test_offloading_connector_worker_accepts_plugin_spec_default_layout():
