@@ -346,15 +346,20 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA path")
-@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_e4m3"])
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "cudagraph_mode"),
+    [("auto", None), ("fp8_e4m3", None), ("auto", "FULL_AND_PIECEWISE")],
+    ids=["bf16", "fp8", "bf16-cudagraph"],
+)
 def test_rocm_shardq_matches_head_sharded_prefill(
-    vllm_runner, shardq_checkpoint, monkeypatch, kv_cache_dtype
+    vllm_runner,
+    shardq_checkpoint,
+    monkeypatch,
+    caplog_vllm,
+    kv_cache_dtype,
+    cudagraph_mode,
 ):
-    """ROCM_AITER_MLA_SPARSE token-sharded prefill matches head-sharded TP.
-
-    The long prompt chunks, so its second chunk runs ShardQ alongside the
-    short prompts' decode rows.
-    """
+    """ROCM_AITER_MLA_SPARSE token-sharded prefill (ShardQ) matches head-sharded TP."""
     from vllm.platforms.rocm import on_gfx950
 
     if not on_gfx950() or torch.accelerator.device_count() < 2:
@@ -362,6 +367,8 @@ def test_rocm_shardq_matches_head_sharded_prefill(
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
+    caplog_vllm.set_level(logging.INFO, logger="vllm.v1.metrics.loggers")
+    enforce_eager = cudagraph_mode is None
     prompts = [
         {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (3, 17, 1537)
     ]
@@ -375,7 +382,16 @@ def test_rocm_shardq_matches_head_sharded_prefill(
             all2all_backend="allgather_reducescatter",
             skip_tokenizer_init=True,
             dtype="bfloat16",
-            enforce_eager=True,
+            enforce_eager=enforce_eager,
+            disable_log_stats=False,
+            cudagraph_metrics=not enforce_eager,
+            compilation_config={
+                "cudagraph_mode": cudagraph_mode,
+                "prefill_cudagraph_capture_token_sizes": [64, 128, 1024],
+                "decode_cudagraph_capture_request_sizes": [1, 2, 4],
+            }
+            if not enforce_eager
+            else None,
             max_model_len=2048,
             max_num_batched_tokens=1024,
             enable_chunked_prefill=True,
@@ -395,7 +411,12 @@ def test_rocm_shardq_matches_head_sharded_prefill(
                 )
             )
             assert enabled == [use_shardq] * 2
+            caplog_vllm.clear()
             result = runner.llm.generate(prompts, sampling, use_tqdm=False)
+            if not enforce_eager:
+                runner.llm.llm_engine.do_log_stats()
+                for mode in ("FULL", "PIECEWISE"):
+                    assert re.search(rf"\|\s+{mode}\s+\|", caplog_vllm.text)
             outputs.append(
                 [
                     (list(r.outputs[0].token_ids), "", r.outputs[0].logprobs)
