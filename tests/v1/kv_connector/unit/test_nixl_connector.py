@@ -5029,6 +5029,7 @@ def test_handshake_bounds_remote_topology_before_opening_socket(
     kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=2)
     connector = NixlConnector(config, KVConnectorRole.WORKER, kv_cache_config)
     worker = connector.connector_worker
+    assert worker is not None
     kv_cache_group = kv_cache_config.kv_cache_groups[0]
     spec = cast(AttentionSpec, uniform_spec(kv_cache_group))
     shape = compute_layer_kv_cache_shape_bytes(spec, kv_cache_config.num_blocks)
