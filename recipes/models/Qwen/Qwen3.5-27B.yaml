@@ -94,17 +94,13 @@ variants:
     precision: int4
     vram_minimum_gb: 17
     description: "GPTQ Int4 checkpoint — fits on a single 24 GB GPU"
+    tp:
+      arc_pro_b70: 2
     hardware_overrides:
       arc_pro_b70:
         extra_args:
           - "--max-model-len"
           - "8192"
-          - "--max-num-seqs"
-          - "32"
-          - "--max-num-batched-tokens"
-          - "2048"
-          - "--gpu-memory-utilization"
-          - "0.95"
 
 compatible_strategies:
   - single_node_tp
