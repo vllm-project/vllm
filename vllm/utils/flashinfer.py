@@ -128,6 +128,20 @@ def has_flashinfer_jit_cache_wheels() -> bool:
     return cuda_version is not None and Version(cuda_version) >= Version("12.9")
 
 
+@functools.cache
+def has_flashinfer_batch_invariant_sampling() -> bool:
+    """Return whether FlashInfer's batch-invariant `log_probs`, `log_softmax`
+    and `softmax` (`batch_invariant=True`, FlashInfer >= 0.7.6) can run on this
+    device: CUDA on SM100, SM103 or SM107."""
+    if not current_platform.is_cuda() or not has_flashinfer():
+        return False
+    capability = current_platform.get_device_capability()
+    if capability is None or capability.to_int() not in (100, 103, 107):
+        return False
+    version = _installed_version("flashinfer-python")
+    return version is not None and Version(version) >= Version("0.7.6")
+
+
 def warn_if_flashinfer_kernels_missing() -> None:
     """Warn on Hopper and newer GPUs when FlashInfer's precompiled kernels are
     missing or were installed for another FlashInfer version."""
@@ -1553,4 +1567,5 @@ __all__ = [
     "is_flashinfer_cudnn_fp8_prefill_attn_supported",
     "has_flashinfer_jit_cache_wheels",
     "warn_if_flashinfer_kernels_missing",
+    "has_flashinfer_batch_invariant_sampling",
 ]
