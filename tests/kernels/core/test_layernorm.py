@@ -249,6 +249,40 @@ def test_gemma_rms_norm_mixed_input_weight_dtype(default_vllm_config) -> None:
     assert layer.weight.dtype == torch.float32
     out = layer(x)
 
+
+@pytest.mark.parametrize("shape", [(7, 64), (7, 16, 128), (2, 11, 8, 256)])
+@pytest.mark.parametrize("has_weight", [True, False])
+@pytest.mark.parametrize("strided_input", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_rms_norm_small_hidden_nd(
+    default_vllm_config,
+    shape: tuple[int, ...],
+    has_weight: bool,
+    strided_input: bool,
+    dtype: torch.dtype,
+) -> None:
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    hidden_size = shape[-1]
+    if dtype == torch.float and hidden_size == 256:
+        pytest.skip("float32 hidden_size=256 uses generic rms_norm_kernel")
+    layer = RMSNorm(hidden_size, has_weight=has_weight).to(dtype=dtype, device=device)
+    if has_weight:
+        layer.weight.data.normal_(mean=1.0, std=0.1)
+    alloc_shape = (*shape[:-1], hidden_size * 2 if strided_input else hidden_size)
+    x = torch.randn(alloc_shape, dtype=dtype, device=device)[..., :hidden_size]
+    ref_out = layer.forward_native(x)
+    out = torch.empty(shape, dtype=dtype, device=device)
+    torch.ops._C.rms_norm(
+        out,
+        x,
+        layer.weight.data if has_weight else None,
+        layer.variance_epsilon,
+    )
+    tol = _rms_norm_tolerance(dtype)
+    torch.testing.assert_close(out, ref_out, **tol)
+
     x_fp32 = x.float()
     weight_fp32 = layer.weight.data.float() + 1.0
     variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
