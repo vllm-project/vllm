@@ -49,13 +49,13 @@ use crate::routes::openai::utils::types::{
     ToolCallDelta, Usage,
 };
 use crate::routes::openai::utils::usage::ContinuousUsage;
-use crate::routes::openai::utils::validate_n_limit;
+use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
 use crate::routes::output_log::{LoggedOutput, chat_output_text};
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
     ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
-    unix_timestamp, validate_max_output_tokens,
+    unix_timestamp,
 };
 
 pub(crate) fn lower_chat_request(

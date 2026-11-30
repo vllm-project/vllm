@@ -3,13 +3,12 @@
 
 use std::collections::HashMap;
 
-use itertools::Either;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 
-use crate::utils::deserialize_text_or_list;
+use crate::routes::openai::utils::types::deserialize_text_or_list;
 
 #[derive(Debug, Deserialize)]
 pub(in crate::routes) struct MessagesInput {
@@ -99,10 +98,7 @@ pub(super) enum Content<T> {
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Content<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(match deserialize_text_or_list(deserializer)? {
-            Either::Left(text) => Self::Text(text),
-            Either::Right(blocks) => Self::Blocks(blocks),
-        })
+        Ok(deserialize_text_or_list(deserializer)?.either(Self::Text, Self::Blocks))
     }
 }
 

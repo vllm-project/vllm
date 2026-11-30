@@ -3,8 +3,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::fmt::{self, Debug, Display};
-use std::marker::PhantomData;
+use std::fmt::{Debug, Display};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +14,7 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt as _, pin_mut};
-use itertools::Either;
-use serde::de::{self, Error as _, SeqAccess, Visitor};
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use thiserror_ext::AsReport;
@@ -34,28 +32,6 @@ pub struct ResolvedRequestContext {
     pub data_parallel_rank: Option<u32>,
     pub priority: Option<i32>,
     pub session_id: Option<String>,
-}
-
-/// Reject an output budget larger than the whole context window, like
-/// Python's `TokenizeParams` check for chat, completions and responses. A
-/// budget that fits the window is still clamped to the room the prompt leaves
-/// when the request is lowered; `/inference/v1/generate` only clamps, as in
-/// Python.
-pub(crate) fn validate_max_output_tokens(
-    param: &'static str,
-    max_tokens: Option<u32>,
-    max_model_len: u32,
-) -> Result<(), ApiError> {
-    if let Some(max_tokens) = max_tokens
-        && max_tokens > max_model_len
-    {
-        bail_invalid_request!(
-            param = param,
-            "{param}={max_tokens} cannot be greater than max_model_len={max_model_len}. \
-             Please request fewer output tokens."
-        );
-    }
-    Ok(())
 }
 
 /// Return the current Unix timestamp in seconds for OpenAI response objects.
@@ -141,45 +117,6 @@ pub async fn openai_sse_stream<T: Serialize + Debug>(
 /// Construct an API error for a failed utility call to the engine core.
 pub fn utility_call_error(method: &str, error: impl AsReport) -> ApiError {
     ApiError::server_error(format!("failed to call {method}: {}", error.as_report()))
-}
-
-/// Deserialize a string-or-list field by its JSON type rather than
-/// `#[serde(untagged)]`, which would replace a list element's precise error
-/// with a generic one.
-pub(crate) fn deserialize_text_or_list<'de, D, T>(
-    deserializer: D,
-) -> Result<Either<String, Vec<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct TextOrList<T>(PhantomData<T>);
-
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for TextOrList<T> {
-        type Value = Either<String, Vec<T>>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a string or a list")
-        }
-
-        fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
-            Ok(Either::Left(text.to_owned()))
-        }
-
-        fn visit_string<E: de::Error>(self, text: String) -> Result<Self::Value, E> {
-            Ok(Either::Left(text))
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or_default());
-            while let Some(item) = seq.next_element()? {
-                items.push(item);
-            }
-            Ok(Either::Right(items))
-        }
-    }
-
-    deserializer.deserialize_any(TextOrList(PhantomData))
 }
 
 /// Deserialize a boolean query parameter with the spellings FastAPI accepts.
