@@ -7,7 +7,7 @@
 
 import hashlib
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import NamedTuple, cast
 
@@ -146,6 +146,16 @@ class StoreLayout:
     def key_for(self, shard_id: StoreShardId, chunk_hash: BlockHash) -> str:
         raise NotImplementedError
 
+    def should_put_shard(
+        self,
+        shard_id: StoreShardId,
+        chunk_id: int,
+        tp_rank: int,
+        group_id: int,
+    ) -> bool:
+        """Whether this TP rank writes `shard_id` for `chunk_id`."""
+        return True
+
     def lookup_key_prefixes(
         self,
         rank_namespaces: Sequence[RankNamespace],
@@ -223,6 +233,8 @@ class RankLocalStoreLayout(StoreLayout):
         self,
         kv_caches: Sequence[torch.Tensor],
         num_blocks: int,
+        *,
+        shared_storage_addrs: set[int] | None = None,
     ) -> None:
         # Map each region's base address to its entry in the parallel lists.
         region_index: dict[int, int] = {}
@@ -265,7 +277,9 @@ class RankLocalStoreLayout(StoreLayout):
                         head_cache.stride(0) * head_cache.element_size(),
                         head_cache[0].numel() * head_cache.element_size(),
                     )
-            elif cache.stride(0) * cache.element_size() * num_blocks == storage_len:
+            elif (
+                shared_storage_addrs is None or storage_addr not in shared_storage_addrs
+            ) and cache.stride(0) * cache.element_size() * num_blocks == storage_len:
                 # Block-outermost buffer: each block holds every layer, so the
                 # whole storage is one region. In block 0 this layer's data
                 # starts at cache.data_ptr() - storage_addr and spans
@@ -322,6 +336,226 @@ class RankLocalStoreLayout(StoreLayout):
         # padding between them.
         sizes = stride[None, :] * (block_counts[:, None] - 1) + blen[None, :]
         return addrs.tolist(), sizes.tolist(), bids.tolist()
+
+
+class MixedRankLocalStoreLayout(StoreLayout):
+    """Rank-local Store layout split by per-layer TP replication factor.
+
+    When one KV-cache group mixes TP-replicated layers (such as MLA and DSA
+    indexer layers) with TP-sharded layers (such as TP-sharded MHA draft
+    attention), storing the whole group under each TP rank duplicates the
+    replicated layers `tp_size` times. Splitting the group into one sub-shard
+    per distinct replication factor lets replicated layers share a rank-agnostic
+    key (written once per block across the replica set) while sharded layers
+    keep rank-local keys.
+    """
+
+    store_format = "mixed_rank_local"
+
+    def __init__(
+        self,
+        metadata: KeyMetadata,
+        block_size: int,
+        hash_block_size: int,
+        tp_rank: int,
+        group_put_step: int,
+        layer_replication_factors: dict[str, int],
+        *,
+        dcp_size: int = 1,
+    ) -> None:
+        super().__init__(metadata, block_size, hash_block_size)
+        if dcp_size <= 0:
+            raise ValueError(f"dcp_size must be positive, got {dcp_size}")
+        distinct_factors = tuple(
+            sorted(set(layer_replication_factors.values()), reverse=True)
+        )
+        if not distinct_factors or any(factor <= 0 for factor in distinct_factors):
+            raise ValueError(
+                "MixedRankLocalStoreLayout requires non-empty positive "
+                f"replication factors, got {distinct_factors}"
+            )
+        if len(distinct_factors) == 1 and distinct_factors[0] <= group_put_step:
+            raise ValueError(
+                "MixedRankLocalStoreLayout requires multiple replication "
+                "factors or a replication factor exceeding group_put_step"
+            )
+        if group_put_step <= 0 or any(
+            factor % group_put_step != 0 for factor in distinct_factors
+        ):
+            raise ValueError(
+                f"Replication factors {distinct_factors} must be multiples of "
+                f"group_put_step={group_put_step}"
+            )
+        if dcp_size > 1 and group_put_step != 1:
+            raise ValueError(
+                f"dcp_size={dcp_size} requires group_put_step=1, got {group_put_step}"
+            )
+        replicated_factors = [f for f in distinct_factors if f > 1]
+        if dcp_size > 1 and len(replicated_factors) > 1:
+            raise ValueError(
+                f"dcp_size={dcp_size} supports at most one replicated factor, "
+                f"got {distinct_factors}"
+            )
+        self._shard_factors = distinct_factors
+        self._shard_ids: tuple[StoreShardId, ...] = tuple(range(len(distinct_factors)))
+        self._group_put_step = group_put_step
+        self._dcp_size = dcp_size
+        self._layer_to_shard: dict[str, StoreShardId] = {
+            name: distinct_factors.index(factor)
+            for name, factor in layer_replication_factors.items()
+        }
+        shard_metadatas: list[KeyMetadata] = []
+        for shard_id, factor in enumerate(distinct_factors):
+            if factor == 1:
+                canonical_tp_rank = tp_rank
+            elif dcp_size > 1:
+                canonical_tp_rank = tp_rank % dcp_size
+            else:
+                canonical_tp_rank = tp_rank // factor
+            shard_metadatas.append(
+                replace(
+                    metadata,
+                    tp_rank=canonical_tp_rank,
+                    store_namespace=f"{metadata.store_namespace}@sub:{shard_id}",
+                )
+            )
+        self._shard_metadatas = tuple(shard_metadatas)
+        self._shard_layouts: tuple[RankLocalStoreLayout, ...] = tuple(
+            RankLocalStoreLayout(shard_meta, block_size, hash_block_size)
+            for shard_meta in self._shard_metadatas
+        )
+
+    @property
+    def local_shard_ids(self) -> tuple[StoreShardId, ...]:
+        return self._shard_ids
+
+    @property
+    def shard_factors(self) -> tuple[int, ...]:
+        return self._shard_factors
+
+    def key_for(self, shard_id: StoreShardId, chunk_hash: BlockHash) -> str:
+        return self._shard_layouts[shard_id].key_for(0, chunk_hash)
+
+    def should_put_shard(
+        self,
+        shard_id: StoreShardId,
+        chunk_id: int,
+        tp_rank: int,
+        group_id: int,
+    ) -> bool:
+        factor = self._shard_factors[shard_id]
+        if factor <= self._group_put_step:
+            return True
+        replica_rank = (
+            tp_rank // self._dcp_size if self._dcp_size > 1 else tp_rank % factor
+        )
+        return (replica_rank + group_id) % factor == chunk_id % factor
+
+    def lookup_key_prefixes(
+        self,
+        rank_namespaces: Sequence[RankNamespace],
+    ) -> tuple[str, ...]:
+        prefixes: list[str] = []
+        for shard_id, factor in enumerate(self._shard_factors):
+            if factor == 1:
+                shard_namespaces = sorted(set(rank_namespaces))
+            elif self._dcp_size > 1:
+                shard_namespaces = sorted(
+                    {
+                        (ns_tp_rank % self._dcp_size, pcp_rank, dcp_rank, pp_rank)
+                        for ns_tp_rank, pcp_rank, dcp_rank, pp_rank in rank_namespaces
+                    }
+                )
+            else:
+                rel_factor = factor // self._group_put_step
+                shard_namespaces = sorted(
+                    {
+                        (ns_tp_rank // rel_factor, pcp_rank, dcp_rank, pp_rank)
+                        for ns_tp_rank, pcp_rank, dcp_rank, pp_rank in rank_namespaces
+                    }
+                )
+            prefixes.extend(
+                self._shard_layouts[shard_id].lookup_key_prefixes(shard_namespaces)
+            )
+        return tuple(prefixes)
+
+    def register_kv_caches(
+        self,
+        kv_caches: Sequence[torch.Tensor],
+        num_blocks: int,
+    ) -> None:
+        raise NotImplementedError(
+            "MixedRankLocalStoreLayout requires register_kv_caches_by_layer"
+        )
+
+    def register_kv_caches_by_layer(
+        self,
+        cache_by_layer: dict[str, Sequence[torch.Tensor]],
+        num_blocks: int,
+    ) -> None:
+        shard_tensors: list[list[torch.Tensor]] = [[] for _ in self._shard_layouts]
+        storage_owners: dict[int, set[StoreShardId]] = {}
+        for layer_name, shard_id in self._layer_to_shard.items():
+            views = cache_by_layer.get(layer_name)
+            if not views:
+                raise ValueError(f"Missing KV cache tensor for layer {layer_name!r}")
+            for cache in views:
+                shard_tensors[shard_id].append(cache)
+                storage_owners.setdefault(
+                    cache.untyped_storage().data_ptr(), set()
+                ).add(shard_id)
+
+        shared_storage_addrs = {
+            addr for addr, owners in storage_owners.items() if len(owners) > 1
+        }
+        for shard_layout, tensors in zip(
+            self._shard_layouts, shard_tensors, strict=True
+        ):
+            shard_layout.register_kv_caches(
+                tensors,
+                num_blocks,
+                shared_storage_addrs=shared_storage_addrs or None,
+            )
+
+    def prepare_values(
+        self,
+        chunks: Sequence[tuple[int, int]],
+        block_ids: list[int],
+        shard_ids: Sequence[StoreShardId],
+    ) -> tuple[list[list[int]], list[list[int]], list[int]]:
+        if not chunks:
+            return [], [], []
+        if len(chunks) != len(shard_ids):
+            raise ValueError("Each Store chunk must have one shard ID")
+
+        num_items = len(chunks)
+        out_addrs: list[list[int]] = [[] for _ in range(num_items)]
+        out_sizes: list[list[int]] = [[] for _ in range(num_items)]
+        out_bids: list[int] = [0] * num_items
+
+        indices_by_shard: list[list[int]] = [[] for _ in self._shard_layouts]
+        chunks_by_shard: list[list[tuple[int, int]]] = [[] for _ in self._shard_layouts]
+        for idx, (chunk, shard_id) in enumerate(zip(chunks, shard_ids, strict=True)):
+            indices_by_shard[shard_id].append(idx)
+            chunks_by_shard[shard_id].append(chunk)
+
+        for shard_id, shard_layout in enumerate(self._shard_layouts):
+            shard_indices = indices_by_shard[shard_id]
+            if not shard_indices:
+                continue
+            s_addrs, s_sizes, s_bids = shard_layout.prepare_values(
+                chunks_by_shard[shard_id],
+                block_ids,
+                [0] * len(shard_indices),
+            )
+            for idx, addr, size, bid in zip(
+                shard_indices, s_addrs, s_sizes, s_bids, strict=True
+            ):
+                out_addrs[idx] = addr
+                out_sizes[idx] = size
+                out_bids[idx] = bid
+
+        return out_addrs, out_sizes, out_bids
 
 
 class TPShardedStoreLayout(StoreLayout):
