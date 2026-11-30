@@ -336,7 +336,7 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
   use_input_profile = grouped_capacity && bolt_input;
   use_output_profile = grouped_capacity && bolt_output;
   use_grouped_output =
-      use_output_profile && max_shared_mem >= 87040 && prob_m >= 256;
+      use_output_profile && max_shared_mem >= 92160 && prob_m >= 256;
   #endif
   const bool use_output_tail =
       use_sm121_nvfp4_profile && bolt_output && (prob_m == 96 || prob_m == 160);
