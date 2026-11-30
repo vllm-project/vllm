@@ -1390,6 +1390,58 @@ async def test_upload_data_error_includes_awaited_response_body():
     assert "coroutine" not in message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output_url",
+    [
+        "https://myacct.blob.core.windows.net/mycontainer/output.jsonl?sig=abc",
+        "https://myacct.blob.core.usgovcloudapi.net/mycontainer/output.jsonl?sig=abc",
+        "https://myacct.blob.core.chinacloudapi.cn/mycontainer/output.jsonl?sig=abc",
+        "https://myacct.z12.blob.storage.azure.net/mycontainer/output.jsonl?sig=abc",
+    ],
+)
+@pytest.mark.parametrize("from_file", [False, True])
+async def test_upload_data_sets_azure_blob_type_header(output_url, from_file, tmp_path):
+    """Azure Blob Storage PUT requests include x-ms-blob-type: BlockBlob."""
+    session = _make_aiohttp_put_session(status=201)
+    data_or_file = "payload"
+    if from_file:
+        path = tmp_path / "output.jsonl"
+        path.write_text(data_or_file, encoding="utf-8")
+        data_or_file = str(path)
+
+    with patch(
+        "vllm.entrypoints.launchers.run_batch.aiohttp.ClientSession",
+        return_value=session,
+    ):
+        await upload_data(output_url, data_or_file, from_file=from_file)
+
+    assert session.put.call_count == 1
+    assert session.put.call_args.kwargs["headers"] == {"x-ms-blob-type": "BlockBlob"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output_url",
+    [
+        "https://s3.us-west-2.amazonaws.com/my-bucket/output.jsonl?X-Amz-Signature=abc",
+        "https://storage.googleapis.com/my-bucket/output.jsonl?X-Goog-Signature=abc",
+        "https://evil-blob.core.windows.net.example.com/container/output.jsonl",
+    ],
+)
+async def test_upload_data_omits_azure_headers_for_non_azure_urls(output_url):
+    """Non-Azure presigned URLs do not receive Azure-specific PUT headers."""
+    session = _make_aiohttp_put_session(status=200)
+    with patch(
+        "vllm.entrypoints.launchers.run_batch.aiohttp.ClientSession",
+        return_value=session,
+    ):
+        await upload_data(output_url, b"payload", from_file=False)
+
+    assert session.put.call_count == 1
+    assert session.put.call_args.kwargs["headers"] is None
+
+
 # ---------------------------------------------------------------------------
 # Unit tests for streaming batch execution
 # ---------------------------------------------------------------------------
