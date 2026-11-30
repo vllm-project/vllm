@@ -333,3 +333,16 @@ def test_nullable_string_argument_streams_valid_json(schema, body, expected):
     # become `null`.
     arg_chunks = _stream_text_argument(body, schema, chunk_size=1)
     assert json.loads("".join(arg_chunks)) == {"text": expected}
+
+
+@pytest.mark.parametrize(
+    "schema", _NULLABLE_STRING_SCHEMAS, ids=["string_or_null", "any_of_string_null"]
+)
+def test_nullable_string_streams_once_it_cannot_be_null(schema):
+    # A chunk ending exactly at `null` coerces the value to JSON `null`; the
+    # next character makes it a string again, which must start streaming.
+    body = "null" + "A" * 512
+    arg_chunks = _stream_text_argument(body, schema, chunk_size=1)
+    assert len(arg_chunks) > len(body) // 2
+    assert max(map(len, arg_chunks)) < 16
+    assert json.loads("".join(arg_chunks)) == {"text": body}

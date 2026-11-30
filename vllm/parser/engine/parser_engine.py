@@ -446,8 +446,14 @@ class ParserEngine(Parser):
         end = last_colon + 1
         while end < len(json_str) and json_str[end] in (" ", "\t", "\n", "\r"):
             end += 1
+        nullable = (
+            string_keys is not None
+            and last_key is not None
+            and string_keys.get(last_key, False)
+        )
         if end >= len(json_str) or json_str[end] != '"':
-            return json_str[:end], False, False
+            # A nullable value coerced to `null` may still grow into a string.
+            return json_str[:end], False, nullable and json_str.startswith("null", end)
         if string_keys is not None and last_key not in string_keys:
             return json_str[:end], False, False
 
@@ -464,7 +470,7 @@ class ParserEngine(Parser):
             if c == '"':
                 close = i
                 break
-        if string_keys is not None and last_key is not None and string_keys[last_key]:
+        if nullable:
             try:
                 value = json.loads(json_str[end:close] + '"')
             except json.JSONDecodeError:
