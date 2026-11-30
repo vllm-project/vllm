@@ -1825,12 +1825,18 @@ def test_rocm_mxfp4_moe_oracle(
     import vllm.distributed.parallel_state as ps
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEExpertsMonolithic,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         backend_to_kernel_cls,
         convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
         make_mxfp4_moe_kernel,
         make_mxfp4_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        RoutedExpertsSink,
     )
     from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -1989,6 +1995,16 @@ def test_rocm_mxfp4_moe_oracle(
 
         # Run kernel - use appropriate method based on impl type
         if kernel.is_monolithic:
+            # Kernels that support routed-experts capture must report the
+            # experts they routed each token to.
+            captured: list[torch.Tensor] = []
+            sink = None
+            fused_experts = kernel.impl.fused_experts
+            assert isinstance(fused_experts, FusedMoEExpertsMonolithic)
+            if fused_experts.supports_routing_replay_capture():
+                sink = RoutedExpertsSink(
+                    moe_config, lambda ids: captured.append(ids.clone())
+                )
             # Monolithic impl uses router_logits
             out = kernel.apply_monolithic(
                 hidden_states=x,
@@ -1999,8 +2015,14 @@ def test_rocm_mxfp4_moe_oracle(
                 global_num_experts=num_experts,
                 expert_map=None,
                 apply_router_weight_on_input=False,
-                routing_sink=None,
+                routing_sink=sink,
             )
+            if sink is not None:
+                assert len(captured) == 1
+                torch.testing.assert_close(
+                    captured[0].sort(dim=-1).values.long(),
+                    topk_ids.sort(dim=-1).values,
+                )
         else:
             # Modular impl uses topk_weights and topk_ids
             out = kernel.apply(
