@@ -122,9 +122,13 @@ def stream_wrappers_worker_fn():
             comm.bind_stream(object())
 
         other_device = torch.device("cuda", 1 - comm.rank)
-        other_stream = torch.accelerator.current_stream(other_device)
-        with pytest.raises(ValueError, match="does not match communicator device"):
-            comm.bind_stream(other_stream)
+        for other_stream in (
+            torch.cuda.default_stream(other_device),
+            torch.accelerator.current_stream(other_device),
+            torch.Stream(device="cpu"),
+        ):
+            with pytest.raises(ValueError, match="does not match communicator device"):
+                comm.bind_stream(other_stream)
     finally:
         comm.destroy()
 
@@ -490,6 +494,38 @@ def send_recv_worker_fn():
 )
 def test_pynccl_send_recv():
     distributed_run(send_recv_worker_fn, 2)
+
+
+@worker_fn_wrapper
+def batch_p2p_worker_fn():
+    world_group = get_world_group()
+    device = world_group.device
+    comm = PyNcclCommunicator(world_group.cpu_group, device=device)
+    try:
+        peer = 1 - comm.rank
+        sent = torch.full((4,), comm.rank + 1, device=device)
+        received = torch.zeros_like(sent)
+        ops = [
+            torch.distributed.P2POp(torch.distributed.isend, sent, peer),
+            torch.distributed.P2POp(torch.distributed.irecv, received, peer),
+        ]
+        with pytest.raises(TypeError, match="Unsupported stream type"):
+            comm.batch_isend_irecv(ops, stream=object())
+
+        # A leaked group would defer this batch and leave the receive buffer unchanged.
+        stream = torch.accelerator.current_stream(device)
+        comm.batch_isend_irecv(ops, stream=stream)
+        stream.synchronize()
+        torch.testing.assert_close(received, torch.full_like(received, peer + 1))
+    finally:
+        comm.destroy()
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2, reason="Need at least 2 CUDA GPUs to run the test."
+)
+def test_pynccl_batch_rejects_invalid_stream_before_group():
+    distributed_run(batch_p2p_worker_fn, 2)
 
 
 @worker_fn_wrapper
