@@ -105,6 +105,35 @@ def test_torch_topk_with_signed_zeros_keeps_the_maximum():
     )
 
 
+def test_garbage_indices_stay_in_row():
+    # A top-k kernel fed uninitialized scores (NaN-heavy) has left float bit
+    # patterns, out-of-row and duplicate indices in its output: no read may
+    # leave the row, and every slot must come out a column in the row or -1.
+    gen = torch.Generator().manual_seed(0)
+    rows, cols, k = 4, 4095, 512
+    logits = torch.randn(rows, cols, generator=gen)
+    logits[:2, ::3] = float("nan")
+    logits[3, 3], logits[3, 6] = 10.0, 9.0
+    row_ends = torch.tensor([cols, cols, cols - 100, 7], dtype=torch.int32)
+    junk = torch.randn(rows, k, generator=gen).to(torch.bfloat16).float()
+    indices = junk.view(torch.int32).clone()  # bf16-exact floats read as int32
+    indices[1] = 0  # all duplicates
+    indices[2, :10] = torch.arange(cols - 105, cols - 95, dtype=torch.int32)
+    indices[3, :3] = torch.tensor([3, 6, 7], dtype=torch.int32)
+    out = indices.to(DEVICE)
+    row_ends_d = row_ends.to(DEVICE)
+    canonicalize_topk_(logits.to(DEVICE), out, row_ends_d)
+    torch.accelerator.synchronize()
+    out = out.cpu()
+    assert ((out == -1) | ((out >= 0) & (out < row_ends[:, None]))).all()
+    for r in range(rows):
+        kept = out[r][out[r] >= 0]
+        assert len(kept.unique()) == len(kept)
+        assert (kept[1:] > kept[:-1]).all()
+    # Row 3 keeps its only in-row indices, 3 and 6 (7 is past row_end).
+    assert out[3, :2].tolist() == [3, 6] and (out[3, 2:] == -1).all()
+
+
 @pytest.mark.parametrize("backend", ["persistent", "cooperative", "per_row", "torch"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_sparse_indexer_topk_is_canonical(
