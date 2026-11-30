@@ -96,6 +96,7 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
     KVConnectorOutput,
+    LogprobsLists,
     LogprobsTensors,
     ModelRunnerOutput,
     SamplingMaskLists,
@@ -755,6 +756,51 @@ def test_first_output_reports_watermarking(with_config, params, expected):
         reported.append(outputs[0].outputs[0].watermarking)
 
     assert reported == [expected, None]
+
+
+def test_sample_logprobs_cut_to_each_request_width():
+    """The sampler fills every logprobs row to the widest request in the
+    batch; each request's output keeps its sampled token and the candidates
+    it asked for."""
+    scheduler = create_scheduler()
+    params_and_widths = [
+        (SamplingParams(logprobs=1), 2),
+        (SamplingParams(logprob_token_ids=[7, 8]), 3),
+        (SamplingParams(logprobs=4), 5),
+        # -1 keeps the whole row (the vocabulary on a real batch).
+        (SamplingParams(logprobs=-1), 6),
+    ]
+    requests = [
+        create_requests(num_requests=1, sampling_params=params, req_ids=[str(i)])[0]
+        for i, (params, _) in enumerate(params_and_widths)
+    ]
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+
+    num_reqs, batch_width = len(requests), 6
+    token_ids = np.arange(num_reqs * batch_width, dtype=np.int32)
+    model_output = ModelRunnerOutput(
+        req_ids=[request.request_id for request in requests],
+        sampled_token_ids=[[0]] * num_reqs,
+        logprobs=LogprobsLists(
+            logprob_token_ids=token_ids.reshape(num_reqs, batch_width),
+            logprobs=-token_ids.reshape(num_reqs, batch_width).astype(np.float32),
+            sampled_token_ranks=np.ones(num_reqs, dtype=np.int32),
+        ),
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    outputs = scheduler.update_from_output(scheduler_output, model_output)
+
+    for i, (output, (_, width)) in enumerate(
+        zip(outputs[0].outputs, params_and_widths)
+    ):
+        assert output.new_logprobs is not None
+        row = token_ids[i * batch_width : i * batch_width + width]
+        assert output.new_logprobs.logprob_token_ids.tolist() == [row.tolist()]
+        assert output.new_logprobs.logprobs.tolist() == [(-row).tolist()]
+        assert output.new_logprobs.sampled_token_ranks.tolist() == [1]
 
 
 def test_finish_request():

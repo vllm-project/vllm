@@ -46,13 +46,17 @@ class LogprobsLists(NamedTuple):
     # different for each request.
     cu_num_generated_tokens: list[int] | None = None
 
-    def slice_request(self, req_idx: int, num_positions: int):
+    def slice_request(self, req_idx: int, num_positions: int, num_logprobs: int = -1):
+        """The rows of request `req_idx`, cut to its sampled token plus
+        `num_logprobs` candidates (`-1` keeps every column). The sampler fills
+        every row to the widest request in the batch."""
         if self.cu_num_generated_tokens is not None:
             req_idx = self.cu_num_generated_tokens[req_idx]
         end_idx = req_idx + num_positions
+        width = None if num_logprobs == -1 else num_logprobs + 1
         return LogprobsLists(
-            self.logprob_token_ids[req_idx:end_idx],
-            self.logprobs[req_idx:end_idx],
+            self.logprob_token_ids[req_idx:end_idx, :width],
+            self.logprobs[req_idx:end_idx, :width],
             self.sampled_token_ranks[req_idx:end_idx],
             None,
         )

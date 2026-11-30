@@ -2636,10 +2636,12 @@ class Scheduler(SchedulerInterface):
             # sampling parameters for a streaming continuation.
             if (
                 request.sampling_params is not None
-                and request.sampling_params.num_logprobs is not None
+                and (num_logprobs := request.sampling_params.num_logprobs) is not None
                 and logprobs
             ):
-                new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
+                new_logprobs = logprobs.slice_request(
+                    req_index, len(new_token_ids), num_logprobs
+                )
 
             finish_reason = None
             if stopped:
