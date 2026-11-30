@@ -134,6 +134,79 @@ def test_conv_update_dispatch_matches_reference(monkeypatch, batch, has_bias):
     assert calls[0] == 3
 
 
+@requires_cpp_conv
+@torch.inference_mode()
+def test_conv_fn_dispatch_skips_pad_slots(monkeypatch):
+    """A padded prefill row stays on the C++ kernel, touches no state, and the
+    real rows match the reference; has_initial_state may be omitted."""
+    set_random_seed(0)
+    seq_lens = [37, 5, 64]
+    x = _projection(sum(seq_lens), CONV_DIM)
+    weight = torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16)
+    bias = torch.randn(CONV_DIM, dtype=torch.bfloat16)
+    query_start_loc = torch.tensor([0, 37, 42, 106], dtype=torch.int32)
+    pad = -1
+    padded = torch.tensor([6, pad, 4], dtype=torch.int32)
+    real = torch.tensor([6, 4], dtype=torch.int32)
+    real_rows = torch.cat([torch.arange(0, 37), torch.arange(42, 106)])
+    state_ref = _sd_conv_state(NUM_SLOTS, CONV_DIM)
+    state_cpp = state_ref.transpose(-1, -2).clone().transpose(-1, -2)
+
+    ref_x = torch.cat([x[:37], x[42:]])
+    out_ref = cpu_conv.causal_conv1d_fn_cpu(
+        ref_x.transpose(0, 1),
+        weight,
+        bias,
+        state_ref,
+        torch.tensor([0, 37, 101], dtype=torch.int32),
+        real,
+        None,
+        "silu",
+    )
+    calls = _count_calls(monkeypatch, "causal_conv1d_fwd_cpu")
+    out_cpp = cpu_conv.causal_conv1d_fn_cpu_dispatch(
+        x.transpose(0, 1),
+        weight,
+        bias,
+        state_cpp,
+        query_start_loc,
+        padded,
+        None,
+        "silu",
+        pad_slot_id=pad,
+    )
+
+    assert calls[0] == 1
+    torch.testing.assert_close(out_cpp[:, real_rows], out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state_cpp, state_ref, atol=0, rtol=0)
+
+
+@requires_cpp_conv
+@torch.inference_mode()
+def test_conv_update_dispatch_skips_null_block(monkeypatch):
+    """A decode row on the null block stays on the C++ kernel, leaves that
+    block's state untouched, and the other rows match the reference."""
+    set_random_seed(0)
+    weight = torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16)
+    bias = torch.randn(CONV_DIM, dtype=torch.bfloat16)
+    indices = torch.tensor([[5], [0], [3]], dtype=torch.int32)
+    state_ref = _sd_conv_state(NUM_SLOTS, CONV_DIM)
+    state_cpp = state_ref.transpose(-1, -2).clone().transpose(-1, -2)
+    x = _projection(3, CONV_DIM)
+    calls = _count_calls(monkeypatch, "causal_conv1d_update_cpu")
+
+    out_ref = cpu_conv.causal_conv1d_update_cpu(
+        x, state_ref, weight, bias, "silu", conv_state_indices=indices
+    )
+    out_cpp = cpu_conv.causal_conv1d_update_cpu_dispatch(
+        x, state_cpp, weight, bias, "silu", conv_state_indices=indices
+    )
+
+    assert calls[0] == 1
+    torch.testing.assert_close(out_cpp[[0, 2]], out_ref[[0, 2]], atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state_cpp, state_ref, atol=0, rtol=0)
+
+
 NHEADS, NGROUPS, HEADDIM, DSTATE = 8, 2, 64, 128
 CHUNK_SIZE = 128
 

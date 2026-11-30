@@ -178,14 +178,12 @@ def causal_conv1d_fn_cpu_dispatch(
     """causal_conv1d_fn_cpu, using the conv.cpp kernel when it applies."""
     if isinstance(activation, bool):
         activation = "silu" if activation else None
+    num_seqs = query_start_loc.numel() - 1
     if (
         x.dim() == 2
-        and cache_indices is not None
-        and has_initial_state is not None
-        and cache_indices.numel() == query_start_loc.numel() - 1
-        and has_initial_state.numel() == cache_indices.numel()
+        and (cache_indices is None or cache_indices.numel() == num_seqs)
+        and (has_initial_state is None or has_initial_state.numel() == num_seqs)
         and _use_cpp_conv(x, weight, bias, conv_states, activation)
-        and not bool((cache_indices == pad_slot_id).any())
     ):
         # The kernel reads x as a transposed token-major (T, dim) tensor with
         # row stride dim; .contiguous() alone keeps the stride when T == 1.
@@ -198,10 +196,13 @@ def causal_conv1d_fn_cpu_dispatch(
             bias=bias,
             conv_states=conv_states,
             query_start_loc=query_start_loc.to(torch.int32),
-            cache_indices=cache_indices.to(torch.int32),
+            cache_indices=(
+                None if cache_indices is None else cache_indices.to(torch.int32)
+            ),
             has_initial_state=has_initial_state,
             silu_activation=activation is not None,
             is_weight_packed=True,
+            pad_slot_id=pad_slot_id,
         )
     return causal_conv1d_fn_cpu(
         x,
@@ -243,7 +244,6 @@ def causal_conv1d_update_cpu_dispatch(
         and indices is not None
         and indices.dim() == 1
         and _use_cpp_conv(x, weight, bias, conv_state, activation)
-        and not bool((indices == null_slot).any())
     ):
         return ops.causal_conv1d_update_cpu(
             x=x.contiguous(),
@@ -253,6 +253,7 @@ def causal_conv1d_update_cpu_dispatch(
             silu_activation=activation is not None,
             conv_state_indices=indices.to(torch.int32),
             is_weight_packed=True,
+            pad_slot_id=null_slot,
         )
     return causal_conv1d_update_cpu(
         x,
