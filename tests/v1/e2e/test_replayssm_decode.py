@@ -187,11 +187,7 @@ def test_replayssm_gdn_decode_matches_baseline(vllm_runner, model_name):
         ),
     ],
 )
-def test_replayssm_decode_matches_baseline_tp2(
-    vllm_runner, model_name, kwargs, monkeypatch
-):
-    # Collection can initialize CUDA before the tensor-parallel workers start.
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+def test_replayssm_decode_matches_baseline_tp2(vllm_runner, model_name, kwargs):
     envs.disable_envs_cache()
     # Tensor-parallel correctness: ReplaySSM's caches and checkpoint state are
     # sharded per rank, so TP2 decode must still match the baseline at TP2.
@@ -446,9 +442,7 @@ def test_flashinfer_replayssm_prefix_cache_tp1(
 @requires_flashinfer_replayssm_materialization
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize("model_name", FLASHINFER_MODELS)
-def test_flashinfer_replayssm_prefix_cache_tp2(vllm_runner, model_name, monkeypatch):
-    # The test fork can inherit CUDA state initialized during collection.
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+def test_flashinfer_replayssm_prefix_cache_tp2(vllm_runner, model_name):
     envs.disable_envs_cache()
     _check_replayssm_prefix_caching(
         vllm_runner,

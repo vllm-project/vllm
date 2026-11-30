@@ -7,6 +7,7 @@ change to them is what these tests catch.
 """
 
 import asyncio
+import copy
 import importlib.util
 import sys
 from pathlib import Path
@@ -18,6 +19,11 @@ import msgspec
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+
+from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
+from vllm.exceptions import VLLMValidationError
+from vllm.multimodal.parse import MultiModalDataItems, VideoProcessorItems
+from vllm.multimodal.processing.inputs import ProcessorInputs
 
 PROXY_REL = "examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py"
 
@@ -727,3 +733,455 @@ def test_video_audio_rewrite(proxy, monkeypatch, no_rewrite, transfer, has_metad
             "audio",
             "B",
         ]
+
+
+def _vid(url: str) -> dict[str, Any]:
+    return {"type": "video_url", "video_url": {"url": url}}
+
+
+def _img(url: str) -> dict[str, Any]:
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+class _FanoutSession:
+    """Record each encoder child body; reply with one entry per item."""
+
+    def __init__(self, seen: list):
+        self._seen = seen
+
+    async def post(self, url, data=None, headers=None):
+        body = msgspec.json.decode(data)
+        self._seen.append((url, body))
+        params: dict[str, dict[str, Any]] = {}
+        for index, item in enumerate(body["messages"][0]["content"]):
+            media = item.get("video_url") or item.get("image_url") or {}
+            entry = params.setdefault(
+                media["url"],
+                {"metadata": {"video_grid_thw": [1, 2, 3]}, "item_indices": []},
+            )
+            entry["item_indices"].append(index)
+        return _EncoderResponse(params)
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["nested", "flat"])
+def test_fanout_passes_original_video_position(proxy, monkeypatch, nested):
+    """The encoder receives the full kwargs and its position among the videos."""
+    seen: list = []
+    monkeypatch.setattr(proxy, "encode_session", _FanoutSession(seen))
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    scoped = {
+        "do_sample_frames": True,
+        "num_frames": [16, 32],
+        "fps": [2.0, 4.0],
+        "size": [420, 420],
+    }
+    kwargs = {"videos_kwargs": dict(scoped)} if nested else dict(scoped)
+    body = {
+        "messages": [{"role": "user", "content": [_vid("a"), _vid("b")]}],
+        "mm_processor_kwargs": kwargs,
+        "media_io_kwargs": {"video": {"fps": 12}},
+    }
+    original = copy.deepcopy(body)
+    asyncio.run(
+        proxy.fanout_encoder_primer(
+            body, ["http://e0"], "r", enable_per_video_kwargs_slicing=True
+        )
+    )
+    assert body == original
+
+    by_url = {b["messages"][0]["content"][0]["video_url"]["url"]: b for _, b in seen}
+    assert len(by_url) == 2
+    for index, url in enumerate(("a", "b")):
+        assert by_url[url]["mm_processor_kwargs"] == {
+            **kwargs,
+            "_epd_video_partition": [index, 2],
+        }
+        assert by_url[url]["media_io_kwargs"] == {"video": {"fps": 12}}
+
+
+def test_fanout_keeps_scalar_and_unrelated_kwargs(proxy, monkeypatch):
+    """The proxy does not use the request's kwargs to decide when to index."""
+    seen: list = []
+    monkeypatch.setattr(proxy, "encode_session", _FanoutSession(seen))
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    kwargs = {"videos_kwargs": {"fps": 2.0, "size": [420, 420]}}
+    body = {
+        "messages": [{"role": "user", "content": [_vid("a"), _vid("b")]}],
+        "mm_processor_kwargs": kwargs,
+    }
+    asyncio.run(
+        proxy.fanout_encoder_primer(
+            body, ["http://e0"], "r", enable_per_video_kwargs_slicing=True
+        )
+    )
+    assert len(seen) == 2
+    for index, (_, child) in enumerate(seen):
+        assert child["mm_processor_kwargs"] == {
+            **kwargs,
+            "_epd_video_partition": [index, 2],
+        }
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["nested", "flat"])
+def test_fanout_keeps_kwargs_for_image_only_request(proxy, monkeypatch, nested):
+    """Without videos there is no per-video partition to perform."""
+    seen: list = []
+    monkeypatch.setattr(proxy, "encode_session", _FanoutSession(seen))
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    kwargs: dict[str, Any] = {"num_frames": [16, 32]}
+    if nested:
+        kwargs = {"videos_kwargs": kwargs}
+    body = {
+        "messages": [{"role": "user", "content": [_img("a"), _img("b")]}],
+        "mm_processor_kwargs": kwargs,
+    }
+    original = copy.deepcopy(body)
+    asyncio.run(
+        proxy.fanout_encoder_primer(
+            body, ["http://e0", "http://e1"], "r", enable_per_video_kwargs_slicing=True
+        )
+    )
+    assert len(seen) == 2
+    for _, child in seen:
+        assert child["mm_processor_kwargs"] == kwargs
+    assert body == original
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["nested", "flat"])
+def test_fanout_interleaved_media_and_two_encoders(proxy, monkeypatch, nested):
+    """Video positions count videos only; image children preserve all kwargs."""
+    seen: list = []
+    monkeypatch.setattr(proxy, "encode_session", _FanoutSession(seen))
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    kwargs = {"do_sample_frames": True, "num_frames": [16, 32]}
+    if nested:
+        kwargs = {"videos_kwargs": kwargs}
+    body = {
+        "messages": [
+            {"role": "user", "content": [_img("x"), _vid("a")]},
+            {"role": "user", "content": [_vid("b"), _img("y")]},
+        ],
+        "mm_processor_kwargs": kwargs,
+    }
+    original = copy.deepcopy(body)
+    asyncio.run(
+        proxy.fanout_encoder_primer(
+            body, ["http://e0", "http://e1"], "r", enable_per_video_kwargs_slicing=True
+        )
+    )
+    assert body == original
+
+    for _, batch in seen:
+        videos = [
+            i for i in batch["messages"][0]["content"] if i["type"] == "video_url"
+        ]
+        images = [
+            i for i in batch["messages"][0]["content"] if i["type"] == "image_url"
+        ]
+        if videos:
+            # One video per child; position among the request's two videos.
+            index = 0 if videos[0]["video_url"]["url"] == "a" else 1
+            assert batch["mm_processor_kwargs"] == {
+                **kwargs,
+                "_epd_video_partition": [index, 2],
+            }
+            assert not images
+        else:
+            assert batch["mm_processor_kwargs"] == kwargs
+    covered = {
+        (i["type"], (i.get("video_url") or i.get("image_url"))["url"])
+        for _, b in seen
+        for i in b["messages"][0]["content"]
+    }
+    assert covered == {
+        ("image_url", "x"),
+        ("video_url", "a"),
+        ("video_url", "b"),
+        ("image_url", "y"),
+    }
+
+
+def test_fanout_rejects_short_per_video_list(proxy, monkeypatch):
+    """An undersized per-video list fails fast instead of slicing garbage."""
+    monkeypatch.setattr(proxy, "encode_session", _FanoutSession([]))
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    kwargs = {"videos_kwargs": {"do_sample_frames": True, "num_frames": [16]}}
+    body = {
+        "messages": [{"role": "user", "content": [_vid("a"), _vid("b")]}],
+        "mm_processor_kwargs": kwargs,
+    }
+    with pytest.raises(proxy.HTTPException) as exc:
+        asyncio.run(
+            proxy.fanout_encoder_primer(
+                body, ["http://e0"], "r", enable_per_video_kwargs_slicing=True
+            )
+        )
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("flags", "allowed"),
+    [
+        ({"load_audio_from_video": True, "use_audio_in_video": False}, False),
+        ({"use_audio_in_video": True}, False),
+        ({"load_audio_from_video": False, "use_audio_in_video": True}, True),
+    ],
+)
+def test_epd_video_audio_validation_preserves_flag_precedence(proxy, flags, allowed):
+    body = {
+        "messages": [{"role": "user", "content": [_vid("a"), _vid("b")]}],
+        "mm_processor_kwargs": {**flags, "fps": [2.0, 4.0]},
+    }
+    if allowed:
+        proxy._validate_proxy_request(body, True)
+    else:
+        with pytest.raises(proxy.HTTPException, match="Move mm_processor_kwargs.fps"):
+            proxy._validate_proxy_request(body, True)
+
+    body["mm_processor_kwargs"] = {**flags, "videos_kwargs": {"fps": [2.0, 4.0]}}
+    proxy._validate_proxy_request(body, True)
+
+
+def test_fanout_positions_include_metadata_only_video_without_sending_it(
+    proxy, monkeypatch
+):
+    seen: list = []
+    monkeypatch.setattr(proxy, "encode_session", _FanoutSession(seen))
+    body = {
+        "mm_processor_kwargs": {"fps": 2.0},
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "video_embeds", "video_embeds": None, "uuid": "cached"},
+                    _vid("b"),
+                ],
+            }
+        ],
+    }
+    asyncio.run(
+        proxy.fanout_encoder_primer(
+            body, ["http://e0"], "r", enable_per_video_kwargs_slicing=True
+        )
+    )
+    [(_, child)] = seen
+    assert child["mm_processor_kwargs"] == {
+        "fps": 2.0,
+        "_epd_video_partition": [1, 2],
+    }
+    assert len(child["messages"][0]["content"]) == 1
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("short", [False, True])
+def test_fanout_default_preserves_base_hash_kwargs(proxy, monkeypatch, nested, short):
+    """Without opt-in, even image children keep the original kwargs."""
+    seen: list = []
+    monkeypatch.setattr(proxy, "NO_REWRITE", False)
+    monkeypatch.setattr(proxy, "encode_session", _FanoutSession(seen))
+    values = [16] if short else [16, 32]
+    kwargs: dict[str, Any] = {"num_frames": values}
+    if nested:
+        kwargs = {"videos_kwargs": kwargs}
+    body = {
+        "messages": [{"role": "user", "content": [_vid("a"), _img("x"), _vid("b")]}],
+        "mm_processor_kwargs": kwargs,
+    }
+    original = copy.deepcopy(body)
+    asyncio.run(proxy.fanout_encoder_primer(body, ["http://e0"], "r"))
+    assert len(seen) == 3
+    assert all(child["mm_processor_kwargs"] == kwargs for _, child in seen)
+    assert body == original
+
+    def hashes(uuids, options):
+        inputs = ProcessorInputs(
+            prompt=[],
+            mm_data_items=MultiModalDataItems(
+                {"video": VideoProcessorItems([None] * len(uuids))}
+            ),
+            mm_uuid_items={"video": uuids},
+            hf_processor_mm_kwargs=options,
+        )
+        return inputs.get_mm_hashes("base-hash-model", "sha256")["video"]
+
+    videos = [_vid("a"), _vid("b")]
+    uuids = [proxy.content_uuid(video) for video in videos]
+    parent_hashes = hashes(uuids, kwargs)
+    for _, child in seen:
+        item = child["messages"][0]["content"][0]
+        if item["type"] != "video_url":
+            continue
+        index = uuids.index(item["uuid"])
+        child_hash = hashes([item["uuid"]], child["mm_processor_kwargs"])[0]
+        assert child_hash == parent_hashes[index]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("enabled", "kwargs", "invalid_at_proxy", "trust"),
+    [
+        (True, {"num_frames": [16]}, True, True),
+        (True, {"videos_kwargs": {"num_frames": [16]}}, True, True),
+        (True, {"fps": [2.0]}, True, True),
+        (True, {"videos_kwargs": {"fps": [2.0]}}, True, True),
+        (True, {"num_frames": [16, 32]}, False, True),
+        (
+            True,
+            {"num_frames": [99], "videos_kwargs": {"num_frames": [16, 32]}},
+            False,
+            True,
+        ),
+        (False, {"num_frames": [16]}, False, True),
+        (False, {"videos_kwargs": {"num_frames": [16, 32]}}, False, True),
+        (True, {"_epd_video_partition": [0, 2]}, True, True),
+        (False, {"_epd_video_partition": [0, 2]}, True, True),
+        pytest.param(False, ..., False, False, id="opt-out-absent-trust-off"),
+        pytest.param(True, ..., False, False, id="absent-trust-off"),
+        pytest.param(True, {}, False, False, id="empty-trust-off"),
+        pytest.param(True, None, False, False, id="null-trust-off"),
+        pytest.param(True, {"fps": 2.0}, False, False, id="nonempty-trust-off"),
+        pytest.param(
+            True, {"second_per_grid_ts": [0.5]}, False, True, id="encoder-rejects-hy4"
+        ),
+    ],
+)
+async def test_per_video_kwargs_http_validation(
+    proxy, monkeypatch, dynamic, stream, enabled, kwargs, invalid_at_proxy, trust
+):
+    """Return proxy and encoder validation errors before SSE starts."""
+    seen: dict[str, list[dict]] = {"encode": [], "prefill": [], "decode": []}
+    expected = b"data: [DONE]\n\n" if stream else b'{"choices": []}'
+    hy4_error = isinstance(kwargs, dict) and "second_per_grid_ts" in kwargs
+    trust_error = not trust and isinstance(kwargs, dict) and bool(kwargs)
+    encoder_error = (
+        "second_per_grid_ts must match video count"
+        if hy4_error
+        else "Per-request mm_processor_kwargs are disabled"
+    )
+    stream_finished = False
+
+    async def backend(request):
+        stage = request.match_info["stage"]
+        payload = await request.json()
+        seen[stage].append(payload)
+        try:
+            validate_request_mm_kwargs(
+                mm_processor_kwargs=payload.get("mm_processor_kwargs"),
+                media_io_kwargs=payload.get("media_io_kwargs"),
+                trust_request_mm_kwargs=trust,
+            )
+        except VLLMValidationError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if stage == "encode" and hy4_error:
+            return web.json_response({"error": encoder_error}, status=400)
+        if stage in ("encode", "prefill"):
+            return web.json_response({})
+        return web.Response(
+            body=expected,
+            content_type="text/event-stream" if stream else "application/json",
+        )
+
+    backend_app = web.Application()
+    backend_app.router.add_post("/{stage}/v1/chat/completions", backend)
+    async with TestServer(backend_app) as server:
+        for stage, field in (
+            ("encode", "e_urls"),
+            ("prefill", "p_urls"),
+            ("decode", "d_urls"),
+        ):
+            monkeypatch.setattr(
+                proxy.app.state,
+                field,
+                [str(server.make_url(f"/{stage}"))],
+                raising=False,
+            )
+        monkeypatch.setattr(proxy.app.state, "d_ec_urls", [], raising=False)
+        monkeypatch.setattr(proxy.app.state, "ec_consumer_dp_size", 1, raising=False)
+        monkeypatch.setitem(
+            proxy.app.state._state, "enable_per_video_kwargs_slicing", enabled
+        )
+        monkeypatch.setattr(proxy, "NO_REWRITE", True)
+        target_app = proxy.app
+        if dynamic:
+            monkeypatch.setenv("ADMIN_API_KEY", "test-key")
+            target_app = proxy.build_app(
+                proxy.EPDProxyConfig(
+                    probe_interval=0, enable_per_video_kwargs_slicing=enabled
+                )
+            )
+        body = {
+            "model": "served-model-alias",
+            "messages": [{"role": "user", "content": [_vid("a"), _vid("b")]}],
+            "stream": stream,
+        }
+        if kwargs is not ...:
+            body["mm_processor_kwargs"] = kwargs
+        await proxy.on_startup()
+        try:
+
+            async def observe_response(scope, receive, send):
+                async def observe_send(message):
+                    nonlocal stream_finished
+                    if (
+                        scope["path"] == "/v1/chat/completions"
+                        and message["type"] == "http.response.body"
+                    ):
+                        stream_finished |= not message.get("more_body", False)
+                    await send(message)
+
+                await target_app(scope, receive, observe_send)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=observe_response, raise_app_exceptions=False
+                ),
+                base_url="http://proxy",
+            ) as client:
+                if dynamic:
+                    for stage in ("encode", "prefill", "decode"):
+                        registered = await client.post(
+                            "/instances",
+                            headers={"X-API-Key": "test-key"},
+                            json={
+                                "role": stage,
+                                "url": str(server.make_url(f"/{stage}")),
+                            },
+                        )
+                        assert registered.status_code == 200
+                response = await client.post("/v1/chat/completions", json=body)
+        finally:
+            await proxy.on_shutdown()
+
+    if invalid_at_proxy:
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert (
+            "is reserved by EPD"
+            if "_epd_video_partition" in kwargs
+            else "entries, one per video"
+        ) in detail
+        assert seen == {"encode": [], "prefill": [], "decode": []}
+    elif hy4_error or trust_error:
+        assert len(seen["encode"]) == 2
+        assert seen["prefill"] == seen["decode"] == []
+        assert response.status_code == 400
+        assert encoder_error in response.json()["detail"]
+        assert not response.headers["content-type"].startswith("text/event-stream")
+    else:
+        assert response.status_code == 200
+        assert response.content == expected
+        assert stream_finished
+        assert len(seen["encode"]) == 2
+        assert len(seen["prefill"]) == len(seen["decode"]) == 1
+        for stage in ("prefill", "decode"):
+            assert seen[stage][0].get("mm_processor_kwargs", ...) == kwargs
+        for child in seen["encode"]:
+            url = child["messages"][0]["content"][0]["video_url"]["url"]
+            index = 0 if url == "a" else 1
+            expected_kwargs = kwargs
+            if enabled and isinstance(kwargs, dict) and kwargs:
+                expected_kwargs = dict(kwargs)
+                expected_kwargs["_epd_video_partition"] = [index, 2]
+            assert child.get("mm_processor_kwargs", ...) == expected_kwargs

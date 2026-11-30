@@ -18,6 +18,7 @@ from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
+    KVConnectorWorkerMetadata,
 )
 from vllm.distributed.parallel_state import (
     get_pipeline_model_parallel_rank,
@@ -126,6 +127,7 @@ class RemoteAllocInfo:
     # producer whose copy another producer writes still has to finish).
     completion_targets_resolved: bool = False
     completion_notified: bool = False
+    bytes_written: int = 0
     transfer_statuses: list[Any] = field(default_factory=list)
     transfer_offsets: dict[
         TransferOffsetsKey,
@@ -161,6 +163,10 @@ class MoRIIOAgentMetadata(
     # Layer name -> index of its first region in kv_caches_base_addr. Peers can
     # register different layers (a pipeline stage holds a slice of them).
     layer_base_addr_index: dict[str, int] = {}
+    # None: a peer that does not advertise its DCP layout.
+    dcp_size: int | None = None
+    cp_kv_cache_interleave_size: int | None = None
+    tp_size: int | None = None
 
 
 class RoleManager:
@@ -229,6 +235,11 @@ class HandshakeError(MoRIIOError):
     """Exception raised when handshake fails."""
 
     pass
+
+
+class HandshakeRefusedError(HandshakeError):
+    """The peer's KV cache layout cannot be transferred with; a retry fails
+    the same way."""
 
 
 class TransferError(MoRIIOError):
@@ -616,6 +627,17 @@ class ReqMeta:
     transfer_state: WriteTransferState | None = None
 
 
+@dataclass
+class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
+    blocks_to_zero: set[int]
+
+    def aggregate(
+        self, other: KVConnectorWorkerMetadata
+    ) -> "MoRIIOConnectorWorkerMetadata":
+        assert isinstance(other, MoRIIOConnectorWorkerMetadata)
+        return MoRIIOConnectorWorkerMetadata(self.blocks_to_zero | other.blocks_to_zero)
+
+
 class MoRIIOConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
@@ -623,6 +645,8 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_abort: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
+        self.order_reads_after_compute_stream = False
+        self.unzeroed_read_block_ids: set[int] = set()
 
     def __repr__(self):
         return (
@@ -630,7 +654,10 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
             f"reqs_to_save={self.reqs_to_save}, "
             f"reqs_to_abort={self.reqs_to_abort}, "
             f"reqs_to_send={self.reqs_to_send}, "
-            f"transfer_id_to_request_id={self.transfer_id_to_request_id}"
+            f"transfer_id_to_request_id={self.transfer_id_to_request_id}, "
+            f"order_reads_after_compute_stream="
+            f"{self.order_reads_after_compute_stream}, "
+            f"unzeroed_read_block_ids={self.unzeroed_read_block_ids}"
         )
 
     def add_new_req(

@@ -33,20 +33,18 @@ EMBEDDING_MODELS = [
         is_chunked_prefill_supported=False,
     ),
     EmbedModelInfo(
-        "jinaai/jina-embeddings-v5-text-small",
-        trust_remote_code=True,
+        "jinaai/jina-embeddings-v5-text-small-retrieval",
         mteb_score=0.794535707854956,
         mteb_tol=2e-3,
-        architecture="JinaEmbeddingsV5Model",
+        architecture="Qwen3Model",
         seq_pooling_type="LAST",
         attn_type="decoder",
         is_prefix_caching_supported=True,
         is_chunked_prefill_supported=True,
     ),
     EmbedModelInfo(
-        "jinaai/jina-embeddings-v5-text-nano",
-        trust_remote_code=True,
-        architecture="JinaEmbeddingsV5Model",
+        "jinaai/jina-embeddings-v5-text-nano-retrieval",
+        architecture="EuroBertModel",
         mteb_tol=2e-3,
         dtype="bfloat16" if current_platform.is_rocm() else "auto",
         seq_pooling_type="LAST",
@@ -74,11 +72,13 @@ RERANK_MODELS = [
 @pytest.mark.flaky(reruns=2)
 @pytest.mark.parametrize("model_info", EMBEDDING_MODELS)
 def test_embed_models_mteb(hf_runner, vllm_runner, model_info: EmbedModelInfo) -> None:
-    task = "retrieval" if "v5" in model_info.name else "text-matching"
     prompt_prefix: str | None = "Document: " if "v5" in model_info.name else None
 
     def hf_model_callback(model):
-        model.encode = partial(model.encode, task=task)
+        if prompt_prefix:
+            model.encode = partial(model.encode, prompt=prompt_prefix)
+        else:
+            model.encode = partial(model.encode, task="text-matching")
 
     mteb_test_embed_models(
         hf_runner,
@@ -93,10 +93,9 @@ def test_embed_models_mteb(hf_runner, vllm_runner, model_info: EmbedModelInfo) -
 def test_embed_models_correctness(
     hf_runner, vllm_runner, model_info: EmbedModelInfo, example_prompts
 ) -> None:
-    task = "retrieval" if "v5" in model_info.name else "text-matching"
-
     def hf_model_callback(model):
-        model.encode = partial(model.encode, task=task)
+        if "v3" in model_info.name:
+            model.encode = partial(model.encode, task="text-matching")
 
     correctness_test_embed_models(
         hf_runner,

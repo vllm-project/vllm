@@ -1171,3 +1171,57 @@ def test_recoverssm_layer_keeps_records_outside_kv_cache(
     assert records.correction.dtype == torch.float32
     assert records.key_gate.shape == (5, 4, 3, 64)
     assert records.key_gate.dtype == torch.bfloat16
+
+
+@requires_gpu
+def test_flashinfer_kda_checkpoint_plan():
+    """KimiK3KDAMetadataBuilder plans 32-aligned FlashInfer KDA checkpoints."""
+    device = GPU_DEVICE
+    block_size = 32
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
+    )
+    vllm_config.additional_config = {"kda_prefill_backend": "flashinfer"}
+    vllm_config.cache_config.enable_prefix_caching = True
+    vllm_config.cache_config.prefix_match_unit = block_size
+    vllm_config.cache_config.hash_block_size = block_size
+    vllm_config.cache_config.cache_hit_alignment_tokens = block_size
+    register_mamba_layers(vllm_config, ["layer.0"], 32)
+    builder = KimiK3KDAMetadataBuilder(
+        kv_cache_spec=MambaSpec(
+            block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
+        ),
+        layer_names=["layer.0"],
+        vllm_config=vllm_config,
+        device=device,
+    )
+    assert builder.use_flashinfer_prefill and builder.plan_flashinfer_kda_checkpoints
+    batch = BatchSpec(seq_lens=[40, 100, 130, 25], query_lens=[1, 100, 130, 25])
+    common = create_common_attn_metadata(
+        batch, block_size, device, arange_block_indices=True
+    )
+    common = common.replace(
+        block_table_tensor=common.block_table_tensor + 1,
+        is_prefilling=torch.tensor([False, True, True, True]),
+    )
+    builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
+        common.block_table_tensor,
+        common.seq_lens,
+        builder.kv_cache_spec,
+        True,
+        builder.num_speculative_blocks,
+    )
+
+    actual = builder.build(0, common)
+
+    assert actual.flashinfer_prefill_query_start_loc is not None
+    plan = actual.flashinfer_checkpoint_plan
+    assert plan is not None
+    assert plan.every_n_tokens == 32
+    assert plan.num_checkpoints == 2
+    assert plan.cu_starts.dtype == torch.int64
+    assert plan.cu_starts.tolist() == [0, 0, 3, 7, 7]
+    assert plan.rows.dtype == torch.int32
+    assert plan.rows.tolist() == [0, 0, 1, 0]
+    assert plan.slots is not None and plan.slots.dtype == torch.int32
+    assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]

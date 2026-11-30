@@ -29,6 +29,8 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 
 logger = init_logger(__name__)
 
+_CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
+
 
 def _all_workers_barrier() -> None:
     """Block until every worker rank has reached this point (gloo cpu group).
@@ -85,6 +87,34 @@ class CPUOffloadingSpec(OffloadingSpec):
                 ),
                 buckets=(1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144),
             ),
+            CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT: (
+                OffloadingHistogramMetadata(
+                    documentation=(
+                        "Seconds from the last demand of a CPU chunk to its "
+                        "capacity eviction. Not observed for unused chunks."
+                    ),
+                    buckets=_CHUNK_AGE_BUCKETS,
+                )
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_LIFETIME: OffloadingHistogramMetadata(
+                documentation="Seconds from CPU chunk readiness to capacity eviction.",
+                buckets=_CHUNK_AGE_BUCKETS,
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS: OffloadingCounterMetadata(
+                documentation=(
+                    "Capacity evictions by whether a GPU load or a peer ever "
+                    "demanded the chunk."
+                ),
+                labelnames=("ever_used",),
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND: (
+                OffloadingHistogramMetadata(
+                    documentation=(
+                        "Seconds from CPU chunk readiness to its first demand."
+                    ),
+                    buckets=(0.1, 0.5, 1, 5, 15, 60, 300, 1800, 3600, 14400),
+                )
+            ),
         }
         store_threshold = int(extra_config.get("store_threshold", 0))
         if store_threshold >= 2:
@@ -104,9 +134,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
         self.async_init = bool(self.extra_config.get("async_init", False))
-        if self.async_init and not current_platform.is_cuda():
+        if self.async_init and not (
+            current_platform.is_cuda() or current_platform.is_xpu()
+        ):
             # Pinning would race graph capture without a capture-mode guard.
-            logger.warning("async_init needs CUDA; setting the CPU tier up now")
+            logger.warning("async_init needs CUDA or XPU; setting the CPU tier up now")
             self.async_init = False
         # Pause between background pin calls, as a multiple of each call's time.
         self.async_init_pin_pace = float(
@@ -126,7 +158,13 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.kv_bytes_per_chunk = 0
         self.cpu_page_size_per_worker = 0
         self.replicated_layout = config.replicated_layout and self._uses_shared_region()
+        region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
+            # Replicated workers share one row per host. The configured budget
+            # covers every host in the engine, including each row's padding.
+            if self.replicated_layout:
+                region_copies = world_size // config.parallel.local_world_size
+            region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = 1 if self.replicated_layout else world_size
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
@@ -138,7 +176,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             aligned_kv_bytes_per_chunk = round_up(
                 kv_bytes_per_chunk, self.BLOCK_SIZE_ALIGNMENT
             )
-            shared_row_chunks = int(cpu_bytes_to_use) // aligned_kv_bytes_per_chunk
+            shared_row_chunks = region_budget // aligned_kv_bytes_per_chunk
             if (
                 self.SHARED_REGION_PER_RANK
                 and self._uses_shared_region()
@@ -147,7 +185,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 aligned_kv_bytes_per_chunk = world_size * round_up(
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
                 )
-            self.num_chunks = int(cpu_bytes_to_use) // aligned_kv_bytes_per_chunk
+            self.num_chunks = region_budget // aligned_kv_bytes_per_chunk
             if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
                 logger.info(
                     "Per-rank CPU offload regions page-align each rank's slot: "
@@ -165,7 +203,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
 
         self.cpu_info = CPUOffloadingInfo.from_config(
-            config, self.num_chunks, self.kv_bytes_per_chunk
+            config, self.num_chunks, self.kv_bytes_per_chunk * region_copies
         )
 
         # scheduler-side
@@ -215,22 +253,26 @@ class CPUOffloadingSpec(OffloadingSpec):
             current_platform.is_cuda_alike() and not current_platform.is_rocm()
         ) or current_platform.is_xpu()
 
+    @property
+    def _replicated_prefault_shard(self) -> tuple[int, int] | None:
+        if not self.replicated_layout:
+            return None
+        parallel = self.config.parallel
+        return parallel.rank % parallel.local_world_size, parallel.local_world_size
+
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         mmap_region: SharedOffloadRegion | None = None
         prefault_shard: tuple[int, int] | None = None
         # num_chunks == 0 would size the region to zero bytes, which cannot be
         # mmap'd; fall back to the tensor path (empty tensors) as before.
         if self._uses_shared_region() and self.num_chunks > 0:
-            # Replicated layout shares one region. Otherwise workers use
+            # Replicated workers share one region per host. Otherwise they use
             # independent regions keyed by their logical rank.
             engine_id = self.config.engine_id
             row_bytes = self.kv_bytes_per_chunk
-            world_size = self.config.parallel.world_size
-            worker_index = self.config.parallel.rank
-            if self.replicated_layout:
-                prefault_shard = (worker_index, world_size)
-            else:
-                engine_id += f"_{worker_index}"
+            prefault_shard = self._replicated_prefault_shard
+            if not self.replicated_layout:
+                engine_id += f"_{self.config.parallel.rank}"
                 row_bytes = round_up(
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
                 )

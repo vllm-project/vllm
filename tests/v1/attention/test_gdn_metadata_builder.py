@@ -18,11 +18,13 @@ from tests.v1.attention.utils import (
 )
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
+    build_flashinfer_kda_checkpoint_plan,
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
@@ -674,36 +676,47 @@ def test_update_block_table_regathers_checkpoint(num_spec):
     )
 
 
+@pytest.mark.parametrize("is_kda", [False, True], ids=["gdn", "kda"])
 @pytest.mark.parametrize("num_spec", [0, 3])
-def test_build_packs_flashinfer_checkpoint_plan(num_spec):
+def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     """The builder uploads the plan's cu_starts, rows and slots intact.
 
     Rows: a decode (spec when `num_spec`), two prefills checkpointing at
-    192 and 256 tokens (interval 64: 7 states, 2 used), a short prefill.
+    3x and 4x block_size (7 emitted states, 2 used), and a short prefill.
     """
-    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B", block_size=64)
+    block_size = 32 if is_kda else 64
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
+    )
+    if is_kda:
+        vllm_config.additional_config = {"kda_prefill_backend": "flashinfer"}
     if num_spec:
         vllm_config.speculative_config = SpeculativeConfig(
             method="ngram", num_speculative_tokens=num_spec
         )
     vllm_config.cache_config.enable_prefix_caching = True
-    vllm_config.cache_config.prefix_match_unit = 64
-    register_mamba_layers(vllm_config, ["layer.0"], 64)
+    vllm_config.cache_config.prefix_match_unit = block_size
+    register_mamba_layers(vllm_config, ["layer.0"], block_size)
     builder = GDNAttentionMetadataBuilder(
         kv_cache_spec=MambaSpec(
-            block_size=64, shapes=((16, 64),), dtypes=(torch.float16,)
+            block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
         ),
         layer_names=["layer.0"],
         vllm_config=vllm_config,
         device=DEVICE,
     )
-    builder.plan_flashinfer_checkpoints = True  # FlashInfer may be unavailable
-    vllm_config.cache_config.hash_block_size = 64
-    vllm_config.cache_config.cache_hit_alignment_tokens = 64
-    batch = BatchSpec(
-        seq_lens=[80, 200, 260, 50], query_lens=[1 + num_spec, 200, 260, 50]
+    if is_kda:
+        assert builder.plan_flashinfer_kda_checkpoints
+        assert not builder.plan_flashinfer_checkpoints
+    else:
+        builder.plan_flashinfer_checkpoints = True  # FlashInfer may be unavailable
+    vllm_config.cache_config.hash_block_size = block_size
+    vllm_config.cache_config.cache_hit_alignment_tokens = block_size
+    seq_lens = [40, 100, 130, 25] if is_kda else [80, 200, 260, 50]
+    batch = BatchSpec(seq_lens=seq_lens, query_lens=[1 + num_spec, *seq_lens[1:]])
+    common = create_common_attn_metadata(
+        batch, block_size, DEVICE, arange_block_indices=True
     )
-    common = create_common_attn_metadata(batch, 64, DEVICE, arange_block_indices=True)
     table = common.block_table_tensor + 1
     kwargs = {}
     if num_spec:
@@ -719,12 +732,16 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec):
     plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan
 
     assert plan is not None
-    assert plan.every_n_tokens == 64
+    assert plan.every_n_tokens == block_size
     assert plan.num_checkpoints == 2
-    assert plan.cu_starts.tolist() == [0, 3, 7, 7]
+    assert plan.cu_starts.dtype == torch.int64
+    expected_cu_starts = [0, 0, 3, 7, 7] if is_kda and not num_spec else [0, 3, 7, 7]
+    assert plan.cu_starts.tolist() == expected_cu_starts
     # The spec decode row is not a checkpoint row; a plain decode row is.
+    assert plan.rows.dtype == (torch.int32 if is_kda else torch.int64)
     assert plan.rows.tolist() == ([0, 1, 0] if num_spec else [0, 0, 1, 0])
     assert plan.slots is not None
+    assert plan.slots.dtype == (torch.int32 if is_kda else torch.int64)
     assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
 
 
@@ -753,3 +770,60 @@ def test_plan_flashinfer_checkpoints_keeps_cp_without_unused_states():
     assert cu_starts == [0, 1, 2]
     assert rows == [0, 1]
     assert slots is None
+
+
+def test_build_flashinfer_kda_checkpoint_plan():
+    """CuTe DSL KDA plans int64 cu_starts over all non-spec rows and always
+    emits int32 slots so every boundary uses completed-boundary indexing."""
+    mixed = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.tensor([0, 96, 128, 0], dtype=torch.int32),
+        state_indices=torch.tensor([-1, 1, 2, -1], dtype=torch.int32),
+        offsets=[0, 96, 128, 0],
+        query_lens=[1, 100, 130, 25],
+    )
+    plan = build_flashinfer_kda_checkpoint_plan(mixed, DEVICE)
+    assert plan.every_n_tokens == 32
+    assert plan.num_checkpoints == 2
+    assert plan.cu_starts.dtype == torch.int64
+    assert plan.rows.dtype == torch.int32
+    assert plan.slots is not None and plan.slots.dtype == torch.int32
+    assert plan.cu_starts.tolist() == [0, 0, 3, 7, 7]
+    assert plan.rows.tolist() == [0, 0, 1, 0]
+    assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
+
+    # Even when every emitted state is used, slots must stay non-None.
+    all_used = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.tensor([64, 64], dtype=torch.int32),
+        state_indices=torch.tensor([1, 2], dtype=torch.int32),
+        offsets=[64, 64],
+        query_lens=[70, 70],
+    )
+    all_used_plan = build_flashinfer_kda_checkpoint_plan(all_used, DEVICE)
+    assert all_used_plan.slots is not None
+    assert all_used_plan.slots.dtype == torch.int32
+    assert all_used_plan.slots.tolist() == [0, 1]
+
+
+def test_flashinfer_kda_prefill_warmup_keys():
+    """Prefix caching adds the checkpoint specialization to JIT warmup."""
+    from vllm.model_executor.layers.mamba.kda_checkpoint import (
+        FLASHINFER_KDA_PREFILL_KERNEL,
+        FlashInferKDAPrefillKernel,
+    )
+
+    Key = FlashInferKDAPrefillKernel.CompileKey
+    assert FLASHINFER_KDA_PREFILL_KERNEL.get_warmup_keys(
+        lower_bound=-5,
+        state_dtype=torch.float32,
+        has_state_indices=True,
+        enable_prefix_caching=False,
+    ) == [Key(-5.0, torch.float32, True, False)]
+    assert FLASHINFER_KDA_PREFILL_KERNEL.get_warmup_keys(
+        lower_bound=-5.0,
+        state_dtype=torch.bfloat16,
+        has_state_indices=False,
+        enable_prefix_caching=True,
+    ) == [
+        Key(-5.0, torch.bfloat16, False, False),
+        Key(-5.0, torch.bfloat16, False, True),
+    ]

@@ -89,6 +89,40 @@ async def test_chat_completions_with_image_embeds(
 
 
 @pytest.mark.asyncio
+async def test_chat_completions_with_mixed_image_embed_dtypes(
+    client_with_image_embeds: openai.AsyncOpenAI,
+):
+    first = torch.zeros((1, CONFIG.text_config.hidden_size), dtype=torch.uint8)
+    second = tensor2base64(torch.full_like(first, 0.5, dtype=torch.bfloat16))
+
+    async def complete(first_embed: torch.Tensor):
+        return await client_with_image_embeds.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_embeds",
+                            "image_embeds": tensor2base64(first_embed),
+                        },
+                        {"type": "image_embeds", "image_embeds": second},
+                        {"type": "text", "text": "Describe these images."},
+                    ],
+                }
+            ],
+            temperature=0,
+            max_tokens=1,
+        )
+
+    # Change only the first image's storage dtype, not its shape or values.
+    control = await complete(first.bfloat16())
+    mixed = await complete(first)
+    assert control.choices[0].message.content
+    assert mixed.choices[0].message.content == control.choices[0].message.content
+
+
+@pytest.mark.asyncio
 async def test_unreadable_image_embeds_returns_bad_request(
     client_with_image_embeds: openai.AsyncOpenAI,
     server_with_image_embeds: RemoteOpenAIServer,

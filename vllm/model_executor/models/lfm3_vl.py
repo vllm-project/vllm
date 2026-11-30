@@ -826,8 +826,16 @@ class Lfm3VlDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
         return image * mm_counts.get("image", 0) + video * mm_counts.get("video", 0)
 
 
+class Lfm3VlMultiModalProcessor(Qwen3VLMultiModalProcessor):
+    # The HF processor keeps the chat template's outer
+    # `<|vision_start|>`/`<|vision_end|>` on every Transformers version.
+    # TODO: keep LFM3-VL's bare video token target when Transformers 5.25 is the
+    # minimum supported version and Qwen3-VL's version check is removed.
+    _expands_only_video_token = True
+
+
 @MULTIMODAL_REGISTRY.register_processor(
-    Qwen3VLMultiModalProcessor,
+    Lfm3VlMultiModalProcessor,
     info=Lfm3VlProcessingInfo,
     dummy_inputs=Lfm3VlDummyInputsBuilder,
 )

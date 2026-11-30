@@ -115,7 +115,6 @@ def test_e4m3_kv_load_preserves_all_byte_values_and_masks():
     assert torch.equal(output[~nan].view(torch.int16), expected[~nan].view(torch.int16))
 
 
-@requires_sm90
 @pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("query_len,splits", [(37, 1), (1, 1), (1, 3), (8, 1), (8, 3)])
 @pytest.mark.parametrize("window", [0, 1024])

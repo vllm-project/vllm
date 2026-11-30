@@ -558,7 +558,7 @@ def _run_mamba_prefix_cache_mrv2(
     additional_config: dict[str, Any] = GDN_PREFILL_CONFIG,
 ):
     backend = additional_config["gdn_prefill_backend"]
-    internal_checkpoints = backend == "flashinfer" or (
+    internal_checkpoints = backend in ("flashinfer", "sycl") or (
         backend == "triton" and current_platform.is_cuda_alike()
     )
     global async_scheduling_mode
@@ -885,6 +885,19 @@ def test_mamba_prefix_cache_mrv2(monkeypatch: pytest.MonkeyPatch):
 @create_new_process_for_each_test()
 def test_mamba_prefix_cache_mrv2_async(monkeypatch: pytest.MonkeyPatch):
     _run_mamba_prefix_cache_mrv2(monkeypatch, async_scheduling=True)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_xpu(),
+    reason="SYCL GDN prefill requires XPU.",
+)
+@create_new_process_for_each_test()
+def test_mamba_prefix_cache_mrv2_async_sycl(monkeypatch: pytest.MonkeyPatch):
+    _run_mamba_prefix_cache_mrv2(
+        monkeypatch,
+        async_scheduling=True,
+        additional_config={"gdn_prefill_backend": "sycl"},
+    )
 
 
 @pytest.mark.skipif(
