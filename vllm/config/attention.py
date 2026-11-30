@@ -160,10 +160,11 @@ class AttentionConfig:
     ROCm shards only its indexer prefill this way and all-gathers the top-k
     back, with its attention sharded by head."""
 
-    sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
+    sparse_mla_shard_q_min_tokens: int | None = Field(default=None, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most
     1 + num_speculative_tokens tokens) for `sparse_mla_shard_q` to apply. Below
-    it the all-to-all exchanges can cost more than they save."""
+    it the all-to-all exchanges can cost more than they save. Defaults to 8192
+    on ROCm and 1024 elsewhere."""
 
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse

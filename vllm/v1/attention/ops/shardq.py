@@ -125,6 +125,7 @@ def build_shardq_split(
         split_decodes_and_prefills(common_attn_metadata, decode_threshold=1 + num_spec)
     )
     min_tokens = vllm_config.attention_config.sparse_mla_shard_q_min_tokens
+    assert min_tokens is not None
     if num_prefills == 0 or num_prefill_tokens < min_tokens:
         return None
     num_reqs = common_attn_metadata.num_reqs
