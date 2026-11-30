@@ -6,7 +6,7 @@ import weakref
 import pytest
 from PIL import Image, ImageDraw
 
-from tests.utils import VLLM_PATH
+from tests.utils import ROCM_ENGINE_KWARGS, VLLM_PATH
 from vllm import PoolingParams, ScoringRequestOutput
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.utils import encode_image_url, fetch_image
@@ -153,6 +153,12 @@ def llm(request, vllm_runner):
             enforce_eager=True,
             hf_overrides=HF_OVERRIDES,
             chat_template=TEMPLATE,
+            **ROCM_ENGINE_KWARGS,
+            **(
+                {"attention_config": {"backend": backend}}
+                if backend != "auto"
+                else {}
+            ),
         ) as runner:
             print(f"=== Offline LLM ready with backend: {backend} ===")
             yield weakref.proxy(runner.llm), backend
