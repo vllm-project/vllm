@@ -118,9 +118,13 @@ def unsupported(vllm_config) -> list[str]:
             cc.enable_prefix_caching,
             "GDN prefix caching (pass --no-enable-prefix-caching)",
         ),
+        (cc.use_replayssm, "ReplaySSM"),
         (
             MambaStateDtypeCalculator.gated_delta_net_state_dtype(
-                mc.dtype, cc.mamba_cache_dtype, cc.mamba_ssm_cache_dtype
+                mc.dtype,
+                cc.mamba_cache_dtype,
+                cc.mamba_ssm_cache_dtype,
+                cc.use_replayssm,
             )
             != (torch.bfloat16, torch.float32),
             (
