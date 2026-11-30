@@ -1227,6 +1227,7 @@ async def forward_non_stream(
 
 
 async def start_streaming(
+    request: Request,
     req_data: dict,
     req_id: str,
     e_urls: list[str],
@@ -1237,16 +1238,36 @@ async def start_streaming(
     prefill_dp_rank: int | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
-) -> StreamingResponse:
-    # Finish the first encoder fan-out before committing the SSE response.
+) -> Response:
+    async def wait_for_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    # The request body is already read. Listen for disconnects until the
+    # encoder finishes and StreamingResponse takes over.
     start = time.perf_counter()
-    encoded = await fanout_encoder_primer(
-        req_data,
-        e_urls,
-        req_id,
-        consumer_zmq,
-        enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+    encode_task = asyncio.create_task(
+        fanout_encoder_primer(
+            req_data,
+            e_urls,
+            req_id,
+            consumer_zmq,
+            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+        )
     )
+    disconnect_task = asyncio.create_task(wait_for_disconnect())
+    tasks = (encode_task, disconnect_task)
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if disconnect_task.done():
+            disconnect_task.result()
+            return Response(status_code=499)
+        encoded = encode_task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     return StreamingResponse(
         forward_stream(
             req_data,
@@ -1378,6 +1399,7 @@ async def chat_completions(request: Request):
 
         if is_streaming:
             return await start_streaming(
+                request,
                 req_data,
                 req_id,
                 e_urls,
@@ -1614,6 +1636,7 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
         }
         if req_data.get("stream", False):
             return await start_streaming(
+                request,
                 *args,
                 **ranks,
                 enable_per_video_kwargs_slicing=enable_slicing,
