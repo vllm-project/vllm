@@ -62,7 +62,7 @@ from vllm.config.multimodal import (
     VideoPruningMethod,
 )
 from vllm.distributed import get_pp_group, parallel_state
-from vllm.inputs import MultiModalDataDict, MultiModalHashes
+from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import _ACTIVATION_REGISTRY
 from vllm.model_executor.layers.attention.mm_encoder_attention import (
@@ -86,7 +86,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
@@ -100,7 +99,6 @@ from vllm.multimodal.parse import ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
-    ProcessorInputs,
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
@@ -110,6 +108,7 @@ from vllm.multimodal.processing.context import (
     get_video_frame_dimensions,
     validate_video_preprocessing_budget,
 )
+from vllm.multimodal.processing.video_kwargs import QWEN3_VL_PER_VIDEO_KWARGS
 from vllm.multimodal.video_prune.evs import (
     compute_mrope_for_media,
     compute_retained_tokens_count,
@@ -1345,99 +1344,20 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
 
 
 class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo]):
-    def _get_per_video_kwargs(
-        self, kwargs: Mapping[str, object], num_videos: int | None = None
-    ) -> dict[str, list[Any]]:
-        merged = self.info._merge_and_resolve_mm_processor_kwargs(kwargs)
-        per_video_kwargs = {
-            key: value
-            for key, value in merged.get("videos_kwargs", {}).items()
-            if key in ("fps", "num_frames") and isinstance(value, list)
-        }
-        if num_videos:
-            for key, values in per_video_kwargs.items():
-                if len(values) < num_videos:
-                    raise ValueError(
-                        f"{key} must have at least {num_videos} entries "
-                        "(one per video); "
-                        f"got {len(values)}."
-                    )
-        return per_video_kwargs
+    per_video_kwargs = QWEN3_VL_PER_VIDEO_KWARGS
 
-    def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
-        per_video_kwargs = self._get_per_video_kwargs(inputs.hf_processor_mm_kwargs)
-        if not per_video_kwargs or "video" not in inputs.mm_data_items:
-            return super()._get_mm_hashes(inputs)
-        # The base hash must not fold the raw per-video lists: the rehash below
-        # already folds each video's own element, and folding the raw form too
-        # would make a partitioned encoder child (EPD fan-out carries a sliced
-        # list) hash the same video differently than the full request.
-        kwargs = dict(inputs.hf_processor_mm_kwargs)
-        videos_kwargs = kwargs.get("videos_kwargs")
-        if isinstance(videos_kwargs, dict):
-            videos_kwargs = dict(videos_kwargs)
-            kwargs["videos_kwargs"] = videos_kwargs
-        else:
-            videos_kwargs = {}
-        for key in per_video_kwargs:
-            # Mirror explicit scoped-over-flat precedence. Retain shadowed
-            # values and scalars; the proxy partitions only the active list.
-            scope = videos_kwargs if key in videos_kwargs else kwargs
-            if isinstance(scope.get(key), list):
-                scope.pop(key)
-        # Non-video children keep the original kwargs and cache identity.
-        hashes: dict[str, list[str]] = {}
-        for modality in inputs.mm_data_items:
-            modality_kwargs = (
-                kwargs if modality == "video" else inputs.hf_processor_mm_kwargs
-            )
-            hashes.update(
-                super()._get_mm_hashes(
-                    replace(
-                        inputs,
-                        mm_data_items=inputs.mm_data_items.select({modality}),
-                        hf_processor_mm_kwargs=modality_kwargs,
-                    )
-                )
-            )
-        per_video_kwargs = self._get_per_video_kwargs(
-            inputs.hf_processor_mm_kwargs, len(hashes["video"])
-        )
-        algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
-        hashes["video"] = [
-            MultiModalHasher.hash_kwargs(
-                algorithm,
-                mm_hash=mm_hash,
-                **{key: values[i] for key, values in per_video_kwargs.items()},
-            )
-            for i, mm_hash in enumerate(hashes["video"])
-        ]
-        return hashes
-
-    def _get_cache_missing_processor_kwargs(
-        self,
-        inputs: ProcessorInputs,
-        mm_is_cached: Mapping[str, list[bool]],
+    def _resolve_per_video_kwargs(
+        self, kwargs: Mapping[str, object]
     ) -> Mapping[str, object]:
-        per_video_kwargs = self._get_per_video_kwargs(
-            inputs.hf_processor_mm_kwargs, len(mm_is_cached.get("video", []))
+        return self.info._merge_and_resolve_mm_processor_kwargs(kwargs)
+
+    def _get_per_video_lists(
+        self, kwargs: Mapping[str, object], num_videos: int = 0
+    ) -> dict[str, list[Any]]:
+        # Only the options routed to HF's video scope affect Qwen video sampling.
+        return super()._get_per_video_lists(
+            {"videos_kwargs": kwargs.get("videos_kwargs", {})}, num_videos
         )
-        if not per_video_kwargs or "video" not in mm_is_cached:
-            return inputs.hf_processor_mm_kwargs
-        kwargs = self.info._merge_and_resolve_mm_processor_kwargs(
-            inputs.hf_processor_mm_kwargs
-        )
-        kwargs["videos_kwargs"].update(
-            {
-                key: [
-                    value
-                    for value, hit in zip(values, mm_is_cached["video"])
-                    if not hit
-                ]
-                for key, values in per_video_kwargs.items()
-            }
-        )
-        return kwargs
 
     @staticmethod
     def _expands_only_video_token(hf_processor: ProcessorMixin) -> bool:
@@ -1508,7 +1428,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
         # are processed into several image patches
         if videos := hf_data.pop("videos", []):
             assert isinstance(videos, list)
-            self._get_per_video_kwargs(hf_kwargs, len(videos))
+            self._get_per_video_lists(merged_mm_kwargs, len(videos))
             video_grid_thw_lst = []
             pixel_values_videos_lst = []
             timestamps_per_video = []
@@ -1659,7 +1579,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             non_video_scoped_kwargs.pop("fps", None)
             non_video_scoped_kwargs.pop("num_frames", None)
             # The context merges model defaults again when calling HF.
-            for key in self._get_per_video_kwargs({}):
+            for key in self._get_per_video_lists(self._resolve_per_video_kwargs({})):
                 non_video_scoped_kwargs[key] = None
             non_video_mm_kwargs["videos_kwargs"] = non_video_scoped_kwargs
         # Videos were processed above, so drop their placeholders from the text.
