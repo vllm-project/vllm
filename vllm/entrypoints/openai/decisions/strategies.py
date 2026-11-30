@@ -48,9 +48,11 @@ from vllm.tokenizers import TokenizerLike
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import (
+    MAX_SET_QUESTIONS,
     PREFIX_LM_LEN,
     PREFIX_LM_SET,
     prefix_lm_salt,
+    prefix_lm_set,
 )
 
 from . import slot_prompt
@@ -893,16 +895,8 @@ class LiquidD1Strategy(LiquidStrategy):
         hf_config = model_config.hf_config
         self.set_size = 1
         if getattr(hf_config, "d1_attention", None) == "set":
-            self.set_size = getattr(hf_config, "d1_set_size", None) or 4
-        head = "<|im_start|>assistant\n"
-        template = tokenizer.apply_chat_template(
-            [{"role": "user", "content": "x"}],
-            add_generation_prompt=True,
-            tokenize=False,
-            enable_thinking=False,
-        )
-        assert isinstance(template, str)
-        self.lead = template[template.rindex(head) + len(head) :]
+            set_size = getattr(hf_config, "d1_set_size", None) or 4
+            self.set_size = min(set_size, MAX_SET_QUESTIONS)
 
     def _content(self, state: str, question: Question) -> str:
         content, n = super()._content(state, question), 1
@@ -947,18 +941,12 @@ class LiquidD1Strategy(LiquidStrategy):
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
     ) -> list[QuestionRead]:
-        packs = [
-            questions[k : k + self.set_size]
-            for k in range(0, len(questions), self.set_size)
-        ]
-        reads = []
-        for n, pack in enumerate(packs):
-            read = super().read if len(pack) == 1 else self._read_pack
-            reads += await read(
-                pack,
+        if self.set_size == 1:
+            return await super().read(
+                questions,
                 instructions,
                 state,
-                request_id=f"{request_id}-p{n}",
+                request_id=request_id,
                 chat_template_kwargs=chat_template_kwargs,
                 lora_request=lora_request,
                 priority=priority,
@@ -966,28 +954,44 @@ class LiquidD1Strategy(LiquidStrategy):
                 trace_headers=trace_headers,
                 media=media,
             )
-        return reads
+        read_request = self._read_request(chat_template_kwargs, cache_salt)
+        image_parts = await self._image_parts((media or {}).get("image", ()))
+        packs = await asyncio.gather(
+            *(
+                self._read_pack(
+                    questions[k : k + self.set_size],
+                    instructions,
+                    state,
+                    read_request,
+                    image_parts,
+                    request_id=f"{request_id}-p{k}",
+                    lora_request=lora_request,
+                    priority=priority,
+                    trace_headers=trace_headers,
+                )
+                for k in range(0, len(questions), self.set_size)
+            )
+        )
+        return [read for pack in packs for read in pack]
 
     async def _read_pack(
         self,
         questions: list[Question],
         instructions: str | None,
         state: str,
+        read_request: ReadPromptRequest,
+        image_parts: list[dict[str, Any]],
         *,
         request_id: str,
-        chat_template_kwargs: dict[str, Any] | None,
         lora_request: LoRARequest | None,
         priority: int,
-        cache_salt: str | None = None,
-        trace_headers: Mapping[str, str] | None = None,
-        media: Mapping[str, Sequence[str]] | None = None,
+        trace_headers: Mapping[str, str] | None,
     ) -> list[QuestionRead]:
         """Questions after one state in one forward pass, laid out as the
         checkpoint's `attention.pack_set` lays them out: the first question as
-        its lone prompt, then each further one as `QUESTION:` and its suffix.
-        Each answer is read at its question's last token."""
-        read_request = self._read_request(chat_template_kwargs, cache_salt)
-        image_parts = await self._image_parts((media or {}).get("image", ()))
+        its lone prompt, then each further one as `QUESTION:` and its suffix,
+        each ending with the first prompt's assistant turn. Each answer is read
+        at its question's last token."""
         ((engine_input, ids),) = await self._prompts(
             read_request,
             [self._content(state, questions[0])],
@@ -995,46 +999,56 @@ class LiquidD1Strategy(LiquidStrategy):
             image_parts,
         )
         tokenizer = self._tokenizer()
+        im_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        tail = ids[len(ids) - ids[::-1].index(im_end) - 1 :]
 
-        def suffix(question: Question) -> list[int]:
-            text = f"{self._content('', question)}<|im_end|>\n<|im_start|>assistant\n"
-            header = "QUESTION:\n" if state and question is not questions[0] else ""
-            return tokenizer.encode(header + text + self.lead, add_special_tokens=False)
+        def suffix(question: Question, header: str) -> list[int]:
+            body = header + self._content("", question)
+            return tokenizer.encode(body, add_special_tokens=False) + tail
 
-        state_len = len(ids) - len(suffix(questions[0]))
+        header = "QUESTION:\n" if state else ""
+        state_len = len(ids) - len(suffix(questions[0], ""))
         ranges = [[state_len, len(ids) - 1]]
         for question in questions[1:]:
-            own = suffix(question)
+            own = suffix(question, header)
             ranges.append([len(ids), len(ids) + len(own) - 1])
             ids = ids + own
         max_model_len = self.context.engine_client.model_config.max_model_len
-        if len(ids) > max_model_len:
+        if len(ids) >= max_model_len:
             raise StructuredDecisionError(
-                f"the packed prompt has {len(ids)} tokens, more than "
-                f"max_model_len={max_model_len}; nothing is truncated"
+                f"the packed prompt has {len(ids)} tokens and its answer token "
+                f"exceeds max_model_len={max_model_len}; nothing is truncated"
             )
 
         groups = [self._label_groups(q) for q in questions]
         flat = [[i for g in own for i in g] for own in groups]
         slots = [end for _, end in ranges]
         first = slots[0]
-        rows = np.full(
-            (len(ids) - 1 - first, max(len(f) for f in flat[:-1])), -1, dtype=np.int32
-        )
-        for slot, own in zip(slots[:-1], flat[:-1]):
-            rows[slot - first, : len(own)] = own
         params = self._sampling_params(flat[-1], ids)
-        params.prompt_logprobs = 1
-        params.prompt_logprob_start = first
-        params.prompt_logprob_token_ids = rows
-        params.extra_args = {
-            PREFIX_LM_LEN: len(ids),
-            PREFIX_LM_SET: {"state_len": state_len, "questions": ranges},
-        }
+        if len(questions) > 1:
+            rows = np.full(
+                (len(ids) - 1 - first, max(len(f) for f in flat[:-1])),
+                -1,
+                dtype=np.int32,
+            )
+            for slot, own in zip(slots[:-1], flat[:-1]):
+                rows[slot - first, : len(own)] = own
+            params.prompt_logprobs = 1
+            params.prompt_logprob_start = first
+            params.prompt_logprob_token_ids = rows
+            question_set = {"state_len": state_len, "questions": ranges}
+            if not prefix_lm_set(
+                SamplingParams(extra_args={PREFIX_LM_SET: question_set}), ids
+            ):
+                raise StructuredDecisionError(
+                    "these questions cannot be read as one set; each needs at "
+                    "least two tokens"
+                )
+            params.extra_args = {PREFIX_LM_LEN: len(ids), PREFIX_LM_SET: question_set}
         if engine_input["type"] == "multimodal":
             packed: EngineInput = {**engine_input, "prompt_token_ids": ids}
         else:
-            packed = tokens_input(ids, cache_salt=cache_salt)
+            packed = tokens_input(ids, cache_salt=read_request.cache_salt)
         (label_read,) = await next_token_label_reads(
             self.context.engine_client,
             [packed],
@@ -1045,11 +1059,6 @@ class LiquidD1Strategy(LiquidStrategy):
             priority=priority,
         )
         result = label_read.result
-        scored = result.prompt_token_id_logprobs
-        prompt_logprobs = result.prompt_logprobs
-        if scored is None or prompt_logprobs is None:
-            raise StructuredDecisionError("the packed read returned no slot scores")
-
         reads = []
         for n, (question, slot, own) in enumerate(zip(questions, slots, flat)):
             temperature = self._temperature(question)
@@ -1059,28 +1068,32 @@ class LiquidD1Strategy(LiquidStrategy):
                         result,
                         groups[n],
                         label_read.logprobs,
-                        usage=False,
+                        usage=n == 0,
                         temperature=temperature,
                     )
                 )
                 continue
-            logprobs = iter(scored[slot - first, : len(own)].tolist())
-            best = [max(next(logprobs) for _ in g) / temperature for g in groups[n]]
-            top = prompt_logprobs[slot + 1] or {}
+            scored = result.prompt_token_id_logprobs
+            if scored is None or result.prompt_logprobs is None:
+                raise StructuredDecisionError("the packed read returned no slot scores")
+            row = scored[slot - first, : len(own)].tolist()
+            values = iter(row)
+            best = [max(next(values) for _ in g) / temperature for g in groups[n]]
+            top = result.prompt_logprobs[slot + 1] or {}
             reads.append(
                 QuestionRead(
                     probs=label_softmax(best),
-                    label_mass=sum(
-                        math.exp(x) for x in scored[slot - first, : len(own)]
-                    ),
+                    label_mass=sum(math.exp(x) for x in row),
                     argmax_is_label=any(
                         lp.rank == 1 and t in own for t, lp in top.items()
                     ),
                 )
             )
-        reads[0].input_tokens = len(result.prompt_token_ids or ())
-        reads[0].output_tokens = len(result.outputs[0].token_ids)
-        reads[0].cached_tokens = result.num_cached_tokens or 0
+        if len(questions) > 1:
+            reads[0].input_tokens = len(result.prompt_token_ids or ())
+            reads[0].output_tokens = len(result.outputs[0].token_ids)
+            reads[0].cached_tokens = result.num_cached_tokens or 0
+            reads[0].cache_write_tokens = result.num_cache_creation_tokens or 0
         return reads
 
 

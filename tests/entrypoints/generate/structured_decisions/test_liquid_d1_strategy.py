@@ -75,9 +75,11 @@ class D1Serving:
         engine.renderer = self.renderer
         engine.input_processor = MagicMock()
         self.requests: list[tuple[dict, object]] = []
+        self.request_ids: list[str] = []
 
         async def generate(prompt, params, request_id, **kwargs):
             self.requests.append((prompt, params))
+            self.request_ids.append(request_id)
             label_ids = params.logprob_token_ids
             rows = params.prompt_logprob_token_ids
             scores, prompt_logprobs = None, None
@@ -239,9 +241,15 @@ async def test_packs_match_the_checkpoint(d1, case):
     """One request per pack of up to d1_set_size questions, laid out as the
     checkpoint's pack_set lays them out."""
     d1.requests.clear()
+    d1.request_ids.clear()
     await d1.decide(case)
     assert len(d1.requests) == len(case["packs"])
-    for (prompt, params), pack in zip(d1.requests, case["packs"]):
+    order = sorted(
+        range(len(d1.requests)),
+        key=lambda i: int(d1.request_ids[i].split("-p")[-1].split("-")[0]),
+    )
+    for i, pack in zip(order, case["packs"]):
+        prompt, params = d1.requests[i]
         ids, slots = prompt["prompt_token_ids"], pack["slots"]
         assert ids == pack["prompt_ids"]
         first = [pack["state_len"], slots[0]]
