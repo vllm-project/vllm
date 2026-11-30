@@ -18,7 +18,7 @@ from vllm.platforms import current_platform
     ids=["all_succeed", "partial_failure", "bind_failure"],
 )
 def test_inference_continues_during_secondary_memory_registration(
-    vllm_runner, monkeypatch, reserve_ports, tmp_path, failure
+    vllm_runner, monkeypatch, reserve_ports, p2p_control_peer, tmp_path, failure
 ):
     """Serving continues during setup; healthy tiers survive a sibling's failure."""
     import threading
@@ -26,7 +26,6 @@ def test_inference_continues_during_secondary_memory_registration(
     from vllm import SamplingParams, TokensPrompt
     from vllm.config import KVTransferConfig
     from vllm.distributed.nixl_utils import NixlWrapper
-    from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
@@ -54,6 +53,9 @@ def test_inference_continues_during_secondary_memory_registration(
 
     monkeypatch.setattr(NixlWrapper, "register_memory", delayed_registration)
     monkeypatch.setattr(NixlWrapper, "deregister_memory", deregister)
+    peer_port, handshake, reply_to_fetch, fetches = p2p_control_peer
+    handshake.set()
+    reply_to_fetch.set()
     (port,) = reserve_ports(1)
     secondary_tiers = [{"type": "p2p", "host": "127.0.0.1", "port": port}]
     expected_tiers = {"0:primary", "1:p2p"}
@@ -66,12 +68,13 @@ def test_inference_continues_during_secondary_memory_registration(
             {"type": "fs", "root_dir": str(invalid_root)}
             if failure == "fs"
             else {"type": "p2p", "host": "127.0.0.1", "port": port},
-            {"type": "example", "custom_param": 2},
+            {"type": "fs", "root_dir": str(tmp_path / "cache")},
         ]
-        expected_tiers = {"0:primary", "1:example", "2:p2p", "3:example"}
+        expected_tiers = {"0:primary", "1:example", "2:p2p", "3:fs"}
     config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
+        kv_load_failure_policy="recompute",
         kv_connector_extra_config={
             "spec_name": "TieringOffloadingSpec",
             "cpu_bytes_to_use": 16 * 1024 * 1024,
@@ -93,13 +96,27 @@ def test_inference_continues_during_secondary_memory_registration(
         kv_transfer_config=config,
     ) as runner:
         prompt = TokensPrompt(prompt_token_ids=[3 + i % 100 for i in range(128)])
-        params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=8,
+            ignore_eos=True,
+            extra_args={
+                "kv_transfer_params": {
+                    "remote_prefiller": {
+                        "remote_host": "127.0.0.1",
+                        "remote_port": peer_port,
+                        "kv_request_id": "registration",
+                    }
+                }
+            },
+        )
         try:
             first = runner.llm.generate([prompt], params, use_tqdm=False)[0]
             assert started.wait(30), (
                 "secondary setup did not run on its background thread"
             )
             assert not registered.is_set()
+            assert fetches.empty()
             assert len(first.outputs[0].token_ids) == 8
             assert runner.llm.reset_prefix_cache(reset_connector=True)
             release.set()
@@ -114,14 +131,10 @@ def test_inference_continues_during_secondary_memory_registration(
                     if metric.name == "vllm:kv_offload_config_info"
                 }
                 assert configured_tiers == expected_tiers
-                if any(
-                    metric.value > 0
-                    for metric in runner.llm.get_metrics()
-                    if metric.name == TieringOffloadingMetrics.CHUNK_QUERIES
-                    and metric.labels["tier"].endswith(":p2p")
-                ):
+                if not fetches.empty():
+                    assert fetches.get_nowait()["kv_request_id"] == "registration"
                     break
-                assert time.monotonic() < deadline, "P2P never served a lookup"
+                assert time.monotonic() < deadline, "peer never received a P2P fetch"
                 assert runner.llm.reset_prefix_cache(reset_connector=True)
             assert len(live_registrations) == 1
         finally:

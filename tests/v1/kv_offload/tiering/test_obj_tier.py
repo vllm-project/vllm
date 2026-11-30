@@ -7,7 +7,6 @@ without S3 credentials or a live object store. They verify the manager's
 state machine: job submission, transfer completion polling, and lookup.
 """
 
-import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -248,7 +247,7 @@ def _make_events_spec(enable_kv_cache_events: bool) -> SimpleNamespace:
 
 def _make_tier(
     num_blocks: int = 4,
-    offloading_spec: SimpleNamespace = _OFFLOADING_SPEC,
+    offloading_spec: SimpleNamespace | TieringOffloadingSpec = _OFFLOADING_SPEC,
     primary_kv_view: memoryview | None = None,
     store_config: dict | None = None,
     **tier_kwargs,
@@ -354,7 +353,7 @@ def test_failed_descriptor_setup_releases_primary_registration(monkeypatch, asyn
         )
         if async_init:
             assert not tier.is_ready()
-            tier.start_background_init(threading.Lock())
+            tier.start_background_init()
             tier.shutdown()
             assert not tier.is_ready()
     assert agent.register_memory.call_count == 1

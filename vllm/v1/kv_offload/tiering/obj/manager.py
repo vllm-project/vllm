@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
 from vllm.v1.kv_offload.tiering.obj.config import ObjStoreConfig
 
 if TYPE_CHECKING:
@@ -121,14 +122,13 @@ class ObjAsyncLookupManager(AsyncLookupManager):
         return (r is not None for r in results)
 
 
-class ObjectStoreSecondaryTierManager(SecondaryTierManager):
+class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierManager):
     """Secondary tier that offloads KV cache blocks to an S3-compatible store.
 
     Handles CPU DRAM <-> S3 transfers only. GPU <-> CPU is managed by the
     primary tier. Object keys are formed as `{prefix}/{hash_shard}/{hash}.bin`.
     """
 
-    supports_async_init: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
 
     def __init__(
@@ -210,7 +210,9 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         self._next_obj_dev_id: int = 1  # dev_id=0 is reserved for _exists() probes
 
         self._dram_prepped_handle: nixl_prepped_dlist_handle | None = None
-        self._init_region(self._register_primary_region)
+        self._init_region(
+            self._register_primary_region, defer=offloading_spec.async_init
+        )
 
     def _register_primary_region(self) -> None:
         self._probe_connectivity()
@@ -331,12 +333,19 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         )
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if not self._request_is_ready(req_context):
+            return LookupResult.MISS
         result = self._lookup_manager.lookup(key, req_context)
         if result is None:
             return LookupResult.RETRY
         return LookupResult.HIT if result else LookupResult.MISS
 
     def submit_store(self, job_metadata: TransferJob) -> None:
+        if not self._request_is_ready(job_metadata.req_context):
+            self._pending_results.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         self._store_jobs[job_metadata.job_id] = job_metadata
         obj_keys = (self._file_mapper.get_file_name(k) for k in job_metadata.keys)
         self._submit_transfer(
@@ -344,6 +353,11 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         )
 
     def submit_load(self, job_metadata: TransferJob) -> None:
+        if not self._request_is_ready(job_metadata.req_context):
+            self._pending_results.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         self._load_job_keys[job_metadata.job_id] = list(job_metadata.keys)
         obj_keys = (self._file_mapper.get_file_name(k) for k in job_metadata.keys)
         self._submit_transfer(
@@ -351,10 +365,12 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         )
 
     def on_request_finished(self, req_context: ReqContext) -> None:
-        self._lookup_manager.cleanup(req_context.req_id)
+        if self._finish_request(req_context):
+            self._lookup_manager.cleanup(req_context.req_id)
 
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
-        self._lookup_manager.flush()
+        if self.is_ready():
+            self._lookup_manager.flush()
 
     def _poll_active_transfers(self) -> None:
         """Poll all in-flight transfers once; move newly-completed (success or
@@ -484,7 +500,7 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
             time.sleep(0.001)
 
     def shutdown(self) -> None:
-        super().shutdown()
+        self._finish_background_init()
         if not self.is_ready():
             return
         self._lookup_manager.shutdown()

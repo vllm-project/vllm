@@ -112,7 +112,7 @@ Secondary tiers are not supported yet on engines whose workers span several node
 
 ### Background initialization
 
-On CUDA, set `"async_init": true` in `kv_connector_extra_config` to prepare the
+On CUDA or XPU, set `"async_init": true` in `kv_connector_extra_config` to prepare the
 CPU tier in the background. This is supported by both `CPUOffloadingSpec` and
 `TieringOffloadingSpec`, and defaults to `false`. Other platforms initialize
 synchronously and log a warning.
@@ -121,8 +121,8 @@ The engine can serve requests before CPU offloading is ready. Until every worker
 finishes pre-faulting and pinning, external lookups miss and no CPU stores are
 submitted. With Tiering, P2P and object storage tiers register their memory in
 the background after every worker is ready. Filesystem tiers initialize
-synchronously. Each request uses the tiers ready at admission, including for
-stores that complete later. In async mode a tier initialization error is logged
+synchronously. A warming tier skips requests that start during its setup,
+including lookups and stores that arrive after it becomes ready. In async mode a tier initialization error is logged
 and the engine can continue using the remaining tiers. Configurations that include
 KVCR or a custom tier without `supports_async_init` use synchronous setup.
 
@@ -171,7 +171,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
 | `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
-| `async_init` | no | `false` | both | Prepare the CPU tier in the background; with Tiering, register P2P and object storage memory after every worker is ready. See [Background initialization](#background-initialization). CUDA only. |
+| `async_init` | no | `false` | both | Prepare the CPU tier in the background; with Tiering, register P2P and object storage memory after every worker is ready. See [Background initialization](#background-initialization). CUDA and XPU only. |
 | `async_init_pin_pace` | no | `2.0` | both | Pause after each background pin call, as a multiple of its duration. |
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |
 | `tier_poll_interval_s` | no | `0.001` | multi-tier | Pause between tier-poll rounds for tiers that must be serviced between engine steps (currently `p2p`). See [Threading model](#threading-model). Set to `0` to disable the thread and service those tiers once per engine step instead. |

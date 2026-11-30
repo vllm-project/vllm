@@ -3640,7 +3640,7 @@ def drain_transports():
 
 
 @pytest.fixture
-def drain_peers(monkeypatch, drain_transports):
+def drain_peers(monkeypatch, drain_transports, request):
     """Real managers and sessions; only the wire transports are in memory."""
     init_none_hash(sha256)
     a = _LoopbackControl("A:1")
@@ -3655,17 +3655,52 @@ def drain_peers(monkeypatch, drain_transports):
         manager_module, "NixlTransport", lambda *_, **__: next(transports)
     )
     spec = CPUOffloadingSpec(make_offloading_config())
+    second_spec = CPUOffloadingSpec(make_offloading_config())
+    second_spec.async_init = getattr(request, "param", False)
     peers = [
         P2PSecondaryTierManager(
-            spec, memoryview(bytearray(65536)), host=host, port=port
+            peer_spec, memoryview(bytearray(65536)), host=host, port=port
         )
-        for host, port in [("A", 1), ("B", 2)]
+        for peer_spec, host, port in [(spec, "A", 1), (second_spec, "B", 2)]
     ]
     try:
         yield peers
     finally:
         for peer in peers:
             peer.shutdown()
+
+
+@pytest.mark.parametrize("drain_peers", [True], indirect=True)
+def test_p2p_registration_only_enables_new_requests(drain_peers):
+    ready, warming = drain_peers
+    old = ReqContext(
+        req_id="old",
+        kv_transfer_params=_remote_prefiller_kv_params("B", 2)
+        | _remote_decoder_kv_params(),
+    )
+    new = ReqContext(
+        req_id="new",
+        kv_transfer_params=_remote_prefiller_kv_params("A", 1)
+        | _remote_decoder_kv_params(),
+    )
+    key = OffloadKey(b"key")
+
+    # A ready sibling can populate routing metadata on the same request.
+    assert ready.on_new_request(old).receives_stores
+    assert not warming.on_new_request(old).receives_stores
+    assert warming.lookup(key, old) is LookupResult.MISS
+    warming.start_background_init()
+    warming._finish_background_init()
+    assert warming.is_ready()
+    assert warming.lookup(key, old) is LookupResult.MISS
+    warming.submit_store(TransferJob(1, [key], np.array([0]), False, old))
+    assert list(warming.get_finished_jobs()) == [JobResult(1, False)]
+    assert warming.on_new_request(new).policy is OffloadPolicy.REQUEST_LEVEL
+    assert warming.lookup(key, new) is LookupResult.HIT
+    warming.on_request_finished(old)
+    assert warming.lookup(key, new) is LookupResult.HIT
+    warming.on_request_finished(new)
+    ready.on_request_finished(old)
 
 
 @pytest.mark.parametrize("bound", [False, True])

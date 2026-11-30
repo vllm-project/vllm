@@ -34,6 +34,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierRequestContext,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
 from vllm.v1.kv_offload.tiering.p2p.control import ControlTransport, ZmqTransport
 from vllm.v1.kv_offload.tiering.p2p.data import DataTransport, NixlTransport
 from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
@@ -230,7 +231,7 @@ class _UnboundStoreBatch:
     submitted_at: float = field(default_factory=time.monotonic)
 
 
-class P2PSecondaryTierManager(SecondaryTierManager):
+class P2PSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierManager):
     """Secondary tier for P2P KV cache sharing.
 
     A single P2PSession per remote peer handles both client-role (loading
@@ -250,7 +251,6 @@ class P2PSecondaryTierManager(SecondaryTierManager):
     tier exists.
     """
 
-    supports_async_init: ClassVar[bool] = True
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.P2P
     tolerates_off_thread_polling: ClassVar[bool] = True
 
@@ -401,7 +401,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
                 self._control.close()
                 raise
 
-        self._init_region(init_data)
+        self._init_region(init_data, defer=offloading_spec.async_init)
 
         self._sessions: dict[str, P2PSession] = {}
         # peer_id → (backoff, retry_at); see _schedule_reconnect_backoff.
@@ -453,6 +453,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if not self._request_is_ready(req_context):
+            return LookupResult.MISS
         source = req_context.get_state(P2PSourceInfo)
         if source is None:
             return LookupResult.MISS
@@ -503,6 +505,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         Requests without a `remote_decoder` opt out of cascades of newly
         stored primary chunks, since there is no destination to receive them.
         """
+        if not self._admit_request(req_context):
+            return SecondaryTierRequestContext(receives_stores=False)
         _annotate_req_context(req_context)
         source = req_context.get_state(P2PSourceInfo)
         if source is not None:
@@ -537,6 +541,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         decoder are the same node; that session is then finished once per
         distinct kv_request_id.
         """
+        if not self._finish_request(req_context):
+            return
         source = req_context.get_state(P2PSourceInfo)
         dest = req_context.get_state(P2PDestInfo)
         source_id = source.kv_request_id if source is not None else None
@@ -568,6 +574,11 @@ class P2PSecondaryTierManager(SecondaryTierManager):
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
+        if not self._request_is_ready(job_metadata.req_context):
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         job_id = job_metadata.job_id
         keys = list(job_metadata.keys)
         block_ids = job_metadata.chunk_ids.tolist()
@@ -643,6 +654,11 @@ class P2PSecondaryTierManager(SecondaryTierManager):
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
+        if not self._request_is_ready(job_metadata.req_context):
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         job_id = job_metadata.job_id
         keys = list(job_metadata.keys)
         block_ids = job_metadata.chunk_ids
@@ -1197,6 +1213,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         Runs under the tiering manager's lock, on the scheduler thread or on
         the tier-poll thread.
         """
+        if not self.is_ready():
+            return
         new_connections = self._control.poll()
         if new_connections:
             logger.info(
@@ -1276,7 +1294,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
 
     @override
     def shutdown(self) -> None:
-        super().shutdown()
+        self._finish_background_init()
         if not self.is_ready():
             self._control.close()
             return

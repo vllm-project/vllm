@@ -22,6 +22,7 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -115,22 +116,23 @@ def deferred_tiering_manager(tmp_path):
 
 def test_request_only_uses_tiers_ready_at_admission(
     deferred_tiering_manager,
+    monkeypatch,
 ):
     """CPU stores continue during setup; a late tier only receives new requests."""
     create, primary, spec, _ = deferred_tiering_manager
     started = threading.Event()
     release = threading.Event()
-    tier = ExampleSecondaryTierManager(
-        offloading_spec=spec,
-        primary_kv_view=primary.get_kv_memoryview(),
-        tier_type="example",
-    )
+    register = MockNixlAgent._register_memory
 
-    def build():
+    def register_after_release(agent, *args, **kwargs):
         started.set()
         assert release.wait(5)
+        return register(agent, *args, **kwargs)
 
-    tier._init_region(build)
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", register_after_release)
+    tier, agent = _make_tier(
+        offloading_spec=spec, primary_kv_view=primary.get_kv_memoryview()
+    )
     ready = ExampleSecondaryTierManager(
         spec, primary.get_kv_memoryview(), "ready", access_mode="write"
     )
@@ -158,16 +160,19 @@ def test_request_only_uses_tiers_ready_at_admission(
             manager.complete_store(old_keys, old, trigger=StoreTrigger.ON_COMPUTE)
             assert tier.lookup(old_keys[0], old) is LookupResult.MISS
             assert ready.lookup(old_keys[0], old) is LookupResult.HIT
+            assert not agent._pending and not agent._stored_obj_keys
             manager.on_new_request(new)
+            assert tier.lookup(new_keys[0], new) is LookupResult.RETRY
             output = manager.prepare_store(
                 new_keys, new, trigger=StoreTrigger.ON_COMPUTE
             )
             assert output is not None and tuple(output.keys_to_store) == tuple(new_keys)
             manager.complete_store(new_keys, new, trigger=StoreTrigger.ON_COMPUTE)
+            for _ in range(2):
+                manager.on_schedule_end(
+                    ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                )
             assert tier.lookup(new_keys[0], new) is LookupResult.HIT
-            manager.on_schedule_end(
-                ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
-            )
             evicting_keys = to_keys([300, 400])
             output = manager.prepare_store(
                 evicting_keys, new, trigger=StoreTrigger.ON_COMPUTE
@@ -191,14 +196,18 @@ def test_request_only_uses_tiers_ready_at_admission(
         release.set()
 
 
-def test_failed_deferred_tier_setup_preserves_cpu_stores(deferred_tiering_manager):
+def test_failed_deferred_tier_setup_preserves_cpu_stores(
+    deferred_tiering_manager, monkeypatch
+):
     create, primary, spec, _ = deferred_tiering_manager
 
-    def build():
+    def fail_registration(*args, **kwargs):
         raise RuntimeError("secondary setup failed")
 
-    tier = ExampleSecondaryTierManager(spec, primary.get_kv_memoryview(), "example")
-    tier._init_region(build)
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", fail_registration)
+    tier, _ = _make_tier(
+        offloading_spec=spec, primary_kv_view=primary.get_kv_memoryview()
+    )
     manager = create(tier)
     with manager.lock:
         manager.on_workers_ready()
@@ -220,15 +229,10 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
 ):
     """A late tier cannot overwrite primary slots while old worker DMA drains."""
     create, primary, spec, _ = deferred_tiering_manager
-    tier = ExampleSecondaryTierManager(
-        offloading_spec=spec,
-        primary_kv_view=primary.get_kv_memoryview(),
-        tier_type="example",
+    tier, _ = _make_tier(
+        offloading_spec=spec, primary_kv_view=primary.get_kv_memoryview()
     )
     keys = to_keys([100])
-    tier.submit_store(TransferJob(0, keys, np.array([0]), False, _CTX))
-    assert list(tier.get_finished_jobs())[0].success
-    tier._init_region(lambda: None)
     manager = create(tier)
     with manager.lock:
         manager.on_new_request(_CTX)
@@ -240,6 +244,12 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
         manager.on_workers_ready()
     tier._finish_background_init()
     with manager.lock:
+        seed = ReqContext(req_id="seed-object")
+        assert tier.lookup(keys[0], seed) is LookupResult.RETRY
+        tier.submit_store(
+            TransferJob(0, keys, np.array([0], dtype=np.int32), False, seed)
+        )
+        assert list(tier.get_finished_jobs())[0].success
         if ready_before_reset:
             manager.reset_cache()
         assert _CTX.req_id not in manager._req_state
@@ -255,13 +265,18 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
             )
         assert manager.lookup(keys[0], new) is LookupResult.HIT
         manager.on_request_finished(new)
+        tier.on_request_finished(seed)
 
 
-def test_shutdown_before_workers_ready_cancels_registration(deferred_tiering_manager):
+def test_shutdown_before_workers_ready_cancels_registration(
+    deferred_tiering_manager, monkeypatch
+):
     create, primary, spec, region = deferred_tiering_manager
     started = threading.Event()
-    tier = ExampleSecondaryTierManager(spec, primary.get_kv_memoryview(), "example")
-    tier._init_region(started.set)
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", lambda *args: started.set())
+    tier, _ = _make_tier(
+        offloading_spec=spec, primary_kv_view=primary.get_kv_memoryview()
+    )
     manager = create(tier)
     manager.shutdown()
     manager.on_workers_ready()
@@ -364,7 +379,9 @@ def test_tier_requiring_pinned_memory_keeps_synchronous_setup():
     config = make_offloading_config(
         extra_config={"async_init": True, "secondary_tiers": [{"type": "fs"}]}
     )
-    assert TieringOffloadingSpec(config).async_init == current_platform.is_cuda()
+    assert TieringOffloadingSpec(config).async_init == (
+        current_platform.is_cuda() or current_platform.is_xpu()
+    )
     config.extra_config["secondary_tiers"].append(
         {
             "type": "MetricsSecondaryTierManager",
