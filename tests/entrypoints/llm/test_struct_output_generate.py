@@ -929,6 +929,45 @@ def test_guidance_no_additional_properties(vllm_runner):
         assert "a6" not in generated
 
 
+@pytest.mark.parametrize("backend", ["xgrammar", "guidance"])
+def test_json_separators(backend: str, vllm_runner):
+    with vllm_runner(
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        max_model_len=1024,
+        enforce_eager=True,
+        structured_outputs_config=dict(
+            backend=backend,
+            disable_any_whitespace=True,
+            json_separators=(", ", ": "),
+        ),
+        **platform_args,
+    ) as runner:
+        schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["name", "tags"],
+        }
+        prompt = (
+            "<|im_start|>user\nDescribe a cat as JSON with a name and three "
+            "tags.<|im_end|>\n<|im_start|>assistant\n"
+        )
+        sampling_params = SamplingParams(
+            temperature=0,
+            max_tokens=128,
+            structured_outputs=StructuredOutputsParams(json=schema),
+        )
+
+        text = runner.llm.generate(prompt, sampling_params=sampling_params)[0]
+        text = text.outputs[0].text
+        parsed = json.loads(text)
+        jsonschema.validate(instance=parsed, schema=schema)
+        assert len(parsed["tags"]) > 1
+        assert text == json.dumps(parsed, ensure_ascii=False)
+
+
 @pytest.mark.parametrize("backend", ["guidance", "xgrammar", "outlines"])
 def test_structured_output_batched_with_non_structured_outputs_requests(
     backend: str,
