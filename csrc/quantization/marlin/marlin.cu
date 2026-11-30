@@ -297,8 +297,9 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
 
   // Shape-based profiles apply to any matching Marlin call, independently
   // of Mamba's backend selection.
-  const bool use_sm121_nvfp4_profile =
-      major_capability == 12 && minor_capability == 1 &&
+  const bool use_sm12x_nvfp4_profile =
+      major_capability == 12 &&
+      (minor_capability == 0 || minor_capability == 1) &&
       !vllm::vllm_is_batch_invariant() && a_type == vllm::kBFloat16 &&
       b_type == vllm::kFE2M1f && c_type == vllm::kBFloat16 &&
       s_type == vllm::kFE4M3fn && lda == prob_k && group_blocks == 1 &&
@@ -308,7 +309,8 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
   const bool bolt_input = prob_n == 18560 && prob_k == 4096;
   const bool bolt_output = prob_n == 4096 && prob_k == 8192;
   #ifdef VLLM_MARLIN_GROUPED_NVFP4
-  if (use_sm121_nvfp4_profile && bolt_output && prob_m >= 97 && prob_m <= 127 &&
+  if (use_sm12x_nvfp4_profile && bolt_output &&
+      prob_m >= (minor_capability == 1 ? 97 : 113) && prob_m <= 127 &&
       workspace_size >= sms && max_shared_mem >= 101376) {
     auto kernel =
         get_grouped_nvfp4_marlin_kernel(GroupedNvfp4Kernel::M64N256Partial);
@@ -325,21 +327,24 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
     return;
   }
   #endif
-  const bool small_input_profile = use_sm121_nvfp4_profile && bolt_input &&
+  const bool small_input_profile = use_sm12x_nvfp4_profile && bolt_input &&
                                    prob_m <= 8192 && max_shared_mem >= 22528;
   bool use_input_profile = false;
   bool use_output_profile = false;
   bool use_grouped_output = false;
   #ifdef VLLM_MARLIN_GROUPED_NVFP4
   const bool grouped_capacity =
-      use_sm121_nvfp4_profile && workspace_size >= 2 * sms && prob_m <= 8192;
+      use_sm12x_nvfp4_profile && workspace_size >= 2 * sms && prob_m <= 8192;
   use_input_profile = grouped_capacity && bolt_input;
-  use_output_profile = grouped_capacity && bolt_output;
+  use_output_profile =
+      grouped_capacity && bolt_output &&
+      (minor_capability == 1 || (prob_m >= 81 && prob_m <= 96));
   use_grouped_output =
       use_output_profile && max_shared_mem >= 92160 && prob_m >= 256;
   #endif
-  const bool use_output_tail =
-      use_sm121_nvfp4_profile && bolt_output && (prob_m == 96 || prob_m == 160);
+  const bool use_output_tail = use_sm12x_nvfp4_profile &&
+                               minor_capability == 1 && bolt_output &&
+                               (prob_m == 96 || prob_m == 160);
   int max_par = prob_n <= 4096 ? 16 * 8 : 16;
   int rest_m = prob_m;
   int max_thread_m_blocks = use_output_tail ? 2 : 4;
@@ -354,7 +359,8 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
     const bool split_single_input_tile =
         div_ceil(prob_m, 16) == 4 &&
         div_ceil(2 * (prob_n / 128), 2 * sms) <= m_tile_group;
-    if (use_input_profile && (rest_m > 64 || split_single_input_tile)) {
+    if (use_input_profile && (minor_capability == 1 || rest_m >= 256) &&
+        (rest_m > 64 || split_single_input_tile)) {
       if (rest_m >= m_tile_group * 64) {
         profile_rows = rest_m / (m_tile_group * 64) * (m_tile_group * 64);
       } else {
@@ -368,6 +374,8 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
              div_ceil(tiles32 * (prob_n / 128), 2 * sms) <= m_tile_group);
         if (narrow_tile) profile_m_blocks = 2;
       }
+      // SM120 measurements favor stock dispatch for narrower input tiles.
+      if (minor_capability == 0 && profile_m_blocks == 2) profile_rows = 0;
     } else if (use_output_profile) {
       if (div_ceil(prob_m, 32) == 3) {
         profile_rows = rest_m;
@@ -520,7 +528,7 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
     }
 
     const bool tuned_output =
-        use_sm121_nvfp4_profile && prob_m <= 8 && prob_m_split == prob_m &&
+        use_sm12x_nvfp4_profile && prob_m <= 8 && prob_m_split == prob_m &&
         prob_n == 4096 && prob_k == 8192 && thread_m_blocks == 1 &&
         thread_n_blocks == 8 && thread_k_blocks == 8 && num_threads == 256 &&
         stages == 4 && m_block_size_8 && max_shared_mem >= 45056;

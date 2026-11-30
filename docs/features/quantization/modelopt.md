@@ -65,10 +65,13 @@ module prefix and decoder layer indices before constructing quantized layers.
     batch-invariant mode, preprocessed checkpoints and disabled Marlin kernels
     retain their existing selection.
 
-    On SM121, BF16 Bolt projections also use Marlin launch profiles for
-    prefill and decode. Input prefill groups the aligned bulk of a request
-    separately from its final partial tile group; output profiles retain
-    the ordinary schedule where the grouped schedule does not improve it.
+    On SM121 (GB10), BF16 Bolt projections also use Marlin launch profiles for
+    prefill and decode, sized using the device's SM count. Input prefill groups
+    the aligned bulk of a request separately from its final partial tile group.
+    On SM120, measured profiles cover input decode, grouped input prefill parts
+    of at least 256 rows using 64-row tiles, output decode where eligible, and
+    output sizes of 81–96 and 113–127 rows. Other shapes retain ordinary Marlin
+    dispatch.
     These shape-based profiles apply to any matching Marlin call,
     independently of Mamba2 backend selection. Unsupported layouts,
     batch-invariant mode and insufficient workspace retain ungrouped Marlin
