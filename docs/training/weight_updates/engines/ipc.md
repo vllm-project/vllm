@@ -153,36 +153,11 @@ the first `/update_weights` returns 500. Reference:
   group and merge them per index, and rank 0 sends all HTTP. In packed mode,
   barrier before and after each `/update_weights`.
 
-### Packed Helper Device Dependencies
-
-Hardware plugins can pass an explicit `device` to `packed_ipc_producer` and
-`PackedIpcConsumer`. Omitting it retains the CUDA default on `device_index`.
-The producer uses the currently registered PyTorch tensor reducer and the
-device's `torch.accelerator.current_stream`.
-
-Pass `rebuild_tensor(args)` to `PackedIpcConsumer` for native IPC reconstruction.
-The callback receives opaque reducer arguments for the selected physical-device
-key and owns any receiver-device remapping. The consumer opens one mapping per
-transfer and releases it on `close()`. Packed layout, split-tensor reassembly,
-owned outputs, and the final-chunk completion checks are shared with CUDA.
-
 ## Rank-Local Updates
 
 For different parameter subsets per worker, `update_info` may be a list indexed
 by worker rank. This form is IPC-only because collective backends require every
 worker to participate.
-
-## Engine Device Operations
-
-Hardware plugins can inherit the IPC trainer and worker lifecycle. Override
-`_get_device_key()` on each side to match the same physical device, and
-`_rebuild_ipc_tensor(args)` on the worker to reconstruct native tensors and remap
-the sender's device index. The worker uses this operation in both transfer modes.
-
-The trainer initializes its device from the active platform and uses PyTorch's
-registered tensor reducer. Both engines pass their device dependencies to the
-shared packed helpers. Request fields, transfer layout, synchronization positions,
-and CUDA post-send cleanup retain their existing behavior.
 
 ## Limitations
 
