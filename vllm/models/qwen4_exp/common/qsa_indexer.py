@@ -19,7 +19,12 @@ from typing import ClassVar
 import torch
 from torch import nn
 
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+    get_layers_from_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
@@ -31,6 +36,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadata,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
+    MultipleOf,
 )
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
@@ -44,6 +50,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCacheSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
@@ -762,6 +769,19 @@ class QSAIndexerBackend(AttentionBackend):
         return QSAIndexerMetadataBuilder
 
     @classmethod
+    def get_supported_kernel_block_sizes(
+        cls, kv_cache_spec: KVCacheSpec | None = None
+    ) -> list[int | MultipleOf]:
+        # Every raw-key ring must divide the attention block size; see
+        # `QSARawKeyCache.get_kv_cache_config`.
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return super().get_supported_kernel_block_sizes(kv_cache_spec)
+        rings = get_layers_from_vllm_config(vllm_config, QSARawKeyCache).values()
+        capacities = [ring.ring_capacity(vllm_config) for ring in rings]
+        return [MultipleOf(math.lcm(*capacities))]
+
+    @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # QSA pages are packed beside the main KV pages within each block.
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
@@ -850,14 +870,18 @@ class QSARawKeyCache(_QSAIndexerCache):
             return None
         return self.kv_cache[..., self.rope_position_offset :].view(torch.int64)
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+    def ring_capacity(self, vllm_config: VllmConfig) -> int:
         # Hold the open group's committed keys plus every row a speculative
-        # step stores before acceptance is known, rounded up to whole groups so
-        # the ring divides the attention block size (it joins the LCM that sets
-        # the scheduler block size). Anything narrower lets a rejected draft row
-        # overwrite a committed key the next step needs to close the group.
+        # step stores before acceptance is known, rounded up to whole groups.
+        # Anything narrower lets a rejected draft row overwrite a committed key
+        # the next step needs to close the group.
         span = self.compress_ratio + vllm_config.num_speculative_tokens
-        capacity = round_up(span, self.compress_ratio)
+        return round_up(span, self.compress_ratio)
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        # The ring joins the LCM that sets the scheduler block size, so it must
+        # divide the attention block size (`QSAIndexerBackend` declares it).
+        capacity = self.ring_capacity(vllm_config)
         assert self.cache_config.block_size % capacity == 0, (
             f"QSA ring capacity {capacity} must divide the attention block "
             f"size {self.cache_config.block_size}"

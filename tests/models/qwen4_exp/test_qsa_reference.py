@@ -597,6 +597,52 @@ def test_qsa_ring_capacity_covers_one_speculative_step(
     assert layer_config.spec.block_size == expected
 
 
+@requires_qsa_kernels
+def test_qsa_ring_capacity_divides_the_chosen_block_size(tmp_path, vllm_runner):
+    """Seven speculative tokens make the raw-key ring 12 rows, so the engine
+    must pick an attention block size that is a multiple of 12, not just 64."""
+    from transformers import Qwen4ExpConfig
+
+    from vllm import SamplingParams
+
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config={
+            **_TINY_QSA_TEXT_CONFIG,
+            "vocab_size": 128,
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "output_gate_type": "sigmoid",
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "hc_lowrank": 28,
+            "mtp_num_hidden_layers": 0,
+        },
+    ).save_pretrained(tmp_path)
+    with vllm_runner(
+        str(tmp_path),
+        language_model_only=True,
+        skip_tokenizer_init=True,
+        load_format="dummy",
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=2,
+        kv_cache_memory_bytes=128 * 1024**2,
+        speculative_config={"method": "ngram", "num_speculative_tokens": 7},
+    ) as runner:
+        assert runner.llm.llm_engine.vllm_config.cache_config.block_size % 12 == 0
+        (result,) = runner.llm.generate(
+            {"prompt_token_ids": [1, 2, 3, 4]},
+            SamplingParams(
+                temperature=0, max_tokens=2, ignore_eos=True, detokenize=False
+            ),
+        )
+        assert len(result.outputs[0].token_ids) == 2
+
+
 def test_qsa_kv_cache_dtype_honors_skip_layers() -> None:
     """`--kv-cache-dtype-skip-layers` keeps the listed QSA layers unquantized.
 
