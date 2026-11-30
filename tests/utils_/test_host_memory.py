@@ -4,10 +4,14 @@
 import pytest
 import torch
 
+from vllm.platforms import current_platform
 from vllm.utils import host_memory
 
+from ..utils import create_new_process_for_each_test
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
+@create_new_process_for_each_test("spawn")
 def test_failed_registration_does_not_fail_next_kernel():
     """A failed (un)registration must not leave its error pending for the next
     kernel launch check to raise."""
