@@ -260,6 +260,7 @@ class TestFlexKVConnectorDelegation:
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
         stats = KVConnectorStats()
+        prom_metrics = object()
         with _install_flexkv_mock(MagicMock()):
             impl_cls = sys.modules[_FLEXKV_ADAPTER].FlexKVConnectorV1Impl
             impl_cls.supports_lookahead_block_hashes.return_value = False
@@ -267,6 +268,8 @@ class TestFlexKVConnectorDelegation:
             impl_cls.get_required_kvcache_layout.return_value = "LBNHC"
             impl_cls.requires_piecewise_for_cudagraph.return_value = True
             impl_cls.build_kv_connector_stats.return_value = stats
+            impl_cls.supports_sleep_mode.return_value = False
+            impl_cls.build_prom_metrics.return_value = prom_metrics
 
             assert not FlexKVConnectorV1.supports_lookahead_block_hashes(
                 kv_transfer_config
@@ -279,6 +282,11 @@ class TestFlexKVConnectorDelegation:
                 {"use_layerwise": True}
             )
             assert FlexKVConnectorV1.build_kv_connector_stats({}) is stats
+            assert not FlexKVConnectorV1.supports_sleep_mode(kv_transfer_config)
+            assert (
+                FlexKVConnectorV1.build_prom_metrics(vllm_config, {}, [], {})
+                is prom_metrics
+            )
 
     def test_connector_metadata_reaches_vllm_and_impl(self, connector_and_impl):
         """Attention layers call `wait_for_layer_load` only while the connector

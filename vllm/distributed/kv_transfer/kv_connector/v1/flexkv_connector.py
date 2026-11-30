@@ -14,7 +14,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
     SupportsHMA,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+    KVConnectorPromMetrics,
+    KVConnectorStats,
+    PromMetric,
+    PromMetricT,
+)
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
@@ -119,6 +124,12 @@ class FlexKVConnectorV1(KVConnectorBase_V1, SupportsHMA):
         if (impl := _flexkv_impl_cls()) is None:
             return super().requires_piecewise_for_cudagraph(extra_config)
         return impl.requires_piecewise_for_cudagraph(extra_config)
+
+    @classmethod
+    def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        if (impl := _flexkv_impl_cls()) is None:
+            return super().supports_sleep_mode(kv_transfer_config)
+        return impl.supports_sleep_mode(kv_transfer_config)
 
     # ==============================
     # Worker-side methods
@@ -241,6 +252,12 @@ class FlexKVConnectorV1(KVConnectorBase_V1, SupportsHMA):
     def restore_kv_caches(self) -> None:
         """Register the KV caches with FlexKV again after wake-up."""
         self._flexkv_connector.restore_kv_caches()
+
+    def on_kv_cache_ready(self) -> None:
+        self._flexkv_connector.on_kv_cache_ready()
+
+    def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
+        self._flexkv_connector.handle_preemptions(kv_connector_metadata)
 
     # ==============================
     # Scheduler-side methods
@@ -370,6 +387,22 @@ class FlexKVConnectorV1(KVConnectorBase_V1, SupportsHMA):
         if (impl := _flexkv_impl_cls()) is None:
             return super().build_kv_connector_stats(data)
         return impl.build_kv_connector_stats(data)
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: VllmConfig,
+        metric_types: dict[type[PromMetric], type[PromMetricT]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> KVConnectorPromMetrics | None:
+        if (impl := _flexkv_impl_cls()) is None:
+            return super().build_prom_metrics(
+                vllm_config, metric_types, labelnames, per_engine_labelvalues
+            )
+        return impl.build_prom_metrics(
+            vllm_config, metric_types, labelnames, per_engine_labelvalues
+        )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get the block ids that have failed to load."""
