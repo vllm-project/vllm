@@ -6,8 +6,8 @@ import torch
 import torch.nn.functional as F
 
 from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu import hc_down_silu
-from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_up_gate_mix import (
-    hc_up_gate_mix as cutedsl_hc_up_gate_mix,
+from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_up_gate_mix_small_m import (
+    hc_up_gate_mix_small_m,
 )
 from vllm.models.qwen4_exp.nvidia.ops.hc import (
     grouped_gemma_rmsnorm,
@@ -56,7 +56,7 @@ requires_hc_down_silu_sm100 = pytest.mark.skipif(
 )
 requires_sm80 = pytest.mark.skipif(
     not current_platform.has_device_capability(80),
-    reason="CuTeDSL hc_up_gate_mix requires SM80+",
+    reason="hc_up_gate_mix_small_m requires SM80+",
 )
 
 
@@ -218,9 +218,9 @@ def test_hc_down_silu_sm100(num_tokens: int) -> None:
         pytest.param(hc_up_gate_mix, m, marks=requires_hc_up_gate_mix)
         for m in [1, 512, 1023, 1599, 1600, 4097]
     ]
-    # Each CuTe-DSL row-group count (1-4), with partial and full tiles.
+    # Each small-M row-group count (1-4), with partial and full tiles.
     + [
-        pytest.param(cutedsl_hc_up_gate_mix, m, marks=requires_sm80)
+        pytest.param(hc_up_gate_mix_small_m, m, marks=requires_sm80)
         for m in [1, 9, 17, 32, 64]
     ],
 )

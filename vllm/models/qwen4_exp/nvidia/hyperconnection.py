@@ -22,8 +22,6 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
-from collections.abc import Callable
-
 import torch
 from torch import nn
 
@@ -39,12 +37,12 @@ from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
-from .ops.cute_dsl import hc_up_gate_mix as cutedsl_up
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
+from .ops.cute_dsl.hc_up_gate_mix_small_m import (
+    hc_up_gate_mix_small_m,
+    hc_up_gate_mix_small_m_supported,
+)
 from .ops.hc import (
-    SM90_CUTEDSL_UP_MAX_M,
-    SM90_MIN_FUSED_UP_M,
-    SM100_CUTEDSL_UP_MAX_M,
     SM100_DOWN_MIN_M,
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -149,26 +147,19 @@ class GatedResidual(nn.Module):
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
             return_bias=False,
         )
-        # Per-arch fused up/gate-mix dispatch, or None for the unfused path.
         w_up = self.input_mix_weight_up.weight
-        self._fused_up_gate_mix: (
-            Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None
-        ) = None
-        if not envs.VLLM_BATCH_INVARIANT and cutedsl_up.hc_up_gate_mix_supported(
-            w_up, self.hc_count
-        ):
-            cutedsl_max_m = SM90_CUTEDSL_UP_MAX_M
-            self._fused_up_gate_mix = self._up_gate_mix_cutedsl
-            if hc_up_gate_mix_supported(w_up, self.hc_count):
-                if current_platform.is_device_capability_family(100):
-                    cutedsl_max_m = SM100_CUTEDSL_UP_MAX_M
-                    self._fused_up_gate_mix = self._up_gate_mix_sm100
-                else:
-                    self._fused_up_gate_mix = self._up_gate_mix_sm90
-            cutedsl_up.hc_up_gate_mix.register_warmup(
+        self._use_hc_up_gate_mix = not envs.VLLM_BATCH_INVARIANT and (
+            hc_up_gate_mix_supported(w_up, self.hc_count)
+        )
+        self._use_hc_up_gate_mix_small_m = not envs.VLLM_BATCH_INVARIANT and (
+            hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
+        )
+        if self._use_hc_up_gate_mix_small_m:
+            # Covers M <= 32, the largest threshold in _up_gate_mix.
+            hc_up_gate_mix_small_m.register_warmup(
                 self.hidden_size,
                 self.hc_lowrank,
-                cutedsl_max_m,
+                32,
                 w_up.dtype,
                 # Not w_up's device: processed-weight loading builds on meta.
                 torch.accelerator.current_device_index(),
@@ -207,44 +198,39 @@ class GatedResidual(nn.Module):
         return hc_silu(lowrank, self.hc_count), injection
 
     def _up_gate_mix(self, lowrank: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
-        """Up projection, sigmoid gate and gated mean over the HC streams."""
+        """Up projection, sigmoid gate and gated mean over the HC streams.
+
+        Thresholds are from the decode chain (PDL span through the next GEMM).
+        """
         # LoRA wraps the module after __init__, so this can't be folded into
-        # the init-time choice; the wrapper's delta must not be skipped.
-        if (
-            self._fused_up_gate_mix is None
-            or not isinstance(self.input_mix_weight_up, ReplicatedLinear)
-            or xn.shape[0] == 0
+        # the init-time flags; the wrapper's delta must not be skipped.
+        if not self._use_hc_up_gate_mix_small_m or not isinstance(
+            self.input_mix_weight_up, ReplicatedLinear
         ):
             return self._up_gate_mix_unfused(lowrank, xn)
-        return self._fused_up_gate_mix(lowrank, xn, self.input_mix_weight_up.weight)
+
+        num_tokens = xn.shape[0]
+        w_up = self.input_mix_weight_up.weight
+        sm100 = current_platform.is_device_capability_family(100)
+        if sm100 and self._use_hc_up_gate_mix:
+            # B300: the small-M kernel beats tcgen05 through M=32, ties to 44.
+            if num_tokens <= 32:
+                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+            return hc_up_gate_mix(lowrank, xn, w_up)
+
+        # H200: the small-M kernel wins through M=16 (unmeasured elsewhere).
+        if num_tokens <= 16:
+            return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+        # The SM90 Triton kernel targets long prefill (#66791).
+        if self._use_hc_up_gate_mix and num_tokens >= 512:
+            return hc_up_gate_mix(lowrank, xn, w_up)
+        return self._up_gate_mix_unfused(lowrank, xn)
 
     def _up_gate_mix_unfused(
         self, lowrank: torch.Tensor, xn: torch.Tensor
     ) -> torch.Tensor:
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
-
-    # Thresholds and their measurements are in ops/hc.py.
-    def _up_gate_mix_sm100(
-        self, lowrank: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
-    ) -> torch.Tensor:
-        if xn.shape[0] <= SM100_CUTEDSL_UP_MAX_M:
-            return cutedsl_up.hc_up_gate_mix(lowrank, xn, w_up)
-        return hc_up_gate_mix(lowrank, xn, w_up)
-
-    def _up_gate_mix_sm90(
-        self, lowrank: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
-    ) -> torch.Tensor:
-        if xn.shape[0] >= SM90_MIN_FUSED_UP_M:
-            return hc_up_gate_mix(lowrank, xn, w_up)
-        return self._up_gate_mix_cutedsl(lowrank, xn, w_up)
-
-    def _up_gate_mix_cutedsl(
-        self, lowrank: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
-    ) -> torch.Tensor:
-        if xn.shape[0] <= SM90_CUTEDSL_UP_MAX_M:
-            return cutedsl_up.hc_up_gate_mix(lowrank, xn, w_up)
-        return self._up_gate_mix_unfused(lowrank, xn)
 
     def mix(
         self, hidden_states: torch.Tensor

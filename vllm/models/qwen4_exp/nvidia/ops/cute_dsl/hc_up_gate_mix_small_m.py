@@ -31,7 +31,7 @@ MAX_ROWS = 64
 _DTYPES = {torch.bfloat16: BFloat16, torch.float16: Float16}
 
 
-def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+def hc_up_gate_mix_small_m_supported(w_up: torch.Tensor, hc_count: int) -> bool:
     """Warp MMAs over 32-wide K tiles, 16 hidden columns per CTA."""
     width, rank = w_up.shape
     return (
@@ -47,7 +47,7 @@ def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:
 CompileKey = tuple[int, int, int, torch.dtype, int]
 
 
-class HcUpGateMix:
+class HcUpGateMixSmallM:
     def __init__(
         self, hidden: int, low_rank: int, row_groups_per_cta: int, use_pdl: bool
     ):
@@ -110,7 +110,7 @@ class HcUpGateMix:
         first_column = column_tile * COLUMNS
 
         # Flatten stream and hidden before scaling by rank for the pre-PDL loads.
-        # Each lane loads eight BF16s from each of two hidden rows in each K tile.
+        # Each lane loads eight values from each of two hidden rows per K tile.
         stream_column = stream_id * hidden + first_column + lane_group
         offset = weight.layout((stream_column, lane_in_group * 8))
         lane_weight = cute.make_tensor(
@@ -118,9 +118,8 @@ class HcUpGateMix:
             cute.make_layout((8, 2, num_k_tiles), stride=(1, 8 * low_rank, 32)),
         )
         weight_regs = cute.make_rmem_tensor((8, 2, num_k_tiles), dtype)
-        # No L1 allocation: plain loads were neutral on the stock decode chain
-        # but 3-6% slower on #66865's earlier-triggering one at M <= 16 (B300);
-        # .nc and an L2 evict-first hint made no difference.
+        # L1::no_allocate: 3-6% faster on #66865's decode chain at M <= 16
+        # (B300), neutral on ours; .nc and L2 evict_first made no difference.
         load_weight = cute.make_copy_atom(
             cute.nvgpu.CopyG2ROp(),
             dtype,
@@ -131,7 +130,7 @@ class HcUpGateMix:
         load_128b = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=128
         )
-        # MMA A alternates BF16 pairs from the two hidden rows.
+        # MMA A alternates value pairs from the two hidden rows.
         copy_pair = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=32
         )
@@ -232,13 +231,13 @@ class HcUpGateMix:
                     outputs[row, first_column + column] = dtype(total * (1.0 / STREAMS))
 
 
-class HcUpGateMixKernel(VllmCuTeDSLJitKernel[CompileKey]):
+class HcUpGateMixSmallMKernel(VllmCuTeDSLJitKernel[CompileKey]):
     @staticmethod
-    def kernel(key: CompileKey) -> HcUpGateMix:
+    def kernel(key: CompileKey) -> HcUpGateMixSmallM:
         hidden, low_rank, row_groups_per_cta, _, device = key
         capability = current_platform.get_device_capability(device)
         use_pdl = capability is not None and capability.major >= 9
-        return HcUpGateMix(hidden, low_rank, row_groups_per_cta, use_pdl)
+        return HcUpGateMixSmallM(hidden, low_rank, row_groups_per_cta, use_pdl)
 
     def get_warmup_keys(
         self, hidden: int, rank: int, max_m: int, dtype: torch.dtype, device: int
@@ -290,4 +289,4 @@ class HcUpGateMixKernel(VllmCuTeDSLJitKernel[CompileKey]):
         )
 
 
-hc_up_gate_mix = HcUpGateMixKernel()
+hc_up_gate_mix_small_m = HcUpGateMixSmallMKernel()
