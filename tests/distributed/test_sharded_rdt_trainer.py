@@ -302,12 +302,25 @@ def test_at_most_lookahead_plus_one_units_are_resident(cpu_ipc, lookahead):
 
 
 def test_a_source_out_of_order_fails_the_sync(cpu_ipc):
+    """The gather error surfaces without joining a worker still blocked in
+    update_weights."""
+    release, rpc_exited = threading.Event(), threading.Event()
+
+    class _Blocking(RecordingClient):
+        def update_weights(self, update_info):
+            release.wait(timeout=10.0)
+            rpc_exited.set()
+
     pairs = _pairs(2)
     source = _Source(pairs)
-    engine = _engine(source, buffer_bytes=32)
+    engine = _engine(source, buffer_bytes=32, client=_Blocking())
     source._pairs = pairs[::-1]  # iter_full now disagrees with the metadata
     server = _attach_server(engine)
     server.register_consumer(0, [])
-    with pytest.raises(RuntimeError, match="metadata order"):
-        engine.send_weights()
-    assert server._error is not None
+    try:
+        with pytest.raises(RuntimeError, match="metadata order"):
+            engine.send_weights()
+        assert server._error is not None
+        assert not rpc_exited.is_set()
+    finally:
+        release.set()

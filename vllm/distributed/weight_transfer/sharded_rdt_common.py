@@ -7,7 +7,7 @@ Each inference worker (consumer) pulls, over NIXL through Ray Direct Transport
 trainer ranks (producers) that own them. Both sides cut the metadata into the
 same gather units, route each name the same way (`RdtRouter`), and lay a
 bucket out the same way (`flat_layout`). The protocol is described in
-docs/training/weight_transfer/sharded_rdt.md.
+docs/training/weight_updates/engines/sharded_rdt.md.
 """
 
 import itertools

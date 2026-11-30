@@ -1162,12 +1162,16 @@ class ShardedRDTTrainerWeightTransferEngine(
             self._fail_producers(f"start_weight_update failed: {e!r}")
             raise
         update = asdict(ShardedRDTWeightTransferUpdateInfo(sync_idx=self._sync_idx))
-        with ThreadPoolExecutor(max_workers=1) as exe:
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
             # the workers pull inside update_weights, alongside the gathers
-            future = exe.submit(self.client.update_weights, update)
+            future = executor.submit(self.client.update_weights, update)
             future.add_done_callback(self._fail_producers_on_error)
             self._run_gather_loop(future, live)
             future.result()
+        finally:
+            # never join the RPC thread: on a gather error workers may still block
+            executor.shutdown(wait=False, cancel_futures=True)
         self.client.finish_weight_update()
 
     def _fail_producers_on_error(self, update_future) -> None:
