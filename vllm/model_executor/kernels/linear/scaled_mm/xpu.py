@@ -296,3 +296,56 @@ class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             Bs.t(),
             torch.Tensor(),
         )
+
+
+class XPUFp8BlockScaledW8A16MMKernel(XPUFp8BlockScaledMMKernel):
+    """Block FP8 weights with 16-bit activations (W8A16) on Xe2 GPUs.
+
+    Xe2 GPUs (e.g. Arc B-series) have no FP8 matrix engine, so the W8A8 path
+    gains nothing from FP8 activations and pays for a per-token-group
+    activation quantization in every layer. This kernel feeds the fp16/bf16
+    activations to oneDNN fp8_gemm_w8a16 together with the checkpoint's block
+    weight scales. Weights and scales keep the layout set up by
+    XPUFp8BlockScaledMMKernel.
+    """
+
+    apply_input_quant = False
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        supported, reason = super().is_supported(compute_capability)
+        if not supported:
+            return supported, reason
+        try:
+            is_xe2 = bool(torch.ops._xpu_C.is_xe2_arch())
+        except (AttributeError, RuntimeError):
+            is_xe2 = False
+        if not is_xe2:
+            return False, "XPU block FP8 W8A16 is only used on Xe2 GPUs"
+        return True, None
+
+    @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        return None
+
+    @classmethod
+    def can_implement(
+        cls, config: FP8ScaledMMLinearLayerConfig
+    ) -> tuple[bool, str | None]:
+        if config.input_dtype not in (torch.float16, torch.bfloat16):
+            return False, "XPU block FP8 W8A16 needs fp16/bf16 activations."
+        return super().can_implement(config)
+
+    def apply_block_scaled_mm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+    ) -> torch.Tensor:
+        # A is the unquantized activation; As is unused.
+        return torch.ops._xpu_C.fp8_gemm_w8a16(A, B.t(), Bs.t(), None)

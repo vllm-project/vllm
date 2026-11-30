@@ -250,6 +250,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.triton import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
     XPUFp8BlockScaledMMKernel,
+    XPUFp8BlockScaledW8A16MMKernel,
     XPUW8A8FP8LinearKernel,
     XPUW8A16FP8LinearKernel,
 )
@@ -411,6 +412,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     },
     "xpu_woq": {
         XPUW8A16FP8LinearKernel,
+        XPUFp8BlockScaledW8A16MMKernel,
     },
 }
 
@@ -539,6 +541,9 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
         CPUFp8BlockScaledMMKernel,
     ],
     PlatformEnum.XPU: [
+        # Xe2 only (no FP8 matrix engine): W8A16 is faster than W8A8 there
+        # for both decode and prefill shapes.
+        XPUFp8BlockScaledW8A16MMKernel,
         XPUFp8BlockScaledMMKernel,
         TritonFp8BlockScaledMMKernel,
         BlockWiseTorchFP8ScaledMMLinearKernel,
