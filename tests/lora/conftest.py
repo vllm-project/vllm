@@ -234,6 +234,11 @@ def gemma4_vision_lora_files():
 
 
 @pytest.fixture(scope="session")
+def paddleocr_vl_vedic_lora_files():
+    return hf_api().snapshot_download(repo_id="yzk/paddleocr-vl-vedic-lora")
+
+
+@pytest.fixture(scope="session")
 def qwen3_meowing_lora_files():
     """Download Qwen3 Meow LoRA files once per test session."""
     return hf_api().snapshot_download(repo_id="vllm/Qwen3-0.6B-Meow-LoRA")
