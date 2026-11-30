@@ -13,7 +13,7 @@ async fn reset_prefix_cache(config: &BenchConfig) -> Result<()> {
         "{}/reset_prefix_cache",
         config.base_url.trim_end_matches('/')
     );
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
     let mut request = client.post(&url);
     for (key, value) in build_headers(None, &config.extra_headers, &None) {
         request = request.header(key, value);
@@ -439,33 +439,47 @@ mod tests {
             (200, "not json", false),
             (401, r#"{"success": true}"#, false),
             (300, r#"{"success": true}"#, false),
+            (301, r#"{"success": true}"#, false),
+            (302, r#"{"success": true}"#, false),
+            (303, r#"{"success": true}"#, false),
+            (307, r#"{"success": true}"#, false),
+            (308, r#"{"success": true}"#, false),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
+            let (done, mut stopped) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 1024];
-                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                    let read = stream.read(&mut buffer).await.unwrap();
-                    assert!(read > 0);
-                    request.extend_from_slice(&buffer[..read]);
+                let mut requests = Vec::new();
+                loop {
+                    let (mut stream, _) = tokio::select! {
+                        accepted = listener.accept() => accepted.unwrap(),
+                        _ = &mut stopped => break,
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        let read = stream.read(&mut buffer).await.unwrap();
+                        assert!(read > 0);
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let authorization: Vec<_> = request
+                        .lines()
+                        .filter_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("authorization").then(|| value.trim())
+                        })
+                        .collect();
+                    assert_eq!(authorization, ["Bearer test"]);
+                    let response_status = if requests.is_empty() { status } else { 200 };
+                    let response = format!(
+                        "HTTP/1.1 {response_status} test\r\nlocation: /redirected\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    requests.push(request.lines().next().unwrap().to_owned());
+                    stream.write_all(response.as_bytes()).await.unwrap();
                 }
-                let request = String::from_utf8(request).unwrap();
-                assert!(request.starts_with("POST /proxy/reset_prefix_cache "));
-                let authorization: Vec<_> = request
-                    .lines()
-                    .filter_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("authorization").then(|| value.trim())
-                    })
-                    .collect();
-                assert_eq!(authorization, ["Bearer test"]);
-                let response = format!(
-                    "HTTP/1.1 {status} test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
+                requests
             });
             let base_url = format!("http://{address}/proxy");
             let args = TestCli::parse_from([
@@ -482,7 +496,9 @@ mod tests {
             .args;
             let config = BenchConfig::from_args(&args).unwrap();
             let result = reset_prefix_cache(&config).await;
-            server.await.unwrap();
+            done.send(()).unwrap();
+            let requests = server.await.unwrap();
+            assert_eq!(requests, ["POST /proxy/reset_prefix_cache HTTP/1.1"]);
             assert_eq!(
                 result.is_ok(),
                 succeeds,
