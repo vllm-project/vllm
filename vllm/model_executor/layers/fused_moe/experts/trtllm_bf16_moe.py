@@ -149,6 +149,11 @@ class TrtLlmBf16ExpertsBase:
     ) -> bool:
         return True
 
+    @staticmethod
+    def _supports_shape(hidden_dim: int) -> bool:
+        """The BlockMajorK weight layout tiles `hidden_dim` in 128-byte blocks."""
+        return hidden_dim % 64 == 0
+
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
