@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The receiving PP stage's aux hidden-state buffers must match what the sending
-stage produces. Aux hidden states are read from the residual stream, so they take
-the dtype of the model's hidden_states buffer, which can be wider than the model
-dtype (e.g. an fp32 residual stream in a bf16 model)."""
+"""Aux hidden-state PP buffers take the dtype of the hidden_states buffer."""
 
 from types import SimpleNamespace
 
