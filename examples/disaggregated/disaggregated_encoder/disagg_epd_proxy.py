@@ -770,7 +770,11 @@ async def fanout_encoder_primer(
                 **mm_kwargs,
                 EPD_VIDEO_PARTITION_KEY: [video_positions[indices[0]], num_videos],
             }
+        # cache_salt is part of every media item's cache key, so the encoder
+        # must store its output under the key the prefill/decode instance
+        # looks up.
         for key in (
+            "cache_salt",
             "media_io_kwargs",
             "priority",
             "session_id",
