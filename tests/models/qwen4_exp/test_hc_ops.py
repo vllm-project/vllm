@@ -38,9 +38,14 @@ requires_sm90 = pytest.mark.skipif(
     reason="fused HC down+SiLU requires SM90+",
 )
 requires_hc_up_gate_mix = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100)
-    or not hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix"),
-    reason="fused HC up+gate mix requires an SM100-family build",
+    not (
+        current_platform.is_device_capability(90)
+        or (
+            current_platform.is_device_capability_family(100)
+            and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
+        )
+    ),
+    reason="fused HC up+gate mix requires SM90 or an SM100-family build",
 )
 
 
