@@ -216,7 +216,7 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                     self.passes += [QuackSwigluFusionPass(config)]
                 else:
                     logger.warning_once(
-                        "fuse_gemm_swiglu_quack needs SM100/SM103 and "
+                        "fuse_gemm_swiglu_quack needs SM90/SM100/SM103 and "
                         "quack-kernels; the fusion is disabled."
                     )
 

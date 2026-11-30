@@ -12,11 +12,13 @@ Contract:
   the two are not bit-identical. The fused result is closer to an FP32
   reference.
 - Small M: QuACK's gated GEMM has no split-K, so it cannot match vLLM's
-  decode GEMMs. The compile pass only uses this op on compile ranges whose
-  smallest batch is `PassConfig.quack_swiglu_min_tokens` or more.
-- No runtime autotuning: configs come from a fixed M-bucket table, so a new
-  row count never triggers benchmarking. QuACK compiles one kernel per config
-  (M is symbolic), so at most four compiles happen, all before CUDA graph
+  decode GEMMs (below ~16 rows on SM100, ~128 on SM90). The compile pass only
+  uses this op on compile ranges whose smallest batch is
+  `PassConfig.quack_swiglu_min_tokens` or more.
+- No runtime autotuning: configs come from a fixed M-bucket table (per weight
+  shape on SM90), so a new row count never triggers benchmarking. QuACK
+  compiles one kernel per config (M is symbolic): at most four compiles per
+  table (on SM90, one table per gate_up weight shape), all before CUDA graph
   capture.
 - CUDA-graph capturable: no host sync. Besides the output, the dynamic
   scheduler allocates a one-element semaphore, which is capture-safe.
@@ -36,8 +38,11 @@ _MIN_QUACK_VERSION = "0.6.5"
 def quack_swiglu_available() -> bool:
     if not current_platform.is_cuda():
         return False
-    # Measured on SM100 (B200) and SM103 (B300) only.
-    if not current_platform.is_device_capability_family(100):
+    # Measured on SM90 (H100), SM100 (B200) and SM103 (B300).
+    if not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(100)
+    ):
         return False
     import importlib.metadata
 
@@ -53,6 +58,82 @@ def quack_swiglu_available() -> bool:
         return Version(version) >= Version(_MIN_QUACK_VERSION)
     except InvalidVersion:
         return False
+
+
+def default_min_tokens() -> int:
+    """Default for `PassConfig.quack_swiglu_min_tokens`. On SM90 the fused
+    GEMM wins from about 96-128 rows (warm-L2, multi-layer measurement) and
+    loses 1-5% below that."""
+    return 128 if current_platform.is_device_capability(90) else 16
+
+
+def resolved_min_tokens(pass_config) -> int:
+    """`PassConfig.quack_swiglu_min_tokens`, or the device default when unset.
+    The compile-range split and the pass both read it here, so they agree."""
+    value = pass_config.quack_swiglu_min_tokens
+    return value if value is not None else default_min_tokens()
+
+
+# SM90 configs per gate_up weight shape (2 * I, K), measured on H100 SXM:
+# rows of (max_M, tile_m, tile_n, cluster_m, cluster_n, pingpong); the last row
+# covers all larger M. The key is the per-rank weight shard, so TP2 has its own
+# entries. Unknown shapes use the generic table.
+_SM90_TABLES: dict[tuple[int, int] | None, tuple[tuple[int, ...], ...]] = {
+    # Qwen3-8B (I = 12288, K = 4096)
+    (24576, 4096): (
+        (128, 128, 192, 1, 2, True),
+        (256, 128, 192, 2, 1, True),
+        (384, 192, 128, 2, 1, True),
+        (1 << 31, 256, 192, 1, 2, False),
+    ),
+    # Qwen3-32B (I = 25600, K = 5120)
+    (51200, 5120): (
+        (128, 128, 224, 1, 2, False),
+        (256, 128, 160, 2, 1, True),
+        (384, 128, 256, 1, 2, False),
+        (1 << 31, 256, 160, 1, 2, False),
+    ),
+    # Qwen3-8B at TP2 (per-rank shard I = 6144)
+    (12288, 4096): (
+        (128, 128, 192, 1, 2, True),
+        (512, 128, 192, 2, 1, True),
+        (1 << 31, 256, 192, 1, 2, False),
+    ),
+    # Qwen3-32B at TP2 (per-rank shard I = 12800)
+    (25600, 5120): (
+        (384, 128, 224, 1, 2, False),
+        (1024, 128, 160, 2, 1, True),
+        (1 << 31, 256, 160, 1, 2, False),
+    ),
+    None: (
+        (256, 128, 224, 1, 2, False),
+        (384, 192, 128, 2, 1, True),
+        (1024, 256, 128, 2, 1, False),
+        (1 << 31, 256, 192, 1, 2, False),
+    ),
+}
+
+
+def _sm90_row(M: int, w_shape: tuple[int, int] | None) -> tuple[int, ...]:
+    rows = _SM90_TABLES.get(w_shape, _SM90_TABLES[None])
+    return next(r for r in rows if r[0] >= M)
+
+
+@functools.cache
+def _sm90_config(row: tuple[int, ...]):
+    # Cached per table row for the same reason as _config below.
+    from quack.gemm_config import GemmConfig
+
+    _, tile_m, tile_n, cluster_m, cluster_n, pingpong = row
+    return GemmConfig(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        pingpong=bool(pingpong),
+        is_dynamic_persistent=False,
+        cluster_m=cluster_m,
+        cluster_n=cluster_n,
+        device_capacity=9,
+    )
 
 
 def _bucket(M: int) -> tuple[int, int, bool]:
@@ -85,7 +166,10 @@ def _config(tile_m: int, tile_n: int, dynamic: bool):
     )
 
 
-def _bucket_config(M: int):
+def _bucket_config(M: int, w: torch.Tensor | None = None):
+    if current_platform.is_device_capability(90):
+        shape = (w.shape[0], w.shape[1]) if w is not None else None
+        return _sm90_config(_sm90_row(M, shape))
     return _config(*_bucket(M))
 
 
@@ -116,7 +200,7 @@ def _quack_gemm_swiglu_impl(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         return out
     from quack.gemm_interface import gemm_act
 
-    cfg = _bucket_config(M)
+    cfg = _bucket_config(M, w)
     # Explicit config: no autotuning. gemm_act only accepts an explicit config
     # in eager mode, which is how this custom op's body runs.
     gemm_act(

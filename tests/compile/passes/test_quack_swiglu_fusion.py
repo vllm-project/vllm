@@ -18,9 +18,9 @@ from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.quack_swiglu import quack_swiglu_available
 
 # The config tests below run everywhere; tests that build the pass or run the
-# kernel need QuACK on SM100/SM103.
+# kernel need QuACK on SM90/SM100/SM103.
 requires_quack = pytest.mark.skipif(
-    not quack_swiglu_available(), reason="needs SM100/SM103 and quack-kernels"
+    not quack_swiglu_available(), reason="needs SM90/SM100/SM103 and quack-kernels"
 )
 
 
@@ -117,6 +117,14 @@ def test_pass_only_applies_to_large_batch_ranges():
     assert endpoints is not None and 15 in endpoints
 
 
+def _default_split() -> int:
+    # The split endpoint for the default quack_swiglu_min_tokens (16 on
+    # SM100/SM103, 128 on SM90).
+    from vllm.model_executor.layers.quack_swiglu import default_min_tokens
+
+    return default_min_tokens() - 1
+
+
 def _endpoints(**pass_kwargs) -> list[int]:
     config = VllmConfig(
         compilation_config=CompilationConfig(
@@ -147,18 +155,41 @@ def test_min_tokens_two_still_splits(quack_available):
     assert endpoints is not None and 1 in endpoints
 
 
+@requires_quack
+def test_default_min_tokens_resolved_in_one_place():
+    """With quack_swiglu_min_tokens unset, the range split and the pass both
+    use the device default, and the config field itself stays unset."""
+    from vllm.compilation.passes.fusion.quack_swiglu_fusion import (
+        QuackSwigluFusionPass,
+    )
+    from vllm.model_executor.layers.quack_swiglu import default_min_tokens
+
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            pass_config=PassConfig(fuse_gemm_swiglu_quack=True),
+        ),
+    )
+    assert config.compilation_config.pass_config.quack_swiglu_min_tokens is None
+    endpoints = config.compilation_config.compile_ranges_endpoints
+    assert endpoints is not None and default_min_tokens() - 1 in endpoints
+    with set_current_vllm_config(config):
+        fusion = QuackSwigluFusionPass(config)
+    assert fusion.min_tokens == default_min_tokens()
+
+
 def test_no_range_when_quack_unavailable(monkeypatch):
     import vllm.model_executor.layers.quack_swiglu as mod
 
     monkeypatch.setattr(mod, "quack_swiglu_available", lambda: False)
-    assert 15 not in _endpoints()
+    assert _default_split() not in _endpoints()
 
 
 def test_no_range_with_batch_invariance(quack_available, monkeypatch):
     from vllm import envs
 
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
-    assert 15 not in _endpoints()
+    assert _default_split() not in _endpoints()
 
 
 @pytest.mark.parametrize("quantization", [None, "fp8"])
@@ -176,7 +207,7 @@ def test_no_range_for_quantized_models(quack_available, quantization):
     config.compilation_config.compile_ranges_endpoints = None
     config._set_compile_ranges()
     endpoints = config.compilation_config.compile_ranges_endpoints or []
-    assert (15 in endpoints) == (quantization is None)
+    assert (_default_split() in endpoints) == (quantization is None)
 
 
 def test_flag_off_adds_no_range_and_no_pass():
@@ -185,7 +216,7 @@ def test_flag_off_adds_no_range_and_no_pass():
     )
     assert not config.compilation_config.pass_config.fuse_gemm_swiglu_quack
     endpoints = config.compilation_config.compile_ranges_endpoints or []
-    assert 15 not in endpoints
+    assert _default_split() not in endpoints
 
 
 @requires_quack

@@ -3038,7 +3038,11 @@ class VllmConfig:
             # manager) and the model is unquantized: the pass only matches
             # unquantized gate_up GEMMs, so a quantized model would compile
             # an extra range with nothing to fuse.
-            split = compilation_config.pass_config.quack_swiglu_min_tokens - 1
+            from vllm.model_executor.layers.quack_swiglu import (
+                resolved_min_tokens,
+            )
+
+            split = resolved_min_tokens(compilation_config.pass_config) - 1
             if compile_range_end is not None and 0 < split < compile_range_end:
                 computed_compile_ranges_endpoints.append(split)
 

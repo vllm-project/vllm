@@ -227,6 +227,24 @@ steps:
   commands:
     - pytest -v -s tests/kernels/moe/test_flashinfer_cutedsl_sm90_moe.py
 
+- label: ":nvidia: (H100) QuACK SwiGLU Fusion"
+  key: kernels-quack-swiglu-sm90-h100
+  timeout_in_minutes: 20
+  device: h100
+  source_file_dependencies:
+  - vllm/model_executor/layers/quack_swiglu.py
+  - vllm/compilation/passes/fusion/quack_swiglu_fusion.py
+  - vllm/config/vllm.py
+  - vllm/config/compilation.py
+  - vllm/compilation/passes/pass_manager.py
+  - tests/kernels/test_quack_swiglu.py
+  - tests/compile/passes/test_quack_swiglu_fusion.py
+  commands:
+    - >-
+      pytest -v -s
+      kernels/test_quack_swiglu.py
+      compile/passes/test_quack_swiglu_fusion.py
+
 - label: ":nvidia: (B200) DeepSeek V4 Kernels"
   key: deepseek-v4-kernel-test-b200
   automatic_shard: true

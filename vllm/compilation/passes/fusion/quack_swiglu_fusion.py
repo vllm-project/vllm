@@ -73,7 +73,9 @@ class QuackSwigluFusionPass(VllmFusionPatternMatcherPass):
             utils,  # noqa: F401
         )
 
-        self.min_tokens = config.compilation_config.pass_config.quack_swiglu_min_tokens
+        self.min_tokens = quack_swiglu.resolved_min_tokens(
+            config.compilation_config.pass_config
+        )
         for dtype in (torch.bfloat16, torch.float16):
             self.register(LinearSiluMulPattern(dtype))
         # The skinny-GEMM op only takes BF16 weights.

@@ -8,9 +8,10 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.quack_swiglu import quack_swiglu_available
+from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not quack_swiglu_available(), reason="needs SM100/SM103 and quack-kernels"
+    not quack_swiglu_available(), reason="needs SM90/SM100/SM103 and quack-kernels"
 )
 
 SHAPES = [(1024, 3072), (4096, 12288)]  # (hidden, intermediate)
@@ -43,10 +44,37 @@ def test_numerics_vs_fp32(hidden, inter, M):
     assert _rel(out, ref) <= 1.1 * _rel(unfused, ref) + 1e-4
 
 
-@pytest.mark.parametrize("M", [16, 64, 300])
-def test_cuda_graph_capture(M):
-    x = torch.randn(M, 1024, device="cuda", dtype=torch.bfloat16)
-    w = torch.randn(2 * 3072, 1024, device="cuda", dtype=torch.bfloat16) * 0.02
+# Qwen3-32B gate_up shape: launches the SM90 per-shape table at every bucket
+# boundary (and the SM100 buckets elsewhere).
+@pytest.mark.parametrize("M", [128, 129, 256, 257, 384, 385, 2048])
+def test_numerics_qwen3_32b_shape(M):
+    test_numerics_vs_fp32(5120, 25600, M)
+
+
+# TP2 shards of Qwen3-8B / Qwen3-32B gate_up: every row boundary of their
+# SM90 tables.
+@pytest.mark.parametrize(
+    "hidden,inter,M",
+    [(4096, 6144, M) for M in (128, 129, 512, 513)]
+    + [(5120, 12800, M) for M in (384, 385, 1024, 1025)],
+)
+def test_numerics_tp2_shard_shapes(hidden, inter, M):
+    test_numerics_vs_fp32(hidden, inter, M)
+
+
+@pytest.mark.parametrize(
+    "hidden,inter,M",
+    [(1024, 3072, M) for M in (16, 64, 300)]
+    # One M per row of the SM90 per-shape tables (Qwen3-8B, Qwen3-32B gate_up).
+    + [(4096, 12288, M) for M in (128, 256, 384, 385)]
+    + [(5120, 25600, M) for M in (128, 256, 384, 385)]
+    # The TP2 shards of the same models.
+    + [(4096, 6144, M) for M in (128, 512, 513)]
+    + [(5120, 12800, M) for M in (384, 1024, 1025)],
+)
+def test_cuda_graph_capture(hidden, inter, M):
+    x = torch.randn(M, hidden, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(2 * inter, hidden, device="cuda", dtype=torch.bfloat16) * 0.02
     eager = torch.ops.vllm.quack_gemm_swiglu(x, w)  # compiles outside capture
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
@@ -60,7 +88,10 @@ def test_new_m_does_not_tune_or_recompile(monkeypatch):
     import cutlass.cute as cute
 
     w = torch.randn(2 * 3072, 1024, device="cuda", dtype=torch.bfloat16) * 0.02
-    for m in (64, 200, 300, 1000):  # one per bucket: compiles at most 4 kernels
+    # One M per bucket of either table (SM100: <=128, <=256, <=384, more;
+    # SM90 generic: <=256, <=384, <=1024, more), so every call below uses an
+    # already compiled config.
+    for m in (64, 200, 300, 1000, 2000):
         torch.ops.vllm.quack_gemm_swiglu(
             torch.randn(m, 1024, device="cuda", dtype=torch.bfloat16), w
         )
@@ -86,6 +117,10 @@ def test_new_m_does_not_tune_or_recompile(monkeypatch):
     assert not compiles, f"{len(compiles)} QuACK compile(s) for a new row count"
 
 
+@pytest.mark.skipif(
+    current_platform.is_device_capability(90),
+    reason="SM90 buckets differ; see test_sm90_per_shape_table_and_fallback",
+)
 def test_bucket_config_object_is_stable():
     # QuACK caches launches for a pinned config by id(config).
     from vllm.model_executor.layers.quack_swiglu import _bucket_config
@@ -138,3 +173,36 @@ def test_falls_back_when_quack_is_unavailable(monkeypatch):
     ref = torch.empty_like(out)
     torch.ops._C.silu_and_mul(ref, torch.nn.functional.linear(x, w))
     torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="SM90 tables only"
+)
+def test_sm90_per_shape_table_and_fallback():
+    from vllm.model_executor.layers.quack_swiglu import (
+        _SM90_TABLES,
+        _bucket_config,
+        default_min_tokens,
+    )
+
+    assert default_min_tokens() == 128
+    # Every per-shape table (TP1 and TP2 shards) ends with a catch-all row.
+    for key, rows in _SM90_TABLES.items():
+        assert rows[-1][0] == 1 << 31, key
+        assert [r[0] for r in rows] == sorted(r[0] for r in rows), key
+    assert {(12288, 4096), (25600, 5120)} <= set(_SM90_TABLES)
+    known = torch.empty(24576, 4096, device="cuda", dtype=torch.bfloat16)
+    unknown = torch.empty(6144, 1024, device="cuda", dtype=torch.bfloat16)
+    for M in (128, 129, 256, 300, 385, 4096):
+        for w in (known, unknown):
+            rows = _SM90_TABLES.get(tuple(w.shape), _SM90_TABLES[None])
+            row = next(r for r in rows if r[0] >= M)
+            cfg = _bucket_config(M, w)
+            assert (cfg.tile_m, cfg.tile_n, cfg.cluster_m, cfg.cluster_n) == row[1:5]
+            assert cfg.pingpong == row[5] and cfg.device_capacity == 9
+    # QuACK caches launches for a pinned config by id(config): one object per row.
+    assert _bucket_config(129, known) is _bucket_config(256, known)
+    assert _bucket_config(1000, known) is _bucket_config(5000, known)
+    assert _bucket_config(100, known) is not _bucket_config(1000, known)
+    assert _bucket_config(200, unknown) is _bucket_config(250, unknown)
+    assert _bucket_config(200) is _bucket_config(250, unknown)
