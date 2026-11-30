@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import hashlib
 import os
+import tempfile
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -111,9 +112,10 @@ class ECExampleConnector(ECConnectorBase):
                 mm_data.mm_hash, create_folder=False
             )
             with gpu_sync_allowed():
-                ec_cache = safetensors.torch.load_file(filename, device=device)[
-                    "ec_cache"
-                ]
+                fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as cache_file:
+                    ec_cache = safetensors.torch.load(cache_file.read())["ec_cache"]
+                ec_cache = ec_cache.to(device)
             encoder_cache[mm_data.mm_hash] = ec_cache
             logger.debug("Success load encoder cache for hash %s", mm_data.mm_hash)
 
@@ -141,7 +143,11 @@ class ECExampleConnector(ECConnectorBase):
         ec_cache = encoder_cache[mm_hash]
         with gpu_sync_allowed():
             tensors = {"ec_cache": ec_cache.detach().cpu()}
-        safetensors.torch.save_file(tensors, filename)
+        # Publish by replacing the directory entry without opening it for writing.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(filename)) as tmpdir:
+            temporary_path = os.path.join(tmpdir, os.path.basename(filename))
+            safetensors.torch.save_file(tensors, temporary_path)
+            os.replace(temporary_path, filename)
         logger.debug("Save cache successful for mm_hash %s", mm_hash)
 
     def has_cache_item(
@@ -263,4 +269,7 @@ class ECExampleConnector(ECConnectorBase):
             if _uses_legacy_cache_path(mm_hash)
             else "encoder_cache.v2.safetensors"
         )
-        return os.path.join(foldername, filename)
+        path = os.path.join(foldername, filename)
+        if os.path.islink(path):
+            raise ValueError("Encoder-cache file must not be a symlink")
+        return path
