@@ -281,7 +281,20 @@ class IndexerDecodeLocalizer:
             return None
         key = (kv.data_ptr(), tuple(kv.shape), tuple(kv.stride()))
         if key != self._key:
-            self._key = key
+            prev, self._key = self._key, key
+            if (
+                prev is not None
+                and self._dom_table is not None
+                and prev[0] == key[0]
+                and prev[2] == key[2]
+                and prev[1][1:] == key[1][1:]
+                and key[1][0] <= prev[1][0]
+            ):
+                # The view shrank to the final commit: its pages keep their
+                # addresses, so the table's prefix holds. Rebuilding would
+                # allocate at runtime, with the device full.
+                self._dom_table = self._dom_table[: key[1][0]]
+                return self._dom_table
             self._dom_table = page_domain_table(kv)
             if self._dom_table is not None:
                 self._dom_plan = page_domain_plan(kv)
