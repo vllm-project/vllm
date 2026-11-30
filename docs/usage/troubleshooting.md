@@ -91,7 +91,9 @@ The DP coordinator's `Received stats for out-of-order step` diagnostic is logged
 After generation finishes, long tool calls and reasoning output can still take
 CPU time to parse. Non-streaming `/v1/chat/completions` requests parse outside
 the API event loop, with one parsing job at a time per chat-serving instance.
-Concurrent responses can wait for earlier parsing jobs to finish. Parsing shares
+Concurrent responses can wait for earlier parsing jobs to finish. Cancelling a
+request cancels its parsing job if it has not started. Already-running parsing
+finishes before another parsing job is admitted. Parsing shares
 the renderer pool; with a single renderer worker, tokenization also waits for
 parsing to finish. Reducing `max_tokens` bounds the generated output that needs
 parsing; adding GPU memory does not accelerate this CPU work.

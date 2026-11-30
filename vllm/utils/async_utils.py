@@ -51,8 +51,8 @@ def make_async_with_semaphore(
 ) -> Callable[P, Awaitable[T]]:
     """Offload blocking work while bounding submitted, unfinished calls.
 
-    Cancelling a waiter does not release its slot until its worker finishes.
-    Waiting calls can be cancelled before they are submitted to the executor.
+    Cancellation skips work that has not started, including queued executor jobs.
+    Running workers retain their slots until completion, even after cancellation.
     The function must be thread safe. By default, use the thread pool's size;
     other executor implementations require an explicit `max_concurrency`.
     """
@@ -74,13 +74,18 @@ def make_async_with_semaphore(
         await semaphore.acquire()
         try:
             loop = asyncio.get_running_loop()
-            future = loop.run_in_executor(executor, partial(func, *args, **kwargs))
+            worker = executor.submit(partial(func, *args, **kwargs))
+            future = asyncio.wrap_future(worker, loop=loop)
         except BaseException:
             semaphore.release()
             raise
         future.add_done_callback(release)
-        # Cancelling an asyncio executor future does not stop its thread.
-        return await asyncio.shield(future)
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # Cancel queued work, but retain running workers' slots until done.
+            worker.cancel()
+            raise
 
     return _async_wrapper
 

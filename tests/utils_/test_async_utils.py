@@ -126,6 +126,54 @@ async def test_cancelled_worker_keeps_capacity_until_finished(worker_raises, wor
 
 
 @pytest.mark.asyncio
+async def test_cancelled_queued_worker_does_not_run():
+    """A cancelled parse queued behind renderer work must not delay live work."""
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    entered = asyncio.Event()
+    release = Event()
+    calls = []
+
+    def renderer_work() -> None:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5), "Renderer was not released"
+
+    def parse(value: str) -> str:
+        calls.append(value)
+        return value
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        renderer = executor.submit(renderer_work)
+        run = make_async_with_semaphore(parse, executor)
+        queued = None
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+
+            async def queued_parse() -> str:
+                entered.set()
+                return await run("cancelled")
+
+            queued = asyncio.create_task(queued_parse())
+            # With a free permit, run submits before yielding to this waiter.
+            await asyncio.wait_for(entered.wait(), 5)
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+
+            live_renderer = executor.submit(calls.append, "renderer")
+            release.set()
+            await asyncio.wait_for(asyncio.wrap_future(live_renderer), 5)
+            assert await asyncio.wait_for(run("live"), 5) == "live"
+            assert calls == ["renderer", "live"]
+        finally:
+            release.set()
+            if queued is not None:
+                queued.cancel()
+                await asyncio.gather(queued, return_exceptions=True)
+            await asyncio.wait_for(asyncio.wrap_future(renderer), 5)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_semaphore_waiter_does_not_run():
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
