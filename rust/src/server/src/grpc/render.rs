@@ -328,6 +328,12 @@ async fn derender_stream(
     let Some(pb::derender_start::Context::Request(request)) = context else {
         return Err(Status::invalid_argument("`start.request` is required"));
     };
+    // `Render` never returns an empty prompt.
+    if prompt_token_ids.is_empty() {
+        return Err(Status::invalid_argument(
+            "`start.prompt_token_ids` must not be empty",
+        ));
+    }
     check_chat_api(request.api)?;
     let RawChat { prepared, stream } = prepare_raw_chat(state, &request.body, headers).await?;
     // `UNIMPLEMENTED` lets a gateway fall back to HTTP for these.
@@ -349,20 +355,28 @@ async fn derender_stream(
         )));
     }
 
+    let PreparedRequest {
+        request_id,
+        response_model,
+        options,
+        chat_request,
+        ..
+    } = prepared;
+    let (end_tx, end_rx) = oneshot::channel();
+    let inbound = DerenderInbound {
+        messages: inbound,
+        stop_strings: chat_request.decode_options.stop_strings.clone().unwrap_or_default(),
+        requested_logprobs: options.requested_logprobs,
+        end_tx: Some(end_tx),
+    };
     let context = ChatOutputContext {
-        request_id: prepared.request_id.clone(),
-        response_model: prepared.response_model.clone(),
-        options: prepared.options.clone(),
+        request_id,
+        response_model,
+        options,
         created: unix_timestamp(),
         system_fingerprint: state.system_fingerprint(),
         api_server_options: state.api_server_options(),
         count_reasoning_tokens: state.counts_reasoning_tokens(),
-    };
-    let (end_tx, end_rx) = oneshot::channel();
-    let inbound = DerenderInbound {
-        messages: inbound,
-        stop_strings: prepared.chat_request.decode_options.stop_strings.clone().unwrap_or_default(),
-        end_tx: Some(end_tx),
     };
     let chunks = stream::unfold(Some(inbound), |inbound| async move {
         let mut inbound = inbound?;
@@ -385,7 +399,7 @@ async fn derender_stream(
     let events = state
         .chat_processor()
         .detokenize_stream(
-            prepared.chat_request.clone(),
+            chat_request,
             state.text_processor(),
             prompt_token_ids,
             chunks,
@@ -441,6 +455,9 @@ struct DerenderInbound {
     messages: Streaming<pb::DerenderStreamRequest>,
     /// The `stop` of the rendered request.
     stop_strings: Vec<String>,
+    /// Whether the body sets `logprobs`, so each output with tokens must carry
+    /// them.
+    requested_logprobs: bool,
     /// Reports how the chunks ended to the response stream: the finish info of
     /// GenerateStream, or the input error that ended them early in place of the
     /// resulting unfinished-output error.
@@ -482,6 +499,12 @@ impl DerenderInbound {
                 output.index
             )));
         }
+        if output.token_ids.is_empty() && output.num_tokens > 0 {
+            return Err(Status::internal(
+                "output has `num_tokens` and no `token_ids`: set \
+                 `response.output_token_ids` on the GenerateRequest",
+            ));
+        }
         if let Some(stop) = reported_stop_string(&output)
             && !self.stop_strings.contains(stop)
         {
@@ -491,6 +514,12 @@ impl DerenderInbound {
         }
         let finish_info = output.finish_info.clone();
         let chunk = chunk_from_proto(output)?;
+        if self.requested_logprobs && chunk.logprobs.is_none() && !chunk.token_ids.is_empty() {
+            return Err(Status::internal(
+                "the body requested logprobs but the output has none: set \
+                 `response.output_logprobs` on the GenerateRequest",
+            ));
+        }
         if chunk.finish_reason.is_some()
             && let Some(finish_info) = finish_info
         {
@@ -575,6 +604,7 @@ async fn derender_sse_responses(
 ) -> Result<(), Status> {
     // The cap only bounds the size of one response.
     let mut chunks = chunks.ready_chunks(64);
+    let mut finished = Vec::new();
     while let Some(batch) = chunks.next().await {
         let mut events = Vec::new();
         for chunk in batch {
@@ -593,6 +623,11 @@ async fn derender_sse_responses(
                 }
             }
         }
+        // Fail on a finish that disagrees with the decoded output before the
+        // terminal chunk goes out, so the client never sees a complete answer.
+        if finished.is_empty() {
+            finished = end.finished()?;
+        }
         if !events.is_empty() {
             y.yield_ok(events_response(events, Vec::new())).await;
         }
@@ -600,7 +635,7 @@ async fn derender_sse_responses(
     if let Some(status) = end.input_error() {
         return Err(status);
     }
-    y.yield_ok(events_response(SSE_DONE_FRAME.to_vec(), end.finished()?)).await;
+    y.yield_ok(events_response(SSE_DONE_FRAME.to_vec(), finished)).await;
     Ok(())
 }
 

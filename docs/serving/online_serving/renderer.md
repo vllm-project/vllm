@@ -97,14 +97,16 @@ forward to the client as is.
 Set `response.output_token_ids = true` on the `GenerateRequest`:
 `DerenderStream` decodes `token_ids` and does not read `text`. When the body
 sets `logprobs`, also set `response.output_logprobs`, and when it sets
-`top_logprobs`, set `response.output_candidates`. The `stop`
-strings of the `GenerateRequest` must match the body's `stop`, because the
-stream applies the same stop matching as the worker. It rejects a stop string
-the body does not list, and one that differs from where its own decoding
-stops, since that means the two sides decoded different text.
+`top_logprobs`, set `response.output_candidates`. With `response.output_text`
+left true (the default), the `stop_strings` of the `GenerateRequest` must match
+the body's `stop` because the stream applies the same stop matching as the
+worker. It rejects a stop string the body does not list, and one that differs
+from where its own decoding stops, since that means the two sides decoded
+different text.
 
-If the worker does not match stop strings (`response.output_text = false`),
-`DerenderStream` matches them itself, ends the output at the match, and reports
+With `response.output_text = false`, leave `stop_strings` empty on the
+`GenerateRequest`, as `inference.proto` requires. `DerenderStream` then matches
+the body's `stop` itself, ends the output at the match, and reports
 the `stop_string` in `finished`. The worker never sent it, so cancel
 `GenerateStream` when you see it.
 
@@ -119,14 +121,16 @@ no headers. `DerenderStream` reports no per-request metrics.
 A request the body itself makes invalid fails with `INVALID_ARGUMENT`, which a
 gateway can return to the client as HTTP 400. `GenerateStream` output that
 `DerenderStream` cannot use, such as a stream that closes before a finished
-output or a stop string the body does not list, fails with `INTERNAL`. As on
+output, an output without the `token_ids` or logprobs it needs, or a stop string
+the body does not list, fails with `INTERNAL`. As on
 the HTTP route, the `x-request-id` metadata sets the response `id`
 (`chatcmpl-<x-request-id>`).
 
 The render server uses default response options, so the output can differ from
 a `vllm serve` started with `--enable-prompt-tokens-details` or
 `--enable-force-include-usage`: `usage.prompt_tokens_details` is not returned,
-and usage is only streamed when the body asks for it.
+and usage is only streamed when the body asks for it. The render server has no
+fingerprint, so `system_fingerprint` is `null`.
 
 ## Get Responses prompt token IDs
 

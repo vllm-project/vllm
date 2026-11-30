@@ -189,7 +189,12 @@ pub(crate) async fn lower_chat_render_request<S: RenderContext>(
     let request_context =
         resolve_request_context(headers, "chatcmpl-", body.request_id.as_deref())?;
 
-    let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    let mut prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    // The render server accepts adapter names without resolving the adapter,
+    // so report the adapter as the engine-backed server does.
+    if lora_resolution.lora_request.is_none() && lora_resolution.model_names.is_adapter(&model) {
+        prepared.response_model = model.clone();
+    }
     validate_max_output_tokens(
         "max_completion_tokens",
         prepared.chat_request.sampling_params.max_tokens,
