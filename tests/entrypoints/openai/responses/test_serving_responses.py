@@ -32,7 +32,7 @@ from openai.types.responses.tool import (
     Mcp,
     Tool,
 )
-from openai_harmony import Conversation, Role
+from openai_harmony import Author, Conversation, Role
 from openai_harmony import Message as OpenAIHarmonyMessage
 from pydantic import ValidationError
 from starlette.requests import Request
@@ -2652,6 +2652,180 @@ async def test_harmony_streaming_parallel_tool_calls(parallel_tool_calls, num_ca
         assert done.type == "response.output_item.done"
         assert (done.item.id, done.item.call_id) == (item.id, item.call_id)
         assert (done.item.name, done.item.arguments) == (item.name, item.arguments)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_harmony_parallel_tool_calls_false_omits_skipped_call_from_stored_history(
+    stream: bool,
+):
+    class TokenOnlyHarmonyParser(HarmonyParser):
+        reasoning_parser_cls = None
+        tool_parser_cls = None
+
+    serving = _make_serving_instance(model_type="gpt_oss")
+    serving.model_config.max_model_len = 4096
+    serving.enable_store = True
+    encoding = get_encoding()
+    renderer = _new_online_renderer()
+    renderer.use_harmony = True
+    renderer.model_config = serving.model_config
+    renderer.renderer = MagicMock(tokenizer=encoding)
+    serving.online_renderer = renderer
+
+    calls = [
+        ("get_weather", '{"city": "Paris"}'),
+        ("get_forecast", '{"city": "Berlin"}'),
+    ]
+    tools = [{"type": "function", "name": name, "parameters": {}} for name, _ in calls]
+    request1 = ResponsesRequest(
+        input="hi",
+        tools=tools,
+        parallel_tool_calls=False,
+        stream=stream,
+        store=True,
+        enable_response_messages=True,
+    )
+    init_render = await serving._render_resolved_response_inputs(
+        request1, prev_response=None
+    )
+    assert not isinstance(init_render, ErrorResponse)
+    init_messages = init_render.messages
+    serving.msg_store[request1.request_id] = init_messages
+
+    context = HarmonyContext(
+        messages=init_messages,
+        available_tools=[],
+        function_tool_names=frozenset(name for name, _ in calls),
+        response_parser=TokenOnlyHarmonyParser(encoding),
+        request=request1,
+    )
+    prompt = OpenAIHarmonyMessage.from_role_and_content(Role.USER, "hi")
+    prompt_tokens = encoding.render_conversation_for_completion(
+        Conversation.from_messages([prompt]), Role.ASSISTANT
+    )
+    generated_messages = [
+        prompt,
+        _harmony_msg("analysis", "Need weather first."),
+        _harmony_msg("commentary", calls[0][1], "functions.get_weather"),
+        _harmony_msg("commentary", calls[1][1], "get_forecast"),
+    ]
+    tokens = encoding.render_conversation(
+        Conversation.from_messages(generated_messages)
+    )
+    assert tokens[: len(prompt_tokens)] == prompt_tokens
+    output_tokens = tokens[len(prompt_tokens) :]
+
+    # Include a non-assistant tool message to ensure non-output messages stay stored.
+    builtin_tool_msg = (
+        OpenAIHarmonyMessage.from_author_and_content(
+            Author(role=Role.TOOL, name="browser.search"), "cached-note"
+        )
+        .with_channel("commentary")
+        .with_recipient("assistant")
+    )
+
+    async def result_generator():
+        context.append_tool_output([builtin_tool_msg])
+        if stream:
+            for token_id in output_tokens:
+                context.append_output(_make_request_output("", [token_id]))
+                yield context
+        else:
+            context.append_output(_make_request_output("", output_tokens))
+            yield context
+
+    if stream:
+        events = [
+            event
+            async for event in serving.responses_stream_generator(
+                request=request1,
+                sampling_params=SamplingParams(max_tokens=64),
+                result_generator=result_generator(),
+                context=context,
+                model_name="test-model",
+                tokenizer=encoding,
+                request_metadata=RequestResponseMetadata(request_id="req1"),
+            )
+        ]
+        assert events[-1].type == "response.completed"
+        response1 = events[-1].response
+    else:
+        response1 = await serving.responses_full_generator(
+            request=request1,
+            sampling_params=SamplingParams(max_tokens=64),
+            result_generator=result_generator(),
+            context=context,
+            model_name="test-model",
+            tokenizer=encoding,
+            request_metadata=RequestResponseMetadata(request_id="req1"),
+        )
+        assert isinstance(response1, ResponsesResponse)
+
+    assert [item.type for item in response1.output] == ["reasoning", "function_call"]
+    first_call = response1.output[1]
+    assert first_call.name == "get_weather"
+
+    # Stored messages and output_messages must drop the skipped second call
+    # while keeping the non-assistant tool message and the first call.
+    stored_msgs = serving.msg_store[response1.id]
+    assert builtin_tool_msg in stored_msgs
+    assert not any(
+        msg.recipient in ("get_forecast", "functions.get_forecast")
+        for msg in stored_msgs
+    )
+    assert response1.output_messages is not None
+    assert not any(
+        msg.recipient in ("get_forecast", "functions.get_forecast")
+        for msg in response1.output_messages
+    )
+
+    # Replaying via previous_response_id must match explicit output replay
+    # and omit the skipped call from the rendered next-turn prompt.
+    tool_output_item = {
+        "type": "function_call_output",
+        "call_id": first_call.call_id,
+        "output": '{"temp": 20}',
+    }
+    followup_stored = ResponsesRequest(
+        input=[tool_output_item],
+        previous_response_id=response1.id,
+        tools=tools,
+        parallel_tool_calls=False,
+        store=True,
+    )
+    stored_render = await serving._render_resolved_response_inputs(
+        followup_stored,
+        prev_response=serving.response_store[response1.id],
+    )
+    assert not isinstance(stored_render, ErrorResponse)
+
+    followup_explicit = ResponsesRequest(
+        input=[
+            {"role": "user", "content": "hi"},
+            *response1.output,
+            tool_output_item,
+        ],
+        tools=tools,
+        parallel_tool_calls=False,
+        store=False,
+    )
+    explicit_render = await serving._render_resolved_response_inputs(
+        followup_explicit,
+        prev_response=None,
+    )
+    assert not isinstance(explicit_render, ErrorResponse)
+
+    for render_res in (stored_render, explicit_render):
+        rendered_text = encoding.decode(render_res.engine_input["prompt_token_ids"])
+        assert "get_weather" in rendered_text
+        assert "Paris" in rendered_text
+        assert '{"temp": 20}' in rendered_text
+        assert "Berlin" not in rendered_text
+        assert not any(
+            msg.recipient in ("get_forecast", "functions.get_forecast")
+            for msg in render_res.messages
+        )
 
 
 @pytest.mark.asyncio

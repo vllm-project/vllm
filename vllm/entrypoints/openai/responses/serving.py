@@ -796,6 +796,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         if self.use_harmony:
             assert isinstance(context, HarmonyContext)
             output = []
+            kept_harmony_msgs = []
             function_call_seen = False
             harmony_msgs = context.messages[context.num_init_messages :]
             # Streamed messages are a subsequence of harmony_msgs, in order.
@@ -817,6 +818,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 if next_streamed is not None and next_streamed[0] is msg:
                     reuse_streamed_item_ids(items, next_streamed[1])
                     next_streamed = next(streamed, None)
+                kept_items = []
                 for item in items:
                     if (
                         request.parallel_tool_calls is False
@@ -825,7 +827,22 @@ class OpenAIServingResponses(GenerateBaseServing):
                         if function_call_seen:
                             continue
                         function_call_seen = True
-                    output.append(item)
+                    kept_items.append(item)
+                output.extend(kept_items)
+                if items and not kept_items:
+                    continue
+                if len(kept_items) < len(items):
+                    msg = msg.model_copy(
+                        update={"content": msg.content[: len(kept_items)]}
+                    )
+                kept_harmony_msgs.append(msg)
+
+            if len(kept_harmony_msgs) != len(harmony_msgs) or any(
+                kept is not orig for kept, orig in zip(kept_harmony_msgs, harmony_msgs)
+            ):
+                # Keep context.messages (aliased by msg_store when store=True)
+                # and output_messages aligned with the filtered response output.
+                context.messages[context.num_init_messages :] = kept_harmony_msgs
 
             if request.enable_response_messages:
                 input_messages = context.messages[: context.num_init_messages]
