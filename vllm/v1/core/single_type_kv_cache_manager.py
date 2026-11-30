@@ -2878,7 +2878,7 @@ class MambaManager(SingleTypeKVCacheManager):
         - block 1 (ends at 256) keeps the resumed state at 192;
         - block 2 (ends at 384) gets the checkpoint at 448.
         """
-        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        prefill_end = request.prefill_end
         if query_start + 1 >= prefill_end:
             # A decode row (or a one-token prompt tail, padded as one) exports
             # no checkpoint.

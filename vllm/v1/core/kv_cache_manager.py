@@ -572,9 +572,8 @@ class KVCacheManager:
         ):
             watermark_blocks = self.watermark_blocks
 
-        # Matches the scheduler's own prefill boundary: `num_tokens - 1`
-        # extends it to resumed requests replaying their output tokens.
-        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        # Matches the scheduler's own prefill boundary.
+        prefill_end = request.prefill_end
 
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
