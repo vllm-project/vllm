@@ -28,11 +28,16 @@ COLUMNS = 16  # hidden columns per CTA (MMA M=16)
 THREADS = 32 * STREAMS  # one warp per stream
 GROUP_ROWS = 8  # token rows per MMA (MMA N=8)
 MAX_ROWS = 64
-# Largest M dispatched here when a fused large-M kernel takes over above it.
-# Measured on B300 and H200 (wins or ties the unfused chain through M=48 on
-# both); the kernel also runs on other SM80+ GPUs, unmeasured.
-DISPATCH_MAX_M = 48
 _DTYPES = {torch.bfloat16: BFloat16, torch.float16: Float16}
+
+
+def dispatch_max_m() -> int:
+    """Largest M dispatched here, from the decode chain (PDL span through the
+    next GEMM). B300: about 5% faster than tcgen05 hc_up_gate_mix through
+    M=32, tied to M=44. H200: faster than F.linear + hc_gate_mix through M=16,
+    tied to M=32. Ties go to the large-M path. Other SM80+ GPUs: unmeasured,
+    H200's value."""
+    return 32 if current_platform.is_device_capability_family(100) else 16
 
 
 def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:

@@ -184,9 +184,12 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
     return out
 
 
-# On B300 the fused kernel beats the GEMM + hc_gate_mix chain from M ~ 32
-# on (CUPTI, cold L2): 5.5x at M=32, ~5x at M=192.
-MIN_FUSED_UP_M = 48
+# First M for the fused kernel, from the decode chain (PDL span through the
+# next GEMM). B300: tcgen05 beats F.linear + hc_gate_mix from M=16 (1.02x)
+# through M=8192 (1.16-1.26x). H200: the Triton kernel runs at 0.98-1.03x of
+# it from M=48 to 8192.
+SM100_MIN_FUSED_UP_M = 16
+SM90_MIN_FUSED_UP_M = 48
 
 
 # Benchmarked on the full PDL chain (not isolated kernels), so the crossover

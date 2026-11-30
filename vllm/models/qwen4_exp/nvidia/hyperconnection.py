@@ -40,8 +40,9 @@ from ..common.hyperconnection import (
 from .ops.cute_dsl import hc_up_gate_mix as cutedsl_up
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
 from .ops.hc import (
-    MIN_FUSED_UP_M,
+    SM90_MIN_FUSED_UP_M,
     SM100_DOWN_MIN_M,
+    SM100_MIN_FUSED_UP_M,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
@@ -148,18 +149,17 @@ class GatedResidual(nn.Module):
         self._use_hc_up_gate_mix = not envs.VLLM_BATCH_INVARIANT and (
             hc_up_gate_mix_supported(self.input_mix_weight_up.weight, self.hc_count)
         )
-        # Small M takes the CuTe-DSL kernel, up to where a fused large-M kernel
-        # (from MIN_FUSED_UP_M) takes over, else up to the kernel's limit.
+        self._fused_up_min_m = (
+            SM100_MIN_FUSED_UP_M
+            if current_platform.is_device_capability_family(100)
+            else SM90_MIN_FUSED_UP_M
+        )
         w_up = self.input_mix_weight_up.weight
         self._cutedsl_up_max_m = 0
         if not envs.VLLM_BATCH_INVARIANT and cutedsl_up.hc_up_gate_mix_supported(
             w_up, self.hc_count
         ):
-            self._cutedsl_up_max_m = (
-                cutedsl_up.DISPATCH_MAX_M
-                if self._use_hc_up_gate_mix
-                else cutedsl_up.MAX_ROWS
-            )
+            self._cutedsl_up_max_m = cutedsl_up.dispatch_max_m()
             cutedsl_up.hc_up_gate_mix.register_warmup(
                 self.hidden_size,
                 self.hc_lowrank,
@@ -209,7 +209,7 @@ class GatedResidual(nn.Module):
             w_up = self.input_mix_weight_up.weight
             if 0 < num_tokens <= self._cutedsl_up_max_m:
                 return cutedsl_up.hc_up_gate_mix(lowrank, xn, w_up)
-            if self._use_hc_up_gate_mix and num_tokens >= MIN_FUSED_UP_M:
+            if self._use_hc_up_gate_mix and num_tokens >= self._fused_up_min_m:
                 return hc_up_gate_mix(lowrank, xn, w_up)
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
