@@ -216,6 +216,130 @@ def test_prepare_groups_query_metadata():
 
 
 @requires_cuda
+@pytest.mark.parametrize("three_axis", [False, True])
+@pytest.mark.parametrize("use_graph", [False, True])
+def test_indexpool_pcp_preserves_groups_and_tail_across_chunks(three_axis, use_graph):
+    """Replayed global writes preserve split groups, MRoPE and strided tail pages."""
+    from vllm.models.hy_v4_flash.nvidia.indexpool_prepare import (
+        prepare_groups,
+        write_tails,
+    )
+    from vllm.v1.attention.ops.pcp import PCPTokenMapping
+
+    ratio, ring, batch = 4, 4, 3
+    table = torch.tensor([[3], [1], [2]], dtype=torch.int32, device="cuda")
+    pool_table = torch.arange(3, device="cuda", dtype=torch.int32)[:, None]
+    expected_tail = torch.zeros(4, ring, 131, device="cuda")
+    # Cache pages have padding between blocks; flattening would copy them.
+    storage = torch.full((4, ring + 3, 131), -73.0, device="cuda")
+    actual_tail = storage[:, :ring]
+    actual_tail.zero_()
+    capacity = 22
+    mapping = PCPTokenMapping(
+        torch.zeros(capacity, dtype=torch.long, device="cuda"),
+        torch.zeros(capacity, dtype=torch.bool, device="cuda"),
+    )
+    key_buffer = torch.zeros(capacity, 128, dtype=torch.bfloat16, device="cuda")
+    position_buffer = torch.zeros(
+        (capacity, 3) if three_axis else (capacity,), dtype=torch.long, device="cuda"
+    )
+    starts_buffer = torch.zeros(batch + 1, dtype=torch.int32, device="cuda")
+    lengths_buffer = torch.zeros(batch, dtype=torch.int32, device="cuda")
+
+    def run():
+        restored_keys = mapping.restore(key_buffer)
+        restored_positions = mapping.restore(position_buffer).movedim(0, -1)
+        result = prepare_groups(
+            restored_keys,
+            restored_positions,
+            actual_tail,
+            table,
+            pool_table,
+            starts_buffer,
+            lengths_buffer,
+            capacity,
+            ratio,
+        )
+        write_tails(
+            restored_keys,
+            restored_positions,
+            actual_tail,
+            table,
+            starts_buffer,
+            lengths_buffer,
+        )
+        return result
+
+    if use_graph:
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+    contexts = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    for query_lens in ([13, 7, 1], [5, 1, 9], [1, 1, 0], [0, 0, 1]):
+        lens = torch.tensor(query_lens, dtype=torch.int32, device="cuda")
+        starts = torch.cat((lens.new_zeros(1), lens.cumsum(0).int()))
+        tokens = sum(query_lens)
+        requests = torch.repeat_interleave(torch.arange(batch, device="cuda"), lens)
+        logical = (
+            contexts[requests] + torch.arange(tokens, device="cuda") - starts[requests]
+        )
+        positions = logical
+        if three_axis:
+            positions = torch.stack((logical, logical * 2, logical * 3))
+        keys = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16)
+        lengths = contexts + lens
+        raw, coords, owners, groups, active, *_ = prepare_groups(
+            keys,
+            positions,
+            expected_tail,
+            table,
+            pool_table,
+            starts,
+            lengths,
+            tokens,
+            ratio,
+        )
+
+        # Alternating rows put every complete group across two ranks.
+        # Equal-sized rank buffers include padding, and the final step is idle
+        # on rank 1. The graph's input and write capacity stay fixed.
+        rank_tokens = capacity // 2
+        order = torch.full((2, rank_tokens), -1, dtype=torch.long, device="cuda")
+        for rank in range(2):
+            rows = torch.arange(rank, tokens, 2, device="cuda")
+            order[rank, : rows.numel()] = rows
+        order = order.flatten()
+        key_buffer.copy_(keys[order.clamp(min=0)])
+        position_buffer.copy_(positions[..., order.clamp(min=0)].movedim(-1, 0))
+        mapping.restore_indices.zero_()
+        mapping.restore_indices[order[order >= 0]] = torch.arange(
+            capacity, device="cuda"
+        )[order >= 0]
+        mapping.restore_mask.copy_(torch.arange(capacity, device="cuda") < tokens)
+        starts_buffer.copy_(starts)
+        lengths_buffer.copy_(lengths)
+        if use_graph:
+            graph.replay()
+            result = captured
+        else:
+            result = run()
+        actual_raw, actual_coords, actual_owners, actual_groups, actual_live, *_ = (
+            result
+        )
+        torch.testing.assert_close(actual_owners[actual_live], owners[active])
+        torch.testing.assert_close(actual_groups[actual_live], groups[active])
+        torch.testing.assert_close(actual_raw[actual_live], raw[active], rtol=0, atol=0)
+        torch.testing.assert_close(
+            actual_coords[..., actual_live], coords[..., active], rtol=0, atol=0
+        )
+        write_tails(keys, positions, expected_tail, table, starts, lengths)
+        torch.testing.assert_close(actual_tail, expected_tail, rtol=0, atol=0)
+        assert (storage[:, ring:] == -73).all()
+        contexts = lengths
+
+
+@requires_cuda
 def test_window_indices():
     from vllm.models.hy_v4_flash.nvidia.swa import _window_indices_kernel
     from vllm.triton_utils import triton

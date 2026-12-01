@@ -40,6 +40,7 @@ class HYV4FlashModelMixin(nn.Module):
     get_expert_mapping: Callable[[], list[tuple[str, str, int, str]]]
 
     def init_engram(self, vllm_config: VllmConfig, prefix: str) -> None:
+        self.config.verify_parallel_config(vllm_config.parallel_config)
         self.loaded_parts: dict[str, set[Any]] = {}
         self.engram_hash: FlashNgramHashState | None = None
         self.local_engram_layer_ids = [

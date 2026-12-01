@@ -1,11 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import dataclass
+
 import torch
 
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tp_group,
 )
+
+
+@dataclass
+class PCPTokenMapping:
+    """Restore rank-major tokens to a padded global causal batch."""
+
+    restore_indices: torch.Tensor
+    restore_mask: torch.Tensor
+
+    def restore(self, gathered: torch.Tensor) -> torch.Tensor:
+        mask_shape = (-1,) + (1,) * (gathered.ndim - 1)
+        return gathered.index_select(0, self.restore_indices).masked_fill(
+            ~self.restore_mask.view(mask_shape), 0
+        )
+
+
+def pcp_causal_gather(tokens: torch.Tensor, mapping: PCPTokenMapping) -> torch.Tensor:
+    return mapping.restore(get_pcp_group().all_gather(tokens.contiguous(), dim=0))
 
 
 def _gather_prefill_cache_inputs(

@@ -24,10 +24,11 @@ from vllm.utils.deep_gemm import (
 )
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
+from vllm.v1.attention.ops.pcp import pcp_causal_gather
 
 from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolCache, IndexPoolMetadata
 from .indexpool_ops import pool_quantize_write, quantize_query, select_expand_groups
-from .indexpool_prepare import prepare_groups, write_tails
+from .indexpool_prepare import prepare_pool_groups, prepare_query_metadata, write_tails
 
 
 class FlashCompressedIndexer(nn.Module):
@@ -107,7 +108,7 @@ class FlashCompressedIndexer(nn.Module):
         ):
             raise TypeError("IndexPool cache metadata has an incompatible type")
         tokens = km.num_actual_tokens
-        if tokens == 0 or km.seq_lens.numel() == 0:
+        if km.write_metadata is None and (tokens == 0 or km.seq_lens.numel() == 0):
             return output.fill_(-1)
         # Scoring rows below `tokens` are fully written, padding included.
         if tokens < output.shape[0]:
@@ -116,27 +117,21 @@ class FlashCompressedIndexer(nn.Module):
             self.token_key_projection(hidden_states)[0]
         ).bfloat16()
         cache, tail = self.k_cache.kv_cache, self.tail_cache.kv_cache
-        (
-            raw,
-            group_positions,
-            group_owner,
-            groups,
-            group_live,
-            owner,
-            logical,
-            upper,
-            score_lengths,
-            token_table,
-            live,
-        ) = prepare_groups(
-            keys,
-            positions,
+        cache_keys, cache_positions = keys, positions
+        write_km, write_tm = km.write_metadata or km, tm.write_metadata or tm
+        if km.pcp is not None:
+            cache_keys = pcp_causal_gather(keys, km.pcp)
+            cache_positions = pcp_causal_gather(
+                positions.movedim(-1, 0), km.pcp
+            ).movedim(0, -1)
+        raw, group_positions, group_owner, groups, group_live = prepare_pool_groups(
+            cache_keys,
+            cache_positions,
             tail,
-            tm.block_table,
-            km.block_table,
-            km.query_start_loc,
-            km.seq_lens,
-            tokens,
+            write_tm.block_table,
+            write_km.query_start_loc,
+            write_km.seq_lens,
+            write_km.num_actual_tokens,
             self.ratio,
         )
         if raw.shape[0]:
@@ -148,14 +143,26 @@ class FlashCompressedIndexer(nn.Module):
                 group_positions,
                 self.rope_parameters,
                 cache,
-                km.block_table,
+                write_km.block_table,
                 group_owner,
                 groups,
                 group_live,
                 mqa_logits_use_mx_scales(),
             )
         write_tails(
-            keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens
+            cache_keys,
+            cache_positions,
+            tail,
+            write_tm.block_table,
+            write_km.query_start_loc,
+            write_km.seq_lens,
+        )
+        if tokens == 0:
+            return output.fill_(-1)
+        owner, logical, upper, score_lengths, token_table, live = (
+            prepare_query_metadata(
+                km.block_table, km.query_start_loc, km.seq_lens, tokens, self.ratio
+            )
         )
         quant_q, weights = quantize_query(
             self.query_projection(q_c)[0][:tokens].view(tokens, self.num_heads, 128),
