@@ -20,7 +20,7 @@ use crate::routes::openai::utils::structured_outputs::ResponseFormat;
 use crate::routes::openai::utils::types::{
     ChatLogProbs, ChatMessage, ContentPart, FunctionCallResponse, PromptLogprobs, ReasoningEffort,
     StreamOptions, StreamResponseEnvelope, StringOrArray, Tool, ToolCall, ToolCallDelta,
-    ToolChoice, Usage, default_true, deserialize_request_top_k, deserialize_vllm_xargs,
+    ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
 };
 
 /// vLLM-compatible request type for the Chat Completions API.
@@ -262,8 +262,7 @@ pub struct ChatCompletionRequest {
 
     /// Additional request parameters with string or numeric values for custom
     /// extensions
-    #[serde(default, deserialize_with = "deserialize_vllm_xargs")]
-    pub vllm_xargs: Option<HashMap<String, Value>>,
+    pub vllm_xargs: Option<VllmXargs>,
 
     /// Parameters for detecting repetitive N-gram patterns in output tokens
     pub repetition_detection: Option<RepetitionDetectionParams>,

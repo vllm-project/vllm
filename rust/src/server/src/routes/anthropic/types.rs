@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 
-use crate::routes::openai::utils::types::{deserialize_text_or_list, deserialize_vllm_xargs};
+use crate::routes::openai::utils::types::{VllmXargs, deserialize_text_or_list};
 
 #[derive(Debug, Deserialize)]
 pub(in crate::routes) struct MessagesInput {
@@ -36,8 +36,7 @@ pub(in crate::routes) struct MessagesRequest {
     pub(super) stream: Option<bool>,
     pub(super) cache_salt: Option<String>,
     pub(super) watermarking: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_vllm_xargs")]
-    pub(super) vllm_xargs: Option<HashMap<String, Value>>,
+    pub(super) vllm_xargs: Option<VllmXargs>,
     pub(super) output_format: Option<IgnoredAny>,
     pub(super) kv_transfer_params: Option<IgnoredAny>,
     pub(super) ec_transfer_params: Option<IgnoredAny>,

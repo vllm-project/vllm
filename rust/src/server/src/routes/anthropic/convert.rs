@@ -19,6 +19,7 @@ use super::types::{
 use super::validate::{validate_messages_input, validate_messages_request};
 use crate::error::{ApiError, chat_request_error, invalid_request};
 use crate::lora::LoraModelResolution;
+use crate::routes::openai::utils::types::VllmXargs;
 use crate::utils::{ResolvedRequestContext, resolve_session_id};
 
 pub(super) fn prepare_messages_request(
@@ -27,8 +28,11 @@ pub(super) fn prepare_messages_request(
     mut request_context: ResolvedRequestContext,
 ) -> Result<ChatRequest, ApiError> {
     validate_messages_request(&body)?;
-    request_context.session_id =
-        resolve_session_id(&request_context, None, body.vllm_xargs.as_ref());
+    request_context.session_id = resolve_session_id(
+        &request_context,
+        None,
+        body.vllm_xargs.as_ref().map(VllmXargs::as_map),
+    );
     let mut request = prepare_chat_request(body.input, model, request_context)?;
     request.sampling_params.max_tokens = Some(body.max_tokens);
     request.sampling_params.min_tokens = body.min_tokens;
@@ -36,7 +40,7 @@ pub(super) fn prepare_messages_request(
     request.sampling_params.top_p = body.top_p;
     request.sampling_params.top_k = body.top_k;
     request.sampling_params.watermarking = body.watermarking;
-    request.sampling_params.vllm_xargs = body.vllm_xargs;
+    request.sampling_params.vllm_xargs = body.vllm_xargs.map(VllmXargs::into_inner);
     request.decode_options.stop_strings = body.stop_sequences;
     request.decode_options.min_tokens = body.min_tokens.unwrap_or(0);
     request.intermediate = body.stream == Some(true);

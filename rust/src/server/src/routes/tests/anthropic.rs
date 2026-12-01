@@ -280,10 +280,12 @@ async fn messages_with_media_use_default_mm_lora() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn messages_forwards_watermarking_and_custom_args_to_engine() {
-    let custom_args = json!({"session_id": "body-session", "example_arg": ["label", 42, 0.5]});
     let mut body = messages_request();
     body["watermarking"] = json!(false);
-    body["vllm_xargs"] = custom_args.clone();
+    body["vllm_xargs"] =
+        json!({"session_id": "body-session", "example_arg": ["label", 42, 0.5], "flag": true});
+    let custom_args =
+        json!({"session_id": "body-session", "example_arg": ["label", 42, 0.5], "flag": 1});
     let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
         Arc::new(FakeChatBackend::new()),
         move |request| {
@@ -299,8 +301,8 @@ async fn messages_forwards_watermarking_and_custom_args_to_engine() {
     engine_task.await.unwrap();
 }
 
-/// Like Python, every endpoint takes only strings or numbers, or lists of
-/// those, as `vllm_xargs` values.
+/// Like Python, every endpoint takes only strings, numbers, or booleans, or
+/// lists of those, as `vllm_xargs` values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn custom_args_reject_non_scalar_values_on_every_route() {
@@ -313,11 +315,11 @@ async fn custom_args_reject_non_scalar_values_on_every_route() {
             json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "messages": messages}),
         ),
     ] {
-        body["vllm_xargs"] = json!({"example_arg": [true]});
+        body["vllm_xargs"] = json!({"example_arg": {"nested": 1}});
         let (status, response) = post_json(&mut app, uri, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {response}");
         assert!(
-            response.to_string().contains("must be strings or numbers"),
+            response.to_string().contains("must be a string, number, or boolean"),
             "{uri}: {response}"
         );
     }

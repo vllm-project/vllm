@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
     Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
-    ToolChoiceValue, ToolReference, default_true, deserialize_request_top_k,
-    deserialize_text_or_list, deserialize_vllm_xargs,
+    ToolChoiceValue, ToolReference, VllmXargs, default_true, deserialize_request_top_k,
+    deserialize_text_or_list,
 };
 use itertools::Either;
 use serde::de::{self, Deserializer};
@@ -389,8 +389,7 @@ pub struct ResponsesRequest {
     pub kv_transfer_params: Option<HashMap<String, Value>>,
     #[serde(default)]
     pub ec_transfer_params: Option<HashMap<String, Value>>,
-    #[serde(default, deserialize_with = "deserialize_vllm_xargs")]
-    pub vllm_xargs: Option<HashMap<String, Value>>,
+    pub vllm_xargs: Option<VllmXargs>,
 }
 
 /// One typed input/output item of [`ResponsesInput::Items`].
