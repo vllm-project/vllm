@@ -310,3 +310,27 @@ def test_rocm_batch_invariant_linear_falls_back(monkeypatch):
     quant_method = _rocm_linear_quant_method(monkeypatch, 128, zero_point=True)
 
     assert isinstance(quant_method, AutoAWQLinearMethod)
+
+
+def test_channelwise_row_parallel_misalignment_raises():
+    """group_size=-1 sharded along K must fail loudly, not allocate 0 groups."""
+    from vllm.model_executor.layers.quantization.auto_awq import (
+        AutoAWQConfig,
+        AutoAWQMarlinLinearMethod,
+    )
+
+    quant_config = AutoAWQConfig(
+        weight_bits=4, group_size=-1, zero_point=True, lm_head_quantized=False
+    )
+    method = AutoAWQMarlinLinearMethod(quant_config)
+
+    # Row-parallel layer at TP=2: each rank holds half of K.
+    with pytest.raises(ValueError, match="not aligned"):
+        method.create_weights(
+            torch.nn.Module(),
+            input_size_per_partition=128,
+            output_partition_sizes=[256],
+            input_size=256,
+            output_size=256,
+            params_dtype=torch.float16,
+        )
