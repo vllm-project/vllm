@@ -5,6 +5,7 @@ import contextlib
 import json
 import shlex
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -74,6 +75,46 @@ def _update_run_data(
     return run_data
 
 
+def _load_completed_run(
+    output_path: Path,
+    serve_overrides: ParameterSweepItem,
+    bench_overrides: ParameterSweepItem,
+    run_number: int,
+) -> dict[str, object] | None:
+    failure_path = output_path.with_name(output_path.stem + ".failure.json")
+    try:
+        if failure_path.exists() or not output_path.exists():
+            return None
+        with output_path.open("rb") as f:
+            run_data = json.load(f)
+        if not isinstance(run_data, dict):
+            return None
+    except (OSError, ValueError):
+        return None
+    return _update_run_data(run_data, serve_overrides, bench_overrides, run_number)
+
+
+def _load_completed_runs(
+    base_path: Path,
+    serve_comb: ParameterSweepItem,
+    bench_comb: ParameterSweepItem,
+    num_runs: int,
+) -> list[dict[str, object]]:
+    return [
+        run_data
+        for run_number in range(num_runs)
+        if (
+            run_data := _load_completed_run(
+                _get_comb_run_path(base_path, run_number),
+                serve_comb,
+                bench_comb,
+                run_number,
+            )
+        )
+        is not None
+    ]
+
+
 def run_benchmark(
     server: ServerProcess | None,
     bench_cmd: list[str],
@@ -90,13 +131,13 @@ def run_benchmark(
     print(f"Output file: {output_path}")
 
     failure_path = output_path.with_name(output_path.stem + ".failure.json")
-    if output_path.exists() and not failure_path.exists():
+    completed = _load_completed_run(
+        output_path, serve_overrides, bench_overrides, run_number
+    )
+    if completed is not None:
         print("Found existing results.")
         print("[SKIPPED BENCHMARK]")
-        with output_path.open("rb") as f:
-            return _update_run_data(
-                json.load(f), serve_overrides, bench_overrides, run_number
-            )
+        return completed
 
     if server is None and not dry_run:
         raise ValueError(f"Cannot find completed results at {output_path}")
@@ -173,11 +214,25 @@ def _comb_needs_server(
     serve_comb: ParameterSweepItem,
     bench_combs: ParameterSweep,
     experiment_dir: Path,
+    num_runs: int = 3,
+    warmup_num_prompts: int = 0,
 ):
     for bench_comb in bench_combs:
         base_path = _get_comb_base_path(experiment_dir, serve_comb, bench_comb)
-        if not _get_comb_run_path(base_path, run_number=None).exists() or any(
-            base_path.glob("*.failure.json")
+        if (
+            len(_load_completed_runs(base_path, serve_comb, bench_comb, num_runs))
+            < num_runs
+        ):
+            return True
+        if (
+            warmup_num_prompts > 0
+            and _load_completed_run(
+                base_path / "warmup.json",
+                serve_comb,
+                bench_comb | {"num_prompts": warmup_num_prompts},
+                -1,
+            )
+            is None
         ):
             return True
 
@@ -194,8 +249,12 @@ def server_ctx(
     experiment_dir: Path,
     dry_run: bool,
     server_ready_timeout: int = 300,
+    num_runs: int = 3,
+    warmup_num_prompts: int = 0,
 ):
-    if not _comb_needs_server(serve_comb, bench_params, experiment_dir):
+    if not _comb_needs_server(
+        serve_comb, bench_params, experiment_dir, num_runs, warmup_num_prompts
+    ):
         return contextlib.nullcontext()
 
     return run_server(
@@ -281,12 +340,14 @@ def run_comb(
                     server.after_bench(bench_overrides.apply_to_cmd(bench_cmd))
                 except Exception as reset_error:
                     if not server.after_bench_cmd:
-                        if comb_data:
-                            with _get_comb_run_path(base_path, run_number=None).open(
-                                "w"
-                            ) as f:
-                                json.dump(comb_data, f, indent=4)
-                        raise _ServerResetError(reset_error, comb_data) from reset_error
+                        completed = _load_completed_runs(
+                            base_path, serve_comb, bench_comb, num_runs
+                        )
+                        with _get_comb_run_path(base_path, run_number=None).open(
+                            "w"
+                        ) as f:
+                            json.dump(completed, f, indent=4)
+                        raise _ServerResetError(reset_error, completed) from reset_error
             return None
 
     if warmup_num_prompts > 0:
@@ -310,6 +371,7 @@ def run_comb(
         return None
 
     if not comb_data:
+        _get_comb_run_path(base_path, run_number=None).unlink(missing_ok=True)
         print("[NO SUCCESSFUL MEASURED RUNS] leaving combination retryable")
         return []
 
@@ -326,14 +388,18 @@ def server_error_handler(
     experiment_dir: Path,
     continue_on_error: bool,
     all_data: list[dict[str, object]],
+    completed_runs: Callable[[], list[dict[str, object]]] | None = None,
 ):
     try:
         yield
     except Exception as exc:
         if not continue_on_error:
             raise
-        if isinstance(exc, _ServerResetError):
+        if completed_runs is not None:
+            all_data[:] = completed_runs()
+        elif isinstance(exc, _ServerResetError):
             all_data.extend(exc.completed_runs)
+        if isinstance(exc, _ServerResetError):
             exc = exc.error
         failure_name = sanitize_filename(
             f"SERVE-{serve_comb.name or 'default'}-failure.json"
@@ -378,12 +444,28 @@ def run_combs(
 ):
     all_data = list[dict[str, object]]()
     for serve_comb in serve_params:
+        server_data: list[dict[str, object]] = []
+
+        def completed_runs(serve_comb: ParameterSweepItem = serve_comb):
+            return [
+                row
+                for bench_comb in bench_params
+                if _comb_is_valid(serve_comb, bench_comb, link_vars)
+                for row in _load_completed_runs(
+                    _get_comb_base_path(experiment_dir, serve_comb, bench_comb),
+                    serve_comb,
+                    bench_comb,
+                    num_runs,
+                )
+            ]
+
         with (
             server_error_handler(
                 serve_comb=serve_comb,
                 experiment_dir=experiment_dir,
                 continue_on_error=continue_on_error,
-                all_data=all_data,
+                all_data=server_data,
+                completed_runs=completed_runs,
             ),
             server_ctx(
                 serve_cmd,
@@ -394,6 +476,8 @@ def run_combs(
                 experiment_dir=experiment_dir,
                 dry_run=dry_run,
                 server_ready_timeout=server_ready_timeout,
+                num_runs=num_runs,
+                warmup_num_prompts=warmup_num_prompts,
             ) as server,
         ):
             for bench_comb in bench_params:
@@ -413,7 +497,8 @@ def run_combs(
                 )
 
                 if comb_data is not None:
-                    all_data.extend(comb_data)
+                    server_data.extend(comb_data)
+        all_data.extend(server_data)
 
     if dry_run:
         return None

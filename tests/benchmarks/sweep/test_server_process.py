@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 
 import pandas as pd
@@ -16,7 +17,12 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
-from vllm.benchmarks.sweep.serve import _comb_needs_server, run_comb, run_combs
+from vllm.benchmarks.sweep.serve import (
+    _comb_needs_server,
+    _get_comb_base_path,
+    run_comb,
+    run_combs,
+)
 from vllm.benchmarks.sweep.serve_workload import explore_combs_workloads
 from vllm.benchmarks.sweep.server import ServerProcess
 from vllm.utils.network_utils import get_open_ports_list
@@ -112,6 +118,8 @@ parser.add_argument("--events")
 parser.add_argument("--previous-port", type=int)
 parser.add_argument("--fail-after", type=int, default=0)
 parser.add_argument("--allow-resets")
+parser.add_argument("--reset-script")
+parser.add_argument("--interrupt-before")
 parser.add_argument("--max-concurrency", type=int, default=1)
 parser.add_argument("--reset-result", default="true")
 parser.add_argument("--result-dir")
@@ -139,6 +147,9 @@ if args.mode == "serve":
                 or prefix_resets <= args.fail_after
                 or (args.allow_resets and Path(args.allow_resets).exists())
             )
+            if self.path == "/reset_prefix_cache" and args.reset_script:
+                sequence = Path(args.reset_script).read_text().splitlines()
+                success = sequence[min(prefix_resets - 1, len(sequence) - 1)] == "true"
             body = json.dumps({"success": bool(success)}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -151,6 +162,13 @@ if args.mode == "serve":
     record("start")
     server.serve_forever()
 else:
+    if args.interrupt_before:
+        trigger = Path(args.interrupt_before)
+        if trigger.exists() and trigger.read_text() == args.result_filename:
+            import os, signal
+            trigger.unlink()
+            os.kill(os.getppid(), signal.SIGINT)
+            raise SystemExit(0)
     with urllib.request.urlopen(urllib.request.Request(
         f"http://127.0.0.1:{args.port}/inference", method="POST"
     )) as response:
@@ -319,6 +337,190 @@ def test_reset_failure_preserves_completed_summary_rows(
     )
     assert ["inference", "true"] not in after
     assert not list(output.rglob("*.failure.json"))
+
+
+def test_resume_after_interruption_runs_missing_measurements(tmp_path, sweep_commands):
+    """A partial summary cannot certify completion after a retry is interrupted."""
+    script, events = sweep_commands
+    port = get_open_ports_list(1)[0]
+    unblock = tmp_path / "allow-resets"
+    interrupt = tmp_path / "interrupt-before"
+    output = tmp_path / "results"
+    kwargs = dict(
+        serve_cmd=[
+            str(script),
+            "serve",
+            "--events",
+            str(events),
+            "--allow-resets",
+            str(unblock),
+        ],
+        bench_cmd=[str(script), "bench", "--interrupt-before", str(interrupt)],
+        after_bench_cmd=[],
+        show_stdout=True,
+        server_ready_timeout=10,
+        serve_params=ParameterSweep.from_records(
+            [{"port": port, "reset_result": "false", "fail_after": 1}]
+        ),
+        bench_params=ParameterSweep.from_records([{"port": port}]),
+        link_vars=[("port", "port")],
+        experiment_dir=output,
+        num_runs=4,
+        warmup_num_prompts=0,
+        dry_run=False,
+        continue_on_error=True,
+    )
+    assert list(run_combs(**kwargs)["run_number"]) == [0]
+    unblock.touch()
+    interrupt.write_text("run=2.json")
+    with pytest.raises(KeyboardInterrupt):
+        run_combs(**kwargs)
+    assert len(list(output.rglob("run=*.json"))) == 2
+    assert not list(output.rglob("run=*.failure.json"))
+
+    before = events.read_text().splitlines()
+    resumed = run_combs(**kwargs)
+    assert list(resumed["run_number"]) == [0, 1, 2, 3]
+    assert (
+        sum(
+            json.loads(line)[0] == "inference"
+            for line in events.read_text().splitlines()[len(before) :]
+        )
+        == 2
+    )
+    assert not list(output.rglob("run=*.failure.json"))
+
+    before = events.read_text()
+    assert list(run_combs(**kwargs)["run_number"]) == [0, 1, 2, 3]
+    assert events.read_text() == before
+    # A summary also cannot hide malformed results or a newly requested run/warmup.
+    next(output.rglob("run=2.json")).write_text("[]")
+    assert list(run_combs(**kwargs)["run_number"]) == [0, 1, 2, 3]
+    kwargs["num_runs"] = 5
+    assert list(run_combs(**kwargs)["run_number"]) == [0, 1, 2, 3, 4]
+    kwargs["num_runs"] = 2
+    before = events.read_text()
+    assert list(run_combs(**kwargs)["run_number"]) == [0, 1]
+    assert events.read_text() == before
+    kwargs["warmup_num_prompts"] = 1
+    assert list(run_combs(**kwargs)["run_number"]) == [0, 1]
+    assert next(output.rglob("warmup.json")).exists()
+
+
+@pytest.mark.parametrize("kind", ["run", "bench", "workload", "warmup"])
+def test_resume_reset_failure_preserves_unvisited_completed_results(
+    tmp_path, sweep_commands, kind
+):
+    """Stopping a server must retain valid cached work beyond the failed retry."""
+    script, events = sweep_commands
+    port = get_open_ports_list(1)[0]
+    sequence = tmp_path / "resets"
+    sequence.write_text("false\ntrue\n")
+    output = tmp_path / "results"
+    kwargs = dict(
+        serve_cmd=[
+            str(script),
+            "serve",
+            "--events",
+            str(events),
+            "--reset-script",
+            str(sequence),
+        ],
+        bench_cmd=[str(script), "bench", "--num-prompts", "4"],
+        after_bench_cmd=[],
+        show_stdout=True,
+        server_ready_timeout=10,
+        serve_params=ParameterSweep.from_records(
+            [{"port": port, "reset_result": "false"}]
+        ),
+        bench_params=ParameterSweep.from_records(
+            [
+                {"port": port, "choice": value}
+                for value in ([1, 2] if kind == "bench" else [1])
+            ]
+        ),
+        link_vars=[("port", "port")],
+        experiment_dir=output,
+        num_runs=1 if kind == "bench" else 2,
+        warmup_num_prompts=1 if kind == "warmup" else 0,
+        dry_run=False,
+        continue_on_error=True,
+    )
+    run = run_combs
+    if kind == "bench":
+        good_port = get_open_ports_list(1)[0]
+        good_sequence = tmp_path / "good-resets"
+        good_sequence.write_text("true\n")
+        kwargs["serve_params"] = ParameterSweep.from_records(
+            [
+                {
+                    "port": good_port,
+                    "reset_result": "false",
+                    "reset_script": str(good_sequence),
+                },
+                {"port": port, "reset_result": "false"},
+            ]
+        )
+        kwargs["bench_params"] = ParameterSweep.from_records(
+            [
+                {"port": server_port, "choice": value}
+                for server_port in (good_port, port)
+                for value in (1, 2)
+            ]
+        )
+    if kind == "workload":
+        run = explore_combs_workloads
+        kwargs.update(workload_var="max_concurrency", workload_iters=4)
+    completed = run(**kwargs)
+    assert len(completed) == {"run": 1, "bench": 3, "workload": 7, "warmup": 2}[kind]
+    # These files are outside the current run/configuration/workload plan.
+    for folder in list(output.iterdir()):
+        if folder.is_dir():
+            (folder / "run=999.json").write_text('{"completed": 999}')
+    stale = output / "SERVE--old-BENCH--old-WL--max_concurrency=999"
+    stale.mkdir()
+    (stale / "run=0.json").write_text('{"completed": 999}')
+    if kind == "workload":
+        stale_level = _get_comb_base_path(
+            output,
+            kwargs["serve_params"][0],
+            kwargs["bench_params"][0],
+            extra_parts=("WL-", "max_concurrency=999"),
+        )
+        stale_level.mkdir()
+        (stale_level / "run=0.json").write_text('{"completed": 999}')
+    before = events.read_text().splitlines()
+    sequence.write_text("false\n")
+    resumed = run(**kwargs)
+    assert resumed.to_dict("records") == completed.to_dict("records")
+    assert len(pd.read_csv(output / "summary.csv")) == len(completed)
+    assert (
+        sum(
+            json.loads(line)[0] == "inference"
+            for line in events.read_text().splitlines()[len(before) :]
+        )
+        == 1
+    )
+    assert list(output.rglob("*.failure.json"))
+    if kind == "workload":
+        kwargs["workload_iters"] = 3
+        narrower = run(**kwargs)
+        assert narrower.to_dict("records") == completed[
+            completed["max_concurrency"] != 3
+        ].to_dict("records")
+    if kind in ("run", "warmup"):
+        kwargs["num_runs"] = 1
+        narrower = run(**kwargs)
+        assert narrower.to_dict("records") == completed[
+            completed["run_number"] == 0
+        ].to_dict("records")
+        summary = (
+            _get_comb_base_path(
+                output, kwargs["serve_params"][0], kwargs["bench_params"][0]
+            )
+            / "summary.json"
+        )
+        assert json.loads(summary.read_text()) == narrower.to_dict("records")
 
 
 @pytest.mark.parametrize(
@@ -734,3 +936,94 @@ result.with_suffix(".timeline.html").write_text("timeline")
         sum(json.loads(line) == "benchmark" for line in events.read_text().splitlines())
         == 4
     )
+
+
+@pytest.mark.parametrize(
+    "header_option,base_option,cross_origin",
+    [
+        ("--header", "--base-url", False),
+        ("--hea", "--base-url", False),
+        ("--header", "--base_url", True),
+        ("--header", "--base-u", True),
+    ],
+)
+def test_reset_authorization_matches_python_cli_options(
+    tmp_path, monkeypatch, header_option, base_option, cross_origin
+):
+    """Accepted Python options preserve credentials only for the inference server."""
+    monkeypatch.setenv("VLLM_USE_RUST_BENCH", "0")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("NETRC", str(tmp_path / "absent-netrc"))
+    dataset = tmp_path / "prompts.jsonl"
+    dataset.write_text('{"prompt": "hello"}\n')
+    inference_calls = []
+    reset_calls = []
+    authorization = "Bearer benchmark-key"
+
+    async def completions(request):
+        inference_calls.append(request.headers.getall("Authorization", []))
+        return web.Response(
+            content_type="text/event-stream",
+            text=(
+                'data: {"choices":[{"text":"hello"}]}\n\n'
+                'data: {"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n'
+                "data: [DONE]\n\n"
+            ),
+        )
+
+    async def reset(request):
+        selected = request.headers.getall("Authorization", [])
+        reset_calls.append((request.path, selected))
+        if not cross_origin and selected != [authorization]:
+            return web.Response(status=401)
+        return web.json_response({"success": True})
+
+    async def run():
+        app = web.Application()
+        app.router.add_post("/v1/completions", completions)
+        for path in ServerProcess.VLLM_RESET_CACHE_ENDPOINTS:
+            app.router.add_post(path, reset)
+        remote_app = web.Application()
+        remote_app.router.add_post("/v1/completions", completions)
+        async with TestServer(app) as managed, TestServer(remote_app) as remote:
+            target = remote if cross_origin else managed
+            command = [
+                "vllm",
+                "bench",
+                "serve",
+                "--port",
+                str(managed.port),
+                base_option,
+                str(target.make_url("")).rstrip("/"),
+                "--model",
+                "stub",
+                "--dataset-name",
+                "custom",
+                "--dataset-path",
+                str(dataset),
+                "--skip-tokenizer-init",
+                "--skip-chat-template",
+                "--num-prompts",
+                "1",
+                "--ready-check-timeout-sec",
+                "0",
+                header_option,
+                f"Authorization={authorization}",
+            ]
+            result = await asyncio.to_thread(
+                subprocess.run, command, capture_output=True, text=True, timeout=60
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            server = ServerProcess(
+                ["vllm", "serve", "stub", "--port", str(managed.port)],
+                [],
+                show_stdout=True,
+            )
+            await asyncio.to_thread(server.after_bench, command)
+
+    asyncio.run(run())
+    assert inference_calls == [[authorization]]
+    assert reset_calls == [
+        (path, [] if cross_origin else [authorization])
+        for path in ServerProcess.VLLM_RESET_CACHE_ENDPOINTS
+    ]
