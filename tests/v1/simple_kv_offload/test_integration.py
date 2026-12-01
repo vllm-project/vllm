@@ -195,6 +195,113 @@ def test_hybrid_cpu_hit_is_requeued_after_it_finishes(vllm_runner, tmp_path):
         assert cached_tokens(prompt(0, 8), params(1)) == [128]
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_lazy_mamba_partial_cpu_prefix_preserves_logprobs(
+    vllm_runner, monkeypatch, async_scheduling
+):
+    """Natural lazy eviction preserves a fine CPU tail after a shorter GPU hit."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    with vllm_runner(
+        "vllm-project/Qwen3.5-0.8B-text-only",
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        max_num_seqs=1,
+        num_gpu_blocks_override=32,
+        kv_cache_memory_bytes=512 << 20,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        prefix_match_unit=64,
+        prefix_cache_retention_interval=0,
+        async_scheduling=async_scheduling,
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+        gdn_prefill_backend="triton",
+        disable_log_stats=False,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 2 << 30,
+                "lazy_offload": True,
+            },
+        ),
+    ) as runner:
+        llm = runner.get_llm()
+        cache = llm.llm_engine.vllm_config.cache_config
+        block = cache.mamba_block_size
+        assert block is not None and block > 128 and block % 64 == 0
+        tokenizer = llm.get_tokenizer()
+        text = "List the numbers in order, starting at one.\n"
+        ids = tokenizer.encode(text * (block // 4 + 1))[: 2 * block + 129]
+        assert len(ids) == 2 * block + 129
+        boundary = len(ids) - 1
+        assert boundary % block != 0
+
+        def generate(tokens, max_tokens=1):
+            return llm.generate(
+                TokensPrompt(prompt_token_ids=tokens),
+                SamplingParams(
+                    max_tokens=max_tokens,
+                    temperature=0,
+                    ignore_eos=True,
+                    logprobs=5,
+                ),
+                use_tqdm=False,
+            )[0]
+
+        def loaded_blocks():
+            return sum(
+                metric.value
+                for metric in llm.get_metrics()
+                if isinstance(metric, Counter)
+                and metric.name == MetricName.LOAD_BLOCKS.removesuffix("_total")
+            )
+
+        def reset_cache(reset_connector=False):
+            deadline = time.monotonic() + 30
+            while not llm.reset_prefix_cache(reset_connector=reset_connector):
+                assert time.monotonic() < deadline, "Lazy copies did not finish"
+                llm.llm_engine.step()
+
+        generate(ids)
+        assert cache.num_gpu_blocks is not None
+        # Unique requests walk the 32-block GPU free queue into CPU without
+        # saturating the larger CPU pool.
+        for seed in range(8):
+            generate([seed + 100] * (block + 1))
+        reset_cache()
+        loaded_before = loaded_blocks()
+        cpu = generate(ids, 8)
+        assert cpu.num_cached_tokens == boundary
+        cpu_loaded = loaded_blocks() - loaded_before
+        assert cpu_loaded > 0
+
+        reset_cache()
+        generate(ids[: boundary - 63])
+        loaded_before = loaded_blocks()
+        mixed = generate(ids, 8)
+        assert mixed.num_cached_tokens == boundary
+        mixed_loaded = loaded_blocks() - loaded_before
+        assert 0 < mixed_loaded < cpu_loaded
+
+        reset_cache(reset_connector=True)
+        cold = generate(ids, 8)
+        assert cold.num_cached_tokens == 0
+        for name, output in (("lazy CPU", cpu), ("lazy mixed", mixed)):
+            check_logprobs_close(
+                outputs_0_lst=[
+                    (list(cold.outputs[0].token_ids), "", cold.outputs[0].logprobs)
+                ],
+                outputs_1_lst=[
+                    (list(output.outputs[0].token_ids), "", output.outputs[0].logprobs)
+                ],
+                name_0="cold",
+                name_1=name,
+                always_check_logprobs=True,
+            )
+
+
 def _make_llm(model: str, lazy: bool, cpu_bytes_to_use: int, **llm_kwargs) -> LLM:
     kv_transfer_config = KVTransferConfig(
         kv_connector="SimpleCPUOffloadConnector",

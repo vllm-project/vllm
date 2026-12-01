@@ -608,6 +608,39 @@ selects disk slots and is checked against `disk_capacity_bytes`. Omitting
 `num_cpu_blocks` preserves automatic per-worker sizing. This option applies
 to `SimpleCPUOffloadConnector`, separately from `OffloadingConnector` above.
 
+## Fine-grained lazy reuse with `SimpleCPUOffloadConnector`
+
+`lazy_offload: true` stores cached GPU blocks as they approach eviction instead
+of eagerly copying each completed prefix. For supported hybrid attention/Mamba
+layouts, CPU hits can use the same fine-grained `prefix_match_unit` as GPU hits,
+including a CPU continuation inside a block already partially cached on GPU.
+Joint lookup also reuses prefixes with interleaved GPU and CPU blocks, preferring
+the GPU copy when both tiers hold a required block.
+
+```bash
+vllm serve vllm-project/Qwen3.5-0.8B-text-only \
+  --prefix-match-unit 64 \
+  --kv-transfer-config '{
+    "kv_connector": "SimpleCPUOffloadConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "cpu_bytes_to_use": 1073741824,
+      "lazy_offload": true
+    }
+  }'
+```
+
+Matching granularity does not create recurrent checkpoints: reuse still requires
+a materialized state and matching attention keys at the chosen boundary. Existing
+model, compression and cache-group alignment restrictions apply. Lazy scanning
+does not guarantee every GPU checkpoint reaches CPU before eviction.
+
+When a GPU block gains a partial-prefix key absent from CPU, lazy storage copies
+its current contents before publishing that key. This can copy an attention
+block again; adding a key alone cannot make an older CPU snapshot valid. Partial
+GPU reuse can also require a copy-on-write block. Size the CPU pool for the model
+and workload; this feature does not change the default offload mode or CPU policy.
+
 ## Chunked-local attention with `SimpleCPUOffloadConnector`
 
 For chunked-local attention, CPU cache reuse requires the GPU-local prefix to

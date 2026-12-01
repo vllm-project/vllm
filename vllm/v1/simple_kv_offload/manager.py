@@ -217,7 +217,7 @@ class SimpleCPUOffloadScheduler:
             dcp_world_size=dcp_world_size,
             scheduler_block_size=self.block_size,
             hash_block_size=self.hash_block_size,
-            allow_partial_hash_hits=not lazy_offload,
+            allow_partial_hash_hits=True,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
         self.group_block_sizes = self.cpu_coordinator.group_block_sizes
@@ -722,11 +722,21 @@ class SimpleCPUOffloadScheduler:
                 break
 
             bhash = node.block_hash
-
+            if bhash is None or node.is_null:
+                continue
+            group_id = get_group_id(bhash)
             if (
-                bhash is not None
-                and not node.is_null
-                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
+                group_id not in self.prefix_cacheable_group_ids
+                or self.cpu_kv_cache_config.kv_cache_groups[group_id].host_resident
+            ):
+                continue
+            keys = (
+                bhash,
+                *gpu_pool.cached_block_hashes_by_block.get(node.block_id, ()),
+            )
+            if any(
+                cpu_pool.cached_block_hash_to_block.get_one_block(key) is None
+                for key in keys
             ):
                 gpu_ids.append(node.block_id)
 

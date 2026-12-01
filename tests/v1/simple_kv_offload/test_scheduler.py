@@ -285,6 +285,7 @@ def _make_lookahead_mamba_partial_tail_setup(
     prompt_len: int,
     *,
     enable_kv_cache_events: bool = False,
+    lazy_offload: bool = False,
 ):
     """Build a sparse-retention hybrid Mamba scheduler and offload one prompt."""
     config = _make_lookahead_config(num_lookahead)
@@ -297,8 +298,12 @@ def _make_lookahead_mamba_partial_tail_setup(
             enable_kv_cache_events=True, publisher="null"
         )
     assert config.kv_transfer_config is not None
-    config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": 32}
-    kv_config = _make_kv_cache_config(32)
+    num_blocks = 12 if lazy_offload else 32
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "num_cpu_blocks": 32,
+        "lazy_offload": lazy_offload,
+    }
+    kv_config = _make_kv_cache_config(num_blocks)
     mamba = MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,))
     kv_config.kv_cache_groups.append(
         make_kv_cache_group(
@@ -313,16 +318,16 @@ def _make_lookahead_mamba_partial_tail_setup(
     )
     kv_config.kv_cache_tensors.append(
         KVCacheTensor(
-            size=mamba.page_size_bytes * 32,
+            size=mamba.page_size_bytes * num_blocks,
             layers=["mamba"],
-            layer_stride=mamba.page_size_bytes * 32,
+            layer_stride=mamba.page_size_bytes * num_blocks,
             block_stride=mamba.page_size_bytes,
         )
     )
     kv_config.cache_hit_alignment_tokens = 4
     kv_config.prefix_cache_retention_interval = 0
     engine = create_scheduler(
-        config, num_blocks=32, kv_cache_config=kv_config, hash_block_size=4
+        config, num_blocks=num_blocks, kv_cache_config=kv_config, hash_block_size=4
     )
     assert engine.num_hash_lookahead_tokens == num_lookahead
     assert isinstance(engine.connector, SimpleCPUOffloadConnector)
@@ -3561,7 +3566,7 @@ def test_external_lookup_rejects_misaligned_local_prefix(caplog_vllm) -> None:
     assert "requires scheduler-block-aligned local tokens" in caplog_vllm.text
 
 
-def test_fine_grained_external_hits_require_eager_offload() -> None:
+def test_fine_grained_external_hits_support_eager_and_lazy_offload() -> None:
     hash_block_size = BLOCK_SIZE
     scheduler_block_size = 4 * BLOCK_SIZE
 
@@ -3576,7 +3581,7 @@ def test_fine_grained_external_hits_require_eager_offload() -> None:
     )
 
     assert eager.scheduler.cpu_coordinator.enable_partial_hash_hits
-    assert not lazy.scheduler.cpu_coordinator.enable_partial_hash_hits
+    assert lazy.scheduler.cpu_coordinator.enable_partial_hash_hits
 
 
 def test_eager_store_does_not_scan_mamba_blocks_positionally() -> None:
@@ -3930,6 +3935,243 @@ def _seed_pool_block(
     )
     pool.free_blocks([block])
     return block
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("locations", ["ccc", "ggg", "gcg"])
+def test_lazy_joint_partial_prefix_preserves_scattered_gpu_blocks(locations):
+    """Lazy admission loads an exact partial tail across arbitrary tier holes."""
+    size, unit, boundary = 64, 4, 208
+    fix = _make_hybrid_attention_mamba_scheduler(
+        attention_block_size=size,
+        block_size=size,
+        scheduler_block_size=size,
+        hash_block_size=unit,
+        dcp_world_size=1,
+        num_gpu_blocks=64,
+        num_cpu_blocks=32,
+        lazy=True,
+    )
+    offload = fix.scheduler
+    manager = KVCacheManager(fix.kv_cache_config, 1024, size, unit)
+    offload.bind_gpu_block_pool(manager.block_pool)
+    gpu, cpu = manager.block_pool, offload.cpu_block_pool
+    request = Request(
+        "lazy-partial",
+        list(range(boundary + 1)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(unit, sha256),
+    )
+    prefix = []
+    for i, tier in enumerate(locations):
+        pool = gpu if tier == "g" else cpu
+        prefix.append(
+            _seed_pool_block(
+                pool,
+                request.block_hashes[(i + 1) * size // unit - 1],
+                0,
+                (i + 1) * size,
+            )
+        )
+    # Both tiers have valid states at their own exact prefix lengths. The
+    # shorter GPU state must remain untouched when a longer CPU tail wins.
+    short = boundary - 8
+    gpu_tail = _seed_pool_block(gpu, request.block_hashes[short // unit - 1], 0, short)
+    gpu_state = _seed_pool_block(gpu, request.block_hashes[short // unit - 1], 1, short)
+    _seed_pool_block(cpu, request.block_hashes[192 // unit - 1], 1, 192)
+    cpu_tail = _seed_pool_block(
+        cpu, request.block_hashes[boundary // unit - 1], 0, boundary
+    )
+    cpu_state = _seed_pool_block(
+        cpu, request.block_hashes[boundary // unit - 1], 1, boundary
+    )
+    gpu.touch([gpu_tail, gpu_state])
+    if locations == "ggg":
+        assert manager.get_computed_blocks(request)[1] == short
+        assert offload.get_num_new_matched_tokens(request, short) == (0, False)
+    hit = offload.get_joint_cache_hit(request, manager.coordinator)
+    try:
+        assert hit.num_computed_tokens == boundary
+        assert hit.num_cpu_tokens == locations.count("c") * size + boundary % size
+        assert (
+            manager.allocate_slots(
+                request,
+                0,
+                num_new_computed_tokens=hit.num_gpu_tokens,
+                num_external_computed_tokens=hit.num_cpu_tokens,
+                delay_cache_blocks=True,
+                joint_cache_hit=hit,
+            )
+            is not None
+        )
+        targets = manager.get_blocks(request.request_id)
+        expected_gpu = [
+            targets.blocks[0][i].block_id
+            for i, tier in enumerate(locations)
+            if tier == "c"
+        ] + [targets.blocks[0][-1].block_id, targets.blocks[1][-1].block_id]
+        expected_cpu = [
+            prefix[i].block_id for i, tier in enumerate(locations) if tier == "c"
+        ] + [cpu_tail.block_id, cpu_state.block_id]
+        offload.update_state_after_alloc(request, targets, hit.num_cpu_tokens)
+        meta = offload.build_connector_meta(make_scheduler_output({}))
+        assert meta.load_gpu_blocks == expected_gpu
+        assert meta.load_cpu_blocks == expected_cpu
+        for i, tier in enumerate(locations):
+            if tier == "g":
+                assert targets.blocks[0][i] is prefix[i]
+        assert targets.blocks[0][-1] is not gpu_tail
+        assert targets.blocks[1][-1] is not gpu_state
+        assert (
+            gpu_tail.block_hash_num_tokens == gpu_state.block_hash_num_tokens == short
+        )
+        simulate_load_completion(offload, {request.request_id})
+    finally:
+        offload.request_finished(request, [])
+        manager.free(request)
+        gpu.free_blocks([gpu_tail, gpu_state])
+    _assert_pools_clean(gpu, cpu)
+
+
+@pytest.mark.cpu_test
+def test_lazy_store_refreshes_missing_alias_even_when_primary_is_on_cpu():
+    """A newly registered prefix key must publish only after a fresh data copy."""
+    fix = _make_hybrid_attention_mamba_scheduler(
+        attention_block_size=64,
+        block_size=64,
+        scheduler_block_size=64,
+        hash_block_size=4,
+        dcp_world_size=1,
+        num_gpu_blocks=12,
+        num_cpu_blocks=16,
+        lazy=True,
+    )
+    offload, gpu = fix.scheduler, fix.gpu_block_pool
+    request = Request(
+        "lazy-alias",
+        list(range(65)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    source = _seed_pool_block(gpu, request.block_hashes[15], 0, 64)
+    # Normal allocations consume the unkeyed free pages first, bringing this
+    # confirmed cached page to the lazy eviction end of the free queue.
+    allocated = gpu.get_new_blocks(gpu.get_num_free_blocks() - 1)
+    first = offload.build_connector_meta(make_scheduler_output({}))
+    assert first.store_gpu_blocks == [source.block_id]
+    simulate_store_completion(offload, first.store_event)
+    alias = gpu.cache_partial_block(request, source, 48, 0, 64)
+    assert alias is not None and alias != source.block_hash
+    assert (
+        offload.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias) is None
+    )
+    refreshed = offload.build_connector_meta(make_scheduler_output({}))
+    try:
+        assert refreshed.store_gpu_blocks == [source.block_id]
+        assert refreshed.store_cpu_blocks != first.store_cpu_blocks
+        assert (
+            offload.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias)
+            is None
+        )
+        simulate_store_completion(offload, refreshed.store_event)
+        assert (
+            offload.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias)
+            is not None
+        )
+    finally:
+        gpu.free_blocks(allocated)
+    _assert_pools_clean(gpu, offload.cpu_block_pool)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("tail_on_cpu", [True, False])
+@pytest.mark.parametrize("fail_load", [False, True])
+def test_lazy_joint_scheduler_partial_tail_lifecycle(
+    tail_on_cpu: bool, fail_load: bool
+):
+    """Lazy scheduler loads fine tails without pre-publishing and cleans errors."""
+    prompt_len, boundary = 44, 40
+    engine, sched, producer = _make_lookahead_mamba_partial_tail_setup(
+        num_lookahead=1, prompt_len=prompt_len, lazy_offload=True
+    )
+    if tail_on_cpu:
+        assert engine.kv_cache_manager.reset_prefix_cache()
+    else:
+        fa_block_0 = engine.kv_cache_manager.block_pool.get_cached_block(
+            producer.block_hashes[3], [0]
+        )
+        assert fa_block_0 is not None
+        engine.kv_cache_manager.block_pool._maybe_evict_cached_block(fa_block_0[0])
+
+    consumer = Request(
+        "lazy-partial-consumer",
+        list(range(prompt_len)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=producer._block_hasher,
+    )
+    engine.add_request(consumer)
+    load_step = engine.schedule()
+    load_meta = load_step.kv_connector_metadata
+    assert isinstance(load_meta, SimpleCPUOffloadMetadata)
+    assert consumer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert consumer.num_computed_tokens == boundary
+    assert load_meta.load_gpu_blocks
+    # Target blocks must remain uncached on GPU until load completion lands.
+    assert all(
+        engine.kv_cache_manager.block_pool.blocks[bid].block_hash is None
+        for bid in load_meta.load_gpu_blocks
+    )
+    if tail_on_cpu:
+        assert len(load_meta.load_gpu_blocks) == 4
+        assert load_step.kv_cache_block_copies is None
+    else:
+        assert len(load_meta.load_gpu_blocks) == 1
+        assert load_step.kv_cache_block_copies is not None
+        assert len(load_step.kv_cache_block_copies) == 2
+
+    if fail_load:
+        engine.update_from_output(
+            load_step,
+            ModelRunnerOutput(
+                req_ids=[],
+                sampled_token_ids=[],
+                kv_connector_output=KVConnectorOutput(
+                    finished_recving={consumer.request_id},
+                    failed_recving={consumer.request_id},
+                ),
+            ),
+        )
+        if not consumer.is_finished():
+            engine.finish_requests(
+                [consumer.request_id], RequestStatus.FINISHED_ABORTED
+            )
+        assert consumer.is_finished()
+    else:
+        engine.update_from_output(
+            load_step,
+            ModelRunnerOutput(
+                req_ids=[],
+                sampled_token_ids=[],
+                kv_connector_output=KVConnectorOutput(
+                    finished_recving={consumer.request_id}
+                ),
+            ),
+        )
+        resume_step = engine.schedule()
+        assert consumer.status == RequestStatus.RUNNING
+        assert resume_step.num_scheduled_tokens == {consumer.request_id: 4}
+        engine.update_from_output(
+            resume_step,
+            ModelRunnerOutput(req_ids=[consumer.request_id], sampled_token_ids=[[77]]),
+        )
+        assert consumer.is_finished()
+    end_meta = engine.schedule().kv_connector_metadata
+    if isinstance(end_meta, SimpleCPUOffloadMetadata) and end_meta.store_event >= 0:
+        simulate_store_completion(sched, end_meta.store_event)
+    _assert_pools_clean(engine.kv_cache_manager.block_pool, sched.cpu_block_pool)
 
 
 def _make_joint_prefix_case(
