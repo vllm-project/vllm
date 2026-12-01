@@ -445,6 +445,9 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         },
         trust_remote_code=True,
     ),
+    "MiniCPM5MoEForCausalLM": _HfExamplesInfo(
+        "openbmb/MiniCPM5-15B-A2.5B", is_available_online=False
+    ),
     "MiniMaxM2ForCausalLM": _HfExamplesInfo("MiniMaxAI/MiniMax-M2"),
     "MiniMaxM3SparseForCausalLM": _HfExamplesInfo(
         "MiniMaxAI/MiniMax-M3",
@@ -625,10 +628,6 @@ _EMBEDDING_EXAMPLE_MODELS = {
         "Alibaba-NLP/gte-base-en-v1.5",
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewModel"]},
-    ),
-    "JinaEmbeddingsV5Model": _HfExamplesInfo(
-        "jinaai/jina-embeddings-v5-text-small",
-        trust_remote_code=True,
     ),
     "Lfm2BidirectionalModel": _HfExamplesInfo(
         "LiquidAI/LFM2.5-Embedding-350M",
