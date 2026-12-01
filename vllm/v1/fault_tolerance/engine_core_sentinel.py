@@ -185,7 +185,9 @@ class EngineCoreSentinel:
                 self.status_type = EngineStatusType.DIAGNOSING
                 self._push_status()
         mask = None
-        if self.status_type == EngineStatusType.DIAGNOSING:
+        if self.status_type == EngineStatusType.DIAGNOSING and not isinstance(
+            exc, FaultTolerancePause
+        ):
             try:
                 mask = self._query_mask()
             except Exception:
