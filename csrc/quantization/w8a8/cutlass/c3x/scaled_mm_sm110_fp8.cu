@@ -1,4 +1,5 @@
 #include "scaled_mm_kernels.hpp"
+#include "scaled_mm_sm100_fp8_dispatch.cuh"
 #include "scaled_mm_sm110_fp8_dispatch.cuh"
 #include "core/utils.hpp"
 
@@ -15,14 +16,14 @@ void cutlass_scaled_mm_sm110_fp8(
                     "currently bias dtype must match output dtype ",
                     out.scalar_type());
     if (vllm_is_batch_invariant()) {
-      return cutlass_scaled_mm_sm110_fp8_batch_invariant_epilogue<true>(
+      return cutlass_scaled_mm_sm100_fp8_batch_invariant_epilogue<true>(
           out, a, b, a_scales, b_scales, *bias);
     }
     return cutlass_scaled_mm_sm110_fp8_epilogue<true>(out, a, b, a_scales,
                                                       b_scales, *bias);
   } else {
     if (vllm_is_batch_invariant()) {
-      return cutlass_scaled_mm_sm110_fp8_batch_invariant_epilogue<false>(
+      return cutlass_scaled_mm_sm100_fp8_batch_invariant_epilogue<false>(
           out, a, b, a_scales, b_scales);
     }
     return cutlass_scaled_mm_sm110_fp8_epilogue<false>(out, a, b, a_scales,
