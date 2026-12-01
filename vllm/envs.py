@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4: bool | None = None
     VLLM_ROCM_USE_AITER_MOE_SITUV2: Literal["auto", "a4w4", "a8w4", "a16w4"] = "auto"
     VLLM_ROCM_USE_AITER_RMSNORM: bool = True
+    VLLM_ROCM_MIMO_ROPE_KV_FUSION: bool = False
     VLLM_ROCM_USE_AITER_MLA: bool = True
     VLLM_ROCM_AITER_MLA_ASM_PADDING: Literal["auto", "gluon", "asm"] = "auto"
     VLLM_ROCM_USE_AITER_MHA: bool = True
@@ -1410,6 +1411,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # use aiter rms norm op if aiter ops are enabled.
     "VLLM_ROCM_USE_AITER_RMSNORM": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_RMSNORM", "True").lower() in ("true", "1")
+    ),
+    # Fuse the partial RoPE, the value scale and the KV-cache update of MiMo-V2
+    # attention into one Triton kernel on ROCm. Needs the AITER unified attention
+    # backend; falls back to the unfused path otherwise. Disabled by default.
+    "VLLM_ROCM_MIMO_ROPE_KV_FUSION": lambda: (
+        os.getenv("VLLM_ROCM_MIMO_ROPE_KV_FUSION", "0").lower() in ("true", "1")
     ),
     # Whether to use aiter mla ops.
     # By default is enabled.
