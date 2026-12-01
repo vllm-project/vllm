@@ -68,6 +68,11 @@ message GenerateRequest {
   // Media loading options keyed by modality, as in the HTTP `media_io_kwargs`
   // request field. Only `video.fps` (frames sampled per second) is supported.
   google.protobuf.Struct media_io_kwargs = 19;
+
+  // Minimum new tokens per streamed output after the first. Omitted uses the
+  // server's stream interval. A positive value can raise that minimum, and
+  // the final output flushes any remaining tokens.
+  optional uint32 stream_interval = 20;
 }
 
 // Inputs to the engine's reasoning gate, which keeps a structured-output
@@ -257,6 +262,19 @@ message FinishInfo {
   //uint64 seed = 7;
   google.protobuf.Struct ec_transfer_params = 8;
   optional uint32 num_cached_tokens = 9;
+  // Absent when output tokens have no weight labels. Empty spans for zero tokens.
+  optional WeightVersionSpans weight_versions = 10;
+}
+
+message WeightVersionSpans {
+  repeated WeightVersionSpan spans = 1;
+}
+
+// Output tokens in [start, end) were sampled with weights labelled version.
+message WeightVersionSpan {
+  string version = 1;
+  uint32 start = 2;
+  uint32 end = 3;
 }
 
 // Info for candidate tokens other than the input/sampled

@@ -1304,9 +1304,9 @@ dependencies = [
 
 [[package]]
 name = "fastokens"
-version = "0.3.5"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84024abb104481ef6b9c55df497f941f92f49515c428afd78b990efc906f1aa6"
+checksum = "d915324fcf00aa9cade45192ffb7eb49f44a66eb9e7059914d87a2a34b58d88d"
 dependencies = [
  "aho-corasick",
  "daachorse",
@@ -5679,9 +5679,10 @@ dependencies = [
  "futures",
  "half",
  "image",
+ "indexmap 2.13.0",
  "itertools 0.14.0",
- "json5",
  "llm-multimodal",
+ "memchr",
  "minijinja",
  "minijinja-contrib",
  "ndarray",
@@ -5708,6 +5709,7 @@ dependencies = [
  "vllm-engine-core-client",
  "vllm-llm",
  "vllm-metrics",
+ "vllm-mm-cache",
  "vllm-parser",
  "vllm-text",
  "vllm-tokenizer",
@@ -5727,10 +5729,13 @@ dependencies = [
  "itertools 0.14.0",
  "mimalloc",
  "native-tls",
+ "reqwest 0.12.28",
+ "rlimit",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "tempfile",
  "thiserror-ext",
  "tokio",
  "tokio-util",
@@ -5741,9 +5746,12 @@ dependencies = [
  "vllm-chat",
  "vllm-engine-core-client",
  "vllm-managed-engine",
+ "vllm-mm-cache",
+ "vllm-remote-llm",
  "vllm-server",
  "vllm-text",
  "vllm-tracing",
+ "zeromq",
 ]
 
 [[package]]
@@ -5835,8 +5843,25 @@ dependencies = [
  "expect-test",
  "itertools 0.14.0",
  "prometheus-client",
+ "rmp-serde",
+ "rmpv",
  "serde",
  "serde_json",
+ "serde_with",
+]
+
+[[package]]
+name = "vllm-mm-cache"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rmp-serde",
+ "rmpv",
+ "thiserror 2.0.18",
+ "tracing",
+ "uuid",
+ "vllm-engine-core-client",
+ "vllm-shm-object-storage",
 ]
 
 [[package]]
@@ -5897,11 +5922,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-remote-llm"
+version = "0.1.0"
+dependencies = [
+ "asynk-strim-attr",
+ "futures",
+ "prost-types",
+ "serde_json",
+ "thiserror-ext",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-health",
+ "uuid",
+ "vllm-engine-core-client",
+ "vllm-llm",
+ "vllm-proto",
+]
+
+[[package]]
 name = "vllm-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-openai",
+ "async-trait",
  "asynk-strim-attr",
  "auto_enums",
  "axum",
@@ -5925,6 +5970,7 @@ dependencies = [
  "rmp-serde",
  "rmpv",
  "serde",
+ "serde-json-fmt",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
@@ -5948,12 +5994,12 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "validator",
  "vllm-build-info",
  "vllm-chat",
  "vllm-engine-core-client",
  "vllm-llm",
  "vllm-metrics",
+ "vllm-mm-cache",
  "vllm-proto",
  "vllm-text",
  "vllm-tokenizer",
@@ -5986,7 +6032,6 @@ dependencies = [
  "futures",
  "hf-hub",
  "itertools 0.14.0",
- "json5",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -6012,6 +6057,7 @@ dependencies = [
  "criterion",
  "fastokens",
  "hf-hub",
+ "json5",
  "reqwest 0.12.28",
  "riptoken",
  "rustc-hash 1.1.0",
