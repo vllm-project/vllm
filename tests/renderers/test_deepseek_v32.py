@@ -101,7 +101,7 @@ def test_continue_final_message_through_chat_request():
         add_generation_prompt=False,
         continue_final_message=True,
     )
-    kwargs = request.build_chat_params(None, "auto").get_apply_chat_template_kwargs()
+    kwargs = request.build_chat_params().get_apply_chat_template_kwargs()
 
     prompt = render(request.messages, **kwargs)
 

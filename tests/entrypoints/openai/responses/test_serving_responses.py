@@ -695,7 +695,7 @@ async def test_online_renderer_adjusts_harmony_tool_choice(
     renderer.model_config = SimpleNamespace(max_model_len=100)
     tokenizer = SimpleNamespace(truncation_side="left")
     renderer.renderer.tokenizer = tokenizer
-    renderer.renderer.get_tokenizer.return_value = tokenizer
+    monkeypatch.setattr(renderer.renderer, "get_tokenizer", lambda: tokenizer)
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
