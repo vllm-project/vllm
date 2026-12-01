@@ -18,20 +18,10 @@ pub(crate) fn to_grpc_request(
         .reasoning_parser_kwargs
         .filter(|k| !k.chat_template_kwargs.is_empty())
         .map(|kwargs| {
-            let kwargs = kwargs.chat_template_kwargs;
-            if !kwargs.values().all(numbers_fit_protobuf_struct) {
-                return Err(LlmError::Unsupported {
-                    field: "chat_template_kwargs number outside protobuf Struct precision",
-                });
-            }
-            Ok(prost_types::Struct {
-                fields: kwargs
-                    .into_iter()
-                    .map(|(key, value)| (key, json_to_proto_value(&value)))
-                    .collect(),
-            })
-        })
-        .transpose()?;
+            pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+                Value::Object(kwargs.chat_template_kwargs.into_iter().collect()).to_string(),
+            )
+        });
     Ok(pb::GenerateRequest {
         request_id: rpc_request_id.to_string(),
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
@@ -90,57 +80,53 @@ pub(crate) fn to_grpc_request(
         engine_reasoning_gate: (request.reasoning_ended.is_some() || kwargs.is_some()).then_some(
             pb::EngineReasoningGate {
                 reasoning_ended: request.reasoning_ended,
-                chat_template_kwargs: kwargs,
+                chat_template_kwargs_encoding: kwargs,
             },
         ),
         ..Default::default()
     })
 }
 
-fn numbers_fit_protobuf_struct(value: &Value) -> bool {
-    match value {
-        // Struct stores numbers as f64. Compare integer values in i128 so even
-        // a u64::MAX rounded up to 2^64 is detected.
-        Value::Number(n) => n.as_i128().is_none_or(|i| i as f64 as i128 == i),
-        Value::Array(items) => items.iter().all(numbers_fit_protobuf_struct),
-        Value::Object(fields) => fields.values().all(numbers_fit_protobuf_struct),
-        _ => true,
-    }
-}
-
-fn json_to_proto_value(v: &serde_json::Value) -> prost_types::Value {
-    use prost_types::value::Kind;
-    let kind = match v {
-        serde_json::Value::Null => Kind::NullValue(0),
-        serde_json::Value::Bool(b) => Kind::BoolValue(*b),
-        serde_json::Value::Number(n) => Kind::NumberValue(n.as_f64().unwrap_or(0.0)),
-        serde_json::Value::String(s) => Kind::StringValue(s.clone()),
-        serde_json::Value::Array(arr) => Kind::ListValue(prost_types::ListValue {
-            values: arr.iter().map(json_to_proto_value).collect(),
-        }),
-        serde_json::Value::Object(map) => Kind::StructValue(prost_types::Struct {
-            fields: map.iter().map(|(k, v)| (k.clone(), json_to_proto_value(v))).collect(),
-        }),
-    };
-    prost_types::Value { kind: Some(kind) }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::numbers_fit_protobuf_struct;
+    use std::collections::HashMap;
+
+    use serde_json::json;
+    use uuid::Uuid;
+    use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+    use vllm_llm::GenerateRequest;
+
+    use super::{pb, to_grpc_request};
 
     #[test]
-    fn template_kwargs_require_exact_numbers_in_protobuf_struct() {
-        use serde_json::json;
-        assert!(numbers_fit_protobuf_struct(
-            &json!({"nested": [1.0, 0.25, 1u64 << 63]})
-        ));
-        for integer in [
-            json!(9_007_199_254_740_993u64),
-            json!(-9_007_199_254_740_993i64),
-            json!(u64::MAX),
-        ] {
-            assert!(!numbers_fit_protobuf_struct(&json!({"nested": [integer]})));
-        }
+    fn template_kwargs_keep_exact_numbers() {
+        let kwargs = json!({"nested": [u64::MAX, -9_007_199_254_740_993i64, 1.0]});
+        let request = GenerateRequest {
+            request_id: String::new(),
+            prompt_token_ids: vec![1],
+            sampling_params: Default::default(),
+            mm_features: None,
+            arrival_time: None,
+            cache_salt: None,
+            trace_headers: None,
+            priority: 0,
+            data_parallel_rank: None,
+            session_id: None,
+            kv_hints: None,
+            reasoning_parser_kwargs: Some(ReasoningParserKwargs {
+                chat_template_kwargs: HashMap::from([("kwargs".to_string(), kwargs.clone())]),
+            }),
+            reasoning_ended: None,
+            lora_request: None,
+        };
+
+        let grpc = to_grpc_request(Uuid::nil(), request).unwrap();
+        let Some(pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+            json,
+        )) = grpc.engine_reasoning_gate.unwrap().chat_template_kwargs_encoding
+        else {
+            panic!("expected chat_template_kwargs_json");
+        };
+        assert_eq!(json, json!({"kwargs": kwargs}).to_string());
     }
 }

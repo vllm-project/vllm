@@ -5927,7 +5927,6 @@ version = "0.1.0"
 dependencies = [
  "asynk-strim-attr",
  "futures",
- "prost-types",
  "serde_json",
  "thiserror-ext",
  "tokio",
@@ -5965,6 +5964,7 @@ dependencies = [
  "libc",
  "llm-multimodal",
  "openssl",
+ "paste",
  "prost",
  "prost-types",
  "rmp-serde",
