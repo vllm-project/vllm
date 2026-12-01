@@ -9,8 +9,10 @@ use llm_multimodal::{AudioClip, Modality, PreprocessedEncoderInputs};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
-use super::{AudioModalitySupport, MultimodalModelInfo, PreparedMedia, item};
-use crate::error::{Error, Result, bail_multimodal, multimodal};
+use super::{
+    AudioModalitySupport, MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia,
+};
+use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary audio encoder input.
 pub(super) const AUDIO_PRIMARY_KEY: &str = "input_audio_features";
@@ -27,35 +29,28 @@ impl MultimodalModelInfo {
         &self,
         clips: Vec<Arc<AudioClip>>,
         uuids: Vec<Option<String>>,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
-        let support = self.audio.as_ref().ok_or_else(|| Error::UnsupportedModality {
-            modality: Modality::Audio.to_string(),
-        })?;
-        let preprocessed = self.preprocess_audios(support, &clips).await?;
-        let replacements = support.spec.prompt_replacements_for(&self.context, &preprocessed)?;
-        if replacements.len() != clips.len() {
-            bail_multimodal!(
-                "number of audio prompt replacements {} does not match number of audio clips {}",
-                replacements.len(),
-                clips.len()
-            );
-        }
+        let support = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| self.unsupported_modality(MmModality::Audio))?;
 
-        let hashes = clips.iter().map(|clip| clip.hash.clone()).collect();
-        let items = item::build_batched_items(
-            &support.spec,
-            preprocessed,
-            hashes,
-            uuids,
-            ModelDtype::Float32,
-        )?;
-
-        Ok(PreparedMedia {
-            modality: Modality::Audio,
-            placeholder: support.placeholder.clone(),
-            replacements,
-            items,
-        })
+        let sources = super::keyed_sources(clips, uuids, |media| &media.hash);
+        self.prepare_media(
+            Modality::Audio,
+            &support.placeholder,
+            sources,
+            mm_cache,
+            async |misses| {
+                let (clips, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let preprocessed = self.preprocess_audios(support, &clips).await?;
+                support
+                    .spec
+                    .build_batch(&self.context, preprocessed, hashes, ModelDtype::Float32)
+            },
+        )
+        .await
     }
 
     /// Run CPU-heavy audio preprocessing in a blocking task.
@@ -82,7 +77,8 @@ mod tests {
     use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
     use vllm_tokenizer::test_utils::TestTokenizer;
 
-    use super::super::{MultimodalModelContext, TokenizerResolver};
+    use super::super::tests::from_context;
+    use super::super::{MultimodalModelContext, TokenizerResolver, item};
     use super::*;
 
     const AUDIO_PAD_ID: u32 = 151_676;
@@ -120,7 +116,7 @@ mod tests {
             tokenizer: TokenizerResolver(Arc::new(tokenizer)),
         };
 
-        MultimodalModelInfo::from_loaded(
+        from_context(
             context,
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
@@ -141,7 +137,7 @@ mod tests {
             )),
         };
 
-        MultimodalModelInfo::from_loaded(
+        from_context(
             context,
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
@@ -247,7 +243,6 @@ mod tests {
             &support.spec,
             preprocessed,
             vec!["<hash>".to_string()],
-            vec![None],
             ModelDtype::Float32,
         )
         .unwrap()
@@ -262,31 +257,50 @@ mod tests {
 
     #[tokio::test]
     async fn audio_pipeline_attributes_stage_timings_to_request() {
+        use std::sync::LazyLock;
+
         use tracing::Instrument as _;
-        use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::layer::SubscriberExt as _;
+        use vllm_tracing::timing::RequestTimingStats;
 
         use crate::{mm_request_span, mm_timing_layer};
 
+        // Installed globally, like `vllm-bench mm-processor` does: callsite
+        // interest is cached process-wide, so a scoped subscriber misses the
+        // stages whose callsites a concurrent test registers first without it.
+        static TIMINGS: LazyLock<RequestTimingStats> = LazyLock::new(|| {
+            let (layer, timings) = mm_timing_layer();
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
+                .expect("install global subscriber");
+            timings
+        });
+        // Multimodal requests of other tests also reach the global layer.
+        const REQUEST_ID: &str = "audio-stage-timings";
+
         let info = qwen3_asr_info();
-        let (layer, timings) = mm_timing_layer();
+        LazyLock::force(&TIMINGS);
         let parts = vec![MediaContentPart::AudioData {
             data: wav_i16_mono(16_000, &[0; 1_600]),
             mime_type: Some("audio/wav".to_string()),
             uuid: Some("audio-1".to_string()),
         }];
-        async {
-            info.prepare_multimodal(parts, &mut vec![AUDIO_PAD_ID], ModelDtype::Float32, None)
-                .instrument(mm_request_span("request-1"))
-                .await
-                .unwrap();
-        }
-        .with_subscriber(tracing_subscriber::registry().with(layer))
-        .await;
+        info.prepare_multimodal(
+            parts,
+            &mut vec![AUDIO_PAD_ID],
+            ModelDtype::Float32,
+            None,
+            None,
+        )
+        .instrument(mm_request_span(REQUEST_ID))
+        .await
+        .unwrap();
 
-        let records = timings.stat();
-        assert_eq!(records.len(), 1);
-        let mut stages = records["request-1"].keys().collect::<Vec<_>>();
+        let mut stages = TIMINGS
+            .stat()
+            .remove(REQUEST_ID)
+            .expect("request timings")
+            .into_keys()
+            .collect::<Vec<_>>();
         stages.sort();
         expect_test::expect![[r#"
             [
@@ -303,7 +317,6 @@ mod tests {
     async fn tracker_processor_and_lowering_preserve_audio_contract() {
         let info = qwen3_asr_info();
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
-        let expected_hash = llm_multimodal::hasher::hash_audio(&wav);
         let fetched = info
             .fetch_media(vec![MediaContentPart::AudioData {
                 data: wav,
@@ -313,7 +326,8 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, fetched.audio_uuids).await.unwrap();
+        let prepared =
+            info.prepare_audios(fetched.audios, fetched.audio_uuids, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         assert!(
@@ -323,8 +337,7 @@ mod tests {
                 .all(|token| *token == AUDIO_PAD_ID as i32)
         );
         let item = &prepared.items[0];
-        assert_eq!(item.hash, expected_hash);
-        assert_eq!(item.uuid.as_deref(), Some("audio-1"));
+        assert_eq!(item.mm_hash, "uuid:audio-1");
 
         let features = &item.data[AUDIO_PRIMARY_KEY];
         assert!(matches!(&features.field, MmField::Batched(_)));
@@ -346,7 +359,6 @@ mod tests {
     async fn inkling_tracker_and_processor_use_standard_audio_key() {
         let info = inkling_info(serde_json::json!(1024));
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
-        let expected_hash = llm_multimodal::hasher::hash_audio(&wav);
         let fetched = info
             .fetch_media(vec![MediaContentPart::AudioData {
                 data: wav,
@@ -356,7 +368,8 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, fetched.audio_uuids).await.unwrap();
+        let prepared =
+            info.prepare_audios(fetched.audios, fetched.audio_uuids, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         // Every replacement token is the soft placeholder; the typed
@@ -369,8 +382,7 @@ mod tests {
                 .all(|token| *token == INKLING_AUDIO_EMBED_ID)
         );
         let item = &prepared.items[0];
-        assert_eq!(item.hash, expected_hash);
-        assert_eq!(item.uuid.as_deref(), Some("audio-1"));
+        assert_eq!(item.mm_hash, "uuid:audio-1");
 
         let features = &item.data[AUDIO_PRIMARY_KEY];
         assert!(matches!(&features.field, MmField::Flat(_)));
