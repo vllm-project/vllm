@@ -293,6 +293,7 @@ _RUST_FRONTEND_ENV_ARGS = {
     "server_dev_mode": "VLLM_SERVER_DEV_MODE",
     "allow_runtime_lora_updating": "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
     "max_n_sequences": "VLLM_MAX_N_SEQUENCES",
+    "max_completion_prompts": "VLLM_MAX_COMPLETION_PROMPTS",
     "enable_cohere_api": "VLLM_ENABLE_COHERE_API",
     "enable_responses_api_store": "VLLM_ENABLE_RESPONSES_API_STORE",
 }
