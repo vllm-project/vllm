@@ -1109,9 +1109,9 @@ class Base(
         return module, shard_id
 
     def _output_size(self, name: str) -> int:
-        """The full output size of the linear that loads `name`: what `Split` reads, and
-        the rows of its piece of a split tensor or LoRA. vLLM's linears keep it when
-        sharded or fused."""
+        """The full output size of the linear that loads `name`: what `Split` reads,
+        and what the pieces of the module's other tensors and LoRAs are sized by.
+        vLLM's linears keep it when sharded or fused."""
         module, shard_id = self._loaded_by(name) or (None, None)
         if isinstance(module, LinearBase) and shard_id is None:
             return module.output_size
