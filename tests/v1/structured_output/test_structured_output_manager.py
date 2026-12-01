@@ -290,7 +290,8 @@ def test_single_token_checks_preserve_first_boundary(
                 ),
                 len(draft) + 1,
             )
-            assert manager._get_constraint_bounds(req, draft, committed) == (
+            # Only the boundary: the separator tests below cover the newlines after it.
+            assert manager._get_constraint_bounds(req, draft, committed)[:2] == (
                 expected,
                 expected,
             ), (parser, before, draft, committed)
