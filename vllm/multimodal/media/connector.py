@@ -68,10 +68,10 @@ _LOCAL_RESOURCE_ERRNOS = frozenset(
 
 
 def _is_local_resource_error(exc: BaseException) -> bool:
-    """Return True if ``exc`` or an error it wraps is local resource exhaustion.
+    """Return True if `exc` or an error it wraps is local resource exhaustion.
 
-    aiohttp's ``ClientConnectorError`` keeps the underlying ``OSError`` in
-    ``os_error``; other wrappers chain it through ``__cause__``/``__context__``.
+    aiohttp's `ClientConnectorError` keeps the underlying `OSError` in
+    `os_error`; other wrappers chain it through `__cause__`/`__context__`.
     """
     seen: set[int] = set()
     stack: list[BaseException | None] = [exc]
@@ -114,7 +114,7 @@ def _wrap_media_fetch_error(
     exceeded media fetch deadlines produce a 422 Unprocessable Entity error.
 
     Transient errors (5xx, DNS failures, connection errors, socket timeouts)
-    are retried inside ``HTTPConnection.get_bytes``/``async_get_bytes``. When
+    are retried inside `HTTPConnection.get_bytes`/`async_get_bytes`. When
     they reach this function the retries are exhausted, so they are also
     converted to 422: the media host named by the request could not be
     reached. Local resource exhaustion (e.g. EMFILE) is returned as-is.
