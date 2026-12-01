@@ -53,6 +53,7 @@ from openai.types.responses.tool import Tool
 from openai.types.shared import Metadata, Reasoning
 from openai_harmony import Message as OpenAIHarmonyMessage
 from pydantic import (
+    BaseModel,
     BeforeValidator,
     FailFast,
     Field,
@@ -76,8 +77,10 @@ from vllm.entrypoints.generate.base.protocol import (
     validate_cache_salt,
 )
 from vllm.entrypoints.openai.responses.tool_utils import (
+    as_dict,
     hoist_additional_tools_items,
     merge_additional_tools,
+    merge_loaded_tools,
     resolve_named_tool_choice,
     tool_field,
     tool_keys,
@@ -536,6 +539,15 @@ class ResponsesRequest(OpenAIBaseModel):
     `template_tools`). The model sees their schemas in the tool messages.
     """
 
+    _loaded_tools: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+    """Every tool that tool search loaded for this request, declared or not,
+    including those carried over from earlier responses with
+    `previous_response_id`; one definition per tool, the latest one.
+
+    The response keeps them, so that a follow-up request can add back the
+    ones it does not declare (see `add_tool_search_tools`).
+    """
+
     def template_tools(self) -> list[Tool]:
         """`tools` as the chat template should list them.
 
@@ -543,6 +555,59 @@ class ResponsesRequest(OpenAIBaseModel):
         prompt, and with it the prompt cache, stays the same across searches.
         """
         return without_tools(self.tools, tool_keys(self._tool_search_tools))
+
+    def add_tool_search_tools(self, loaded: list[dict[str, Any]]) -> None:
+        """Add tools that tool search loaded in earlier responses.
+
+        `loaded` is the previous response's `_loaded_tools`. With
+        `previous_response_id`, the stored history keeps the rendered
+        tool search results but not the tools they loaded, so without this
+        the tool parser and the tool-call grammar would not know them. They
+        are added like the tools loaded by this request's own
+        `tool_search_output` items: a tool that `tools` already declares, or
+        that this request loaded again, keeps that definition, and the chat
+        template does not list the added ones.
+
+        Request validation leaves `tool_choice` to this method when
+        `previous_response_id` is set, since it may depend on these tools, so
+        this also applies those checks: with no tools, `auto` becomes `none`
+        and `required` is rejected, and a named tool choice is resolved
+        against the full tool list.
+        """
+        added = undeclared_tools(self.tools, loaded)
+        if added:
+            dumped = [as_dict(tool) for tool in self.tools]
+            merged = merge_additional_tools(dumped, added)
+            # Keep the tool objects that the merge left as they were. It copies
+            # namespaces, so those are validated again.
+            self.tools = [
+                self.tools[index]
+                if index < len(dumped) and tool is dumped[index]
+                else RESPONSES_TOOL_ADAPTER.validate_python(tool)
+                for index, tool in enumerate(merged)
+            ]
+            self._tool_search_tools = [*self._tool_search_tools, *added]
+        # This request's own loads are newer than the carried-over ones.
+        self._loaded_tools = merge_loaded_tools(loaded, self._loaded_tools)
+
+        tool_choice = self.tool_choice
+        if not self.tools:
+            if tool_choice == "auto":
+                self.tool_choice = "none"
+            elif tool_choice == "required":
+                raise VLLMValidationError(
+                    "Tool choice 'required' must be specified with 'tools' parameter.",
+                    parameter="tool_choice",
+                )
+        name = getattr(tool_choice, "name", None)
+        if (
+            isinstance(tool_choice, BaseModel)
+            and getattr(tool_choice, "type", None) in ("function", "custom")
+            and isinstance(name, str)
+        ):
+            resolved = resolve_named_tool_choice(name, self.tools)
+            if resolved != name:
+                self.tool_choice = tool_choice.model_copy(update={"name": resolved})
 
     _DEFAULT_SAMPLING_PARAMS: ClassVar[dict] = {
         "temperature": 1.0,
@@ -939,6 +1004,16 @@ class ResponsesRequest(OpenAIBaseModel):
         is_named_tool_choice = isinstance(tool_choice, dict) and tool_choice.get(
             "type"
         ) in ("function", "custom")
+        if data.get("previous_response_id") is not None:
+            # Tools that tool search loaded in the previous response are only
+            # added once that response is looked up, and
+            # `add_tool_search_tools` then checks the tool choice against them.
+            if is_named_tool_choice and not tool_choice.get("name"):
+                raise VLLMValidationError(
+                    "Tool choice 'function' not found in 'tools' parameter.",
+                    parameter="tool_choice",
+                )
+            return data
 
         if not has_tools:
             if tool_choice in ("auto", "none"):
@@ -1006,6 +1081,7 @@ class ResponsesRequest(OpenAIBaseModel):
         declare count as declared.
         """
         added: list[Any] = []
+        loaded: list[Any] = []
         if isinstance(data, dict):
             data = hoist_additional_tools_items(data)
             input_data = data.get("input")
@@ -1024,6 +1100,8 @@ class ResponsesRequest(OpenAIBaseModel):
         request = handler(data)
         if added:
             request._tool_search_tools = added
+        if loaded:
+            request._loaded_tools = merge_loaded_tools([], loaded)
         return request
 
     @model_validator(mode="before")
@@ -1045,6 +1123,10 @@ class ResponsesRequest(OpenAIBaseModel):
 
 
 class ResponsesResponse(OpenAIBaseModel):
+    _loaded_tools: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+    """The request's `_loaded_tools`, for a follow-up request that sets
+    `previous_response_id` to this response. Not part of the API response."""
+
     id: str = Field(default_factory=lambda: f"resp_{random_uuid()}")
     created_at: int = Field(default_factory=lambda: int(time.time()))
     # error: Optional[ResponseError] = None
@@ -1162,7 +1244,7 @@ class ResponsesResponse(OpenAIBaseModel):
         # TODO: implement the other reason for incomplete_details,
         # which is content_filter
         # incomplete_details = IncompleteDetails(reason='content_filter')
-        return cls(
+        response = cls(
             id=request.request_id,
             created_at=created_time,
             incomplete_details=incomplete_details,
@@ -1177,7 +1259,8 @@ class ResponsesResponse(OpenAIBaseModel):
             else ResponsesRequest.model_fields["parallel_tool_calls"].default,
             temperature=sampling_params.temperature,
             tool_choice=request.tool_choice,
-            # The declared tools, without the ones only tool search loaded.
+            # Without the tools that only tool search loaded; those are kept
+            # in `_loaded_tools` for a follow-up `previous_response_id`.
             tools=request.template_tools(),
             top_p=sampling_params.top_p,
             background=request.background,
@@ -1207,6 +1290,8 @@ class ResponsesResponse(OpenAIBaseModel):
             kv_transfer_params=kv_transfer_params,
             ec_transfer_params=ec_transfer_params,
         )
+        response._loaded_tools = list(request._loaded_tools)
+        return response
 
 
 # vLLM Streaming Events

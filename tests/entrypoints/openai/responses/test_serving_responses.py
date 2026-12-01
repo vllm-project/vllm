@@ -502,6 +502,70 @@ async def test_online_renderer_tool_search_output_follows_template(
         assert content == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "error"),
+    [
+        ("auto", None),
+        ({"type": "function", "name": "jira_search"}, None),
+        ({"type": "function", "name": "close_bug"}, "tool_choice"),
+    ],
+    ids=["auto", "carried_over_tool", "unknown_tool"],
+)
+async def test_previous_response_id_restores_tool_search_tools(
+    monkeypatch: pytest.MonkeyPatch, tool_choice, error
+):
+    """A follow-up gets back the tools the previous response's search loaded
+    before it is rendered, and a named tool choice is checked against them."""
+    tool_search = {"type": "tool_search", "execution": "client"}
+    jira = {"type": "function", "name": "jira_search", "parameters": {}}
+    first = ResponsesRequest(
+        input=[
+            {"type": "tool_search_call", "call_id": "c1", "arguments": {}},
+            {"type": "tool_search_output", "call_id": "c1", "tools": [jira]},
+        ],
+        tools=[tool_search],
+    )
+    previous = ResponsesResponse.from_request(
+        first, SamplingParams(), "model", 0, [], "completed"
+    )
+    serving = _make_serving_instance()
+    serving.response_store[previous.id] = previous
+    monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
+    monkeypatch.setattr(serving, "_preflight", MagicMock())
+    monkeypatch.setattr(
+        serving.online_renderer,
+        "validate_chat_template",
+        MagicMock(return_value=None),
+    )
+    # Stop at rendering; the request it gets is what matters here.
+    rendered = serving.create_error_response("rendered")
+    render = AsyncMock(return_value=rendered)
+    monkeypatch.setattr(serving, "_render_resolved_response_inputs", render)
+    request = ResponsesRequest(
+        input="Now find the closed ones",
+        tools=[tool_search],
+        tool_choice=tool_choice,
+        previous_response_id=previous.id,
+    )
+
+    result = await serving._create_responses(request)
+
+    if error is not None:
+        assert isinstance(result, ErrorResponse)
+        assert result.error.param == error
+        render.assert_not_awaited()
+        return
+    assert result is rendered
+    assert render.await_args is not None
+    rendered_request = render.await_args.args[0]
+    assert [tool.type for tool in rendered_request.tools] == [
+        "tool_search",
+        "function",
+    ]
+    assert [tool.type for tool in rendered_request.template_tools()] == ["tool_search"]
+
+
 _REUSED_IDS = [10, 20, 30]
 _IMAGE_PART = {
     "type": "input_image",

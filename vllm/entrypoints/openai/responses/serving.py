@@ -362,6 +362,12 @@ class OpenAIServingResponses(GenerateBaseServing):
                 prev_response = self.response_store.get(prev_response_id)
             if prev_response is None:
                 return self._make_not_found_error(prev_response_id)
+            # The stored history keeps the rendered tool search results but
+            # not the tools they loaded; add those back.
+            try:
+                request.add_tool_search_tools(prev_response._loaded_tools)
+            except VLLMValidationError as e:
+                return self.create_error_response(e)
         else:
             prev_response = None
 

@@ -84,6 +84,21 @@ def merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
     return merged
 
 
+def merge_loaded_tools(earlier: list[Any], later: list[Any]) -> list[dict[str, Any]]:
+    """The tools in `earlier` and `later` that tool search can load, with one
+    definition per tool; a definition in `later` wins."""
+    from vllm.tool_parsers.utils import TOOL_SEARCH_LOADABLE_TYPES
+
+    loadable = [
+        tool
+        for tool in map(as_dict, [*earlier, *later])
+        if isinstance(tool, dict)
+        and tool.get("type") in TOOL_SEARCH_LOADABLE_TYPES
+        and isinstance(tool.get("name"), str)
+    ]
+    return merge_additional_tools([], loadable)
+
+
 def hoist_additional_tools_items(data: dict[str, Any]) -> dict[str, Any]:
     """See `ResponsesRequest.hoist_additional_tools_items`. Once the items are
     gone this does nothing, so it can run more than once."""
