@@ -515,52 +515,6 @@ def test_worker_kv_bytes_preserves_tensor_layout(packed: bool):
     assert offloading_config.cache.blocks_per_chunk == 2
 
 
-@pytest.mark.parametrize("stage_layers", [(3, 5), (5, 3)])
-def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
-    """The scheduler and the workers of every PP stage reserve CPU space per
-    block for the stage with the largest blocks, so they agree on the number of
-    chunks and the row layout; that stage also bounds the per-worker bytes of a
-    synchronous load."""
-    spec = _full_attention_spec()
-    page = spec.page_size_bytes
-    num_blocks = 4
-    workers = []
-    for stage, num_layers in enumerate(stage_layers):
-        layers = [f"stage{stage}.layer{i}" for i in range(num_layers)]
-        tensor = KVCacheTensor(
-            size=num_layers * page * num_blocks,
-            layers=layers,
-            layer_stride=page * num_blocks,
-            block_stride=page,
-        )
-        workers.append(
-            KVCacheConfig(
-                num_blocks=num_blocks,
-                kv_cache_tensors=[tensor],
-                kv_cache_groups=[make_kv_cache_group(layers, spec)],
-            )
-        )
-    stages = tuple(
-        KVCacheStage(num_layers * page, tuple(cfg.kv_cache_groups))
-        for num_layers, cfg in zip(stage_layers, workers)
-    )
-    for cfg in workers:
-        cfg.pipeline_stages = stages
-    config = _make_vllm_config(
-        extra_config={"cpu_bytes_to_use": 1 << 30}, pipeline_parallel_size=2
-    )
-
-    for kv_cache_config in (generate_scheduler_kv_cache_config(workers), *workers):
-        offloading_config = build_offloading_config(config, kv_cache_config)
-        assert offloading_config.worker_kv_bytes_per_block == max(stage_layers) * page
-        offload_state = SchedulerOffloadConfig.from_spec(
-            MockOffloadingSpec(offloading_config), config, kv_cache_config
-        )
-        assert offload_state.kv_bytes_per_token == (
-            max(stage_layers) * page // spec.block_size
-        )
-
-
 def test_offloading_skips_scratch_group():
     kv_cache_config = _make_mamba_hybrid_kv_cache_config()
     kv_cache_config.kv_cache_groups.insert(

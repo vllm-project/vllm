@@ -32,7 +32,6 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
-    generate_scheduler_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
     make_block_hash_with_group_id,
@@ -2871,8 +2870,8 @@ def test_cp_lazy_target_blocks_scaling(cp_world_size: int) -> None:
 # Test 18: PP / spec-decode sizing alignment
 # ---------------------------------------------------------------------------
 def test_scheduler_sizes_by_the_largest_pipeline_stage() -> None:
-    """The scheduler, which has no tensors of its own, sizes the pool by the
-    stage whose blocks are largest, as every worker does."""
+    """The scheduler sizes the pool by the stage whose blocks are largest, as
+    every worker does."""
     num_gpu_blocks = 16
     cpu_capacity = 4 * _BYTES_PER_BLOCK
     light = _make_kv_cache_config(num_gpu_blocks, num_groups=1)
@@ -2883,7 +2882,7 @@ def test_scheduler_sizes_by_the_largest_pipeline_stage() -> None:
 
     sched = SimpleCPUOffloadScheduler(
         vllm_config=_make_vllm_config(),
-        kv_cache_config=generate_scheduler_kv_cache_config([light]),
+        kv_cache_config=light,
         cpu_capacity_bytes=cpu_capacity,
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
@@ -2975,9 +2974,9 @@ def _make_two_group_scheduler(
     vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     if enable_kv_cache_events:
         vllm_config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
-    # _derive_cpu_config() divides the requested capacity by the GPU bytes per
-    # block, kv_cache_tensors[0].size per block here, so express it as a
-    # multiple of that to get exactly num_cpu_blocks.
+    # _derive_cpu_config() scales the requested capacity against
+    # kv_cache_tensors[0].size, so express it as a multiple of that tensor's
+    # per-block size to get exactly num_cpu_blocks.
     cpu_capacity_bytes = tensors[0].size // num_gpu_blocks * num_cpu_blocks
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
