@@ -654,6 +654,25 @@ def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyP
     assert attn_utils.get_kv_sharing_fast_prefill_eligible_layers(vllm_config) == set()
 
 
+def test_get_shared_kv_cache_layers_encoder_only(monkeypatch: pytest.MonkeyPatch):
+    """An encoder-only instance (--mm-encoder-only) allocates no KV cache, so
+    cross-layer KV sharing (e.g. Gemma 4) must not point at a missing target.
+    """
+    layers = {
+        "l0": SimpleNamespace(kv_sharing_target_layer_name=None),
+        "l1": SimpleNamespace(kv_sharing_target_layer_name="l0"),
+    }
+    monkeypatch.setattr(
+        attn_utils, "get_layers_from_vllm_config", lambda *a, **k: layers
+    )
+
+    vllm_config: Any = SimpleNamespace(is_mm_encoder_only=False)
+    assert attn_utils.get_shared_kv_cache_layers(vllm_config) == {"l1": "l0"}
+
+    vllm_config = SimpleNamespace(is_mm_encoder_only=True)
+    assert attn_utils.get_shared_kv_cache_layers(vllm_config) == {}
+
+
 def test_fast_prefill_skips_lora_batches():
     """LoRA batches fall back, and subsequent base batches still use fast prefill."""
     manager = MagicMock(device="cpu")
@@ -1527,6 +1546,7 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
         parallel_config=SimpleNamespace(use_ubatching=False),
+        is_mm_encoder_only=False,
     )
     spec = new_kv_cache_spec(block_size=512)
     kv_cache_config = KVCacheConfig(

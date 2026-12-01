@@ -158,6 +158,10 @@ def get_kv_cache_layer_configs(
 
 
 def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
+    if vllm_config.is_mm_encoder_only:
+        # An encoder-only instance allocates no KV cache, so cross-layer KV
+        # sharing (e.g. Gemma 4) has no target cache to point at.
+        return {}
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
     return {
