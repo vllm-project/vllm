@@ -1,0 +1,206 @@
+group: Campaign A1322 Device Route
+steps:
+- label: ':campaign: a1322 h200-35gb'
+  key: campaign-a1322-h200-35gb
+  device: h200_35gb
+  soft_fail: true
+  working_dir: .
+  source_file_dependencies:
+  - .buildkite/intel_jobs/
+  timeout_in_minutes: 20
+  no_plugin: true
+  commands:
+  - 'set +e
+
+    echo A1322BEGIN device=h200_35gb queue=$$BUILDKITE_AGENT_META_DATA_QUEUE
+
+    date -u
+
+    id
+
+    hostname
+
+    nproc
+
+    nvidia-smi -L
+
+    nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id
+    --format=csv,noheader
+
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+
+    ls -l /dev/nvidia* 2>&1
+
+    head -3 /proc/driver/nvidia/version 2>&1
+
+    lspci -nn | grep -i nvidia
+
+    date -u
+
+    sleep 252
+
+    date -u
+
+    nvidia-smi -L
+
+    nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id
+    --format=csv,noheader
+
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+
+    echo held_done
+
+    echo A1322END'
+- label: ':campaign: a1322 h200-18gb'
+  key: campaign-a1322-h200-18gb
+  device: h200_18gb
+  soft_fail: true
+  working_dir: .
+  source_file_dependencies:
+  - .buildkite/intel_jobs/
+  timeout_in_minutes: 20
+  no_plugin: true
+  commands:
+  - 'set +e
+
+    echo A1322BEGIN device=h200_18gb queue=$$BUILDKITE_AGENT_META_DATA_QUEUE
+
+    date -u
+
+    id
+
+    hostname
+
+    nproc
+
+    nvidia-smi -L
+
+    nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id
+    --format=csv,noheader
+
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+
+    ls -l /dev/nvidia* 2>&1
+
+    head -3 /proc/driver/nvidia/version 2>&1
+
+    lspci -nn | grep -i nvidia
+
+    date -u
+
+    sleep 252
+
+    date -u
+
+    nvidia-smi -L
+
+    nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id
+    --format=csv,noheader
+
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+
+    echo held_done
+
+    echo A1322END'
+- label: ':campaign: a1322 l4-k8s'
+  key: campaign-a1322-l4-k8s
+  device: l4
+  soft_fail: true
+  working_dir: .
+  source_file_dependencies:
+  - .buildkite/intel_jobs/
+  timeout_in_minutes: 20
+  no_plugin: true
+  commands:
+  - 'set +e
+
+    echo A1322BEGIN device=l4 queue=$$BUILDKITE_AGENT_META_DATA_QUEUE
+
+    date -u
+
+    id
+
+    hostname
+
+    nproc
+
+    nvidia-smi -L
+
+    nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id
+    --format=csv,noheader
+
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+
+    ls -l /dev/nvidia* 2>&1
+
+    head -3 /proc/driver/nvidia/version 2>&1
+
+    lspci -nn | grep -i nvidia
+
+    date -u
+
+    sleep 252
+
+    date -u
+
+    nvidia-smi -L
+
+    nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id
+    --format=csv,noheader
+
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+
+    echo held_done
+
+    echo A1322END'
+- label: ':campaign: a1322 h100-k8s'
+  key: campaign-a1322-h100-k8s
+  device: h100
+  soft_fail: true
+  working_dir: .
+  source_file_dependencies:
+  - .buildkite/intel_jobs/
+  timeout_in_minutes: 15
+  num_devices: 1
+  commands:
+  - 'set +e
+
+    echo A1322BEGIN device=h100 queue=$$BUILDKITE_AGENT_META_DATA_QUEUE
+
+    date -u
+
+    id
+
+    hostname
+
+    nproc
+
+    nvidia-smi -L
+
+    nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id
+    --format=csv,noheader
+
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+
+    ls -l /dev/nvidia* 2>&1
+
+    head -3 /proc/driver/nvidia/version 2>&1
+
+    lspci -nn | grep -i nvidia
+
+    date -u
+
+    sleep 252
+
+    date -u
+
+    nvidia-smi -L
+
+    nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,driver_version,pci.bus_id
+    --format=csv,noheader
+
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+
+    echo held_done
+
+    echo A1322END'
