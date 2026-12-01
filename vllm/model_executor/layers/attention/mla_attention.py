@@ -357,6 +357,7 @@ class _DeferredRoPEKVCache:
     is_neox: bool
     slot_mapping: torch.Tensor
     k_scale: torch.Tensor
+    num_padded_heads: int
 
 
 def _detect_output_quant_key(
@@ -1163,14 +1164,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             return output.fill_(0)
 
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
-        deferred_rope_kv_cache = (
-            get_forward_context()
-            .additional_kwargs.get(_DEFERRED_ROPE_KV_CACHE_KEY, {})
-            .get(self.layer_name)
-            if self.is_aiter_fused_rope_kv_cache_decode_query_enabled
-            and is_forward_context_available()
-            else None
-        )
+        deferred_rope_kv_cache = self._take_deferred_rope_kv_cache()
 
         num_actual_toks = attn_metadata.num_actual_tokens
         if self.use_pcp and self.impl.dcp_world_size > 1 and quant_key is not None:
@@ -1276,7 +1270,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     k_c_normed[:num_mqa_tokens],
                     k_pe[:num_mqa_tokens],
                     kv_cache,
-                    attn_metadata,
                     deferred_rope_kv_cache,
                 )
             elif mqa_q_prepared is not None:
@@ -1497,14 +1490,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         kv_c: torch.Tensor,
         k_pe: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: "MLACommonMetadata",
         rope_kv_cache: "_DeferredRoPEKVCache",
     ) -> torch.Tensor:
         """The fused AITER decode query of _prepare_mqa_query, which also does
         the RoPE and the KV-cache write that fused_rope_unified_mla_kv_cache_update
         deferred to this step."""
-        num_heads = self.impl.decode_query_padded_num_heads(attn_metadata)  # type: ignore[attr-defined]
-        assert num_heads is not None
         num_tokens = mqa_q.shape[0]
         mqa_q_nope, mqa_q_pe = mqa_q.split(
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
@@ -1522,7 +1512,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             rope_kv_cache.positions[:num_tokens],
             rope_kv_cache.cos_sin_cache,
             rope_kv_cache.is_neox,
-            num_heads,
+            rope_kv_cache.num_padded_heads,
         )
 
     def _prepare_mqa_query(
@@ -1863,16 +1853,33 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and attn_metadata.num_decode_tokens == attn_metadata.num_actual_tokens
             and cos_sin_cache.dtype == torch.bfloat16
             and cos_sin_cache.shape[-1] == self.qk_rope_head_dim
-            and self.impl.decode_query_padded_num_heads(attn_metadata) is not None  # type: ignore[attr-defined]
         ):
+            return False
+        num_padded_heads = self.impl.decode_query_padded_num_heads(attn_metadata)  # type: ignore[attr-defined]
+        if num_padded_heads is None:
             return False
         deferred = forward_context.additional_kwargs.setdefault(
             _DEFERRED_ROPE_KV_CACHE_KEY, {}
         )
         deferred[self.layer_name] = _DeferredRoPEKVCache(
-            positions, cos_sin_cache, is_neox, slot_mapping, k_scale
+            positions, cos_sin_cache, is_neox, slot_mapping, k_scale, num_padded_heads
         )
         return True
+
+    def _take_deferred_rope_kv_cache(self) -> _DeferredRoPEKVCache | None:
+        """The RoPE + KV-cache write that defer_rope_kv_cache_update stored for
+        this layer in the current forward, if any. Taking it removes it, so a
+        second forward_impl of the layer in the same forward takes the normal
+        path."""
+        if not (
+            self.is_aiter_fused_rope_kv_cache_decode_query_enabled
+            and is_forward_context_available()
+        ):
+            return None
+        deferred = get_forward_context().additional_kwargs.get(
+            _DEFERRED_ROPE_KV_CACHE_KEY, {}
+        )
+        return deferred.pop(self.layer_name, None)
 
     def _apply_lora_projection(
         self, x: torch.Tensor, out: torch.Tensor, *, is_query: bool
