@@ -175,7 +175,15 @@ def _build_kv_cache_layouts(
 
     layouts: list[HF3FSKVCacheLayout] = []
     byte_offset = 0
-    for (shape, strides, dtype), layers in grouped_caches.items():
+    grouped_items = list(grouped_caches.items())
+    if len(grouped_items) > 1:
+        grouped_items.sort(key=lambda item: (item[0][0], item[0][1], str(item[0][2])))
+        grouped_items = [
+            (key, sorted(layers, key=lambda item: item[0]))
+            for key, layers in grouped_items
+        ]
+
+    for (shape, strides, dtype), layers in grouped_items:
         num_blocks, num_heads, block_size, content_dim = shape
         element_size = layers[0][1].element_size()
         byte_offset = _align_up(byte_offset, element_size)
@@ -200,6 +208,26 @@ def _build_kv_cache_layouts(
         byte_offset += byte_size
 
     return layouts, byte_offset
+
+
+def _compute_kv_cache_layout_fingerprint(
+    layouts: list[HF3FSKVCacheLayout], bytes_per_page: int
+) -> str:
+    schema = (
+        bytes_per_page,
+        tuple(
+            (
+                layout.layer_names,
+                layout.shape_per_layer,
+                layout.cache_strides,
+                str(layout.dtype),
+                layout.byte_offset,
+                layout.byte_size,
+            )
+            for layout in layouts
+        ),
+    )
+    return hashlib.sha256(repr(schema).encode("utf-8")).hexdigest()
 
 
 # ============================================================================
@@ -620,7 +648,7 @@ class HF3FSKVConnector(KVConnectorBase_V1):
 
         if self._role == KVConnectorRole.SCHEDULER:
             self._scheduling_states: dict[str, RequestSchedulingState] = {}
-            self._metadata_client = Hf3fsMetadataClient()
+            self._metadata_client = Hf3fsMetadataClient(self._metadata_server_url)
             self._metadata_client.initialize(0, role="scheduler")
 
         atexit.register(self.close)
@@ -647,6 +675,9 @@ class HF3FSKVConnector(KVConnectorBase_V1):
     def _setup_kv_cache_config(self):
         self._kv_cache_layouts, self._bytes_per_page = _build_kv_cache_layouts(
             self._kv_caches
+        )
+        self._layout_fingerprint = _compute_kv_cache_layout_fingerprint(
+            self._kv_cache_layouts, self._bytes_per_page
         )
         self._device = self._kv_cache_layouts[0].cache_ptrs.device
         if any(
@@ -687,8 +718,13 @@ class HF3FSKVConnector(KVConnectorBase_V1):
 
             # Initialize metadata client
             num_pages = self._file_size // self._bytes_per_page
-            self._metadata_client = Hf3fsMetadataClient()
-            self._metadata_client.initialize(self._rank, num_pages, role="worker")
+            self._metadata_client = Hf3fsMetadataClient(self._metadata_server_url)
+            self._metadata_client.initialize(
+                self._rank,
+                num_pages,
+                role="worker",
+                layout_fingerprint=self._layout_fingerprint,
+            )
         except Exception as e:
             logger.error("HF3FS client initialization failed: %s", e)
             raise
