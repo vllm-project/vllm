@@ -680,7 +680,7 @@ class Worker(WorkerBase):
                 persistent,
                 getattr(pp_handler, "broadcast_specs", None),
             )
-            if self._pp_transport is not None and self._pp_transport.broadcasts:
+            if self._pp_transport is not None and pp_handler is not None:
                 pp_handler.broadcasts.update(self._pp_transport.broadcasts)
 
         if has_ec_transfer():
