@@ -217,7 +217,13 @@ def _local_workspace(plan):
     return raw, mla, index
 
 
-def _push_all(rep: Replicated, world: int, num_dst: int = 2):
+def _push_all(
+    rep: Replicated,
+    world: int,
+    num_dst: int = 2,
+    with_index: bool = True,
+    mla_new_tokens: bool = False,
+):
     """Push every simulated rank's KV shard into `num_dst` local workspaces;
     returns them and the plans."""
     plans = [_build_context(rep.lens, rep.mla_bytes, world, r) for r in range(world)]
@@ -229,13 +235,24 @@ def _push_all(rep: Replicated, world: int, num_dst: int = 2):
         device="cuda",
     )
     for rank, plan in enumerate(plans):
-        plan.push(*_shard(rep, world, rank, seed=rank), dst_addrs)
+        mla, mla_table, index, index_table = _shard(rep, world, rank, seed=rank)
+        if not with_index:
+            index = index_table = None
+        plan.push(
+            mla, mla_table, index, index_table, dst_addrs, mla_new_tokens=mla_new_tokens
+        )
     torch.accelerator.synchronize()
     return workspaces, plans
 
 
 def _check_workspace(
-    ws_mla, ws_index, rep: Replicated, new_mla_tokens: bool, fill, num_decodes=0
+    ws_mla,
+    ws_index,
+    rep: Replicated,
+    new_mla_tokens: bool,
+    fill,
+    num_decodes=0,
+    with_index=True,
 ):
     """The workspace holds the tokens of the requests from `num_decodes` on as
     `rep` does (the MLA entries of their new tokens only with
@@ -252,9 +269,10 @@ def _check_workspace(
 
     seq_lens = [c + n for c, n in lens]
     mla_tokens = seq_lens if new_mla_tokens else [c for c, _ in lens]
+    index_tokens = seq_lens if with_index else [0] * len(lens)
     for ws, expected, mask in (
         (ws_mla, rep.mla[ref], written(mla_tokens)),
-        (_index_tokens(ws_index), _index_tokens(rep.index[ref]), written(seq_lens)),
+        (_index_tokens(ws_index), _index_tokens(rep.index[ref]), written(index_tokens)),
     ):
         assert torch.equal(ws[:num_pages][mask], expected[mask])
         if fill:
@@ -301,6 +319,28 @@ def test_push_rebuilds_the_replicated_cache(cache_dtype, scenario):
     np.testing.assert_array_equal(
         chunk.cu_seqlen_ke.cpu().numpy(), starts + token_pos + 1
     )
+
+
+@pytest.mark.parametrize(
+    ("with_index", "mla_new_tokens"), [(False, False), (True, True), (False, True)]
+)
+def test_push_of_layers_sharing_top_k_or_kv(with_index, mla_new_tokens):
+    """A layer reusing another layer's top-k (no indexer) pushes its MLA pages
+    alone, and one reading another layer's KV cache pushes its new tokens' MLA
+    entries too, which it does not write itself."""
+    rep = Replicated(SCENARIOS["page_tails"], MLA_TOKEN_BYTES["fp8_ds_mla"])
+    workspaces, _ = _push_all(
+        rep, 8, with_index=with_index, mla_new_tokens=mla_new_tokens
+    )
+    for _, ws_mla, ws_index in workspaces:
+        _check_workspace(
+            ws_mla,
+            ws_index,
+            rep,
+            new_mla_tokens=mla_new_tokens,
+            fill=True,
+            with_index=with_index,
+        )
 
 
 def test_plan_bounds_and_capacity():
@@ -708,7 +748,10 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             assert builder.dcp_shardq is not None
             # The push kernel's key holds the whole indexer entry.
             push_key = dict(
-                world=world, mla_token_bytes=mla_bytes, index_token_bytes=INDEX_ENTRY
+                world=world,
+                mla_token_bytes=mla_bytes,
+                index_token_bytes=INDEX_ENTRY,
+                mla_new_tokens=False,
             )
             assert registry._registrations[DCP_CONTEXT_PUSH_KERNEL] == [((), push_key)]
             registry.warmup()
@@ -879,7 +922,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 torch.cuda._sleep(500_000_000)
             ws_mla, ws_index = ws_mla.clone(), ws_index.clone()
             assert context is not None
-            context.gather(*next_shard)
+            context.gather(*next_shard, mla_new_tokens=False)
             check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
 
             # Steps that keep the DCP path (each fits the workspace): fewer
