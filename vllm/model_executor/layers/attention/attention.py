@@ -13,7 +13,11 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.config.vllm import VllmConfig
-from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.forward_context import (
+    ForwardContext,
+    get_forward_context,
+    get_layer_attn_metadata,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
@@ -40,7 +44,6 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionMetadata,
     AttentionType,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -789,20 +792,11 @@ def get_attention_context(
 
     """
     forward_context: ForwardContext = get_forward_context()
-    attn_metadata_raw = forward_context.attn_metadata
-    attn_metadata: AttentionMetadata
-    if isinstance(attn_metadata_raw, dict):
-        attn_metadata = attn_metadata_raw[layer_name]
-    elif isinstance(attn_metadata_raw, list):
-        # list[dict[str, AttentionMetadata]]: used in speculative decoding
-        # where [0] is the base-model (non-speculative) metadata dict.
-        attn_metadata = attn_metadata_raw[0][layer_name]
-    else:
-        attn_metadata = attn_metadata_raw
+    attn_metadata = get_layer_attn_metadata(forward_context, layer_name)
     attn_layer: Attention | MLAAttention = forward_context.no_compile_layers[layer_name]
     kv_cache = attn_layer.kv_cache
     if isinstance(kv_cache, tuple) and isinstance(attn_layer, Attention):
-        # Transfer and fused ops consume the packed cache page.
+        # Fused ops consume the packed cache page.
         kv_cache = kv_cache[0]
     slot_mapping = forward_context.slot_mapping
     assert isinstance(slot_mapping, dict), (

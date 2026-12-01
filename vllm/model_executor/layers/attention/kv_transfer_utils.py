@@ -9,6 +9,7 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
     is_v1_kv_transfer_group,
 )
+from vllm.forward_context import get_forward_context, get_layer_attn_metadata
 from vllm.utils.torch_utils import _resolve_layer_name
 
 
@@ -19,9 +20,6 @@ def maybe_transfer_kv_layer(func: Callable) -> Callable:
     On entry: waits for the KV layer from the connector.
     On exit: saves the KV layer to the connector.
     """
-    # Import at runtime to avoid circular dependency
-    from vllm.model_executor.layers.attention.attention import get_attention_context
-
     # Inspect the signature ONCE when the decorator is applied.
     sig = inspect.signature(func)
     param_names = list(sig.parameters.keys())
@@ -41,10 +39,14 @@ def maybe_transfer_kv_layer(func: Callable) -> Callable:
 
         layer_name = _resolve_layer_name(args[layer_name_index])
 
-        # Extract attention context (metadata, layer, kv_cache, layer_slot_mapping)
-        attn_metadata, _, kv_cache, _ = get_attention_context(layer_name)
         connector = get_kv_transfer_group()
-        if attn_metadata is None or not connector.has_connector_metadata():
+        if not connector.has_connector_metadata():
+            return func(*args, **kwargs)
+        kv_cache = connector.registered_kv_caches.get(layer_name)
+        if kv_cache is None:
+            return func(*args, **kwargs)
+        attn_metadata = get_layer_attn_metadata(get_forward_context(), layer_name)
+        if attn_metadata is None:
             return func(*args, **kwargs)
 
         # Wait for KV layer on entry

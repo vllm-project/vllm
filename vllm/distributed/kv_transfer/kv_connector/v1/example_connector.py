@@ -180,15 +180,11 @@ class ExampleConnector(KVConnectorBase_V1):
                 slot_mapping = slot_mapping.to(
                     dst_kv_cache_layer.device, non_blocking=True
                 )
+            block_idxs = slot_mapping // self._block_size
+            offsets = slot_mapping % self._block_size
             if isinstance(attn_metadata, MLACommonMetadata):
-                # [B, 1, N, C] -> [B * N, C]; slot_mapping indexes B * N slots.
-                dst_kv_cache_layer = dst_kv_cache_layer.reshape(
-                    -1, dst_kv_cache_layer.shape[-1]
-                )
-                dst_kv_cache_layer[slot_mapping, ...] = src_kv_cache
+                dst_kv_cache_layer[block_idxs, 0, offsets] = src_kv_cache
             else:
-                block_idxs = slot_mapping // self._block_size
-                offsets = slot_mapping % self._block_size
                 dst_kv_cache_layer[block_idxs, :, offsets] = src_kv_cache
 
         # Get the metadata
@@ -209,15 +205,9 @@ class ExampleConnector(KVConnectorBase_V1):
                 len(request.slot_mapping),
             )
             for layer_name in forward_context.no_compile_layers:
-                layer = forward_context.no_compile_layers[layer_name]
-
-                # Only process layers that have kv_cache
-                # attribute (attention layers) Skip non-attention
-                # layers like FusedMoEFactory/MLP etc.
-                kv_cache_layer = getattr(layer, "kv_cache", None)
+                kv_cache_layer = self.registered_kv_caches.get(layer_name)
                 if kv_cache_layer is None:
                     continue
-
                 filename = self._generate_filename_debug(
                     layer_name, request.token_ids, request.mm_hashes
                 )
@@ -275,11 +265,10 @@ class ExampleConnector(KVConnectorBase_V1):
             # Deliberate bulk transfer in this reference connector.
             with gpu_sync_allowed():
                 slot_mapping = slot_mapping.to(layer.device, non_blocking=True)
-            if isinstance(attn_metadata, MLACommonMetadata):
-                # [B, 1, N, C] -> [B * N, C]; slot_mapping indexes B * N slots.
-                return layer.reshape(-1, layer.shape[-1])[slot_mapping, ...]
             block_idxs = slot_mapping // self._block_size
             offsets = slot_mapping % self._block_size
+            if isinstance(attn_metadata, MLACommonMetadata):
+                return layer[block_idxs, 0, offsets]
             return layer[block_idxs, :, offsets]
 
         connector_metadata = self._get_connector_metadata()

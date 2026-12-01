@@ -280,3 +280,67 @@ def test_hit_key_covers_lookahead_tokens(tmp_path, num_stored_tokens, lookahead)
     num_cached = len(store.slot_mapping)
     diverged = [*stored[:num_cached], -2, *stored[num_cached + 1 :], -1]
     assert connector._found_match_for_prompt(diverged, []) == (lookahead == 0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("mla", [False, True])
+def test_registered_manager_page_save_load(tmp_path, monkeypatch, mla):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
+        ExampleConnectorMetadata,
+    )
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.model_executor.layers.attention import kv_transfer_utils
+    from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+    from vllm.v1.attention.backend import AttentionMetadata
+
+    connector = object.__new__(ExampleConnector)
+    connector._storage_path = str(tmp_path)
+    connector._block_size = 32
+    # Interleave two layers so flattening manager blocks would copy the data.
+    storage = torch.zeros(2, 2, 1, 32, 8)
+    page = storage[:, 1]
+    connector.register_kv_caches({"attn": page})
+    kernel_pages = page.as_strided((6, 1, 16, 8), (128, 128, 8, 1))
+    key, value = kernel_pages.split(4, dim=-1)
+    slots = torch.tensor([17, 35])
+    request = ReqMeta(torch.arange(2), slots, True, [])
+    connector.bind_connector_metadata(ExampleConnectorMetadata([request]))
+    metadata = (
+        MLACommonMetadata(1, 2, 2, 2, torch.tensor([0, 2]), slots, 0, 0, 1)
+        if mla
+        else AttentionMetadata()
+    )
+    ctx = ForwardContext(
+        no_compile_layers={"attn": SimpleNamespace(kv_cache=(key, value))},
+        attn_metadata={"attn": metadata},
+        slot_mapping={"attn": slots},
+    )
+    monkeypatch.setattr(kv_transfer_utils, "get_kv_transfer_group", lambda: connector)
+    monkeypatch.setattr(kv_transfer_utils, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(kv_transfer_utils, "is_v1_kv_transfer_group", lambda: True)
+
+    @kv_transfer_utils.maybe_transfer_kv_layer
+    def write(layer_name):
+        key[1, 0, 1].fill_(1)
+        value[1, 0, 1].fill_(2)
+        key[4, 0, 3].fill_(3)
+        value[4, 0, 3].fill_(4)
+
+    with (
+        override_forward_context(ctx),
+        patch.object(connector, "save_kv_layer", wraps=connector.save_kv_layer) as save,
+    ):
+        write("attn")
+    save.assert_called_once_with("attn", page, metadata)
+    expected = storage.clone()
+    # Restore into a fresh registration while the layer still holds the old views.
+    restored = torch.zeros_like(storage)
+    connector.register_kv_caches({"attn": restored[:, 1]})
+    request.is_store = False
+    connector.start_load_kv(ctx)
+    torch.testing.assert_close(restored, expected)
