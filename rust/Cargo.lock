@@ -5679,8 +5679,10 @@ dependencies = [
  "futures",
  "half",
  "image",
+ "indexmap 2.13.0",
  "itertools 0.14.0",
  "llm-multimodal",
+ "memchr",
  "minijinja",
  "minijinja-contrib",
  "ndarray",
@@ -6001,6 +6003,7 @@ dependencies = [
  "vllm-proto",
  "vllm-text",
  "vllm-tokenizer",
+ "vllm-tracing",
  "zeromq",
 ]
 
