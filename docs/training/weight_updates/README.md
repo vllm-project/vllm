@@ -211,7 +211,7 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 | `/finish_weight_update` | POST | Finish the update and optionally commit its `weight_version`; repeating a finish that committed this version is a no-op |
 | `/shutdown_weight_transfer_engine` | POST | Release the transfer channel without stopping inference |
 | `/update_weight_version` | POST | Update `weight_version` without changing model weights |
-| `/weight_info` | GET | Get the latest committed weight version |
+| `/weight_info` | GET | Get the latest committed weight version and the weight update `state` |
 | `/pause` | POST | Pause generation before weight sync to handle inflight requests |
 | `/resume` | POST | Resume generation after weight sync |
 | `/get_world_size` | GET | Get the number of inference workers (useful for NCCL world size calculation) |
@@ -221,9 +221,11 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 
 !!! warning
     If `/update_weights` fails, the model is left mid-reload while `/health`
-    stays 200, and `/finish_weight_update` is rejected. Before generating again,
-    resend a full `/start_weight_update` → `/update_weights` →
+    stays 200, and `/finish_weight_update` is rejected. `/weight_info` then
+    reports the `state` `poisoned`. Before generating again, restart the
+    server, or resend a full `/start_weight_update` → `/update_weights` →
     `/finish_weight_update` (see [#57854](https://github.com/vllm-project/vllm/pull/57854)).
+    Only a restart is known to repair every failure.
 
 The Rust frontend's optional gRPC `Control` service exposes the same pause, sleep, weight-transfer, and weight-version lifecycle for trusted sidecars. The `ServerInfo.rl_capabilities` response reports whether weight transfer and sleep mode were configured. Backend-specific `init_info` and `update_info` remain JSON metadata; model tensors continue to move over the configured NCCL, IPC, sparse-NCCL, or sharded-RDT transport.
 

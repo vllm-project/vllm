@@ -23,6 +23,7 @@ from vllm.distributed.weight_transfer.factory import (
     WeightTransferEngineFactory,
     WeightTransferTrainerFactory,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 
 __all__ = [
     "WeightTransferEngine",
@@ -38,4 +39,5 @@ __all__ = [
     "Shard",
     "WeightSource",
     "ModuleSource",
+    "WeightUpdateState",
 ]
