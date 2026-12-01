@@ -152,8 +152,25 @@ def _maybe_promote_torch_symbols_for_rocm():
         return
 
 
+def _promote_torch_symbols_enabled() -> bool:
+    """Whether to preload libtorch_cpu.so with RTLD_GLOBAL (ROCm profiling).
+
+    Promoting libtorch_cpu.so into the global symbol scope makes the later
+    import of libtriton.so (Triton 3.8+) resolve its own C++/LLVM symbols
+    against libtorch_cpu, which segfaults inside libtriton's module init.
+    Turning this off only loses rocprofiler-sdk/kineto GPU tracing.
+
+    The name is registered in vllm/envs.py so it is not reported as unknown;
+    that module is still being initialized at this point, so read os.environ
+    directly instead of importing it.
+    """
+    value = os.environ.get("VLLM_PROMOTE_TORCH_SYMBOLS_FOR_PROFILING", "1")
+    return value.strip().lower() in ("1", "true")
+
+
 _maybe_set_cuda_compatibility_path()
-_maybe_promote_torch_symbols_for_rocm()
+if _promote_torch_symbols_enabled():
+    _maybe_promote_torch_symbols_for_rocm()
 
 import torch
 
