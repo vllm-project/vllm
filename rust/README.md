@@ -204,7 +204,8 @@ changing its fields.
 tool calls as `/v1/chat/completions` does. Send the rendered request as
 `chat_request`, and the rendered `token_ids` as `prompt_token_ids` unless the
 generate response carries `prompt_token_ids`. Streaming derender, prompt
-logprobs and `/v1/completions/derender` are not supported yet.
+logprobs and `/v1/completions/derender` are not supported yet. Non-streaming
+`echo` requests prompt logprobs, so derender returns a 400 for them.
 
 The render and inference paths use the same `vllm-chat` and `vllm-text`
 request-preparation logic; render mode stops before engine submission.

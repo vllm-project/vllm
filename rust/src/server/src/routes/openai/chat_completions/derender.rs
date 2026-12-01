@@ -21,6 +21,8 @@
 //!   matched stop string, as on `/v1/chat/completions`. Python keeps every
 //!   generated token.
 //! - `metrics` and `ec_transfer_params` are not returned.
+//! - Prompt logprobs are rejected, and so is non-streaming `echo`, which
+//!   enables them as on `/v1/chat/completions`.
 //!
 //! TODO: streaming (`stream: true` with `stream_state`), prompt logprobs and
 //! `/v1/completions/derender`.
