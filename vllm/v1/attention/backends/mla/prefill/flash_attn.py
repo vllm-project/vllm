@@ -531,18 +531,18 @@ class FlashAttnPrefillBackend(MLAPrefillBackend):
             )
 
         # Determine if we need to pad V
-        # For MLA the v head dim is smaller than qk head dim so we pad out
+        # For MLA the v head dim can be smaller than qk head dim so we pad out
         # v with 0s to match the qk head dim for attention backends that do
         # not support different headdims.
         # FA3 on Hopper (SM90) and FA4 natively handle diff headdims.
         device_capability = current_platform.get_device_capability()
-        self.requires_v_padding = self.vllm_flash_attn_version is None or not (
-            (
-                self.vllm_flash_attn_version == 3
-                and device_capability is not None
-                and device_capability[0] == 9
-            )
-            or self.vllm_flash_attn_version == 4
+        backend_supports_diff_headdims = (
+            self.vllm_flash_attn_version == 3
+            and device_capability is not None
+            and device_capability[0] == 9
+        ) or self.vllm_flash_attn_version == 4
+        self.requires_v_padding = (
+            qk_head_dim > v_head_dim and not backend_supports_diff_headdims
         )
 
         # Track whether we're using vllm's FA or upstream (for ROCm)
@@ -650,9 +650,10 @@ class FlashAttnPrefillBackend(MLAPrefillBackend):
         return attn_out
 
     def supports_out(self) -> bool:
-        # A padded V produces a qk_head_dim output that cannot be written into
-        # a v_head_dim `out`; only the unpadded path honors `out`.
-        return not self.requires_v_padding
+        # Upstream ROCm flash_attn does not accept `out`, and a padded V
+        # produces a qk_head_dim output that cannot be written into a
+        # v_head_dim `out`.
+        return self._is_vllm_fa and not self.requires_v_padding
 
     def run_prefill_new_tokens(
         self,
