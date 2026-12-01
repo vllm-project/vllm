@@ -8,6 +8,7 @@ import signal
 import socket
 import sys
 
+import pandas as pd
 import pybase64 as base64
 import pytest
 import requests
@@ -15,7 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
-from vllm.benchmarks.sweep.serve import _comb_needs_server, run_comb
+from vllm.benchmarks.sweep.serve import _comb_needs_server, run_comb, run_combs
 from vllm.benchmarks.sweep.serve_workload import explore_combs_workloads
 from vllm.benchmarks.sweep.server import ServerProcess
 from vllm.utils.network_utils import get_open_ports_list
@@ -89,9 +90,8 @@ def test_reset_authorization_overrides_netrc(
     ]
 
 
-@pytest.mark.parametrize("continue_on_error", [False, True])
-def test_workload_reset_failure_stops_only_its_server(tmp_path, continue_on_error):
-    """A failed reset stops that listener; continuation launches the next one."""
+@pytest.fixture
+def sweep_commands(tmp_path):
     script = tmp_path / "vllm"
     events = tmp_path / "events.jsonl"
     script.write_text(
@@ -110,11 +110,15 @@ parser.add_argument("mode")
 parser.add_argument("--port", type=int)
 parser.add_argument("--events")
 parser.add_argument("--previous-port", type=int)
+parser.add_argument("--fail-after", type=int, default=0)
+parser.add_argument("--allow-resets")
+parser.add_argument("--max-concurrency", type=int, default=1)
 parser.add_argument("--reset-result", default="true")
 parser.add_argument("--result-dir")
 parser.add_argument("--result-filename")
 args, _ = parser.parse_known_args()
 if args.mode == "serve":
+    prefix_resets = 0
     def record(kind):
         with Path(args.events).open("a") as f:
             f.write(json.dumps([kind, args.reset_result]) + "\\n")
@@ -126,7 +130,16 @@ if args.mode == "serve":
             self.end_headers()
         def do_POST(self):
             record("inference" if self.path == "/inference" else "reset")
-            body = json.dumps({"success": args.reset_result == "true"}).encode()
+            global prefix_resets
+            if self.path == "/reset_prefix_cache":
+                prefix_resets += 1
+            success = (
+                args.reset_result == "true"
+                or self.path != "/reset_prefix_cache"
+                or prefix_resets <= args.fail_after
+                or (args.allow_resets and Path(args.allow_resets).exists())
+            )
+            body = json.dumps({"success": bool(success)}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -142,11 +155,24 @@ else:
         f"http://127.0.0.1:{args.port}/inference", method="POST"
     )) as response:
         assert response.status == 200
-    result = {"completed": 1, "request_throughput": 1, "mean_e2el_ms": 1000}
+    result = {
+        "completed": 1,
+        "request_throughput": args.max_concurrency,
+        "mean_e2el_ms": 1000,
+    }
     (Path(args.result_dir) / args.result_filename).write_text(json.dumps(result))
 """
     )
     script.chmod(0o755)
+    return script, events
+
+
+@pytest.mark.parametrize("continue_on_error", [False, True])
+def test_workload_reset_failure_stops_only_its_server(
+    tmp_path, continue_on_error, sweep_commands
+):
+    """A failed reset stops that listener; continuation launches the next one."""
+    script, events = sweep_commands
     ports = get_open_ports_list(2)
     kwargs = dict(
         serve_cmd=[
@@ -200,6 +226,99 @@ else:
     for port in ports:
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=1)
+
+
+@pytest.mark.parametrize(
+    "mode,successful_bad",
+    [("serve", 1), ("serve", 3), ("workload", 1), ("workload", 3), ("workload", 5)],
+)
+def test_reset_failure_preserves_completed_summary_rows(
+    tmp_path, sweep_commands, mode, successful_bad
+):
+    """Partial rows survive server shutdown and resume executes only missing runs."""
+    script, events = sweep_commands
+    ports = get_open_ports_list(2)
+    unblock = tmp_path / "allow-resets"
+    output = tmp_path / "results"
+    num_runs = 4 if mode == "serve" else 2
+    per_server = num_runs if mode == "serve" else num_runs * 4
+    kwargs = dict(
+        serve_cmd=[
+            str(script),
+            "serve",
+            "--events",
+            str(events),
+            "--previous-port",
+            str(ports[0]),
+            "--allow-resets",
+            str(unblock),
+        ],
+        bench_cmd=[str(script), "bench", "--num-prompts", "4"],
+        after_bench_cmd=[],
+        show_stdout=True,
+        server_ready_timeout=10,
+        serve_params=ParameterSweep.from_records(
+            [
+                {
+                    "_benchmark_name": "bad",
+                    "port": ports[0],
+                    "reset_result": "false",
+                    "fail_after": successful_bad,
+                },
+                {"_benchmark_name": "good", "port": ports[1], "reset_result": "true"},
+            ]
+        ),
+        bench_params=ParameterSweep.from_records([{"port": port} for port in ports]),
+        link_vars=[("port", "port")],
+        experiment_dir=output,
+        num_runs=num_runs,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=True,
+    )
+    run = run_combs if mode == "serve" else explore_combs_workloads
+    if mode == "workload":
+        kwargs.update(workload_var="max_concurrency", workload_iters=4)
+    results = run(**kwargs)
+    assert len(results[results["_benchmark_name"] == "bad"]) == successful_bad
+    assert len(results[results["_benchmark_name"] == "good"]) == per_server
+    assert len(pd.read_csv(output / "summary.csv")) == successful_bad + per_server
+    saved = [
+        row
+        for folder in output.glob("SERVE--bad*")
+        if (folder / "summary.json").exists()
+        for row in json.loads((folder / "summary.json").read_text())
+    ]
+    assert len(saved) == successful_bad
+    failed = list(output.rglob("run=*.failure.json"))
+    assert len(failed) == 1
+    assert (
+        not failed[0]
+        .with_name(failed[0].name.replace(".failure.json", ".json"))
+        .exists()
+    )
+    before = [json.loads(line) for line in events.read_text().splitlines()]
+    assert (
+        sum(event == ["inference", "false"] for event in before) == successful_bad + 1
+    )
+
+    unblock.touch()
+    resumed = run(**kwargs)
+    assert len(resumed) == 2 * per_server
+    keys = ["_benchmark_name", "run_number"]
+    if mode == "workload":
+        keys.append("max_concurrency")
+    assert not resumed.duplicated(subset=keys).any()
+    assert len(pd.read_csv(output / "summary.csv")) == len(resumed)
+    after = [json.loads(line) for line in events.read_text().splitlines()][
+        len(before) :
+    ]
+    assert (
+        sum(event == ["inference", "false"] for event in after)
+        == per_server - successful_bad
+    )
+    assert ["inference", "true"] not in after
+    assert not list(output.rglob("*.failure.json"))
 
 
 @pytest.mark.parametrize(

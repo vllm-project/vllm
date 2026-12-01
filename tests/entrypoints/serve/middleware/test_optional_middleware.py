@@ -13,7 +13,7 @@ import requests
 
 from tests.utils import RemoteOpenAIServer
 from vllm.benchmarks.sweep.param_sweep import ParameterSweepItem
-from vllm.benchmarks.sweep.serve import run_comb
+from vllm.benchmarks.sweep.serve import run_comb, server_error_handler
 from vllm.benchmarks.sweep.server import ServerProcess
 
 # Use a small embeddings model for faster startup and smaller memory footprint.
@@ -225,6 +225,44 @@ def test_sweep_retries_failed_cleanup_results(server, tmp_path, monkeypatch):
             == result
         )
         assert not (tmp_path / "results" / f"run={number}.failure.json").exists()
+
+    partial = tmp_path / "partial"
+    partial_rows: list[dict[str, object]] = []
+    reset_calls = []
+
+    def lose_later_reset_responses(response, **_):
+        reset_calls.append(response.request.path_url)
+        if len(reset_calls) > 3:
+            response.close()
+            raise requests.ConnectionError("simulated reset response failure")
+
+    partial_kwargs = {**kwargs, "base_path": partial, "num_runs": 3}
+    with requests.Session() as session:
+        session.hooks["response"].append(lose_later_reset_responses)
+        interrupted = ServerProcess(server_cmd, [], show_stdout=True, session=session)
+        with server_error_handler(
+            serve_comb=ParameterSweepItem(),
+            experiment_dir=partial,
+            continue_on_error=True,
+            all_data=partial_rows,
+        ):
+            partial_rows.extend(run_comb(interrupted, bench_cmd, **partial_kwargs))
+    assert [row["run_number"] for row in partial_rows] == [0]
+    assert partial_rows[0]["completed"] == 1
+    assert json.loads((partial / "summary.json").read_text()) == partial_rows
+    assert (
+        reset_calls
+        == ServerProcess.VLLM_RESET_CACHE_ENDPOINTS + ["/reset_prefix_cache"] * 2
+    )
+    assert (partial / "run=1.failure.json").exists()
+    assert not (partial / "run=1.json").exists()
+    assert not (partial / "run=2.json").exists()
+    assert not (partial / "run=2.failure.json").exists()
+    resumed = run_comb(recovered, bench_cmd, **partial_kwargs)
+    assert [row["run_number"] for row in resumed] == [0, 1, 2]
+    assert resumed[0] == partial_rows[0]
+    assert all(row["completed"] == 1 for row in resumed)
+    assert not (partial / "run=1.failure.json").exists()
 
 
 @pytest.mark.asyncio
