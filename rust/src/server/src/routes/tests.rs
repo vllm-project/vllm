@@ -472,6 +472,7 @@ struct FakeChatBackend {
     parsers: ResolvedParsers,
     /// A tokenizer replacing [`fake_chat_tokenizer`].
     tokenizer: Option<Arc<TestTokenizer>>,
+    model_vocab_size: usize,
 }
 
 /// Synthetic BOS id used when `add_special_tokens` is true in tests.
@@ -530,6 +531,7 @@ impl FakeChatBackend {
             chat_renderer: None,
             parsers,
             tokenizer: None,
+            model_vocab_size: usize::MAX,
         }
     }
 
@@ -587,6 +589,10 @@ impl TextBackend for FakeChatBackend {
 
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn model_vocab_size(&self) -> usize {
+        self.model_vocab_size
     }
 }
 

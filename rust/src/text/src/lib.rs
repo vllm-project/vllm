@@ -114,6 +114,11 @@ impl TextRequestProcessor {
         self.max_model_len
     }
 
+    /// Return the model vocabulary size, which bounds generated token IDs.
+    pub fn model_vocab_size(&self) -> usize {
+        self.backend.model_vocab_size()
+    }
+
     /// Return the maximum accepted logprobs count; negative means no limit.
     pub fn max_logprobs(&self) -> i32 {
         self.max_logprobs

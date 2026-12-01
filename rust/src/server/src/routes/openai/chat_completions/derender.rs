@@ -467,8 +467,18 @@ fn validate_bounds(
             prompt_token_ids.len()
         );
     }
+    let vocab_size = state.text_processor().model_vocab_size();
     for choice in &response.choices {
         let num_tokens = choice.token_ids.as_ref().map_or(0, Vec::len);
+        if let Some(&token_id) =
+            (choice.token_ids.iter().flatten()).find(|&&token_id| token_id as usize >= vocab_size)
+        {
+            bail_invalid_request!(
+                param = "generate_response.choices",
+                "token ID {token_id} in choice {} is out of vocabulary (size {vocab_size}).",
+                choice.index
+            );
+        }
         if num_tokens > max_model_len {
             bail_invalid_request!(
                 param = "generate_response.choices",

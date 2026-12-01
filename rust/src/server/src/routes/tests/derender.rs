@@ -14,6 +14,7 @@ const EOS: u32 = b'!' as u32;
 fn qwen3_backend() -> FakeChatBackend {
     let mut backend = FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B");
     backend.sampling_hints.primary_eos_token_id = Some(EOS);
+    backend.model_vocab_size = 0x10000;
     backend
 }
 
@@ -61,12 +62,14 @@ async fn chat_and_derender(
 ) -> (serde_json::Value, serde_json::Value) {
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
+    // Both routes submit one engine request per choice.
+    let num_requests = 2 * body["n"].as_u64().unwrap_or(1);
     let engine_task = MockEngineTask::new(spawn_mock_engine_task(
         handshake_address.clone(),
         engine_id.into(),
         move |dealer, push| {
             boxed_test_future(async move {
-                for _ in 0..2 {
+                for _ in 0..num_requests {
                     let request = decode_add_request(&recv_engine_message(dealer).await);
                     let outputs: EngineCoreOutputs = RequestBatchOutputs {
                         outputs: (output_specs.iter())
@@ -264,6 +267,29 @@ async fn derender_cuts_at_a_stop_string_like_chat_completions() {
     assert_eq!(derendered, chat);
     assert_eq!(chat["choices"][0]["message"]["content"], "Hello ");
     assert_eq!(chat["choices"][0]["stop_reason"], "wor");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn derender_returns_every_choice_like_chat_completions() {
+    let (chat, derendered) = chat_and_derender(
+        b"engine-derender-n",
+        json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "chat_template_kwargs": {"enable_thinking": false},
+            "n": 2,
+            "logprobs": true,
+        }),
+        vec![
+            (token_ids("Hello"), None),
+            (vec![EOS], Some(EngineCoreFinishReason::Stop)),
+        ],
+    )
+    .await;
+    assert_eq!(derendered, chat);
+    assert_eq!(chat["choices"].as_array().unwrap().len(), 2);
+    assert_eq!(chat["choices"][1]["index"], 1);
 }
 
 fn generate_response(choices: serde_json::Value) -> serde_json::Value {
@@ -485,6 +511,12 @@ async fn derender_rejects_invalid_requests() {
                    "chat_request": chat_request()}),
         ),
         (
+            "out of vocabulary",
+            json!({"generate_response": generate_response(json!([{
+                       "index": 0, "token_ids": [0x10000, EOS]}])),
+                   "chat_request": chat_request()}),
+        ),
+        (
             "unknown finish_reason",
             json!({"generate_response": generate_response(json!([{
                        "index": 0, "finish_reason": "bogus", "token_ids": token_ids("Hi!")}])),
@@ -511,5 +543,6 @@ async fn derender_rejects_invalid_requests() {
         missing logprobs: 400 "generate_response.choices" "choice 0 has no logprobs, which chat_request requests"
         prompt logprobs: 400 "prompt_logprobs" "derender does not support `prompt_logprobs` yet."
         long output: 400 "generate_response.choices" "token_ids length (129) in choice 0 exceeds max_model_len (128)."
+        out of vocabulary: 400 "generate_response.choices" "token ID 65536 in choice 0 is out of vocabulary (size 65536)."
         unknown finish_reason: 400 "generate_response.choices" "choice 0 has unsupported finish_reason \"bogus\"""#]].assert_eq(&errors.join("\n"));
 }
