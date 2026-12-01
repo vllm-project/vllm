@@ -837,6 +837,45 @@ class TestFixArgTypes:
         parsed = json.loads(result)
         assert parsed["vals"] == [42, 3.14]
 
+    def test_preserves_compact_formatting_when_coercing(self):
+        tool = _make_tool(
+            "f",
+            {"city": {"type": "string"}, "count": {"type": "integer"}},
+        )
+        engine = _make_engine(tools=[tool])
+        assert (
+            engine._fix_arg_types('{"city":"NYC","count":"5"}', "f")
+            == '{"city":"NYC","count":5}'
+        )
+
+    def test_partial_mode_coerces_completed_members_without_touching_tail(self):
+        tool = _make_tool(
+            "f",
+            {
+                "count": {"type": "integer"},
+                "name": {"type": "string"},
+                "inner": {
+                    "type": "object",
+                    "properties": {"flag": {"type": "boolean"}},
+                },
+            },
+        )
+        engine = _make_engine(tools=[tool])
+        assert (
+            engine._fix_arg_types('{"count": "5", "name": "ali', "f", partial=True)
+            == '{"count": 5, "name": "ali'
+        )
+        assert (
+            engine._fix_arg_types(
+                '{"inner": {"flag": "true"}, "name": "ali', "f", partial=True
+            )
+            == '{"inner": {"flag": true}, "name": "ali'
+        )
+        assert engine._fix_arg_types('{"count": 4', "f", partial=True) == '{"count": 4'
+        assert engine._fix_arg_types('{"count": "5", bad}', "f") == (
+            '{"count": "5", bad}'
+        )
+
 
 # ── TestBuildExtractedResult ─────────────────────────────────────────
 
@@ -2272,3 +2311,115 @@ class TestThinkMarkupWithoutReasoningParser:
         assert tool_calls is not None and len(tool_calls) == 1
         assert tool_calls[0].name == "get_weather"
         assert content == think
+
+
+class TestMistralStreamingSchemaCoercion:
+    """Mistral v11+ streaming tool arguments must match non-streaming coercion."""
+
+    _VOCAB = {"[TOOL_CALLS]": 9, "[ARGS]": 10, "[THINK]": 34, "[/THINK]": 35}
+
+    _TOOLS = [
+        _make_tool(
+            "f",
+            {
+                "city": {"type": "string"},
+                "count": {"type": "integer"},
+                "inner": {
+                    "type": "object",
+                    "properties": {"flag": {"type": "boolean"}},
+                },
+            },
+        )
+    ]
+
+    @pytest.mark.parametrize("use_registered", [False, True])
+    @pytest.mark.parametrize("supports_grammar", [True, False])
+    @pytest.mark.parametrize(
+        "chunks,expected",
+        [
+            (
+                ["[TOOL_CALLS]", "f", '{"count": ', '"5"}'],
+                {"count": 5},
+            ),
+            (
+                ["[TOOL_CALLS]", "f", "[ARGS]", '{"city":"NYC","count":"5"}'],
+                {"city": "NYC", "count": 5},
+            ),
+            (
+                ["[TOOL_CALLS]", "f", '{"count": "5", ', '"city": "NYC"}'],
+                {"count": 5, "city": "NYC"},
+            ),
+            (
+                [
+                    "[TOOL_CALLS]",
+                    "f",
+                    '{"inner": {"flag": "true"}, ',
+                    '"city": "NYC"} trailing',
+                ],
+                {"inner": {"flag": True}, "city": "NYC"},
+            ),
+            (
+                list(
+                    "[TOOL_CALLS]f[ARGS]"
+                    '{"city":"NYC","count":"5","inner":{"flag":"true"}}'
+                ),
+                {"city": "NYC", "count": 5, "inner": {"flag": True}},
+            ),
+        ],
+        ids=[
+            "open_brace_int",
+            "args_token_compact",
+            "coerced_middle_field",
+            "nested_with_trailing_text",
+            "char_by_char_compact",
+        ],
+    )
+    def test_streaming_matches_non_streaming_coercion(
+        self, use_registered, supports_grammar, chunks, expected
+    ):
+        from vllm.parser.mistral import MistralParser
+        from vllm.parser.parser_manager import ParserManager
+
+        tokenizer = make_mock_tokenizer(self._VOCAB)
+        tokenizer.supports_grammar = supports_grammar
+        if use_registered:
+            parser_cls = ParserManager.get_parser(
+                tool_parser_name="mistral",
+                reasoning_parser_name="mistral",
+                enable_auto_tools=True,
+            )
+            assert parser_cls is not None
+        else:
+            parser_cls = MistralParser
+
+        request = MagicMock(
+            spec=ChatCompletionRequest,
+            tools=self._TOOLS,
+            tool_choice="auto",
+            include_reasoning=True,
+        )
+        non_stream = parser_cls(tokenizer, self._TOOLS)
+        _, _, ns_calls = non_stream.parse(
+            "".join(chunks), request, enable_auto_tools=True
+        )
+        assert ns_calls and len(ns_calls) == 1
+
+        stream_parser = parser_cls(tokenizer, self._TOOLS)
+        streamed = ""
+        for i, chunk in enumerate(chunks):
+            ids = [self._VOCAB[chunk]] if chunk in self._VOCAB else []
+            delta = stream_parser.parse_delta(
+                chunk,
+                ids,
+                request,
+                finished=(i == len(chunks) - 1),
+            )
+            for call in (delta.tool_calls or []) if delta else []:
+                if call.function and call.function.arguments:
+                    streamed += call.function.arguments
+
+        assert streamed == ns_calls[0].arguments
+        parsed = json.loads(streamed)
+        assert parsed == expected
+        for key, value in expected.items():
+            assert type(parsed[key]) is type(value)

@@ -49,6 +49,15 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _skip_json_ws(s: str, idx: int) -> int:
+    n = len(s)
+    while idx < n and s[idx] in " \t\n\r":
+        idx += 1
+    return idx
+
 
 class ReasoningEnd(NamedTuple):
     """Where reasoning ends in a token sequence."""
@@ -334,59 +343,142 @@ class ParserEngine(Parser):
     # ── Schema-aware type correction ─────────────────────────────────
 
     @staticmethod
-    def _coerce_value(value: object, schema: dict) -> tuple[object, bool]:
-        """Coerce a single value according to its schema.
+    def _coerce_scalar(value: object, schema: dict) -> tuple[object, bool]:
+        """Coerce a scalar JSON value according to its schema.
 
         Returns `(coerced_value, changed)`.
         """
+        types = extract_types_from_schema(schema)
         if isinstance(value, str):
-            types = extract_types_from_schema(schema)
             coerced = coerce_to_schema_type(value, types)
             if coerced is not value:
                 return coerced, True
             return value, False
 
-        if isinstance(value, dict):
-            nested_props = schema.get("properties")
-            if isinstance(nested_props, dict):
-                _, changed = ParserEngine._coerce_dict(value, nested_props)
-                return value, changed
-            return value, False
-
-        if isinstance(value, list):
-            items_schema = schema.get("items")
-            if isinstance(items_schema, dict):
-                changed = False
-                for i, item in enumerate(value):
-                    coerced, item_changed = ParserEngine._coerce_value(
-                        item, items_schema
-                    )
-                    if item_changed:
-                        value[i] = coerced
-                        changed = True
-                return value, changed
-            return value, False
-
-        types = extract_types_from_schema(schema)
         as_str = json.dumps(value, ensure_ascii=False)
         coerced = coerce_to_schema_type(as_str, types)
         if type(coerced) is not type(value) or coerced != value:
             return coerced, True
         return value, False
 
-    @staticmethod
-    def _coerce_dict(args: dict, properties: dict) -> tuple[dict, bool]:
-        """Coerce all values in *args* using *properties* schemas."""
-        changed = False
-        for key, value in args.items():
-            prop = properties.get(key)
-            if not isinstance(prop, dict):
-                continue
-            coerced, val_changed = ParserEngine._coerce_value(value, prop)
-            if val_changed:
-                args[key] = coerced
-                changed = True
-        return args, changed
+    @classmethod
+    def _collect_value_edits(
+        cls,
+        s: str,
+        val_start: int,
+        val_end: int,
+        val: object,
+        schema: dict,
+        edits: list[tuple[int, int, str]],
+    ) -> None:
+        if isinstance(val, dict):
+            nested_props = schema.get("properties")
+            if isinstance(nested_props, dict):
+                cls._collect_object_edits(
+                    s, val_start, nested_props, edits, allow_partial_tail=False
+                )
+            return
+
+        if isinstance(val, list):
+            items_schema = schema.get("items")
+            if isinstance(items_schema, dict):
+                cls._collect_array_edits(s, val_start, items_schema, edits)
+            return
+
+        coerced, changed = cls._coerce_scalar(val, schema)
+        if changed:
+            edits.append((val_start, val_end, json.dumps(coerced, ensure_ascii=False)))
+
+    @classmethod
+    def _collect_object_edits(
+        cls,
+        s: str,
+        start: int,
+        properties: dict,
+        edits: list[tuple[int, int, str]],
+        *,
+        allow_partial_tail: bool,
+    ) -> int | None:
+        i = _skip_json_ws(s, start)
+        if i >= len(s) or s[i] != "{":
+            return None
+        i = _skip_json_ws(s, i + 1)
+        if i < len(s) and s[i] == "}":
+            return i + 1
+
+        while i < len(s):
+            i = _skip_json_ws(s, i)
+            if i >= len(s) or s[i] != '"':
+                return None
+            try:
+                key, key_end = _JSON_DECODER.raw_decode(s, i)
+            except json.JSONDecodeError:
+                return None
+            colon = _skip_json_ws(s, key_end)
+            if colon >= len(s) or s[colon] != ":":
+                return None
+            val_start = _skip_json_ws(s, colon + 1)
+            if val_start >= len(s):
+                return None
+            try:
+                val, val_end = _JSON_DECODER.raw_decode(s, val_start)
+            except json.JSONDecodeError:
+                return None
+
+            after_val = _skip_json_ws(s, val_end)
+            if allow_partial_tail and (
+                after_val >= len(s) or s[after_val] not in (",", "}")
+            ):
+                # Do not coerce a trailing value before a delimiter confirms
+                # the token is finished.
+                return None
+
+            prop = properties.get(key) if isinstance(key, str) else None
+            if isinstance(prop, dict):
+                cls._collect_value_edits(s, val_start, val_end, val, prop, edits)
+
+            if after_val >= len(s):
+                return None
+            if s[after_val] == "}":
+                return after_val + 1
+            if s[after_val] != ",":
+                return None
+            i = after_val + 1
+        return None
+
+    @classmethod
+    def _collect_array_edits(
+        cls,
+        s: str,
+        start: int,
+        items_schema: dict,
+        edits: list[tuple[int, int, str]],
+    ) -> int | None:
+        i = _skip_json_ws(s, start)
+        if i >= len(s) or s[i] != "[":
+            return None
+        i = _skip_json_ws(s, i + 1)
+        if i < len(s) and s[i] == "]":
+            return i + 1
+
+        while i < len(s):
+            val_start = _skip_json_ws(s, i)
+            if val_start >= len(s):
+                return None
+            try:
+                val, val_end = _JSON_DECODER.raw_decode(s, val_start)
+            except json.JSONDecodeError:
+                return None
+            cls._collect_value_edits(s, val_start, val_end, val, items_schema, edits)
+            after_val = _skip_json_ws(s, val_end)
+            if after_val >= len(s):
+                return None
+            if s[after_val] == "]":
+                return after_val + 1
+            if s[after_val] != ",":
+                return None
+            i = after_val + 1
+        return None
 
     @staticmethod
     def _safe_arg_prefix(
@@ -478,32 +570,42 @@ class ParserEngine(Parser):
                 streamable.add(key)
         return streamable
 
-    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
-        """Correct parameter types using the tool schema.
+    def _fix_arg_types(
+        self, args_json: str, func_name: str, *, partial: bool = False
+    ) -> str:
+        """Correct parameter types in place using the tool schema.
 
-        String values are coerced via `coerce_to_schema_type`.
-        Nested objects and arrays are recursed into when the schema
-        defines `properties` or `items`.  Without a schema, values
-        stay as strings.
+        Only the value spans that actually coerce are rewritten so surrounding
+        whitespace and uncoerced prefixes remain byte-identical for streaming.
+        When `partial=True`, finalized earlier members are coerced even if a
+        trailing member is still incomplete.
         """
         if not self._tools or not func_name:
-            return args_json
-        try:
-            args = json.loads(args_json)
-        except (json.JSONDecodeError, ValueError):
-            return args_json
-        if not isinstance(args, dict):
             return args_json
 
         properties = find_tool_properties(self._tools, func_name)
         if not properties:
             return args_json
 
-        _, changed = self._coerce_dict(args, properties)
+        edits: list[tuple[int, int, str]] = []
+        obj_end = self._collect_object_edits(
+            args_json, 0, properties, edits, allow_partial_tail=partial
+        )
+        if not partial and (
+            obj_end is None or _skip_json_ws(args_json, obj_end) != len(args_json)
+        ):
+            return args_json
+        if not edits:
+            return args_json
 
-        if changed:
-            return json.dumps(args, ensure_ascii=False)
-        return args_json
+        out: list[str] = []
+        cursor = 0
+        for start, end, replacement in edits:
+            out.append(args_json[cursor:start])
+            out.append(replacement)
+            cursor = end
+        out.append(args_json[cursor:])
+        return "".join(out)
 
     def _is_valid_tool_name(self, name: str) -> bool:
         if not self.parser_engine_config.validate_tool_names:
@@ -1050,14 +1152,21 @@ class ParserEngine(Parser):
                 self._emit_name_delta(idx, deltas, name)
         elif event.value and self._emit_arg_deltas:
             # Name already sent — emit arg delta
-            arg_delta = self._compute_arg_delta(idx, event.value)
-            if arg_delta:
-                deltas.append(
-                    DeltaToolCall(
-                        index=idx,
-                        function=DeltaFunctionCall(arguments=arg_delta),
-                    )
+            self._append_arg_delta(idx, event.value, deltas)
+
+    def _append_arg_delta(
+        self, idx: int, raw_delta: str, deltas: list[DeltaToolCall]
+    ) -> None:
+        if not raw_delta or not self._emit_arg_deltas:
+            return
+        arg_delta = self._compute_arg_delta(idx, raw_delta)
+        if arg_delta:
+            deltas.append(
+                DeltaToolCall(
+                    index=idx,
+                    function=DeltaFunctionCall(arguments=arg_delta),
                 )
+            )
 
     def _handle_tool_end(
         self,
@@ -1174,7 +1283,7 @@ class ParserEngine(Parser):
             return None
 
         if slot.name:
-            current_json = self._fix_arg_types(current_json, slot.name)
+            current_json = self._fix_arg_types(current_json, slot.name, partial=True)
 
         prev = slot.streamed_json
         safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)

@@ -554,3 +554,71 @@ def test_delayed_text_keeps_split_markers_intact(parser_cls, mock_tokenizer, del
     )
     assert (result.reasoning, result.content) == ("reasoning", "content")
     assert result.tool_calls == [{"name": "weather", "arguments": "{}"}]
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3, None])
+@pytest.mark.parametrize(
+    "raw_args,expected",
+    [
+        ('{"count": "5"}', {"count": 5}),
+        ('{"city":"Tokyo","count":"5"}', {"city": "Tokyo", "count": 5}),
+        ('{"count": "5", "city": "Tokyo"}', {"count": 5, "city": "Tokyo"}),
+        (
+            '{"inner":{"flag":"true"},"nums":["1","2"]}',
+            {"inner": {"flag": True}, "nums": [1, 2]},
+        ),
+    ],
+    ids=["single_int", "compact_trailing_int", "middle_int", "nested_and_array"],
+)
+def test_streaming_coerces_arguments_to_schema(
+    parser_cls, mock_tokenizer, chunk_size, raw_args, expected
+):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "count": {"type": "integer"},
+                        "inner": {
+                            "type": "object",
+                            "properties": {"flag": {"type": "boolean"}},
+                        },
+                        "nums": {"type": "array", "items": {"type": "integer"}},
+                    },
+                },
+            },
+        }
+    ]
+    request = _test_request(tools)
+    output = (
+        END_THINK
+        + BEGIN_TOOL_REQUESTS
+        + _tool_call("weather", raw_args)
+        + END_TOOL_REQUESTS
+    )
+    _, _, calls = parser_cls(mock_tokenizer, tools=request.tools).parse(
+        output, request, enable_auto_tools=True
+    )
+    assert calls and len(calls) == 1
+
+    tokens = [
+        (i, mock_tokenizer.decode([i]))
+        for i in mock_tokenizer.encode(output, add_special_tokens=False)
+    ]
+    deltas = replay_streaming(
+        parser_cls(mock_tokenizer, tools=request.tools),
+        tokens,
+        chunk_size=chunk_size,
+        finished_on_last=True,
+        tools=tools,
+    )
+    result = collect_output(deltas)
+    assert result.tool_calls == [{"name": "weather", "arguments": calls[0].arguments}]
+    parsed = json.loads(result.tool_calls[0]["arguments"])
+    assert parsed == expected
+    for key, value in expected.items():
+        assert type(parsed[key]) is type(value)
