@@ -17,12 +17,13 @@ is padded up to the uniform attention page by `unify_kv_cache_spec_page_size`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
@@ -33,9 +34,14 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheLayerConfig
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.utils import AttentionGroup
 
-from .ops.sconv import sconv_seq_metadata
+from .ops.sconv import sconv_dedicated_metadata, sconv_seq_metadata
 
 # Stream order within the per-head packed D (== contiguous sub-ranges).
 _K, _V, _ATTN, _MLP = 0, 1, 2, 3
@@ -47,6 +53,10 @@ class InklingSconvMetadata(AttentionMetadata):
     slot_mapping: torch.Tensor  # [T] int64 flat slot of each token (-1 => skip)
     seq_idx: torch.Tensor  # [T] int32 token -> batch request
     query_start: torch.Tensor  # [T] int32 first x-row of each token's request
+    inline_write: bool = True
+    query_start_loc: torch.Tensor | None = None
+    idx_mapping: torch.Tensor | None = None
+    num_reqs: int = 0
 
 
 class InklingSconvMetadataBuilder(AttentionMetadataBuilder[InklingSconvMetadata]):
@@ -131,11 +141,12 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         kernel_size: int,
         prefix: str,
         replicate_hidden: bool = False,
+        dedicated_pool: bool = False,
     ) -> None:
         super().__init__()
         self.prefix = prefix
-        # Bound to the manager-allocated paged cache by bind_kv_cache; a
-        # placeholder until then. Read out-of-band by InklingShortConv.
+        # Bound to the manager-allocated paged cache by bind_kv_cache (or to a
+        # dedicated ring pool by InklingConvModelState); placeholder until then.
         self.kv_cache = torch.tensor([])
         tp_size = get_tensor_model_parallel_world_size()
         # Guardrails for the conv-state layout below; only these are exercised.
@@ -154,13 +165,27 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         hidden_per_head = hidden_size // (
             self.num_kv_heads if replicate_hidden else num_kv_heads
         )
-        # Packed per-head width: K + V + attn-output chunk + mlp-output chunk,
-        # padded to a power of two so every layer's conv page is the same size.
-        # The page unifier may still scale the logical conv block size up to
-        # match a larger attention page; index the bound cache with its runtime
-        # token dim (``cache_block_size``), not this kernel window size.
+        vllm_config = get_current_vllm_config()
+        self._dtype = vllm_config.model_config.dtype
+        assert self._dtype == torch.bfloat16, (
+            f"sconv SWA cache supports bfloat16 only, got {self._dtype}"
+        )
+        # When prefix caching is disabled on TP=1, detach ShortConv from the
+        # Hybrid KV Cache Manager into a dedicated fixed-size BF16 ring pool
+        # managed by InklingConvModelState. This eliminates the small-block
+        # (block_size=kernel_size) Hybrid KV groups and power-of-two head_size
+        # padding, substantially increasing usable Attention KV capacity.
+        self.use_dedicated_pool = bool(
+            dedicated_pool
+            and not vllm_config.cache_config.enable_prefix_caching
+            and tp_size == 1
+        )
         raw_head_size = 2 * head_dim + 2 * hidden_per_head
-        self.head_size = 1 << (raw_head_size - 1).bit_length()
+        self.head_size = (
+            raw_head_size
+            if self.use_dedicated_pool
+            else 1 << (raw_head_size - 1).bit_length()
+        )
         self.sliding_window = kernel_size
         self.block_size = kernel_size
         # Per-head D-sub-range (offset, width) for each stream. Streams share
@@ -171,17 +196,14 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             (2 * head_dim, hidden_per_head),  # _ATTN
             (2 * head_dim + hidden_per_head, hidden_per_head),  # _MLP
         )
-        vllm_config = get_current_vllm_config()
-        self._dtype = vllm_config.model_config.dtype
-        assert self._dtype == torch.bfloat16, (
-            f"sconv SWA cache supports bfloat16 only, got {self._dtype}"
-        )
-        # Register in the forward context so the runner enumerates this owner as
-        # an attention-like layer (get_kv_cache_config / get_attn_backend).
-        compilation_config = vllm_config.compilation_config
-        if prefix in compilation_config.static_forward_context:
-            raise ValueError(f"Duplicate layer name: {prefix}")
-        compilation_config.static_forward_context[prefix] = self
+        if not self.use_dedicated_pool:
+            # Register in the forward context so the runner enumerates this
+            # owner as an attention-like layer (get_kv_cache_config /
+            # get_attn_backend).
+            compilation_config = vllm_config.compilation_config
+            if prefix in compilation_config.static_forward_context:
+                raise ValueError(f"Duplicate layer name: {prefix}")
+            compilation_config.static_forward_context[prefix] = self
 
     def forward(self): ...
 
@@ -206,3 +228,167 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         return SlidingWindowManager.layer_config(
             spec, sliding_window=self.sliding_window
         )
+
+
+class InklingConvModelState(DefaultModelState):
+    """ModelState managing Inkling's dedicated BF16 ShortConv ring pool.
+
+    Allocated during model-state initialization (before KV cache memory
+    profiling) so the Hybrid KV Cache Manager automatically accounts for the
+    dedicated pool footprint while forming groups purely over Attention layers.
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        model: nn.Module,
+        encoder_cache: EncoderCache | None,
+        device: torch.device,
+    ) -> None:
+        super().__init__(vllm_config, model, encoder_cache, device)
+        seen_ids: set[int] = set()
+        self._sconv_owners: list[InklingConvState] = []
+        for m in model.modules():
+            cands = [m] if isinstance(m, InklingConvState) else []
+            extra = getattr(m, "conv_states", None)
+            if isinstance(extra, (tuple, list, nn.ModuleList)):
+                cands.extend(c for c in extra if isinstance(c, InklingConvState))
+            for owner in cands:
+                if owner.use_dedicated_pool and id(owner) not in seen_ids:
+                    seen_ids.add(id(owner))
+                    self._sconv_owners.append(owner)
+        self._sconv_pools: list[torch.Tensor] = []
+        self._sconv_block_size: int = 4
+        if not self._sconv_owners:
+            return
+
+        block_sizes = {o.block_size for o in self._sconv_owners}
+        assert len(block_sizes) == 1, (
+            f"Dedicated ShortConv pool expects uniform kernel_size, got {block_sizes}"
+        )
+        self._sconv_block_size = next(iter(block_sizes))
+
+        # Group layers with matching per-layer geometry into contiguous pools.
+        # Slot 0 is reserved as a scratch/padding sink for prefill & CUDA graph
+        # capture; active requests occupy slots [1, max_num_reqs].
+        grouped: dict[
+            tuple[int, int, int, torch.dtype], list[InklingConvState]
+        ] = {}
+        for owner in self._sconv_owners:
+            key = (
+                owner.num_kv_heads,
+                owner.block_size,
+                owner.head_size,
+                owner._dtype,
+            )
+            grouped.setdefault(key, []).append(owner)
+
+        for (num_heads, blk_sz, head_sz, dtype), owners in grouped.items():
+            pool = torch.zeros(
+                (len(owners), self.max_num_reqs + 1, num_heads, blk_sz, head_sz),
+                dtype=dtype,
+                device=device,
+            )
+            self._sconv_pools.append(pool)
+            for idx, owner in enumerate(owners):
+                owner.kv_cache = pool[idx]
+
+        # Persistent fixed-address GPU buffers for CUDA graph capture & replay.
+        max_buf = max(self.max_num_tokens, self.max_num_reqs + 16)
+        self._sconv_block_table = torch.zeros(
+            (self.max_num_reqs, 1), dtype=torch.int32, device=device
+        )
+        self._sconv_slot_mapping = torch.full(
+            (max_buf,), -1, dtype=torch.int64, device=device
+        )
+        self._sconv_seq_idx = torch.zeros(
+            max_buf, dtype=torch.int32, device=device
+        )
+        self._sconv_query_start = torch.zeros(
+            max_buf, dtype=torch.int32, device=device
+        )
+
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
+        attn_metadata = super().prepare_attn(
+            input_batch=input_batch,
+            cudagraph_mode=cudagraph_mode,
+            block_tables=block_tables,
+            slot_mappings=slot_mappings,
+            attn_groups=attn_groups,
+            kv_cache_config=kv_cache_config,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=model_specific_attn_metadata,
+        )
+        if not self._sconv_owners:
+            return attn_metadata
+
+        if cudagraph_mode == CUDAGraphMode.FULL:
+            num_reqs = input_batch.num_reqs_after_padding
+            num_tokens = input_batch.num_tokens_after_padding
+        else:
+            num_reqs = input_batch.num_reqs
+            num_tokens = input_batch.num_tokens
+
+        num_actual_reqs = input_batch.num_reqs
+        num_actual_tokens = input_batch.num_tokens
+        max_query_len = input_batch.max_query_len
+        if max_query_len is None:
+            max_query_len = (
+                int(input_batch.num_scheduled_tokens.max().item())
+                if num_actual_reqs > 0
+                else 1
+            )
+
+        if for_capture:
+            if not torch.cuda.is_current_stream_capturing():
+                self._sconv_block_table[:num_reqs].fill_(0)
+                self._sconv_slot_mapping[:num_tokens].fill_(-1)
+                self._sconv_seq_idx[:num_tokens].fill_(0)
+                self._sconv_query_start[:num_tokens].fill_(0)
+            inline_write = True
+            qsl = None
+            idx_map = None
+        else:
+            inline_write = max_query_len == 1
+            qsl = input_batch.query_start_loc[: num_actual_reqs + 1]
+            idx_map = input_batch.idx_mapping[:num_actual_reqs]
+            sconv_dedicated_metadata(
+                qsl,
+                idx_map,
+                input_batch.positions[:num_tokens],
+                self._sconv_block_table.view(-1),
+                self._sconv_slot_mapping,
+                self._sconv_seq_idx,
+                self._sconv_query_start,
+                num_actual_reqs,
+                num_actual_tokens,
+                num_tokens,
+                block_size=self._sconv_block_size,
+                inline_write=inline_write,
+            )
+
+        sconv_md = InklingSconvMetadata(
+            block_table=self._sconv_block_table[: max(num_reqs, 1)],
+            slot_mapping=self._sconv_slot_mapping[:num_tokens],
+            seq_idx=self._sconv_seq_idx[:num_tokens],
+            query_start=self._sconv_query_start[:num_tokens],
+            inline_write=inline_write,
+            query_start_loc=None if inline_write else qsl,
+            idx_mapping=None if inline_write else idx_map,
+            num_reqs=num_actual_reqs,
+        )
+        for owner in self._sconv_owners:
+            attn_metadata[owner.prefix] = sconv_md
+        return attn_metadata

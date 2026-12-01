@@ -288,3 +288,222 @@ def sconv_seq_metadata(
         n_iters,
         BLOCK=BLOCK,
     )
+
+
+@triton.jit
+def _dedicated_sconv_meta_kernel(
+    qsl_ptr,  # [num_reqs + 1] int32
+    idx_map_ptr,  # [num_reqs] int32 or int64
+    pos_ptr,  # [T_padded] int64
+    block_table_out_ptr,  # [num_reqs] int32 (flattened [num_reqs, 1])
+    slot_mapping_out_ptr,  # [T_padded] int64
+    seq_idx_out_ptr,  # [T_padded] int32
+    query_start_out_ptr,  # [T_padded] int32
+    num_reqs,
+    num_actual_tokens,
+    num_padded_tokens,
+    n_iters,
+    IS_DECODE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tok = offs.to(tl.int32)
+
+    req_mask = offs < num_reqs
+    rslot_req = (
+        tl.load(idx_map_ptr + offs, mask=req_mask, other=0).to(tl.int32) + 1
+    )
+    tl.store(block_table_out_ptr + offs, rslot_req, mask=req_mask)
+
+    padded = offs < num_padded_tokens
+    actual = offs < num_actual_tokens
+    if IS_DECODE:
+        lo = tok
+        query_start = tok
+    else:
+        lo = tl.zeros([BLOCK], tl.int32)
+        hi = tl.full([BLOCK], num_reqs - 1, tl.int32)
+        for _ in range(n_iters):
+            mid = (lo + hi + 1) // 2
+            below = tl.load(qsl_ptr + mid) <= tok
+            lo = tl.where(below, mid, lo)
+            hi = tl.where(below, hi, mid - 1)
+        query_start = tl.load(qsl_ptr + lo)
+
+    safe_lo = tl.minimum(lo, num_reqs - 1)
+    rslot_tok = (
+        tl.load(idx_map_ptr + safe_lo, mask=actual, other=0).to(tl.int64) + 1
+    )
+    pos = tl.load(pos_ptr + offs, mask=actual, other=0).to(tl.int64)
+    ring_off = pos & (BLOCK_SIZE - 1)
+    if IS_DECODE:
+        # Pure decode (1 token/req): write directly into the request's ring slot.
+        # Since W <= BLOCK_SIZE, (pos - lag) & (BLOCK_SIZE - 1) != pos & (BLOCK_SIZE - 1).
+        slot = rslot_tok * BLOCK_SIZE + ring_off
+    else:
+        # Prefill / mixed batch: redirect inline writes to scratch block 0 while
+        # keeping slot >= 0 (valid) so pre-forward taps still read block_table[req, 0].
+        # Callers commit each request's last min(W - 1, qlen) tokens via sconv_commit_tail.
+        slot = ring_off
+
+    tl.store(
+        slot_mapping_out_ptr + offs,
+        tl.where(actual, slot, -1),
+        mask=padded,
+    )
+    tl.store(seq_idx_out_ptr + offs, tl.where(actual, lo, 0), mask=padded)
+    tl.store(
+        query_start_out_ptr + offs,
+        tl.where(actual, query_start, 0),
+        mask=padded,
+    )
+
+
+def sconv_dedicated_metadata(
+    query_start_loc: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    positions: torch.Tensor,
+    block_table_out: torch.Tensor,
+    slot_mapping_out: torch.Tensor,
+    seq_idx_out: torch.Tensor,
+    query_start_out: torch.Tensor,
+    num_reqs: int,
+    num_actual_tokens: int,
+    num_padded_tokens: int,
+    *,
+    block_size: int,
+    inline_write: bool,
+) -> None:
+    """Populate persistent dedicated-pool ShortConv metadata in a single launch."""
+    if num_padded_tokens < num_actual_tokens:
+        raise ValueError("num_padded_tokens must cover all actual tokens")
+    if block_size <= 0 or (block_size & (block_size - 1)) != 0:
+        raise ValueError(f"block_size must be a power of two, got {block_size}")
+    if num_reqs <= 0:
+        if num_padded_tokens > 0:
+            slot_mapping_out[:num_padded_tokens].fill_(-1)
+            seq_idx_out[:num_padded_tokens].fill_(0)
+            query_start_out[:num_padded_tokens].fill_(0)
+        return
+
+    n = max(num_padded_tokens, num_reqs)
+    BLOCK = 256
+    n_iters = (num_reqs - 1).bit_length()
+    grid = (triton.cdiv(n, BLOCK),)
+    _dedicated_sconv_meta_kernel[grid](
+        query_start_loc,
+        idx_mapping,
+        positions,
+        block_table_out,
+        slot_mapping_out,
+        seq_idx_out,
+        query_start_out,
+        num_reqs,
+        num_actual_tokens,
+        num_padded_tokens,
+        n_iters,
+        IS_DECODE=inline_write and (num_actual_tokens == num_reqs),
+        BLOCK_SIZE=block_size,
+        BLOCK=BLOCK,
+    )
+
+
+@triton.jit
+def _commit_sconv_tail_kernel(
+    x_ptr,  # [T, H * WS]
+    pos_ptr,  # [T] int64
+    qsl_ptr,  # [num_reqs + 1] int32
+    idx_map_ptr,  # [num_reqs] int32 or int64
+    cache_ptr,  # [S, H, N, D]
+    stride_x_t,
+    stride_c_blk,
+    stride_c_h,
+    stride_c_n,
+    stride_c_d,
+    num_reqs,
+    stream_offset,
+    stream_width,
+    num_heads,
+    RING_N: tl.constexpr,
+    TAIL_LEN: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    r = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    if r >= num_reqs:
+        return
+    qstart = tl.load(qsl_ptr + r)
+    qend = tl.load(qsl_ptr + r + 1)
+    qlen = qend - qstart
+    if qlen <= 0:
+        return
+
+    rslot = tl.load(idx_map_ptr + r).to(tl.int64) + 1
+    count = tl.minimum(qlen, TAIL_LEN)
+
+    total_c = num_heads * stream_width
+    coff = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = coff < total_c
+    head = tl.minimum(coff // stream_width, num_heads - 1)
+    cd = stream_offset + (coff % stream_width)
+
+    for k in tl.static_range(TAIL_LEN):
+        active = k < count
+        tok = tl.where(active, qend - count + k, 0)
+        pos = tl.load(pos_ptr + tok, mask=active, other=0).to(tl.int64)
+        ring = pos & (RING_N - 1)
+        xv = tl.load(
+            x_ptr + tok.to(tl.int64) * stride_x_t + coff,
+            mask=c_mask & active,
+            other=0,
+        )
+        dst = (
+            cache_ptr
+            + rslot * stride_c_blk
+            + head * stride_c_h
+            + ring * stride_c_n
+            + cd * stride_c_d
+        )
+        tl.store(dst, xv, mask=c_mask & active)
+
+
+def sconv_commit_tail(
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    cache: torch.Tensor,
+    num_reqs: int,
+    stream_offset: int,
+    stream_width: int,
+) -> None:
+    """Commit each request's last min(W - 1, qlen) conv inputs to the ring pool."""
+    if num_reqs <= 0:
+        return
+    x_2d = x.reshape(x.shape[0], -1)
+    num_heads = int(cache.shape[1])
+    ring_n = int(cache.shape[2])
+    tail_len = ring_n - 1
+    total_c = num_heads * stream_width
+    BLOCK_C = 256
+    grid = (num_reqs, triton.cdiv(total_c, BLOCK_C))
+    _commit_sconv_tail_kernel[grid](
+        x_2d,
+        positions,
+        query_start_loc,
+        idx_mapping,
+        cache,
+        x_2d.stride(0),
+        cache.stride(0),
+        cache.stride(1),
+        cache.stride(2),
+        cache.stride(3),
+        num_reqs,
+        stream_offset,
+        stream_width,
+        num_heads,
+        RING_N=ring_n,
+        TAIL_LEN=tail_len,
+        BLOCK_C=BLOCK_C,
+    )
