@@ -119,6 +119,7 @@ impl HfChatBackend {
                     .with_tokenizer(tokenizer.clone())?,
             ),
             RendererSelection::Harmony => Arc::new(HarmonyChatRenderer::new(
+                tokenizer.clone(),
                 options.default_chat_template_kwargs,
             )?),
             RendererSelection::Inkling
@@ -329,7 +330,15 @@ mod tests {
     }
 
     fn test_tokenizer() -> DynTokenizer {
-        Arc::new(TestTokenizer::new())
+        // The `gpt_oss` renderer resolves its formatting tokens at construction.
+        Arc::new(
+            TestTokenizer::new()
+                .with_special_token("<|channel|>", 200005)
+                .with_special_token("<|start|>", 200006)
+                .with_special_token("<|end|>", 200007)
+                .with_special_token("<|message|>", 200008)
+                .with_special_token("<|call|>", 200012),
+        )
     }
 
     fn backend_for_selection(
