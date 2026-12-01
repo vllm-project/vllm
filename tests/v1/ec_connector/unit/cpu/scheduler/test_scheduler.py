@@ -6,9 +6,11 @@ import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config.ec_events import ECEventsConfig
 from vllm.config.ec_transfer import ECRole
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
@@ -68,7 +70,6 @@ def _make_scheduler(
     *,
     ec_role: ECRole = "ec_both",
     tensor_parallel_size=1,
-    ec_events_config: ECEventsConfig | None = None,
 ) -> ECCPUScheduler:
     region = ECSharedRegion(
         engine_id=str(uuid.uuid4()),
@@ -81,7 +82,6 @@ def _make_scheduler(
         create_ec_vllm_config(
             ec_role=ec_role,
             tensor_parallel_size=tensor_parallel_size,
-            ec_events_config=ec_events_config,
         )
     )
 
@@ -175,10 +175,16 @@ def test_cpu_region_fifo_eviction(monkeypatch):
 
 
 def test_events_follow_save_completion_and_eviction(monkeypatch):
-    s = _make_scheduler(
-        monkeypatch,
-        num_blocks=1,
-        ec_events_config=ECEventsConfig(enable_ec_cache_events=True),
+    # Go through the connector: the engine scheduler drains its take_events().
+    region = ECSharedRegion(
+        engine_id=str(uuid.uuid4()), num_blocks=1, block_size_bytes=_BS
+    )
+    monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: region)
+    s = ECCPUConnector(
+        create_ec_vllm_config(
+            ec_events_config=ECEventsConfig(enable_ec_cache_events=True)
+        ),
+        ECConnectorRole.SCHEDULER,
     )
     s.update_state_after_alloc(_Request([_Feature("A", length=1)]), 0)
     s.build_connector_meta(scheduler_output=None)

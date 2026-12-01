@@ -121,8 +121,8 @@ encoder outputs adds its own events through `ECConnectorBase.take_events()`.
 Local GPU cache events are published even when no EC connector is configured.
 `ECCPUConnector` reports its CPU region with `medium="CPU"`: `ECStored` once
 an offloaded or fetched output can be loaded, and `ECRemoved` when it is
-evicted. Resetting the encoder cache does not clear this region, so its entries
-stay valid after `AllECCleared`.
+evicted. `ECCPUConnector` does not clear this region when the encoder cache is
+reset, so it publishes no CPU events for a reset.
 
 Events are off by default and use the `null` publisher when disabled. Subscribe
 the same way as for KV events, decoding `ECEventBatch` from
