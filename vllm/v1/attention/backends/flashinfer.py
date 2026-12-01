@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with FlashInfer."""
 
+import importlib.util
 import inspect
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -876,6 +877,14 @@ class FlashInferBackend(AttentionBackend):
         return get_flashinfer_kv_cache_layouts()
 
     forward_includes_kv_cache_update: bool = False
+
+
+class CakeBackend(FlashInferBackend):
+    """`--attention-backend CAKE`: resolved to FLASHINFER by `AttentionConfig`."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "CAKE"
 
 
 @dataclass(slots=True)
@@ -2432,6 +2441,22 @@ class FlashInferImpl(AttentionImpl):
         self.bmm2_scale: float | None = None
         self.o_sf_scale: float | None = None
 
+        # FlashInfer backend of the paged TRTLLM calls. Cake serves Nemotron 3.5
+        # Super layers with an NVFP4 KV cache (32 query heads, 2 KV heads).
+        self._paged_backend = "trtllm-gen"
+        if (
+            vllm_config is not None
+            and vllm_config.attention_config.flashinfer_paged_backend == "cake"
+            and self.nvfp4_trtllm
+            and (num_heads, num_kv_heads, head_size) == (32, 2, 128)
+        ):
+            if importlib.util.find_spec("flashinfer.cake_fmha_super_nvfp4") is None:
+                raise ValueError(
+                    "--attention-backend CAKE needs a FlashInfer build with "
+                    "flashinfer.cake_fmha_super_nvfp4."
+                )
+            self._paged_backend = "cake"
+
         # Allocated eagerly to stay out of CUDA-graph capture; DCP all-gathers
         # the decode query over heads.
         self._multi_ctas_kv_counter_buffer: torch.Tensor | None = None
@@ -2989,6 +3014,7 @@ class FlashInferImpl(AttentionImpl):
                     o_sf_scale=self.o_sf_scale,
                     kv_cache_sf=prefill_kv_block_scales,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                    backend=self._paged_backend,
                 )
                 run_context(
                     variable_window_token_starts=variable_window_starts,
@@ -3224,7 +3250,11 @@ class FlashInferImpl(AttentionImpl):
                     o_sf_scale=self.o_sf_scale,
                     out=out,
                     kv_layout=get_flashinfer_layout_string(kv_cache_layout),
-                    backend=attn_metadata.decode.kernel.value,
+                    backend=(
+                        self._paged_backend
+                        if decode_with_trtllm_gen
+                        else attn_metadata.decode.kernel.value
+                    ),
                     q_len_per_req=q_len_per_req,
                     max_q_len=max_q_len,
                     cum_seq_lens_q=q_cu_seq_lens,

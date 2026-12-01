@@ -205,6 +205,17 @@ blocks. Other layers and
 batches use the AITER kernels. Muse Spark (128 / 16 heads of 64) is one model with
 this shape. The entry point is `vllm/v1/attention/ops/rocm_gqa_verify.py`.
 
+### FlashInfer Cake for Nemotron 3.5 Super
+
+`CAKE` is the `FLASHINFER` backend with FlashInfer's `backend="cake"` for the
+layers of Nemotron 3.5 Super with an NVFP4 KV cache (32 query heads, 2 KV
+heads, head size 128) on SM100. Other layers are unchanged. It needs a
+FlashInfer build with `flashinfer.cake_fmha_super_nvfp4` and 128-token blocks:
+
+```bash
+vllm serve <model> --kv-cache-dtype nvfp4 --block-size 128 --attention-backend CAKE
+```
+
 ## MiniMax M3 Sparse Attention Backends
 
 Block-sparse GQA backend used by MiniMax M3 sparse ("lightning indexer")
