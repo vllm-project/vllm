@@ -1147,7 +1147,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         if load_audio_from_video:
             hf_inputs["use_audio_in_video"] = torch.tensor(True)
 
-        # Drop the inputs the model would reject
+        # Drop the per-prompt token types, which no item owns
         hf_inputs.pop("mm_token_type_ids", None)
         hf_inputs.pop("moe_mm_token_type_ids", None)
         hf_inputs.pop("token_type_ids", None)
