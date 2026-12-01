@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-from transformers import AutoModelForPreTraining, AutoModelForSequenceClassification
+from transformers import AutoModelForSequenceClassification
 from transformers.conversion_mapping import (
     WeightRenaming,
     get_checkpoint_conversion_mapping,
@@ -37,6 +37,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsLateInteraction,
 )
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
+from vllm.transformers_utils.dynamic_module import get_transformers_model_class
 
 from .base import Base
 from .multimodal import MultiModalProcessingInfo, MultiModalProcessor
@@ -174,12 +175,14 @@ class RetrievalMixin(SupportsLateInteraction, VllmModelForPooling, Base):
         # The VLM, the prefix it is saved under and the projection of its hidden
         # states can only be inferred from the `ForRetrieval` class, which
         # `AutoModel` has no mapping for.
+        architectures = config.architectures or []
+        for architecture in architectures:
+            if model_cls := get_transformers_model_class(architecture, model_config):
+                break
+        else:
+            raise ValueError(f"No Transformers class for {architectures}")
         with torch.device("meta"):
-            retrieval_model = AutoModelForPreTraining.from_config(
-                config,
-                dtype=model_config.dtype,
-                trust_remote_code=model_config.trust_remote_code,
-            )
+            retrieval_model = model_cls._from_config(config, dtype=model_config.dtype)
         vlm_prefix = retrieval_model.base_model_prefix
         heads = dict(retrieval_model.named_children())
         vlm = heads.pop(vlm_prefix, None)
