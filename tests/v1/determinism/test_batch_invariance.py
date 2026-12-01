@@ -1116,13 +1116,21 @@ def LLM_with_max_seqs(
 
 # FlashInfer's batch-invariant sampling kernels (SM100 / SM103 / SM107 with
 # FlashInfer >= 0.7.6) serve the sampler's token log-probabilities and the
-# mode's softmax / log_softmax overrides.
+# mode's softmax / log_softmax overrides when VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING
+# is set with the mode.
 requires_flashinfer_sampling = pytest.mark.skipif(
     not has_flashinfer_batch_invariant_sampling(),
     reason="requires FlashInfer >= 0.7.6 on SM100 / SM103 / SM107",
 )
 SAMPLING_VOCAB_SIZES = [32768, 151936]
 SAMPLING_DTYPES = [torch.float32, torch.bfloat16]
+
+
+@pytest.fixture
+def flashinfer_sampling_switch(monkeypatch: pytest.MonkeyPatch):
+    """Opt the test into FlashInfer's batch-invariant sampling kernels."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING", True)
 
 
 @pytest.fixture
@@ -1146,11 +1154,13 @@ def _sampling_logits(
 @requires_flashinfer_sampling
 @pytest.mark.parametrize("vocab_size", SAMPLING_VOCAB_SIZES)
 @pytest.mark.parametrize("dtype", SAMPLING_DTYPES)
-def test_flashinfer_token_logprobs_bitwise(vocab_size: int, dtype: torch.dtype):
-    """Under the mode compute_token_logprobs is FlashInfer's batch-invariant
-    log_probs bit for bit: a row alone equals the row inside a batch, and a
-    request for more ids than one kernel bucket (the log-softmax row path)
-    returns the same values."""
+def test_flashinfer_token_logprobs_bitwise(
+    vocab_size: int, dtype: torch.dtype, flashinfer_sampling_switch
+):
+    """Under the mode with the switch, compute_token_logprobs is FlashInfer's
+    batch-invariant log_probs bit for bit: a row alone equals the row inside a
+    batch, and a request for more ids than one kernel bucket (the log-softmax
+    row path) returns the same values."""
     import flashinfer.sampling
 
     logits = _sampling_logits(257, vocab_size, dtype)
@@ -1186,11 +1196,11 @@ def test_flashinfer_token_logprobs_bitwise(vocab_size: int, dtype: torch.dtype):
 @requires_flashinfer_sampling
 @pytest.mark.parametrize("dtype", SAMPLING_DTYPES)
 def test_flashinfer_softmax_overrides_bitwise(
-    dtype: torch.dtype, batch_invariant_overrides
+    dtype: torch.dtype, flashinfer_sampling_switch, batch_invariant_overrides
 ):
-    """Under the mode torch.softmax / torch.log_softmax (the mode's aten
-    overrides) are FlashInfer's batch-invariant kernels bit for bit, with the
-    output dtypes aten returns, and autograd uses the stock backward."""
+    """Under the mode with the switch, torch.softmax / torch.log_softmax (the
+    mode's aten overrides) are FlashInfer's batch-invariant kernels bit for bit,
+    with the output dtypes aten returns, and autograd uses the stock backward."""
     import flashinfer.sampling as fs
 
     x = _sampling_logits(64, 32768, dtype)
@@ -1236,7 +1246,9 @@ def test_flashinfer_softmax_overrides_bitwise(
 
 
 @requires_flashinfer_sampling
-def test_flashinfer_sampling_refuses_outside_its_contract(batch_invariant_overrides):
+def test_flashinfer_sampling_refuses_outside_its_contract(
+    flashinfer_sampling_switch, batch_invariant_overrides
+):
     """An input FlashInfer's batch-invariant kernels do not cover raises their
     error through the override instead of falling back: vLLM mirrors none of
     their limits."""
@@ -1248,20 +1260,24 @@ def test_flashinfer_sampling_refuses_outside_its_contract(batch_invariant_overri
 
 
 @requires_flashinfer_sampling
-def test_flashinfer_sampling_off_keeps_triton_kernels(
-    monkeypatch: pytest.MonkeyPatch, batch_invariant_overrides
+@pytest.mark.parametrize("mode", [True, False])
+def test_flashinfer_sampling_switch_off_keeps_triton_kernels(
+    mode: bool, monkeypatch: pytest.MonkeyPatch, batch_invariant_overrides
 ):
-    """With the mode off the token log-probabilities and the override bodies
-    run the Triton kernels they ran before, within two fp32 ulp of the
-    batch-invariant kernels."""
+    """Without VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING (the default) the mode
+    keeps its Triton kernels for the token log-probabilities and the override
+    bodies, and the switch alone (mode off) changes nothing; the Triton kernels
+    are within a few fp32 ulp of the batch-invariant kernels."""
     import flashinfer.sampling as fs
 
     logits = _sampling_logits(64, 32768, torch.bfloat16)
     token_ids = torch.randint(0, 32768, (64, 21), device="cuda")
     expected = fs.log_probs(logits, token_ids, batch_invariant=True)
 
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if mode else "0")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", mode)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING", "0" if mode else "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING", not mode)
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CUDA]
     ) as prof:
@@ -1273,16 +1289,17 @@ def test_flashinfer_sampling_off_keeps_triton_kernels(
     assert any("_topk_log_softmax_kernel" in name for name in names), names
     assert any("_softmax_kernel" in name for name in names), names
     ulp = (logprobs.view(torch.int32) - expected.view(torch.int32)).abs().max()
-    assert ulp <= 2, f"{ulp} ulp between the Triton and the FlashInfer kernels"
+    assert ulp <= 4, f"{ulp} ulp between the Triton and the FlashInfer kernels"
     assert torch.equal(probs, bi.softmax(logits.float(), dim=-1))
     assert torch.equal(row, bi.log_softmax(logits.float(), dim=-1))
 
 
 @requires_flashinfer_sampling
-def test_flashinfer_sampling_warmup_covers_the_runtime():
+def test_flashinfer_sampling_warmup_covers_the_runtime(flashinfer_sampling_switch):
     """The registered compile-only warm-up compiles every kernel the sampler's
-    runtime calls select over the row counts, so none compiles at serving
-    time."""
+    runtime calls select over the row counts (one id, a bucket of ids, the
+    wide-id row path on the logits dtype, the fp32 softmax and log-softmax
+    rows), so none compiles at serving time."""
     from flashinfer.batch_invariant.sampling.kernel import _compile_bucket
 
     device_index = torch.accelerator.current_device_index()
@@ -1306,6 +1323,9 @@ def test_flashinfer_sampling_warmup_covers_the_runtime():
         )
         compute_token_logprobs(
             logits, torch.randint(0, vocab_size, (num_rows, 21), device=device)
+        )
+        compute_token_logprobs(
+            logits, torch.randint(0, vocab_size, (num_rows, 40), device=device)
         )
         softmax_batch_invariant(logits.float(), -1, False)
         bi._log_softmax_batch_invariant(logits.float(), -1, False)

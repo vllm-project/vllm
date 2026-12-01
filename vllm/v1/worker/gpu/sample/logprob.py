@@ -182,7 +182,8 @@ class _FlashInferSamplingWarmup(VllmJitKernel["_FlashInferSamplingWarmup.Compile
     """Compile-only warm-up of the FlashInfer batch-invariant row kernels the
     sampler runs under VLLM_BATCH_INVARIANT: the token log-probabilities for one
     and for a bucket of ids per row, the fp32 softmax of the FlashInfer-sample
-    path and the fp32 log-softmax row. FlashInfer compiles one kernel per
+    path and the log-softmax rows of the logits dtype and of fp32. FlashInfer
+    compiles one kernel per
     (dtype, vocabulary bucket, output set, id slots, configuration) and its
     dispatcher picks the configuration from the row count, so `dispatch` asks
     that dispatcher and `compile` builds the kernel through FlashInfer's cached
@@ -240,7 +241,17 @@ class _FlashInferSamplingWarmup(VllmJitKernel["_FlashInferSamplingWarmup.Compile
             num_rows=num_rows,
             vocab_size=vocab_size,
             dtype=torch.float32,
-            mode=WarmupChoices(spec.SOFTMAX, spec.LOG_SOFTMAX),
+            mode=spec.SOFTMAX,
+            num_ids=1,
+            sm_count=sm_count,
+        )
+        # The row path of wide id requests forms the log-softmax row of the
+        # logits dtype; the fp32 override forms the fp32 row.
+        keys += trace(
+            num_rows=num_rows,
+            vocab_size=vocab_size,
+            dtype=WarmupChoices(logits_dtype, torch.float32),
+            mode=spec.LOG_SOFTMAX,
             num_ids=1,
             sm_count=sm_count,
         )
