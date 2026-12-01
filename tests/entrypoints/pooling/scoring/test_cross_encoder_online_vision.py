@@ -63,11 +63,6 @@ INSTRUCTION = (
     "visually or textually match the requested scene, object, or action."
 )
 
-# Name of the image-loader kwarg that forces a solid canvas behind alpha.
-# Kept as a constant so the test can be retargeted if the media-IO schema
-# renames the key (e.g. "background" or "bg_color").
-BACKGROUND_COLOR_KWARG = "background_color"
-
 
 # =============================================================================
 # Chat-template prefixes
@@ -138,7 +133,7 @@ def _make_transparent_png_data_url(size: int = 64) -> str:
         [size // 4, size // 4, 3 * size // 4, 3 * size // 4],
         fill=(255, 0, 0, 255),
     )
-    return encode_image_url(img)
+    return encode_image_url(img, image_mode=None)
 
 
 def _make_precomposited_black_png_data_url(size: int = 64) -> str:
@@ -715,7 +710,7 @@ class TestScoreApiMediaIoKwargs:
                 _make_image_url_document(_make_transparent_png_data_url())
             ),
             media_io_kwargs={
-                "image": {BACKGROUND_COLOR_KWARG: "black"},
+                "image": {"rgba_background_color": [0, 0, 0]},
             },
         )
         precomposited = _call_score(

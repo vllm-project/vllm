@@ -59,12 +59,7 @@ INSTRUCTION = (
     "visually or textually match the requested scene, object, or action."
 )
 
-# Name of the image-loader kwarg that forces a solid canvas behind alpha.
-# Kept as a constant so the test can be retargeted if the media-IO schema
-# renames the key (e.g. "background" or "bg_color").
-BACKGROUND_COLOR_KWARG = "background_color"
-
-_LLM_PARAMS = [pytest.param(backend, id=backend) for backend in ATTN_BACKENDS]
+_LLM_PARAMS = [pytest.param((backend, False), id=backend) for backend in ATTN_BACKENDS]
 
 
 # =============================================================================
@@ -90,7 +85,7 @@ def _make_transparent_png_data_url(size: int = 64) -> str:
         [size // 4, size // 4, 3 * size // 4, 3 * size // 4],
         fill=(255, 0, 0, 255),
     )
-    return encode_image_url(img)
+    return encode_image_url(img, image_mode=None)
 
 
 def _make_precomposited_black_png_data_url(size: int = 64) -> str:
@@ -140,7 +135,10 @@ def _assert_close(actual: float, expected: float, backend: str, label: str) -> N
 @pytest.fixture(scope="module")
 def llm(request, vllm_runner):
     """A module-scoped offline LLM pinned to a single attention backend."""
-    backend = request.param
+    backend, force_prefix_caching = request.param
+    engine_kwargs = ROCM_ENGINE_KWARGS.copy()
+    if force_prefix_caching:
+        engine_kwargs.update(enable_prefix_caching=True, block_size=16, max_num_seqs=1)
     print(f"\n=== Starting offline LLM with attention backend: {backend} ===")
     mp = pytest.MonkeyPatch()
     if backend not in ("auto", "ROCM_AITER_FA"):
@@ -153,7 +151,7 @@ def llm(request, vllm_runner):
             enforce_eager=True,
             hf_overrides=HF_OVERRIDES,
             chat_template=TEMPLATE,
-            **ROCM_ENGINE_KWARGS,
+            **engine_kwargs,
             **({"attention_config": {"backend": backend}} if backend != "auto" else {}),
         ) as runner:
             print(f"=== Offline LLM ready with backend: {backend} ===")
@@ -328,11 +326,38 @@ class TestInstructionHandling:
 
 
 # =============================================================================
-# TestCacheSalt
+# Cache salt
 # =============================================================================
+@pytest.mark.parametrize("llm", [pytest.param(("auto", True), id="auto")], indirect=True)
+@pytest.mark.skip_global_cleanup
+class TestCacheSaltPrefixReuse:
+    """A warmed scoring prefix can be reused only with the same cache salt."""
+
+    def test_warmed_prefix_hits_only_with_same_salt(self, llm):
+        engine, _ = llm
+        document = (DOCUMENT + " ") * 32
+        (warmed,) = engine.score(
+            QUERY, document, cache_salt="prefix-salt-a", use_tqdm=False
+        )
+        assert len(warmed.prompt_token_ids) > 16
+        assert warmed.num_cached_tokens == 0
+
+        (same_salt,) = engine.score(
+            QUERY, document, cache_salt="prefix-salt-a", use_tqdm=False
+        )
+        assert same_salt.num_cached_tokens > 0
+
+        (different_salt,) = engine.score(
+            QUERY, document, cache_salt="prefix-salt-b", use_tqdm=False
+        )
+        assert different_salt.num_cached_tokens == 0
+
+
 @pytest.mark.parametrize("llm", _LLM_PARAMS, indirect=True)
 @pytest.mark.skip_global_cleanup
-class TestCacheSalt:
+class TestCacheSaltScoreCompatibility:
+    """A valid salt preserves scores, and None behaves like omitting the salt."""
+
     def test_valid_salt_preserves_text_vs_text_score(self, llm):
         engine, backend = llm
         unsalted = _score(engine, QUERY, DOCUMENT)[0]
@@ -352,7 +377,6 @@ class TestCacheSalt:
         omitted = _score(engine, QUERY, DOCUMENT)[0]
         explicit_none = _score(engine, QUERY, DOCUMENT, cache_salt=None)[0]
         _assert_close(explicit_none, omitted, backend, "salt_none_vs_omitted")
-
 
 # =============================================================================
 # TestMediaIoKwargs
@@ -395,7 +419,7 @@ class TestMediaIoKwargs:
             QUERY,
             transparent_doc,
             media_io_kwargs={
-                "image": {BACKGROUND_COLOR_KWARG: "black"},
+                "image": {"rgba_background_color": [0, 0, 0]},
             },
         )[0]
         precomposited_score = _score(engine, QUERY, precomposited_doc)[0]
