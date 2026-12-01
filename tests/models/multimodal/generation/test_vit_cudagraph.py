@@ -895,11 +895,6 @@ def test_eonly_vit_cudagraph_outputs(
         config.model,
         dtype=config.dtype,
         mm_encoder_only=True,
-        # FA padding NaNs are tracked separately in #57136. FlashInfer is not
-        # supported on XPU.
-        mm_encoder_attn_backend=(
-            "FLASH_ATTN" if current_platform.is_xpu() else "FLASHINFER"
-        ),
         enable_prefix_caching=False,
         max_model_len=4096,
         max_num_seqs=2,
