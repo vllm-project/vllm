@@ -35,9 +35,9 @@ use axum::extract::ConnectInfo;
 use axum::http::Request;
 pub use config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
-    DefaultMmLoras, EngineCoreConfig, HttpListenerMode, LoraModulePath, OutputLogConfig,
-    OutputLogging, ServerConfig, TlsConfig,
+    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
+    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
+    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
@@ -55,6 +55,7 @@ use tonic::transport::Server as TonicServer;
 use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
 use tracing::{info, trace, warn};
+use vllm_chat::multimodal::MmProcessorCache;
 use vllm_chat::{ChatLlm, LoadModelBackendsOptions, load_model_backends};
 pub use vllm_chat::{
     ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
@@ -68,6 +69,7 @@ use vllm_text::TextLlm;
 
 use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
 use crate::routes::build_router;
+use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
 use crate::state::AppState;
 
@@ -115,7 +117,11 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
 /// Build the shared application state for one configured model and its
 /// [`Llm`]. When the server drives engine-core itself, connect to it here and
 /// load any static LoRA adapters from `--lora-modules`.
-async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppState>> {
+async fn build_state(
+    config: &ServerConfig,
+    llm: LlmSource,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
+) -> Result<Arc<AppState>> {
     // If no served names are specified, fall back to the backend model path so
     // that the API always has at least one valid model ID. Use the same primary
     // public name for frontend-side metrics labels.
@@ -135,6 +141,8 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
             generation_config: config.generation_config,
             override_generation_config: config.override_generation_config.clone(),
             renderer: config.renderer,
+            tool_call_parser: config.tool_call_parser.clone(),
+            reasoning_parser: config.reasoning_parser.clone(),
             language_model_only: config.language_model_only,
             chat_template: config.chat_template.clone(),
             trust_request_chat_template: config.trust_request_chat_template,
@@ -157,6 +165,7 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
             let (llm, server_info) = connect_engine_core(
                 config,
                 &engine_core,
+                mm_processor_cache.as_deref(),
                 text_backend.is_moe(),
                 metrics_model_name.clone(),
             )
@@ -166,17 +175,21 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
                 Some((engine_core, server_info)),
             )
         }
-        LlmSource::Provided(llm) => (llm, None),
+        LlmSource::Provided(llm) => {
+            // Its reader count comes from the engine-core handshake.
+            if mm_processor_cache.is_some() {
+                bail!("the shm multimodal processor cache requires an engine-core `Llm`");
+            }
+            (llm, None)
+        }
     };
-    let system_fingerprint = config.fingerprint_mode.fingerprint(&llm.info().fingerprint);
+    let system_fingerprint = config.fingerprint_mode.fingerprint(llm.info().fingerprint.as_ref());
     let text = TextLlm::from_boxed(llm, text_backend)
         .with_served_model_name(metrics_model_name)
         .with_max_logprobs(config.max_logprobs)
         .with_structured_outputs_backend(config.structured_outputs_backend);
 
     let chat = ChatLlm::new(text, chat_backend)
-        .with_tool_call_parser(config.tool_call_parser.clone())
-        .with_reasoning_parser(config.reasoning_parser.clone())
         .with_tool_strict_level(config.tool_strict_level)
         .with_reasoning_effort_map(
             config
@@ -185,7 +198,15 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
                 .map(|(effort, value)| (effort.as_str().to_owned(), value.clone()))
                 .collect(),
         )
-        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none);
+        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
+        .with_mm_processor_cache(mm_processor_cache);
+
+    let decisions = match config.decisions_read_strategy {
+        Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
+            .inspect_err(|error| warn!("/v1/systemone and /v1/decisions are off: {error}"))
+            .ok(),
+        None => None,
+    };
 
     let mut state = AppState::new(served_model_names, chat)
         .with_model_path(config.model.clone())
@@ -193,7 +214,8 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
         .with_api_keys(config.api_keys.clone())
         .with_cors(config.cors.clone())
         .with_access_log(config.access_log.clone())
-        .with_system_fingerprint(system_fingerprint);
+        .with_system_fingerprint(system_fingerprint)
+        .with_decisions(decisions);
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())
@@ -223,6 +245,7 @@ async fn build_state(config: &ServerConfig, llm: LlmSource) -> Result<Arc<AppSta
 async fn connect_engine_core(
     config: &ServerConfig,
     engine_core: &EngineCoreConfig,
+    mm_processor_cache: Option<&MmProcessorCache>,
     model_is_moe: bool,
     metrics_model_name: String,
 ) -> Result<(EngineCoreLlm, ServerInfoSnapshot)> {
@@ -246,6 +269,24 @@ async fn connect_engine_core(
     .await
     .context("failed to connect to engine core")?;
     let server_info = ServerInfoSnapshot::new(config, engine_core, &client);
+
+    // The handshake is complete, so the engine world size (TP * PP) is known:
+    // teach the shm cache its reader count before serving traffic. Until this
+    // runs, all cache operations safely fall back to sending items inline.
+    if let Some(cache) = mm_processor_cache {
+        // A dense headless rank reports DP=1. Coordinated ranks keep the
+        // deployment DP size and their workers have no shared cache receiver.
+        let engine = client.ready_response();
+        if engine.effective_data_parallel_size == 1 {
+            let n_readers = engine.world_size as u32;
+            info!(shm_name = %cache.shm_name(), n_readers, "shm mm processor cache reader count set");
+            cache.set_n_readers(n_readers);
+        } else {
+            warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
+        }
+        // Any workers using the segment have opened it by now.
+        cache.unlink_name();
+    }
 
     let llm = EngineCoreLlm::new(client)
         .with_log_stats(engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats))
@@ -286,6 +327,7 @@ pub struct Server {
     config: ServerConfig,
     llm: LlmSource,
     extend_router: RouterExtension,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
 }
 
 impl Server {
@@ -295,6 +337,7 @@ impl Server {
             config,
             llm,
             extend_router: Box::new(|router| router),
+            mm_processor_cache: None,
         }
     }
 
@@ -310,15 +353,34 @@ impl Server {
         self
     }
 
+    /// Share a shm multimodal processor cache with the engine's workers, which
+    /// must have opened its segment by the end of the engine-core handshake.
+    /// Requires [`LlmSource::EngineCore`].
+    pub fn with_mm_processor_cache(
+        mut self,
+        mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    ) -> Self {
+        self.mm_processor_cache = mm_processor_cache;
+        self
+    }
+
     /// Run the server until the supplied shutdown token is cancelled.
     pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
-        serve(self.config, self.llm, shutdown, self.extend_router).await
+        serve(
+            self.config,
+            self.llm,
+            self.mm_processor_cache,
+            shutdown,
+            self.extend_router,
+        )
+        .await
     }
 }
 
 async fn serve(
     config: ServerConfig,
     llm: LlmSource,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
@@ -341,7 +403,7 @@ async fn serve(
     // Also check shutdown during the (potentially long) startup handshake and
     // static LoRA loading.
     let state = tokio::select! {
-        result = build_state(&config, llm) => result?,
+        result = build_state(&config, llm, mm_processor_cache) => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
