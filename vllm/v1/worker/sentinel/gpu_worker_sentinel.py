@@ -113,7 +113,7 @@ class WorkerSentinel:
         )
 
     def shutdown(self) -> None:
-        self._device_cleanup_executor.shutdown()
+        self._device_cleanup_executor.shutdown(wait=False)
 
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""
