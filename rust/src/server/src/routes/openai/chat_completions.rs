@@ -50,7 +50,9 @@ use crate::routes::openai::utils::types::{
 };
 use crate::routes::openai::utils::usage::ContinuousUsage;
 use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
-use crate::routes::output_log::{LoggedOutput, StreamDeltaLog, chat_output_text};
+use crate::routes::output_log::{
+    LoggedOutput, StreamDeltaLog, assistant_output_text, chat_output_text,
+};
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
@@ -634,12 +636,7 @@ async fn chat_completion_chunk_stream(
                         if log_outputs.logs_complete() {
                             log_outputs.log(
                                 LoggedOutput::StreamComplete,
-                                &chat_output_text(
-                                    &message.text(),
-                                    message
-                                        .tool_calls()
-                                        .map(|call| (call.name.as_str(), call.arguments.as_str())),
-                                ),
+                                &assistant_output_text(&message),
                                 None,
                                 finish_reason,
                             );

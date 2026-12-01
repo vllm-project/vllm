@@ -15,7 +15,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use tracing_futures::Instrument as _;
-use vllm_chat::{AssistantMessageExt as _, ChatTokenUsage};
+use vllm_chat::ChatTokenUsage;
 
 use self::convert::{prepare_chat_request, prepare_messages_request};
 use self::response::{AnthropicError, convert_output_blocks, convert_usage, stop_delta};
@@ -26,7 +26,7 @@ use self::types::{
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, text_request_error};
 use crate::routes::openai::utils::validate_max_output_tokens;
-use crate::routes::output_log::LoggedOutput;
+use crate::routes::output_log::{LoggedOutput, assistant_output_text};
 use crate::state::AppState;
 use crate::utils::{resolve_request_context, sse_response};
 
@@ -99,7 +99,10 @@ pub(super) async fn messages(
             .await
             .map_err(|error| chat_request_error("failed to collect Messages response", error))?;
         let stop = stop_delta(&completion.finish_reason, &completion.message)?;
-        let log_text = options.log_outputs.logs_complete().then(|| completion.message.text());
+        let log_text = options
+            .log_outputs
+            .logs_complete()
+            .then(|| assistant_output_text(&completion.message));
         let content = convert_output_blocks(completion.message.content, stop.stop_reason)?;
         log_message_completion(
             options,

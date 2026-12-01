@@ -5,7 +5,7 @@
 //! `RequestLogger.log_outputs`.
 
 use tracing::{debug, info};
-use vllm_chat::AssistantBlockKind;
+use vllm_chat::{AssistantBlockKind, AssistantContentBlock, AssistantMessageExt as _};
 
 use crate::config::OutputLogConfig;
 
@@ -73,6 +73,15 @@ pub(crate) fn chat_output_text<'a>(
     } else {
         format!("[tool_calls: {}]", tool_calls.join(", "))
     }
+}
+
+/// Describe a finished assistant message for the log like
+/// [`chat_output_text`].
+pub(crate) fn assistant_output_text(message: &[AssistantContentBlock]) -> String {
+    chat_output_text(
+        &message.text(),
+        message.tool_calls().map(|call| (call.name.as_str(), call.arguments.as_str())),
+    )
 }
 
 /// Visible output of one decoded chat update, logged as one delta line by

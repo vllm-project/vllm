@@ -7,15 +7,17 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use axum::response::sse::Event;
 use futures::{Stream, StreamExt as _};
 use serde::Serialize;
-use vllm_chat::{AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStream};
+use vllm_chat::{AssistantBlockKind, ChatEvent, ChatEventStream};
 use vllm_llm::TokenUsage;
 
 use super::log_message_completion;
 use super::response::{AnthropicError, convert_usage, stop_delta, thinking_signature};
-use super::types::{MessagesResponse, MessagesUsage, OutputContentBlock, StopDelta};
+use super::types::{
+    MessagesResponse, MessagesStopReason, MessagesUsage, OutputContentBlock, StopDelta,
+};
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, server_error};
-use crate::routes::output_log::LoggedOutput;
+use crate::routes::output_log::{LoggedOutput, StreamDeltaLog, assistant_output_text};
 use crate::utils::EventExt as _;
 
 pub(super) fn messages_stream(
@@ -45,6 +47,10 @@ async fn stream_events(
     // Chat tool indexes and text/thinking indexes are separate. The Anthropic
     // content array has a single index across the ordered block stream.
     let mut block_index = 0;
+    let mut delta_log = options
+        .log_outputs
+        .logs_deltas()
+        .then(|| StreamDeltaLog::new(options.log_outputs));
     while let Some(event) = stream.next().await {
         match event.map_err(|error| chat_request_error("Messages stream failed", error))? {
             ChatEvent::Start {
@@ -95,6 +101,11 @@ async fn stream_events(
                 .await;
             }
             ChatEvent::BlockDelta { kind, delta, .. } => {
+                if let Some(delta_log) = delta_log.as_mut()
+                    && kind != AssistantBlockKind::ToolCall
+                {
+                    delta_log.current.push_block_delta(kind, &delta);
+                }
                 let delta = match kind {
                     AssistantBlockKind::Text => ContentDelta::TextDelta { text: delta },
                     AssistantBlockKind::Reasoning => {
@@ -137,6 +148,9 @@ async fn stream_events(
                 .await;
             }
             ChatEvent::ToolCallArgumentsDelta { delta, .. } => {
+                if let Some(delta_log) = delta_log.as_mut() {
+                    delta_log.current.tool_arguments.push_str(&delta);
+                }
                 let delta = ContentDelta::InputJsonDelta {
                     partial_json: delta,
                 };
@@ -150,7 +164,11 @@ async fn stream_events(
                 y.yield_ok(MessageStreamEvent::ContentBlockStop { index: block_index }).await;
                 block_index += 1;
             }
-            ChatEvent::LogprobsDelta { .. } => {}
+            ChatEvent::LogprobsDelta { token_ids, .. } => {
+                if let Some(delta_log) = delta_log.as_mut() {
+                    delta_log.end_update(&token_ids);
+                }
+            }
             ChatEvent::Done {
                 message,
                 finish_reason,
@@ -158,7 +176,11 @@ async fn stream_events(
                 ..
             } => {
                 let delta = stop_delta(&finish_reason, &message)?;
-                let log_text = options.log_outputs.logs_complete().then(|| message.text());
+                if let Some(delta_log) = delta_log.as_mut() {
+                    delta_log.finish(delta.stop_reason.as_ref().map(MessagesStopReason::as_str));
+                }
+                let log_text =
+                    options.log_outputs.logs_complete().then(|| assistant_output_text(&message));
                 log_message_completion(
                     options,
                     &model,

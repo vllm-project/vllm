@@ -864,3 +864,34 @@ async fn stream_error_uses_anthropic_envelope_and_ends_the_stream() {
         "api_error"
     );
 }
+
+/// Like chat completions, a tool-call-only reply is logged as its tool calls,
+/// and a stream logs each delta under `--enable-log-deltas`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn log_outputs_logs_messages_tool_calls_and_stream_deltas() {
+    let mut logs = Vec::new();
+    for stream in [false, true] {
+        let mut body = messages_request();
+        body["tools"] = json!([weather_tool()]);
+        body["stream"] = json!(stream);
+        logs.push(
+            output_logs_for_request(
+                log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+                weather_tool_call_output_specs(),
+                "/v1/messages",
+                body,
+            )
+            .await,
+        );
+    }
+    expect_test::expect![[r#"
+        DEBUG message=generated response details token_ids=[61441, 78, 101, 101, 100, 32, 116, 111, 111, 108, 46, 61442, 60, 116, 111, 111, 108, 95, 99, 97, 108, 108, 62, 10, 123, 34, 110, 97, 109, 101, 34, 58, 34, 103, 101, 116, 95, 119, 101, 97, 116, 104, 101, 114, 34, 44, 32, 34, 97, 114, 103, 117, 109, 101, 110, 116, 115, 34, 58, 123, 34, 99, 105, 116, 121, 34, 58, 34, 80, 97, 114, 105, 115, 34, 125, 125, 10, 60, 47, 116, 111, 111, 108, 95, 99, 97, 108, 108, 62]
+        INFO message=generated response output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="tool_use"
+        ---
+        DEBUG message=generated response details stream="delta" token_ids=[61441, 78, 101, 101, 100, 32, 116, 111, 111, 108, 46, 61442]
+        INFO message=generated response stream="delta" output="[reasoning: Need tool.]"
+        DEBUG message=generated response details stream="delta" token_ids=[34, 97, 114, 103, 117, 109, 101, 110, 116, 115, 34, 58, 123, 34, 99, 105, 116, 121, 34, 58, 34, 80, 97, 114, 105, 115, 34, 125, 125, 10, 60, 47, 116, 111, 111, 108, 95, 99, 97, 108, 108, 62]
+        INFO message=generated response stream="delta" output="[tool_calls: {\"city\":\"Paris\"}]" finish_reason="tool_use"
+        INFO message=generated response stream="complete" output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="tool_use""#]].assert_eq(&logs.join("\n---\n"));
+}
