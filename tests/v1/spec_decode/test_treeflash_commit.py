@@ -399,3 +399,130 @@ def test_bind_refuses_caches_that_one_launch_cannot_address():
         )
     with pytest.raises(ValueError, match="one layout"):
         KeyValueCommit(tree).bind_kv_caches(config, names, kv_caches)
+
+
+# ReplaySSM: FlashInfer's replay window, then a ring row per verify row, and
+# Nemotron-H's 8 groups of B.
+REPLAY_WINDOW = 16
+NUM_GROUPS = 8
+
+
+def random_bits(*shape: int, dtype: torch.dtype) -> torch.Tensor:
+    """A tensor of random bit patterns."""
+    size = dtype.itemsize
+    raw = torch.randint(0, 256, (*shape[:-1], shape[-1] * size), dtype=torch.uint8)
+    return raw.to(DEVICE).view(dtype)
+
+
+def mamba_replay_step(num_nodes: int, padded: bool):
+    """As `mamba_step`, with FlashInfer ReplaySSM: per layer the conv state,
+    the SSM state, the x, B and dt rings, and the ring trackers of its cache
+    group, in the slot stride as in a Mamba cache page; per cache group the
+    live slot and the second slot of each request.
+    The rows that the step appended to the ring of request 0 run across its
+    end. With `padded`, request 0 is padding: the null block in both slots."""
+    ring_len = REPLAY_WINDOW + num_nodes
+    num_blocks = 1 + 2 * NUM_REQS + 1
+    torch.manual_seed(0)
+    caches = [
+        (
+            random_bits(
+                num_blocks, FIRST_ROW_COLUMN + num_nodes, CONV_DIM, dtype=torch.bfloat16
+            ),
+            random_bits(
+                num_blocks, NUM_HEADS, HEAD_DIM, STATE_SIZE, dtype=torch.bfloat16
+            ),
+            random_bits(
+                num_blocks, NUM_HEADS, ring_len, HEAD_DIM, dtype=torch.bfloat16
+            ),
+            random_bits(
+                num_blocks, NUM_GROUPS, ring_len, STATE_SIZE, dtype=torch.bfloat16
+            ),
+            random_bits(num_blocks, NUM_HEADS, ring_len, dtype=torch.float32),
+        )
+        for _ in MAMBA_LAYERS
+    ]
+    # The live and second slot of each request, in each cache group.
+    group_slots = [[[1, 2], [3, 4]], [[4, 3], [2, 1]]]
+    if padded:
+        for slots in group_slots:
+            slots[0] = [NULL_BLOCK_ID, NULL_BLOCK_ID]
+    # (ring start, committed rows) of each request: the step's rows of request
+    # 0 start 5 rows before the end of the ring.
+    request_trackers = [(ring_len - 9, 4), (0, 3)]
+    trackers = []
+    for slots in group_slots:
+        pairs = torch.zeros(num_blocks, 2, dtype=torch.int32, device=DEVICE)
+        for (live, _), (ring_start, count) in zip(slots, request_trackers):
+            pairs[live] = torch.tensor([ring_start, count], dtype=torch.int32)
+        trackers.append((pairs[:, 0], pairs[:, 1]))
+    attn_metadata = {
+        name: SimpleNamespace(
+            state_indices_tensor_d=torch.tensor(
+                group_slots[i % 2], dtype=torch.int32, device=DEVICE
+            )
+        )
+        for i, name in enumerate(MAMBA_LAYERS)
+    }
+    layer_trackers = [trackers[i % 2] for i in range(len(MAMBA_LAYERS))]
+    return caches, layer_trackers, attn_metadata
+
+
+def expected_replay_caches(after_step, trackers, attn_metadata, paths):
+    """The caches after the commit of `paths` with ReplaySSM, from the
+    definition: per layer and request the conv columns as without it, and the
+    ring rows `r + path[k]` of x, B and dt at `r + k`, `r` being the row of
+    the step's first node. The SSM states stay."""
+    expected = snapshot(after_step)
+    for name, step_caches, caches, (start, committed) in zip(
+        MAMBA_LAYERS, after_step, expected, trackers
+    ):
+        slots = attn_metadata[name].state_indices_tensor_d.tolist()
+        ring_len = step_caches[2].shape[2]
+        for req, path in enumerate(paths):
+            live = slots[req][0]
+            if live == NULL_BLOCK_ID:
+                continue
+            first_row = int(start[live]) + int(committed[live])
+            step_line = conv_columns(step_caches[0], live, False)
+            line = conv_columns(caches[0], live, False)
+            for k, node in enumerate(path):
+                line[FIRST_ROW_COLUMN + k] = step_line[FIRST_ROW_COLUMN + node]
+                src = (first_row + node) % ring_len
+                dst = (first_row + k) % ring_len
+                for ring in (2, 3, 4):
+                    caches[ring][live][:, dst] = step_caches[ring][live][:, src]
+    return expected
+
+
+@pytest.mark.parametrize("padded", [False, True], ids=["", "padded"])
+@pytest.mark.parametrize("parent", TREES)
+def test_mamba_commit_moves_every_root_path_in_the_replayssm_ring(
+    monkeypatch, parent, padded
+):
+    """With ReplaySSM the commit of every root path leaves the ring rows of the
+    path where a chain step appends them, across the end of the ring, and the
+    conv columns as without it; the SSM states, the trackers and the other
+    ring rows stay. A padded request moves nothing."""
+    monkeypatch.setattr(treeflash_commit, "is_conv_state_dim_first", lambda: False)
+    num_nodes = len(parent)
+    tree = staged_tree([parent] * NUM_REQS)
+    caches, trackers, attn_metadata = mamba_replay_step(num_nodes, padded)
+    commit = MambaCommit(tree)
+    for kv_caches in (snapshot(caches), caches):
+        commit.bind_kv_caches(MAMBA_CONFIG, MAMBA_LAYERS, kv_caches, trackers)
+    after_step = snapshot(caches)
+    trackers_before = [tuple(t.clone() for t in pair) for pair in trackers]
+
+    for node in range(num_nodes):
+        paths = [root_path(parent, node), root_path(parent, num_nodes - 1 - node)]
+        accept(tree, paths)
+        restore(caches, after_step)
+
+        commit.commit(attn_metadata)
+
+        assert_committed(
+            caches, expected_replay_caches(after_step, trackers, attn_metadata, paths)
+        )
+    for pair, pair_before in zip(trackers, trackers_before):
+        assert all(torch.equal(t, b) for t, b in zip(pair, pair_before))

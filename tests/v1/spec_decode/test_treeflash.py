@@ -147,12 +147,13 @@ def make_input_batch(
 
 class StandInMixer(nn.Module):
     """A Mamba2 mixer as `TreeVerifyState` sees it: a tree layer with a
-    conv-state and an SSM-state cache."""
+    conv-state and an SSM-state cache, without ReplaySSM."""
 
     def __init__(self, events):
         super().__init__()
         self.events = events
         self.kv_cache = (torch.zeros(1), torch.zeros(1))
+        self.use_replayssm = False
 
     def bind_tree(self, tree):
         self.events.append(("bind_tree",))

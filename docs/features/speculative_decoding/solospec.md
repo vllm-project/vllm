@@ -129,6 +129,11 @@ vllm serve /path/to/nemotron-3.5-super-nvfp4 \
   `num_speculative_tokens` is the depth of the tree head, and
   `tree_hedge_weight` the weight of its hedge in training.
 - The draft block runs the target's tree layers as stock layers.
+- With `--use-replayssm`, the tree verify reads the committed SSM state from
+  the slot that the draft pass fills, stores no state and appends the rows of
+  all nodes to the ring; the commit moves the rows of the accepted path to
+  where a chain step leaves them. A step that no draft pass came before (the
+  last prompt token, run as a decode) first fills that slot.
 - After a tree step, the carry reads the verified rows of the first-child chain
   below the node where acceptance stopped. The rows after that node in node
   order can be on other branches.

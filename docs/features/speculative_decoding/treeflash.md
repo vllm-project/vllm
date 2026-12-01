@@ -157,8 +157,9 @@ on Model Runner V1.
   trtllm-gen decode kernel (the default on compute capability 10.x); no
   sliding-window attention and no fused attention output quantization.
 - `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default),
-  a bfloat16 Mamba conv state, a bfloat16 or float32 SSM state, no Mamba cache
-  stochastic rounding and no ReplaySSM.
+  a bfloat16 Mamba conv state, a bfloat16 or float32 SSM state and no Mamba
+  cache stochastic rounding. ReplaySSM (`--use-replayssm`) only with
+  `"method": "solospec"` (see [SoloSpec](solospec.md#tree-head)).
 - Tensor, pipeline, data and context parallel sizes of 1.
 - Full CUDA graphs for decode steps: `cudagraph_mode` `FULL_AND_PIECEWISE` (the
   default) or `FULL_DECODE_ONLY`, with the attention ops among

@@ -79,6 +79,10 @@ class TreeVerifyState:
                 f"these others: {sorted(set(stock_layers))})"
             )
         self._layer_names = frozenset(key_value_layers + mamba_layers)
+        self._mamba_layers = mamba_layers
+        # With ReplaySSM: what writes the committed state that the tree reads
+        # on a step that no draft pass came before (`record_step`).
+        self._replay_state: Any = None
         # In the order of the commit: key/value rows, then Mamba2 states.
         commits = (
             (KeyValueCommit(self.tree), key_value_layers),
@@ -114,8 +118,31 @@ class TreeVerifyState:
                 "validated with FULL decode graphs only"
             )
         for commit, layer_names in self._commits:
-            kv_caches = [self._layers[name].kv_cache for name in layer_names]
-            commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches)
+            layers = [self._layers[name] for name in layer_names]
+            kv_caches = [layer.kv_cache for layer in layers]
+            if isinstance(commit, MambaCommit) and layers[0].use_replayssm:
+                trackers = [
+                    (layer._replayssm_ring_start, layer._replayssm_prev_num_accepted)
+                    for layer in layers
+                ]
+                commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches, trackers)
+                self._bind_replay_state(kv_cache_config)
+            else:
+                commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches)
+
+    def _bind_replay_state(self, kv_cache_config: KVCacheConfig) -> None:
+        # Imported here: only SoloSpec, which fills the slot, serves a tree
+        # with ReplaySSM (`TreeMambaMixer2` checks it).
+        from vllm.v1.worker.gpu.spec_decode.solospec.replay import ReplayDraftState
+
+        groups = [
+            [self._layers[name] for name in group.layer_names]
+            for group in kv_cache_config.kv_cache_groups
+            if group.layer_names[0] in self._mamba_layers
+        ]
+        self._replay_state = ReplayDraftState(
+            groups, self.vllm_config.scheduler_config.max_num_seqs, num_cols=1
+        )
 
     def record_step(
         self, input_batch: InputBatch, attn_metadata: dict[str, Any]
@@ -146,6 +173,10 @@ class TreeVerifyState:
         self._attn_metadata = attn_metadata
         if input_batch.has_prefill or input_batch.num_draft_tokens == 0:
             tree.set_chain()
+            if self._replay_state is not None:
+                # With ReplaySSM the tree reads the committed state from the
+                # slot that the draft pass fills, and none came before.
+                self._replay_state.prepare(attn_metadata)
         tree.stage(input_batch.seq_lens)
 
     def commit_step(self) -> None:

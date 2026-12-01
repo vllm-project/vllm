@@ -11,6 +11,7 @@ inputs). Trees of 8 and 12 nodes and the largest, with bf16 and fp32 states.
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from tests.models.nemotron_h.utils import (
     CHAIN,
@@ -306,3 +307,128 @@ def test_unsupported_layer_is_refused_at_warmup():
     )
     with pytest.raises(ValueError, match="head_dim % 16 == 0"):
         TreeSelectiveStateUpdateKernel().warmup(**layer)
+
+
+# ReplaySSM: FlashInfer's replay window, then a ring row per node.
+REPLAY_WINDOW = 16
+
+
+def _run_replay(
+    step: TreeStep, live: int, second: int, ring_start: int, committed: int
+) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
+    """The state update of `step` with ReplaySSM rings of random rows and
+    the given trackers of the live slot. Returns the x, dt and B rings after
+    and before it, and the trackers."""
+    num_nodes = step.tree.num_nodes
+    ring_len = REPLAY_WINDOW + num_nodes
+    num_blocks = step.state.shape[0]
+    generator = torch.Generator(DEVICE).manual_seed(1)
+
+    def randn(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, device=DEVICE, generator=generator)
+
+    x_ring = randn(num_blocks, NUM_HEADS, ring_len, HEAD_DIM).to(DTYPE)
+    dt_ring = randn(num_blocks, NUM_HEADS, ring_len)
+    b_ring = randn(num_blocks, NUM_GROUPS, ring_len, STATE_SIZE).to(DTYPE)
+    # (ring_start, num_committed) of each slot, read in the slot stride as the
+    # trackers in a Mamba cache page.
+    trackers = torch.zeros(num_blocks, 2, dtype=torch.int32, device=DEVICE)
+    trackers[live] = _int32([ring_start, committed])
+    rings_before = [ring.clone() for ring in (x_ring, dt_ring, b_ring)]
+    _TREE_SSU_KERNEL(
+        state=step.state,
+        x=step.x,
+        dt=step.dt,
+        A=step.A,
+        B=step.B,
+        C=step.C,
+        D=step.D,
+        dt_bias=step.dt_bias,
+        state_indices=_int32([[live, second]]),
+        num_accepted_tokens=step.num_accepted_tokens,
+        cu_seqlens=step.cu_seqlens,
+        out=step.out,
+        carry_load=step.tree.carry_load,
+        carry_save=step.tree.carry_save,
+        state_col=step.tree.state_col,
+        ring=(x_ring, b_ring, dt_ring, trackers[:, 0], trackers[:, 1]),
+    )
+    return [x_ring, dt_ring, b_ring], rings_before, trackers
+
+
+def _reference_run(
+    step: TreeStep, parent: tuple[int, ...], slots: list[int], seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The output rows of the tree from the state in `slots[0]`, without
+    ReplaySSM, and the pool as it was before."""
+    step.load([parent], [1], [slots], seed=seed)
+    pool = step.state.clone()
+    step.run()
+    expected_out = step.out.clone()
+    step.state.copy_(pool)
+    # Every output row must be written again.
+    step.out.fill_(float("nan"))
+    return expected_out, pool
+
+
+@pytest.mark.parametrize(
+    ("parent", "ring_start", "committed"),
+    [
+        # 4 committed rows and 8 more fit the window: no checkpoint.
+        pytest.param(LATE_CHILD, 3, 4, id="late_child"),
+        # A checkpoint, and node rows across the end of the ring.
+        pytest.param(SIX_CARRIES, 20, 9, id="six_carries-checkpoint"),
+        pytest.param(random_tree(3, 12), 27, 0, id="random12-wrap"),
+    ],
+)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32], ids=str)
+def test_replay_starts_from_the_second_slot_and_appends_the_ring(
+    parent: tuple[int, ...], ring_start: int, committed: int, state_dtype: torch.dtype
+):
+    """With ReplaySSM the output rows are the tree's from the state in the
+    request's second slot, bit for bit, and no node state is stored. The rows
+    of the nodes go to the ring from `ring_start + committed` on: x and B bit
+    for bit, dt as the softplus of the node. Only a step that the trackers
+    checkpoint copies the start state to the live slot. Nothing else changes."""
+    num_nodes = len(parent)
+    ring_len = REPLAY_WINDOW + num_nodes
+    step = TreeStep(num_nodes=num_nodes, state_dtype=state_dtype)
+    slots = state_slots(num_nodes)
+    second, live = slots[0], slots[1]
+    expected_out, pool = _reference_run(step, parent, slots, seed=committed)
+
+    rings, rings_before, trackers = _run_replay(
+        step, live, second, ring_start, committed
+    )
+
+    assert torch.equal(step.out, expected_out)
+    expected_pool = pool.clone()
+    if committed + num_nodes > REPLAY_WINDOW:
+        expected_pool[live] = pool[second]
+    assert torch.equal(step.state, expected_pool)
+    rows = [(ring_start + committed + i) % ring_len for i in range(num_nodes)]
+    x_ring, dt_ring, b_ring = rings
+    assert torch.equal(x_ring[live][:, rows], step.x.transpose(0, 1))
+    assert torch.equal(b_ring[live][:, rows], step.B.transpose(0, 1))
+    dt = F.softplus(step.dt.float() + step.dt_bias.float(), threshold=20.0)
+    torch.testing.assert_close(dt_ring[live][:, rows], dt.t(), rtol=1e-5, atol=1e-6)
+    # The other rows and the other blocks of the rings stay.
+    for ring, before in zip(rings, rings_before):
+        ring[live][:, rows] = before[live][:, rows]
+        assert torch.equal(ring, before)
+    assert trackers[live].tolist() == [ring_start, committed]
+
+
+def test_replay_of_a_padded_request_writes_nothing():
+    """A request on the null block (padding) starts from zeros and writes no
+    state and no ring row, even with trackers that would checkpoint."""
+    step = TreeStep()
+    slots = [NULL_BLOCK_ID] + SLOTS[1:]
+    expected_out, pool = _reference_run(step, LATE_CHILD, slots, seed=0)
+
+    rings, rings_before, _ = _run_replay(step, NULL_BLOCK_ID, SLOTS[1], 3, 9)
+
+    assert torch.equal(step.out, expected_out)
+    assert torch.equal(step.state, pool)
+    for ring, before in zip(rings, rings_before):
+        assert torch.equal(ring, before)

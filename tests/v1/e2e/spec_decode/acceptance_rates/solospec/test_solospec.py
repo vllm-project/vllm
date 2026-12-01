@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -26,6 +26,8 @@ class SoloSpecCorrectnessConfig:
     # The target's hidden size: SoloSpec drafts a tree with a random TreeFlash
     # tree head of depth num_speculative_tokens (one request at a time).
     tree_head_width: int | None = None
+    # FlashInfer ReplaySSM for the target's Mamba2 layers.
+    use_replayssm: bool = False
 
 
 QWEN3_SOLOSPEC = SoloSpecCorrectnessConfig(
@@ -55,6 +57,15 @@ LIGHTNING_SOLOSPEC_NVFP4_TREE = SoloSpecCorrectnessConfig(
     expected_acceptance_len=5.32 * 0.9,
     enable_prefix_caching=False,
     tree_head_width=2688,
+)
+
+# The tree with FlashInfer ReplaySSM: its verify reads the committed SSM state
+# from the slot that the draft pass fills and appends its rows to the ring.
+LIGHTNING_SOLOSPEC_NVFP4_TREE_REPLAYSSM = replace(
+    LIGHTNING_SOLOSPEC_NVFP4_TREE,
+    expected_accuracy=0.81,  # 0.851 with the random head (GB200)
+    expected_acceptance_len=5.26 * 0.9,
+    use_replayssm=True,
 )
 
 
@@ -252,6 +263,10 @@ def _draft_graph_writes(worker) -> dict:
         pytest.param(QWEN3_SOLOSPEC, id="qwen3"),
         pytest.param(LIGHTNING_SOLOSPEC_NVFP4, id="lightning-nvfp4"),
         pytest.param(LIGHTNING_SOLOSPEC_NVFP4_TREE, id="lightning-nvfp4-tree"),
+        pytest.param(
+            LIGHTNING_SOLOSPEC_NVFP4_TREE_REPLAYSSM,
+            id="lightning-nvfp4-tree-replayssm",
+        ),
     ],
 )
 def test_solospec_correctness(
@@ -265,7 +280,9 @@ def test_solospec_correctness(
     }
     tree = config.tree_head_width is not None
     # The tree path serves one request at a time on FlashInfer's Mamba backend.
-    tree_args = {"mamba_backend": "flashinfer"} if tree else {}
+    engine_args = {"mamba_backend": "flashinfer"} if tree else {}
+    if config.use_replayssm:
+        engine_args["use_replayssm"] = True
     if tree:
         speculative_config["tree_head"] = _random_tree_head(config, tmp_path / "h.pt")
         # collective_rpc ships _tree_head_updates to the engine process.
@@ -275,7 +292,7 @@ def test_solospec_correctness(
         speculative_config=speculative_config,
         max_model_len=4096,
         max_num_seqs=1 if tree else 32,
-        **tree_args,
+        **engine_args,
         gpu_memory_utilization=0.85,
         enable_prefix_caching=config.enable_prefix_caching,
         disable_log_stats=False,

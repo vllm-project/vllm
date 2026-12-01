@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.config import get_current_vllm_config
 from vllm.config.mamba import MambaBackendEnum
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
@@ -30,7 +31,10 @@ class TreeMambaMixer2(MambaMixer2):
     replaced by kernels that hold the same math and take the plan tables of
     the bound `TreeState`. They write the stock caches only: the conv line as
     the stock kernel leaves it, and the state of every node in one of the
-    request's own state slots.
+    request's own state slots. With FlashInfer ReplaySSM no node state is
+    stored: the state update starts from the committed state that SoloSpec's
+    draft pass wrote to the request's second slot and appends the rows to the
+    ring, as the stock kernel does.
 
     The layer is its base class until a tree is bound, and on every step that
     the tree does not mark as active.
@@ -52,6 +56,7 @@ class TreeMambaMixer2(MambaMixer2):
             num_groups=self.n_groups // self.tp_size,
             num_nodes=self.num_tree_nodes,
             state_dtype=self.get_state_dtype()[1],
+            replay=self.use_replayssm,
         )
 
     def _check_tree_requirements(self) -> None:
@@ -59,6 +64,7 @@ class TreeMambaMixer2(MambaMixer2):
         assert self.model_config is not None
         mamba_config = self.mamba_config
         conv_state_dtype, ssm_state_dtype = self.get_state_dtype()[:2]
+        speculative_config = get_current_vllm_config().speculative_config
         requirements = {
             # The tree state update uses packed fp32 instructions.
             "a GPU with compute capability 10.x": self.is_blackwell,
@@ -81,7 +87,12 @@ class TreeMambaMixer2(MambaMixer2):
             "no Mamba cache stochastic rounding": (
                 not mamba_config.enable_stochastic_rounding
             ),
-            "no ReplaySSM": not self.use_replayssm,
+            # The tree reads the committed state from the second slot, which
+            # only SoloSpec's draft pass fills before each verify.
+            "ReplaySSM only with method='solospec'": (
+                not self.use_replayssm
+                or getattr(speculative_config, "method", None) == "solospec"
+            ),
             # The tree conv kernel is the conv of Nemotron-H: a bias, SiLU.
             f"a Mamba conv kernel of {_CONV_TAPS} taps": (
                 self.conv_kernel_size == _CONV_TAPS
@@ -160,6 +171,16 @@ class TreeMambaMixer2(MambaMixer2):
 
         num_heads = self.num_heads // self.tp_size
         num_groups = self.n_groups // self.tp_size
+        ring = None
+        if self.use_replayssm:
+            x_cache, B_cache, dt_cache = self.kv_cache[2:5]
+            ring = (
+                x_cache,
+                B_cache,
+                dt_cache,
+                self._replayssm_ring_start,
+                self._replayssm_prev_num_accepted,
+            )
         _TREE_SSU_KERNEL(
             state=self.kv_cache[1],
             x=hidden_states.view(num_tokens, num_heads, self.head_dim),
@@ -176,4 +197,5 @@ class TreeMambaMixer2(MambaMixer2):
             carry_load=tree.carry_load,
             carry_save=tree.carry_save,
             state_col=tree.state_col,
+            ring=ring,
         )

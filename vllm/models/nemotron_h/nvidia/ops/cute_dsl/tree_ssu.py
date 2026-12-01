@@ -12,6 +12,13 @@ row, per head and per row of the head:
 On a TreeFlash verify step the rows are the nodes of a draft tree in node
 order, and a node continues the state of its parent. Which state a node
 continues and where its own state goes arrive as a plan of three int32 tables.
+
+With FlashInfer ReplaySSM the committed state of a request is a checkpoint in
+its live slot plus a ring of the rows accepted since. The update then starts
+from the committed state that the drafter wrote to the request's second slot,
+stores no node state, and appends every node's row to the ring, as the stock
+`checkpointing_ssu` appends the rows of a chain; on a step that the ring
+trackers checkpoint, the start state also goes to the live slot.
 """
 
 from dataclasses import dataclass
@@ -65,6 +72,8 @@ class TreeSelectiveStateUpdateKernel(
         num_nodes: int
         # bfloat16 or float32.
         state_dtype: torch.dtype
+        # FlashInfer ReplaySSM caches (see the module docstring).
+        replay: bool = False
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -74,6 +83,7 @@ class TreeSelectiveStateUpdateKernel(
         num_nodes = compile_key.num_nodes
         num_carry_slots = num_nodes // 2
         fp32_state = compile_key.state_dtype == torch.float32
+        replay = compile_key.replay
         if (
             head_dim % _ROWS_PER_BLOCK
             or state_size % (8 * _LANES_PER_ROW)
@@ -113,6 +123,12 @@ class TreeSelectiveStateUpdateKernel(
             carry_load: cute.Tensor,
             carry_save: cute.Tensor,
             state_col: cute.Tensor,
+            # ReplaySSM only; other tensors stand in for them otherwise.
+            x_ring: cute.Tensor,
+            b_ring: cute.Tensor,
+            dt_ring: cute.Tensor,
+            ring_start: cute.Tensor,
+            ring_committed: cute.Tensor,
         ):
             thread, _, _ = cute.arch.thread_idx()
             request, head, block = cute.arch.block_idx()
@@ -174,11 +190,29 @@ class TreeSelectiveStateUpdateKernel(
             h = cute.make_rmem_tensor((values,), Float32)
 
             first_row = cu_seqlens[request]
-            # As the stock kernel: the state of the last row the request
-            # accepted in the step before.
-            start_slot = state_indices[
-                request, cutlass.max(num_accepted_tokens[request] - 1, 0)
-            ]
+            if cutlass.const_expr(replay):
+                # The live slot (column 0) holds the checkpoint, column 1 the
+                # committed state. A request with the null block in either
+                # column is skipped as one on the null block below.
+                live_slot = state_indices[request, 0]
+                start_slot = (
+                    Int32(NULL_BLOCK_ID)
+                    if live_slot == NULL_BLOCK_ID
+                    else state_indices[request, 1]
+                )
+                # Rows go where `checkpointing_ssu` appends them, and the step
+                # checkpoints as the ring trackers do: when its rows would
+                # overflow the replay window of ring_len - N rows.
+                ring_len = x_ring.shape[2]
+                committed = ring_committed[live_slot]
+                ring_base = ring_start[live_slot] + committed
+                checkpoint = committed + num_nodes > ring_len - num_nodes
+            else:
+                # As the stock kernel: the state of the last row the request
+                # accepted in the step before.
+                start_slot = state_indices[
+                    request, cutlass.max(num_accepted_tokens[request] - 1, 0)
+                ]
             a_head = a[head]
             d_head = d[head].to(Float32)
 
@@ -196,17 +230,60 @@ class TreeSelectiveStateUpdateKernel(
                     s_c_chunk = s_c_chunks[(None, bc_chunk), bc_node]
                     cute.copy(copy_chunk, cute.recast_tensor(c_chunk, Uint32), words)
                     cute.copy(copy_chunk, words, cute.recast_tensor(s_c_chunk, Uint32))
+            if cutlass.const_expr(replay):
+                # B of the request's rows into the ring, by the first block of
+                # the first head of the group.
+                b_ring_chunks = cute.logical_divide(b_ring, (None, None, None, 8))
+                if (
+                    start_slot != NULL_BLOCK_ID
+                    and block == 0
+                    and head % heads_per_group == 0
+                ):
+                    for staged in cutlass.range_constexpr(
+                        0, num_nodes * row_chunks, _THREADS
+                    ):
+                        if staged + thread < num_nodes * row_chunks:
+                            ring_node = (staged + thread) // row_chunks
+                            ring_chunk = (staged + thread) % row_chunks
+                            ring_b_chunk = b_chunks[
+                                first_row + ring_node, group, (None, ring_chunk)
+                            ]
+                            cute.copy(
+                                copy_chunk,
+                                cute.recast_tensor(ring_b_chunk, Uint32),
+                                words,
+                            )
+                            b_ring_chunk = b_ring_chunks[
+                                Int64(live_slot),
+                                group,
+                                (ring_base + ring_node) % ring_len,
+                                (None, ring_chunk),
+                            ]
+                            cute.copy(
+                                copy_chunk,
+                                words,
+                                cute.recast_tensor(b_ring_chunk, Uint32),
+                            )
             # x of the block's rows for every node: one value per thread and
-            # pass.
+            # pass; with ReplaySSM also into the ring.
             for staged in cutlass.range_constexpr(
                 0, num_nodes * _ROWS_PER_BLOCK, _THREADS
             ):
                 if staged + thread < num_nodes * _ROWS_PER_BLOCK:
                     x_node = (staged + thread) // _ROWS_PER_BLOCK
                     x_row = (staged + thread) % _ROWS_PER_BLOCK
-                    s_x[x_row, x_node] = x[
+                    x_value = x[
                         first_row + x_node, head, block * _ROWS_PER_BLOCK + x_row
-                    ].to(Float32)
+                    ]
+                    s_x[x_row, x_node] = x_value.to(Float32)
+                    if cutlass.const_expr(replay):  # noqa: SIM102
+                        if start_slot != NULL_BLOCK_ID:
+                            x_ring[
+                                Int64(live_slot),
+                                head,
+                                (ring_base + x_node) % ring_len,
+                                block * _ROWS_PER_BLOCK + x_row,
+                            ] = x_value
             # Per node: dt, the decay exp(A * dt) and the plan, with the pool
             # slot already resolved. Thread i serves node i.
             if thread < num_nodes:
@@ -220,11 +297,23 @@ class TreeSelectiveStateUpdateKernel(
                 s_decay[thread] = cute.math.exp(a_head * dt_node)
                 s_load[thread] = carry_load[request, thread]
                 s_save[thread] = carry_save[request, thread]
-                node_slot = state_indices[request, state_col[request, thread]]
-                # A request that starts on the null block stores no state.
-                s_slot[thread] = (
-                    Int32(NULL_BLOCK_ID) if start_slot == NULL_BLOCK_ID else node_slot
-                )
+                if cutlass.const_expr(replay):
+                    # No node state is stored; the node's dt goes to the ring.
+                    s_slot[thread] = Int32(NULL_BLOCK_ID)
+                    if start_slot != NULL_BLOCK_ID and block == 0:
+                        dt_ring[
+                            Int64(live_slot),
+                            head,
+                            (ring_base + thread) % ring_len,
+                        ] = dt_node
+                else:
+                    node_slot = state_indices[request, state_col[request, thread]]
+                    # A request that starts on the null block stores no state.
+                    s_slot[thread] = (
+                        Int32(NULL_BLOCK_ID)
+                        if start_slot == NULL_BLOCK_ID
+                        else node_slot
+                    )
 
             # The start state of this thread's columns; zeros on the null block.
             h.fill(0.0)
@@ -255,6 +344,42 @@ class TreeSelectiveStateUpdateKernel(
                             start_even, start_odd = cvt.bf16x2_to_fp32x2(words[pair])
                             h[chunk * 8 + 2 * pair] = start_even
                             h[chunk * 8 + 2 * pair + 1] = start_odd
+            if cutlass.const_expr(replay):  # noqa: SIM102
+                # A checkpoint step leaves the committed state in the live slot,
+                # where the stock kernel leaves the state it replayed.
+                if start_slot != NULL_BLOCK_ID and checkpoint:
+                    for chunk in cutlass.range_constexpr(chunks):
+                        if cutlass.const_expr(fp32_state):
+                            for half in cutlass.range_constexpr(2):
+                                for i in cutlass.range_constexpr(4):
+                                    fp32_words[i] = h[chunk * 8 + 4 * half + i]
+                                live_chunk = state_chunks[
+                                    Int64(live_slot),
+                                    head,
+                                    row,
+                                    (
+                                        None,
+                                        2 * (chunk * _LANES_PER_ROW + lane) + half,
+                                    ),
+                                ]
+                                cute.copy(copy_fp32, fp32_words, live_chunk)
+                        else:
+                            for pair in cutlass.range_constexpr(4):
+                                words[pair] = cvt.fp32x2_to_bf16x2(
+                                    h[chunk * 8 + 2 * pair],
+                                    h[chunk * 8 + 2 * pair + 1],
+                                )
+                            live_chunk = state_chunks[
+                                Int64(live_slot),
+                                head,
+                                row,
+                                (None, chunk * _LANES_PER_ROW + lane),
+                            ]
+                            cute.copy(
+                                copy_chunk,
+                                words,
+                                cute.recast_tensor(live_chunk, Uint32),
+                            )
             cute.arch.sync_threads()
 
             for node in cutlass.range_constexpr(num_nodes):
@@ -372,6 +497,11 @@ class TreeSelectiveStateUpdateKernel(
             carry_load: cute.Tensor,
             carry_save: cute.Tensor,
             state_col: cute.Tensor,
+            x_ring: cute.Tensor,
+            b_ring: cute.Tensor,
+            dt_ring: cute.Tensor,
+            ring_start: cute.Tensor,
+            ring_committed: cute.Tensor,
             stream: CUstream,
         ):
             device_kernel(
@@ -390,6 +520,11 @@ class TreeSelectiveStateUpdateKernel(
                 carry_load,
                 carry_save,
                 state_col,
+                x_ring,
+                b_ring,
+                dt_ring,
+                ring_start,
+                ring_committed,
             ).launch(
                 grid=(cu_seqlens.shape[0] - 1, num_heads, blocks_per_head),
                 block=(_THREADS, 1, 1),
@@ -408,6 +543,7 @@ class TreeSelectiveStateUpdateKernel(
         num_groups: int,
         num_nodes: int,
         state_dtype: torch.dtype,
+        replay: bool = False,
     ) -> CompileKey:
         return self.CompileKey(
             num_heads=num_heads,
@@ -416,6 +552,7 @@ class TreeSelectiveStateUpdateKernel(
             num_groups=num_groups,
             num_nodes=num_nodes,
             state_dtype=state_dtype,
+            replay=replay,
         )
 
     def get_warmup_keys(
@@ -427,6 +564,7 @@ class TreeSelectiveStateUpdateKernel(
         num_groups: int,
         num_nodes: int,
         state_dtype: torch.dtype,
+        replay: bool = False,
     ) -> list[CompileKey]:
         """The key of one Mamba2 layer, from the shape it has on this rank,
         on steps of `num_nodes` rows."""
@@ -437,6 +575,7 @@ class TreeSelectiveStateUpdateKernel(
             num_groups=num_groups,
             num_nodes=num_nodes,
             state_dtype=state_dtype,
+            replay=replay,
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
@@ -465,10 +604,10 @@ class TreeSelectiveStateUpdateKernel(
         def per_head(dtype: Any) -> Any:
             return make_fake_tensor(dtype, (num_heads,), (1,))
 
-        return (
-            # state: the pool, one block per slot, in the block stride of the
-            # cache, 16-byte aligned.
-            make_fake_tensor(
+        def pool() -> Any:
+            # The pool of states, one block per slot, in the block stride of
+            # the cache, 16-byte aligned.
+            return make_fake_tensor(
                 Float32 if fp32_state else BFloat16,
                 (cute.sym_int(), num_heads, head_dim, state_size),
                 (
@@ -478,7 +617,55 @@ class TreeSelectiveStateUpdateKernel(
                     1,
                 ),
                 assumed_align=16,
-            ),
+            )
+
+        def per_slot() -> Any:
+            return make_fake_tensor(Int32, (cute.sym_int(),), (1,))
+
+        if compile_key.replay:
+            # state_indices: the live and the committed state's slot. The rings
+            # in the block stride of the cache, rows of B in 16-byte chunks.
+            state_indices = make_fake_tensor(
+                Int32, (cute.sym_int(), cute.sym_int()), (cute.sym_int(), 1)
+            )
+            ring = (
+                make_fake_tensor(
+                    BFloat16,
+                    (cute.sym_int(), num_heads, cute.sym_int(), head_dim),
+                    (cute.sym_int64(), cute.sym_int(), head_dim, 1),
+                ),
+                make_fake_tensor(
+                    BFloat16,
+                    (
+                        cute.sym_int(),
+                        compile_key.num_groups,
+                        cute.sym_int(),
+                        state_size,
+                    ),
+                    (
+                        cute.sym_int64(divisibility=8),
+                        cute.sym_int(divisibility=8),
+                        state_size,
+                        1,
+                    ),
+                    assumed_align=16,
+                ),
+                make_fake_tensor(
+                    Float32,
+                    (cute.sym_int(), num_heads, cute.sym_int()),
+                    (cute.sym_int64(), cute.sym_int(), 1),
+                ),
+                # The ring trackers: views into the cache pages.
+                make_fake_tensor(Int32, (cute.sym_int(),), (cute.sym_int64(),)),
+                make_fake_tensor(Int32, (cute.sym_int(),), (cute.sym_int64(),)),
+            )
+        else:
+            # Stand-ins for the rings, as `__call__` passes them.
+            state_indices = table()
+            ring = (pool(), pool(), pool(), per_slot(), per_slot())
+
+        return (
+            pool(),
             # x
             make_fake_tensor(
                 BFloat16, (rows, num_heads, head_dim), (cute.sym_int(), head_dim, 1)
@@ -492,9 +679,9 @@ class TreeSelectiveStateUpdateKernel(
             per_head(BFloat16),
             per_head(BFloat16),
             # state_indices, num_accepted_tokens, cu_seqlens
-            table(),
-            make_fake_tensor(Int32, (cute.sym_int(),), (1,)),
-            make_fake_tensor(Int32, (cute.sym_int(),), (1,)),
+            state_indices,
+            per_slot(),
+            per_slot(),
             # out, written in 16-byte chunks
             make_fake_tensor(
                 BFloat16,
@@ -506,6 +693,8 @@ class TreeSelectiveStateUpdateKernel(
             table(),
             table(),
             table(),
+            # x_ring, b_ring, dt_ring, ring_start, ring_committed
+            *ring,
         )
 
     @kernel_launcher
@@ -527,6 +716,7 @@ class TreeSelectiveStateUpdateKernel(
         carry_load: torch.Tensor,
         carry_save: torch.Tensor,
         state_col: torch.Tensor,
+        ring: tuple[torch.Tensor, ...] | None = None,
     ) -> CuTeDSLLaunchSpec["TreeSelectiveStateUpdateKernel.CompileKey"]:
         """Run the state update of a tree step: N rows per request (N the
         columns of the plan tables), row `cu_seqlens[r] + i` being node `i`
@@ -558,6 +748,15 @@ class TreeSelectiveStateUpdateKernel(
                 to park the node's state in.
             state_col: int32 `[num_reqs, N]`; per node the column of
                 `state_indices` whose pool slot takes the node's state.
+            ring: with FlashInfer ReplaySSM, the request's rings and ring
+                trackers: `x_cache` bf16 `[blocks, num_heads, L, head_dim]`,
+                `B_cache` bf16 `[blocks, num_groups, L, state_size]` with
+                16-byte aligned rows, `dt_cache` fp32 `[blocks, num_heads, L]`,
+                `ring_start` and `num_committed` int32 `[blocks]` in any
+                stride (views into the cache pages). Then
+                `state_indices` holds the live slot and the slot of the
+                committed state in columns 0 and 1, `num_accepted_tokens`
+                and `state_col` are not read, and no node state is stored.
 
         """
         # The compiled entry cannot see that the rows are N per request and
@@ -575,6 +774,16 @@ class TreeSelectiveStateUpdateKernel(
                 "num_accepted_tokens, carry_load, carry_save and state_col for "
                 f"each of the {num_reqs} requests"
             )
+        if ring is not None and (
+            state_indices.shape[1] < 2
+            or len({ring[0].shape[2], ring[1].shape[2], ring[2].shape[2]}) != 1
+            or ring[0].shape[2] <= num_nodes
+        ):
+            raise ValueError(
+                "TreeSelectiveStateUpdateKernel requires with ReplaySSM two "
+                "state_indices columns and rings of one length above "
+                f"{num_nodes} rows"
+            )
         compile_key = self.dispatch(
             num_heads=x.shape[1],
             head_dim=x.shape[2],
@@ -582,7 +791,11 @@ class TreeSelectiveStateUpdateKernel(
             num_groups=B.shape[1],
             num_nodes=num_nodes,
             state_dtype=state.dtype,
+            replay=ring is not None,
         )
+        if ring is None:
+            # Stand-ins, never read.
+            ring = (state, state, state, num_accepted_tokens, num_accepted_tokens)
         launch_args = (
             state,
             x,
@@ -599,6 +812,7 @@ class TreeSelectiveStateUpdateKernel(
             carry_load,
             carry_save,
             state_col,
+            *ring,
         )
         return compile_key, launch_args
 
