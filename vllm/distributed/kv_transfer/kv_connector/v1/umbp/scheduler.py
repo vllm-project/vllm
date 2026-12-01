@@ -391,9 +391,19 @@ class UMBPStoreConnectorScheduler:
         self._lazy_store_failures = 0
         self._lazy_store_retry_at = 0.0
         self._lazy_recheck_at = 0.0
-        # Keys a lookup or a completed store showed resident, with the block
-        # and hash they were seen on.
-        self._lazy_confirmed: dict[str, tuple[int, bytes]] = {}
+        # Keys a lookup or a completed store showed resident: the block and
+        # hash they were seen on, and when, oldest first. A confirmation
+        # outlives the window, so blocks moving between requests and the free
+        # queue are not looked up each time they return, until it expires after
+        # this, to notice a copy the pool evicted. It applies only to the block
+        # and hash seen.
+        self._lazy_confirmed: dict[str, tuple[int, bytes, float]] = {}
+        ttl = extra.get("lazy_offload_confirm_ttl_s", 5.0)
+        if type(ttl) not in (int, float) or not 0 <= ttl < math.inf:
+            raise ValueError(
+                "lazy_offload_confirm_ttl_s must be a non-negative finite number"
+            )
+        self._lazy_confirm_ttl_s = float(ttl)
         # Free-queue blocks whose keys and prefix chain are all confirmed, by
         # the block hash they had then. A scan skips them until the recheck.
         self._lazy_settled: dict[int, BlockHashWithGroupId] = {}
@@ -1205,7 +1215,6 @@ class UMBPStoreConnectorScheduler:
         candidates: list[_LazyCandidate] = []
         candidate_block_ids: set[int] = set()
         seen_keys: set[str] = set()
-        observed_keys: set[str] = set()
         expanded_chains: dict[int, int] = {}
         visited_by_group: dict[int, int] = {}
         unhashed = 0
@@ -1218,6 +1227,15 @@ class UMBPStoreConnectorScheduler:
         target_blocks = self._lazy_window_blocks()
         if recheck:
             settled.clear()
+        # Expired confirmations leave before the walk, so it trusts one for at
+        # most the TTL, even for a block a request used while the pool evicted
+        # its copy.
+        confirmed = self._lazy_confirmed
+        while confirmed:
+            key, (_, _, confirmed_at) = next(iter(confirmed.items()))
+            if now - confirmed_at < self._lazy_confirm_ttl_s:
+                break
+            del confirmed[key]
 
         def add_candidate(
             block: KVCacheBlock,
@@ -1226,8 +1244,7 @@ class UMBPStoreConnectorScheduler:
             block_hash: bytes,
             force: bool,
         ) -> None:
-            observed_keys.add(key)
-            if not force and self._lazy_confirmed.get(key) == (
+            if not force and self._lazy_confirmed.get(key, ())[:2] == (
                 block.block_id,
                 block_hash,
             ):
@@ -1322,13 +1339,6 @@ class UMBPStoreConnectorScheduler:
             len(candidates),
         )
         if recheck:
-            # Settled blocks skip the walk above, so only a full scan sees
-            # every key still in the window and can bound the cache.
-            self._lazy_confirmed = {
-                key: identity
-                for key, identity in self._lazy_confirmed.items()
-                if key in observed_keys or key in in_flight_keys
-            }
             self._lazy_recheck_at = now + _LAZY_RECHECK_S
         if not candidates:
             self._settle_lazy_blocks(walked)
@@ -1389,7 +1399,7 @@ class UMBPStoreConnectorScheduler:
             if block_hash is None or block.block_id in aliases:
                 continue
             group_id, raw_hash, key = _decode_lazy_block_hash(self.codec, block_hash)
-            if group_id in prefix_groups and confirmed.get(key) != (
+            if group_id in prefix_groups and confirmed.get(key, ())[:2] != (
                 block.block_id,
                 raw_hash,
             ):
@@ -1401,7 +1411,7 @@ class UMBPStoreConnectorScheduler:
                 if done is None:
                     done = 0
                     for block_id, chain_key, chain_group, chain_hash in chain:
-                        if confirmed.get(chain_key) != (block_id, chain_hash):
+                        if confirmed.get(chain_key, ())[:2] != (block_id, chain_hash):
                             # The walk skips a recycled prefix block, so
                             # nothing is left to store for it.
                             prefix_block = pool.blocks[block_id]
@@ -1441,13 +1451,14 @@ class UMBPStoreConnectorScheduler:
             return [], False
         plans: list[BlockTransferPlan] = []
         offset = 0
+        now = time.monotonic()
         for (block, key, group_id, block_hash), width in zip(
             candidates, widths, strict=True
         ):
             start = offset
             offset += width
             if all(hits[start : start + width]):
-                self._lazy_confirmed[key] = (block.block_id, block_hash)
+                self._confirm_lazy_key(key, block.block_id, block_hash, now)
                 continue
             self._lazy_confirmed.pop(key, None)
             plans.append(
@@ -1476,9 +1487,17 @@ class UMBPStoreConnectorScheduler:
         self._lazy_lookup_failures += 1
         self._lazy_scan_pending = True
 
+    def _confirm_lazy_key(
+        self, key: str, block_id: int, block_hash: bytes, now: float
+    ) -> None:
+        # Re-inserted, so the oldest confirmations stay first.
+        self._lazy_confirmed.pop(key, None)
+        self._lazy_confirmed[key] = (block_id, block_hash, now)
+
     def _record_lazy_store(self, event: _StoreEvent) -> None:
         lazy_block_ids = set(event.lazy_block_ids)
         failed = False
+        now = time.monotonic()
         for plan in event.iter_plans():
             if plan.block_id not in lazy_block_ids or plan.block_hash is None:
                 continue
@@ -1486,7 +1505,7 @@ class UMBPStoreConnectorScheduler:
                 failed = True
                 self._lazy_confirmed.pop(plan.key, None)
             else:
-                self._lazy_confirmed[plan.key] = (plan.block_id, plan.block_hash)
+                self._confirm_lazy_key(plan.key, plan.block_id, plan.block_hash, now)
         if not failed:
             self._lazy_store_failures = 0
             self._lazy_store_retry_at = 0.0

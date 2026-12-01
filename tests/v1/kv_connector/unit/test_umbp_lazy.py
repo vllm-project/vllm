@@ -967,6 +967,9 @@ def test_lazy_recheck_looks_up_only_the_derived_window_again(lazy_scheduler, clo
         ("lazy_offload_window_max_blocks", True),
         ("lazy_offload_max_pinned_blocks", 0),
         ("lazy_offload_max_pinned_blocks", 2.5),
+        ("lazy_offload_confirm_ttl_s", -1),
+        ("lazy_offload_confirm_ttl_s", float("nan")),
+        ("lazy_offload_confirm_ttl_s", "5"),
     ],
 )
 def test_lazy_offload_rejects_invalid_window_options(lazy_scheduler, option, value):
@@ -977,3 +980,47 @@ def test_lazy_offload_rejects_invalid_window_options(lazy_scheduler, option, val
 def test_lazy_offload_validates_the_pin_cap_without_widening(lazy_scheduler):
     with pytest.raises(ValueError, match="lazy_offload_max_pinned_blocks"):
         lazy_scheduler(lazy_offload_max_blocks=4, lazy_offload_max_pinned_blocks=0)
+
+
+@pytest.mark.parametrize(("ttl", "looked_up_again"), [(5.0, False), (0.0, True)])
+def test_lazy_confirmation_outlives_a_request_using_the_block(
+    lazy_scheduler, clock, ttl, looked_up_again
+):
+    """A confirmed block taken by a request is not looked up when it returns."""
+    handle = _ResidentHandle()
+    scheduler, pool = lazy_scheduler(handle, lazy_offload_confirm_ttl_s=ttl)
+    [block] = _finish(scheduler, pool, _request("r", 1))
+    _build(scheduler)
+    assert len(handle.queries) == 1
+
+    # A request hits the block, a recheck runs while it is out of the free
+    # queue, and the request frees it again.
+    pool.touch([block])
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler, make_scheduler_output(preempted=["other"]))
+    pool.free_blocks([block])
+    _build(scheduler, make_scheduler_output(preempted=["other"]))
+
+    assert (len(handle.queries) > 1) is looked_up_again
+
+
+def test_lazy_confirmations_expire_in_the_widened_window(lazy_scheduler, clock):
+    handle = _ResidentHandle()
+    scheduler, pool = lazy_scheduler(
+        handle, num_gpu_blocks=64, lazy_offload_confirm_ttl_s=2.5
+    )
+    _free_cached_blocks(pool, 48)
+    _take_empty_blocks(pool)
+    step = make_scheduler_output(scheduled_tokens={"r": 20 * _BLOCK_SIZE})
+    _build(scheduler, step)
+    assert len(handle.queries[-1]) == 40
+
+    # The recheck refreshes only the derived window.
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler, step)
+    assert len(handle.queries[-1]) == _DERIVED_WINDOW
+
+    # The rest of the window was confirmed 3 s ago and has expired.
+    clock.now += 2
+    _build(scheduler, step)
+    assert len(handle.queries[-1]) == 40
