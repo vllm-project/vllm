@@ -59,7 +59,7 @@ def test_top_logprobs_rejects_non_integer_values(value):
 
     assert exc_info.value.parameter == "top_logprobs"
     assert exc_info.value.value == value
-    assert "`top_logprobs` must be an integer." in str(exc_info.value)
+    assert "top_logprobs must be an integer." in str(exc_info.value)
 
 
 @pytest.mark.parametrize("value", [0, 2, 2.0, None])

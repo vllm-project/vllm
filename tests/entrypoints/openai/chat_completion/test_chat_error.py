@@ -706,7 +706,7 @@ def test_deeply_nested_structural_tag_rejected(field):
 def test_non_numeric_logprobs_rejected(field_name):
     """A non-numeric logprobs value must be a clean 400 validation error, not a
     TypeError from the mode='before' comparison (which surfaces as HTTP 500)."""
-    with pytest.raises(VLLMValidationError, match=f"`{field_name}` must be an integer"):
+    with pytest.raises(VLLMValidationError, match=f"{field_name} must be an integer"):
         ChatCompletionRequest(
             model=MODEL_NAME,
             messages=[{"role": "user", "content": "hello"}],
@@ -717,7 +717,7 @@ def test_non_numeric_logprobs_rejected(field_name):
 @pytest.mark.parametrize("field_name", ["prompt_logprobs", "top_logprobs"])
 @pytest.mark.parametrize("value", [1.5, -0.5, True, False])
 def test_non_integer_logprobs_rejected(field_name, value):
-    with pytest.raises(VLLMValidationError, match=f"`{field_name}` must be an integer"):
+    with pytest.raises(VLLMValidationError, match=f"{field_name} must be an integer"):
         ChatCompletionRequest(
             model=MODEL_NAME,
             messages=[{"role": "user", "content": "hello"}],
