@@ -4,7 +4,7 @@
 from collections.abc import Sequence
 from concurrent.futures import Executor
 from functools import cached_property
-from typing import Any, cast
+from typing import cast
 
 from vllm import (
     PoolingParams,
@@ -15,7 +15,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer, ChatParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
-from vllm.renderers.chat_utils.chat_template import has_request_chat_template
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
@@ -88,9 +87,12 @@ class PoolingIOProcessor:
         requests: Sequence[AnyRenderParam]
 
         if isinstance(request, PoolingChatLikeRequest):
-            self._validate_chat_template(
+            self.renderer._validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
+            )
+            self.renderer.validate_request_chat_template_kwargs(
+                request.chat_template_kwargs
             )
 
             num_requests = 1
@@ -295,21 +297,6 @@ class PoolingIOProcessor:
             )
             is not None
         )
-
-    def _validate_chat_template(
-        self,
-        request_chat_template: str | None,
-        chat_template_kwargs: dict[str, Any] | None,
-    ):
-        if has_request_chat_template(request_chat_template, chat_template_kwargs):
-            if not self.chat_template_config.trust_request_chat_template:
-                raise VLLMValidationError(
-                    "Chat template is passed with request, but "
-                    "--trust-request-chat-template is not set. "
-                    "Refused request with untrusted chat template."
-                )
-            self.renderer.validate_request_chat_template()
-        self.renderer.validate_request_chat_template_kwargs(chat_template_kwargs)
 
     def _params_to_seq(
         self,

@@ -39,7 +39,7 @@ async def test_flash_late_interaction_rejects_mm_processor_kwargs_by_default():
 
     serving = MagicMock()
     serving.model_config = MagicMock(multimodal_config=MultiModalConfig())
-    serving.mm_request_policy = MultiModalRequestPolicy()
+    serving.renderer.mm_request_policy = MultiModalRequestPolicy()
     serving.io_processor = MagicMock()
     serving._init_ctx = PoolingBaseServing._init_ctx.__get__(serving)
     request = ScoreQueriesDocumentsRequest(

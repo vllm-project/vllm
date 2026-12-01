@@ -111,8 +111,8 @@ class OpenAIServingResponses(GenerateBaseServing):
         online_renderer: OnlineRenderer,
         *,
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
+        chat_template: str | None = None,
+        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -337,9 +337,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         maybe_template_error = self.online_renderer.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
-            trust_request_chat_template=(
-                self.online_renderer.chat_template_config.trust_request_chat_template
-            ),
         )
         if maybe_template_error is not None:
             return maybe_template_error
@@ -468,6 +465,15 @@ class OpenAIServingResponses(GenerateBaseServing):
                 if envs.VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT:
                     # This is a feature in development for parsing
                     # tokens during generation instead of at the end
+                    template_config = (
+                        self.renderer.chat_template_config
+                        or ChatTemplateConfig(
+                            chat_template=self.chat_template,
+                            chat_template_content_format=(
+                                self.chat_template_content_format
+                            ),
+                        )
+                    )
                     context = ParsableContext(
                         response_messages=messages,
                         tokenizer=tokenizer,
@@ -475,8 +481,10 @@ class OpenAIServingResponses(GenerateBaseServing):
                         request=request,
                         response_parser=response_parser,
                         available_tools=available_tools,
-                        chat_template=self.chat_template,
-                        chat_template_content_format=self.chat_template_content_format,
+                        chat_template=template_config.chat_template,
+                        chat_template_content_format=(
+                            template_config.chat_template_content_format
+                        ),
                         enable_auto_tools=self.enable_auto_tools,
                     )
                 else:

@@ -259,8 +259,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         *,
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
+        chat_template: str | None = None,
+        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -390,7 +390,6 @@ class AnthropicServingMessages(OpenAIServingChat):
         renderer = online_renderer.renderer
         params = renderer.resolve_chat_params(
             ChatParams(chat_template_kwargs={"add_generation_prompt": True}),
-            fallback_config=online_renderer.chat_template_config,
         )
 
         def render(msgs: list[Any]) -> str:

@@ -274,9 +274,7 @@ def tokenizer():
 def derenderer(tokenizer, request):
     """Construct a minimal OnlineDerenderer backed by a stub renderer."""
     renderer = MagicMock(chat_template_config=None)
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
-        renderer
-    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
 
     executor = ThreadPoolExecutor(max_workers=1)
@@ -307,9 +305,7 @@ def parsed_derenderer(tokenizer):
     `loop.run_in_executor` cannot submit work to a `MagicMock`.
     """
     renderer = MagicMock(chat_template_config=None)
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
-        renderer
-    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     renderer._executor = ThreadPoolExecutor(max_workers=2)
 
@@ -1896,9 +1892,7 @@ def harmony_derenderer(harmony_tokenizer):
     from vllm.parser.harmony import HarmonyParser
 
     renderer = MagicMock(chat_template_config=None)
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
-        renderer
-    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = harmony_tokenizer
     renderer._executor = ThreadPoolExecutor(max_workers=2)
 

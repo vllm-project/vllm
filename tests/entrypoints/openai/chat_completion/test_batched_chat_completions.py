@@ -13,6 +13,8 @@ from tests.entrypoints.openai.chat_completion.test_serving_chat import (
     CHAT_TEMPLATE,
     MockHFConfig,
     MockModelConfig,
+    MockParallelConfig,
+    MockVllmConfig,
     _build_renderer,
 )
 from tests.entrypoints.openai.chat_completion.test_serving_chat import (
@@ -34,6 +36,7 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.reasoning import ReasoningParserManager
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -532,11 +535,13 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
     )
 
     models = OpenAIServingModels(mock_engine, BASE_MODEL_PATHS)
+    mock_engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
+    )
     online_renderer = OnlineRenderer(
         model_config=mock_engine.model_config,
         renderer=mock_engine.renderer,
         request_logger=None,
-        chat_template_config=ChatTemplateConfig(chat_template=CHAT_TEMPLATE),
     )
     request_logger = MagicMock(spec=RequestLogger)
     serving = OpenAIServingChatBatch(
@@ -622,6 +627,10 @@ async def test_batched_parser_receives_each_prompt_prefix() -> None:
     serving.chat_template_content_format = "auto"  # type: ignore[misc]  # Final attr
     serving.default_chat_template_kwargs = {}
     serving.online_renderer = MagicMock(reasoning_effort_map={})
+    serving.renderer = HfRenderer(
+        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
+        tokenizer=None,
+    )
 
     request = BatchChatCompletionRequest(
         model="test-model",
@@ -678,11 +687,13 @@ async def test_batched_reasoning_wiring_matches_single_chat() -> None:
         mock_engine.generate.side_effect = lambda *args, **kwargs: _generator(0, "ok")
 
         models = OpenAIServingModels(mock_engine, BASE_MODEL_PATHS)
+        shared_renderer.set_chat_template_config(
+            ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
+        )
         online_renderer = OnlineRenderer(
             model_config=mock_model_config,
             renderer=mock_engine.renderer,
             request_logger=None,
-            chat_template_config=ChatTemplateConfig(chat_template=CHAT_TEMPLATE),
             reasoning_parser=REASONING_PARSER,
         )
         return mock_engine, cls(

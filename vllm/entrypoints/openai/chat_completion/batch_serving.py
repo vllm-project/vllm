@@ -88,14 +88,12 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         self._preflight()
 
         renderer = self.online_renderer
-        template_config = renderer.chat_template_config
 
         if not renderer.use_harmony:
             # Common case: validate the chat template once for the whole batch.
             error_check_ret = renderer.validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=template_config.trust_request_chat_template,
             )
             if error_check_ret is not None:
                 return error_check_ret

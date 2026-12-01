@@ -597,11 +597,13 @@ def _build_renderer(model_config: MockModelConfig):
 def _build_online_renderer(
     engine, model_registry: OpenAIModelRegistry
 ) -> OnlineRenderer:
+    engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
+    )
     return OnlineRenderer(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template_config=ChatTemplateConfig(chat_template=CHAT_TEMPLATE),
     )
 
 

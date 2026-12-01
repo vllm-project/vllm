@@ -449,7 +449,7 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
     online.chat_template_config.chat_template = None
     online.chat_template_config.chat_template_content_format = "auto"
     online.chat_template_config.default_chat_template_kwargs = {"enable_thinking": True}
-    online.renderer.chat_template_config = None
+    online.renderer.chat_template_config = online.chat_template_config
     online.renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
         online.renderer
     )

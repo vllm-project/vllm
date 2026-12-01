@@ -5,24 +5,31 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.entrypoints.openai.chat_completion.test_serving_chat import (
+    MockModelConfig,
+    MockParallelConfig,
+    MockVllmConfig,
+)
 from vllm import PoolingParams
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.types import OfflineEncodeInputsContext
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import TokenizeParams
-from vllm.renderers.types import ChatTemplateConfig
+from vllm.renderers.hf import HfRenderer
 
 
 @pytest.fixture
 def processor() -> PoolingIOProcessor:
-    processor = object.__new__(PoolingIOProcessor)
-    processor.chat_template_config = ChatTemplateConfig()
-    return processor
+    return object.__new__(PoolingIOProcessor)
 
 
-def test_rejects_untrusted_request_chat_template(processor: PoolingIOProcessor):
+def test_rejects_untrusted_request_chat_template():
+    renderer = HfRenderer(
+        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
+        tokenizer=None,
+    )
     with pytest.raises(VLLMValidationError) as exc_info:
-        processor._validate_chat_template("template", None)
+        renderer._validate_chat_template("template", None)
 
     assert str(exc_info.value) == (
         "Chat template is passed with request, but "

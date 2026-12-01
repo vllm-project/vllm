@@ -113,7 +113,7 @@ def make_strategy(tokenizer, *, head_dtype=torch.float32, prefix_caching=False):
 
     engine.generate.side_effect = generate
     renderer = SimpleNamespace(get_tokenizer=lambda: tokenizer)
-    context = ReadContext(engine, SimpleNamespace(renderer=renderer), None, "auto", {})
+    context = ReadContext(engine, SimpleNamespace(renderer=renderer))
     return SlotLMStrategy(context), engine
 
 

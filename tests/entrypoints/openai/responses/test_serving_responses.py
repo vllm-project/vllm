@@ -90,7 +90,12 @@ def _new_online_renderer() -> OnlineRenderer:
     renderer = OnlineRenderer.__new__(OnlineRenderer)
     renderer.exclude_tools_when_tool_choice_none = False
     renderer.parser = None
-    renderer.chat_template_config = ChatTemplateConfig(trust_request_chat_template=True)
+    renderer.renderer = MagicMock(
+        chat_template_config=ChatTemplateConfig(trust_request_chat_template=True)
+    )
+    renderer.renderer._validate_chat_template = (
+        BaseRenderer._validate_chat_template.__get__(renderer.renderer)
+    )
     renderer.reasoning_effort_map = {}
     return renderer
 
@@ -356,15 +361,15 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     base_renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
         base_renderer
     )
+    base_renderer.chat_template_config = ChatTemplateConfig(
+        chat_template="server-template",
+        chat_template_content_format="string",
+        default_chat_template_kwargs={"server_default": "kept"},
+    )
     renderer = OnlineRenderer(
         model_config=MockModelConfig(),
         renderer=base_renderer,
         request_logger=None,
-        chat_template_config=ChatTemplateConfig(
-            chat_template="server-template",
-            chat_template_content_format="string",
-            default_chat_template_kwargs={"server_default": "kept"},
-        ),
     )
     render_chat = AsyncMock(
         return_value=(
@@ -468,7 +473,9 @@ async def test_online_renderer_tool_search_output_follows_template(
     renderer.chat_template_config.chat_template_content_format = "string"
     renderer.chat_template_config.default_chat_template_kwargs = {}
     renderer.model_config = MockModelConfig()
-    renderer.renderer = MagicMock(spec=HfRenderer)
+    renderer.renderer = MagicMock(
+        spec=HfRenderer, chat_template_config=renderer.chat_template_config
+    )
     renderer.renderer.tokenizer = MagicMock()
     renderer.exclude_tools_when_tool_choice_none = exclude_tools
     monkeypatch.setattr(
@@ -524,7 +531,7 @@ async def _render_responses_with_reuse(
 ):
     online_renderer = OnlineRenderer(
         model_config=MockModelConfig(),
-        renderer=MagicMock(),
+        renderer=MagicMock(chat_template_config=None),
         request_logger=None,
     )
     render_chat = AsyncMock(return_value=([[]], [tokens_input([1, 2])]))
@@ -691,10 +698,8 @@ async def test_online_renderer_adjusts_harmony_tool_choice(
     renderer.parser = StubParser
     renderer.model_config = SimpleNamespace(max_model_len=100)
     tokenizer = SimpleNamespace(truncation_side="left")
-    renderer.renderer = SimpleNamespace(
-        tokenizer=tokenizer,
-        get_tokenizer=lambda: tokenizer,
-    )
+    renderer.renderer.tokenizer = tokenizer
+    renderer.renderer.get_tokenizer.return_value = tokenizer
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -725,9 +730,7 @@ async def test_online_renderer_applies_responses_token_budget_to_harmony_prompt(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=5)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1, 2, 3, 4, 5, 6],
@@ -756,9 +759,7 @@ async def test_online_renderer_renders_harmony_continuation_with_call_linkage(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=100)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -847,9 +848,7 @@ async def test_online_renderer_preserves_missing_harmony_builtin_tool_behavior(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=100)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -1159,9 +1158,7 @@ class TestInitializeToolSessions:
             lambda messages: [1, 2, 3, 4],
         )
         online_renderer = serving_responses_instance.online_renderer
-        online_renderer.renderer = SimpleNamespace(
-            tokenizer=SimpleNamespace(truncation_side="left")
-        )
+        online_renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
         serving_responses_instance.online_renderer.render_responses_harmony_messages = (
             OnlineRenderer.render_responses_harmony_messages.__get__(online_renderer)
         )

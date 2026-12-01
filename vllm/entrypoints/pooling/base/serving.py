@@ -26,7 +26,6 @@ from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
 )
-from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.utils.async_utils import make_async, merge_async_iterators
 
 from ...serve.engine.protocol import ErrorResponse
@@ -43,8 +42,7 @@ class PoolingBaseServing(ABC, BaseServing):
         models: OpenAIServingModels,
         *,
         request_logger: RequestLogger | None,
-        chat_template_config: ChatTemplateConfig,
-        mm_request_policy: MultiModalRequestPolicy | None = None,
+        chat_template_config: ChatTemplateConfig | None = None,
         return_tokens_as_token_ids: bool = False,
         log_error_stack: bool = False,
     ):
@@ -59,8 +57,11 @@ class PoolingBaseServing(ABC, BaseServing):
         self.vllm_config = engine_client.vllm_config
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.log_error_stack = log_error_stack
-        self.chat_template_config = chat_template_config
-        self.mm_request_policy = mm_request_policy or MultiModalRequestPolicy()
+        self.chat_template_config = (
+            chat_template_config
+            or self.renderer.chat_template_config
+            or ChatTemplateConfig()
+        )
 
         # Shared thread pool executor for preprocessing and postprocessing.
         self._executor: Executor = self.renderer._executor
@@ -115,7 +116,9 @@ class PoolingBaseServing(ABC, BaseServing):
         validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=self.mm_request_policy.trust_request_mm_kwargs,
+            trust_request_mm_kwargs=(
+                self.renderer.mm_request_policy.trust_request_mm_kwargs
+            ),
         )
         base_request_id = self._base_request_id(
             raw_request, getattr(request, "request_id", None)

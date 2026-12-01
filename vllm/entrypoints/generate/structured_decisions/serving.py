@@ -74,12 +74,10 @@ class ServingStructuredDecisions(BaseServingDecisions):
         if (error := await self._check_model(request)) is not None:  # type: ignore[arg-type]
             return error
         renderer = self.strategy.context.online_renderer
-        template_config = renderer.chat_template_config
         if (
             error := renderer.validate_chat_template(
                 request_chat_template=None,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=template_config.trust_request_chat_template,
             )
         ) is not None:
             return error

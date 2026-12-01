@@ -1959,9 +1959,7 @@ def _derender_hermes_chat(
 ):
     tokenizer = get_tokenizer(MODEL_NAME)
     renderer = MagicMock(chat_template_config=None)
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
-        renderer
-    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     model_config = MagicMock()
     model_config.model = MODEL_NAME
@@ -2071,9 +2069,7 @@ def test_derender_chat_drops_tool_calls_with_none_tool_choice(use_stub_parser):
 
 def _make_derenderer(tokenizer, generation_config: dict | None = None, **kwargs):
     renderer = MagicMock(chat_template_config=None)
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
-        renderer
-    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     renderer.get_eos_token_id.return_value = tokenizer.eos_token_id
     renderer._executor = None

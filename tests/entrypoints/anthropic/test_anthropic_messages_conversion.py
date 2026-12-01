@@ -1588,6 +1588,7 @@ class TestDetectMergeInlineSystem:
                 default_chat_template_kwargs={"thinking": False},
             ),
         )
+        renderer.chat_template_config = online_renderer.chat_template_config
         AnthropicServingMessages._should_merge_inline_system(online_renderer)
         params = renderer.render_messages.call_args.args[1]
         assert params.chat_template == "custom"

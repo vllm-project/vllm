@@ -64,7 +64,6 @@ from vllm.renderers.chat_utils import (
     ConversationMessage,
     has_non_text_content,
 )
-from vllm.renderers.chat_utils.chat_template import has_request_chat_template
 from vllm.renderers.hf import (
     HfRenderer,
     resolve_chat_template,
@@ -76,7 +75,7 @@ from vllm.renderers.inputs.preprocess import (
     prompt_to_seq,
 )
 from vllm.renderers.metrics import observe_request_render_duration
-from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.utils.mistral import is_mistral_tokenizer, is_mistral_tool_parser
 from vllm.utils.mistral import mt as _mt
 
@@ -178,8 +177,6 @@ class OnlineRenderer:
         renderer: BaseRenderer,
         *,
         request_logger: RequestLogger | None,
-        chat_template_config: ChatTemplateConfig | None = None,
-        mm_request_policy: MultiModalRequestPolicy | None = None,
         enable_auto_tools: bool = False,
         exclude_tools_when_tool_choice_none: bool = False,
         tool_parser: str | None = None,
@@ -205,13 +202,15 @@ class OnlineRenderer:
             tokenizer=renderer.tokenizer,
         )
 
-        self.chat_template_config = chat_template_config or ChatTemplateConfig()
-        self.mm_request_policy = mm_request_policy or MultiModalRequestPolicy()
         self.reasoning_effort_map: dict[str, str] = reasoning_effort_map or {}
 
         self.log_error_stack = log_error_stack
         self.supports_browsing = False
         self.supports_code_interpreter = False
+
+    @property
+    def chat_template_config(self) -> ChatTemplateConfig:
+        return self.renderer.chat_template_config or ChatTemplateConfig()
 
     def warmup(self) -> None:
         self.renderer.warmup()
@@ -222,9 +221,7 @@ class OnlineRenderer:
         chat_params = request.build_chat_params(
             reasoning_effort_map=self.reasoning_effort_map,
         )
-        return self.renderer.resolve_chat_params(
-            chat_params, fallback_config=self.chat_template_config
-        ).chat_template_kwargs
+        return self.renderer.resolve_chat_params(chat_params).chat_template_kwargs
 
     async def render_chat(
         self,
@@ -293,13 +290,11 @@ class OnlineRenderer:
         else:
             tool_dicts = [tool.model_dump() for tool in request.tools]
 
-        template_config = self.chat_template_config
         if not self.use_harmony:
             # Common case.
             error_check_ret = self.validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=template_config.trust_request_chat_template,
             )
             if error_check_ret is not None:
                 return error_check_ret
@@ -339,11 +334,9 @@ class OnlineRenderer:
         skip_mm_cache: bool = False,
     ) -> ResponsesRenderResult | ErrorResponse:
         """Render a Responses request using only explicitly supplied history."""
-        template_config = self.chat_template_config
         template_error = self.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
-            trust_request_chat_template=template_config.trust_request_chat_template,
         )
         if template_error is not None:
             return template_error
@@ -748,18 +741,11 @@ class OnlineRenderer:
         self,
         request_chat_template: str | None,
         chat_template_kwargs: dict[str, Any] | None,
-        trust_request_chat_template: bool,
     ) -> ErrorResponse | None:
-        if not has_request_chat_template(request_chat_template, chat_template_kwargs):
-            return None
-        if not trust_request_chat_template:
-            return self.create_error_response(
-                "Chat template is passed with request, but "
-                "--trust-request-chat-template is not set. "
-                "Refused request with untrusted chat template."
-            )
         try:
-            self.renderer.validate_request_chat_template()
+            self.renderer._validate_chat_template(
+                request_chat_template, chat_template_kwargs
+            )
         except VLLMValidationError as error:
             return self.create_error_response(error)
         return None
@@ -797,7 +783,7 @@ class OnlineRenderer:
         validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=self.mm_request_policy.trust_request_mm_kwargs,
+            trust_request_mm_kwargs=renderer.mm_request_policy.trust_request_mm_kwargs,
         )
 
         parsed_prompts = [
@@ -829,7 +815,6 @@ class OnlineRenderer:
         tool_dicts: list[dict[str, Any]] | None = None,
         parser: type[Parser] | None = None,
         *,
-        chat_template_config: ChatTemplateConfig | None = None,
         skip_mm_cache: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
@@ -841,7 +826,7 @@ class OnlineRenderer:
         validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=self.mm_request_policy.trust_request_mm_kwargs,
+            trust_request_mm_kwargs=renderer.mm_request_policy.trust_request_mm_kwargs,
         )
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
@@ -852,8 +837,6 @@ class OnlineRenderer:
             build_kwargs["reasoning_effort_map"] = self.reasoning_effort_map
         chat_params = renderer.resolve_chat_params(
             request.build_chat_params(**build_kwargs),
-            fallback_config=self.chat_template_config,
-            config_override=chat_template_config,
             template_kwargs={
                 "tools": tool_dicts,
                 "tokenize": (

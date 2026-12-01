@@ -39,10 +39,8 @@ from vllm.multimodal.media import (
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
-from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
@@ -79,17 +77,6 @@ def common_prefix_len(prompts: Sequence[Sequence[int]]) -> int:
 class ReadContext:
     engine_client: EngineClient
     online_renderer: OnlineRenderer
-    chat_template: str | None
-    chat_template_content_format: ChatTemplateContentFormatOption
-    default_chat_template_kwargs: dict[str, Any]
-
-    @property
-    def chat_template_config(self) -> ChatTemplateConfig:
-        return ChatTemplateConfig(
-            chat_template=self.chat_template,
-            chat_template_content_format=self.chat_template_content_format,
-            default_chat_template_kwargs=self.default_chat_template_kwargs,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,7 +297,6 @@ class NextTokenStrategy(ReadStrategy):
                     "enable_thinking": False,
                 },
             ),
-            config_override=context.chat_template_config,
         )
         probe = tokenizer.apply_chat_template(
             [{"role": "user", "content": "x"}],
@@ -375,7 +361,6 @@ class NextTokenStrategy(ReadStrategy):
         _, (engine_input,) = await ctx.online_renderer.preprocess_chat(
             read_request,
             messages,
-            chat_template_config=ctx.chat_template_config,
             # A read that fails before it reaches the engine must not leave the
             # sender cache believing the engine has the images.
             skip_mm_cache=True,

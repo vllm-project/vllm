@@ -23,6 +23,7 @@ from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
 
@@ -560,7 +561,7 @@ async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
     model_config.multimodal_config = MultiModalConfig()
     online_renderer = OnlineRenderer(
         model_config=model_config,
-        renderer=MagicMock(),
+        renderer=MagicMock(mm_request_policy=MultiModalRequestPolicy()),
         request_logger=None,
     )
 
@@ -589,7 +590,7 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default():
     model_config.multimodal_config = MultiModalConfig()
     online_renderer = OnlineRenderer(
         model_config=model_config,
-        renderer=MagicMock(),
+        renderer=MagicMock(mm_request_policy=MultiModalRequestPolicy()),
         request_logger=None,
     )
 

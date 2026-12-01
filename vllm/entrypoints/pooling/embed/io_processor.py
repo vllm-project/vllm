@@ -325,10 +325,11 @@ class EmbedIOProcessor(PoolingIOProcessor):
         request = ctx.request
         renderer = self.renderer
 
-        self._validate_chat_template(
+        renderer._validate_chat_template(
             request_chat_template=request.chat_template,
             chat_template_kwargs=request.chat_template_kwargs,
         )
+        renderer.validate_request_chat_template_kwargs(request.chat_template_kwargs)
 
         if isinstance(
             request, (EmbeddingBatchChatRequest, EmbeddingBatchChatInputRequest)

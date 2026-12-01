@@ -67,6 +67,7 @@ from .inputs import (
 )
 from .inputs.preprocess import extract_target_prompt
 from .params import ChatParams, TokenizeParams, merge_kwargs
+from .types import MultiModalRequestPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -118,6 +119,24 @@ class _SwappableExecutor(Executor):
 class BaseRenderer(ABC, Generic[_T]):
     _server_owned_chat_template_kwargs: ClassVar[frozenset[str]] = frozenset()
 
+    def _validate_chat_template(
+        self,
+        request_chat_template: str | None,
+        chat_template_kwargs: dict[str, Any] | None,
+    ) -> None:
+        from .chat_utils.chat_template import has_request_chat_template
+
+        if not has_request_chat_template(request_chat_template, chat_template_kwargs):
+            return
+        config = self.chat_template_config
+        if config is None or not config.trust_request_chat_template:
+            raise VLLMValidationError(
+                "Chat template is passed with request, but "
+                "--trust-request-chat-template is not set. "
+                "Refused request with untrusted chat template."
+            )
+        self.validate_request_chat_template()
+
     def validate_request_chat_template(self) -> None:
         """Check whether this renderer accepts template source from a request."""
 
@@ -150,7 +169,8 @@ class BaseRenderer(ABC, Generic[_T]):
             tokenizer = copy.copy(tokenizer)
             self._prepare_tokenizer(tokenizer)
         self.tokenizer = tokenizer
-        self.chat_template_config: "ChatTemplateConfig | None" = None
+        self.chat_template_config: ChatTemplateConfig | None = None
+        self.mm_request_policy = MultiModalRequestPolicy()
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -414,12 +434,11 @@ class BaseRenderer(ABC, Generic[_T]):
         chat_params: ChatParams,
         *,
         fallback_config: "ChatTemplateConfig | None" = None,
-        config_override: "ChatTemplateConfig | None" = None,
         template_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
         """Apply startup defaults to parameters built from a request."""
-        config = config_override or self.chat_template_config or fallback_config
+        config = self.chat_template_config or fallback_config
         defaults = None
         if config is not None:
             defaults = config.default_chat_template_kwargs

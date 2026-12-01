@@ -31,9 +31,10 @@ from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
+from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams
-from vllm.renderers.types import MultiModalRequestPolicy
+from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 
 _MODEL = "test-model"
 _USER = [{"role": "user", "content": "Hello"}]
@@ -232,12 +233,14 @@ def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
     # Non-Mistral stub; only needed so render_chat / preprocess_chat can
     # inspect tokenizer type before render_chat_async is mocked.
     renderer.tokenizer = MagicMock()
+    renderer.chat_template_config = ChatTemplateConfig()
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    renderer.mm_request_policy = MultiModalRequestPolicy(trust_request_mm_kwargs=True)
 
     return OnlineRenderer(
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=True),
         enable_auto_tools=True,
         tool_parser="openai",
         exclude_tools_when_tool_choice_none=exclude_tools_when_tool_choice_none,

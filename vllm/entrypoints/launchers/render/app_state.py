@@ -16,7 +16,8 @@ from vllm.plugins.endpoint_plugins.interface import init_endpoint_plugins_state
 from vllm.renderers import renderer_from_config
 from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
 from vllm.renderers.online_derenderer import OnlineDerenderer
-from vllm.renderers.online_renderer import MultiModalRequestPolicy, OnlineRenderer
+from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import MultiModalRequestPolicy
 
 
 async def init_render_app_state(
@@ -62,13 +63,15 @@ async def init_render_app_state(
         args.reasoning_parser or vllm_config.structured_outputs_config.reasoning_parser
     )
 
-    state.chat_template_config = ChatTemplateConfig(
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        trust_request_chat_template=args.trust_request_chat_template,
-        default_chat_template_kwargs=default_chat_template_kwargs,
+    renderer.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template=resolved_chat_template,
+            chat_template_content_format=args.chat_template_content_format,
+            trust_request_chat_template=args.trust_request_chat_template,
+            default_chat_template_kwargs=default_chat_template_kwargs,
+        )
     )
-    state.mm_request_policy = MultiModalRequestPolicy(
+    renderer.mm_request_policy = MultiModalRequestPolicy(
         trust_request_mm_kwargs=args.trust_request_mm_kwargs,
     )
 
@@ -76,8 +79,6 @@ async def init_render_app_state(
         model_config=vllm_config.model_config,
         renderer=renderer,
         request_logger=request_logger,
-        chat_template_config=state.chat_template_config,
-        mm_request_policy=state.mm_request_policy,
         enable_auto_tools=args.enable_auto_tool_choice,
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
         tool_parser=args.tool_call_parser,
@@ -86,7 +87,6 @@ async def init_render_app_state(
         reasoning_effort_map=args.reasoning_effort_map,
         log_error_stack=args.log_error_stack,
     )
-    renderer.set_chat_template_config(state.chat_template_config)
     state.online_renderer.warmup()
 
     state.online_derenderer = OnlineDerenderer(
