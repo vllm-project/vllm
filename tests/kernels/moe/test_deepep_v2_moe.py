@@ -257,11 +257,13 @@ def _make_experts(
         return fused_experts, w1_ep, w2_ep, torch_combined, atol, rtol
 
     from tests.kernels.moe.test_moe_layer import _quantize_fp8_halves
+    from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+        DeepGemmExperts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.trtllm_fp8_moe import (
         TrtLlmFp8ExpertsModular,
     )
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
-        Fp8MoeBackend,
         convert_to_fp8_moe_kernel_format,
     )
 
@@ -299,10 +301,10 @@ def _make_experts(
             is_gated = True
 
     w1_ep, w2_ep, w1_scale_ep, w2_scale_ep = convert_to_fp8_moe_kernel_format(
-        fp8_backend=(
-            Fp8MoeBackend.DEEPGEMM
+        experts_cls=(
+            DeepGemmExperts
             if experts_backend == "deep_gemm"
-            else Fp8MoeBackend.FLASHINFER_TRTLLM
+            else TrtLlmFp8ExpertsModular,
         ),
         layer=_MockLayer(),
         w13=qw.w13_weight[e_start:e_end],
@@ -313,13 +315,6 @@ def _make_experts(
         w2_input_scale=None,
     )
 
-    experts_cls = TrtLlmFp8ExpertsModular
-    if experts_backend == "deep_gemm":
-        from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
-            DeepGemmExperts,
-        )
-
-        experts_cls = DeepGemmExperts
     fused_experts = experts_cls(
         moe_config=moe_config,
         quant_config=FusedMoEQuantConfig.make(
