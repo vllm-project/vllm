@@ -60,6 +60,7 @@ from .ops.attention import (
 )
 from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
 from .ops.linear import linear
+from .ops.ll_gemm_sm120 import qkv_bmm, use_qkv_bmm
 from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
@@ -293,6 +294,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         supported: tuple[str, ...] = ("auto", "bfloat16")
         if current_platform.is_device_capability_family(120):
             supported += ("float16", "fp8", "fp8_e4m3")
+        elif not current_platform.has_device_capability(90):
+            supported += ("fp8", "fp8_e4m3")  # SM8x (software E4M3 below SM89)
         if cache_dtype not in supported:
             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
         self.fp8_kv = cache_dtype in ("fp8", "fp8_e4m3")
@@ -339,6 +342,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             return list(projected.split(self.split_sizes, dim=-1)[:6])
         q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
         k_end = q_side + kv_size
+        if use_qkv_bmm(x_q, x_k, x_v, weight):
+            projected = qkv_bmm(x_q, x_k, x_v, weight, q_side, k_end)
+            splits = projected.split(self.split_sizes, dim=-1)
+            add_linear_lora(self.qkvr, projected, x_q, range(4))
+            add_linear_lora(self.qkvr, splits[4], x_k, [4])
+            add_linear_lora(self.qkvr, splits[5], x_v, [5])
+            return list(splits[:6])
         projected = linear(x_q, weight[: sum(self.q_side_splits)])
         k = linear(x_k, weight[q_side:k_end])
         v = linear(x_v, weight[k_end : k_end + kv_size])

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{self};
 use thiserror::Error as ThisError;
 use vllm_text::backend::hf::HfSpecialTokens;
+use vllm_tokenizer::parse_checkpoint_json;
 
 use super::developer::DeveloperRole;
 use super::error::TemplateError;
@@ -28,7 +29,7 @@ use super::format::{
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
 use crate::renderer::hf::{TemplateMessage, TemplateTool};
-use crate::request::ChatMessage;
+use crate::request::{ChatDocument, ChatMessage};
 
 type Result<T> = std::result::Result<T, TemplateError>;
 
@@ -125,18 +126,21 @@ impl TemplateError {
     }
 }
 
+/// The variables a chat template renders with. A later field wins over an
+/// earlier one of the same name: template kwargs override special tokens, and
+/// the request's own fields override template kwargs, as in Python.
 #[serde_with::skip_serializing_none]
 #[derive(Default, Serialize)]
 pub(super) struct TemplateContext<'a> {
-    pub(super) messages: &'a [TemplateMessage<'a>],
-    pub(super) add_generation_prompt: bool,
-    pub(super) continue_final_message: bool,
-    pub(super) tools: Option<&'a [TemplateTool]>,
-    pub(super) documents: Option<&'a [serde_json::Value]>,
     #[serde(flatten)]
     pub(super) special_tokens: Option<&'a HfSpecialTokens>,
     #[serde(flatten)]
     pub(super) template_kwargs: Option<&'a HashMap<String, serde_json::Value>>,
+    pub(super) messages: &'a [TemplateMessage<'a>],
+    pub(super) add_generation_prompt: bool,
+    pub(super) continue_final_message: bool,
+    pub(super) tools: Option<&'a [TemplateTool]>,
+    pub(super) documents: Option<&'a [ChatDocument]>,
 }
 
 /// Load chat template from a file (`.jinja` or `.json` containing Jinja).
@@ -152,7 +156,7 @@ pub fn load_chat_template(template_path: &Path) -> Result<Option<String>> {
         }
 
         let json_value =
-            serde_json::from_str(&content).map_err(TemplateError::ParseTemplateJson)?;
+            parse_checkpoint_json(&content).map_err(TemplateError::ParseTemplateJson)?;
         let json_template =
             serde_json::from_value(json_value).map_err(|_| TemplateError::InvalidTemplateJson)?;
 
