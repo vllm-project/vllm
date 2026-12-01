@@ -66,6 +66,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCachePipeline,
     KVCacheStage,
     KVCacheTensor,
     MambaSpec,
@@ -1048,23 +1049,21 @@ def test_padded_kernel_rows_reject_a_peer_with_another_row_layout(peer):
 def _pp_stage_kv_cache_config(
     num_blocks: int, tensors: list[KVCacheTensor], groups: list[KVCacheGroup]
 ) -> KVCacheConfig:
-    """A PP stage worker's view of a model whose groups are `groups`; the stage
-    holds the layers `tensors` place."""
-    layers = {
-        name: group_id
-        for group_id, group in enumerate(groups)
-        for name in group.layer_names
-        if any(name in tensor.layers for tensor in tensors)
-    }
+    """A PP stage worker's config of a model whose groups are `groups`; the
+    stage holds the layers `tensors` place."""
+    layers = frozenset(name for tensor in tensors for name in tensor.layers)
     stage = KVCacheStage(
         bytes_per_block=sum(
-            groups[group_id].kv_cache_specs[name].page_size_bytes
-            for name, group_id in layers.items()
+            spec.page_size_bytes
+            for group in groups
+            for name, spec in group.kv_cache_specs.items()
+            if name in layers
         ),
         layers=layers,
         kv_cache_tensors=tuple(tensors),
     )
-    return KVCacheConfig(num_blocks, [], groups, pipeline_stages=(stage,)).for_stage(0)
+    pipeline = KVCachePipeline(tuple(groups), (stage,))
+    return KVCacheConfig(num_blocks, [], groups, pipeline=pipeline).for_stage(0)
 
 
 # Kimi K3 with a FLASH_ATTN DSpark draft, scaled down: the MLA target takes
@@ -2763,7 +2762,7 @@ def _real_model_side(model, layout):
     )
     kv_cache_config = get_kv_cache_config(
         vllm_config, [layer_configs], [1 << 40], groups
-    )[0].for_stage(0)
+    ).for_stage(0)
     kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
     caches = allocate_kv_cache(
         kv_cache_config,

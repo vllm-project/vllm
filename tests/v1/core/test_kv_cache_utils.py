@@ -1951,23 +1951,20 @@ def test_pp_stages_share_the_zeroing_contract(first_dtype, second_dtype, needs_z
     which one stage's mixed precision decides."""
     config = VllmConfig(model_config=ModelConfig(max_model_len=128))
     config.cache_config.kv_cache_layout = "LBNHC"
-    kv_cache_config = get_kv_cache_config(
-        config,
-        [
-            {
-                "layer_0": full_layer(new_kv_cache_spec()),
-                "layer_1": full_layer(new_kv_cache_spec(dtype=first_dtype)),
-            },
-            {
-                "layer_2": full_layer(new_kv_cache_spec()),
-                "layer_3": full_layer(new_kv_cache_spec(dtype=second_dtype)),
-            },
-        ],
-        [2**20, 2**20],
-    )
+    layer_configs = [
+        {
+            "layer_0": full_layer(new_kv_cache_spec()),
+            "layer_1": full_layer(new_kv_cache_spec(dtype=first_dtype)),
+        },
+        {
+            "layer_2": full_layer(new_kv_cache_spec()),
+            "layer_3": full_layer(new_kv_cache_spec(dtype=second_dtype)),
+        },
+    ]
+    kv_cache_config = get_kv_cache_config(config, layer_configs, [2**20, 2**20])
     assert kv_cache_config.needs_kv_cache_zeroing is needs_zeroing
-    for view in kv_cache_config.stage_views():
-        assert view.needs_kv_cache_zeroing is needs_zeroing
+    for worker_config in kv_cache_config.for_workers(layer_configs):
+        assert worker_config.needs_kv_cache_zeroing is needs_zeroing
 
 
 def test_resolve_dcp_kv_block_size_scales_only_sharded_groups():

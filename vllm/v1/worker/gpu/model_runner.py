@@ -724,6 +724,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         kv_cache_groups = kv_cache_config.kv_cache_groups
+        assert kv_cache_config.pipeline is not None
         max_num_blocks_per_group = [
             g.block_table_width(self.vllm_config, block_table_max_model_len)
             for g in kv_cache_groups
@@ -782,7 +783,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_blocks_per_group=max_num_blocks_per_group,
             device=self.device,
             slot_mapping_enabled=[
-                g.uses_slot_mapping for g in kv_cache_config.whole_model.kv_cache_groups
+                g.uses_slot_mapping for g in kv_cache_config.pipeline.kv_cache_groups
             ],
             dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
             sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],

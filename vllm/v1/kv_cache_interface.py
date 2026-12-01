@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Container, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
@@ -829,26 +829,40 @@ class KVCacheStage:
     bytes_per_block: int
     """Bytes one block takes in the device KV cache of each worker of the
     stage: the size the engine core plans that worker's `num_blocks` with."""
-    layers: Mapping[str, int]
-    """The stage's layers, each with the index of its KV cache group."""
+    layers: frozenset[str]
+    """The stage's layers."""
     kv_cache_tensors: tuple[KVCacheTensor, ...]
     """How each worker of the stage places its layers' KV cache."""
 
 
+@dataclass(frozen=True, slots=True)
+class KVCachePipeline:
+    """The KV cache of the whole model across its pipeline stages, shared by the
+    configurations of the scheduler and of every worker."""
+
+    kv_cache_groups: tuple[KVCacheGroup, ...]
+    """The KV cache groups, holding the layers of every stage."""
+    stages: tuple[KVCacheStage, ...]
+    """Every pipeline stage, by PP rank."""
+
+    def stage_groups(self, stage: KVCacheStage) -> list[KVCacheGroup]:
+        """The KV cache groups holding only the layers of `stage`."""
+        return [group.for_layers(stage.layers) for group in self.kv_cache_groups]
+
+
 @dataclass
 class KVCacheConfig:
-    """The KV cache configuration of the whole model, which the scheduler holds,
-    or a pipeline stage's view of it (`for_stage`), which its workers hold."""
+    """The KV cache configuration of one process: the scheduler's holds every
+    layer and no tensors, a worker's those of its pipeline stage (`for_stage`).
+    """
 
     num_blocks: int
     """The number of KV cache blocks"""
     kv_cache_tensors: list[KVCacheTensor]
-    """How should model runner initialize the KV cache tensors for each layer.
-    Empty for the whole model, whose stages place their own."""
+    """How should model runner initialize the KV cache tensors for each layer"""
     kv_cache_groups: list[KVCacheGroup]
     """
-    The kv cache groups of the model, holding every layer, or only the stage's
-    layers in a stage's view.
+    The kv cache groups of the model.
     For models with only one type of attention, there is only one group that
     contains all layers.
     For models with multiple types of attention, there will be multiple groups,
@@ -874,12 +888,8 @@ class KVCacheConfig:
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 
-    pipeline_stages: tuple[KVCacheStage, ...] = ()
-    """The KV cache of every pipeline stage, by PP rank; set on the whole
-    model's configuration."""
-
-    model: KVCacheConfig | None = field(default=None, compare=False, repr=False)
-    """The whole model's configuration, in a pipeline stage's view of it."""
+    pipeline: KVCachePipeline | None = field(default=None, compare=False, repr=False)
+    """The whole model's KV cache, set by the engine core's planning."""
 
     needs_kv_cache_zeroing: bool = field(init=False)
     """Whether newly allocated attention blocks must be zeroed before use.
@@ -892,34 +902,23 @@ class KVCacheConfig:
             self.has_mamba_layers or self.has_mixed_precision_kv_cache
         )
 
-    @property
-    def whole_model(self) -> KVCacheConfig:
-        """The whole model's configuration: every layer in its groups and every
-        pipeline stage in `pipeline_stages`."""
-        return self if self.model is None else self.model
-
     def for_stage(self, stage: int) -> KVCacheConfig:
-        """The view of this whole model's configuration that the workers of
-        pipeline stage `stage` allocate: groups holding only the stage's layers,
-        and the stage's tensors."""
-        kv_cache_stage = self.pipeline_stages[stage]
-        view = replace(
+        """The configuration of the workers of pipeline stage `stage`."""
+        assert self.pipeline is not None
+        kv_cache_stage = self.pipeline.stages[stage]
+        config = replace(
             self,
             kv_cache_tensors=list(kv_cache_stage.kv_cache_tensors),
-            kv_cache_groups=[
-                group.for_layers(kv_cache_stage.layers)
-                for group in self.kv_cache_groups
-            ],
-            pipeline_stages=(),
-            model=self,
+            kv_cache_groups=self.pipeline.stage_groups(kv_cache_stage),
         )
-        view.needs_kv_cache_zeroing = self.needs_kv_cache_zeroing
-        return view
+        config.needs_kv_cache_zeroing = self.needs_kv_cache_zeroing
+        return config
 
-    def stage_views(self) -> list[KVCacheConfig]:
-        """Every pipeline stage's view of this whole model's configuration; the
-        configuration itself when it describes no stages."""
-        return [self.for_stage(i) for i in range(len(self.pipeline_stages))] or [self]
+    def for_workers(self, worker_layers: Iterable[Iterable[str]]) -> list[KVCacheConfig]:
+        """The configuration of each worker, given the layers it holds."""
+        assert self.pipeline is not None
+        stages = {stage.layers: i for i, stage in enumerate(self.pipeline.stages)}
+        return [self.for_stage(stages[frozenset(layers)]) for layers in worker_layers]
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:

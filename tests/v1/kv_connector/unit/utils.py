@@ -50,7 +50,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCachePipeline,
     KVCacheSpec,
+    KVCacheStage,
     MambaSpec,
     ManagerConfig,
 )
@@ -227,6 +229,19 @@ def make_kv_cache_group(
     return KVCacheGroup.from_layers({name: layer for name in layer_names}, **kwargs)
 
 
+def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+    """`kv_cache_config` as the only pipeline stage of its model, its groups'
+    pages packed into each block."""
+    groups = kv_cache_config.kv_cache_groups
+    stage = KVCacheStage(
+        bytes_per_block=sum(group.page_size_bytes for group in groups),
+        layers=frozenset(name for group in groups for name in group.layer_names),
+        kv_cache_tensors=tuple(kv_cache_config.kv_cache_tensors),
+    )
+    kv_cache_config.pipeline = KVCachePipeline(tuple(groups), (stage,))
+    return kv_cache_config
+
+
 def create_scheduler(
     vllm_config: VllmConfig,
     num_blocks: int = 10000,
@@ -241,20 +256,22 @@ def create_scheduler(
     """
     block_size = vllm_config.cache_config.block_size
     if kv_cache_config is None:
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_blocks,  # A large number of blocks to hold all requests
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(
-                    ["layer"],
-                    AttentionSpec(
-                        block_size=block_size,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                    ),
-                )
-            ],
+        kv_cache_config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=num_blocks,  # A large number of blocks to hold all requests
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    make_kv_cache_group(
+                        ["layer"],
+                        AttentionSpec(
+                            block_size=block_size,
+                            num_kv_heads=1,
+                            head_size=1,
+                            dtype=torch.float32,
+                        ),
+                    )
+                ],
+            )
         )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
 
@@ -601,8 +618,10 @@ def make_kv_cache_config(
                 MambaManager.config(enable_prefix_caching=enable_prefix_caching),
             )
         )
-    return KVCacheConfig(
-        num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+        )
     )
 
 

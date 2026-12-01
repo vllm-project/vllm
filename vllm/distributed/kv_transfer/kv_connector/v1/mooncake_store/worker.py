@@ -1757,7 +1757,7 @@ class MooncakeStoreWorker:
 
         if (
             self.save_decode_cache
-            and kv_cache_config.whole_model.has_mamba_layers
+            and kv_cache_config.has_mamba_layers
             and kv_cache_config.prefix_cache_retention_interval == 0
         ):
             kv_cache_config.prefix_cache_retention_interval = self.block_size
@@ -2063,9 +2063,11 @@ class MooncakeStoreWorker:
 
     def _compute_group_tp_replication_factors(self) -> tuple[int, ...]:
         # Every pipeline stage keys a group alike, whatever layers it holds.
+        pipeline = self._kv_cache_config.pipeline
+        assert pipeline is not None
         return tuple(
-            self._group_tp_replication_factor(group)
-            for group in self._kv_cache_config.whole_model.prefix_cacheable_groups
+            self._group_tp_replication_factor(pipeline.kv_cache_groups[group_id])
+            for group_id in self._kv_cache_config.prefix_cacheable_group_ids
         )
 
     def _init_lookup_key_prefixes(self) -> None:

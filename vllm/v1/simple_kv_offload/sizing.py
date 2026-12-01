@@ -10,22 +10,14 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
-def num_offload_blocks(
-    kv_cache_config: KVCacheConfig, capacity_bytes: int, bytes_per_block: int
-) -> int:
+def num_offload_blocks(kv_cache_config: KVCacheConfig, capacity_bytes: int) -> int:
     """How many blocks of the pipeline stage with the largest blocks fit in
-    `capacity_bytes`; without `pipeline_stages`, blocks of `bytes_per_block`."""
-    stages = kv_cache_config.whole_model.pipeline_stages
-    largest = max((stage.bytes_per_block for stage in stages), default=bytes_per_block)
-    return max(1, capacity_bytes // largest)
+    `capacity_bytes`."""
+    return max(1, capacity_bytes // gpu_bytes_per_block(kv_cache_config))
 
 
 def gpu_bytes_per_block(gpu_config: KVCacheConfig) -> int:
     """GPU KV cache bytes per block of the pipeline stage with the largest
-    blocks; without `pipeline_stages`, of this config's tensors."""
-    if stages := gpu_config.whole_model.pipeline_stages:
-        return max(stage.bytes_per_block for stage in stages)
-    assert len(gpu_config.kv_cache_tensors) > 0
-    # Every KVCacheTensor describes placement within the same backing allocation,
-    # so its size is the total GPU KV cache size.
-    return gpu_config.kv_cache_tensors[0].size // gpu_config.num_blocks
+    blocks."""
+    assert gpu_config.pipeline is not None
+    return max(stage.bytes_per_block for stage in gpu_config.pipeline.stages)

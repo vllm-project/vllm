@@ -348,7 +348,7 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        scheduler_kv_cache_config, worker_stages = get_kv_cache_config(
+        scheduler_kv_cache_config = get_kv_cache_config(
             vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
         )
         scheduler_kv_cache_config.kv_cache_layout = (
@@ -399,9 +399,8 @@ class EngineCore:
             cache_hit_alignment_tokens
         )
 
-        # Each worker allocates its pipeline stage's view of the config.
         self.model_executor.initialize_from_config(
-            [scheduler_kv_cache_config.for_stage(stage) for stage in worker_stages]
+            scheduler_kv_cache_config.for_workers(layer_configs)
         )
         compilation_times = []
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:

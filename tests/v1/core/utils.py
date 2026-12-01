@@ -494,13 +494,13 @@ def get_kv_cache_config(
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
 ) -> KVCacheConfig:
-    """The whole model's config."""
+    """The scheduler's config."""
     return kv_cache_planning.get_kv_cache_config(
         vllm_config,
         layer_configs,
         available_memory,
         kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
-    )[0]
+    )
 
 
 def get_kv_cache_configs(
@@ -508,11 +508,6 @@ def get_kv_cache_configs(
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
 ) -> list[KVCacheConfig]:
-    """Each worker's view of the whole model's config."""
-    kv_cache_config, worker_stages = kv_cache_planning.get_kv_cache_config(
-        vllm_config,
-        layer_configs,
-        available_memory,
-        kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
-    )
-    return [kv_cache_config.for_stage(stage) for stage in worker_stages]
+    """Each worker's config."""
+    kv_cache_config = get_kv_cache_config(vllm_config, layer_configs, available_memory)
+    return kv_cache_config.for_workers(layer_configs)

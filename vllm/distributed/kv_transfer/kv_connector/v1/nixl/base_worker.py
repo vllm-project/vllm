@@ -802,9 +802,15 @@ class NixlBaseConnectorWorker:
         )
 
         self.kv_cache_config = kv_cache_config
+        assert kv_cache_config.pipeline is not None
+        # Every pipeline stage describes a group alike, whatever layers it holds.
+        transfer_groups = [
+            kv_cache_config.pipeline.kv_cache_groups[group_id]
+            for group_id in kv_cache_config.transfer_group_ids
+        ]
         transfer_block_sizes = [
             group.block_size
-            for group in kv_cache_config.whole_model.transfer_groups
+            for group in transfer_groups
             if get_representative_spec_type(group) is not MambaSpec
             and not issubclass(group.manager_cls, CircularBufferManager)
         ]
@@ -1183,14 +1189,11 @@ class NixlBaseConnectorWorker:
         self._sync_block_size_with_kernel()
 
         self._group_spec_types = tuple(
-            get_representative_spec_type(g)
-            for g in self.kv_cache_config.whole_model.transfer_groups
+            get_representative_spec_type(g) for g in transfer_groups
         )
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
-        self._dcp_replicated_groups = get_dcp_replicated_group_ids(
-            self.kv_cache_config.whole_model.transfer_groups
-        )
+        self._dcp_replicated_groups = get_dcp_replicated_group_ids(transfer_groups)
         # Per-region MLA flag, 1:1 with block_len_per_layer. True -> REPLICATE
         # (MLA), False -> SPLIT (head-sharded full-attn). Mixed only for models
         # combining both (e.g. GQA main + MLA Eagle-3 draft).
@@ -4054,8 +4057,7 @@ class NixlBaseConnectorWorker:
         # Mamba blocks have no logical<>physical discrepancy (block-size=1)
         physical_block_ids = []
         for i, group in enumerate(block_ids):
-            transfer_group = self.kv_cache_config.whole_model.transfer_groups[i]
-            if _is_ssm_spec(get_representative_spec_type(transfer_group)):
+            if _is_ssm_spec(self._group_spec_types[i]):
                 physical_block_ids.append(group)
             else:
                 physical_block_ids.append(

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import copy
 import mmap
 from dataclasses import replace
 from types import SimpleNamespace
@@ -26,6 +25,7 @@ from tests.v1.core.utils import (
     sliding_window_layer,
     uniform_spec,
 )
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import (
     CacheConfig,
@@ -801,18 +801,17 @@ def test_pipeline_stages_describe_every_stage():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
 
-    stages = get_kv_cache_config(
-        vllm_config, layer_configs, [2**30] * 4
-    ).pipeline_stages
+    pipeline = get_kv_cache_config(vllm_config, layer_configs, [2**30] * 4).pipeline
+    assert pipeline is not None
 
     page = kv_cache_planning._get_layer_block_stride(layer.spec)
-    assert [stage.bytes_per_block for stage in stages] == [2 * page, 3 * page]
+    assert [stage.bytes_per_block for stage in pipeline.stages] == [2 * page, 3 * page]
 
 
-def test_workers_hold_views_of_one_whole_model_config():
-    """The scheduler holds one KV cache config of the whole model and every
-    worker its PP stage's view of it, so whole-model facts read the same on
-    every stage, even one holding no layer of some kind."""
+def test_workers_share_the_whole_model_pipeline():
+    """The scheduler's config holds every layer and each worker's its PP
+    stage's, and all share the whole model's pipeline, so whole-model facts read
+    the same on every stage, even one holding no layer of some kind."""
     attn = new_kv_cache_spec()
     mamba = MambaSpec(
         block_size=attn.block_size,
@@ -825,25 +824,20 @@ def test_workers_hold_views_of_one_whole_model_config():
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
 
-    kv_cache_config, worker_stages = kv_cache_planning.get_kv_cache_config(
-        vllm_config,
-        layer_configs,
-        [2**30] * 4,
-        kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
-    )
+    kv_cache_config = get_kv_cache_config(vllm_config, layer_configs, [2**30] * 4)
 
     assert sorted(
         name for group in kv_cache_config.kv_cache_groups for name in group.layer_names
     ) == ["attn0", "attn1", "attn2", "mamba"]
     assert kv_cache_config.kv_cache_tensors == []
-    assert worker_stages == [0, 0, 1, 1]
-    for stage, layers in zip(worker_stages, layer_configs):
-        view = kv_cache_config.for_stage(stage)
-        assert view.whole_model is kv_cache_config
+    worker_configs = kv_cache_config.for_workers(layer_configs)
+    for config, layers in zip(worker_configs, layer_configs):
+        assert config.pipeline is kv_cache_config.pipeline
+        assert config.kv_cache_tensors
         assert {
-            name for group in view.kv_cache_groups for name in group.layer_names
+            name for group in config.kv_cache_groups for name in group.layer_names
         } == set(layers)
-    assert not kv_cache_config.for_stage(0).has_mamba_layers
+    assert not worker_configs[0].has_mamba_layers
     assert kv_cache_config.has_mamba_layers
 
 
@@ -2435,32 +2429,34 @@ def test_kv_cache_groups_tp_replicas(specs, tp_size, dcp_size, expected):
     assert kv_cache_groups_tp_replicas(groups, tp_size, dcp_size) == expected
 
 
-def test_shrink_kv_cache_configs_keeps_tensors_and_checks_fit():
+def test_shrink_kv_cache_config_keeps_tensors_and_checks_fit():
     """Shrinking to the measured block count lowers `num_blocks` and the
-    tensors' sizes; their placements keep describing the reserved capacity.
-    A count too small for `max_model_len` is rejected."""
+    stages' tensors' sizes; their placements keep describing the reserved
+    capacity. A count too small for `max_model_len` is rejected."""
     spec = new_kv_cache_spec()
     vllm_config = VllmConfig(
         model_config=ModelConfig(max_model_len=spec.block_size * 4)
     )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
-    config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, num_blocks=16
+    config = as_single_stage(
+        kv_cache_planning.get_kv_cache_config_from_groups(
+            vllm_config, groups, num_blocks=16
+        )
     )
     assert config.num_blocks == 16
-    tensors_before = copy.deepcopy(config.kv_cache_tensors)
+    reserved = config.for_stage(0).kv_cache_tensors
 
-    kv_cache_planning.shrink_kv_cache_configs(vllm_config, [config], 10)
+    kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 10)
     assert config.num_blocks == 10
-    assert config.kv_cache_tensors == [
-        replace(tensor, size=tensor.size * 10 // 16) for tensor in tensors_before
+    assert config.for_stage(0).kv_cache_tensors == [
+        replace(tensor, size=tensor.size * 10 // 16) for tensor in reserved
     ]
 
     # 4 blocks are needed for max_model_len plus the null block.
     with pytest.raises(ValueError, match="max seq len"):
-        kv_cache_planning.shrink_kv_cache_configs(vllm_config, [config], 4)
-    kv_cache_planning.shrink_kv_cache_configs(vllm_config, [config], 5)
+        kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 4)
+    kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 5)
     assert config.num_blocks == 5
 
 
@@ -2476,8 +2472,10 @@ def test_finalize_extensible_kv_cache_keeps_measured_count():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     capacity = 1000
-    config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, num_blocks=capacity
+    config = as_single_stage(
+        kv_cache_planning.get_kv_cache_config_from_groups(
+            vllm_config, groups, num_blocks=capacity
+        )
     )
 
     measured = [
@@ -2504,8 +2502,10 @@ def test_finalize_extensible_kv_cache_refits_auto_max_model_len():
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
-    config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, num_blocks=32
+    config = as_single_stage(
+        kv_cache_planning.get_kv_cache_config_from_groups(
+            vllm_config, groups, num_blocks=32
+        )
     )
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=9)]
     kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
@@ -2534,8 +2534,10 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_warns_when_short(
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
-    config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, num_blocks=32
+    config = as_single_stage(
+        kv_cache_planning.get_kv_cache_config_from_groups(
+            vllm_config, groups, num_blocks=32
+        )
     )
     caplog_vllm.clear()
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=9)]
@@ -2566,8 +2568,10 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
-    config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, num_blocks=32
+    config = as_single_stage(
+        kv_cache_planning.get_kv_cache_config_from_groups(
+            vllm_config, groups, num_blocks=32
+        )
     )
     # Only the null block fits.
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
@@ -2575,7 +2579,7 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
         kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
 
 
-def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
+def test_shrink_kv_cache_config_leaves_host_resident_tensors():
     """HiSparse's host pool is sized by its own block count, not the device
     pool's, so the measured shrink leaves host-resident tensors as is."""
     spec = new_kv_cache_spec()
@@ -2595,8 +2599,10 @@ def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
         host_resident=True,
     )
     config.kv_cache_tensors.insert(0, host_tensor)
+    as_single_stage(config)
 
-    kv_cache_planning.shrink_kv_cache_configs(vllm_config, [config], 10)
+    kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 10)
     assert config.num_blocks == 10
-    assert config.kv_cache_tensors[0] == host_tensor
-    assert config.kv_cache_tensors[1].size == 2 * spec.page_size_bytes * 10
+    tensors = config.for_stage(0).kv_cache_tensors
+    assert tensors[0] == host_tensor
+    assert tensors[1].size == 2 * spec.page_size_bytes * 10
