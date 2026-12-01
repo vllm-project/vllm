@@ -48,7 +48,7 @@ def _make_scheduler_with_dynamic_sd(
         vllm_config=base_scheduler.vllm_config,
         kv_cache_config=base_scheduler.kv_cache_config,
         block_size=base_scheduler.block_size,
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(base_scheduler.vllm_config),
     )
 
@@ -118,10 +118,12 @@ def test_dynamic_sd_rejects_empty_schedule():
 
 
 def _make_engine_config(
-    schedule: list[tuple[int, int, int]], **engine_kwargs
+    schedule: list[tuple[int, int, int]],
+    model: str = "facebook/opt-125m",
+    **engine_kwargs,
 ) -> VllmConfig:
     return EngineArgs(
-        model="facebook/opt-125m",
+        model=model,
         speculative_config={
             "method": "ngram",
             "num_speculative_tokens": 3,
@@ -160,8 +162,10 @@ def test_valid_schedule_is_normalized_at_config_time():
 
 
 def test_invalid_schedule_is_ignored_when_dynamic_sd_is_disabled():
-    """Data parallelism drops the schedule, so it is never validated."""
-    config = _make_engine_config([(2, 16, 3)], data_parallel_size=2)
+    """MoE data parallelism drops the schedule, so it is never validated."""
+    config = _make_engine_config(
+        [(2, 16, 3)], model="ibm-research/PowerMoE-3b", data_parallel_size=2
+    )
 
     assert config.speculative_config is not None
     assert config.speculative_config.num_speculative_tokens_per_batch_size is None
@@ -268,31 +272,40 @@ def test_scheduler_falls_back_to_static_k_when_dsd_not_configured():
     assert output.num_spec_tokens_to_schedule == 3
 
 
-def test_dynamic_sd_is_disabled_with_data_parallel(caplog_vllm, disable_log_dedup):
-    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
-        scheduler = create_scheduler(
-            max_num_seqs=256,
-            max_num_batched_tokens=2560,
-            num_speculative_tokens=3,
-            num_speculative_tokens_per_batch_size=[
-                (1, 16, 3),
-                (64, 128, 2),
-                (256, 4096, 0),
-            ],
-            data_parallel_size=2,
-        )
+@pytest.mark.parametrize(
+    ("model", "keeps_schedule"),
+    [
+        # Dense DP ranks run as independent engines with no DP collectives.
+        ("facebook/opt-125m", True),
+        # MoE DP ranks step in lockstep, so their K must match.
+        ("ibm-research/PowerMoE-3b", False),
+    ],
+    ids=["dense", "moe"],
+)
+def test_dynamic_sd_with_data_parallel(model: str, keeps_schedule: bool):
+    scheduler = create_scheduler(
+        model=model,
+        max_num_seqs=256,
+        max_num_batched_tokens=2560,
+        num_speculative_tokens=3,
+        num_speculative_tokens_per_batch_size=[
+            (1, 16, 3),
+            (64, 128, 2),
+            (256, 4096, 0),
+        ],
+        data_parallel_size=2,
+    )
 
     speculative_config = scheduler.vllm_config.speculative_config
     assert speculative_config is not None
-    assert speculative_config.num_speculative_tokens_per_batch_size is None
-    assert scheduler.dynamic_sd_lookup is None
-    assert "Dynamic speculative decoding is not supported with data parallelism" in (
-        caplog_vllm.text
+    assert (speculative_config.num_speculative_tokens_per_batch_size is not None) is (
+        keeps_schedule
     )
 
     output = _add_requests_and_schedule(scheduler, 256)
     assert len(output.num_scheduled_tokens) == 256
-    assert output.num_spec_tokens_to_schedule == 3
+    # The schedule drafts 0 tokens at batch size 256; the static K is 3.
+    assert output.num_spec_tokens_to_schedule == (0 if keeps_schedule else 3)
 
 
 def test_scheduler_uses_static_k_when_no_requests_are_scheduled():
