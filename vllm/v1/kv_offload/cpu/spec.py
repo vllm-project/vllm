@@ -29,6 +29,8 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 
 logger = init_logger(__name__)
 
+_CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
+
 
 def _all_workers_barrier() -> None:
     """Block until every worker rank has reached this point (gloo cpu group).
@@ -85,6 +87,34 @@ class CPUOffloadingSpec(OffloadingSpec):
                 ),
                 buckets=(1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144),
             ),
+            CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT: (
+                OffloadingHistogramMetadata(
+                    documentation=(
+                        "Seconds from the last demand of a CPU chunk to its "
+                        "capacity eviction. Not observed for unused chunks."
+                    ),
+                    buckets=_CHUNK_AGE_BUCKETS,
+                )
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_LIFETIME: OffloadingHistogramMetadata(
+                documentation="Seconds from CPU chunk readiness to capacity eviction.",
+                buckets=_CHUNK_AGE_BUCKETS,
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS: OffloadingCounterMetadata(
+                documentation=(
+                    "Capacity evictions by whether a GPU load or a peer ever "
+                    "demanded the chunk."
+                ),
+                labelnames=("ever_used",),
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND: (
+                OffloadingHistogramMetadata(
+                    documentation=(
+                        "Seconds from CPU chunk readiness to its first demand."
+                    ),
+                    buckets=(0.1, 0.5, 1, 5, 15, 60, 300, 1800, 3600, 14400),
+                )
+            ),
         }
         store_threshold = int(extra_config.get("store_threshold", 0))
         if store_threshold >= 2:
@@ -104,9 +134,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
         self.async_init = bool(self.extra_config.get("async_init", False))
-        if self.async_init and not current_platform.is_cuda():
+        if self.async_init and not (
+            current_platform.is_cuda() or current_platform.is_xpu()
+        ):
             # Pinning would race graph capture without a capture-mode guard.
-            logger.warning("async_init needs CUDA; setting the CPU tier up now")
+            logger.warning("async_init needs CUDA or XPU; setting the CPU tier up now")
             self.async_init = False
         # Pause between background pin calls, as a multiple of each call's time.
         self.async_init_pin_pace = float(
