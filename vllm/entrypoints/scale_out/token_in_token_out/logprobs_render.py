@@ -14,10 +14,10 @@ from typing import Any
 
 import numpy as np
 import orjson
-import pybase64
 
 from vllm.exceptions import GenerationError
 from vllm.logprobs import FlatLogprobs
+from vllm.utils.serial_utils import numpy2base64
 
 # Logprob entries rendered between yields to the event loop (about 2 ms).
 RENDER_BLOCK_ENTRIES = 1 << 13
@@ -177,8 +177,8 @@ async def _render_tokens_logprobs(
 
 def render_packed_top_k(container: Any, num_tokens: int, k: int) -> list[bytes]:
     """The `packed_top_k_logprobs` `GenerateLogProbs` JSON of one choice:
-    slots `1..k` of the rows, base64-encoded in one pass. Raises
-    GenerationError if the rows do not fit the packed shape."""
+    slots `1..k` of the rows as base64 `.npy`. Raises GenerationError if the
+    rows do not fit the packed shape."""
     rows = container.rows() if isinstance(container, FlatLogprobs) else None
     if (
         rows is None
@@ -187,12 +187,13 @@ def render_packed_top_k(container: Any, num_tokens: int, k: int) -> list[bytes]:
     ):
         raise GenerationError("Packed top-k logprobs are unavailable for this request")
     token_ids, logprobs, _ = rows
+    if not num_tokens:
+        token_ids, logprobs = np.empty((0, k + 1), "<i4"), np.empty((0, k + 1), "<f4")
     return [
-        b'{"content":null,"top_k":{"num_positions":%d,"k":%d,"token_ids":"'
-        % (num_tokens, k),
-        pybase64.b64encode(np.ascontiguousarray(token_ids[:, 1:]).data),
+        b'{"content":null,"top_k":{"token_ids":"',
+        numpy2base64(token_ids[:, 1:]).encode(),
         b'","logprobs":"',
-        pybase64.b64encode(np.ascontiguousarray(logprobs[:, 1:]).data),
+        numpy2base64(logprobs[:, 1:]).encode(),
         b'"}}',
     ]
 

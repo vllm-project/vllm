@@ -499,6 +499,11 @@ class GenerateRequest(BaseModel):
                 "packed_top_k_logprobs requires sampling_params.logprobs >= 1, "
                 f"got {logprobs}"
             )
+        if self.sampling_params.prompt_logprobs is not None:
+            raise ValueError(
+                "packed_top_k_logprobs is not supported with "
+                "sampling_params.prompt_logprobs"
+            )
         return self
 
     @model_validator(mode="after")
@@ -572,13 +577,13 @@ class GenerateLogProbsContent(GenerateLogProb):
 
 class PackedTopK(BaseModel):
     """The top-k candidates of every generated position, in engine rank order
-    and without the sampled token: `token_ids` and `logprobs` are base64 of
-    `num_positions x k` row-major little-endian int32 / raw float32."""
+    and without the sampled token, as base64 `.npy` arrays of shape
+    `[num_positions, k]`."""
 
-    num_positions: int
-    k: int
     token_ids: str
+    """int32 candidate token ids."""
     logprobs: str
+    """float32 raw candidate logprobs."""
 
 
 class GenerateLogProbs(BaseModel):

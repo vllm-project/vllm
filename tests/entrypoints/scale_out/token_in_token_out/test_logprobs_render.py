@@ -5,6 +5,7 @@ kept as FlatLogprobs engine rows: the same JSON (values and key order) as the
 per-entry pydantic path, which every other case still uses."""
 
 import asyncio
+import io
 import json
 from collections.abc import AsyncGenerator
 from unittest.mock import MagicMock
@@ -38,6 +39,7 @@ from vllm.exceptions import GenerationError
 from vllm.logprobs import FlatLogprobs, Logprob, create_sample_logprobs
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
+from vllm.utils.serial_utils import numpy2base64
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.outputs import LogprobsLists
 
@@ -407,10 +409,8 @@ def test_packed_top_k_bytes_equal_the_pydantic_dump(k, n):
     body, rendered = _body(serving, k, [(tokens, stored)], packed_top_k_logprobs=True)
 
     top_k = PackedTopK(
-        num_positions=n,
-        k=k,
-        token_ids=pybase64.b64encode(ids[:, 1:].astype("<i4").tobytes()).decode(),
-        logprobs=pybase64.b64encode(lps[:, 1:].astype("<f4").tobytes()).decode(),
+        token_ids=numpy2base64(ids[:, 1:].astype("<i4")),
+        logprobs=numpy2base64(lps[:, 1:].astype("<f4")),
     )
     expected = GenerateTokensResponse(
         request_id="r",
@@ -427,6 +427,11 @@ def test_packed_top_k_bytes_equal_the_pydantic_dump(k, n):
         ],
     )
     assert rendered and body == JSONResponse(content=expected.model_dump()).body
+    packed = json.loads(body)["choices"][0]["logprobs"]["top_k"]
+    for key, array, dtype in [("token_ids", ids, "<i4"), ("logprobs", lps, "<f4")]:
+        decoded = np.load(io.BytesIO(pybase64.b64decode(packed[key])))
+        assert decoded.dtype == dtype and decoded.shape == (n, k)
+        np.testing.assert_array_equal(decoded, array[:, 1:])
 
 
 def test_packed_top_k_rows_of_other_width_fail():
@@ -450,6 +455,7 @@ def test_packed_top_k_rows_of_other_width_fail():
         ({"sampling_params": {"max_tokens": 1}}, "got None"),
         ({"sampling_params": {"logprobs": 0}}, "got 0"),
         ({"sampling_params": {"logprobs": -1}}, "got -1"),
+        ({"sampling_params": {"logprobs": 2, "prompt_logprobs": 1}}, "prompt"),
     ],
 )
 def test_packed_top_k_logprobs_invalid_requests(fields, message):
