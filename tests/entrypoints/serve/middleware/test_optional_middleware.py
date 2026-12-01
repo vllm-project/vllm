@@ -12,8 +12,12 @@ import pytest
 import requests
 
 from tests.utils import RemoteOpenAIServer
-from vllm.benchmarks.sweep.param_sweep import ParameterSweepItem
+from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
 from vllm.benchmarks.sweep.serve import run_comb, server_error_handler
+from vllm.benchmarks.sweep.serve_workload import (
+    explore_combs_workloads,
+    run_comb_workload,
+)
 from vllm.benchmarks.sweep.server import ServerProcess
 
 # Use a small embeddings model for faster startup and smaller memory footprint.
@@ -327,6 +331,49 @@ def test_sweep_retries_failed_cleanup_results(sweep_server, tmp_path, monkeypatc
     assert all(row["completed"] == 1 for row in resumed)
     assert resumed[1] == saved[0]
     assert not (cached / "run=0.failure.json").exists()
+
+    workload_dir = tmp_path / "workloads"
+    workload_bench = ParameterSweepItem({"num_prompts": 2})
+    workload_rows: list[dict[str, object]] = []
+    for level in (1, 2):
+        workload_rows.extend(
+            run_comb_workload(
+                recovered,
+                bench_cmd,
+                serve_comb=ParameterSweepItem(),
+                bench_comb=workload_bench | {"max_concurrency": level},
+                link_vars=[],
+                experiment_dir=workload_dir,
+                num_runs=1,
+                dry_run=False,
+                warmup_num_prompts=0,
+                continue_on_error=False,
+                workload_var="max_concurrency",
+                workload_value=level,
+            )
+        )
+    offline_rows = explore_combs_workloads(
+        serve_cmd=[str(tmp_path / "unavailable-server")],
+        bench_cmd=bench_cmd,
+        after_bench_cmd=[],
+        show_stdout=True,
+        server_ready_timeout=1,
+        serve_params=ParameterSweep([ParameterSweepItem()]),
+        bench_params=ParameterSweep([workload_bench]),
+        link_vars=[],
+        workload_var="max_concurrency",
+        workload_iters=2,
+        experiment_dir=workload_dir,
+        num_runs=1,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=False,
+    )
+    assert offline_rows.to_dict("records") == workload_rows
+    for row in workload_rows:
+        completed = row["completed"]
+        assert isinstance(completed, int)
+        assert completed > 0
 
 
 @pytest.mark.asyncio
