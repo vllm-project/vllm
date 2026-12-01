@@ -145,14 +145,26 @@ def forward_context(dist_init, monkeypatch):
 
 
 class _FakeOp:
-    """Records each call and returns a recognizable output."""
+    """Records each call and returns a recognizable output. Its
+    `gated_rmsnorm` records its calls too and negates its input."""
 
     def __init__(self):
         self.calls = []
+        self.norm_calls = []
+
+    def gated_rmsnorm(self, x, z, weight, eps, out=None, enable_pdl=True):
+        self.norm_calls.append((x, z, weight, eps, out))
+        assert out is not None
+        return out.copy_(-x)
 
     def __call__(self, *args, **kwargs):
         self.calls.append((args, kwargs))
         x, out_rows = args[0], args[10]
+        # The norm's gate is the leading columns of the rows x comes from.
+        z, _, eps = kwargs["gated_norm"]
+        assert z.shape == (x.size(0), HEADS * 64) and z.stride() == x.stride()
+        assert x.data_ptr() - z.data_ptr() == HEADS * 64 * x.element_size()
+        assert eps == 1e-5
         batch = out_rows.size(0)
         tokens = x.size(0) // batch
         values = torch.arange(batch * tokens * HEADS * 64, dtype=x.dtype)
@@ -166,15 +178,19 @@ class _FakeOp:
         return out.copy_(values)
 
 
-@pytest.fixture
-def fake_op(monkeypatch):
-    op = _FakeOp()
+def _install(op: _FakeOp, monkeypatch) -> _FakeOp:
     module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
     module.gdp_conv_replay = op
+    module.gated_rmsnorm = op.gated_rmsnorm
     if "flashinfer" not in sys.modules:
         monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
     monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
     return op
+
+
+@pytest.fixture
+def fake_op(monkeypatch):
+    return _install(_FakeOp(), monkeypatch)
 
 
 def _mixer(
@@ -534,7 +550,10 @@ def test_spec_rows_take_whole_in_proj_rows(forward_context, fake_op):
         assert kwargs["ring_bank"].tolist() == [0, 1]
         assert valid_len.tolist() == [4, 4]
         assert kwargs["null_block_id"] == 0 and kwargs["zero_inactive_out"]
-        assert args[5] is first.gate_params or args[5] is second.gate_params
+        mixer = first if args[5] is first.gate_params else second
+        assert args[5] is mixer.gate_params
+        # The op applies the layer's gated norm.
+        assert kwargs["gated_norm"][1] is mixer.norm.weight
     # The second layer read the committed trackers without committing again.
     assert trackers.hist_len[[5, 7]].tolist() == [5, 3]
     assert torch.equal(core_out.flatten(), torch.arange(8 * HEADS * 64).to(core_out))
@@ -588,8 +607,9 @@ def test_decode_and_prefill_rows_without_spec(
         ),
     )
     trackers.hist_len[5], trackers.prev_query_len[5] = 2, 1
+    projected = _projected(4)
 
-    core_out = _run(first, metadata, _projected(4))
+    core_out = _run(first, metadata, projected)
 
     (args, kwargs) = fake_op.calls[0]
     assert args[0].size(0) == 1 and args[4].tolist() == [5]
@@ -599,7 +619,12 @@ def test_decode_and_prefill_rows_without_spec(
     # Prefilled block 7 starts over; decoded block 5 kept its history.
     assert trackers.hist_len[[5, 7]].tolist() == [hist_len, 0]
     assert trackers.prev_query_len[7] == 0
-    assert torch.all(core_out[1:] == 7.0)
+    # The prefill rows' norm (negating in the fake) ran in place on their gate.
+    ((x, z, weight, _, out),) = fake_op.norm_calls
+    assert x.data_ptr() == out.data_ptr() == core_out[1].data_ptr()
+    assert z.data_ptr() == projected[1].data_ptr() and z.shape == (3, HEADS * 64)
+    assert weight is first.norm.weight
+    assert torch.all(core_out[1:] == -7.0)
 
 
 def test_eager_batches_pad_to_a_captured_size(forward_context, fake_op):
@@ -717,9 +742,12 @@ def test_mixed_steps_place_spec_and_prefill_rows(
         prefill_args[10] is not None,
     )
     assert in_place == (spec_first,) * 4
+    ((_, z, _, _, _),) = fake_op.norm_calls
+    assert torch.equal(z, projected[metadata.non_spec_token_indx, : HEADS * 64])
+    assert (z.data_ptr() == projected[8].data_ptr()) == spec_first
     spec = torch.arange(8 * HEADS * 64).view(8, HEADS, 64).to(core_out)
     assert torch.equal(core_out[metadata.spec_token_indx], spec)
-    assert torch.all(core_out[metadata.non_spec_token_indx] == 7)
+    assert torch.all(core_out[metadata.non_spec_token_indx] == -7)
     assert not core_out[11:].any()
     # The prefilled block starts over.
     assert first.gdp_replay_trackers.hist_len[9] == 0
@@ -742,7 +770,7 @@ def test_padding_requests_take_the_rows_that_follow(
     assert args[4].tolist() == [5, 7, 0, 0]
     spec = torch.arange(8 * HEADS * 64).view(8, HEADS, 64).to(core_out)
     assert torch.equal(core_out[:8], spec)
-    assert torch.all(core_out[8:11] == 7) and not core_out[11:].any()
+    assert torch.all(core_out[8:11] == -7) and not core_out[11:].any()
 
 
 def test_eager_steps_pad_only_to_decode_graph_batches(forward_context):
@@ -782,12 +810,7 @@ def test_one_plan_per_step_serves_every_group_and_layer(forward_context, monkeyp
     i % G): the forward's first GDP layer plans the step once for every group,
     each layer gets its group's blocks and the request's cursors, and every
     layer rounds with its own seed, fresh each step."""
-    op = _SeedRecordingOp()
-    module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
-    module.gdp_conv_replay = op
-    if "flashinfer" not in sys.modules:
-        monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
-    monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
+    op = _install(_SeedRecordingOp(), monkeypatch)
     num_groups, num_layers, num_spec = 4, 10, 3
     tokens = num_spec + 1
     trackers = GdpReplayTrackers()

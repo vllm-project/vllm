@@ -4,11 +4,12 @@
 
 Both paths start from the same post-prefill state (checkpoint and conv taps)
 and run the same MTP verify windows with random acceptance, enough steps for
-several checkpoint flushes. Each step's GDP output must match within the FP16
-checkpoint's tolerance. Two more tests start replay from the real prefill,
-on one rank and from a TP1 prefill into TP2 decode ranks, against an FP32
-prefill over the whole sequence. Needs FlashInfer with `gdp_conv_replay_decode`
-and `cake_gdp`.
+several checkpoint flushes. Each step's output after the gated norm must match
+within the FP16 checkpoint's tolerance. Two more tests start replay from the
+real prefill, on one rank and from a TP1 prefill into TP2 decode ranks, against
+an FP32 prefill over the whole sequence. Replay's gated norm (FlashInfer's) is
+checked against the layer's RMSNormGated. Needs FlashInfer with
+`gdp_conv_replay_decode` and `cake_gdp`.
 """
 
 import sys
@@ -113,16 +114,33 @@ def _returning(metadata: SimpleNamespace):
     return lambda: metadata
 
 
+def _norm_weight(heads: int) -> torch.Tensor:
+    return (1 + 0.5 * torch.randn(heads * 64, device="cuda")).to(torch.bfloat16)
+
+
+def _normed(
+    mixer: NemotronShortcutGDPMixer, core: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    """The layer's RMSNormGated of GDP outputs `core`, gated by the leading
+    columns of their in_proj `rows`; the replay path's output."""
+    num_tokens = core.size(0)
+    flat = core.reshape(num_tokens, mixer.value_dim)
+    normed = mixer.norm(flat, rows[:, : mixer.value_dim])
+    return normed.view(num_tokens, mixer.num_heads, 64)
+
+
 def test_replay_matches_the_cake_decode_path(forward_context):
     torch.manual_seed(0)
     cake, replay = _mixer(False, "gdp_cake"), _mixer(True, "model.layers.0.gdp")
     conv_weight = torch.randn_like(cake.conv1d.weight) * 0.3
     a_log = torch.log(torch.empty(HEADS, device="cuda").uniform_(1, 16))
     dt_bias = torch.randn(HEADS, device="cuda") * 0.5
+    norm_weight = _norm_weight(HEADS)
     for mixer in (cake, replay):
         mixer.conv1d.weight.data.copy_(conv_weight)
         mixer.A_log.data.copy_(a_log)
         mixer.dt_bias.data.copy_(dt_bias)
+        mixer.norm.weight.data.copy_(norm_weight)
 
     # CAKE keeps one block per window token; replay one block per request.
     cake_blocks = 1 + torch.arange(BATCH * TOKENS, dtype=torch.int32, device="cuda")
@@ -161,6 +179,7 @@ def test_replay_matches_the_cake_decode_path(forward_context):
         # The conv update writes its output into its input, so CAKE gets its own
         # copy of the conv columns: `projected` is replay's input too.
         cake._forward(mixed_vkq.clone(), b.clone(), a.clone(), cake_out)
+        cake_out = _normed(cake, cake_out, projected)
         replay_md = _metadata(replay_blocks, num_accepted)
         replay._gdn_metadata = _returning(replay_md)
         replay._forward_replay(projected, replay_out)
@@ -195,6 +214,7 @@ def _shared_weights(heads: int) -> dict[str, torch.Tensor]:
         "conv": torch.randn(conv_dim, 1, 4, device="cuda") * 0.3,
         "a_log": torch.log(torch.empty(heads, device="cuda").uniform_(1, 16)),
         "dt_bias": torch.randn(heads, device="cuda") * 0.5,
+        "norm": _norm_weight(heads),
     }
 
 
@@ -202,6 +222,7 @@ def _load(mixer: NemotronShortcutGDPMixer, weights: dict[str, torch.Tensor]) -> 
     mixer.conv1d.weight.data.copy_(weights["conv"])
     mixer.A_log.data.copy_(weights["a_log"])
     mixer.dt_bias.data.copy_(weights["dt_bias"])
+    mixer.norm.weight.data.copy_(weights["norm"])
 
 
 def _head_conv_channels(heads: int, lo: int, hi: int) -> torch.Tensor:
@@ -265,7 +286,8 @@ def _reference(
     tag: str, heads: int, weights, prompts, steps
 ) -> list[list[torch.Tensor]]:
     """FP32-state prefill over each request's whole sequence (prompt, then every
-    window fully accepted): the outputs every step's window must reproduce."""
+    window fully accepted), then the layer's gated norm: the outputs every
+    step's window must reproduce."""
     ref = _mixer(False, f"gdp_ref_{tag}", heads)
     _load(ref, weights)
     batch = len(prompts)
@@ -274,7 +296,8 @@ def _reference(
         torch.cat([p] + [s[r * TOKENS : (r + 1) * TOKENS] for s in steps])
         for r, p in enumerate(prompts)
     ]
-    conv, b, a = _split_row(ref, torch.cat(seqs))
+    seq_rows = torch.cat(seqs)
+    conv, b, a = _split_row(ref, seq_rows)
     out = ref._prefill(
         conv.contiguous(),
         b.contiguous(),
@@ -286,7 +309,8 @@ def _reference(
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
-    ).view(-1, heads, 64)
+    )
+    out = _normed(ref, out.view(-1, heads, 64), seq_rows)
     loc = _loc([len(s) for s in seqs]).tolist()
     windows = []
     for step in range(len(steps)):
@@ -406,6 +430,7 @@ def test_replay_decodes_a_prefill_from_a_different_tp(forward_context, naive_cut
             "conv": weights["conv"][channels],
             "a_log": weights["a_log"][lo:hi],
             "dt_bias": weights["dt_bias"][lo:hi],
+            "norm": weights["norm"][lo * 64 : hi * 64],
         }
         decode = _replay_mixer(local, f"gdp_decode_r{rank}_{tag}", rank_weights, batch)
         sent = channels
@@ -601,6 +626,84 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context):
         assert not a[BATCH * TOKENS + prompt :].any()
     for a, b in zip(in_place_cache, gathered_cache):
         assert torch.equal(a, b)
+
+
+def _bf16_steps(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """How many BF16 values apart `a` and `b` are, elementwise."""
+
+    def ordered(t: torch.Tensor) -> torch.Tensor:
+        bits = t.view(torch.int16).int()
+        return torch.where(bits < 0, -(bits & 0x7FFF), bits)
+
+    return (ordered(a) - ordered(b)).abs()
+
+
+def test_flashinfers_norm_matches_the_layers_norm(forward_context, monkeypatch):
+    """Under replay the gated norm is FlashInfer's: the op's own on spec rows,
+    `gated_rmsnorm` on prefill rows, and the layer hands the result to out_proj
+    as is. Against the op and the prefill without it followed by the layer's
+    RMSNormGated (eager, Inductor-compiled as vLLM compiles the model, and
+    FLA's Triton kernel), every value is within one BF16 step and at most 1 %
+    differ: the same arithmetic in another order."""
+    import flashinfer.gdp_conv_replay_decode as fi
+
+    torch.manual_seed(3)
+    prompt = 37
+    weights = _shared_weights(HEADS)
+    checkpoint = (torch.randn(BATCH, HEADS, 64, 128, device="cuda") * 0.05).half()
+    taps = torch.randn(BATCH, 3, HEADS * 704, device="cuda").to(torch.bfloat16)
+    tokens = BATCH * TOKENS + prompt
+    rows = torch.randn(tokens, _width(HEADS), device="cuda").mul(4).to(torch.bfloat16)
+    gate = rows[:, : HEADS * 64]
+    gate.copy_(torch.randn_like(gate, dtype=torch.float32).mul(2))
+    gate[:, ::97] = -100.0  # SiLU underflows
+    accepted = torch.full((BATCH,), TOKENS, dtype=torch.int32, device="cuda")
+
+    def mixer(tag: str) -> NemotronShortcutGDPMixer:
+        m = _replay_mixer(HEADS, f"norm_{tag}", weights, BATCH + 1)
+        blocks = 1 + torch.arange(BATCH, device="cuda")
+        m.kv_cache[1][blocks] = checkpoint
+        m.kv_cache[0][blocks, :3] = taps
+        m._gdn_metadata = _returning(_mixed_metadata(BATCH, prompt, accepted))
+        return m
+
+    fused = mixer("fused")
+    out_proj_inputs: list[torch.Tensor] = []
+
+    def out_proj(x: torch.Tensor):
+        out_proj_inputs.append(x.clone())
+        return x, None
+
+    monkeypatch.setattr(fused.out_proj, "forward", out_proj)
+    fused.forward_projected(rows.clone())
+    (normed,) = out_proj_inputs
+
+    plain = mixer("plain")
+    op = fi.gdp_conv_replay
+
+    def op_without_norm(*args, gated_norm=None, **kwargs):
+        return op(*args, **kwargs)
+
+    monkeypatch.setattr(fi, "gdp_conv_replay", op_without_norm)
+    monkeypatch.setattr(fi, "gated_rmsnorm", lambda x, z, w, eps, out: out)
+    core = torch.zeros(tokens, HEADS, 64, dtype=torch.bfloat16, device="cuda")
+    plain._forward_replay(rows.clone(), core)
+    for a, b in zip(fused.kv_cache, plain.kv_cache):
+        assert torch.equal(a, b)
+
+    core = core.view(tokens, HEADS * 64)
+    norm = plain.norm
+    references = {
+        "eager": norm.forward_native(core, gate),
+        "inductor": torch.compile(norm.forward_native)(core, gate),
+        "triton": norm.forward_cuda(core, gate),
+    }
+    for name, ref in references.items():
+        steps = _bf16_steps(normed, ref)
+        differing = float((steps > 0).float().mean())
+        print(f"{name}: max {int(steps.max())} BF16 steps, {differing:.4%} differ")
+        assert int(steps.max()) <= 1, name
+        assert differing <= 0.01, name
 
 
 def _compiled_variants(kernel) -> int | None:

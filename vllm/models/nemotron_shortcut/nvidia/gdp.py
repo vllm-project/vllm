@@ -7,7 +7,9 @@ token. It reuses the GDN attention backend for its metadata and FlashInfer's
 GDP kernels: `gdp_prefill.chunk_gated_delta_product` for prefill and
 `cake_gdp.cake_gated_delta_product_mtp` for decode and speculative verify.
 With `--use-replayssm`, decode and speculative verify run on
-`gdp_conv_replay_decode.gdp_conv_replay` instead (see `gdp_replay.py`).
+`gdp_conv_replay_decode.gdp_conv_replay` instead (see `gdp_replay.py`), which
+also applies the layer's gated norm; prefill rows take the same norm from
+`gdp_conv_replay_decode.gated_rmsnorm`.
 """
 
 import bisect
@@ -225,10 +227,13 @@ def missing_gdp_kernels() -> tuple[str, ...]:
 
 @functools.cache
 def gdp_replay_kernel_missing() -> bool:
-    """Whether FlashInfer's `gdp_conv_replay` cannot be imported."""
+    """Whether FlashInfer's `gdp_conv_replay` or `gated_rmsnorm` cannot be
+    imported."""
     try:
         module = importlib.import_module("flashinfer.gdp_conv_replay_decode")
-        return not hasattr(module, "gdp_conv_replay")
+        return not all(
+            hasattr(module, name) for name in ("gdp_conv_replay", "gated_rmsnorm")
+        )
     except Exception:  # ImportError, or a module failing to load
         return True
 
@@ -445,7 +450,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if self.use_gdp_replayssm and gdp_replay_kernel_missing():
             raise RuntimeError(
                 "--use-replayssm on GDP layers needs FlashInfer's "
-                "gdp_conv_replay_decode.gdp_conv_replay"
+                "gdp_conv_replay_decode.gdp_conv_replay and gated_rmsnorm"
             )
         self.gate_params: torch.Tensor | None = None
         if self.use_gdp_replayssm:
@@ -474,6 +479,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             norm_before_gate=False,
         )
         set_weight_attrs(self.norm.weight, {"weight_loader": sharded_weight_loader(0)})
+        if self.use_gdp_replayssm:
+            # FlashInfer applies the norm; like A_log, its weight goes to a
+            # CuTe-DSL kernel, which cannot DLPack-export a tensor that
+            # requires grad.
+            self.norm.weight.requires_grad_(False)
         self.out_proj = RowParallelLinear(
             value_dim,
             config.hidden_size,
@@ -547,7 +557,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
     def forward_projected(self, projected: torch.Tensor) -> torch.Tensor:
         # Only the conv and the recurrence need the mamba metadata, so only they
-        # sit in the opaque op; inductor fuses the projections' glue and the norm.
+        # sit in the opaque op; inductor fuses the projections' glue and, off
+        # the replay path, the norm.
         num_tokens = projected.size(0)
         gate, mixed_vkq, b, a = projected.split(
             [
@@ -566,30 +577,29 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             dtype=projected.dtype,
             device=projected.device,
         )
-        # The GDP op splits the graph and `gate` crosses it into the next piece; a
-        # copy gives it the stride that piece was compiled for, since inductor may
-        # pad the projection's rows when their width is not a multiple of 8. A
-        # replay layer's rows always are (772 values per head, an even number of
-        # heads), so its norm reads the gate from the projection itself.
-        if not self.use_gdp_replayssm:
-            gate = gate.clone()
         if self.use_gdp_replayssm:
-            # The replay op reads the decay logits from the projection itself.
+            # The replay op reads the decay logits and the gate from the
+            # projection itself, and its output is already the gated norm's.
             if self.g_clamp_value is not None:
                 a.copy_(self.clamp_decay_input(a))
             torch.ops.vllm.nemotron_shortcut_gdp(
                 projected, None, None, core_out, self.prefix
             )
-        else:
-            if self.g_clamp_value is not None:
-                a = self.clamp_decay_input(a)
-            # `clone`, not `contiguous`: a single token leaves b/a as one-row views
-            # into the projection, which `contiguous` keeps as-is, and the GDP
-            # kernels need them 16-byte aligned. Copying here lets inductor fuse
-            # the copies.
-            torch.ops.vllm.nemotron_shortcut_gdp(
-                mixed_vkq, b.clone(), a.clone(), core_out, self.prefix
-            )
+            output, _ = self.out_proj(core_out.reshape(num_tokens, self.value_dim))
+            return output
+        # The GDP op splits the graph and `gate` crosses it into the next piece; a
+        # copy gives it the stride that piece was compiled for, since inductor may
+        # pad the projection's rows when their width is not a multiple of 8.
+        gate = gate.clone()
+        if self.g_clamp_value is not None:
+            a = self.clamp_decay_input(a)
+        # `clone`, not `contiguous`: a single token leaves b/a as one-row views
+        # into the projection, which `contiguous` keeps as-is, and the GDP
+        # kernels need them 16-byte aligned. Copying here lets inductor fuse
+        # the copies.
+        torch.ops.vllm.nemotron_shortcut_gdp(
+            mixed_vkq, b.clone(), a.clone(), core_out, self.prefix
+        )
         core_out = self.norm(core_out.reshape(num_tokens, self.value_dim), gate)
         output, _ = self.out_proj(core_out)
         return output
@@ -624,11 +634,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         return metadata if isinstance(metadata, GDNAttentionMetadata) else None
 
     def _forward_replay(self, projected: torch.Tensor, core_out: torch.Tensor) -> None:
-        """GDP with FlashInfer's `gdp_conv_replay` for decode and spec-verify rows.
+        """GDP and the gated norm, with FlashInfer's `gdp_conv_replay` for
+        decode and spec-verify rows.
 
         Decode rows take the op on whole in_proj rows (it slices the conv
-        channels and gate logits itself); prefill rows take the regular prefill
-        and reset their trackers. A row with replay history never reaches the
+        channels, gate logits and norm gate itself); prefill rows take the
+        regular prefill and FlashInfer's `gated_rmsnorm`, and reset their
+        trackers. A row with replay history never reaches the
         prefill path: GDP replay requires spec decode, so every decoding row is
         a spec row, and the metadata builder sends every prefilling row to
         prefill. Plain decode rows appear only in warmup batches.
@@ -859,7 +871,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     ) -> torch.Tensor:
         """Run `gdp_conv_replay` on whole in_proj rows, `step.tokens` per
         request, with the step's planned inputs; returns the live requests'
-        output rows.
+        output rows, after the gated norm.
 
         The padding requests take the rows of `rows` past the live ones, which
         the op does not read, or zero rows if `rows` ends first. When `out` has
@@ -905,9 +917,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             silu="tanh",
             ring_bank=step.ring_bank,
             null_block_id=NULL_BLOCK_ID,
-            # The norm and out_proj read every row, padding included.
+            # out_proj reads every row, padding included.
             zero_inactive_out=True,
             out=op_out,
+            # The gate is the leading columns of the rows the op reads.
+            gated_norm=(rows[:, : self.value_dim], self.norm.weight, self.norm.eps),
         )
         result = result.view(-1, self.num_heads, self.head_dim)[:live]
         if out is not None and op_out is None:
@@ -924,12 +938,18 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         resets: bool,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """The regular prefill on whole in_proj rows, into `out` if given;
-        then, with `resets` (the group's first GDP layer this step), zero the
-        trackers of the prefilled blocks, whose checkpoint is now the
-        post-prompt state and whose conv rows 0..2 hold the last three prompt
-        inputs."""
-        _, mixed_vkq, b, a = rows.split(
+        """The regular prefill on whole in_proj rows and the gated norm, into
+        `out` if given; then, with `resets` (the group's first GDP layer this
+        step), zero the trackers of the prefilled blocks, whose checkpoint is
+        now the post-prompt state and whose conv rows 0..2 hold the last three
+        prompt inputs.
+
+        The norm is FlashInfer's `gated_rmsnorm`, the kernel and arithmetic of
+        the replay op's own norm, so prefill and decode rows take the same
+        norm."""
+        from flashinfer.gdp_conv_replay_decode import gated_rmsnorm
+
+        gate, mixed_vkq, b, a = rows.split(
             [
                 self.value_dim,
                 self.conv_dim,
@@ -953,6 +973,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             conv_metadata,
             out,
         )
+        gated_rmsnorm(out, gate, self.norm.weight, self.norm.eps, out=out)
         if resets:
             assert self.gdp_replay_trackers is not None
             self.gdp_replay_trackers.reset(state_indices)
@@ -1329,7 +1350,8 @@ def nemotron_shortcut_gdp(
 ) -> None:
     """The GDP conv and recurrence. `x` is the conv input (`mixed_vkq`) with
     its `b` and `a`, or, under `--use-replayssm`, the whole in_proj output
-    with no `b` and `a`: the replay op slices them itself."""
+    with no `b` and `a`: the replay op slices them itself, and `core_out`
+    then holds the gated norm's output."""
     self = get_forward_context().no_compile_layers[layer_name]
     if b is None or a is None:
         self._forward_replay(x, core_out)
