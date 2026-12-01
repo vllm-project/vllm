@@ -20,26 +20,17 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-W4A8_MOE_SYMBOLS = ("moe_w4a8_prepack", "moe_gemm_w4a8")
-W4A16_DECODE_SYMBOLS = ("moe_gemm_decode",)
 _MOE_AUTO_DECODE_MAX_TOTAL_TOKENS = 128
 
 
-def _has_ark_symbols(is_ark_available: bool, ark, symbols: tuple[str, ...]) -> bool:
+def has_ark_w4a8_moe_kernel(is_ark_available: bool, ark) -> bool:
+    symbols = ("moe_w4a8_prepack", "moe_gemm_w4a8", "moe_gemm_decode")
     xpu_lib = getattr(ark, "xpu_lib", None) if ark is not None else None
     return (
         is_ark_available
         and ark is not None
         and xpu_lib is not None
         and all(hasattr(ark, symbol) and hasattr(xpu_lib, symbol) for symbol in symbols)
-    )
-
-
-def has_ark_w4a8_moe_kernel(is_ark_available: bool, ark) -> bool:
-    return _has_ark_symbols(
-        is_ark_available,
-        ark,
-        W4A8_MOE_SYMBOLS + W4A16_DECODE_SYMBOLS,
     )
 
 
@@ -83,68 +74,39 @@ def _moe_phase_rows(num_rows: int, top_k: int) -> tuple[tuple[int, int, bool], .
     return ((0, num_rows, num_rows * top_k > _MOE_AUTO_DECODE_MAX_TOTAL_TOKENS),)
 
 
-def _effective_moe_group_size(
-    layer_config: "INCLayerConfig",
-    hidden_size: int,
-    intermediate_size: int,
-    prefix: str,
-) -> int:
-    group_size = layer_config.group_size
-    assert isinstance(group_size, int), "WNA16 only supports integer group_size."
-    while intermediate_size % group_size or hidden_size % group_size:
-        group_size //= 2
-        if group_size < 32:
-            raise NotImplementedError(
-                "VLLM_XPU_INC_WNA16_BACKEND=w4a8 requires hidden and "
-                "intermediate sizes divisible by a derived group size of at "
-                f"least 32. Layer: {prefix}."
-            )
-    return group_size
-
-
-def check_xpu_moe_w4a8_supported(
+def check_ark_moe_w4a8_supported(
     layer: "torch.nn.Module",
     layer_config: "INCLayerConfig",
     prefix: str,
-) -> int:
+) -> None:
     moe_config = layer.moe_config
     hidden_size = moe_config.hidden_dim
     intermediate_size = moe_config.intermediate_size_per_partition
-    group_size = _effective_moe_group_size(
-        layer_config,
-        hidden_size,
-        intermediate_size,
-        prefix,
-    )
+    group_size = layer_config.group_size
+    assert isinstance(group_size, int), "WNA16 only supports integer group_size."
+    backend = "ARK W4A8 MoE (VLLM_XPU_INC_WNA16_BACKEND=ark)"
+    while group_size > 0 and (
+        hidden_size % group_size or intermediate_size % group_size
+    ):
+        group_size //= 2
+        if group_size < 32:
+            raise NotImplementedError(
+                f"{backend} requires hidden and intermediate sizes divisible "
+                f"by a derived group size of at least 32. Layer: {prefix}."
+            )
 
-    if group_size <= 0 or group_size % 8 != 0:
+    if group_size <= 0 or group_size % 8:
         raise NotImplementedError(
-            "VLLM_XPU_INC_WNA16_BACKEND=w4a8 requires a MoE group size that "
-            f"is a positive multiple of 8, got {group_size}. Layer: {prefix}."
+            f"{backend} requires a positive group size divisible by 8, "
+            f"got {group_size}. Layer: {prefix}."
         )
 
-    gemm_shapes = (
-        (
-            "w13",
-            moe_config.w13_num_shards * intermediate_size,
-            hidden_size,
-        ),
-        ("w2", hidden_size, intermediate_size),
-    )
-    for name, out_features, in_features in gemm_shapes:
-        if out_features % 16 != 0 or in_features % 64 != 0:
-            raise NotImplementedError(
-                "VLLM_XPU_INC_WNA16_BACKEND=w4a8 requires MoE GEMM shapes "
-                "with N multiple of 16 and K multiple of 64, got "
-                f"{name}: N={out_features}, K={in_features}. Layer: {prefix}."
-            )
-        if in_features % group_size != 0:
-            raise NotImplementedError(
-                "VLLM_XPU_INC_WNA16_BACKEND=w4a8 requires K to be divisible "
-                f"by group_size, got {name}: K={in_features}, "
-                f"group_size={group_size}. Layer: {prefix}."
-            )
-    return group_size
+    if hidden_size % 64 or intermediate_size % 64:
+        raise NotImplementedError(
+            f"{backend} requires hidden and per-partition intermediate sizes "
+            f"divisible by 64, got hidden_size={hidden_size}, "
+            f"intermediate_size_per_partition={intermediate_size}. Layer: {prefix}."
+        )
 
 
 class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
@@ -200,7 +162,8 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
         packed: tuple[torch.Tensor, torch.Tensor, int],
         previous: tuple[torch.Tensor, torch.Tensor, int] | None,
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        fresh = self._prepack_w4a8_moe_weight(packed)
+        qweight, scales, group_size = packed
+        fresh = self.ark.moe_w4a8_prepack(qweight, scales, group_size=group_size)
         if previous is None:
             return fresh
         if previous[2] != fresh[2] or any(
@@ -212,17 +175,6 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
         previous[0].copy_(fresh[0])
         previous[1].copy_(fresh[1])
         return previous
-
-    def _prepack_w4a8_moe_weight(
-        self,
-        packed: tuple[torch.Tensor, torch.Tensor, int],
-    ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        qweight, scales, group_size = packed
-        return self.ark.moe_w4a8_prepack(
-            qweight,
-            scales,
-            group_size=group_size,
-        )
 
     def _apply_w4a8_moe_prefill(
         self,

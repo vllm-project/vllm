@@ -178,7 +178,7 @@ class INCWna16Scheme(INCScheme):
                 if backend == "ark":
                     from .inc_w4a8_moe import (
                         INCARKW4A8MoEMethod,
-                        check_xpu_moe_w4a8_supported,
+                        check_ark_moe_w4a8_supported,
                         has_ark_w4a8_moe_kernel,
                     )
 
@@ -191,7 +191,7 @@ class INCWna16Scheme(INCScheme):
                         )
                     else:
                         try:
-                            check_xpu_moe_w4a8_supported(layer, layer_config, prefix)
+                            check_ark_moe_w4a8_supported(layer, layer_config, prefix)
                         except NotImplementedError as exc:
                             logger.debug(
                                 "ARK W4A8 MoE is unsupported for layer %s; "
