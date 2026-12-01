@@ -222,6 +222,13 @@ The Realtime API provides WebSocket-based streaming audio transcription, allowin
 !!! note
     To use the Realtime API, please install with extra audio dependencies using `uv pip install vllm[audio]`.
 
+Browser WebSocket connections are limited to the server's own origin by default.
+To connect from a browser app on another origin, add the app's origin to
+`--allowed-origins`. Preserve the `Origin` header through any reverse proxy.
+If the proxy changes the request scheme or Host seen by vLLM, add the public
+browser origin to the allowlist. Native clients that omit `Origin` can connect
+subject to the server's authentication settings.
+
 ### Audio Format
 
 Audio must be sent as base64-encoded PCM16 audio at 16kHz sample rate, mono channel.
