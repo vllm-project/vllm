@@ -168,8 +168,14 @@ class BeamXpuNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
                 "Beam on XPU runs its NVFP4 experts with bf16 activations; "
                 "NVFP4 activation overrides are not supported."
             )
-        # Select the emulation backend explicitly (the shared oracle has no
-        # automatic NVFP4 MoE choice on XPU), keeping the layer's config.
+        if moe_config.moe_backend != "auto":
+            raise NotImplementedError(
+                "Beam on XPU runs its NVFP4 experts on its own W4A16 Triton "
+                f"kernel; --moe-backend={moe_config.moe_backend} is not "
+                "supported (leave it unset)."
+            )
+        # Take the emulation backend's weight handling (the shared oracle has
+        # no automatic NVFP4 MoE choice on XPU), keeping the layer's config.
         super().__init__(
             quant_config,
             dataclasses.replace(moe_config, moe_backend="emulation"),

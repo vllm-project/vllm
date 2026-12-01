@@ -140,9 +140,9 @@ def _modelopt_nvfp4_config() -> ModelOptNvFp4Config:
     )
 
 
-def _moe_layer(quant_config, experts: int, inter: int):
+def _moe_layer(quant_config, experts: int, inter: int, vllm_config=None):
     """A routed-experts layer as a model builds it, on `quant_config`."""
-    vllm_config = VllmConfig()
+    vllm_config = vllm_config or VllmConfig()
     vllm_config.compilation_config.static_forward_context = {}
     with set_current_vllm_config(vllm_config), set_forward_context(None, vllm_config):
         return FusedMoEFactory(
@@ -183,6 +183,8 @@ def test_beam_nvfp4_experts_match_reference(inter, tokens):
     w2, w2_scale, w2_gs = random_nvfp4(experts, HIDDEN, inter)
     routed.w13_weight.copy_(w13)
     routed.w13_weight_scale.copy_(w13_scale)
+    # One global scale for gate and up: the shared ModelOpt loader keeps only
+    # the first (with a warning), on every platform.
     routed.w13_weight_scale_2.copy_(w13_gs[:, None].expand(-1, 2))
     routed.w2_weight.copy_(w2)
     routed.w2_weight_scale.copy_(w2_scale)
@@ -230,3 +232,44 @@ def test_non_beam_modelopt_nvfp4_experts_fail_loud():
     backend: building it raises, naming the opt-in."""
     with pytest.raises(NotImplementedError, match="--moe-backend emulation"):
         _moe_layer(_modelopt_nvfp4_config(), 16, 2560)
+
+
+@pytest.mark.usefixtures("dist_init")
+def test_beam_nvfp4_experts_reject_moe_backend():
+    """Beam's XPU experts run their own kernel: a `--moe-backend` other than
+    `auto` raises instead of being ignored."""
+    from vllm.models.beam.xpu.nvfp4 import beam_nvfp4_quant_config
+
+    vllm_config = VllmConfig()
+    vllm_config.kernel_config.moe_backend = "emulation"
+    with pytest.raises(NotImplementedError, match="--moe-backend=emulation"):
+        _moe_layer(
+            beam_nvfp4_quant_config(_modelopt_nvfp4_config()), 16, 2560, vllm_config
+        )
+
+
+@pytest.mark.usefixtures("dist_init")
+def test_modelopt_nvfp4_linear_fails_loud():
+    """XPU has no NVFP4 linear kernel: a quantized `modelopt_fp4` linear layer
+    raises at construction, an excluded one builds unquantized."""
+    from vllm.model_executor.layers.linear import (
+        ReplicatedLinear,
+        UnquantizedLinearMethod,
+    )
+
+    config = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=["model.layers.3.self_attn*"],
+    )
+    with set_current_vllm_config(VllmConfig()):
+        with pytest.raises(
+            NotImplementedError, match="linear layers have no kernel on XPU"
+        ):
+            ReplicatedLinear(
+                256, 256, quant_config=config, prefix="model.layers.3.mlp.proj"
+            )
+        excluded = ReplicatedLinear(
+            256, 256, quant_config=config, prefix="model.layers.3.self_attn.o_proj"
+        )
+    assert isinstance(excluded.quant_method, UnquantizedLinearMethod)

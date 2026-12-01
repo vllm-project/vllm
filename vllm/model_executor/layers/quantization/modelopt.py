@@ -3128,6 +3128,20 @@ def select_linear_kernel(
             config, w_q_param_name="weight", w_s_param_name="weight_scale"
         )
     if w.dtype == FP4_DTYPE:
+        if current_platform.is_xpu():
+            from vllm.model_executor.layers.quantization.online.requantization import (
+                is_requantization_source,
+            )
+
+            # No NVFP4 linear kernel on XPU (`_POSSIBLE_NVFP4_KERNELS`): say so
+            # instead of an empty selection error, or the unvalidated emulation
+            # kernel under VLLM_BATCH_INVARIANT.
+            if not is_requantization_source():
+                raise NotImplementedError(
+                    "ModelOpt NVFP4 linear layers have no kernel on XPU; only "
+                    "checkpoints whose NVFP4 layers are all routed experts of a "
+                    "model with its own XPU experts (Beam) load."
+                )
         # W4A16 (activation is None) → use_a16=True, auto prefers FlashInfer
         # CuTe-DSL backend on SM100/103 when available and Marlin otherwise,
         # and honors --linear-backend (#50273); W4A4 → use_a16=False.

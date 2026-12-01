@@ -8,7 +8,7 @@ candidate selector rescores the top-k tokens at each block position against
 the token before it. The drafter shares the target's embeddings and LM head.
 
 Nothing here is torch-compiled. The DFlash speculator captures the whole draft
-step (decoder layers, candidate head and selector) in its own CUDA graphs, and
+step (decoder layers, candidate head and selector) in its own device graphs, and
 the context K/V precompute runs eagerly as a few fused kernels.
 
 Intel XPU copy of `vllm/models/beam/amd/dflash2.py` at 8d6dfa4a69.

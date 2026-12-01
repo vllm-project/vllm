@@ -4,7 +4,8 @@
 
 XPU-only module (no counterpart in `nvidia/` or `amd/`): a copy of
 `fused_moe_nvfp4_emulation_kernel` and its launcher from
-`vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py`, adapted
+`vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py` at
+8d6dfa4a69, adapted
 for Intel GPU: W4A16 only (bf16 activations, no activation QDQ), a split-dots
 path for small batches, a tensor-descriptor load of the packed weight tile
 (`USE_TD`, RFC vllm-project/vllm#42545) and tiles autotuned per path with the
