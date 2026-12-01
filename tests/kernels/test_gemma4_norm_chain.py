@@ -43,7 +43,9 @@ def test_norm_chain(tokens, hidden, quant):
     torch.testing.assert_close(x1, x1_ref, atol=0.07, rtol=1e-2)
     y_ref = _rms(x1, w_pf).float()
     if quant:
-        torch.testing.assert_close(y.float() * ys, y_ref, atol=0.05 * y_ref.abs().max(), rtol=0.1)
+        torch.testing.assert_close(
+            y.float() * ys, y_ref, atol=0.05 * y_ref.abs().max(), rtol=0.1
+        )
     else:
         torch.testing.assert_close(y.float(), y_ref, atol=0.07, rtol=1e-2)
 

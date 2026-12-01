@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Per-token x per-channel FP8 GEMM through AITER's FlyDSL preshuffle kernels
-for the token counts where hipBLASLt's row-wise ``torch._scaled_mm`` is far from
-the roofline (decode and small prefill chunks), keeping ``torch._scaled_mm``
-for the rest.  Tuned per (N, K) and token-count range in ``_CONFIGS``; a shape
+for the token counts where hipBLASLt's row-wise `torch._scaled_mm` is far from
+the roofline (decode and small prefill chunks), keeping `torch._scaled_mm`
+for the rest.  Tuned per (N, K) and token-count range in `_CONFIGS`; a shape
 without an entry is not handled by this kernel (the row-wise torch kernel
 takes it).  Needs a second, 16x16 pre-shuffled copy of the weight.
 """
@@ -23,7 +23,8 @@ from .ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
 
 logger = init_logger(__name__)
 
-# (tile_m, tile_n, tile_k, use_async_copy, waves_per_eu, xcd_swizzle, lds_stage, split_k)
+# (tile_m, tile_n, tile_k, use_async_copy, waves_per_eu, xcd_swizzle, lds_stage,
+# split_k)
 _Cfg = tuple[int, int, int, int, int, int, int, int]
 
 # (N, K) -> [(max_tokens, cfg or None), ...] ascending: the first entry with
@@ -141,7 +142,9 @@ def _flydsl_ptpc_gemm_impl(
             )
         except Exception as e:
             _hipb_failed.add((m, n, k))
-            logger.warning_once("hipBLASLt solution %d failed for M=%d N=%d K=%d: %s", sol, m, n, k, e)
+            logger.warning_once(
+                "hipBLASLt solution %d failed for M=%d N=%d K=%d: %s", sol, m, n, k, e
+            )
     cfg = _lookup(m, n, k)
     if cfg is None:
         return torch._scaled_mm(
@@ -191,7 +194,6 @@ _MX_DOWN = (2560, 10240)
 _MX_UNIT_SCALES: dict[tuple, torch.Tensor] = {}
 
 
-
 def _mx_unit_scale(device: torch.device, n: int, k: int) -> torch.Tensor:
     key = (device, n, k)
     t = _MX_UNIT_SCALES.get(key)
@@ -225,10 +227,16 @@ def _flydsl_gelu_mlp_mx_impl(
         from aiter.ops.flydsl.gemm_a8w8_gelu_mx import flydsl_gate_up_gelu_mx_dec
         from aiter.ops.flydsl.gemm_mxfp8_down_ws import flydsl_mx_down_ws
 
-        act = torch.empty((-(-m // 16) * 16 * inter,), dtype=x_q.dtype, device=x_q.device)
-        act_sc = torch.empty(-(-m // 256) * 256 * (inter // 32), dtype=torch.uint8, device=x_q.device)
+        act = torch.empty(
+            (-(-m // 16) * 16 * inter,), dtype=x_q.dtype, device=x_q.device
+        )
+        act_sc = torch.empty(
+            -(-m // 256) * 256 * (inter // 32), dtype=torch.uint8, device=x_q.device
+        )
         flydsl_gate_up_gelu_mx_dec(x_q, w1_il_dec, x_s, w1_s_il_dec, act, act_sc)
-        out = torch.empty((m, w2_shuffled.shape[0]), dtype=torch.bfloat16, device=x_q.device)
+        out = torch.empty(
+            (m, w2_shuffled.shape[0]), dtype=torch.bfloat16, device=x_q.device
+        )
         flydsl_mx_down_ws(act, act_sc, w2_shuffled, w2_s.reshape(-1), out)
         return out
     if m >= envs.VLLM_ROCM_FLYDSL_MX_MLP_MIN_TOKENS:
@@ -242,7 +250,9 @@ def _flydsl_gelu_mlp_mx_impl(
             -(-m // 256) * 256 * (inter // 32), dtype=torch.uint8, device=x_q.device
         )
         flydsl_gate_up_gelu_mx(x_q, w1_il, x_s, w1_s_il, act, act_sc)
-        out = torch.empty((m, w2_shuffled.shape[0]), dtype=torch.bfloat16, device=x_q.device)
+        out = torch.empty(
+            (m, w2_shuffled.shape[0]), dtype=torch.bfloat16, device=x_q.device
+        )
         flydsl_mx_down(act, act_sc, w2_shuffled, w2_unit, w2_s.reshape(-1), out)
         return out
     from vllm.model_executor.layers.fusion.gelu_tanh_mul_fp8_quant import (
@@ -409,7 +419,9 @@ class FlyDSLPerTokenFp8ScaledMMLinearKernel(RowWiseTorchFP8ScaledMMLinearKernel)
                 f"{w_name}_scale_il", torch.nn.Parameter(w_s_il, requires_grad=False)
             )
             if envs.VLLM_ROCM_FLYDSL_MX_MLP_DECODE_MIN_TOKENS:
-                from aiter.ops.flydsl.gemm_a8w8_gelu_mx import prepare_gate_up_weight_dec
+                from aiter.ops.flydsl.gemm_a8w8_gelu_mx import (
+                    prepare_gate_up_weight_dec,
+                )
 
                 w_il_dec, w_s_il_dec = prepare_gate_up_weight_dec(
                     w.t().contiguous(), getattr(layer, w_s_name).reshape(-1)
@@ -421,7 +433,8 @@ class FlyDSLPerTokenFp8ScaledMMLinearKernel(RowWiseTorchFP8ScaledMMLinearKernel)
                 f"{w_name}_il_dec", torch.nn.Parameter(w_il_dec, requires_grad=False)
             )
             layer.register_parameter(
-                f"{w_name}_scale_il_dec", torch.nn.Parameter(w_s_il_dec, requires_grad=False)
+                f"{w_name}_scale_il_dec",
+                torch.nn.Parameter(w_s_il_dec, requires_grad=False),
             )
 
     def apply_weights(
@@ -444,7 +457,9 @@ class FlyDSLPerTokenFp8ScaledMMLinearKernel(RowWiseTorchFP8ScaledMMLinearKernel)
 
         x_2d = x_data.view(-1, x_data.shape[-1])
         output_shape = [*orig_shape[:-1], w.shape[1]]
-        out_dtype = orig_dtype if self.config.out_dtype is None else self.config.out_dtype
+        out_dtype = (
+            orig_dtype if self.config.out_dtype is None else self.config.out_dtype
+        )
 
         x_2d_q = x_2d
         if qa is None:
@@ -459,8 +474,8 @@ class FlyDSLPerTokenFp8ScaledMMLinearKernel(RowWiseTorchFP8ScaledMMLinearKernel)
                 bias=bias,
                 output_shape=output_shape,
             )
-        if x_s.dim() == 1:
-            x_s = x_s.view(-1, 1)
+        if x_s.dim() == 1:  # type: ignore[union-attr]
+            x_s = x_s.view(-1, 1)  # type: ignore[union-attr]
         output = torch.ops.vllm.rocm_flydsl_ptpc_fp8_gemm(
             x_2d_q, w, w_shuffled, x_s, w_s
         )
@@ -484,7 +499,8 @@ def _gelu_mlp_mx_layers(gate_up_proj, down_proj, act_fn):
     if w1_il is None or getattr(gate_up_proj, "bias", None) is not None:
         return None
     if not isinstance(k2, FlyDSLPerTokenFp8ScaledMMLinearKernel):
-        # FP8 gate_up with a bf16 down_proj: bf16 GeLU*up epilogue, the down GEMM stays the layer's own
+        # FP8 gate_up with a bf16 down_proj: bf16 GeLU*up epilogue; the down
+        # GEMM stays the layer's own.
         if not envs.VLLM_ROCM_FLYDSL_GATEUP_BF16 or k2 is not None:
             return None
         w2 = getattr(down_proj, "weight", None)
@@ -509,26 +525,31 @@ def _gelu_mlp_mx_layers(gate_up_proj, down_proj, act_fn):
 
 
 def gelu_mlp_mx_supported(gate_up_proj, down_proj, act_fn) -> bool:
-    """True when maybe_fused_gelu_mlp_mx takes a bf16 activation through the FlyDSL MX MLP."""
+    """Whether `maybe_fused_gelu_mlp_mx` supports a bf16 activation."""
     return _gelu_mlp_mx_layers(gate_up_proj, down_proj, act_fn) is not None
 
 
 def maybe_fused_gelu_mlp_mx(
     gate_up_proj, down_proj, act_fn, x: torch.Tensor | None, x_quant=None
 ):
-    """The gated MLP ``down(gelu_tanh(gate) * up)`` of two FP8 per-token/per-channel layers through the FlyDSL
-    fused gate_up + MX-quant and MX down kernels for prefill-size token counts (smaller ones keep the unfused
-    path inside the op). Returns None when the layers or the activation do not qualify. ``x_quant`` is an
-    already quantized (fp8 data, per-token scale) activation, used instead of quantizing ``x``."""
+    """Fuse two FP8 per-token/per-channel layers through the FlyDSL MX MLP.
+
+    Computes the gated MLP `down(gelu_tanh(gate) * up)` for prefill-size token
+    counts; smaller ones keep the unfused path inside the op. Returns None when
+    the layers or activation do not qualify. `x_quant` is an already quantized
+    (fp8 data, per-token scale) activation, used instead of quantizing `x`.
+    """
     layers = _gelu_mlp_mx_layers(gate_up_proj, down_proj, act_fn)
-    if layers is None or (x_quant is None and x.dtype != torch.bfloat16):
+    if layers is None or (
+        x_quant is None and x.dtype != torch.bfloat16  # type: ignore[union-attr]
+    ):
         return None
     k1, k2, w1_name, w2_name, w1_il, w2_sh = layers
     w1, w1_s, x_s, x_s_ub = k1._get_layer_params(gate_up_proj)
     if x_quant is not None:
         x_q, x_s = x_quant
     else:
-        x_2d = x.view(-1, x.shape[-1])
+        x_2d = x.view(-1, x.shape[-1])  # type: ignore[union-attr]
         x_q, x_s = k1.quant_fp8(x_2d, x_s, x_s_ub)
     if x_s.dim() == 1:
         x_s = x_s.view(-1, 1)
