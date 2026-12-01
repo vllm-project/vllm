@@ -567,7 +567,8 @@ def test_control_client_rediscovers_topology_after_peer_restart(
             assert not thread.is_alive()
 
 
-def test_control_client_does_not_cache_stale_discovery() -> None:
+@pytest.mark.parametrize("invalidated", ["base", "shard", "unrelated"])
+def test_control_client_invalidation_during_discovery(invalidated: str) -> None:
     ready: queue.Queue[int | Exception] = queue.Queue(maxsize=1)
     stop = threading.Event()
     first_request_received = threading.Event()
@@ -618,9 +619,20 @@ def test_control_client_does_not_cache_stale_discovery() -> None:
 
                 # Model the monitored-peer teardown while the real request is
                 # in flight; its eventual reply belongs to the old topology.
-                client._invalidate_topology(address)
+                endpoint = {
+                    "base": address,
+                    "shard": f"{host}:19020",
+                    "unrelated": f"{host}:19024",
+                }[invalidated]
+                client._invalidate_topology(endpoint)
                 allow_first_reply.set()
-                assert discovery.result(timeout=5) is None
+                result = discovery.result(timeout=5)
+                if invalidated == "unrelated":
+                    assert result == [f"{host}:19020", f"{host}:19021"]
+                    assert client.discover_shards(address) == result
+                    assert request_count[0] == 1
+                    return
+                assert result is None
 
             assert client.discover_shards(address) == [
                 f"{host}:19022",

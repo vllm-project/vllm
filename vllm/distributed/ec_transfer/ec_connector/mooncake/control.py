@@ -76,8 +76,9 @@ class ControlClient:
         self._closed = False
         self._topologies: OrderedDict[str, tuple[str, ...]] = OrderedDict()
         self._topologies_lock = threading.Lock()
-        self._topology_generations: dict[str, int] = {}
-        self._topology_discoveries: dict[str, int] = {}
+        self._topology_sequence = 0
+        self._active_discoveries: set[int] = set()
+        self._endpoint_invalidations: OrderedDict[str, int] = OrderedDict()
         self._ready = threading.Event()
         self._startup_error: Exception | None = None
         self._thread = threading.Thread(
@@ -430,13 +431,12 @@ class ControlClient:
                 for base_addr, shards in self._topologies.items()
                 if base_addr == addr or addr in shards
             }
-            affected.add(addr)
             for base_addr in affected:
-                self._topologies.pop(base_addr, None)
-                if self._topology_discoveries.get(base_addr, 0):
-                    self._topology_generations[base_addr] = (
-                        self._topology_generations.get(base_addr, 0) + 1
-                    )
+                del self._topologies[base_addr]
+            if self._active_discoveries:
+                self._topology_sequence += 1
+                self._endpoint_invalidations[addr] = self._topology_sequence
+                self._endpoint_invalidations.move_to_end(addr)
 
     def discover_shards(self, base_addr: str) -> list[str] | None:
         with self._topologies_lock:
@@ -444,10 +444,9 @@ class ControlClient:
             if shards is not None:
                 self._topologies.move_to_end(base_addr)
                 return list(shards)
-            generation = self._topology_generations.get(base_addr, 0)
-            self._topology_discoveries[base_addr] = (
-                self._topology_discoveries.get(base_addr, 0) + 1
-            )
+            self._topology_sequence += 1
+            started = self._topology_sequence
+            self._active_discoveries.add(started)
 
         discovered_shards: tuple[str, ...] | None = None
         try:
@@ -468,7 +467,10 @@ class ControlClient:
             result = None
             if (
                 discovered_shards is not None
-                and self._topology_generations.get(base_addr, 0) == generation
+                and all(
+                    self._endpoint_invalidations.get(endpoint, 0) < started
+                    for endpoint in (base_addr, *discovered_shards)
+                )
             ):
                 cached_shards = self._topologies.get(base_addr)
                 if cached_shards is not None:
@@ -480,12 +482,13 @@ class ControlClient:
                         self._topologies.popitem(last=False)
                     result = list(discovered_shards)
 
-            active_discoveries = self._topology_discoveries[base_addr] - 1
-            if active_discoveries:
-                self._topology_discoveries[base_addr] = active_discoveries
-            else:
-                self._topology_discoveries.pop(base_addr, None)
-                self._topology_generations.pop(base_addr, None)
+            self._active_discoveries.remove(started)
+            oldest = min(self._active_discoveries, default=self._topology_sequence + 1)
+            # Earlier invalidations cannot affect any remaining discovery.
+            while self._endpoint_invalidations:
+                if next(iter(self._endpoint_invalidations.values())) >= oldest:
+                    break
+                self._endpoint_invalidations.popitem(last=False)
             return result
 
     def close(self) -> None:
