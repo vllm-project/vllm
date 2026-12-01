@@ -153,20 +153,20 @@ In the above diagram, each of the dotted boxes corresponds to a separate launch 
 
 In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. Cross-DP prefill hold coordinates all ranks to briefly hold prefills and release them together in aligned mixed steps, improving decode interactivity (ITL) while bounding how long each hold lasts.
 
-Disabled by default (`--prefill-hold-max-wait` is `None`). Enable it by setting the longest a hold may last, in seconds (for example, `1`):
+Disabled by default. Enable it with `--enable-prefill-hold`:
 
 ```bash
 vllm serve $MODEL --data-parallel-size 8 --enable-expert-parallel \
-                  --prefill-hold-max-wait 1
+                  --enable-prefill-hold
 ```
 
 `--prefill-hold-ttft-weight` (default `1.0`) is the main control: it sets when a hold ends with a `cost` release. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
 
-`--prefill-hold-max-wait` (`T`) is a backstop: a hold ends with a `deadline` release once it has lasted `T`. Time spent running a released prefill step is not part of a hold. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
+`--prefill-hold-max-wait` (`T`, default `1.0`) is a backstop: a hold ends with a `deadline` release once it has lasted `T` seconds. Time spent running a released prefill step is not part of a hold. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
 
 Tuning:
 
-- **Tune the weight first.** Holds usually end on `cost` well before `T` (with the default weight, values of `T` above about 1.5 s rarely matter), so the weight alone trades TTFT against ITL.
+- **Tune the weight first.** Holds usually end on `cost` before `T`, so the weight alone trades TTFT against ITL.
 - **Lowering `T` far enough makes it the control instead**: once most releases are `deadline`, the weight has little effect, and TTFT falls at the cost of ITL and, at high load, throughput.
 - **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`DP prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
 

@@ -1430,18 +1430,18 @@ class VllmConfig:
 
     def _verify_prefill_hold(self) -> None:
         # Only the DP engine core feeds the hold; anywhere else it never holds.
-        if self.scheduler_config.prefill_hold_max_wait is None:
+        if not self.scheduler_config.enable_prefill_hold:
             return
         if self.parallel_config.data_parallel_size == 1 or (
             self.model_config is not None and not self.model_config.is_moe
         ):
             raise ValueError(
-                "prefill_hold_max_wait requires data parallelism "
+                "enable_prefill_hold requires data parallelism "
                 "(data_parallel_size > 1) on a MoE model."
             )
         if self.parallel_config.pipeline_parallel_size > 1:
             logger.warning(
-                "prefill_hold_max_wait with pipeline_parallel_size > 1 "
+                "enable_prefill_hold with pipeline_parallel_size > 1 "
                 "measures overlapped pipeline stage intervals, which can "
                 "increase step-cost model noise."
             )
@@ -1450,7 +1450,7 @@ class VllmConfig:
             kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
         ):
             logger.warning(
-                "prefill_hold_max_wait has no effect on a prefill-only or "
+                "enable_prefill_hold has no effect on a prefill-only or "
                 "decode-only instance: it holds prefills only while they would "
                 "stall running decodes."
             )

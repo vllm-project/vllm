@@ -207,21 +207,16 @@ def test_ski_rental_holds_then_releases_and_ignores_non_amortizable_b():
     assert b_only.update(_one_rank_queued()) == "cost"
 
 
-@pytest.mark.parametrize("lag_steps", [0, 2])
-def test_max_wait_and_lag_steps_bound_each_hold(lag_steps: int):
-    """A hold ends via deadline once it has lasted `T`, less the steps an
-    async release takes to reach the GPU; the next hold starts from zero."""
+def test_max_wait_bounds_each_hold():
+    """A hold ends via deadline once it has lasted `T`; the next hold starts
+    from zero."""
     _, hold = _hold_scheduler(1.0)
-    hold.lag_steps = lag_steps
     _warm(hold, random.Random(0))
     hold.ttft_weight = 1e-9
     assert hold.update(_one_rank_queued()) == "wait"
     assert hold.update(_one_rank_queued(period=0.5)) == "wait"
-    # 0.96s held: 0.04s left does not cover 2 * t_dec.
-    late = hold.update(_one_rank_queued(period=0.46))
-    assert late == ("deadline" if lag_steps else "wait")
-    if not lag_steps:
-        assert hold.update(_one_rank_queued(period=0.04)) == "deadline"
+    assert hold.update(_one_rank_queued(period=0.46)) == "wait"
+    assert hold.update(_one_rank_queued(period=0.04)) == "deadline"
     assert not hold.hold
     assert hold.update(_one_rank_queued(period=5.0)) == "wait"
 
@@ -230,7 +225,6 @@ def test_async_released_step_is_not_time_held():
     """With async scheduling a released prefill step runs after the next hold
     has started: its period is neither time held nor rent."""
     _, hold = _hold_scheduler(1.0)
-    hold.lag_steps = 1
     _warm(hold, random.Random(0))
     hold.ttft_weight = 1e-9
     assert hold.update(_one_rank_queued()) == "wait"
@@ -297,7 +291,10 @@ def _finish_step(scheduler, output, finished_recving: set[str] | None = None) ->
 def _hold_scheduler(max_wait: float = T, **kwargs):
     """A scheduler with the hold enabled, and its hold."""
     scheduler = create_scheduler(
-        prefill_hold_max_wait=max_wait, data_parallel_size=2, **kwargs
+        enable_prefill_hold=True,
+        prefill_hold_max_wait=max_wait,
+        data_parallel_size=2,
+        **kwargs,
     )
     hold = scheduler.prefill_hold
     assert hold is not None
@@ -309,7 +306,7 @@ def test_requires_dp_on_a_moe_model(monkeypatch, dp_size: int, is_moe: bool):
     """Only the DP engine core of a MoE model feeds the hold."""
     monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: is_moe))
     with pytest.raises(ValueError, match="requires data parallelism"):
-        create_scheduler(prefill_hold_max_wait=T, data_parallel_size=dp_size)
+        create_scheduler(enable_prefill_hold=True, data_parallel_size=dp_size)
 
 
 def test_local_row_effective_budget_and_long_prefill_threshold():
@@ -337,8 +334,9 @@ def test_local_row_effective_budget_and_long_prefill_threshold():
 
 
 def test_full_prefix_hit_excluded():
-    """A full prefix hit leaves 1 token (never deferred) and is not reported as
-    held prefill work."""
+    """A full prefix hit leaves 1 token (never deferred): it is not reported as
+    held prefill work, and the step that runs it during a hold is not a
+    prefill step, which would keep the hold from timing out."""
     scheduler, hold = _hold_scheduler(
         num_blocks=40,
         block_size=16,
@@ -355,6 +353,13 @@ def test_full_prefix_hit_excluded():
     scheduler.add_request(dup)
     row = hold.local_row()
     assert row.queued == 0 and row.x == 0
+
+    hold.hold = True
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["r1"] == 1
+    _finish_step(scheduler, output)
+    row = hold.local_row()
+    assert row.done == 1 and row.done_tokens == 0
 
 
 def test_external_hits_are_no_prefill():

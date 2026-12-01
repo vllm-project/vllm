@@ -234,7 +234,6 @@ class PrefillHold:
     def __init__(self, scheduler: "Scheduler") -> None:
         config = scheduler.scheduler_config
         spec = scheduler.vllm_config.speculative_config
-        assert config.prefill_hold_max_wait is not None
         self._scheduler = scheduler
         # Longest hold `T` in seconds.
         self.max_wait = config.prefill_hold_max_wait
@@ -248,9 +247,6 @@ class PrefillHold:
         self.draft_slots_per_req = (
             spec.max_num_new_slots_for_drafting if spec is not None else 0
         )
-        # Steps between a decision and the step it takes effect on the GPU
-        # beyond the next one.
-        self.lag_steps = scheduler.vllm_config.max_concurrent_batches - 1
         self.log_stats = scheduler.parallel_config.data_parallel_rank == 0
         self.hold = False
 
@@ -315,7 +311,9 @@ class PrefillHold:
         tokens = 0
         for new in output.scheduled_new_reqs:
             self._cached_tokens.pop(new.req_id, None)
-            tokens += num_scheduled[new.req_id]
+            # A full prefix hit has 1 token left and is never held.
+            if num_scheduled[new.req_id] > 1:
+                tokens += num_scheduled[new.req_id]
         for req_id in output.scheduled_cached_reqs.req_ids:
             if requests[req_id].is_prefill_chunk:
                 tokens += num_scheduled[req_id]
@@ -583,7 +581,7 @@ class PrefillHold:
 
         m_ktok = max(r.x for r in rows) / 1e3
         s_ktok = sum(r.x for r in rows) / 1e3
-        h = self.max_wait - (self._held or 0.0) - self.lag_steps * t_dec
+        h = self.max_wait - (self._held or 0.0)
         if h <= 0.0:
             return "deadline"
 
