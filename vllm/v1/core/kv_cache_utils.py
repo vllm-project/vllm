@@ -627,24 +627,28 @@ def _gen_mm_extra_hash_keys(
     return extra_keys, curr_mm_idx
 
 
-def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, str, str]]:
+def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, ...]]:
     """Generate extra keys related to LoRA for block hash computation.
 
     The adapter path is included so that re-pointing a LoRA name at a different
-    adapter does not reuse KV computed with the previous one.
+    adapter does not reuse KV computed with the previous one, and the cache key
+    so that new weights under the same name and path do not either.
 
     Args:
         request: The request object.
 
     Returns:
-        Return the LoRA name and path of the request if it is a LoRA request.
-        Return empty list otherwise.
+        Return the LoRA name and path of the request if it is a LoRA request,
+        followed by its cache key if it has one. Return empty list otherwise.
 
     """
     lora_request = request.lora_request
     if not lora_request:
         return []
-    return [("lora", lora_request.lora_name, lora_request.lora_path)]
+    key: tuple[str, ...] = ("lora", lora_request.lora_name, lora_request.lora_path)
+    if lora_request.lora_cache_key is not None:
+        key += (lora_request.lora_cache_key,)
+    return [key]
 
 
 def _gen_prompt_embeds_extra_hash_keys(

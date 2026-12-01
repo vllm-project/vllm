@@ -223,6 +223,24 @@ class SchedulerInterface(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def update_lora_cache_key(
+        self, lora_int_id: int, lora_cache_key: str | None
+    ) -> None:
+        """Record that an adapter's weights now have this `lora_cache_key`.
+
+        Requests for the adapter are keyed with it from here on, whatever key
+        they arrive with, and those already running recompute their KV with the
+        current weights.
+
+        Args:
+            lora_int_id: The adapter whose weights were loaded.
+            lora_cache_key: The key of the loaded weights, or None to stop
+                overriding the key of the adapter's requests.
+
+        """
+        raise NotImplementedError
+
+    @abstractmethod
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
