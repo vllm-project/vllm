@@ -214,7 +214,7 @@ def test_multi_connector_keys_a_request_under_every_declared_provenance():
 @pytest.mark.parametrize("tag", ["", 1])
 def test_request_creation_rejects_an_invalid_provenance(tag):
     scheduler = create_scheduler(_kv_config(matched_tokens=0, is_async=False))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="KVProvenance tag"):
         _make_request(scheduler, {"provenance": tag})
 
 
@@ -237,9 +237,9 @@ def test_llm_native_request_misses_kv_loaded_under_a_provenance(monkeypatch):
 
     def num_cached_tokens(kv_transfer_params: dict | None = None, n: int = 1) -> int:
         params = SamplingParams(
-            temperature=0,
             max_tokens=1,
             n=n,
+            seed=0,
             extra_args={"kv_transfer_params": kv_transfer_params},
         )
         (output,) = llm.generate([{"prompt_token_ids": PROMPT}], params, use_tqdm=False)
@@ -251,7 +251,7 @@ def test_llm_native_request_misses_kv_loaded_under_a_provenance(monkeypatch):
     assert num_cached_tokens() == 0
     # An invalid tag fails its own request and leaves no state behind.
     for n in (1, 2):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="KVProvenance tag"):
             num_cached_tokens({"provenance": ""}, n=n)
         assert not llm.llm_engine.has_unfinished_requests()
     assert num_cached_tokens({"provenance": "translated:a"}) == NUM_LOADED_TOKENS
