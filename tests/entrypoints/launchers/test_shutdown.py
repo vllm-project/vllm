@@ -19,7 +19,7 @@ from prometheus_client.parser import text_string_to_metric_families
 from tests.utils import RemoteOpenAIServer
 from vllm.utils.network_utils import get_open_port
 
-MODEL_NAME = "vllm-project/tiny-random-LlamaForCausalLM"
+MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
 # GPU initialization might take take longer
 _SERVER_STARTUP_TIMEOUT = 120
@@ -76,7 +76,7 @@ def _wait_for_server_exit(proc: subprocess.Popen, timeout: float) -> None:
         pytest.fail(f"Server did not exit within {timeout}s")
 
 
-@dataclass
+@dataclass(slots=True)
 class ShutdownState:
     got_503: bool = False
     got_500: bool = False
