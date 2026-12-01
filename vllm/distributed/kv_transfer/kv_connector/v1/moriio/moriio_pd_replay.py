@@ -357,7 +357,8 @@ class PDReplayRetention:
 
         Returns:
             Per-group destination and source lists for the external prefix,
-            excluding locally reused blocks and the locally recomputed tail.
+            including private live rows below the local hit, excluding cached
+            local blocks and the locally recomputed tail.
 
         """
         source = self.source(request)
@@ -377,7 +378,11 @@ class PDReplayRetention:
             strict=True,
         ):
             read_end = min(end, cdiv(load_end, group.block_size))
-            read_start = max(backed_start, local_tokens // group.block_size)
+            # Replay groups have no cached rows below the local hit. Restore
+            # their entire backed live range before reporting them as loaded.
+            read_start = backed_start
+            if group.prefix_cacheable(group.manager_config):
+                read_start = max(read_start, local_tokens // group.block_size)
             if read_end > len(local_ids) or any(
                 b <= 0 for b in local_ids[backed_start:read_end]
             ):

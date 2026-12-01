@@ -23,6 +23,7 @@ from vllm.config import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
+    MoRIIOConnectorMetadata,
     MoRIIOConnectorWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
@@ -49,7 +50,7 @@ from vllm.v1.request import RequestStatus
 pytestmark = pytest.mark.cpu_test
 
 
-def new_manager(lookahead=0, *, planned=True, extra_retained_tokens=0):
+def new_manager(lookahead=0, *, planned=True, extra_retained_tokens=0, replay=False):
     groups = []
     for i, (size, window) in enumerate(
         ((64, 128), (64, 128), (256, 0), (8, 128), (4, 8))
@@ -63,6 +64,8 @@ def new_manager(lookahead=0, *, planned=True, extra_retained_tokens=0):
                 sliding_window=window,
                 extra_retained_tokens=extra_retained_tokens,
                 storage_retention_tokens=max(1, lookahead) + 255 if planned else 0,
+                bounded_replay=replay and i < 2,
+                rebuilt_by_replay=replay and i > 2,
             )
             if window
             else spec
@@ -72,7 +75,7 @@ def new_manager(lookahead=0, *, planned=True, extra_retained_tokens=0):
         6000,
         [],
         groups,
-        hash_block_size=4,
+        hash_block_size=256 if replay else 4,
         cache_hit_alignment_tokens=256,
         prefix_cache_retention_interval=0,
     )
@@ -82,16 +85,16 @@ def new_manager(lookahead=0, *, planned=True, extra_retained_tokens=0):
         max_model_len=32768,
         max_in_flight_tokens=8192,
         scheduler_block_size=256,
-        hash_block_size=4,
+        hash_block_size=256 if replay else 4,
         num_hash_lookahead_tokens=lookahead,
     )
 
 
-def request_of(name, length, lookahead=0, *, max_tokens=1):
+def request_of(name, length, lookahead=0, *, max_tokens=1, replay=False):
     return make_request(
         name,
         list(range(length)),
-        4,
+        256 if replay else 4,
         sha256,
         num_hash_lookahead_tokens=lookahead,
         sampling_params=SamplingParams(max_tokens=max_tokens),
@@ -118,7 +121,7 @@ def pd_model(tmp_path_factory):
     return str(path)
 
 
-def connector_for(manager, model, *, producer, enabled=True):
+def connector_for(manager, model, *, producer, enabled=True, replay=None):
     options = {
         "read_mode": True,
         "host": "127.0.0.1",
@@ -127,6 +130,8 @@ def connector_for(manager, model, *, producer, enabled=True):
     }
     if enabled is not None:
         options["pd_replay_retention"] = enabled
+    if replay is not None:
+        options["rebuild_sliding_window"] = replay
     config = VllmConfig(
         model_config=ModelConfig(
             model=model, skip_tokenizer_init=True, dtype="float32", max_model_len=32768
@@ -204,17 +209,20 @@ def test_pd_retention_survives_chunks_until_completion_ack(pd_model):
         connector.shutdown()
 
 
-@pytest.mark.parametrize("length,local_hit", [(1025, 0), (1124, 0), (1124, 1024)])
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize(
+    "length,local_hit", [(1025, 0), (1027, 0), (1027, 1024), (1124, 1024)]
+)
 @pytest.mark.parametrize("read_failed", [False, True])
 def test_pd_read_pairs_absolute_positions_and_releases_after_result(
-    pd_model, length, local_hit, read_failed
+    pd_model, length, local_hit, replay, read_failed
 ):
-    producer, consumer = new_manager(), new_manager()
-    p = connector_for(producer, pd_model, producer=True)
-    d = connector_for(consumer, pd_model, producer=False)
-    source = request_of("source", length)
+    producer, consumer = new_manager(replay=replay), new_manager(replay=replay)
+    p = connector_for(producer, pd_model, producer=True, replay=replay)
+    d = connector_for(consumer, pd_model, producer=False, replay=replay)
+    source = request_of("source", length, replay=replay)
     source.kv_transfer_params = {"do_remote_decode": True, "transfer_id": "read"}
-    target = request_of("target", length)
+    target = request_of("target", length, replay=replay)
     try:
         assert producer.allocate_slots(source, length) is not None
         source.num_computed_tokens = length
@@ -224,7 +232,7 @@ def test_pd_read_pairs_absolute_positions_and_releases_after_result(
         )
         target.kv_transfer_params = deepcopy(params)
         if local_hit:
-            warm = request_of("warm", length)
+            warm = request_of("warm", length, replay=replay)
             assert consumer.allocate_slots(warm, 1024) is not None
             warm.num_computed_tokens = 1024
             consumer.free(warm)
@@ -266,10 +274,13 @@ def test_pd_read_pairs_absolute_positions_and_releases_after_result(
             )
         ):
             size = consumer.coordinator.single_type_managers[i].block_size
-            lo, hi = max(start, local_tokens // size), min(end, cdiv(length - 1, size))
+            group = consumer.kv_cache_config.kv_cache_groups[i]
+            lo = max(start, local_tokens // size) if group.prefix_cacheable else start
+            hi = min(end, cdiv(length - 1, size))
             assert local_ids == allocated.get_block_ids()[i][lo:hi]
             assert remote_ids == params["remote_block_ids"][i][lo - start : hi - start]
             assert all(local_ids) and len(local_ids) == len(remote_ids)
+        assert d.get_loaded_kv_cache_group_ids(target) == (0, 1, 2, 3, 4)
         policy = d.connector_scheduler.pd_replay
         assert target.request_id in policy.allocations
         d.bind_connector_metadata(meta)
@@ -297,11 +308,135 @@ def test_pd_read_pairs_absolute_positions_and_releases_after_result(
         d.shutdown()
 
 
+@pytest.mark.parametrize(
+    "offset", sorted({b + d for b in (4, 8, 64, 128, 256) for d in (-1, 0, 1)})
+)
+@pytest.mark.parametrize("lookahead", [0, 5])
+def test_replay_pd_padding_preserves_absolute_rows_and_local_history(offset, lookahead):
+    """Poisoned private rows below a warm hit must be overwritten by PD READ."""
+    length = 1024 + offset
+    hit = min(1024, (length - max(1, lookahead)) // 256 * 256)
+    producer = new_manager(lookahead, replay=True)
+    consumer = new_manager(lookahead, replay=True)
+    p = PDReplayRetention(producer, lookahead, producer=True)
+    d = PDReplayRetention(consumer, lookahead, producer=False)
+    source = request_of("source", length, lookahead, replay=True)
+    source.kv_transfer_params = {"do_remote_decode": True}
+    assert producer.allocate_slots(source, length, num_lookahead_tokens=256)
+    source.num_computed_tokens = length
+    remote, bundle = p.export(source, producer.get_block_ids(source.request_id))
+    warm = request_of("warm", hit + max(1, lookahead), lookahead, replay=True)
+    assert consumer.allocate_slots(warm, hit)
+    consumer.free(warm)
+    target = request_of("target", length, lookahead, replay=True)
+    target.kv_transfer_params = dict(
+        do_remote_prefill=True, pd_replay=bundle, remote_block_ids=remote
+    )
+    hits, local, _ = consumer.get_computed_blocks(target)
+    assert local == hit
+    assert consumer.allocate_slots(
+        target,
+        1,
+        new_computed_blocks=hits,
+        num_new_computed_tokens=local,
+        num_external_computed_tokens=length - 1 - local,
+        num_lookahead_tokens=256,
+    )
+    blocks = consumer.get_block_ids(target.request_id)
+    dst, src = d.pair(target, blocks, length - 1 - local)
+    assert d.allocations[target.request_id].ranges == tuple(
+        tuple(r) for r in bundle["ranges"]
+    )
+    for g, (size, window) in enumerate(
+        ((64, 128), (64, 128), (256, 0), (8, 128), (4, 8))
+    ):
+        start, end = bundle["ranges"][g]
+        expected_start = max(0, (length - window) // size) if window else 0
+        assert (start, end) == (expected_start, cdiv(length, size))
+        lo = start if window else local // size
+        hi = cdiv(length - 1, size)
+        assert dst[g] == list(blocks[g][lo:hi])
+        assert src[g] == remote[g][lo - start : hi - start]
+        # Emulate whole-page READs with logical-position sentinels. Padded
+        # final-token-only slots and cached history must retain their bytes.
+        source_rows = {row: pos for pos, row in enumerate(remote[g], start)}
+        contents = {row: -1 for row in blocks[g] if row}
+        for destination, origin in zip(dst[g], src[g], strict=True):
+            contents[destination] = source_rows[origin]
+        assert [contents[blocks[g][pos]] for pos in range(lo, hi)] == list(
+            range(lo, hi)
+        )
+        assert all(contents[row] == -1 for row in blocks[g][hi:] if row)
+        if not window:
+            assert all(contents[row] == -1 for row in blocks[g][:lo])
+    consumer.free(target)
+    producer.free(source)
+
+
+def test_replay_pd_zero_external_notifies_producer_without_claiming_live_rows(pd_model):
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    producer, consumer = new_manager(replay=True), new_manager(replay=True)
+    p = connector_for(producer, pd_model, producer=True, replay=True)
+    d = connector_for(consumer, pd_model, producer=False, replay=True)
+    source = request_of("source", 1025, replay=True)
+    source.kv_transfer_params = {"do_remote_decode": True, "transfer_id": "zero"}
+    target = request_of("target", 1025, replay=True)
+    config = d.connector_scheduler.vllm_config
+    config.cache_config.num_gpu_blocks = 6000
+    scheduler = Scheduler(
+        config,
+        consumer.kv_cache_config,
+        StructuredOutputManager(config),
+        block_size=256,
+        hash_block_size=256,
+    )
+    try:
+        assert producer.allocate_slots(source, 1025)
+        source.num_computed_tokens = 1025
+        source.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        _, target.kv_transfer_params = p.request_finished_all_groups(
+            source, producer.get_block_ids(source.request_id)
+        )
+        consumer = scheduler.kv_cache_manager
+        warm = request_of("warm", 1025, replay=True)
+        assert consumer.allocate_slots(warm, 1024)
+        consumer.free(warm)
+        _, local, _ = consumer.get_computed_blocks(target)
+        assert local == 1024
+        connector = scheduler.connector
+        assert isinstance(connector, MoRIIOConnector)
+        assert connector.connector_scheduler is not None
+        assert connector.get_num_new_matched_tokens(target, local) == (0, False)
+        scheduler.add_request(target)
+        scheduled = scheduler.schedule()
+        assert target.replay_start == 896
+        assert scheduled.num_scheduled_tokens[target.request_id] == 129
+        meta = scheduled.kv_connector_metadata
+        assert isinstance(meta, MoRIIOConnectorMetadata)
+        assert meta.reqs_to_recv[target.request_id].local_block_ids == [
+            [],
+            [],
+            [],
+            [],
+            [],
+        ]
+        pd_replay = connector.connector_scheduler.pd_replay
+        assert pd_replay is not None
+        assert target.request_id not in pd_replay.allocations
+    finally:
+        scheduler.shutdown()
+        p.shutdown()
+        d.shutdown()
+
+
 @pytest.mark.parametrize("pop", [False, True])
-def test_pd_old_result_cannot_release_a_new_allocation(pop):
-    manager = new_manager()
+@pytest.mark.parametrize("replay", [False, True])
+def test_pd_old_result_cannot_release_a_new_allocation(pop, replay):
+    manager = new_manager(replay=replay)
     policy = PDReplayRetention(manager, 0, producer=True)
-    request = request_of("generation", 1124)
+    request = request_of("generation", 1124, replay=replay)
     request.kv_transfer_params = {"do_remote_decode": True}
     assert manager.allocate_slots(request, 512) is not None
     old = policy.allocations[request.request_id].generation
@@ -581,16 +716,17 @@ def test_real_scheduler_confirms_pd_load_before_releasing_retention(pd_model):
 
 
 @pytest.mark.parametrize("invalid", ["prompt", "target_null"])
-def test_pd_validates_peer_settings_and_real_block_ranges(invalid):
-    producer, consumer = new_manager(), new_manager()
+@pytest.mark.parametrize("replay", [False, True])
+def test_pd_validates_peer_settings_and_real_block_ranges(invalid, replay):
+    producer, consumer = new_manager(replay=replay), new_manager(replay=replay)
     p = PDReplayRetention(producer, 0, producer=True)
     d = PDReplayRetention(consumer, 0, producer=False)
-    source = request_of("validation-source", 1124)
+    source = request_of("validation-source", 1124, replay=replay)
     source.kv_transfer_params = {"do_remote_decode": True}
     assert producer.allocate_slots(source, 1124) is not None
     source.num_computed_tokens = 1124
     source_ids, params = p.export(source, producer.get_block_ids(source.request_id))
-    target = request_of("validation-target", 1124)
+    target = request_of("validation-target", 1124, replay=replay)
     target.kv_transfer_params = {
         "do_remote_prefill": True,
         "pd_replay": params,
@@ -633,21 +769,24 @@ def test_bounded_replay_group_keeps_only_the_normal_pd_window():
 
 
 @pytest.mark.parametrize("first_hit,next_hit", [(512, 1024), (1024, 512)])
-def test_pd_failed_allocation_retries_pair_from_the_new_local_hit(first_hit, next_hit):
-    producer, consumer = new_manager(), new_manager()
+@pytest.mark.parametrize("replay", [False, True])
+def test_pd_failed_allocation_retries_pair_from_the_new_local_hit(
+    first_hit, next_hit, replay
+):
+    producer, consumer = new_manager(replay=replay), new_manager(replay=replay)
     p = PDReplayRetention(producer, 0, producer=True)
     d = PDReplayRetention(consumer, 0, producer=False)
-    source = request_of("retry-source", 1124)
+    source = request_of("retry-source", 1124, replay=replay)
     source.kv_transfer_params = {"do_remote_decode": True}
     assert producer.allocate_slots(source, 1124) is not None
     source.num_computed_tokens = 1124
     remote, bundle = p.export(source, producer.get_block_ids(source.request_id))
-    target = request_of("retry-target", 1124)
+    target = request_of("retry-target", 1124, replay=replay)
     target.kv_transfer_params = dict(
         do_remote_prefill=True, pd_replay=bundle, remote_block_ids=remote
     )
     for attempt, hit in enumerate((first_hit, next_hit)):
-        warm = request_of(f"warm-{attempt}", hit + 1)
+        warm = request_of(f"warm-{attempt}", hit + 1, replay=replay)
         assert consumer.allocate_slots(warm, hit) is not None
         consumer.free(warm)
         hits, local, _ = consumer.get_computed_blocks(target)
@@ -682,7 +821,9 @@ def test_pd_failed_allocation_retries_pair_from_the_new_local_hit(first_hit, nex
             for g, ((start, end), size) in enumerate(
                 zip(bundle["ranges"], (64, 64, 256, 8, 4))
             ):
-                lo, hi = max(start, local // size), min(end, cdiv(1123, size))
+                group = consumer.kv_cache_config.kv_cache_groups[g]
+                lo = max(start, local // size) if group.prefix_cacheable else start
+                hi = min(end, cdiv(1123, size))
                 assert dst[g] == consumer.get_block_ids(target.request_id)[g][lo:hi]
                 assert src[g] == remote[g][lo - start : hi - start]
     consumer.free(target)
