@@ -505,6 +505,7 @@ def test_get_dummy_lora_warmup_rank_for_fully_sharded_moe():
 
 def _bare_manager(modules=None, packed_modules=None):
     manager = LoRAModelManager.__new__(LoRAModelManager)
+    manager.lora_config = LoRAConfig()
     manager.modules = modules or {}
     manager.packed_modules = packed_modules or {}
     manager.is_pooling_model = False
