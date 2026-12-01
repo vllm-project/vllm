@@ -583,6 +583,7 @@ impl ChatLlm {
         request: ChatRequest,
         params: BeamSearchParams,
     ) -> Result<Vec<ChatEventStream>> {
+        vllm_text::validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
         let requested_constraint = request.sampling_params.structured_outputs.is_some();
         let grammar_param = match request.tool_context.tool_choice {
             ChatToolChoice::Required | ChatToolChoice::Function { .. } => Some("tool_choice"),

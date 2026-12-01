@@ -16951,6 +16951,31 @@ mod beam_search {
         engine_task.abort_and_join().await;
     }
 
+    /// A chat search rejects unsupported values before it fetches or
+    /// processes the media.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_rejects_before_preparing_media() {
+        let backend = FakeChatBackend::with_multimodal_model_info(qwen_multimodal_model_info());
+        let (mut app, engine_task, mut events) =
+            beam_test_app_with_backend(backend, None, two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "describe "},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]}],
+                "n": 2, "use_beam_search": true, "top_p": 0.5}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["param"], "top_p", "{body}");
+        assert!(events.try_recv().is_err(), "no step reached the engine");
+        engine_task.abort_and_join().await;
+    }
+
     /// Every step resubmits the prompt's media, which one shm handle cannot
     /// cover, so a search sends the image's tensors and leaves the cache alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

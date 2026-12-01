@@ -324,7 +324,13 @@ impl BeamSearch {
     }
 }
 
-fn reject_unsupported_params(request: &TextRequest) -> Result<()> {
+/// Reject request values beam search cannot honor. A caller that renders the
+/// request itself, like chat, checks before rendering, so a rejected request
+/// fetches and processes no media.
+pub fn validate_beam_search_request(
+    sampling_params: &SamplingParams,
+    decode_options: &TextDecodeOptions,
+) -> Result<()> {
     let SamplingParams {
         // Read by beam search.
         temperature: _,
@@ -359,7 +365,7 @@ fn reject_unsupported_params(request: &TextRequest) -> Result<()> {
         structured_outputs,
         routed_experts_prompt_start,
         vllm_xargs,
-    } = &request.sampling_params;
+    } = sampling_params;
 
     let unsupported = [
         ("top_p", top_p.is_some_and(|value| value != 1.0)),
@@ -424,7 +430,7 @@ fn reject_unsupported_params(request: &TextRequest) -> Result<()> {
         ),
         (
             "stop",
-            (request.decode_options.stop_strings.as_ref()).is_some_and(|stops| !stops.is_empty()),
+            (decode_options.stop_strings.as_ref()).is_some_and(|stops| !stops.is_empty()),
         ),
     ];
     match unsupported.into_iter().find(|(_, set)| *set) {
@@ -479,11 +485,13 @@ impl TextLlm {
         request: TextRequest,
         params: BeamSearchParams,
     ) -> Result<(EffectiveSampling, Vec<impl TextOutputStream + use<>>)> {
+        validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
         self.run_beam_search(request, params, true).await
     }
 
-    /// Like [`Self::beam_search`], for a request its caller already rendered
-    /// and recorded, such as a chat request.
+    /// Like [`Self::beam_search`], for a request its caller already checked
+    /// with [`validate_beam_search_request`], rendered and recorded, such as
+    /// a chat request.
     pub async fn beam_search_rendered(
         &self,
         request: TextRequest,
@@ -502,7 +510,6 @@ impl TextLlm {
             beam_width,
             length_penalty,
         } = params;
-        reject_unsupported_params(&request)?;
 
         let sampling_hints = self.processor.backend.sampling_hints()?;
         let mut eos_token_ids = (sampling_hints.primary_eos_token_id.into_iter())
@@ -1008,16 +1015,18 @@ mod tests {
             stop_token_ids: Some(vec![]),
             ..SamplingParams::default()
         };
-        reject_unsupported_params(&request).expect("neutral values are accepted");
+        validate_beam_search_request(&request.sampling_params, &request.decode_options)
+            .expect("neutral values are accepted");
 
         request.sampling_params.top_p = Some(0.9);
-        let error = reject_unsupported_params(&request).unwrap_err();
+        let error = validate_beam_search_request(&request.sampling_params, &request.decode_options)
+            .unwrap_err();
         expect!["`top_p` is not supported with beam search."].assert_eq(&error.to_string());
 
         let mut request = TextRequest::for_test();
         request.decode_options.stop_strings = Some(vec!["x".to_string()]);
         assert!(matches!(
-            reject_unsupported_params(&request),
+            validate_beam_search_request(&request.sampling_params, &request.decode_options),
             Err(Error::UnsupportedWithBeamSearch { param: "stop" })
         ));
     }
