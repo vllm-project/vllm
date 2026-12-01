@@ -269,7 +269,7 @@ steps:
     - vllm/platforms/xpu.py
   commands:
     - cd tests
-    - bash v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
+    - UCX_PROTO_INFO=y bash v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
     - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=1 bash v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
     - PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=2 bash v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
     - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=2 bash v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
