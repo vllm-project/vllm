@@ -691,6 +691,17 @@ class DeepseekV41ROCMAiterSparseSWABackend(DeepseekSparseSWABackend):
         return DeepseekV41ROCMAiterSparseSWAMetadataBuilder
 
 
+def _refuse_requantized_wo_a(wo_a: torch.nn.Module) -> None:
+    # Only CDNA3 keeps wo_a on the checkpoint's method; the other wo_a paths
+    # read its MXFP8 block scales.
+    if getattr(wo_a.quant_method, "requantization_source", None):
+        raise ValueError(
+            f"Online quantization of {wo_a.prefix} is only supported on CDNA3; "
+            "on CDNA4 it is slower than the checkpoint's MXFP8 kernels. "
+            "Drop --quantization-config."
+        )
+
+
 class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     """ROCm sparse MLA attention layer for DeepSeek V4.1."""
 
@@ -701,16 +712,15 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def _wo_a_quant_config(
         cls, quant_config: QuantizationConfig | None
     ) -> QuantizationConfig | None:
-        # ROCm's wo_a paths read the MXFP8 weight and block scales themselves.
-        if quant_config is None or quant_config.online_quantization_config is None:
-            return quant_config
+        # CDNA3's einsum path dequantizes the MXFP8 wo_a itself.
         from vllm.platforms.rocm import get_cdna_version
 
-        if get_cdna_version() not in (3, 4):
-            raise ValueError(
-                "Online quantization (--quantization-config) of DeepSeek-V4.1 "
-                "is only supported on CDNA3 and CDNA4."
-            )
+        if (
+            quant_config is None
+            or quant_config.online_quantization_config is None
+            or get_cdna_version() != 3
+        ):
+            return quant_config
         narrowed = copy.copy(quant_config)
         narrowed.online_quantization_config = None
         return narrowed
@@ -727,6 +737,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def __init__(self, *args, **kwargs):
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
+        _refuse_requantized_wo_a(self.wo_a)
         # CUDA executes WO_A with a quantized grouped-BMM kernel.  ROCm's
         # correctness path below dequantizes WO_A once and uses torch.einsum,
         # so retain the ordinary MXFP8 linear kernel for post-load processing

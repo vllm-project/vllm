@@ -854,37 +854,6 @@ def test_gfx942_copies_the_checkpoint_before_online_requantization(monkeypatch):
         assert linear.mono942 == ("copy", *checkpoint)
 
 
-def test_gfx950_keeps_the_checkpoint_before_online_requantization(monkeypatch):
-    """On gfx950 the kernels read the dense linears' MXFP8 weights and 32 x 32
-    block scales, so a requantized linear keeps the checkpoint's, made before
-    the online method runs and kept by its second call."""
-    _deployment(monkeypatch)
-
-    def requantize(layer):
-        if getattr(layer, "_already_called_process_weights_after_loading", False):
-            return
-        layer.weight, layer.weight_scale = object(), object()
-        layer._already_called_process_weights_after_loading = True
-
-    layer = _decoder_layer()
-    linear = layer.attn.wq_b
-    weight = torch.randint(0, 256, (64, 64), dtype=torch.uint8)
-    # The loader expands each 32 x 32 block scale to the block's 32 rows.
-    block_scale = torch.tensor([[120, 121], [122, 123]], dtype=torch.uint8)
-    linear.weight = weight
-    linear.weight_scale = block_scale.repeat_interleave(32, dim=0)
-    linear.quant_method = SimpleNamespace(
-        requantization_source=object(), process_weights_after_loading=requantize
-    )
-    assert md.MonoDecodeLayer.create(layer, _config()) is not None
-    for _ in range(2):
-        linear.quant_method.process_weights_after_loading(linear)
-        assert linear.weight is not weight
-        kept_weight, kept_scale = md._mxfp8(linear)
-        assert torch.equal(kept_weight, weight)
-        assert torch.equal(kept_scale, block_scale)
-
-
 def test_gfx942_reload_writes_the_copies_in_place(monkeypatch):
     """A reload of the weights (reload_weights, or a weight update in RL) runs
     process_weights_after_loading again. The kernels and captured CUDA graphs
@@ -1014,14 +983,15 @@ def test_rocm_attention_takes_the_gfx942_indexer_with_the_flag(
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm attention")
-@pytest.mark.parametrize("cdna_version", [3, 4, 5])
+@pytest.mark.parametrize("cdna_version", [3, 4])
 def test_rocm_attention_wo_a_with_online_quant(
     default_vllm_config, dist_init, monkeypatch, cdna_version
 ):
     """With online quantization (`--quantization-config`) of the MXFP8
-    checkpoint, CDNA3 and CDNA4 build wo_a on the checkpoint's method, since
-    their wo_a paths read the MXFP8 weight and block scales themselves; the
-    other layers keep the online quantization. Other GPUs are refused."""
+    checkpoint, CDNA3 builds wo_a on the checkpoint's method, since its
+    einsum path reads the MXFP8 weight itself; the other layers keep the
+    online quantization. The other CDNA versions read the MXFP8 block scales
+    too, so a requantized wo_a is refused."""
     import vllm.platforms.rocm as rocm_platform
     from vllm.config.model import ModelConfig
     from vllm.config.quantization import _ONLINE_SHORTHANDS
@@ -1030,6 +1000,7 @@ def test_rocm_attention_wo_a_with_online_quant(
     )
     from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
     from vllm.models.deepseek_v41.amd import rocm
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
     from vllm.models.deepseek_v41.quant_config import (
         DeepseekV4FP8Config,
         _mxfp8_linear_method_cls,
@@ -1049,10 +1020,6 @@ def test_rocm_attention_wo_a_with_online_quant(
     online_config = OnlineQuantizationConfig(_ONLINE_SHORTHANDS["fp8_per_channel"])
     quant_config.online_quantization_config = online_config
     attn_cls = rocm.DeepseekV41ROCMAiterMLAAttention
-    if cdna_version == 5:
-        with pytest.raises(ValueError, match="only supported on CDNA3 and CDNA4"):
-            attn_cls._wo_a_quant_config(quant_config)
-        return
 
     wo_a = DeepseekV4GroupedWoA(
         512,
@@ -1065,7 +1032,29 @@ def test_rocm_attention_wo_a_with_online_quant(
     )
 
     assert quant_config.online_quantization_config is online_config
-    assert type(wo_a.quant_method) is _mxfp8_linear_method_cls()
+    if cdna_version == 3:
+        assert type(wo_a.quant_method) is _mxfp8_linear_method_cls()
+    else:
+
+        def build_wo_a(self, *args, **kwargs):
+            torch.nn.Module.__init__(self)
+            self.wo_a = wo_a
+
+        monkeypatch.setattr(DeepseekV4Attention, "__init__", build_wo_a)
+        with pytest.raises(ValueError, match="only supported on CDNA3"):
+            attn_cls(default_vllm_config)
+
+
+def test_cdna4_monokernel_refuses_requantized_linears(monkeypatch):
+    """With wo_a in the online config's `ignore`, the other linears the CDNA4
+    kernels read as MXFP8 are still requantized, so --monokernel refuses."""
+    _deployment(monkeypatch)
+    layer = _decoder_layer()
+    linear = layer.ffn.shared_experts.gate_up_proj
+    linear.prefix = "model.layers.0.ffn.shared_experts.gate_up_proj"
+    linear.quant_method.requantization_source = object()
+    with pytest.raises(ValueError, match="gate_up_proj on CDNA4"):
+        md.MonoDecodeLayer.create(layer, _config())
 
 
 @pytest.mark.parametrize("monokernel", [True, False])
