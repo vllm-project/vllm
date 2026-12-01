@@ -165,18 +165,17 @@ pub struct UnsupportedArgs {
     server: ServerUnsupportedArgs,
 }
 
-impl UnsupportedArgs {
-    /// Warn about each no-op argument set in the `--args-json` object `args`,
-    /// as the CLI value parser does. Once `args` has deserialized, every one
-    /// of these arguments it sets is a no-op: an `Unsupported` one fails
-    /// deserialization.
-    pub(crate) fn warn_noops(args: &serde_json::Map<String, serde_json::Value>) {
-        let cmd = Self::augment_args(clap::Command::new("unsupported"));
-        for arg in cmd.get_arguments() {
-            let id = arg.get_id().as_str();
-            if args.get(id).is_some_and(|value| !value.is_null()) {
-                noop_warn(id);
-            }
+/// Warn about each [`Noop`] argument of `T` set in the `--args-json` object
+/// `args`, as the CLI value parser does.
+pub(crate) fn warn_noops<T: Args>(args: &serde_json::Map<String, serde_json::Value>) {
+    let cmd = T::augment_args(clap::Command::new("noops"));
+    let noop = std::any::TypeId::of::<Noop>();
+    for arg in cmd.get_arguments() {
+        let id = arg.get_id().as_str();
+        if arg.get_value_parser().type_id() == noop
+            && args.get(id).is_some_and(|value| !value.is_null())
+        {
+            noop_warn(id);
         }
     }
 }

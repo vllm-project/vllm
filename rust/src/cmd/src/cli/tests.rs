@@ -3569,7 +3569,8 @@ fn strict_tool_calling_cannot_be_turned_off() {
 
 /// The Rust frontend fetches and decodes media with its own settings, so a
 /// media setting fails startup on both paths unless the Rust frontend does
-/// what its value asks for.
+/// what its value asks for. The media cache only saves downloads, so any
+/// directory is accepted and ignored.
 #[test]
 fn media_settings_fail_startup_unless_rust_matches_them() {
     let serve = |flags: &[&str]| {
@@ -3585,13 +3586,12 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         ["--media-connector", "http"],
         ["--max-media-preprocessing-bytes", "0"],
         ["--max-media-preprocessing-bytes", "-1"],
-        // Python's off value.
         ["--media-cache", ""],
+        ["--media-cache", "/tmp/media"],
     ] {
         serve(&flags).unwrap_or_else(|error| panic!("{flags:?}: {error}"));
     }
     for flags in [
-        ["--media-cache", "/tmp/media"],
         // Python's defaults are refused too when set explicitly: the Rust
         // frontend does not honor them.
         ["--media-fetch-max-retries", "3"],
@@ -3607,7 +3607,7 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         assert!(error.contains(flags[0]), "{flags:?}: {error}");
     }
     // Even with no media to fetch.
-    serve(&["--media-cache", "/tmp/media", "--language-model-only"]).unwrap_err();
+    serve(&["--media-connector", "custom", "--language-model-only"]).unwrap_err();
 
     let json = |fields: serde_json::Value| {
         let mut args = serde_json::json!({ "model_tag": "Qwen/Qwen3-0.6B" });
@@ -3619,10 +3619,9 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         "media_url_allow_redirects": true,
         "video_loader_backend": "opencv",
         "media_connector": "http",
+        "media_cache": "/tmp/media",
     }))
     .unwrap();
-    expect!["invalid JSON arguments: media_cache (VLLM_MEDIA_CACHE): a media cache is not implemented in Rust frontend; only an empty value is"]
-        .assert_eq(&json(serde_json::json!({ "media_cache": "/tmp/media" })).unwrap_err());
     expect!["invalid JSON arguments: media_fetch_max_retries (VLLM_MEDIA_FETCH_MAX_RETRIES): only values up to 1 are implemented in Rust frontend, not 3"]
         .assert_eq(&json(serde_json::json!({ "media_fetch_max_retries": 3 })).unwrap_err());
     expect![
@@ -3637,12 +3636,8 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
             .map(drop)
             .map_err(|error| error.to_string())
     };
-    render(&["--media-connector", "http", "--media-cache", ""]).unwrap();
-    for flags in [
-        ["--media-connector", "custom"],
-        ["--media-cache", "/tmp/media"],
-        ["--max-image-pixels", "1"],
-    ] {
+    render(&["--media-connector", "http", "--media-cache", "/tmp/media"]).unwrap();
+    for flags in [["--media-connector", "custom"], ["--max-image-pixels", "1"]] {
         let error = render(&flags).unwrap_err();
         assert!(error.contains(flags[0]), "{flags:?}: {error}");
     }

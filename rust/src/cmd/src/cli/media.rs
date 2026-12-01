@@ -6,23 +6,24 @@
 //! llm-multimodal with its own settings, so each type accepts only the values
 //! that match what it does.
 
-use std::str::FromStr;
-
 use clap::builder::TypedValueParser as _;
 use clap::{Args, ValueEnum};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
-use super::unsupported::{AtMost, Fixed, Unsupported};
+use super::unsupported::{AtMost, Fixed, Noop, Unsupported};
 use super::{parse_int, parse_int_flag};
 
 /// Python's media settings, each set only through its environment variable,
 /// shared by the frontend and the render server, which both fetch media.
 #[derive(Clone, Debug, Default, Args, PartialEq, Eq, Deserialize)]
 pub struct MediaArgs {
-    /// Directory where Python caches downloaded media.
+    /// Directory where Python caches downloaded media. The cache only saves
+    /// downloads: Python fetches on a miss, and disables the cache with a
+    /// warning when the directory is not writable. The Rust frontend has no
+    /// media cache and fetches every time, so this is a no-op.
     #[arg(long, hide = true, env = "VLLM_MEDIA_CACHE")]
     #[serde(default)]
-    pub media_cache: Option<NoMediaCache>,
+    pub media_cache: Option<Noop>,
 
     /// Total fetch attempts per media URL (Python's default is 3). The Rust
     /// frontend makes one attempt, so only up to 1 is accepted.
@@ -85,31 +86,6 @@ pub struct MediaArgs {
     #[arg(long, hide = true, env = "VLLM_MEDIA_CONNECTOR")]
     #[serde(default)]
     pub media_connector: Option<MediaConnector>,
-}
-
-/// `VLLM_MEDIA_CACHE`, Python's media cache directory. The Rust frontend has
-/// no media cache, so only the empty value, with which Python caches nothing
-/// either, is accepted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoMediaCache;
-
-impl FromStr for NoMediaCache {
-    type Err = String;
-
-    fn from_str(dir: &str) -> Result<Self, Self::Err> {
-        dir.is_empty().then_some(Self).ok_or_else(|| {
-            "a media cache is not implemented in Rust frontend; only an empty value is".to_string()
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for NoMediaCache {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
-    }
 }
 
 /// The video loaders the Rust frontend implements: it decodes with ffmpeg and

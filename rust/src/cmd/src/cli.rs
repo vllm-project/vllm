@@ -57,7 +57,7 @@ use crate::cli::logging::LoggingConfig;
 use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
-use crate::cli::unsupported::{Fixed, UnsupportedArgs};
+use crate::cli::unsupported::{Fixed, UnsupportedArgs, warn_noops};
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -1583,7 +1583,7 @@ fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
         .map_err(|e| format!("invalid JSON arguments: {}", e.as_report()))?;
     args.validate_mm_processor_cache()?;
     if let Ok(object) = serde_json::from_str(value) {
-        UnsupportedArgs::warn_noops(&object);
+        warn_noops::<SharedRuntimeArgs>(&object);
     }
     if args.mm_processor_cache_type.is_some() {
         return Err(
