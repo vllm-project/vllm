@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""AiterPreshuffledFp8BlockScaledMMKernel end to end on the GPU: it shuffles
+"""AiterPreshuffledFp8BlockScaledMMKernel's vLLM side on the GPU: it shuffles
 the weight, quantizes the activation with a column-major scale and runs the
-AITER bpreshuffle GEMM. The output must match a native torch reference and
-the plain AITER blockscale kernel on the same weight."""
+AITER bpreshuffle GEMM, whose output must match a native torch reference.
+
+The GEMM itself is covered by AITER's op_tests and by the ck_bpreshuffle rows
+of test_w8a8_block_fp8_aiter_matmul. What only this file covers is the
+QuantFP8 -> AITER group quant -> GEMM scale layout and the weight shuffle, so
+the cases use M > 1 (one row has no layout to get wrong)."""
 
 import importlib.util
 
@@ -16,7 +20,6 @@ from tests.kernels.quant_utils import (
 )
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
-    AiterFp8BlockScaledMMKernel,
     AiterPreshuffledFp8BlockScaledMMKernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
@@ -60,9 +63,6 @@ REL_TOL = 5e-3
 def aiter_linear_on(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     rocm_aiter_ops.refresh_env_variables()
-    # can_implement rules out shapes the plain Triton GEMM has tuned, so the
-    # parent always resolves to CK `gemm_a8w8_blockscale` here.
-    monkeypatch.setattr(rocm_aiter_ops, "is_triton_gemm_w8a8_tuned", lambda n, k: False)
     yield
     monkeypatch.undo()
     rocm_aiter_ops.refresh_env_variables()
@@ -105,11 +105,9 @@ def _rel_diff(out: torch.Tensor, ref: torch.Tensor) -> float:
     return (torch.mean(torch.abs(out - ref)) / torch.mean(torch.abs(ref))).item()
 
 
-# GLM-5.x and DeepSeek-V4 linear shapes; 576 is a multiple of 16, not of 128.
-@pytest.mark.parametrize(
-    ("n", "k"), [(2048, 4096), (7168, 2048), (576, 7168), (16384, 1536)]
-)
-@pytest.mark.parametrize("m", [1, 33, 256, 4096])
+# 576 is a multiple of 16, not of 128; (16384, 1536) is DeepSeek-V4 wq_b at TP4.
+@pytest.mark.parametrize(("n", "k"), [(576, 7168), (16384, 1536)])
+@pytest.mark.parametrize("m", [33, 4096])
 def test_preshuffled_gemm_matches_reference(m: int, n: int, k: int) -> None:
     torch.manual_seed(0)
     w, ws = _fp8_weight(n, k)
@@ -124,14 +122,8 @@ def test_preshuffled_gemm_matches_reference(m: int, n: int, k: int) -> None:
 
     out = kernel.apply_weights(layer, x)
 
-    plain_kernel = AiterFp8BlockScaledMMKernel(_config(n, k))
-    plain_layer = _layer(w, ws)
-    plain_kernel.process_weights_after_loading(plain_layer)
-    plain_out = plain_kernel.apply_weights(plain_layer, x)
-
     assert out.shape == (m, n)
     assert _rel_diff(out, _reference(x, w, ws)) < REL_TOL
-    assert _rel_diff(out, plain_out) < REL_TOL
 
 
 def test_dequant_reads_preshuffled_weight() -> None:
