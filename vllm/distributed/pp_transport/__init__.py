@@ -66,6 +66,7 @@ class PPTransport(ABC):
     def wait_sends(self) -> None:
         """Order this rank's sends that may still read their tensors before the
         work queued next on the current stream."""
+        return None
 
 
 class NcclTransport(PPTransport):
