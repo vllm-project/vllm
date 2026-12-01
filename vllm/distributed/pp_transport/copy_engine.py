@@ -192,7 +192,7 @@ class _CudaCopyEngines:
         peer_recv_buf: int,
         peer_full: int,
         words: int,
-        peer_pci: tuple[int, int, int],
+        peer_pci: tuple[int, int, int] | None,
         cross_node: bool,
     ) -> None:
         """`words`: this rank's shared-buffer bytes for the staging of `full`
@@ -389,20 +389,6 @@ class _ChainSetup:
         self.releases.append(release)
         return ptr
 
-    def check_connected(self, physical_devices: list[int]) -> None:
-        # Across nodes, only GPUs in one NVLink domain map each other's FABRIC
-        # memory, so mapping it checks the same.
-        if self.one_node and not current_platform.is_fully_connected(physical_devices):
-            raise RuntimeError("PP GPUs are not all directly connected")
-
-
-def _device_info() -> tuple[int, tuple[int, int, int]]:
-    """This GPU's physical id and PCI address."""
-    device = torch.accelerator.current_device_index()
-    phys = current_platform.visible_device_id_to_physical_device_id(device)
-    props = torch.cuda.get_device_properties(device)
-    return phys, (props.pci_domain_id, props.pci_bus_id, props.pci_device_id)
-
 
 class CopyEngineTransport(PPTransport):
     def __init__(
@@ -434,10 +420,14 @@ class CopyEngineTransport(PPTransport):
             if not setup.one_node and engines is not _CudaCopyEngines:
                 raise RuntimeError("PP SDMA copies need one node")
             layout = _layout(persistent) if persistent is not None else {}
-            engines.check_device(torch.accelerator.current_device_index())
+            device = torch.accelerator.current_device_index()
+            engines.check_device(device)
             # Zeroed before the handle is shared.
             ptr, handle = setup.allocate(_DATA_OFFSET + _nbytes(layout))
-            return ptr, handle, layout, *_device_info()
+            phys = current_platform.visible_device_id_to_physical_device_id(device)
+            props = torch.cuda.get_device_properties(device)
+            pci = (props.pci_domain_id, props.pci_bus_id, props.pci_device_id)
+            return ptr, handle, layout, phys, pci
 
         ranks = setup.step(allocate_recv)
         ptr, _, layout, _, _ = ranks[rank]
@@ -446,7 +436,12 @@ class CopyEngineTransport(PPTransport):
             return setup.open(ranks[r][1], _DATA_OFFSET + _nbytes(ranks[r][2]))
 
         def connect() -> tuple[Any, ...]:
-            setup.check_connected([r[3] for r in ranks])
+            # Across nodes, only GPUs in one NVLink domain map each other's
+            # FABRIC memory, so mapping it checks the same.
+            if setup.one_node and not current_platform.is_fully_connected(
+                [r[3] for r in ranks]
+            ):
+                raise RuntimeError("PP GPUs are not all directly connected")
             prev_ptr = next_ptr = send_ptr = None
             copier: _CudaCopyEngines | SdmaCopyEngines | None = None
             if not pp_group.is_first_rank:
@@ -571,7 +566,8 @@ class CopyEngineBroadcast(PPBroadcast):
     """
 
     def __init__(self, setup: _ChainSetup, specs: dict[str, BroadcastSpec]) -> None:
-        """Part of a `CopyEngineTransport`'s collective setup."""
+        """Part of a `CopyEngineTransport`'s collective setup, after it has
+        checked the GPUs."""
         rank, last = setup.pp_group.rank_in_group, setup.pp_group.world_size - 1
         self.is_last_rank = rank == last
         self.layout = _layout(
@@ -580,19 +576,14 @@ class CopyEngineBroadcast(PPBroadcast):
         recv_nbytes = _DATA_OFFSET + _nbytes(self.layout)
         last_nbytes = _DATA_OFFSET + 8 * last
 
-        def allocate() -> tuple[Any, ...]:
-            _CudaCopyEngines.check_device(torch.accelerator.current_device_index())
+        def allocate() -> tuple[int, Any]:
             # Zeroed before the handle is shared.
-            ptr, handle = setup.allocate(
-                last_nbytes if self.is_last_rank else recv_nbytes
-            )
-            return ptr, handle, *_device_info()
+            return setup.allocate(last_nbytes if self.is_last_rank else recv_nbytes)
 
         ranks = setup.step(allocate)
         ptr = ranks[rank][0]
 
         def connect() -> tuple[Any, ...]:
-            setup.check_connected([r[2] for r in ranks])
             if not self.is_last_rank:
                 return setup.open(ranks[last][1], last_nbytes), None, []
             # Outside the torch allocator, so memory profiling counts it.
@@ -607,7 +598,7 @@ class CopyEngineBroadcast(PPBroadcast):
                         peer + _DATA_OFFSET,
                         peer,
                         ptr + _ENGINE_OFFSET,
-                        ranks[r][3],
+                        None,
                         not setup.one_node,
                     )
                 )
