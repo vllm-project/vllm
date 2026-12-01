@@ -678,9 +678,9 @@ class Worker(WorkerBase):
             self._pp_transport = create_pp_transport(
                 self.vllm_config,
                 persistent,
-                pp_handler.broadcast_specs if pp_handler is not None else None,
+                getattr(pp_handler, "broadcast_specs", None),
             )
-            if self._pp_transport is not None and pp_handler is not None:
+            if self._pp_transport is not None and self._pp_transport.broadcasts:
                 pp_handler.broadcasts.update(self._pp_transport.broadcasts)
 
         if has_ec_transfer():

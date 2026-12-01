@@ -383,6 +383,13 @@ class _ChainSetup:
         self.releases.append(release)
         return ptr, handle
 
+    def allocate_local(self, nbytes: int) -> int:
+        """A buffer on this GPU outside the torch allocator, so memory profiling
+        counts it."""
+        ptr, _, release = _ipc_share(nbytes)
+        self.releases.append(release)
+        return ptr
+
     def open(self, handle: Any, nbytes: int) -> int:
         """Map a peer's shared buffer."""
         ptr, release = self.open_peer(handle, nbytes)
@@ -396,7 +403,7 @@ class CopyEngineTransport(PPTransport):
         vllm_config: "VllmConfig",
         pp_group: "GroupCoordinator",
         persistent: dict[str, torch.Tensor] | None,
-        broadcast_specs: dict[str, dict[str, BroadcastSpec]] | None = None,
+        broadcast_specs: dict[str, dict[str, BroadcastSpec]],
     ) -> None:
         """Collective over the PP, TP and PCP groups. Raises `CopyEngineUnavailable`
         on every rank alike, with nothing left allocated, if copy engines are
@@ -448,9 +455,7 @@ class CopyEngineTransport(PPTransport):
                 prev_ptr = open_rank(rank - 1)
             if not pp_group.is_last_rank:
                 next_ptr = open_rank(rank + 1)
-                # Outside the torch allocator, so memory profiling counts it.
-                send_ptr, _, release = _ipc_share(_nbytes(ranks[rank + 1][2]))
-                setup.releases.append(release)
+                send_ptr = setup.allocate_local(_nbytes(ranks[rank + 1][2]))
                 copier = engines(
                     send_ptr,
                     next_ptr + _DATA_OFFSET,
@@ -463,11 +468,11 @@ class CopyEngineTransport(PPTransport):
 
         prev_ptr, send_ptr, self.copier = setup.step(connect)[rank]
         # With SDMA engines (ROCm) the broadcasts stay on NCCL.
-        self.broadcasts: dict[str, PPBroadcast] = {}
+        self.broadcasts = {}
         if engines is _CudaCopyEngines:
             self.broadcasts = {
                 name: CopyEngineBroadcast(setup, specs)
-                for name, specs in (broadcast_specs or {}).items()
+                for name, specs in broadcast_specs.items()
             }
 
         # Local staging for the empty flag written to another node.
@@ -568,26 +573,22 @@ class CopyEngineBroadcast(PPBroadcast):
     def __init__(self, setup: _ChainSetup, specs: dict[str, BroadcastSpec]) -> None:
         """Part of a `CopyEngineTransport`'s collective setup."""
         rank, last = setup.pp_group.rank_in_group, setup.pp_group.world_size - 1
-        self.is_last_rank = rank == last
+        is_last = rank == last
         self.layout = _layout(
             {k: torch.empty(n, dtype=d, device="meta") for k, (d, n) in specs.items()}
         )
         recv_nbytes = _DATA_OFFSET + _nbytes(self.layout)
         last_nbytes = _DATA_OFFSET + 8 * last
 
-        def allocate() -> tuple[int, Any]:
-            # Zeroed before the handle is shared.
-            return setup.allocate(last_nbytes if self.is_last_rank else recv_nbytes)
-
-        ranks = setup.step(allocate)
+        ranks = setup.step(
+            lambda: setup.allocate(last_nbytes if is_last else recv_nbytes)
+        )
         ptr = ranks[rank][0]
 
         def connect() -> tuple[Any, ...]:
-            if not self.is_last_rank:
+            if not is_last:
                 return setup.open(ranks[last][1], last_nbytes), None, []
-            # Outside the torch allocator, so memory profiling counts it.
-            send_ptr, _, release = _ipc_share(_nbytes(self.layout))
-            setup.releases.append(release)
+            send_ptr = setup.allocate_local(_nbytes(self.layout))
             copiers = []
             for r in range(last):
                 peer = setup.open(ranks[r][1], recv_nbytes)
@@ -605,7 +606,7 @@ class CopyEngineBroadcast(PPBroadcast):
 
         last_ptr, send_ptr, self.copiers = setup.step(connect)[rank]
         self.seq = 0
-        if self.is_last_rank:
+        if is_last:
             self.send_buf = _device_bytes(send_ptr, _nbytes(self.layout))
             self.empty = [ptr + _DATA_OFFSET + 8 * r for r in range(last)]
         else:
