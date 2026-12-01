@@ -16,6 +16,7 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
     HF3FSKVConnectorStats,
     _build_kv_cache_layouts,
+    _compute_kv_cache_layout_fingerprint,
     _ptrs_to_int64,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils.hf3fs_mock_client import (
@@ -337,3 +338,36 @@ def test_build_layouts_preserves_shared_cache_page_size():
 def test_build_layouts_rejects_non_4d_cache():
     with pytest.raises(ValueError, match=r"\[B, H, N, C\]"):
         _build_kv_cache_layouts({"bad": torch.empty((2, 4, 8))})
+
+
+def test_build_layouts_are_stable_for_mixed_registration_order():
+    """Mixed layouts must keep the same page schema after worker restart."""
+    mla_a = torch.empty((4, 1, 4, 8), dtype=torch.float16)
+    mla_b = torch.empty_like(mla_a)
+    indexer = torch.empty((4, 2, 4, 4), dtype=torch.float32)
+
+    first, first_bytes = _build_kv_cache_layouts(
+        {
+            "model.layers.1.mla": mla_b,
+            "model.layers.0.indexer": indexer,
+            "model.layers.0.mla": mla_a,
+        }
+    )
+    second, second_bytes = _build_kv_cache_layouts(
+        {
+            "model.layers.0.mla": mla_a,
+            "model.layers.0.indexer": indexer,
+            "model.layers.1.mla": mla_b,
+        }
+    )
+
+    assert first_bytes == second_bytes
+    assert [layout.layer_names for layout in first] == [
+        layout.layer_names for layout in second
+    ]
+    assert [layout.byte_offset for layout in first] == [
+        layout.byte_offset for layout in second
+    ]
+    assert _compute_kv_cache_layout_fingerprint(first, first_bytes) == (
+        _compute_kv_cache_layout_fingerprint(second, second_bytes)
+    )
