@@ -134,6 +134,60 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
     mock_cuda_graph.assert_called_once()
 
 
+@pytest.mark.parametrize("uniform_token_count", [1, 5, None])
+def test_full_capture_marks_uniform_batches(monkeypatch, uniform_token_count):
+    """Each FULL capture says whether its batch is uniform (decode / decode with
+    spec tokens) and clears the mark afterwards; warmup runs are unmarked."""
+    from vllm.forward_context import capturing_uniform_full_cudagraph
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform, "get_global_graph_pool", lambda: object()
+    )
+    manager = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=_create_vllm_config(),
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL,
+        decode_query_lens={1: 4},
+    )
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=4,
+        num_reqs=4,
+        uniform_token_count=uniform_token_count,
+    )
+    manager._capture_descs[CUDAGraphMode.FULL] = [desc]
+    seen = []
+
+    def create_forward_fn(desc):
+        return lambda mode: seen.append((mode, capturing_uniform_full_cudagraph()))
+
+    @contextmanager
+    def fake_graph_capture(*args, **kwargs):
+        yield SimpleNamespace(stream=MagicMock())
+
+    with (
+        patch.object(gpu_cudagraph_utils, "graph_capture", fake_graph_capture),
+        patch.object(gpu_cudagraph_utils, "current_stream", return_value=MagicMock()),
+        patch.object(gpu_cudagraph_utils, "get_offloader", lambda: MagicMock()),
+        patch.object(gpu_cudagraph_utils.torch.cuda, "CUDAGraph"),
+        patch.object(
+            gpu_cudagraph_utils.torch.cuda, "graph", return_value=nullcontext()
+        ),
+    ):
+        manager.capture(create_forward_fn)
+
+    assert seen == [
+        (CUDAGraphMode.NONE, False),
+        (CUDAGraphMode.FULL, uniform_token_count is not None),
+    ]
+    assert not capturing_uniform_full_cudagraph()
+
+
 def test_piecewise_capture_uses_pcp_dummy_slot_mappings():
     num_reqs = 32
     num_tokens = 56

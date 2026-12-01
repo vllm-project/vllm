@@ -214,6 +214,29 @@ def is_forward_context_available() -> bool:
     return _forward_context is not None
 
 
+# Whether the FULL CUDA graph being captured is for a uniform batch (every
+# request has the same token count). A module global, not a ContextVar, so DBO
+# microbatch threads in the same capture see it.
+_capturing_uniform_full_cudagraph: bool = False
+
+
+@contextmanager
+def full_cudagraph_capture(uniform: bool):
+    """Mark the FULL CUDA graph captured inside as uniform or not."""
+    global _capturing_uniform_full_cudagraph
+    prev = _capturing_uniform_full_cudagraph
+    _capturing_uniform_full_cudagraph = uniform
+    try:
+        yield
+    finally:
+        _capturing_uniform_full_cudagraph = prev
+
+
+def capturing_uniform_full_cudagraph() -> bool:
+    """Whether a FULL CUDA graph for a uniform batch is being captured."""
+    return _capturing_uniform_full_cudagraph
+
+
 def in_piecewise_cudagraph() -> bool:
     """Whether the current forward runs in piecewise cudagraph mode (graph
     segments separated by eager breaks), at capture or replay time."""
