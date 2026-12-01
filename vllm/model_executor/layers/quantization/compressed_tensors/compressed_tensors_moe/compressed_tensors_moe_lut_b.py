@@ -31,10 +31,24 @@ from vllm.model_executor.layers.quantization.utils.lut_b_utils import (
     LUT_B_BLOCK_N,
     LUT_B_CODEBOOK_SIZE,
     LUT_B_PACKED_TILE_BYTES,
+    LUT_B_SCALE_BLOCK_K,
     dequantize_lut_b,
     lut_b_to_sm107_tiles,
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+
+
+def _scales_to_lut_b_kernel_layout(scales: torch.Tensor) -> torch.Tensor:
+    """Reorder CT tile scales to vLLM's `[E, N, K/32]` kernel layout."""
+    leading_shape = scales.shape[:-3]
+    n_tiles, k_tiles = scales.shape[-3:-1]
+    scales = scales.unflatten(-1, (LUT_B_BLOCK_N, LUT_B_BLOCK_K // LUT_B_SCALE_BLOCK_K))
+    scales = scales.transpose(-3, -2)
+    return scales.reshape(
+        *leading_shape,
+        n_tiles * LUT_B_BLOCK_N,
+        k_tiles * (LUT_B_BLOCK_K // LUT_B_SCALE_BLOCK_K),
+    ).contiguous()
 
 
 class CompressedTensorsLutBMoEMethod(CompressedTensorsMoEMethod):
@@ -52,6 +66,7 @@ class CompressedTensorsLutBMoEMethod(CompressedTensorsMoEMethod):
             or weight_quant.num_bits != 3
             or weight_quant.strategy != QuantizationStrategy.BLOCK
             or weight_quant.block_structure != [LUT_B_BLOCK_N, LUT_B_BLOCK_K]
+            or weight_quant.sub_block_structure != [1, LUT_B_SCALE_BLOCK_K]
             or not weight_quant.symmetric
             or weight_quant.dynamic
             or weight_quant.scale_dtype not in (None, torch.uint8)
@@ -59,6 +74,7 @@ class CompressedTensorsLutBMoEMethod(CompressedTensorsMoEMethod):
             raise ValueError(
                 "LUT-B MoE requires 3-bit symmetric codebook weights with "
                 f"block_structure={[LUT_B_BLOCK_N, LUT_B_BLOCK_K]} and "
+                f"sub_block_structure=[1, {LUT_B_SCALE_BLOCK_K}] and "
                 "E8M0 scales."
             )
         if input_quant is not None:
@@ -113,23 +129,39 @@ class CompressedTensorsLutBMoEMethod(CompressedTensorsMoEMethod):
             hidden_size // LUT_B_BLOCK_N,
             intermediate_size_per_partition // LUT_B_BLOCK_K,
         )
-        self._register_lut_b_weights(layer, "w13", w13_shape, weight_attrs)
-        self._register_lut_b_weights(layer, "w2", w2_shape, weight_attrs)
+        w13_scale_shape = (
+            num_experts,
+            *w13_shape[1:],
+            LUT_B_BLOCK_N * LUT_B_BLOCK_K // LUT_B_SCALE_BLOCK_K,
+        )
+        w2_scale_shape = (
+            num_experts,
+            *w2_shape[1:],
+            LUT_B_BLOCK_N * LUT_B_BLOCK_K // LUT_B_SCALE_BLOCK_K,
+        )
+        self._register_lut_b_weights(
+            layer, "w13", w13_shape, w13_scale_shape, weight_attrs
+        )
+        self._register_lut_b_weights(
+            layer, "w2", w2_shape, w2_scale_shape, weight_attrs
+        )
 
     @staticmethod
     def _register_lut_b_weights(
         layer: RoutedExperts,
         prefix: str,
         tile_shape: tuple[int, int, int],
+        scale_shape: tuple[int, ...],
         weight_attrs: dict[str, Any],
     ) -> None:
-        for suffix, tail, dtype in (
-            ("packed", (LUT_B_PACKED_TILE_BYTES,), torch.uint8),
-            ("codebook", (LUT_B_CODEBOOK_SIZE,), torch.float8_e4m3fn),
-            ("scale", (), torch.uint8),
-        ):
+        parameter_shapes = (
+            ("packed", (*tile_shape, LUT_B_PACKED_TILE_BYTES), torch.uint8),
+            ("codebook", (*tile_shape, LUT_B_CODEBOOK_SIZE), torch.float8_e4m3fn),
+            ("scale", scale_shape, torch.uint8),
+        )
+        for suffix, shape, dtype in parameter_shapes:
             param = torch.nn.Parameter(
-                torch.empty(*tile_shape, *tail, dtype=dtype), requires_grad=False
+                torch.empty(*shape, dtype=dtype), requires_grad=False
             )
             layer.register_parameter(f"{prefix}_weight_{suffix}", param)
             set_weight_attrs(param, weight_attrs)
@@ -208,10 +240,14 @@ class CompressedTensorsLutBMoEMethod(CompressedTensorsMoEMethod):
             ),
         ):
             if self.experts_cls is LutBSm107Experts:
+                scale = _scales_to_lut_b_kernel_layout(scale)
                 weight = lut_b_to_sm107_tiles(packed, codebook, scale)
             else:
                 weight = dequantize_lut_b(
-                    packed, codebook, scale, out_dtype=layer.params_dtype
+                    packed,
+                    codebook,
+                    _scales_to_lut_b_kernel_layout(scale),
+                    out_dtype=layer.params_dtype,
                 )
             replace_parameter(layer, name, weight)
 

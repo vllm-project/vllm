@@ -24,7 +24,10 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsLutBMoEMethod,
 )
 from vllm.model_executor.layers.quantization.utils.lut_b_utils import (
+    LUT_B_BLOCK_K,
+    LUT_B_BLOCK_N,
     LUT_B_PACKED_TILE_BYTES,
+    LUT_B_SCALE_BLOCK_K,
     dequantize_lut_b,
     lut_b_to_sm107_tiles,
     pack_lut_b_indices,
@@ -44,6 +47,19 @@ requires_sm107 = pytest.mark.skipif(
     ),
     reason="requires a Rubin (SM107) GPU and the compiled LUT-B MoE kernel",
 )
+
+
+def _ct_scale_layout(scales: torch.Tensor) -> torch.Tensor:
+    experts, n, k_blocks = scales.shape
+    n_tiles, k_tiles = (
+        n // LUT_B_BLOCK_N,
+        k_blocks // (LUT_B_BLOCK_K // LUT_B_SCALE_BLOCK_K),
+    )
+    return (
+        scales.reshape(experts, n_tiles, LUT_B_BLOCK_N, k_tiles, -1)
+        .transpose(2, 3)
+        .reshape(experts, n_tiles, k_tiles, -1)
+    )
 
 
 def _dequantize(
@@ -150,6 +166,7 @@ def test_compressed_tensors_lut_b_moe_loads_serialized_experts(workspace_init) -
                         "num_bits": 3,
                         "strategy": "block",
                         "block_structure": [8, 64],
+                        "sub_block_structure": [1, 32],
                         "symmetric": True,
                         "dynamic": False,
                         "scale_dtype": "torch.uint8",
@@ -190,12 +207,18 @@ def test_compressed_tensors_lut_b_moe_loads_serialized_experts(workspace_init) -
                 ("down_proj", hidden, intermediate),
             )
         }
-        quantized = {
+        runtime_quantized = {
             name: quantize_lut_b(weight) for name, weight in projections.items()
         }
+        quantized = {
+            name: (packed, codebook, _ct_scale_layout(scale))
+            for name, (packed, codebook, scale) in runtime_quantized.items()
+        }
         expected = {
-            name: dequantize_lut_b(tensors[0], tensors[1], tensors[2], torch.bfloat16)
-            for name, tensors in quantized.items()
+            name: dequantize_lut_b(
+                tensors[0], tensors[1], tensors[2], out_dtype=torch.bfloat16
+            )
+            for name, tensors in runtime_quantized.items()
         }
         serialized = []
         for expert_id in range(num_experts):
