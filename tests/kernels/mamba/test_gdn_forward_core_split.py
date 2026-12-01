@@ -131,11 +131,12 @@ def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a):
                         current_platform.get_cuda_runtime_major() >= 13
                         and (
                             current_platform.is_device_capability_family(100)
+                            or current_platform.is_device_capability_family(110)
                             or current_platform.is_device_capability_family(120)
                         )
                     )
                 ),
-                reason="FlashInfer GDN needs SM90, or SM100/SM120 with CUDA 13.",
+                reason="FlashInfer GDN needs SM90, or SM100/SM110/SM120 with CUDA 13.",
             ),
         ),
     ],
