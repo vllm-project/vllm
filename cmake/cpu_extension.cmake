@@ -731,6 +731,7 @@ else()
             WITH_SOABI
         )
         target_compile_definitions(_C_SVE256 PRIVATE
+            VLLM_STANDALONE_CPU_MRV2
             AT_BUILD_ARM_VEC256_WITH_SLEEF# PyTorch requires this to enable Sleef for SIMD and SVE
             CPU_CAPABILITY=SVE256
             CPU_CAPABILITY_SVE# PyTorch requires this for SVE-256 only.
@@ -747,6 +748,7 @@ else()
             WITH_SOABI
         )
         target_compile_definitions(_C_SVE128 PRIVATE
+            VLLM_STANDALONE_CPU_MRV2
             AT_BUILD_ARM_VEC256_WITH_SLEEF# PyTorch requires this to enable Sleef for SIMD and SVE
             CPU_CAPABILITY=SVE128
             CPU_CAPABILITY_SVE128)
