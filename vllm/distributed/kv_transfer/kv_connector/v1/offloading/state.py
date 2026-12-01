@@ -244,7 +244,7 @@ class SchedulerOffloadConfig(NamedTuple):
                 )
                 for groups in (
                     [stage.kv_cache_groups for stage in kv_cache_config.pipeline_stages]
-                    or [kv_cache_config.kv_cache_groups]
+                    or [tuple(kv_cache_config.kv_cache_groups)]
                 )
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
