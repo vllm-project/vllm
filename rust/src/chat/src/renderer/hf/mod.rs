@@ -30,7 +30,7 @@ mod generation;
 mod template;
 mod tojson;
 
-pub use template::{load_chat_template, resolve_chat_template};
+pub use template::{configured_chat_template_path, load_chat_template, resolve_chat_template};
 
 pub use self::format::ChatTemplateContentFormatOption;
 

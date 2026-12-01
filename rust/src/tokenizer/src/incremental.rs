@@ -278,6 +278,10 @@ mod tests {
     struct Utf8Backend;
 
     impl Tokenizer for Utf8Backend {
+        fn library_tag(&self) -> String {
+            "test/utf8".to_string()
+        }
+
         fn encode_with(
             &self,
             _text: &str,
@@ -357,6 +361,10 @@ mod tests {
     struct SpecialTokenBackend;
 
     impl Tokenizer for SpecialTokenBackend {
+        fn library_tag(&self) -> String {
+            "test/special-token".to_string()
+        }
+
         fn encode_with(
             &self,
             _text: &str,
@@ -504,6 +512,10 @@ mod tests {
     struct NonMonotonicBackend;
 
     impl Tokenizer for NonMonotonicBackend {
+        fn library_tag(&self) -> String {
+            "test/non-monotonic".to_string()
+        }
+
         fn encode_with(
             &self,
             _text: &str,

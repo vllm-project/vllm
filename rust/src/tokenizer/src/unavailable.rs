@@ -18,6 +18,10 @@ impl UnavailableTokenizer {
 }
 
 impl Tokenizer for UnavailableTokenizer {
+    fn library_tag(&self) -> String {
+        "unavailable/none".to_string()
+    }
+
     fn encode_with(
         &self,
         _text: &str,

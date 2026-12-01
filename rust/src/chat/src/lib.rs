@@ -69,6 +69,8 @@ pub fn resolve_chat_template(chat_template: &str) -> Result<String> {
         .map_err(|error| Error::ChatTemplate(error.to_report_string()))
 }
 
+pub use renderer::hf::configured_chat_template_path;
+
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::time::Instant;

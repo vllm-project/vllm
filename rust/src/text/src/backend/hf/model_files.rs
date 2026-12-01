@@ -92,7 +92,9 @@ pub struct ResolvedModelFiles {
     pub config_path: Option<PathBuf>,
     /// Keep a patched config alive across clones and backend ownership.
     config_temp_path: Option<Arc<tempfile::TempPath>>,
-    sources: ModelFileSources,
+    model_files: SourceFiles,
+    tokenizer_files: Option<SourceFiles>,
+    config_files: Option<SourceFiles>,
 }
 
 impl ResolvedModelFiles {
@@ -148,31 +150,35 @@ impl ResolvedModelFiles {
         let model_files = SourceFiles::open(model, model_required, hf_token).await?;
         // Under `skip_tokenizer_init` no tokenizer-side file is read: not the
         // tokenizer, its config, or the chat template.
-        let (tokenizer, tokenizer_config_path, chat_template_path) = if *skip_tokenizer_init {
-            (None, None, None)
+        let tokenizer_files = if *skip_tokenizer_init {
+            None
         } else {
-            let tokenizer_files = match tokenizer {
+            match tokenizer {
                 Some(source) => {
                     Some(SourceFiles::open(source, RequiredFile::Tokenizer, hf_token).await?)
                 }
                 None => None,
-            };
-            let tokenizer_files = tokenizer_files.as_ref().unwrap_or(&model_files);
-            let tokenizer_config_path = tokenizer_files.get("tokenizer_config.json").await?;
+            }
+        };
+        let (tokenizer, tokenizer_config_path, chat_template_path) = if *skip_tokenizer_init {
+            (None, None, None)
+        } else {
+            let tokenizer_source = tokenizer_files.as_ref().unwrap_or(&model_files);
+            let tokenizer_config_path = tokenizer_source.get("tokenizer_config.json").await?;
             let tokenizer_config = load_tokenizer_config(tokenizer_config_path.as_deref())?;
             (
-                Some(tokenizer_files.tokenizer(&tokenizer_config).await?),
+                Some(tokenizer_source.tokenizer(&tokenizer_config).await?),
                 tokenizer_config_path,
-                tokenizer_files.chat_template().await?,
+                tokenizer_source.chat_template().await?,
             )
         };
         let config_files = match hf_config {
             Some(source) => Some(SourceFiles::open(source, RequiredFile::Config, hf_token).await?),
             None => None,
         };
-        let config_files = config_files.as_ref().unwrap_or(&model_files);
+        let config_source = config_files.as_ref().unwrap_or(&model_files);
 
-        let config_path = config_files.get("config.json").await?;
+        let config_path = config_source.get("config.json").await?;
         if config_path.is_none()
             && let Some(source) = hf_config
         {
@@ -186,7 +192,7 @@ impl ResolvedModelFiles {
         Ok(Self {
             tokenizer,
             tokenizer_config_path,
-            generation_config_path: config_files.get("generation_config.json").await?,
+            generation_config_path: config_source.get("generation_config.json").await?,
             preprocessor_config_path: model_files.get("preprocessor_config.json").await?,
             video_preprocessor_config_path: model_files
                 .get("video_preprocessor_config.json")
@@ -195,7 +201,9 @@ impl ResolvedModelFiles {
             chat_template_path,
             config_path,
             config_temp_path: None,
-            sources: sources.clone(),
+            model_files,
+            tokenizer_files,
+            config_files,
         })
     }
 
@@ -229,30 +237,13 @@ impl ResolvedModelFiles {
             "processor_config.json",
         ];
 
-        let ModelFileSources {
-            model,
-            tokenizer,
-            hf_config,
-            hf_token,
-            ..
-        } = &self.sources;
-        let hf_token = hf_token.as_ref();
-        let model_files = SourceFiles::open_for_fingerprint(model, hf_token).await?;
-        let tokenizer_files = match tokenizer {
-            Some(source) => Some(SourceFiles::open_for_fingerprint(source, hf_token).await?),
-            None => None,
-        };
-        let tokenizer_files = tokenizer_files.as_ref().unwrap_or(&model_files);
-        let config_files = match hf_config {
-            Some(source) => Some(SourceFiles::open_for_fingerprint(source, hf_token).await?),
-            None => None,
-        };
-        let config_files = config_files.as_ref().unwrap_or(&model_files);
+        let tokenizer_files = self.tokenizer_files.as_ref().unwrap_or(&self.model_files);
+        let config_files = self.config_files.as_ref().unwrap_or(&self.model_files);
 
         let mut files = BTreeMap::new();
         add_fingerprint_files(&mut files, &tokenizer_files, TOKENIZER_FILES).await?;
         add_fingerprint_files(&mut files, &config_files, CONFIG_FILES).await?;
-        add_fingerprint_files(&mut files, &model_files, PROCESSOR_FILES).await?;
+        add_fingerprint_files(&mut files, &self.model_files, PROCESSOR_FILES).await?;
         let extra_files = tokenizer_files.fingerprint_extra_files()?;
         add_fingerprint_files(
             &mut files,
@@ -312,13 +303,14 @@ impl std::fmt::Display for RequiredFile {
 }
 
 /// Model files of one source, read from disk or downloaded from the Hub on demand.
+#[derive(Debug, Clone)]
 enum SourceFiles {
     /// A local model directory or a cached Hub snapshot.
     Dir(PathBuf),
     /// A Hub repo with its listed files.
     Remote {
         model_id: String,
-        repo: ApiRepo,
+        repo: Arc<ApiRepo>,
         siblings: BTreeSet<String>,
     },
 }
@@ -360,76 +352,22 @@ impl SourceFiles {
 
         let api = build_api(&cache, hf_token)
             .map_err(|error| Error::Tokenizer(error.to_report_string()))?;
-        let repo = api.repo(repo);
-        let info = repo.info().await.map_err(|error| {
+        let remote_repo = api.repo(repo);
+        let info = remote_repo.info().await.map_err(|error| {
             Error::Tokenizer(format!(
                 "failed to fetch model '{model_id}': {}",
                 error.as_report()
             ))
         })?;
         let siblings = info.siblings.into_iter().map(|sibling| sibling.rfilename).collect();
+        let repo = api.repo(Repo::with_revision(
+            model_id.to_string(),
+            RepoType::Model,
+            info.sha,
+        ));
         Ok(Self::Remote {
             model_id: model_id.to_string(),
-            repo,
-            siblings,
-        })
-    }
-
-    /// Open a source for manifest collection.
-    ///
-    /// An online Hub source stays remote even when it has a cached snapshot so
-    /// the fixed manifest can materialize every listed sibling. Offline mode
-    /// instead hashes precisely the snapshot already on disk.
-    async fn open_for_fingerprint(
-        source: &ModelSource,
-        hf_token: Option<&HfToken>,
-    ) -> Result<Self> {
-        if Path::new(&source.id).is_dir() {
-            return Ok(Self::Dir(PathBuf::from(&source.id)));
-        }
-        let repo = Repo::with_revision(
-            source.id.clone(),
-            RepoType::Model,
-            source.revision.as_deref().unwrap_or("main").to_string(),
-        );
-        let cache = std::env::var_os("HF_HUB_CACHE")
-            .map(|path| Cache::new(path.into()))
-            .unwrap_or_else(Cache::from_env);
-        if is_hf_hub_offline() {
-            return cached_snapshot_dir(&cache, &repo).map(Self::Dir).ok_or_else(|| {
-                Error::Tokenizer(format!(
-                    "model '{}' at revision '{}' has no cached snapshot in '{}' and HF_HUB_OFFLINE is enabled",
-                    source.id,
-                    repo.revision(),
-                    cache.path().display(),
-                ))
-            });
-        }
-
-        let api = build_api(&cache, hf_token)
-            .map_err(|error| Error::Tokenizer(error.to_report_string()))?;
-        let remote_repo = api.repo(repo.clone());
-        let info = match remote_repo.info().await {
-            Ok(info) => info,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error.as_report(),
-                    "Hub lookup failed; the render fingerprint uses the cached snapshot"
-                );
-                return cached_snapshot_dir(&cache, &repo).map(Self::Dir).ok_or_else(|| {
-                    Error::Tokenizer(format!(
-                        "failed to fetch model '{}' at revision '{}': {}",
-                        source.id,
-                        source.revision.as_deref().unwrap_or("main"),
-                        error.as_report()
-                    ))
-                });
-            }
-        };
-        let siblings = info.siblings.into_iter().map(|sibling| sibling.rfilename).collect();
-        Ok(Self::Remote {
-            model_id: source.id.clone(),
-            repo: remote_repo,
+            repo: Arc::new(repo),
             siblings,
         })
     }
@@ -544,15 +482,7 @@ impl SourceFiles {
                     let entry = entry.map_err(|error| {
                         Error::Tokenizer(format!("failed to read {}: {error}", dir.display()))
                     })?;
-                    if entry
-                        .file_type()
-                        .map_err(|error| {
-                            Error::Tokenizer(format!(
-                                "failed to inspect {}: {error}",
-                                entry.path().display()
-                            ))
-                        })?
-                        .is_file()
+                    if entry.path().is_file()
                         && let Some(name) = entry.file_name().to_str()
                         && is_extra_file(name)
                     {
@@ -573,15 +503,7 @@ impl SourceFiles {
                                 additional_templates.display()
                             ))
                         })?;
-                        if entry
-                            .file_type()
-                            .map_err(|error| {
-                                Error::Tokenizer(format!(
-                                    "failed to inspect {}: {error}",
-                                    entry.path().display()
-                                ))
-                            })?
-                            .is_file()
+                        if entry.path().is_file()
                             && let Some(name) = entry.file_name().to_str()
                         {
                             let name = format!("additional_chat_templates/{name}");
@@ -755,9 +677,7 @@ mod tests {
     use tempfile::tempdir;
     use vllm_tokenizer::{TiktokenTokenizer, Tokenizer};
 
-    use super::{
-        HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, SourceFiles, TokenizerSource,
-    };
+    use super::{HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource};
 
     fn source(id: impl AsRef<std::ffi::OsStr>, revision: Option<&str>) -> ModelSource {
         ModelSource {
@@ -876,11 +796,28 @@ mod tests {
     #[tokio::test]
     async fn fingerprint_files_cover_fixed_and_discovered_inputs() {
         let dir = tempdir().unwrap();
+        let tokenizer_blob = tempfile::NamedTempFile::new().unwrap();
+        let template_blob = tempfile::NamedTempFile::new().unwrap();
         fs::write(dir.path().join("tokenizer.json"), "tokenizer").unwrap();
         fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
         fs::write(dir.path().join("config.json"), "{}").unwrap();
-        fs::write(dir.path().join("template.jinja"), "{{ messages }}").unwrap();
-        fs::write(dir.path().join("tokenizer.model.v3"), "tokenizer v3").unwrap();
+        fs::write(tokenizer_blob.path(), "tokenizer v3").unwrap();
+        fs::write(template_blob.path(), "{{ messages }}").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                tokenizer_blob.path(),
+                dir.path().join("tokenizer.model.v3"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(template_blob.path(), dir.path().join("template.jinja"))
+                .unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::copy(tokenizer_blob.path(), dir.path().join("tokenizer.model.v3")).unwrap();
+            fs::copy(template_blob.path(), dir.path().join("template.jinja")).unwrap();
+        }
         fs::create_dir(dir.path().join("additional_chat_templates")).unwrap();
         fs::write(
             dir.path().join("additional_chat_templates/tool_use.jinja"),
@@ -1162,20 +1099,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn online_fingerprint_uses_cached_snapshot_when_hub_is_unavailable() {
-        const CHILD: &str = "VLLM_TEST_HF_FINGERPRINT_CACHE_FALLBACK_CHILD";
+    async fn fingerprint_files_use_the_loader_cached_snapshot() {
+        const CHILD: &str = "VLLM_TEST_HF_FINGERPRINT_CACHE_SNAPSHOT_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let files =
-                SourceFiles::open_for_fingerprint(&source("test/model", Some("release")), None)
-                    .await
-                    .unwrap();
+            let files = ResolvedModelFiles::new("test/model", Some("release"))
+                .await
+                .unwrap()
+                .fingerprint_files()
+                .await
+                .unwrap();
             let cache = PathBuf::from(std::env::var_os("HF_HUB_CACHE").unwrap());
-            match files {
-                SourceFiles::Dir(path) => {
-                    assert_eq!(path, cache.join("models--test--model/snapshots/commit"));
-                }
-                SourceFiles::Remote { .. } => panic!("expected cached snapshot"),
-            }
+            assert_eq!(
+                files["tokenizer.json"],
+                Some(cache.join("models--test--model/snapshots/commit/tokenizer.json"))
+            );
             return;
         }
 
@@ -1185,11 +1122,12 @@ mod tests {
         fs::create_dir_all(repo.join("refs")).unwrap();
         fs::create_dir_all(repo.join("snapshots/commit")).unwrap();
         fs::write(repo.join("refs/release"), "commit").unwrap();
+        fs::write(repo.join("snapshots/commit/tokenizer.json"), "{}").unwrap();
 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "backend::hf::model_files::tests::online_fingerprint_uses_cached_snapshot_when_hub_is_unavailable",
+                "backend::hf::model_files::tests::fingerprint_files_use_the_loader_cached_snapshot",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -1205,6 +1143,80 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn remote_sources_pin_files_to_the_hub_info_commit() {
+        const CHILD: &str = "VLLM_TEST_HF_PINNED_COMMIT_CHILD";
+        const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+        if std::env::var_os(CHILD).is_some() {
+            let files = ResolvedModelFiles::new("test/model", Some("main")).await.unwrap();
+            let cache = PathBuf::from(std::env::var_os("HF_HUB_CACHE").unwrap());
+            assert_eq!(
+                files.tokenizer.unwrap().path(),
+                cache.join(format!(
+                    "models--test--model/snapshots/{COMMIT}/tokenizer.json"
+                ))
+            );
+            return;
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let hub = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut stream), &mut request)
+                .unwrap();
+            assert_eq!(
+                request,
+                "GET /api/models/test/model/revision/main HTTP/1.1\r\n"
+            );
+
+            let body =
+                format!(r#"{{"siblings":[{{"rfilename":"tokenizer.json"}}],"sha":"{COMMIT}"}}"#);
+            std::io::Write::write_all(
+                &mut stream,
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let cache = dir.path().join("hub-cache");
+        let repo = cache.join("models--test--model");
+        fs::create_dir_all(repo.join("refs")).unwrap();
+        fs::create_dir_all(repo.join(format!("snapshots/{COMMIT}"))).unwrap();
+        fs::write(repo.join(format!("refs/{COMMIT}")), COMMIT).unwrap();
+        fs::write(
+            repo.join(format!("snapshots/{COMMIT}/tokenizer.json")),
+            "{}",
+        )
+        .unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::hf::model_files::tests::remote_sources_pin_files_to_the_hub_info_commit",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HF_HOME", dir.path().join("hf-home"))
+            .env("HF_HUB_CACHE", &cache)
+            .env("HF_ENDPOINT", endpoint)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        hub.join().unwrap();
     }
 
     #[tokio::test]

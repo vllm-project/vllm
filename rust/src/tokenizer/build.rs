@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 fn package_version(lock: &str, package: &str) -> String {
-    lock.split("[[package]]")
-        .find_map(|section| {
+    let versions = lock
+        .split("[[package]]")
+        .filter_map(|section| {
             let mut name = None;
             let mut version = None;
             for line in section.lines() {
@@ -15,7 +16,15 @@ fn package_version(lock: &str, package: &str) -> String {
             }
             (name == Some(package)).then(|| version.map(str::to_owned))?
         })
-        .unwrap_or_else(|| panic!("missing {package} from Cargo.lock"))
+        .collect::<Vec<_>>();
+    match versions.as_slice() {
+        [version] => version.clone(),
+        [] => panic!("missing {package} from Cargo.lock"),
+        _ => panic!(
+            "multiple {package} versions in Cargo.lock: {}",
+            versions.join(", ")
+        ),
+    }
 }
 
 fn main() {

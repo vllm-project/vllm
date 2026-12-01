@@ -208,6 +208,10 @@ impl TestTokenizer {
 }
 
 impl Tokenizer for TestTokenizer {
+    fn library_tag(&self) -> String {
+        "test/test".to_string()
+    }
+
     fn encode_with(
         &self,
         text: &str,
@@ -323,6 +327,10 @@ pub fn decode_ids(tokenizer: &dyn Tokenizer, token_ids: &[u32]) -> DecodedText {
 pub struct PanickingTokenizer;
 
 impl Tokenizer for PanickingTokenizer {
+    fn library_tag(&self) -> String {
+        "test/panicking".to_string()
+    }
+
     fn encode_with(
         &self,
         _text: &str,

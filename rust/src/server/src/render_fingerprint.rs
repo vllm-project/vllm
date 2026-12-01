@@ -112,6 +112,18 @@ pub(crate) async fn for_server(
     )
 }
 
+/// Preserve startup when an optional compatibility fingerprint cannot be built.
+pub(crate) fn log_failure_and_omit(result: Result<String>) -> Option<String> {
+    result
+        .inspect_err(|error| {
+            tracing::warn!(
+                error = %error,
+                "could not compute render fingerprint; it will not be reported"
+            );
+        })
+        .ok()
+}
+
 fn flags(
     tokenizer_mode: RendererSelection,
     chat_template: Option<&str>,
@@ -279,8 +291,7 @@ fn fingerprint_file(path: Option<&Path>) -> Result<Option<String>> {
 fn configured_chat_template(template: Option<&str>) -> Result<Option<String>> {
     template
         .map(|template| {
-            let path = Path::new(template);
-            if path.exists() {
+            if let Some(path) = vllm_chat::configured_chat_template_path(template) {
                 std::fs::read_to_string(path)
                     .with_context(|| format!("failed to read chat template {}", path.display()))
             } else {
@@ -535,6 +546,19 @@ mod tests {
                 "\":\"after supplementary-plane key\"}"
             )
             .as_bytes()
+        );
+        assert_eq!(
+            canonical_json(serde_json::json!([-0.0, 4.0, 1e21, 0.000001])).unwrap(),
+            b"[0,4,1e+21,0.000001]"
+        );
+        assert!(canonical_json(serde_json::json!(1u64 << 53)).is_err());
+    }
+
+    #[test]
+    fn fingerprint_failures_are_omitted() {
+        assert_eq!(
+            log_failure_and_omit(Err(anyhow::anyhow!("bad input"))),
+            None
         );
     }
 

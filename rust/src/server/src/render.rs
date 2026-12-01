@@ -253,14 +253,17 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
                 .collect(),
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none);
-    let render_fingerprint = render_fingerprint::for_render_server(
-        config,
-        loaded.renderer,
-        loaded.tokenizer_library.as_deref(),
-        multimodal,
-        &loaded.resolved_model_files,
+    let render_fingerprint = render_fingerprint::log_failure_and_omit(
+        render_fingerprint::for_render_server(
+            config,
+            loaded.renderer,
+            loaded.tokenizer_library.as_deref(),
+            multimodal,
+            &loaded.resolved_model_files,
+        )
+        .await,
     )
-    .await?;
+    .unwrap_or_default();
     Ok(Arc::new(RenderState {
         model: config.model.clone(),
         served_model_names,

@@ -170,10 +170,15 @@ pub fn load_chat_template(template_path: &Path) -> Result<Option<String>> {
     Ok(Some(template))
 }
 
+/// Return an existing configured chat-template file, if `chat_template` names one.
+pub fn configured_chat_template_path(chat_template: &str) -> Option<&Path> {
+    let path = Path::new(chat_template);
+    path.exists().then_some(path)
+}
+
 /// Resolve a configured chat template value into a template string.
 pub fn resolve_chat_template(chat_template: &str) -> Result<String> {
-    let path = Path::new(chat_template);
-    if path.exists() {
+    if let Some(path) = configured_chat_template_path(chat_template) {
         return load_chat_template(path).map(|template| template.unwrap_or_default());
     }
 
@@ -579,6 +584,10 @@ mod tests {
         let path = dir.path().join("chat_template.jinja");
         fs::write(&path, "{{ messages }}").unwrap();
 
+        assert_eq!(
+            configured_chat_template_path(path.to_str().unwrap()),
+            Some(path.as_path())
+        );
         let template = resolve_chat_template(path.to_str().unwrap()).unwrap();
 
         assert_eq!(template, "{{ messages }}");

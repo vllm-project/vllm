@@ -235,6 +235,13 @@ For multimodal deployments, the render server must use the same resolved
 the same model files: an offline or warm-cache process fingerprints the
 snapshot it has locally, so a different cache contents intentionally produces
 a different fingerprint.
+When comparing a Rust fingerprint with the Python frontend, avoid floating-point
+values in map-valued renderer options: the frontends can parse some JSON float
+literals differently before canonicalization (for example, `3e23`).
+`vllm-rs render` always attempts to compute the value; `vllm-rs serve` does so
+when `--enable-scale-out` is set. A failure is logged and does not prevent
+startup, but the response's `render_fingerprint` is then empty and cannot be
+used for compatibility checking.
 See [the renderer documentation](../docs/serving/online_serving/renderer.md#rust-raw-json-grpc-rendering)
 and [`render.proto`](proto/render.proto) for the contract.
 
