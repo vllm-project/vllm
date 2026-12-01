@@ -72,6 +72,21 @@ curl -s http://localhost:8000/pooling -H "Content-Type: application/json" -d '{
 
 An example can be found here: [examples/pooling/score/colbert_rerank_online.py](../../../examples/pooling/score/colbert_rerank_online.py)
 
+## ColQwen2 Multi-Modal Late Interaction Models
+
+ColQwen2 is based on [ColPali](https://arxiv.org/abs/2407.01449) and uses Qwen2-VL or Qwen2.5-VL as its vision-language backbone. Checkpoints in the Transformers `ColQwen2ForRetrieval` format run on the [Transformers modeling backend](../supported_models.md#transformers) for both backbones, and return per-token L2-normalized vectors for MaxSim scoring.
+
+```shell
+vllm serve vidore/colqwen2-v1.0-hf --max-model-len 4096
+```
+
+The `/pooling` (`token_embed`), `/score` and `/rerank` APIs accept text and images in the same way as for [ColQwen3](#colqwen3-multi-modal-late-interaction-models).
+
+vLLM uses the processor of the backbone, so to reproduce the embeddings of `ColQwen2Processor` send the prompts it writes:
+
+- A page is its image with the prompt `<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe the image.<|im_end|><|endoftext|>`.
+- A query is `Query:` followed by a space, its text, ten `<|endoftext|>` tokens and a newline.
+
 ## ColQwen3 Multi-Modal Late Interaction Models
 
 ColQwen3 is based on [ColPali](https://arxiv.org/abs/2407.01449), which extends ColBERT's late interaction approach to **multi-modal** inputs. While ColBERT operates on text-only token embeddings, ColPali/ColQwen3 can embed both **text and images** (e.g. PDF pages, screenshots, diagrams) into per-token L2-normalized vectors and compute relevance via MaxSim scoring. ColQwen3 specifically uses Qwen3-VL as its vision-language backbone.

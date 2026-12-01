@@ -1224,7 +1224,9 @@ class ModelConfig:
         # Only consider Transformers modeling backend pooling classes if we're wrapping
         # an architecture that defaults to pooling. Otherwise, we return the LM class
         # and use adapters.
-        if runner == "pooling" and task in {"embed", "classify"}:
+        if self.architectures and self.architectures[0].endswith("ForRetrieval"):
+            cls += "ForRetrieval"
+        elif runner == "pooling" and task in {"embed", "classify"}:
             if task == "embed":
                 cls += "EmbeddingModel"
             elif task == "classify":

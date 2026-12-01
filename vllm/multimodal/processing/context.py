@@ -563,6 +563,11 @@ class BaseProcessingInfo:
         """
         return self.ctx.get_hf_processor(**kwargs)
 
+    def get_placeholder_str(self, modality: str, i: int) -> str | None:
+        """The placeholder text for the `i`th `modality` item in the prompt, for
+        models that set `placeholder_str_from_processor`."""
+        return None
+
     def get_video_frame_limits(self) -> dict[str, int]:
         """The `max_frames`/`min_frames` of the HF video processor, which the
         video loader samples to; empty for models without one."""

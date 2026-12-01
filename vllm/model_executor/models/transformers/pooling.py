@@ -16,20 +16,33 @@
 # limitations under the License.
 """Transformers modeling backend mixins for pooling models."""
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-from transformers import AutoModelForSequenceClassification
+from transformers import AutoModelForPreTraining, AutoModelForSequenceClassification
+from transformers.conversion_mapping import (
+    WeightRenaming,
+    get_checkpoint_conversion_mapping,
+)
+from transformers.models.auto.processing_auto import PROCESSOR_MAPPING
 
 from vllm.config.utils import getattr_iter
 from vllm.model_executor.layers.pooler import DispatchPooler
-from vllm.model_executor.models.interfaces import SupportsCrossEncoding
+from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_embed
+from vllm.model_executor.models.interfaces import (
+    SupportsCrossEncoding,
+    SupportsLateInteraction,
+)
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 
 from .base import Base
+from .multimodal import MultiModalProcessingInfo
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedConfig, ProcessorMixin
+
     from vllm.config import VllmConfig
 
 
@@ -113,4 +126,73 @@ class SequenceClassificationMixin(SupportsCrossEncoding, VllmModelForPooling, Ba
         self.pooler = DispatchPooler.for_seq_cls(
             pooler_config,
             classifier=self.classifier,
+        )
+
+
+class RetrievalProcessingInfo(MultiModalProcessingInfo):
+    """`ForRetrieval` processors write the prompt themselves and take either text
+    or images, never both, so the processor of the VLM they wrap is used instead."""
+
+    def get_hf_config(self) -> "PreTrainedConfig":
+        config = self.ctx.get_hf_config()
+        return getattr(config, "vlm_config", config)
+
+    def get_hf_processor(self, **kwargs: object) -> "ProcessorMixin":
+        processor_cls = PROCESSOR_MAPPING[type(self.get_hf_config())]
+        return self.ctx.get_hf_processor(processor_cls, **kwargs)
+
+    def get_placeholder_str(self, modality: str, i: int) -> str | None:
+        return self._get_placeholder_text(modality) or None
+
+
+class RetrievalMixin(SupportsLateInteraction, VllmModelForPooling, Base):
+    """Late interaction models that project every hidden state of the VLM they wrap,
+    such as ColPali and ColQwen2. `self.model` is that VLM."""
+
+    # The score API writes the prompt without a chat template
+    placeholder_str_from_processor = True
+
+    def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
+        config = vllm_config.model_config.hf_config
+        # Keep the architecture so that the processor can still be resolved
+        vlm_vllm_config = vllm_config.with_hf_config(
+            config.vlm_config, architectures=config.architectures
+        )
+        # Skip VllmModelForPooling.__init__ and call the next class in MRO
+        super(VllmModelForPooling, self).__init__(
+            vllm_config=vlm_vllm_config, prefix=prefix
+        )
+
+        pooler_config = vllm_config.model_config.pooler_config
+        assert pooler_config is not None
+
+        # The projection and the prefix the VLM is saved under can only be inferred
+        # from the `ForRetrieval` class, which `AutoModel` has no mapping for.
+        with torch.device("meta"):
+            retrieval_model = AutoModelForPreTraining.from_config(
+                config,
+                dtype=self.model_config.dtype,
+                trust_remote_code=self.model_config.trust_remote_code,
+            )
+
+        self.embedding_proj_layer = retrieval_model.embedding_proj_layer
+        self.init_parameters(
+            self.embedding_proj_layer, dtype=self.model_config.head_dtype
+        )
+
+        # The VLM's own renamings expect names without the prefix it is saved under
+        conversions = get_checkpoint_conversion_mapping(config.model_type) or []
+        renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
+        vlm_prefix = rf"^{retrieval_model.base_model_prefix}\."
+        renamings.append(WeightRenaming(vlm_prefix, ""))
+        mapper = self.hf_to_vllm_mapper
+        renamings.extend(mapper.orig_to_new_renaming)
+        self.hf_to_vllm_mapper = replace(mapper, orig_to_new_renaming=renamings)
+
+        self.pooler = DispatchPooler(
+            {
+                "token_embed": pooler_for_token_embed(
+                    pooler_config, projector=self.embedding_proj_layer
+                )
+            }
         )
