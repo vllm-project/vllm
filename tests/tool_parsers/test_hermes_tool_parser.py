@@ -4,6 +4,9 @@
 import json
 
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import TokenizersBackend
 
 from tests.tool_parsers.utils import get_function_delta
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -420,3 +423,31 @@ def test_hermes_streaming_content_and_tool_call_in_single_chunk(
     assert tool_parts[0].function.name == "f"
     args_str = "".join(tc.function.arguments or "" for tc in tool_parts)
     assert json.loads(args_str) == {"x": 1}
+
+
+@pytest.mark.parametrize(
+    "name_chunks", [("look", "up"), (r"look\u00", "75p")], ids=["plain", "escaped"]
+)
+def test_hermes_streams_complete_decoded_tool_name(
+    name_chunks: tuple[str, str], any_chat_request: ChatCompletionRequest
+) -> None:
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    )
+    parser = Hermes2ProToolParser(tokenizer)
+    chunks = [
+        (f'<tool_call>{{"name":"{name_chunks[0]}', []),
+        (name_chunks[1], []),
+        ('"', ["lookup"]),
+        (',"arguments":{}}</tool_call>', []),
+    ]
+    previous = ""
+    for chunk, expected_names in chunks:
+        current = previous + chunk
+        delta = parser.extract_tool_calls_streaming(
+            previous, current, chunk, [], [], [], any_chat_request
+        )
+        calls = delta.tool_calls if delta is not None else []
+        names = [get_function_delta(call).name for call in calls]
+        assert [name for name in names if name is not None] == expected_names
+        previous = current
