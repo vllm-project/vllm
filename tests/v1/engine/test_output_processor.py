@@ -307,6 +307,72 @@ def test_remote_prefill_cached_tokens_override(do_remote_prefill: bool):
         assert request_output.num_cached_tokens == len(prompt_tokens) - 1
 
 
+@pytest.mark.parametrize("warm_child_first", [True, False])
+def test_delta_collector_preserves_parallel_sampling_cache_stats(warm_child_first):
+    output_kind = RequestOutputKind.DELTA
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    queue = RequestOutputCollector(output_kind, request_id="request-0-int")
+    request_kwargs = {
+        "external_req_id": "request-0",
+        "prompt_token_ids": list(range(8)),
+        "mm_features": None,
+        "arrival_time": 0,
+        "lora_request": None,
+        "cache_salt": None,
+        "data_parallel_rank": None,
+        "pooling_params": None,
+    }
+    root = EngineCoreRequest(
+        request_id="request-0-int",
+        sampling_params=SamplingParams(n=2, detokenize=False, output_kind=output_kind),
+        **request_kwargs,
+    )
+    parent = ParentRequest(root)
+    child_ids = []
+    for index in range(2):
+        child_id, params = parent.get_child_info(index)
+        child_ids.append(child_id)
+        output_processor.add_request(
+            EngineCoreRequest(
+                request_id=child_id, sampling_params=params, **request_kwargs
+            ),
+            prompt=None,
+            parent_req=parent,
+            request_index=index,
+            queue=queue,
+        )
+
+    cached_counts = (4, 0) if warm_child_first else (0, 4)
+    for index, (child_id, cached) in enumerate(
+        zip(child_ids, cached_counts, strict=True)
+    ):
+        prefill = PrefillStats()
+        prefill.set(
+            num_prompt_tokens=8,
+            num_local_cached_tokens=cached,
+            num_external_cached_tokens=0,
+        )
+        prefill.finalize(num_cached_tokens=8)
+        output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id=child_id,
+                    new_token_ids=[40 + index],
+                    prefill_stats=prefill,
+                    finish_reason=FinishReason.LENGTH,
+                )
+            ]
+        )
+
+    merged = queue.get_nowait()
+    assert isinstance(merged, RequestOutput) and merged.finished
+    assert [(choice.index, choice.token_ids) for choice in merged.outputs] == [
+        (0, [40]),
+        (1, [41]),
+    ]
+    assert (merged.num_cached_tokens, merged.num_cache_creation_tokens) == (0, 8)
+
+
 def test_request_stream_interval_raises_but_not_below_engine_default(
     dummy_test_vectors,
 ):
