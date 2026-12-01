@@ -6,7 +6,11 @@
 //! Original Python definitions:
 //! <https://github.com/vllm-project/vllm/blob/main/vllm/distributed/kv_events.py>
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use serde_with::{DeserializeAs as _, serde_as};
 use thiserror_ext::AsReport as _;
@@ -37,12 +41,68 @@ impl KvEventBatch {
 }
 
 /// A KV cache event, tagged with its Python class name.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type")]
 pub enum KvCacheEvent {
     BlockStored(BlockStored),
     BlockRemoved(BlockRemoved),
     AllBlocksCleared,
+}
+
+// msgspec writes "type" first; reading it before the variant avoids serde's Content buffer.
+impl<'de> Deserialize<'de> for KvCacheEvent {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum TypeKey {
+            Type,
+        }
+
+        #[derive(Deserialize)]
+        enum EventTag {
+            BlockStored,
+            BlockRemoved,
+            AllBlocksCleared,
+        }
+
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = KvCacheEvent;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a KV cache event map starting with \"type\"")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                if map.next_key::<TypeKey>()?.is_none() {
+                    return Err(de::Error::missing_field("type"));
+                }
+                match map.next_value::<EventTag>()? {
+                    EventTag::BlockStored => {
+                        BlockStored::deserialize(MapAccessDeserializer::new(map))
+                            .map(KvCacheEvent::BlockStored)
+                    }
+                    EventTag::BlockRemoved => {
+                        BlockRemoved::deserialize(MapAccessDeserializer::new(map))
+                            .map(KvCacheEvent::BlockRemoved)
+                    }
+                    EventTag::AllBlocksCleared => {
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        Ok(KvCacheEvent::AllBlocksCleared)
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_map(EventVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -191,5 +251,26 @@ mod tests {
             (batch.ts, batch.events, batch.data_parallel_rank),
             (1.5, events, Some(0))
         );
+    }
+
+    #[test]
+    fn event_decoder_skips_extra_clear_fields_and_rejects_bad_tags() {
+        let cleared = rmp_serde::to_vec_named(&serde_json::json!({
+            "type": "AllBlocksCleared",
+            "future": 1,
+        }))
+        .unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<KvCacheEvent>(&cleared).unwrap(),
+            KvCacheEvent::AllBlocksCleared
+        );
+
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"type": "UnknownEvent"}),
+        ] {
+            let payload = rmp_serde::to_vec_named(&invalid).unwrap();
+            assert!(rmp_serde::from_slice::<KvCacheEvent>(&payload).is_err());
+        }
     }
 }
