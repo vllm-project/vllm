@@ -1,0 +1,26 @@
+# Campaign R09 i165995 — temporary l4 GPU canary: two nvidia-smi -L samples 240 s apart,
+# plus the compute-apps inventory (read-only). Removed with the branch after proof.
+group: R09 Canary
+depends_on:
+  - image-build
+steps:
+- label: ":nvidia: (L4) i165995 nvidia-smi UUID canary"
+  key: r09-canary-i165995
+  timeout_in_minutes: 15
+  device: l4
+  num_devices: 1
+  source_file_dependencies:
+  - .buildkite/test_areas/canary_i165995.yaml
+  commands:
+  - echo "SAMPLE1_BEGIN $(date -u +%FT%TZ)"
+  - nvidia-smi -L
+  - nvidia-smi --query-gpu=uuid,name --format=csv
+  - echo "SAMPLE1_END $(date -u +%FT%TZ)"
+  - sleep 240
+  - echo "SAMPLE2_BEGIN $(date -u +%FT%TZ)"
+  - nvidia-smi -L
+  - nvidia-smi --query-gpu=uuid,name --format=csv
+  - echo "SAMPLE2_END $(date -u +%FT%TZ)"
+  - echo "COMPUTE_APPS_BEGIN"
+  - nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
+  - echo "COMPUTE_APPS_END"
