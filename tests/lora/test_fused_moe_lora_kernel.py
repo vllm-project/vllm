@@ -1808,6 +1808,7 @@ def test_xpu_quantized_moe_lora_reference(
     # Bind and prepack in place as process_weights_after_loading() does;
     # apply() reuses this binding.
     impl.initialize_weights(w1, w2, 2, activation, expert_map)
+    assert impl.fused_moe_impl is not None
     impl.fused_moe_impl.prepack_weights()
     impl.apply(
         output,
