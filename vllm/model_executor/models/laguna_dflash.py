@@ -122,11 +122,6 @@ class DFlashLagunaModel(DFlashQwen3Model, EagleModelMixin):
                 for layer_idx in range(self.config.num_hidden_layers)
             ]
         )
-        for layer in self.layers:
-            if getattr(layer.self_attn, "sliding_window", None) is not None:
-                # DFlash inserts verifier-context K/V at absolute cache slots.
-                # Keep full KV allocation; SWA remains a compute-time limit.
-                layer.self_attn.attn.sliding_window = None
         num_features_to_use = len(target_layer_ids)
         target_hidden_size = vllm_config.model_config.get_hidden_size()
         fc_input_size = target_hidden_size * num_features_to_use
