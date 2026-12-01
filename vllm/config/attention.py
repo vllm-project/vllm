@@ -198,21 +198,19 @@ class AttentionConfig:
     dsv4_seq_parallel: bool = False
     """DeepSeek-V4 on ROCm gfx950 at TP8: run prefill steps of at least 1024
     rows sequence-parallel (INT4 reduce-scatter, mHC on 1/8 of the rows, fp8
-    all-gather). Ignored, with the reasons logged, where it cannot engage."""
+    all-gather), and run their MoE on each rank's own rows (router shard, fp8
+    codes, full shared expert at about 3.8 GiB per GPU, slot reduce folded into
+    the reduce-scatter). Ignored, with the reasons logged, where it cannot
+    engage."""
 
     dsv4_rowlocal_attention: bool = False
     """With `dsv4_seq_parallel`: each rank runs all attention heads on its own
     rows on sequence-parallel steps. Costs about 15 GiB of KV cache per GPU
     (full wq_b, wo_a, wo_b copies)."""
 
-    dsv4_sp_moe: bool = False
-    """With `dsv4_seq_parallel`: run the MoE of sequence-parallel steps on each
-    rank's own rows (router shard, fp8 codes, full shared expert at about
-    3.8 GiB per GPU, slot reduce folded into the reduce-scatter)."""
-
     dsv4_sp_self_check: bool = False
-    """Debug only: one-time bitwise checks of the `dsv4_seq_parallel` and
-    `dsv4_sp_moe` fast paths against the unfused path."""
+    """Debug only: one-time bitwise checks of the `dsv4_seq_parallel` fast
+    paths against the unfused path."""
 
     hisparse_config: HiSparseConfig | None = None
     """HiSparse host-resident KV configuration. Setting this enables experimental

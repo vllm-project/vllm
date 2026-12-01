@@ -220,10 +220,11 @@ def sp_fp8_handoff_check(kind: str, x: torch.Tensor, out: torch.Tensor, served) 
         )
 
 
-# dsv4_sp_moe: routing rides in the gather's row tail; routed experts take MXFP8
-# codes written from the packed rows; their slots are summed in the reduce-scatter.
+# MoE on sequence-parallel steps (sp_moe): routing rides in the gather's row
+# tail; routed experts take MXFP8 codes written from the packed rows; their
+# slots are summed in the reduce-scatter.
 
-SP_MOE_LABEL = "dsv4_sp_moe"
+SP_MOE_LABEL = "sp_moe"
 SP_ROUTER_SHARD_LABEL = "sp_router_shard"
 SP_MOE_CODES_LABEL = "sp_moe_codes"
 SP_ROUTE_FOLD_LABEL = "sp_route_fold"

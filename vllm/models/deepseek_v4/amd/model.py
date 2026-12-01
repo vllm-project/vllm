@@ -227,7 +227,7 @@ class DeepseekV4MLP(nn.Module):
         # Whether down_proj reads row-major MXFP8 as is; resolved on first use,
         # after the weights are processed.
         self._down_takes_mxfp8: bool | None = None
-        # dsv4_sp_moe: the full copy also preshuffles down_proj (forward_rowlocal).
+        # sp_moe: the full copy also preshuffles down_proj (forward_rowlocal).
         self._rowlocal_full = False
         self._down_scale: torch.Tensor | None = None
         self._sp_skip = False
@@ -309,7 +309,7 @@ class DeepseekV4MLP(nn.Module):
 
     def forward(self, x):
         if self._sp_skip:
-            # dsv4_sp_moe: the full copy computes the shared term; this
+            # sp_moe: the full copy computes the shared term; this
             # placeholder is returned unsummed and dropped.
             return torch.empty_like(x)
         if self._gateup_scale is not None and x.dim() == 2:
@@ -875,7 +875,7 @@ class DeepseekV4MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
             )
 
-        # dsv4_sp_moe: full shared expert copy for SP steps. Set below.
+        # sp_moe: full shared expert copy for SP steps. Set below.
         self.shared_experts_full: DeepseekV4MLP | None = None
         self._sp_router_shard: bool | None = None
         self._sp_moe_codes: bool | None = None
@@ -1201,26 +1201,31 @@ def _mhc_fusion(hidden_size: int, hc_mult: int) -> tuple[bool, bool]:
 
 
 def _sp_moe_requested(vllm_config: VllmConfig) -> bool:
-    """Whether dsv4_sp_moe can engage (decided before the layers are built:
-    the full shared expert copy costs about 3.8 GiB per GPU)."""
-    attn = vllm_config.attention_config
-    if not attn.dsv4_sp_moe:
+    """Whether dsv4_seq_parallel can run the MoE on sequence-parallel steps
+    (decided before the layers are built: the full shared expert copy costs
+    about 3.8 GiB per GPU)."""
+    if not vllm_config.attention_config.dsv4_seq_parallel:
         return False
-    if not attn.dsv4_seq_parallel:
-        logger.warning("%s ignored: dsv4_seq_parallel is off", SP_MOE_LABEL)
+    if (
+        sp_config_disable_reasons(vllm_config)
+        or vllm_config.kernel_config.moe_backend == "aiter_mega_moe"
+    ):
+        # dsv4_seq_parallel itself is off; it logs the reasons.
         return False
     config = vllm_config.model_config.hf_config
-    reasons = sp_config_disable_reasons(vllm_config)
-    if vllm_config.kernel_config.moe_backend == "aiter_mega_moe":
-        reasons.append("aiter_mega_moe")
+    reasons: list[str] = []
     use_fused_mhc, fuse_rmsnorm = _mhc_fusion(config.hidden_size, config.hc_mult)
     if not (use_fused_mhc and fuse_rmsnorm):
         reasons.append("the mHC seam does not fold the RMSNorm")
     if routing_tail_bytes(config.num_experts_per_tok) > GATHER_TAIL_BYTES:
         reasons.append(f"top-k {config.num_experts_per_tok}")
     if reasons:
-        # dsv4_seq_parallel logs the deployment reasons itself.
-        logger.warning("%s ignored: %s", SP_MOE_LABEL, ", ".join(reasons))
+        logger.warning(
+            "%s: MoE on sequence-parallel steps off (the rest of "
+            "dsv4_seq_parallel still runs): %s",
+            SP_MOE_LABEL,
+            ", ".join(reasons),
+        )
         return False
     return True
 
@@ -1257,7 +1262,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             fuse_heterogeneous_shared_expert=fuse_heterogeneous_shared_expert,
             sp_moe=sp_moe,
         )
-        # dsv4_sp_moe armed for this layer (set by the model).
+        # sp_moe armed for this layer (set by the model).
         self.sp_moe = False
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -1519,7 +1524,7 @@ class DeepseekV4DecoderLayer(nn.Module):
     def _sp_moe_ffn(
         self, xs: torch.Tensor, input_ids: torch.Tensor | None, sp: SeqParallelStep
     ) -> torch.Tensor:
-        """dsv4_sp_moe FFN sublayer: normalized rows xs [Mp/8, H] -> reduced
+        """sp_moe FFN sublayer: normalized rows xs [Mp/8, H] -> reduced
         output rows [Mp/8, H]."""
         ffn = self.ffn
         full = ffn.shared_experts_full
