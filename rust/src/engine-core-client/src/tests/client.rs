@@ -3194,10 +3194,13 @@ async fn serve_readiness_engine(
             "collective_rpc" => {
                 match array[3][0].as_str().expect("worker method") {
                     "start_weight_update" => updating_weights = true,
-                    "finish_weight_update" => updating_weights = false,
                     method => panic!("unexpected worker method {method}"),
                 }
                 utility_result_value([()])
+            }
+            "finish_weight_update" => {
+                updating_weights = false;
+                utility_result_value(())
             }
             method => panic!("unexpected utility call {method}"),
         };
@@ -3298,10 +3301,78 @@ async fn readiness_follows_engine_answers_around_weight_update() {
 
     client.start_weight_update().await.unwrap();
     assert!(!*readiness.borrow());
-    client.finish_weight_update().await.unwrap();
+    client.finish_weight_update(None).await.unwrap();
     wait_until_ready(&mut readiness).await;
 
     shutdown_readiness_engine(client, stop, engine_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finish_weight_update_commits_no_version_when_one_engine_fails() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let mut engines = Vec::new();
+    for (index, failure) in [(0u16, None), (1, Some("weight reload failed"))] {
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+            handshake_address.clone(),
+            EngineId::from_engine_index(index).into_frame().to_vec(),
+            move |dealer, push| {
+                Box::pin(async move {
+                    let call_id = recv_utility_call(dealer, "finish_weight_update").await;
+                    send_outputs(
+                        push,
+                        UtilityCallOutput {
+                            engine_index: index.into(),
+                            timestamp: 0.0,
+                            output: UtilityOutput {
+                                call_id: call_id.into(),
+                                failure_message: failure.map(str::to_owned),
+                                result: failure.is_none().then(|| utility_result_value(())),
+                            },
+                        }
+                        .into(),
+                    )
+                    .await;
+                    tokio::select! {
+                        biased;
+                        utility = recv_engine_message(dealer) => {
+                            panic!("engine {index} got a call after a failed finish: {utility:?}")
+                        }
+                        _ = &mut stop_rx => {}
+                    }
+                })
+            },
+        );
+        engines.push(([stop_tx, shutdown_tx], engine_task));
+    }
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            2,
+            "test-model",
+            Duration::from_secs(2),
+            0,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    let error = client.finish_weight_update(Some("step-1")).await.unwrap_err();
+    assert!(
+        error.to_string().contains("weight reload failed"),
+        "{error}"
+    );
+
+    for (stop, engine_task) in engines {
+        for tx in stop {
+            let _ = tx.send(());
+        }
+        engine_task.await.unwrap();
+    }
+    client.shutdown().await.unwrap();
 }
 
 /// Receive the next utility call, which must be `method`, and return its id.

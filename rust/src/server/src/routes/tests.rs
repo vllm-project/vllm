@@ -13018,21 +13018,23 @@ async fn finish_weight_update_compares_weights_against_baseline() {
                 Value::from("tp0:a"),
                 Value::from("1"),
             )])]);
-            for (method, result) in [
-                ("finish_weight_update", Value::Array(vec![Value::Nil])),
-                ("compute_weight_checksums", workers),
-            ] {
-                let utility = recv_engine_message(dealer).await;
-                let payload = decode_value(&utility[1]).expect("decode utility payload");
-                let array = payload.as_array().expect("utility payload array");
-                assert_eq!(
-                    array[3].as_array().expect("rpc args")[0],
-                    Value::from(method)
-                );
-                let call_id = array[1].as_u64().expect("call id");
-                let envelope = UtilityResultEnvelope::without_type_info(result);
-                send_outputs(push, utility_outputs(call_id, envelope)).await;
-            }
+            let utility = recv_engine_message(dealer).await;
+            let payload = decode_value(&utility[1]).expect("decode utility payload");
+            let array = payload.as_array().expect("utility payload array");
+            assert_eq!(array[2], Value::from("finish_weight_update"));
+            let call_id = array[1].as_u64().expect("call id");
+            send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
+
+            let utility = recv_engine_message(dealer).await;
+            let payload = decode_value(&utility[1]).expect("decode utility payload");
+            let array = payload.as_array().expect("utility payload array");
+            assert_eq!(
+                array[3].as_array().expect("rpc args")[0],
+                Value::from("compute_weight_checksums")
+            );
+            let call_id = array[1].as_u64().expect("call id");
+            let envelope = UtilityResultEnvelope::without_type_info(workers);
+            send_outputs(push, utility_outputs(call_id, envelope)).await;
         })
     })
     .await;
@@ -14387,10 +14389,10 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                     "collective_rpc [\"start_weight_update\",null,[],{}]",
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":{\"names\":[\"model.embed_tokens.weight\"],\"dtype_names\":[\"bfloat16\"],\"shapes\":[[32,16]],\"is_checkpoint_format\":true}}]",
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":[{\"rank\":0,\"ipc_handles_pickled\":\"opaque-handle-0\"},{\"rank\":1,\"ipc_handles_pickled\":\"opaque-handle-1\"}]}]",
-                    "collective_rpc [\"finish_weight_update\",null,[],{}]",
-                    "set_weight_version [\"step-1\"]",
+                    "finish_weight_update [\"step-1\"]",
+                    "commit_weight_version [\"step-1\"]",
                     "collective_rpc [\"start_draft_weight_update\",null,[],{}]",
-                    "collective_rpc [\"finish_weight_update\",null,[],{}]",
+                    "finish_weight_update [null]",
                     "set_weight_version [\"step-2\"]",
                     "get_weight_version []",
                     "collective_rpc [\"shutdown_weight_transfer_engine\",null,[],{}]",
@@ -14563,11 +14565,8 @@ async fn weight_transfer_routes_do_not_commit_version_when_finish_fails() {
             let utility = recv_engine_message(dealer).await;
             let payload = decode_value(&utility[1]).expect("decode utility");
             let array = payload.as_array().expect("utility array");
-            assert_eq!(array[2], Value::from("collective_rpc"));
-            assert_eq!(
-                array[3].as_array().expect("args")[0],
-                Value::from("finish_weight_update")
-            );
+            assert_eq!(array[2], Value::from("finish_weight_update"));
+            assert_eq!(array[3], Value::from(vec![Value::from("step-1")]));
             send_outputs(
                 push,
                 UtilityCallOutput {
