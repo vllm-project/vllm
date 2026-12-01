@@ -225,6 +225,37 @@ if TYPE_CHECKING:
     ] = "relax"
     VLLM_USE_FUSED_MOE_GROUPED_TOPK: bool = True
     VLLM_MOE_SKIP_PADDING: bool = True
+    # Diagnostic only: give each MoE layer its own MegaMoE symmetric buffer
+    # instead of sharing one across layers. The shared buffer also shares its
+    # workspace counters (grid sync, NVLink barrier, per-expert recv counts and
+    # the L1/L2 ring-block flags), so any state left by one layer is visible to
+    # the next. Costing one buffer per layer makes that impossible, which tells
+    # a cross-layer state leak apart from a bug inside a single launch.
+    VLLM_KIMI_K3_MEGA_MOE_PER_LAYER_BUFFER: bool = False
+    VLLM_KIMI_K3_MEGA_MOE_TRACE: bool = False
+    # Diagnostic only: emit one structured record per MegaMoE launch.  The
+    # record contains tensor shapes, dtypes, strides, pointers and launch
+    # geometry so the same workload can be replayed outside vLLM.
+    VLLM_KIMI_K3_MEGA_MOE_CAPTURE: bool = False
+    VLLM_KIMI_K3_MEGA_MOE_CAPTURE_EVERY: int = 1
+    VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DIR: str = ""
+    # Optional heavy capture: save CPU copies of the prepared launch tensors.
+    # Keep disabled for hang hunting unless an exact standalone replay is needed.
+    VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA: bool = False
+    VLLM_KIMI_K3_MEGA_MOE_CAPTURE_KEEP: int = 64
+    VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_EVERY: int = 1
+    VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_LAYERS: str = ""
+    VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_TOKENS: str = ""
+    # Save routed/shared weights only once per layer/rank; each launch still
+    # gets its own hidden states and routing tensors.
+    VLLM_KIMI_K3_MEGA_MOE_CAPTURE_WEIGHTS: bool = True
+    # Diagnostic only: force the MegaMoE fused activation to a different function
+    # than the checkpoint declares, keeping every tensor shape identical. SiTU and
+    # SwiGLU are separate JIT kernels, so this isolates a hang to (or rules it out
+    # of) the SiTU-specific code path without changing the schedule geometry.
+    # Numerical results are wrong when this disagrees with the checkpoint.
+    VLLM_KIMI_K3_MEGA_MOE_FORCE_ACTIVATION: str = ""
+    VLLM_KIMI_K3_MEGA_MOE_PDL: bool = True
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1751,6 +1782,45 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under DP, TRT-LLM block-FP8/MXFP8 monolithic MoE then takes vLLM's
     # routing instead of routing from logits; 0 restores the kernel's routing.
     "VLLM_MOE_SKIP_PADDING": lambda: bool(int(os.getenv("VLLM_MOE_SKIP_PADDING", "1"))),
+    "VLLM_KIMI_K3_MEGA_MOE_PER_LAYER_BUFFER": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_PER_LAYER_BUFFER", "0"))
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_TRACE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_TRACE", "0"))
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_CAPTURE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_CAPTURE", "0"))
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_EVERY": lambda: max(
+        1, int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_CAPTURE_EVERY", "1"))
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DIR": lambda: os.getenv(
+        "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DIR", ""
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA", "0"))
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_KEEP": lambda: max(
+        1, int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_CAPTURE_KEEP", "64"))
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_EVERY": lambda: max(
+        1, int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_EVERY", "1"))
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_LAYERS": lambda: os.getenv(
+        "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_LAYERS", ""
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_TOKENS": lambda: os.getenv(
+        "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_TOKENS", ""
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_CAPTURE_WEIGHTS": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_CAPTURE_WEIGHTS", "1"))
+    ),
+    "VLLM_KIMI_K3_MEGA_MOE_FORCE_ACTIVATION": lambda: os.getenv(
+        "VLLM_KIMI_K3_MEGA_MOE_FORCE_ACTIVATION", ""
+    ).strip(),
+    "VLLM_KIMI_K3_MEGA_MOE_PDL": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_PDL", "1"))
+    ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(

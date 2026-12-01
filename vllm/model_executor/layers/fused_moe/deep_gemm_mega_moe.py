@@ -10,7 +10,13 @@ scales each token by its own FP32 scale. `MEGA_MOE_FP8_BLOCK_SM90` weights
 carry one FP32 scale per 128x128 block.
 """
 
+import contextlib
+import json
 import math
+import os
+import socket
+import time
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from inspect import signature
@@ -43,6 +49,126 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, round_up
 
 logger = init_logger(__name__)
+
+_MEGA_MOE_CALL_SEQ = 0
+_MEGA_MOE_CAPTURE_SEQ = 0
+_MEGA_MOE_CAPTURED_WEIGHT_KEYS: set[tuple[Any, ...]] = set()
+# Per-rank persistent JSONL handles. Opening/closing a file on every launch is
+# the kind of per-call I/O that perturbs launch timing enough to hide the race,
+# so each rank keeps one append handle open for the whole process.
+_MEGA_MOE_CAPTURE_FILES: dict[str, Any] = {}
+# Bounded ring of saved PT payload paths per rank. A hang lands at an
+# unpredictable launch index, so keeping only the most recent K payloads bounds
+# disk use while still preserving the inputs of the launch that deadlocked.
+_MEGA_MOE_CAPTURE_PT: dict[str, "deque[str]"] = {}
+
+
+def _mega_moe_tensor_metadata(value: Any) -> dict[str, Any] | list[Any] | None:
+    """Return replay metadata without synchronizing or copying device data."""
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        return {
+            "shape": list(value.shape),
+            "dtype": str(value.dtype),
+            "stride": list(value.stride()),
+            "device": str(value.device),
+            "data_ptr": hex(value.data_ptr()),
+            "storage_offset": value.storage_offset(),
+        }
+    if isinstance(value, (tuple, list)):
+        return [_mega_moe_tensor_metadata(item) for item in value]
+    return {"type": type(value).__name__, "repr": repr(value)}
+
+
+def _mega_moe_cpu_data(value: Any) -> Any:
+    """Copy a tensor tree to CPU for an exact standalone replay."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().to(device="cpu", copy=True)
+    if isinstance(value, tuple):
+        return tuple(_mega_moe_cpu_data(item) for item in value)
+    if isinstance(value, list):
+        return [_mega_moe_cpu_data(item) for item in value]
+    return value
+
+
+def _capture_data_selected(layer: int, num_tokens: int) -> bool:
+    """Select expensive payload capture with optional layer/token filters."""
+    layers = envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_LAYERS
+    if layers:
+        try:
+            if layer not in {int(item) for item in layers.split(",") if item.strip()}:
+                return False
+        except ValueError:
+            return False
+    tokens = envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_TOKENS
+    if tokens:
+        try:
+            if num_tokens not in {
+                int(item) for item in tokens.split(",") if item.strip()
+            }:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _atomic_capture_save(value: Any, path: str) -> None:
+    tmp = f"{path}.{os.getpid()}.partial"
+    try:
+        torch.save(value, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _capture_mega_moe_launch(
+    record: dict[str, Any], data: dict[str, Any] | None = None
+) -> None:
+    """Persist one launch description for an out-of-process DeepGEMM replay.
+
+    JSONL metadata is appended through a persistent per-rank handle (no per-call
+    open/close, which would perturb launch timing). Optional PT payloads are kept
+    in a bounded ring so a long run cannot fill the disk; when the process is
+    killed at a hang, the most recent payloads -- including the deadlocking
+    launch, captured just before its kernel call -- are the ones left on disk.
+    """
+    global _MEGA_MOE_CAPTURE_SEQ
+    _MEGA_MOE_CAPTURE_SEQ += 1
+    record["launch_seq"] = _MEGA_MOE_CAPTURE_SEQ
+    capture_dir = envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DIR
+    if capture_dir:
+        os.makedirs(capture_dir, exist_ok=True)
+        stem = (
+            f"mega_moe_{record.get('hostname', 'unknown')}"
+            f"_rank{record.get('ep_rank', 'unknown')}"
+        )
+        # Persistent JSONL handle, one per rank.
+        handle = _MEGA_MOE_CAPTURE_FILES.get(stem)
+        if handle is None:
+            handle = open(  # noqa: SIM115 - intentionally long-lived
+                os.path.join(capture_dir, f"{stem}.jsonl"), "a", encoding="utf-8"
+            )
+
+            _MEGA_MOE_CAPTURE_FILES[stem] = handle
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
+        handle.flush()
+        if data is not None:
+            pt_path = os.path.join(
+                capture_dir, f"{stem}_launch{record['launch_seq']}.pt"
+            )
+            _atomic_capture_save(data, pt_path)
+            ring = _MEGA_MOE_CAPTURE_PT.setdefault(stem, deque())
+            ring.append(pt_path)
+            keep = envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_KEEP
+            while len(ring) > keep:
+                stale = ring.popleft()
+                with contextlib.suppress(OSError):
+                    os.remove(stale)
+    # Keep a concise copy in the worker log even when no capture directory is
+    # configured; this makes a hang report self-contained.
+    logger.info("MegaMoE replay shape %s", json.dumps(record, sort_keys=True))
 
 
 @dataclass(frozen=True, slots=True)
@@ -841,7 +967,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
         deep_gemm = _import_deep_gemm()
         group = get_ep_group().device_group
-        key = (
+        key: tuple[Any, ...] = (
             id(group),
             torch.accelerator.current_device_index(),
             self.num_experts,
@@ -854,6 +980,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
             self.weight_format.mma_type,
             self.activation.name,
         )
+        if envs.VLLM_KIMI_K3_MEGA_MOE_PER_LAYER_BUFFER:
+            # Key on the layer so each MoE layer allocates its own buffer and
+            # therefore its own workspace counters. Diagnostic only: this trades
+            # one buffer per layer for isolation from cross-layer state.
+            key += (self.layer_id,)
         symm_buffer = self._symm_buffers.get(key)
         if symm_buffer is None:
             args = (
@@ -1002,7 +1133,28 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 f"{self.prefix} fuses the shared expert into MegaMoE; "
                 "pass shared_experts=None."
             )
+        global _MEGA_MOE_CALL_SEQ
+        _MEGA_MOE_CALL_SEQ += 1
         num_tokens = hidden_states.shape[0]
+        if envs.VLLM_KIMI_K3_MEGA_MOE_TRACE:
+            from vllm.utils.deep_gemm import _import_deep_gemm
+
+            stream = torch.cuda.current_stream(hidden_states.device)
+            buffer = self.get_symm_buffer()
+            pdl = None
+            with contextlib.suppress(AttributeError, RuntimeError):
+                pdl = _import_deep_gemm().get_pdl()
+            logger.info(
+                "MegaMoE trace layer=%s device=%s stream=%s buffer=%s "
+                "pdl=%s capture=%s tokens=%d",
+                self.layer_id,
+                hidden_states.device,
+                stream.cuda_stream,
+                hex(id(buffer)),
+                pdl,
+                torch.cuda.is_current_stream_capturing(),
+                num_tokens,
+            )
         if num_tokens > self.max_num_tokens:
             raise ValueError(
                 f"MegaMoE got {num_tokens} tokens, but the symmetric buffer was "
@@ -1085,6 +1237,194 @@ class DeepGemmMegaMoEExperts(nn.Module):
             kwargs["shared_l1_weights"] = self._kernel_weights("shared_l1")
             kwargs["shared_l2_weights"] = self._kernel_weights("shared_l2")
         y = torch.empty_like(hidden_states, dtype=torch.bfloat16)
+
+        if envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE:
+            capture_every = envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_EVERY
+            if _MEGA_MOE_CALL_SEQ % capture_every == 0:
+                ep_group = get_ep_group()
+                try:
+                    ep_rank = ep_group.rank_in_group
+                    ep_world_size = ep_group.world_size
+                except AttributeError:
+                    ep_rank = None
+                    ep_world_size = None
+                stream = torch.cuda.current_stream(hidden_states.device)
+                try:
+                    pdl = _import_deep_gemm().get_pdl()
+                except (AttributeError, RuntimeError):
+                    pdl = None
+                buffer_meta = {
+                    name: _mega_moe_tensor_metadata(getattr(symm_buffer, name, None))
+                    for name in (
+                        "buffer",
+                        "x",
+                        "x_sf",
+                        "topk_idx",
+                        "topk_weights",
+                        "shared_l1_acts",
+                        "shared_l1_acts_sf",
+                        "l1_acts",
+                        "l1_acts_sf",
+                        "l2_acts",
+                        "l2_acts_sf",
+                    )
+                }
+                prepared_meta = {
+                    "x": _mega_moe_tensor_metadata(symm_buffer.x[:num_tokens]),
+                    "x_sf": _mega_moe_tensor_metadata(
+                        symm_buffer.x_sf[:num_tokens]
+                        if getattr(symm_buffer, "x_sf", None) is not None
+                        else None
+                    ),
+                    "topk_idx": _mega_moe_tensor_metadata(
+                        symm_buffer.topk_idx[:num_tokens]
+                    ),
+                    "topk_weights": _mega_moe_tensor_metadata(
+                        symm_buffer.topk_weights[:num_tokens]
+                    ),
+                    "shared_l1_acts": _mega_moe_tensor_metadata(
+                        symm_buffer.shared_l1_acts[:num_tokens]
+                        if getattr(symm_buffer, "shared_l1_acts", None) is not None
+                        else None
+                    ),
+                    "shared_l1_acts_sf": _mega_moe_tensor_metadata(
+                        symm_buffer.shared_l1_acts_sf
+                        if getattr(symm_buffer, "shared_l1_acts_sf", None) is not None
+                        else None
+                    ),
+                }
+                record = {
+                    "schema": "vllm.deep_gemm_mega_moe.replay.v1",
+                    "call_seq": _MEGA_MOE_CALL_SEQ,
+                    "wall_time": time.time(),
+                    "prefix": self.prefix,
+                    "hostname": socket.gethostname(),
+                    "layer": self.layer_id,
+                    "device": str(hidden_states.device),
+                    "stream": hex(stream.cuda_stream),
+                    "capture": torch.cuda.is_current_stream_capturing(),
+                    "pdl": pdl,
+                    "ep_rank": ep_rank,
+                    "ep_world_size": ep_world_size,
+                    "num_tokens": num_tokens,
+                    "num_tokens_for_block_m": block_m_num_tokens,
+                    "max_num_tokens": self.max_num_tokens,
+                    "num_experts": self.num_experts,
+                    "num_local_experts": self.num_local_experts,
+                    "experts_start_idx": self.experts_start_idx,
+                    "top_k": self.top_k,
+                    "hidden_size": self.hidden_size,
+                    "intermediate_size": self.intermediate_size,
+                    "num_shared_experts": self.num_shared_experts,
+                    "activation": self.activation.name,
+                    "weight_format": fmt.name,
+                    "kernel": fmt.kernel,
+                    "mma_type": fmt.mma_type,
+                    "fast_math": self.fast_math,
+                    "is_padding": _mega_moe_tensor_metadata(is_padding),
+                    "hidden_states": _mega_moe_tensor_metadata(hidden_states),
+                    "topk_weights": _mega_moe_tensor_metadata(topk_weights),
+                    "topk_ids": _mega_moe_tensor_metadata(topk_ids),
+                    "y": _mega_moe_tensor_metadata(y),
+                    "l1_weights": _mega_moe_tensor_metadata(self.l1_weights),
+                    "l2_weights": _mega_moe_tensor_metadata(self.l2_weights),
+                    "kwargs": {
+                        key: value
+                        for key, value in kwargs.items()
+                        if isinstance(value, (bool, int, float, str)) or value is None
+                    },
+                    "kwargs_tensors": {
+                        key: _mega_moe_tensor_metadata(value)
+                        for key, value in kwargs.items()
+                        if isinstance(value, (torch.Tensor, tuple, list))
+                    },
+                    "symm_buffer": buffer_meta,
+                    "symm_buffer_scalars": {
+                        key: getattr(symm_buffer, key, None)
+                        for key in (
+                            "num_max_tokens_per_rank",
+                            "num_experts",
+                            "num_topk",
+                            "hidden",
+                            "intermediate_hidden",
+                        )
+                        if isinstance(getattr(symm_buffer, key, None), (int, float))
+                    },
+                    "prepared": prepared_meta,
+                }
+                data = None
+                if (
+                    envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA
+                    and envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DIR
+                    and not record["capture"]
+                    and _capture_data_selected(self.layer_id, num_tokens)
+                    and _MEGA_MOE_CALL_SEQ
+                    % envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DATA_EVERY
+                    == 0
+                ):
+                    weight_key = (
+                        self.prefix,
+                        ep_rank,
+                        self.weight_format.name,
+                        self.l1_weights[0].data_ptr()
+                        if isinstance(self.l1_weights, tuple)
+                        else self.l1_weights.data_ptr(),
+                    )
+                    weights = None
+                    weights_ref = None
+                    if (
+                        envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_WEIGHTS
+                        and weight_key not in _MEGA_MOE_CAPTURED_WEIGHT_KEYS
+                    ):
+                        weights = {
+                            "l1_weights": _mega_moe_cpu_data(self.l1_weights),
+                            "l2_weights": _mega_moe_cpu_data(self.l2_weights),
+                        }
+                        if self.has_fused_shared_experts:
+                            weights["shared_l1_weights"] = _mega_moe_cpu_data(
+                                self._kernel_weights("shared_l1")
+                            )
+                            weights["shared_l2_weights"] = _mega_moe_cpu_data(
+                                self._kernel_weights("shared_l2")
+                            )
+                    if envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_WEIGHTS:
+                        weights_ref = (
+                            f"weights_{record['hostname']}_rank{ep_rank}"
+                            f"_layer{self.layer_id}_{weight_key[-1]:x}.pt"
+                        )
+                        if weights is not None:
+                            directory = envs.VLLM_KIMI_K3_MEGA_MOE_CAPTURE_DIR
+                            os.makedirs(directory, exist_ok=True)
+                            _atomic_capture_save(
+                                weights, os.path.join(directory, weights_ref)
+                            )
+                            _MEGA_MOE_CAPTURED_WEIGHT_KEYS.add(weight_key)
+                            del weights
+                    prepared = {
+                        key: _mega_moe_cpu_data(getattr(symm_buffer, key)[:num_tokens])
+                        for key in ("x", "x_sf", "topk_idx", "topk_weights", "x_scales")
+                        if getattr(symm_buffer, key, None) is not None
+                        and (key != "x_scales" or fmt.uses_nvfp4_api)
+                        and (key != "x_sf" or fmt.hidden_quant is not None)
+                    }
+                    if self.has_fused_shared_experts:
+                        prepared["shared_l1_acts"] = _mega_moe_cpu_data(
+                            symm_buffer.shared_l1_acts[:num_tokens]
+                        )
+                        prepared["shared_l1_acts_sf"] = _mega_moe_cpu_data(shared_x_sf)
+                    data = {
+                        "schema": record["schema"],
+                        "record": record,
+                        "hidden_states": _mega_moe_cpu_data(hidden_states),
+                        "topk_ids": _mega_moe_cpu_data(topk_ids),
+                        "topk_weights": _mega_moe_cpu_data(topk_weights),
+                        "is_padding": _mega_moe_cpu_data(is_padding),
+                        "prepared": prepared,
+                        "weights_ref": weights_ref,
+                    }
+                # File I/O and CPU copies are illegal during CUDA graph capture.
+                if not record["capture"]:
+                    _capture_mega_moe_launch(record, data)
         getattr(deep_gemm, fmt.kernel)(
             y,
             self.l1_weights,

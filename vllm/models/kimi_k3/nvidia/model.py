@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import Hashable, Iterable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 from torch import nn
@@ -566,7 +566,7 @@ class KimiMoE(nn.Module):
                     activation.name,
                     forced,
                 )
-                activation = MegaMoEActivation(forced)
+                activation = MegaMoEActivation(cast(Literal["swiglu", "situ"], forced))
             self.experts = DeepGemmMegaMoEExperts(
                 vllm_config,
                 max_num_tokens=max_num_tokens,
