@@ -73,6 +73,8 @@ pub enum Error {
     TruncateUnsupportedWithMultimodal,
     #[error("invalid repetition detection params: {message}")]
     InvalidRepetitionDetection { message: String },
+    #[error("`{param}` is not supported with beam search.")]
+    UnsupportedWithBeamSearch { param: &'static str },
     #[error("text request stream `{request_id}` closed before terminal output")]
     StreamClosedBeforeTerminalOutput { request_id: String },
     #[error(transparent)]
@@ -142,6 +144,7 @@ impl Error {
             Self::InvalidRepetitionDetection { .. } => {
                 ErrorKind::invalid_param("repetition_detection")
             }
+            Self::UnsupportedWithBeamSearch { param } => ErrorKind::invalid_param(param),
             Self::TokenizerUnavailable
             | Self::MinTokensExceedsMaxTokens { .. }
             | Self::GreedyParallelSampling { .. } => ErrorKind::invalid_request(),
