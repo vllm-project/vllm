@@ -5,14 +5,15 @@
 # Everything above the per-commit marker is hashed into the runtime key by .buildkite/scripts/rocm/build.sh.
 
 FROM stack AS dev
-# Build tools plus the runtime system packages (RDMA userspace, FFmpeg for torchcodec).
+# Build tools plus the runtime system packages (RDMA userspace, FFmpeg for torchcodec,
+# libturbojpeg and libwebp for vllm-rs).
 # mold is installed but not the default linker: some packages JIT-compile at runtime
 # with flags mold does not support. Build stages opt in via LDFLAGS="-fuse-ld=mold".
 RUN apt-get update -q -y && apt-get install -q -y \
     sqlite3 libsqlite3-dev libfmt-dev libmsgpack-dev libsuitesparse-dev \
     apt-transport-https ca-certificates wget curl libnuma-dev ccache mold \
     librdmacm1 libibverbs1 ibverbs-providers ibverbs-utils util-linux unzip libsodium23 \
-    pkg-config ffmpeg libavcodec-dev libavformat-dev libavutil-dev \
+    pkg-config ffmpeg libturbojpeg libwebp7 libavcodec-dev libavformat-dev libavutil-dev \
     libswscale-dev libavdevice-dev libavfilter-dev libswresample-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,target=/root/.cache/pip \

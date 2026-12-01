@@ -84,6 +84,8 @@ RUN echo "XPU base refresh: ${REFRESH}" && \
     build-essential \
     curl \
     ffmpeg \
+    libturbojpeg \
+    libwebp7 \
     git \
     gpg \
     libsndfile1 \
