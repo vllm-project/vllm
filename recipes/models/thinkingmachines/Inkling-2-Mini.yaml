@@ -130,6 +130,10 @@ guide: |
 
   Tool calling uses the `inkling` tool-call parser (opt-in above).
 
+  On Hopper the DSpark draft's KV cache is BF16 by default. Adding `"kv_cache_dtype": "fp8"` to
+  `--speculative-config` makes it FP8; with an FP8 model cache this keeps the cache in 13 groups
+  instead of one per layer.
+
   ## Client Usage
 
   ```python
