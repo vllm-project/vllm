@@ -194,8 +194,8 @@ presets:
     env:
       PYTHONNOUSERSITE: "1"
     points:
-      c1: { label: "1 (TP8)", concurrency: 1, tp: 8, args: ["--max-num-seqs", "2"] }
-      c2: { label: "2 (TP8)", concurrency: 2, tp: 8, args: ["--max-num-seqs", "4"] }
+      c1: { label: "1", concurrency: 1, tp: 8, args: ["--max-num-seqs", "2"] }
+      c2: { label: "2", concurrency: 2, tp: 8, args: ["--max-num-seqs", "4"] }
       c4:
         label: "4 (KV offload)"
         concurrency: 4
