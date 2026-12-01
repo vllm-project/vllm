@@ -210,6 +210,7 @@ def test_only_producers_keep_a_pool(dist_init, kv_role):
     consumer = kv_role != "kv_producer"
 
     scheduler = NixlConnector(vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config)
+    assert scheduler.connector_scheduler is not None
     assert (scheduler.connector_scheduler._kv_meta_tracker is not None) is producer
     scheduler.shutdown()
 
