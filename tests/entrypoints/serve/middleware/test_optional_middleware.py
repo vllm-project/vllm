@@ -352,6 +352,31 @@ def test_sweep_retries_failed_cleanup_results(sweep_server, tmp_path, monkeypatc
                 workload_value=level,
             )
         )
+    endpoint = next(workload_dir.rglob("*WL--max_concurrency=1/run=0.json"))
+    invalid_endpoint = json.loads(endpoint.read_text())
+    del invalid_endpoint["request_throughput"]
+    endpoint.write_text(json.dumps(invalid_endpoint))
+    repaired = run_comb_workload(
+        recovered,
+        bench_cmd,
+        serve_comb=ParameterSweepItem(),
+        bench_comb=workload_bench | {"max_concurrency": 1},
+        link_vars=[],
+        experiment_dir=workload_dir,
+        num_runs=1,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=False,
+        workload_var="max_concurrency",
+        workload_value=1,
+    )
+    assert repaired is not None
+    assert repaired[0]["completed"] == 2
+    throughput = repaired[0]["request_throughput"]
+    assert isinstance(throughput, (int, float))
+    assert throughput > 0
+    assert json.loads(endpoint.read_text()) == repaired[0]
+    workload_rows[0] = repaired[0]
     offline_rows = explore_combs_workloads(
         serve_cmd=[str(tmp_path / "unavailable-server")],
         bench_cmd=bench_cmd,

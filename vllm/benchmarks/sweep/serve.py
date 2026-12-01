@@ -80,6 +80,7 @@ def _load_completed_run(
     serve_overrides: ParameterSweepItem,
     bench_overrides: ParameterSweepItem,
     run_number: int,
+    validate_result: Callable[[dict[str, object]], bool] | None = None,
 ) -> dict[str, object] | None:
     failure_path = output_path.with_name(output_path.stem + ".failure.json")
     try:
@@ -88,6 +89,8 @@ def _load_completed_run(
         with output_path.open("rb") as f:
             run_data = json.load(f)
         if not isinstance(run_data, dict):
+            return None
+        if validate_result is not None and not validate_result(run_data):
             return None
     except (OSError, ValueError):
         return None
@@ -99,6 +102,7 @@ def _load_completed_runs(
     serve_comb: ParameterSweepItem,
     bench_comb: ParameterSweepItem,
     num_runs: int,
+    validate_result: Callable[[dict[str, object]], bool] | None = None,
 ) -> list[dict[str, object]]:
     return [
         run_data
@@ -109,6 +113,7 @@ def _load_completed_runs(
                 serve_comb,
                 bench_comb,
                 run_number,
+                validate_result,
             )
         )
         is not None
@@ -124,6 +129,7 @@ def run_benchmark(
     run_number: int,
     output_path: Path,
     dry_run: bool,
+    validate_result: Callable[[dict[str, object]], bool] | None = None,
 ):
     print("[BEGIN BENCHMARK]")
     print(f"Benchmark overrides: {bench_overrides}")
@@ -132,7 +138,7 @@ def run_benchmark(
 
     failure_path = output_path.with_name(output_path.stem + ".failure.json")
     completed = _load_completed_run(
-        output_path, serve_overrides, bench_overrides, run_number
+        output_path, serve_overrides, bench_overrides, run_number, validate_result
     )
     if completed is not None:
         print("Found existing results.")
@@ -170,9 +176,12 @@ def run_benchmark(
 
         pending_path = Path(result_dir) / output_path.name
         with pending_path.open("rb") as f:
-            run_data = _update_run_data(
-                json.load(f), serve_overrides, bench_overrides, run_number
-            )
+            run_data = json.load(f)
+        if validate_result is not None and not validate_result(run_data):
+            raise ValueError(f"Invalid benchmark metrics at {output_path}")
+        run_data = _update_run_data(
+            run_data, serve_overrides, bench_overrides, run_number
+        )
         with pending_path.open("w") as f:
             json.dump(run_data, f, indent=4)
         for artifact in Path(result_dir).iterdir():
@@ -295,6 +304,7 @@ def run_comb(
     dry_run: bool,
     warmup_num_prompts: int = 0,
     continue_on_error: bool = False,
+    validate_result: Callable[[dict[str, object]], bool] | None = None,
 ):
     if not _comb_is_valid(serve_comb, bench_comb, link_vars):
         return None
@@ -316,6 +326,7 @@ def run_comb(
                 run_number=run_number,
                 output_path=output_path,
                 dry_run=dry_run,
+                validate_result=validate_result,
             )
         except Exception as exc:
             if not continue_on_error:
@@ -344,7 +355,7 @@ def run_comb(
                 except Exception as reset_error:
                     if not server.after_bench_cmd:
                         completed = _load_completed_runs(
-                            base_path, serve_comb, bench_comb, num_runs
+                            base_path, serve_comb, bench_comb, num_runs, validate_result
                         )
                         with _get_comb_run_path(base_path, run_number=None).open(
                             "w"

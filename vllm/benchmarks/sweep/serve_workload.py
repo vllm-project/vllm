@@ -3,6 +3,7 @@
 import argparse
 import math
 from dataclasses import dataclass, fields
+from functools import partial
 from pathlib import Path
 from typing import ClassVar, Literal, assert_never, get_args
 
@@ -33,6 +34,22 @@ except ImportError:
 
 
 WorkloadVariable = Literal["request_rate", "max_concurrency"]
+
+
+def _workload_metrics_valid(
+    run_data: dict[str, object], *, workload_var: WorkloadVariable
+) -> bool:
+    metrics = ["request_throughput"]
+    if workload_var == "max_concurrency":
+        metrics.append("mean_e2el_ms")
+    try:
+        for metric in metrics:
+            value = float(run_data[metric])  # type: ignore
+            if not math.isfinite(value) or value < 0:
+                return False
+        return math.isfinite(_estimate_workload_value(run_data, workload_var))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def _estimate_workload_value(
@@ -86,6 +103,8 @@ def _load_completed_workloads(
     require_complete: bool = False,
     warmup_num_prompts: int = 0,
 ) -> list[dict[str, object]]:
+    validate_result = partial(_workload_metrics_valid, workload_var=workload_var)
+
     def load(bench_params: ParameterSweepItem, value: int):
         overrides = bench_params | {workload_var: value}
         if not _comb_is_valid(serve_comb, overrides, link_vars):
@@ -101,6 +120,7 @@ def _load_completed_workloads(
             serve_comb,
             overrides,
             num_runs,
+            validate_result,
         )
         if require_complete:
             if len(rows) != num_runs:
@@ -112,6 +132,7 @@ def _load_completed_workloads(
                     serve_comb,
                     overrides | {"num_prompts": warmup_num_prompts},
                     -1,
+                    validate_result,
                 )
                 is None
             ):
@@ -176,6 +197,7 @@ def run_comb_workload(
         dry_run=dry_run,
         warmup_num_prompts=warmup_num_prompts,
         continue_on_error=continue_on_error,
+        validate_result=partial(_workload_metrics_valid, workload_var=workload_var),
     )
 
 
