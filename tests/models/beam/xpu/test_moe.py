@@ -194,6 +194,7 @@ def test_beam_nvfp4_experts_match_reference(inter, tokens):
     routed.w13_input_scale.fill_(1.0)
     routed.w2_input_scale.fill_(1.0)
     method.process_weights_after_loading(routed)
+    assert method.moe_kernel is not None
     assert isinstance(method.moe_kernel.fused_experts, BeamXpuNvfp4Experts)
 
     x = torch.randn(tokens, HIDDEN, device=DEVICE).bfloat16()
@@ -209,6 +210,7 @@ def test_beam_nvfp4_experts_match_reference(inter, tokens):
         shared_experts=None,
         shared_experts_input=None,
     )
+    assert isinstance(out, torch.Tensor)
     # Per expert, its slots: bf16 GEMM outputs and SiLU * up, as the kernel
     # rounds them, then the routing-weighted fp32 sum per token.
     ref = torch.zeros(tokens, HIDDEN, device=DEVICE)
