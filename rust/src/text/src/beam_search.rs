@@ -12,6 +12,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::future::try_join_all;
 use futures::stream;
@@ -21,6 +22,7 @@ use vllm_llm::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStreamExt as _,
     GeneratePromptInfo, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob,
 };
+use vllm_metrics::{METRICS, RenderRequestType};
 
 use crate::error::{Error, Result};
 use crate::lower::{EffectiveSampling, PreparedTextRequest, resolve_max_tokens};
@@ -68,7 +70,8 @@ fn rank_key(value: f64) -> f64 {
 /// step's sampled token, not a candidate, and entries past the top `limit`
 /// only carry requested logprobs. The engine's top-k leaves the order of equal
 /// logprobs unspecified, so ties go to the lower token ID, as greedy sampling's
-/// argmax does: a width-1 search decodes greedily.
+/// argmax does: a width-1 search decodes greedily unless more tokens tie for
+/// the top than the top-k holds.
 fn ranked_candidates(position: &PositionLogprobs, limit: usize) -> Vec<usize> {
     let mut ranked = (1..position.entries.len()).take(limit).collect::<Vec<_>>();
     ranked.sort_by(|&a, &b| {
@@ -465,13 +468,35 @@ fn step_sampling_params(request: &SamplingParams, beam_width: NonZeroU32) -> Sam
 }
 
 impl TextLlm {
+    /// Run beam search on a completions request, recording its render
+    /// (tokenization) like [`Self::generate_n`].
+    ///
     /// Return the search's sampling values and one finished stream per beam, best
     /// first, or one error stream if a step fails. Dropping the future aborts the
     /// in-flight step requests.
     pub async fn beam_search(
         &self,
+        request: TextRequest,
+        params: BeamSearchParams,
+    ) -> Result<(EffectiveSampling, Vec<impl TextOutputStream + use<>>)> {
+        self.run_beam_search(request, params, true).await
+    }
+
+    /// Like [`Self::beam_search`], for a request its caller already rendered
+    /// and recorded, such as a chat request.
+    pub async fn beam_search_rendered(
+        &self,
+        request: TextRequest,
+        params: BeamSearchParams,
+    ) -> Result<(EffectiveSampling, Vec<impl TextOutputStream + use<>>)> {
+        self.run_beam_search(request, params, false).await
+    }
+
+    async fn run_beam_search(
+        &self,
         mut request: TextRequest,
         params: BeamSearchParams,
+        record_render: bool,
     ) -> Result<(EffectiveSampling, Vec<impl TextOutputStream + use<>>)> {
         let BeamSearchParams {
             beam_width,
@@ -490,7 +515,15 @@ impl TextLlm {
         let ignore_eos = request.sampling_params.ignore_eos;
         request.sampling_params = step_sampling_params(&request.sampling_params, beam_width);
 
+        let render_start = Instant::now();
         let prepared = self.processor.prepare(request)?;
+        if record_render {
+            METRICS.renderer.observe_request_render_duration(
+                &self.served_model_name,
+                RenderRequestType::Completion,
+                render_start.elapsed(),
+            );
+        }
         let step_sampling = prepared.effective_sampling();
         let PreparedTextRequest {
             text_request,

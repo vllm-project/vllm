@@ -589,13 +589,28 @@ impl ChatLlm {
             _ if !request.tool_context.effective_tools.is_empty() => Some("tools"),
             _ => None,
         };
+        // Like `chat_n`, record successful renders.
+        let render_start = Instant::now();
+        // Each step resubmits the prompt's media, but the workers count one
+        // read per shm handle, so a reused handle can be reclaimed mid-search:
+        // bypass the shm cache and send the features with their tensors.
         let PreparedChatRequest {
             text_request,
             output_processors,
             prompt_text,
         } = (self.processor)
-            .prepare(request, params.beam_width, self.text.request_processor())
+            .prepare_with_mm_cache(
+                request,
+                params.beam_width,
+                self.text.request_processor(),
+                None,
+            )
             .await?;
+        METRICS.renderer.observe_request_render_duration(
+            self.served_model_name(),
+            RenderRequestType::Chat,
+            render_start.elapsed(),
+        );
         // The engine cannot resume a tool output grammar from a beam's
         // tokens. TODO: enforce it per beam with a frontend grammar matcher, as
         // Python's offline `LLM.beam_search` does.
@@ -605,7 +620,7 @@ impl ChatLlm {
             });
         }
         let request_id = text_request.request_id.clone();
-        let (sampling, beams) = self.text.beam_search(text_request, params).await?;
+        let (sampling, beams) = self.text.beam_search_rendered(text_request, params).await?;
 
         // A failed search returns fewer streams than processors.
         beams

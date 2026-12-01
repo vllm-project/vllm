@@ -16624,6 +16624,10 @@ mod beam_search {
             self.0.chat_renderer()
         }
 
+        fn multimodal_model_info(&self) -> Option<&vllm_chat::multimodal::MultimodalModelInfo> {
+            self.0.multimodal_model_info()
+        }
+
         fn new_chat_output_processor(
             &self,
             request: &mut ChatRequest,
@@ -16680,11 +16684,12 @@ mod beam_search {
         MockEngineTask,
         mpsc::UnboundedReceiver<EngineEvent>,
     ) {
-        beam_test_app_with_backend(FakeChatBackend::new(), script).await
+        beam_test_app_with_backend(FakeChatBackend::new(), None, script).await
     }
 
     async fn beam_test_app_with_backend(
         backend: FakeChatBackend,
+        mm_processor_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
         script: fn(&str) -> Step,
     ) -> (
         axum::Router,
@@ -16709,8 +16714,8 @@ mod beam_search {
                             let _ = events_tx.send(EngineEvent::Abort(ids));
                             continue;
                         }
-                        let request: EngineCoreRequest =
-                            rmp_serde::from_slice(&message[1]).expect("decode request");
+                        // Media tensors travel in auxiliary frames.
+                        let request = decode_add_request(&message);
                         let prompt = decode_prompt_token_ids(&request).expect("prompt token ids");
                         let prompt_len = *prompt_len.get_or_insert(prompt.len());
                         let generated = String::from_utf8(
@@ -16756,7 +16761,8 @@ mod beam_search {
         .await
         .expect("connect client");
         let chat =
-            ChatLlm::from_shared_backend(test_llm(client), Arc::new(BeamTestBackend(backend)));
+            ChatLlm::from_shared_backend(test_llm(client), Arc::new(BeamTestBackend(backend)))
+                .with_mm_processor_cache(mm_processor_cache);
         let app = build_router(Arc::new(AppState::new(
             vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
             chat,
@@ -16942,6 +16948,56 @@ mod beam_search {
             r#"[[0,"bz","length",["\"b\"1","\"z\"1"]],[1,"b","stop",["\"b\"1"]]]"#
         ]]
         .assert_eq(&json!(choices).to_string());
+        engine_task.abort_and_join().await;
+    }
+
+    /// Every step resubmits the prompt's media, which one shm handle cannot
+    /// cover, so a search sends the image's tensors and leaves the cache alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_bypasses_shm_processor_cache() {
+        let cache = Arc::new(
+            MmProcessorShmCache::create(MmCacheConfig {
+                shm_name: MmCacheConfig::unique_shm_name(),
+                data_buffer_size: 64 << 20,
+                max_object_size: 16 << 20,
+            })
+            .expect("create shm cache"),
+        );
+        cache.set_n_readers(1);
+        let backend = FakeChatBackend::with_multimodal_model_info(qwen_multimodal_model_info());
+        let (mut app, engine_task, mut events) =
+            beam_test_app_with_backend(backend, Some(cache.clone()), two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "describe "},
+                    {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}
+                ]}],
+                "max_tokens": 2, "n": 2, "use_beam_search": true}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let steps = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                EngineEvent::Add(request) => Some(request),
+                EngineEvent::Abort(_) => None,
+            })
+            .map(|request| {
+                let features = request.mm_features.expect("multimodal features");
+                assert_eq!(features.len(), 1);
+                let data = features[0].data.as_ref().expect("feature data");
+                assert!(data.contains_key("pixel_values"), "{:?}", data.keys());
+            })
+            .count();
+        assert_eq!(steps, 3, "one first step, then one step per beam");
+        assert_eq!(
+            cache.cached_len(),
+            0,
+            "beam search must not use the shm cache"
+        );
         engine_task.abort_and_join().await;
     }
 
@@ -17263,6 +17319,7 @@ mod beam_search {
                 "strict": strict, "parameters": {"type": "object", "properties": {}}}}]);
             let (mut app, engine_task, _events) = beam_test_app_with_backend(
                 FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
+                None,
                 two_step_script,
             )
             .await;
