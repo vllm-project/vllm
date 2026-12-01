@@ -2,15 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Draft selection when the DSpark target KV cache is UltraQuant.
 
-The default draft kernel is AITER FA on the UltraQuant layout, reading a
-sink (4 tokens, rounded up to whole KV pages) plus the last 2048 tokens.
+The default draft kernel is AITER FA on the UltraQuant layout, reading the
+first KV page as a sink plus the last ``dspark_draft_window`` tokens (2048 by
+default).
 """
 
 from types import SimpleNamespace
 
 import pytest
 
+from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkDecoderLayer
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.rocm_aiter_fa_dspark import (
+    AiterFlashAttentionDSparkImpl,
+)
+from vllm.v1.attention.ops.dspark_draft_window import (
+    DSPARK_DRAFT_SINK,
+    DSPARK_DRAFT_WINDOW,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
     _resolve_draft_kv_cache_dtype,
     _resolve_dspark_attention_backend,
@@ -79,3 +88,68 @@ def test_deepseek_draft_keeps_the_target_cache_dtype():
 
 def test_fp8_target_draft_inherits_the_target_cache_dtype():
     assert _resolve_draft_kv_cache_dtype(None, "fp8", False) is None
+
+
+def _vllm_config(backend, window=None) -> SimpleNamespace:
+    return SimpleNamespace(
+        attention_config=SimpleNamespace(backend=backend),
+        speculative_config=SimpleNamespace(dspark_draft_window=window),
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "window", "layer_window", "expected"),
+    [
+        # The default window and one sink page on the windowed backend.
+        (AttentionBackendEnum.ROCM_AITER_FA_DSPARK, None, None, (2048, 4)),
+        (AttentionBackendEnum.ROCM_AITER_FA_DSPARK, 512, None, (512, 4)),
+        # Window off: a full-attention draft cache and no sink.
+        (AttentionBackendEnum.ROCM_AITER_FA_DSPARK, 0, None, (None, 0)),
+        # A checkpoint that already slides keeps its own window, with no sink.
+        (AttentionBackendEnum.ROCM_AITER_FA_DSPARK, None, 4096, (4096, 0)),
+        # Another backend has no gather, so the config value is ignored.
+        (AttentionBackendEnum.ROCM_AITER_FA, 512, None, (None, 0)),
+        (None, None, None, (None, 0)),
+    ],
+)
+def test_draft_layer_window_is_set_before_the_layer_is_built(
+    backend, window, layer_window, expected
+):
+    got = Qwen3DSparkDecoderLayer.resolve_draft_window(
+        _vllm_config(backend, window), layer_window
+    )
+    assert got == (expected[0], expected[1])
+    assert DSPARK_DRAFT_WINDOW == 2048 and DSPARK_DRAFT_SINK > 0
+
+
+def _impl(sliding_window, kv_sink_len):
+    return AiterFlashAttentionDSparkImpl(
+        num_heads=48,
+        head_size=256,
+        scale=256**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=sliding_window,
+        kv_cache_dtype="auto",
+        kv_sink_len=kv_sink_len,
+    )
+
+
+def test_windowed_impl_gathers_instead_of_using_the_kernel_window():
+    impl = _impl(2048, DSPARK_DRAFT_SINK)
+    assert impl.draft_window == 2048
+    assert impl.kv_sink_len == DSPARK_DRAFT_SINK
+    # The kernel must not apply the window to the already packed table.
+    assert impl.sliding_window == (-1, -1)
+
+
+def test_sinkless_sliding_layer_keeps_the_kernel_window():
+    impl = _impl(4096, 0)
+    assert impl.draft_window == 0
+    assert impl.sliding_window == (4095, 0)
+
+
+def test_full_context_impl_has_no_window():
+    impl = _impl(None, 0)
+    assert impl.draft_window == 0
+    assert impl.sliding_window == (-1, -1)

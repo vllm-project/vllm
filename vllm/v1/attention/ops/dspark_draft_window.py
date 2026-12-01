@@ -2,21 +2,86 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """StreamingLLM page table for the DSpark draft.
 
-The draft attends to the first ``sink`` tokens plus the last ``window``
-tokens. Pages are gathered whole, so the sink is rounded up to whole KV pages.
+The draft attends to a sink plus the last ``window`` tokens. Pages are
+gathered whole, so the sink is one whole KV page, not a handful of tokens: a
+784-token page on an UltraQuant target, so the first 784 tokens stay visible.
 The target verification backend is separate and still sees the
 full context. RoPE is already stored in K, so the dropped middle is not
 reapplied. The column count is fixed so a CUDA graph can capture the gather.
+
+The window is ``SpeculativeConfig.dspark_draft_window``. Turning it off (0)
+keeps the full-context draft cache, which grows linearly with the sequence
+and, beside an UltraQuant target, takes pool blocks from the target's pages.
 """
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 
-# The draft attends to this span. The cache keeps the same span: a full
-# 262k bf16 draft page would pad the UltraQuant pages up to that size.
+from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.config.speculative import SpeculativeConfig
+
+logger = init_logger(__name__)
+
+# ``DSPARK_DRAFT_SINK`` counts tokens but the cache pins whole pages, so any
+# positive value keeps exactly the first KV page. It is not a 4-token sink.
 DSPARK_DRAFT_SINK = 4
+# The window used when the draft runs the windowed backend and
+# ``dspark_draft_window`` is unset. The cache keeps the same span: a full 262k
+# bf16 draft page would pad the UltraQuant pages up to that size.
 DSPARK_DRAFT_WINDOW = 2048
+
+
+_KERNEL_ALIGN = 16
+
+
+def dense_draft_block(
+    manager_block: int, draft_bytes_per_token: int, target_page_bytes: int
+) -> int | None:
+    """Largest 16-aligned divisor of ``manager_block`` whose draft page fits in
+    ``target_page_bytes``, or None when none does.
+
+    The hybrid planner raises every attention block to ``manager_block``. A
+    draft page that large is padded up to the target's page, or pads the
+    target's. This is the block that divides the manager block and still fits
+    under the target page, so neither side is padded.
+    """
+    best = None
+    for b in range(_KERNEL_ALIGN, manager_block + 1, _KERNEL_ALIGN):
+        if manager_block % b == 0 and b * draft_bytes_per_token <= target_page_bytes:
+            best = b
+    return best
+
+
+def resolve_draft_window(
+    speculative_config: "SpeculativeConfig | None",
+    *,
+    windowed_backend: bool,
+) -> int:
+    """Recent-token window of the DSpark draft, or 0 for full context.
+
+    ``dspark_draft_window`` unset means the default window when the draft runs
+    the windowed backend, which is the default for an UltraQuant target. An
+    explicit 0 turns the window off. Other backends have no sink-plus-window
+    gather, so a positive request is ignored there.
+    """
+    requested = (
+        None
+        if speculative_config is None
+        else getattr(speculative_config, "dspark_draft_window", None)
+    )
+    if not windowed_backend:
+        if requested:
+            logger.warning_once(
+                "dspark_draft_window=%d is ignored: only the "
+                "ROCM_AITER_FA_DSPARK draft backend windows the draft.",
+                requested,
+            )
+        return 0
+    return DSPARK_DRAFT_WINDOW if requested is None else requested
 
 
 def build_draft_window_sink_tables(
@@ -37,10 +102,11 @@ def build_draft_window_sink_tables(
 
     device = block_table.device
     dtype = block_table.dtype
-    if seq_lens.device != device:
-        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
-            return block_table, seq_lens
-        seq_lens = seq_lens.to(device=device)
+    # The metadata builder keeps seq_lens next to the block table. A silent
+    # fallback here would hand the kernel an unwindowed table.
+    assert seq_lens.device == device, (
+        f"seq_lens is on {seq_lens.device}, block_table on {device}"
+    )
 
     b = int(block_size)
     sink_blocks = math.ceil(int(sink) / b) if sink > 0 else 0

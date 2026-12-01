@@ -216,6 +216,7 @@ class DFlashQwen3Attention(nn.Module):
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
         query_pre_quantized: bool = False,
+        kv_sink_len: int = 0,
     ) -> None:
         super().__init__()
         self.layer_name = prefix
@@ -277,6 +278,7 @@ class DFlashQwen3Attention(nn.Module):
             attn_type=attn_type,
             sinks=self.attention_sink_bias,
             query_pre_quantized=query_pre_quantized,
+            kv_sink_len=kv_sink_len,
         )
         self.causal = causal
         if current_platform.is_rocm():
@@ -331,6 +333,17 @@ class DFlashQwen3Attention(nn.Module):
 
 
 class DFlashQwen3DecoderLayer(nn.Module):
+    @staticmethod
+    def resolve_draft_window(
+        vllm_config: VllmConfig, sliding_window: int | None
+    ) -> tuple[int | None, int]:
+        """`(sliding_window, kv_sink_len)` the layer's attention is built with.
+
+        A drafter that windows its own context overrides this, so the window
+        is in place when the attention impl is created.
+        """
+        return sliding_window, 0
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -357,6 +370,9 @@ class DFlashQwen3DecoderLayer(nn.Module):
         # Resolve this layer's attention mode (full vs sliding window, causal vs
         # non-causal) from the draft config.
         sliding_window, causal = _resolve_layer_attention(config, layer_idx)
+        sliding_window, kv_sink_len = self.resolve_draft_window(
+            vllm_config, sliding_window
+        )
 
         # RoPE layout. The rotation applies to the draft's own Q/K, so this is
         # fixed by how the head was distilled, not by the target: a neox-trained
@@ -383,6 +399,7 @@ class DFlashQwen3DecoderLayer(nn.Module):
             rope_parameters=config.rope_parameters,
             prefix=f"{prefix}.self_attn",
             attn_type=attn_type,
+            kv_sink_len=kv_sink_len,
         )
         self.mlp = Qwen3MLP(
             hidden_size=self.hidden_size,

@@ -55,9 +55,9 @@ def _resolve_dspark_attention_backend(
             )
         return target_backend
     # UltraQuant pages are LBNHC, which shipping AITER FA does not allocate.
-    # The DSpark draft reads a sink plus the last 2048 tokens through that
-    # layout. The sink is 4 tokens rounded up to whole KV pages. This is the
-    # default for the pair, not an environment switch.
+    # The DSpark draft reads its first KV page plus the last
+    # ``dspark_draft_window`` tokens (2048 by default) through that layout.
+    # This is the default for the pair, not an environment switch.
     if target_kv_cache_dtype == "ultraquant_4bit":
         logger.info_once(
             "DSpark draft attention is ROCM_AITER_FA_DSPARK because the "

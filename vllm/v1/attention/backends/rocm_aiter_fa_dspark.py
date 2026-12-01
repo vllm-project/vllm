@@ -5,18 +5,20 @@
 UltraQuant pages are LBNHC. Shipping ``ROCM_AITER_FA`` is LBHNC/LHBNC, so the
 two backends have no layout in common and the draft cannot be allocated next
 to the target. This backend accepts LBNHC and reads a StreamingLLM span: a
-sink of 4 tokens, rounded up to whole KV pages, plus the last 2048 tokens.
-That is the DSpark draft path. Target verification stays on UltraQuant and
+sink of one whole KV page plus the last ``dspark_draft_window`` tokens (2048
+by default). That is the DSpark draft path. Target verification stays on UltraQuant and
 still sees the full context.
 
 Selected by default when the target KV dtype is ``ultraquant_4bit`` and the
-speculative config does not name a draft attention backend.
+speculative config does not name a draft attention backend. The window is
+``SpeculativeConfig.dspark_draft_window`` (0 reads the full context).
 """
 
 from dataclasses import replace
 
 import torch
 
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import MultipleOf
@@ -27,9 +29,8 @@ from vllm.v1.attention.backends.rocm_aiter_fa import (
 )
 from vllm.v1.attention.ops.aiter_noncausal_decode import noncausal_decode_attention
 from vllm.v1.attention.ops.dspark_draft_window import (
-    DSPARK_DRAFT_SINK,
-    DSPARK_DRAFT_WINDOW,
     build_draft_window_sink_tables,
+    dense_draft_block,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -39,8 +40,9 @@ from vllm.v1.kv_cache_interface import (
 
 logger = init_logger(__name__)
 
-# 3136/4. A bf16 draft page at this block stays under a 3136-token UltraQuant
-# page, and the scheduler LCM stays on the hybrid manager block.
+# The draft block for the current UltraQuant target is derived from its page
+# (see ``customize_spec``): 3136 / 4 = 784 tokens for a bf16 draft. This is
+# the one derived size the kernels are listed for.
 _DENSE_DRAFT_BLOCK = 784
 
 
@@ -68,16 +70,29 @@ def _window_decode_metadata(
         new_bt[num_decodes:, :rest_w] = rest
 
     src_seq = attn_metadata.seq_lens
-    if src_seq.device != page_win.device:
-        if page_win.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
-            return attn_metadata
-        src_seq = src_seq.to(device=page_win.device)
+    assert src_seq.device == page_win.device, (
+        f"seq_lens is on {src_seq.device}, block_table on {page_win.device}"
+    )
     new_seq = src_seq.clone()
     new_seq[:num_decodes] = seq_win
     return replace(attn_metadata, block_table=new_bt, seq_lens=new_seq)
 
 
 class AiterFlashAttentionDSparkImpl(AiterFlashAttentionImpl):
+    def __init__(self, *args, kv_sink_len: int = 0, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # The model hands the draft window over as the layer's sliding window,
+        # with the sink length, so the cache manager and this impl read one
+        # number. A layer with a sink is windowed by the gather below, and the
+        # kernel must not apply the same window to the packed table again. A
+        # layer with no sink keeps the kernel's own sliding window.
+        self.kv_sink_len = kv_sink_len
+        self.draft_window = 0
+        if kv_sink_len > 0:
+            assert self.sliding_window[0] != -1, "a sink needs a window"
+            self.draft_window = self.sliding_window[0] + 1
+            self.sliding_window = (-1, -1)
+
     def _fp8_noncausal_decode(
         self,
         attn_metadata: AiterFlashAttentionMetadata,
@@ -115,22 +130,22 @@ class AiterFlashAttentionDSparkImpl(AiterFlashAttentionImpl):
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_decodes = int(getattr(attn_metadata, "num_decodes", 0) or 0)
-        if attn_metadata is not None and num_decodes > 0:
+        if attn_metadata is not None and self.draft_window and num_decodes > 0:
             # kv_cache: [num_blocks, 2, block_size, ...]
             block_size = int(kv_cache.shape[2])
             page_win, seq_win = build_draft_window_sink_tables(
                 attn_metadata.block_table[:num_decodes],
                 attn_metadata.seq_lens[:num_decodes],
                 block_size=block_size,
-                window=DSPARK_DRAFT_WINDOW,
-                sink=DSPARK_DRAFT_SINK,
+                window=self.draft_window,
+                sink=self.kv_sink_len,
             )
             logger.info_once(
                 "DSpark draft attention is AITER FA with an UltraQuant "
-                "layout: a %d-token sink, rounded up to whole KV pages, plus "
-                "the last %d tokens. Target verification is unchanged.",
-                DSPARK_DRAFT_SINK,
-                DSPARK_DRAFT_WINDOW,
+                "layout: the first KV page (%d tokens) plus the last %d "
+                "tokens. Target verification is unchanged.",
+                block_size,
+                self.draft_window,
             )
             attn_metadata = _window_decode_metadata(
                 attn_metadata, num_decodes, page_win, seq_win
@@ -204,11 +219,36 @@ class AiterFlashAttentionDSparkBackend(AiterFlashAttentionBackend):
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         # The hybrid planner raises every attention block to the manager
         # block. A bf16 draft page at that size is several times an
-        # UltraQuant page, and every target page is then padded up to it.
+        # UltraQuant page, and every target page is then padded up to it. Use
+        # the largest block that divides the manager block and fits the
+        # target page.
         spec = super().customize_spec(spec)
-        if (
-            spec.block_size > _DENSE_DRAFT_BLOCK
-            and spec.block_size % _DENSE_DRAFT_BLOCK == 0
-        ):
-            return replace(spec, block_size=_DENSE_DRAFT_BLOCK)
-        return spec
+        config = get_current_vllm_config_or_none()
+        target_page = (
+            config.cache_config.mamba_page_size_padded if config is not None else None
+        )
+        if not target_page:
+            return spec
+        block = dense_draft_block(
+            spec.block_size, spec.page_size_bytes // spec.block_size, target_page
+        )
+        if block is None or block == spec.block_size:
+            return spec
+        if not cls.supports_block_size(block):
+            logger.warning_once(
+                "DSpark draft block %d, derived from the %d-byte target page, "
+                "is not a supported draft block size. The draft keeps the "
+                "manager block %d, so draft pages are padded to the target "
+                "page.",
+                block,
+                target_page,
+                spec.block_size,
+            )
+            return spec
+        logger.info_once(
+            "DSpark draft block %d (manager block %d, target page %d bytes).",
+            block,
+            spec.block_size,
+            target_page,
+        )
+        return replace(spec, block_size=block)
