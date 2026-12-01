@@ -257,6 +257,11 @@ class LoRAModel:
                     if len(sizes) < len(rows):
                         continue
                     lora = loras.pop(module_name)
+                    if sum(sizes) != len(lora.lora_b):
+                        raise ValueError(
+                            f"Cannot split the LoRA of {module_name!r} with `lora_B` "
+                            f"of shape {tuple(lora.lora_b.shape)} into {sizes} rows."
+                        )
                     for target, lora_b in zip(rows, lora.lora_b.split(sizes)):
                         loras[target] = LoRALayerWeights(
                             target,

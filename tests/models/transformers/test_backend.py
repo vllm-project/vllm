@@ -1490,7 +1490,8 @@ def test_lora_is_split_like_converted_weights(
     """A LoRA for a fused checkpoint module (Molmo2's `att_proj` and `ff_proj`) loads
     into the modules its weight is split into: `lora_B` by rows, with its `lora_A`,
     rank and scaling (here from `alpha_pattern` and `rank_pattern`). A renamed module's
-    LoRA loads as before, and a split module's on another pipeline rank isn't split."""
+    LoRA loads as before, a split module's on another pipeline rank isn't split, and
+    one without the pieces' rows is rejected."""
     model = nn.Module()
     model.language_model = text = nn.Module()
     text.layers = nn.ModuleList([nn.Module(), PPMissingLayer()])
@@ -1591,3 +1592,12 @@ def test_lora_is_split_like_converted_weights(
             torch.testing.assert_close(
                 loras[f"0.{target}"].lora_b, piece, rtol=0, atol=0
             )
+
+    # A `lora_B` without the pieces' rows, e.g. from an adapter for another size
+    tensors["base_model.model.model.transformer.layers.0.att_proj.lora_B.weight"] = (
+        torch.rand(7, 2)
+    )
+    with pytest.raises(ValueError, match="Cannot split the LoRA of '.*att_proj'"):
+        LoRAModel.from_lora_tensors(
+            1, tensors, expected_lora_modules=expected, **kwargs
+        )
