@@ -172,6 +172,11 @@ steps:
       - csrc/rocm/skinny_gemms_wvsplitkrc.cu
       - csrc/torch_utils.h
       - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
+      - csrc/cuda_utils_kernels.cu
+      - csrc/cuda_utils.h
+      - csrc/cumem_allocator.cpp
+      - csrc/cumem_allocator_compat.h
 
 - label: ":nvidia: (L4) Distributed Compile + RPC"
   key: distributed-compile-rpc-tests-2-gpus
@@ -1023,6 +1028,7 @@ steps:
       - csrc/rocm/skinny_gemms_wvsplitkrc.cu
       - csrc/torch_utils.h
       - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
 
 - label: ":nvidia: (B200) Distributed Preload with Mooncake Store"
   key: preload-mooncake-store-2xb200

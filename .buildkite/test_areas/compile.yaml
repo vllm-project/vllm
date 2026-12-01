@@ -285,6 +285,7 @@ steps:
       - csrc/rocm/skinny_gemms_wvsplitkrc.cu
       - csrc/torch_utils.h
       - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
       commands:
       - export VLLM_TEST_CLEAN_GPU_MEMORY=1
       - >-
@@ -375,6 +376,7 @@ steps:
       - csrc/rocm/skinny_gemms_wvsplitkq.cu
       - csrc/rocm/skinny_gemms_wvsplitkrc.cu
       - csrc/torch_utils.h
+      - csrc/cuda_view.cu
       commands:
       # Existing MI300 jobs own BF16; TP2 Quick owns the excluded Llama cell.
       - amd-smi
