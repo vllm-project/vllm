@@ -423,8 +423,8 @@ def test_bench_forward_drafter(tmp_path, method):
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda() or torch.accelerator.device_count() < 2,
-    reason="The pipeline benchmark needs two CUDA devices.",
+    not current_platform.is_cuda_alike() or torch.accelerator.device_count() < 2,
+    reason="The pipeline benchmark needs two CUDA or ROCm devices.",
 )
 def test_bench_forward_pipeline(tmp_path):
     """PP measures matching microbatches across stages with real transfers."""
