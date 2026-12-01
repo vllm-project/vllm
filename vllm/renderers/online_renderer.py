@@ -56,7 +56,6 @@ from vllm.logger import init_logger
 from vllm.parser import Parser, ParserManager
 from vllm.renderers import (
     BaseRenderer,
-    ChatParams,
     TokenizeParams,
     map_reasoning_effort,
     merge_kwargs,
@@ -79,6 +78,7 @@ from vllm.renderers.inputs.preprocess import (
     prompt_to_seq,
 )
 from vllm.renderers.metrics import observe_request_render_duration
+from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 from vllm.utils.mistral import is_mistral_tokenizer, is_mistral_tool_parser
 from vllm.utils.mistral import mt as _mt
 
@@ -180,16 +180,13 @@ class OnlineRenderer:
         renderer: BaseRenderer,
         *,
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
-        trust_request_chat_template: bool = False,
-        trust_request_mm_kwargs: bool = False,
+        chat_template_config: ChatTemplateConfig | None = None,
+        mm_request_policy: MultiModalRequestPolicy | None = None,
         enable_auto_tools: bool = False,
         exclude_tools_when_tool_choice_none: bool = False,
         tool_parser: str | None = None,
         reasoning_parser: str | None = None,
         tool_strict_level: str | None = None,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
         reasoning_effort_map: dict[str, str] | None = None,
         log_error_stack: bool = False,
     ) -> None:
@@ -210,40 +207,27 @@ class OnlineRenderer:
             tokenizer=renderer.tokenizer,
         )
 
-        self.chat_template = chat_template
-        self.chat_template_content_format: ChatTemplateContentFormatOption = (
-            chat_template_content_format
-        )
-        self.default_chat_template_kwargs: dict[str, Any] = (
-            default_chat_template_kwargs or {}
-        )
+        self.chat_template_config = chat_template_config or ChatTemplateConfig()
+        self.mm_request_policy = mm_request_policy or MultiModalRequestPolicy()
         self.reasoning_effort_map: dict[str, str] = reasoning_effort_map or {}
-        self.trust_request_chat_template = trust_request_chat_template
-        self.trust_request_mm_kwargs = trust_request_mm_kwargs
 
         self.log_error_stack = log_error_stack
         self.supports_browsing = False
         self.supports_code_interpreter = False
 
     def warmup(self) -> None:
-        self.renderer.warmup(
-            ChatParams(
-                chat_template=self.chat_template,
-                chat_template_content_format=self.chat_template_content_format,
-                chat_template_kwargs=self.default_chat_template_kwargs,
-            )
-        )
+        self.renderer.warmup(self.chat_template_config.to_chat_params())
 
     def effective_chat_template_kwargs(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
         return (
             request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
+                self.chat_template_config.chat_template,
+                self.chat_template_config.chat_template_content_format,
                 self.reasoning_effort_map,
             )
-            .with_defaults(self.default_chat_template_kwargs)
+            .with_defaults(self.chat_template_config.default_chat_template_kwargs)
             .chat_template_kwargs
         )
 
@@ -319,7 +303,7 @@ class OnlineRenderer:
             error_check_ret = self.validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=self.trust_request_chat_template,
+                trust_request_chat_template=self.chat_template_config.trust_request_chat_template,
             )
             if error_check_ret is not None:
                 return error_check_ret
@@ -327,9 +311,9 @@ class OnlineRenderer:
             conversation, engine_inputs = await self.preprocess_chat(
                 request,
                 request.messages,
-                default_template=self.chat_template,
-                default_template_content_format=self.chat_template_content_format,
-                default_template_kwargs=self.default_chat_template_kwargs,
+                default_template=self.chat_template_config.chat_template,
+                default_template_content_format=self.chat_template_config.chat_template_content_format,
+                default_template_kwargs=self.chat_template_config.default_chat_template_kwargs,
                 tool_dicts=tool_dicts,
                 parser=self.parser,
                 skip_mm_cache=skip_mm_cache,
@@ -365,7 +349,7 @@ class OnlineRenderer:
         template_error = self.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
-            trust_request_chat_template=self.trust_request_chat_template,
+            trust_request_chat_template=self.chat_template_config.trust_request_chat_template,
         )
         if template_error is not None:
             return template_error
@@ -420,8 +404,8 @@ class OnlineRenderer:
         _, engine_inputs = await self.preprocess_chat(
             request,
             messages,
-            default_template=self.chat_template,
-            default_template_content_format=self.chat_template_content_format,
+            default_template=self.chat_template_config.chat_template,
+            default_template_content_format=self.chat_template_config.chat_template_content_format,
             default_template_kwargs=chat_template_kwargs,
             tool_dicts=tool_dicts,
             parser=self.parser,
@@ -442,16 +426,16 @@ class OnlineRenderer:
             return False
         chat_template = resolve_chat_template(
             renderer.tokenizer,
-            self.chat_template,
+            self.chat_template_config.chat_template,
             tool_dicts,
             model_config=self.model_config,
         )
         if chat_template is None or "tool_reference" not in chat_template:
             return False
         content_format = resolve_chat_template_content_format(
-            self.chat_template,
+            self.chat_template_config.chat_template,
             tool_dicts,
-            self.chat_template_content_format,
+            self.chat_template_config.chat_template_content_format,
             renderer.tokenizer,
             model_config=self.model_config,
         )
@@ -823,7 +807,7 @@ class OnlineRenderer:
         validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=self.trust_request_mm_kwargs,
+            trust_request_mm_kwargs=self.mm_request_policy.trust_request_mm_kwargs,
         )
 
         parsed_prompts = [
@@ -869,7 +853,7 @@ class OnlineRenderer:
         validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=self.trust_request_mm_kwargs,
+            trust_request_mm_kwargs=self.mm_request_policy.trust_request_mm_kwargs,
         )
         default_template_kwargs = merge_kwargs(
             default_template_kwargs,

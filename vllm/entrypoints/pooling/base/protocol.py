@@ -13,7 +13,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
 )
 from vllm.tasks import check_removed_pooling_task
 from vllm.utils import random_uuid
@@ -321,12 +320,9 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
 
     def build_chat_params(
         self,
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
     ) -> ChatParams:
         return ChatParams(
-            chat_template=self.chat_template or default_template,
-            chat_template_content_format=default_template_content_format,
+            chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 dict(

@@ -155,8 +155,6 @@ def init_pooling_state(
     if model_config is None:
         return
 
-    from vllm.entrypoints.common.cli_args import resolve_default_chat_template_kwargs
-    from vllm.renderers.chat_utils import load_chat_template
     from vllm.tasks import POOLING_TASKS
 
     from .classify.serving import ServingClassification
@@ -165,16 +163,7 @@ def init_pooling_state(
     from .scoring.serving import ServingScores
     from .token_embed.serving import ServingTokenEmbedding
 
-    resolved_chat_template = load_chat_template(args.chat_template)
     pooling_task = model_config.get_pooling_task(supported_tasks)
-
-    chat_template_config = ChatTemplateConfig(
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        trust_request_chat_template=args.trust_request_chat_template,
-        trust_request_mm_kwargs=args.trust_request_mm_kwargs,
-        default_chat_template_kwargs=resolve_default_chat_template_kwargs(args),
-    )
 
     state.serving_pooling = (
         (
@@ -183,7 +172,8 @@ def init_pooling_state(
                 state.openai_serving_models,
                 supported_tasks=supported_tasks,
                 request_logger=request_logger,
-                chat_template_config=chat_template_config,
+                chat_template_config=state.chat_template_config,
+                mm_request_policy=state.mm_request_policy,
             )
         )
         if any(t in supported_tasks for t in POOLING_TASKS)
@@ -194,7 +184,8 @@ def init_pooling_state(
             engine_client,
             state.openai_serving_models,
             request_logger=request_logger,
-            chat_template_config=chat_template_config,
+            chat_template_config=state.chat_template_config,
+            mm_request_policy=state.mm_request_policy,
         )
         if pooling_task == "embed"
         else None
@@ -204,7 +195,8 @@ def init_pooling_state(
             engine_client,
             state.openai_serving_models,
             request_logger=request_logger,
-            chat_template_config=chat_template_config,
+            chat_template_config=state.chat_template_config,
+            mm_request_policy=state.mm_request_policy,
         )
         if pooling_task == "token_embed"
         else None
@@ -214,7 +206,8 @@ def init_pooling_state(
             engine_client,
             state.openai_serving_models,
             request_logger=request_logger,
-            chat_template_config=chat_template_config,
+            chat_template_config=state.chat_template_config,
+            mm_request_policy=state.mm_request_policy,
         )
         if pooling_task == "classify"
         else None
@@ -225,7 +218,8 @@ def init_pooling_state(
             state.openai_serving_models,
             supported_tasks=supported_tasks,
             request_logger=request_logger,
-            chat_template_config=chat_template_config,
+            chat_template_config=state.chat_template_config,
+            mm_request_policy=state.mm_request_policy,
             enable_flash_late_interaction=getattr(
                 args, "enable_flash_late_interaction", True
             ),
