@@ -184,6 +184,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.method = self.speculative_config.method
         self.num_speculative_steps = self.speculative_config.num_speculative_tokens
         self.draft_model_config = self.speculative_config.draft_model_config
+        self._warn_if_draft_tensor_parallel_size_ignored()
 
         self.scheduler_config = vllm_config.scheduler_config
         self.max_num_reqs = self.scheduler_config.max_num_seqs
@@ -282,6 +283,35 @@ class DraftModelSpeculator(BaseSpeculator):
         # Whether every draft attention builder can refresh its decode metadata
         # in place, so the refresh can be recorded in the draft CUDA graph.
         self.supports_decode_metadata_update = False
+
+    def _warn_if_draft_tensor_parallel_size_ignored(self) -> None:
+        """Warn when ``draft_tensor_parallel_size`` cannot be honored.
+
+        V2 loads the draft model on the target's tensor-parallel group, so its
+        parallel layers are sharded by the target's TP size regardless of
+        ``draft_tensor_parallel_size``. A different value is ignored today;
+        warn instead of accepting it silently until a separate draft TP group
+        is implemented.
+        """
+        spec = self.speculative_config
+        draft_parallel_config = spec.draft_parallel_config
+        if draft_parallel_config is None:
+            return
+        target_tp = spec.target_parallel_config.tensor_parallel_size
+        draft_tp = draft_parallel_config.tensor_parallel_size
+        if draft_tp == target_tp:
+            return
+        logger.warning_once(
+            "%s ignores draft_tensor_parallel_size=%d: V2 runs the draft model "
+            "on the target's tensor-parallel group, so the draft will run at "
+            "TP=%d. Pass draft_tensor_parallel_size=%d (or omit it) to silence "
+            "this warning. A separate draft TP group is not implemented yet; "
+            "see https://github.com/vllm-project/vllm/issues/53673.",
+            type(self).__name__,
+            draft_tp,
+            target_tp,
+            target_tp,
+        )
 
     @property
     def max_model_len(self) -> int:
