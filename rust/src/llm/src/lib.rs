@@ -105,6 +105,8 @@ pub trait Llm: Any + Send + Sync {
 
     /// Check that this `Llm` can run the model now, for a generation
     /// readiness probe, waiting at most `timeout` for an answer.
+    // TODO: unify with `subscribe_readiness`: both report whether this `Llm`
+    // can serve now, one pushed without a reason, one pulled from a fresh probe.
     async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady>;
 
     /// Submit one tokenized request and stream its outputs. Dropping the

@@ -80,6 +80,7 @@ impl<'a> NotReadyResponse<'a> {
                 engine_ranks,
                 error,
             } => ("probe_failed", Some(engine_ranks), None, Some(error)),
+            NotReady::RemoteNotServing => ("remote_not_serving", None, None, None),
         };
         Self {
             status: "not_ready",

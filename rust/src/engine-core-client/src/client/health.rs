@@ -45,6 +45,10 @@ pub enum NotReady {
         engine_ranks: Vec<u32>,
         error: String,
     },
+    /// A remote generation server reports that it is not serving, for a reason
+    /// only it knows. Only `Llm`s over a remote server report this.
+    #[error("Remote generation server is not serving")]
+    RemoteNotServing,
 }
 
 type ProbeOutput = Result<EngineHealthState, String>;
