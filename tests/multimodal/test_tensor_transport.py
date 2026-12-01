@@ -67,15 +67,25 @@ class FakeS3Client:
 
 
 class FakeAzureStream:
-    def __init__(self, payload: bytes, size: int | None):
+    def __init__(
+        self,
+        payload: bytes,
+        size: int | None,
+        chunk_error: Exception | None = None,
+    ):
         self._payload = payload
+        self._chunk_error = chunk_error
         self.properties = type("_Props", (), {"size": size})()
         self.closed = False
 
     def chunks(self):
         step = max(1, len(self._payload) // 2)
         for i in range(0, len(self._payload), step):
+            if i > 0 and self._chunk_error is not None:
+                raise self._chunk_error
             yield self._payload[i : i + step]
+        if self._chunk_error is not None:
+            raise self._chunk_error
 
     def close(self):
         self.closed = True
@@ -87,9 +97,12 @@ class FakeAzureBlobServiceClient:
         payload: bytes | None,
         content_length: int | None = None,
         error: Exception | None = None,
+        chunk_error: Exception | None = None,
     ):
         self.stream = (
-            None if payload is None else FakeAzureStream(payload, content_length)
+            None
+            if payload is None
+            else FakeAzureStream(payload, content_length, chunk_error=chunk_error)
         )
         self.error = error
         self.calls: list[dict[str, str]] = []
@@ -279,6 +292,30 @@ def test_reader_maps_store_errors_by_status(store, status, expected):
     client = _fake_client(store, error=_http_error(store, status))
     with pytest.raises(expected, match="Could not load"):
         _reader(client, store=store).read(_reference(b"x", store=store))
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (404, MMTensorTransportError),
+        (503, RetryableRequestError),
+        (429, RetryableRequestError),
+    ],
+)
+def test_azure_reader_maps_http_errors_during_chunk_iteration(status, expected):
+    """Range-request HTTP errors raised during chunks() match download_blob()."""
+    payload = b"abcd"
+    client = FakeAzureBlobServiceClient(
+        payload,
+        content_length=len(payload),
+        chunk_error=_http_error("az", status),
+    )
+    ref = _reference(payload, store="az")
+    with pytest.raises(expected) as excinfo:
+        _reader(client, store="az").read(ref)
+
+    assert str(excinfo.value) == f"Could not load multimodal tensor object '{ref.uri}'"
+    assert client.stream is not None and client.stream.closed
 
 
 @pytest.mark.parametrize("store", ["s3", "az"])

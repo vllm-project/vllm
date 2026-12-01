@@ -230,10 +230,10 @@ vllm serve Qwen/Qwen3-VL-2B-Instruct --enable-scale-out \
     --mm-tensor-refs-config '{"s3_allowed_uri_prefix": "s3://mm-tensors/rollouts"}'
 ```
 
-To load referenced tensors from Azure Blob Storage instead (or alongside S3), set `azure_allowed_uri_prefix` and pass `az://<container>/<blob>` URIs in `kwargs_refs`:
+To load referenced tensors from Azure Blob Storage instead (or alongside S3), set `azure_allowed_uri_prefix` and pass `az://container/blob` URIs in `kwargs_refs`:
 
 ```bash
-AZURE_STORAGE_ACCOUNT_NAME=<account> \
+AZURE_STORAGE_ACCOUNT_NAME=myaccount \
 vllm serve Qwen/Qwen3-VL-2B-Instruct --enable-scale-out \
     --mm-tensor-refs-config '{"azure_allowed_uri_prefix": "az://mm-tensors/rollouts"}'
 ```

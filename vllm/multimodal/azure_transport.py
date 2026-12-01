@@ -98,6 +98,7 @@ class AzureBlobMMReader(ObjectStorageMMReader):
         reference: ObjectStorageMMReference,
         unavailable: Callable[[str], MMTensorTransportError],
     ) -> bytes:
+        stream = None
         try:
             blob_client = self._blob_service_client.get_blob_client(
                 container=container, blob=key
@@ -108,22 +109,9 @@ class AzureBlobMMReader(ObjectStorageMMReader):
             stream = blob_client.download_blob(
                 offset=0, length=reference.nbytes + 1, max_concurrency=1
             )
-        except azure_exceptions.HttpResponseError as e:
-            status = getattr(e, "status_code", None)
-            if status is not None and status < 500 and status not in (408, 429):
-                raise unavailable(f"HTTP {status}") from e
-            raise RetryableRequestError(
-                f"Could not load multimodal tensor object {reference.uri!r}"
-            ) from e
-        except azure_exceptions.AzureError as e:
-            raise RetryableRequestError(
-                f"Could not load multimodal tensor object {reference.uri!r}"
-            ) from e
+            if stream is None:
+                raise unavailable("response has no stream")
 
-        if stream is None:
-            raise unavailable("response has no stream")
-
-        try:
             content_length = getattr(getattr(stream, "properties", None), "size", None)
             if content_length != reference.nbytes:
                 raise unavailable(
@@ -141,9 +129,16 @@ class AzureBlobMMReader(ObjectStorageMMReader):
             payload = bytes(buf)
             del buf
             return payload
+        except azure_exceptions.HttpResponseError as e:
+            status = getattr(e, "status_code", None)
+            if status is not None and status < 500 and status not in (408, 429):
+                raise unavailable(f"HTTP {status}") from e
+            raise RetryableRequestError(
+                f"Could not load multimodal tensor object {reference.uri!r}"
+            ) from e
         except (azure_exceptions.AzureError, OSError) as e:
             raise RetryableRequestError(
-                f"Could not read multimodal tensor object {reference.uri!r}"
+                f"Could not load multimodal tensor object {reference.uri!r}"
             ) from e
         finally:
             close_fn = getattr(stream, "close", None)
