@@ -159,6 +159,12 @@ When batch invariance is enabled, vLLM:
    runs without `torch.compile` using breakable CUDA graphs so tile configs follow the runtime batch size; set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to opt out.
 6. Splits the LoRA shrink reduction into 8 fixed K chunks that are summed in a fixed order instead of with atomics
 7. Uses separate shrink and expand kernels for MoE LoRA, keeping the reduction and output-rounding path independent of batch size.
+8. On Blackwell (SM100, SM103, SM107), keeps the `FLASHINFER` attention backend for bf16 models with an unquantized KV cache and
+   head size 64, 128 or 256, running FlashInfer's batch-invariant attention, whose prefill and decode compute the same bits.
+   This needs a FlashInfer with batch-invariant attention wrappers for CUDA graphs; otherwise, and for every other configuration
+   (fp16, quantized KV cache, attention sinks, logits soft cap, non-causal attention, DCP, mm-prefix), the mode selects
+   `FLASH_ATTN` as before. `FLASHINFER` and `FLASH_ATTN` are batch-invariant but do not produce the same bits as each other;
+   pass `--attention-backend FLASH_ATTN` to keep `FLASH_ATTN`.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,

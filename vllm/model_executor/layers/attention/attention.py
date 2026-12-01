@@ -405,15 +405,12 @@ class Attention(nn.Module, AttentionLayerBase):
         if backend_supports_alibi_sqrt:
             extra_impl_args["use_alibi_sqrt"] = self.use_alibi_sqrt
         # prefix caching + batch invariance is currently not supported for
-        # FLASHINFER and TRITON_MLA.
+        # TRITON_MLA.
         if (
             cache_config is not None
             and cache_config.enable_prefix_caching
             and envs.VLLM_BATCH_INVARIANT
-            and (
-                self.attn_backend.get_name() == "FLASHINFER"
-                or self.attn_backend.get_name() == "TRITON_MLA"
-            )
+            and self.attn_backend.get_name() == "TRITON_MLA"
         ):
             if (
                 vllm_config.model_config is not None
@@ -421,11 +418,11 @@ class Attention(nn.Module, AttentionLayerBase):
             ):
                 raise ValueError(
                     "Prefix caching with batch invariance is not supported for "
-                    "FLASHINFER/TRITON_MLA in hybrid Mamba models; pass "
+                    "TRITON_MLA in hybrid Mamba models; pass "
                     "--no-enable-prefix-caching."
                 )
             logger.warning_once(
-                "Disabling prefix caching for FLASHINFER/TRITON_MLA "
+                "Disabling prefix caching for TRITON_MLA "
                 "with batch invariance, as it is not yet supported.",
             )
             cache_config.enable_prefix_caching = False
