@@ -27,11 +27,11 @@ from vllm.v1.attention.backends.rocm_aiter_fa import (
     AiterFlashAttentionImpl,
     AiterFlashAttentionMetadata,
 )
-from vllm.v1.attention.ops.aiter_noncausal_decode import noncausal_decode_attention
 from vllm.v1.attention.ops.dspark_draft_window import (
     build_draft_window_sink_tables,
     dense_draft_block,
 )
+from vllm.v1.attention.ops.noncausal_decode import noncausal_decode_attention
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,

@@ -9,6 +9,13 @@ request attends to the request's whole sequence ``[0, seq_len)``, which is the
 DSpark draft block semantics. All rows of a request share one KV read
 per (kv head, segment) when ``BLOCK_Q`` covers the block.
 
+``unified_attention(causal=False)`` computes the same result on an FP8 cache.
+This kernel exists for speed: it splits the KV read across segments for a
+multi-token query block, which the unified kernel does not, and ran 1.2x to
+1.6x faster on an FP8 draft cache (8-token blocks, 1k to 3.6k tokens, 1 to 32
+requests). ``tests/kernels/attention/test_noncausal_decode.py`` checks both
+against a float32 reference.
+
 Not supported: sliding window, sinks, alibi, softcap, qq bias, shuffled KV.
 """
 
