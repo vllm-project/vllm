@@ -25,3 +25,4 @@ registries: public.ecr.aws/q9t5s3a7
 repositories:
   main: "vllm-ci-test-repo"
   premerge: "vllm-ci-test-repo"
+# campaign a1320 transient device-route probe trigger
