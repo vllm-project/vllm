@@ -793,12 +793,15 @@ def test_scale_resolution_with_adaptive_upsize_matches_the_transformers_processo
     ) == int((reference["input_ids"] == image_token_id).sum())
 
 
+@pytest.mark.parametrize("scale_resolution", [56, 10])
 @pytest.mark.parametrize("scoped", [False, True])
-def test_image_budget_covers_tiny_upsize_below_tiny_resolution(scoped: bool):
+def test_image_budget_covers_tiny_upsize_below_tiny_resolution(
+    scoped: bool, scale_resolution: int
+):
     """Profiling must apply the tiny-image upsize when `scale_resolution` is
     configured under `images_kwargs`, as it does for the flat form."""
     kwargs: dict[str, object] = {
-        "scale_resolution": 56,
+        "scale_resolution": scale_resolution,
         "slice_mode": False,
         "small_image_upsize": "adaptive",
     }
@@ -809,7 +812,7 @@ def test_image_budget_covers_tiny_upsize_below_tiny_resolution(scoped: bool):
         seq_len=model_config.max_model_len, mm_counts={"image": 1}
     )
     assert budget is not None
-    # A 1x192 image is upscaled to `TINY_RESOLUTION`, past the configured 56.
+    # A 1x192 image is upscaled to `TINY_RESOLUTION`, past the configured value.
     image = PIL.Image.new("RGB", (1, 192))
 
     assert _num_embeds(processor, "image", image) <= budget["image"]

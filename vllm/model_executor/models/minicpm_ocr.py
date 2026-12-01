@@ -169,10 +169,13 @@ class MiniCPMOcrProcessingInfo(MiniCPMV4_6ProcessingInfo):
             modality != "image"
             or image_processor.scale_resolution >= TINY_RESOLUTION
             or size.width * size.height >= TINY_PIXELS
-            or image_processor.get_sliced_grid(
-                hf_image_size, max_slice_nums, image_processor.scale_resolution
+            or (
+                image_processor.slice_mode
+                and image_processor.get_sliced_grid(
+                    hf_image_size, max_slice_nums, image_processor.scale_resolution
+                )
+                is not None
             )
-            is not None
         ):
             return 0
         height, width = image_processor.find_best_resize(

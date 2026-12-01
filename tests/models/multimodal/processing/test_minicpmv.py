@@ -685,12 +685,13 @@ def test_minicpmv4_6_slicing_kwargs_with_image_and_video(
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     info = processor.info
     assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+    video = _video_item(2, 1265, 1112)
     processed = processor(
         info.image_pattern + info.video_pattern,
         mm_items=info.parse_mm_data(
             {
                 "image": [Image.new("RGB", (1265, 1112))],
-                "video": [_video_item(2, 1265, 1112)],
+                "video": [video],
             }
         ),
         hf_processor_mm_kwargs={} if kwargs_on_init else mm_processor_kwargs,
@@ -704,6 +705,52 @@ def test_minicpmv4_6_slicing_kwargs_with_image_and_video(
         num_features = int(tgt_sizes.prod(dim=-1).sum()) // 16
         placeholders = processed["mm_placeholders"][modality]
         assert sum(p.get_num_embeds() for p in placeholders) == num_features
+
+    # The two counts above also agree when both sides ignore the option, so
+    # check the video against the HF processor run with it.
+    video_kwargs = mm_processor_kwargs.get("videos_kwargs", mm_processor_kwargs)
+    assert isinstance(video_kwargs, dict)
+    video_token = "<|video_pad|>"
+    reference = info.get_hf_processor()(
+        text=[video_token],
+        videos=[video[0]],
+        videos_kwargs={"do_sample_frames": False, **video_kwargs},
+        return_tensors="pt",
+    )
+    video_token_id = info.get_tokenizer().convert_tokens_to_ids(video_token)
+    num_video_embeds = sum(
+        p.get_num_embeds() for p in processed["mm_placeholders"]["video"]
+    )
+    assert num_video_embeds == int((reference["input_ids"] == video_token_id).sum())
+
+
+def test_minicpmv4_6_unsliced_budget_covers_thin_image():
+    """With `slice_mode=False` the budget must cover a thin image whatever
+    `max_slice_nums` is, since no slice grid applies."""
+    ctx = build_model_context(
+        "openbmb/MiniCPM-V-4_6",
+        mm_processor_kwargs={
+            "slice_mode": False,
+            "scale_resolution": 896,
+            "max_slice_nums": 6,
+        },
+        limit_mm_per_prompt={"image": 1, "video": 0},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+    max_tokens = info.get_mm_max_tokens_per_item(
+        seq_len=ctx.model_config.max_model_len, mm_counts={"image": 1}
+    )
+    assert max_tokens is not None
+    processed = processor(
+        info.image_pattern,
+        mm_items=info.parse_mm_data({"image": [Image.new("RGB", (12, 1364))]}),
+        hf_processor_mm_kwargs={},
+    )
+    num_embeds = processed["mm_placeholders"]["image"][0].get_num_embeds()
+
+    assert num_embeds <= max_tokens["image"]
 
 
 @pytest.mark.parametrize("kwargs_on_init", [True, False])

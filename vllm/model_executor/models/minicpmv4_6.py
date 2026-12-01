@@ -973,6 +973,9 @@ class MiniCPMV4_6ProcessingInfo(MiniCPMVProcessingInfo):
                 if modality == "image"
                 else self.get_video_max_slice_num()
             )
+        if not self._get_sliced_image_processor({}, modality).slice_mode:
+            # Unsliced images are profiled as a single slice.
+            max_slice_nums = 1
         downsample_mode = _scoped_mm_kwarg(merged, modality, "downsample_mode")
         return int(max_slice_nums), self._get_downsample_mode(
             None if downsample_mode is None else str(downsample_mode)
