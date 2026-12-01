@@ -1782,6 +1782,7 @@ def test_wna16_xpu_moe_weight_loading_preserves_activation_config(
     )
     layer = make_real_ark_moe_layer(config_clamp_limit=7.0, **overrides)
     method = layer.quant_method
+    assert isinstance(method, inc_wna16_moe.INCARKWNA16MoEMethod)
     assert type(method) is method_cls
     load_ark_moe_test_weights(layer, 0x99)
     method.process_weights_after_loading(layer)
