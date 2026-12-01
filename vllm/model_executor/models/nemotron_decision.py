@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bidirectional Ministral backbone for NemotronForDecision checkpoints, and the
-packed read of its engine: FlashAttention over the sequences of
-`nemotron_packed_layout`, owned by the model through
-`EncoderOnlyAttention(attn_backend=...)`, and the model state that feeds it."""
+"""Bidirectional Ministral backbone for NemotronForDecision checkpoints, and
+its packed read: FlashAttention over the sequences of `nemotron_packed_layout`
+and the model state that feeds it."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -18,7 +17,7 @@ from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
 from vllm.model_executor.models.mistral import MistralAttention
 from vllm.model_executor.models.nemotron_packed_layout import (
     MAX_KEY_ROWS,
-    packed_read,
+    cannot_pack,
     packed_sequences,
     segment_lengths,
     segment_positions,
@@ -139,7 +138,7 @@ class NemotronPackedReadBackend(FlashAttentionBackend):
 
 
 class NemotronPackedReadModelState(EncoderOnlyModelState):
-    """Encoder-only state that also serves packed reads: restarts each
+    """Encoder-only state that also runs packed reads: restarts each
     question's positions and gives the attention its sequences."""
 
     def __init__(self, *args, **kwargs) -> None:
@@ -162,8 +161,7 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
         support, backend = super().get_additional_cg_support()
         if support == AttentionCGSupport.ALWAYS:
-            # A full graph replays the sequences of its capture, so a step
-            # with prompts must not run in one.
+            # A full graph replays the sequences of its capture.
             return AttentionCGSupport.UNIFORM_BATCH, NemotronPackedReadBackend.__name__
         return support, backend
 
@@ -221,25 +219,28 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
 
 
 class NemotronDecisionAttention(MistralAttention):
+    def _get_llama_4_attn_scale(self, positions: torch.Tensor) -> torch.Tensor:
+        # Ministral3 rounds the scale to the query dtype before multiplying.
+        return super()._get_llama_4_attn_scale(positions).to(self.rotary_emb.dtype)
+
+
+class NemotronPackedReadAttention(NemotronDecisionAttention):
     def __init__(self, **kwargs: Any) -> None:
-        if kwargs.get("attn_type") == AttentionType.ENCODER_ONLY and packed_read(
-            kwargs["config"]
-        ):
-            # The questions of a request are read in one forward. Otherwise
-            # the layer keeps the backend the selector chooses.
+        if kwargs.get("attn_type") == AttentionType.ENCODER_ONLY:
             kwargs["attn_backend"] = NemotronPackedReadBackend
         super().__init__(**kwargs)
-
-    def _get_llama_4_attn_scale(self, positions: torch.Tensor) -> torch.Tensor:
-        # Ministral3 rounds the positional scale to the query dtype before
-        # multiplying. Beyond the original context length this matters for BF16.
-        return super()._get_llama_4_attn_scale(positions).to(self.rotary_emb.dtype)
 
 
 class NemotronDecisionDecoderLayer(LlamaDecoderLayer):
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
+        # Without packed reads the layer has the backend the selector chooses.
+        packs = cannot_pack(vllm_config) is None
         super().__init__(
-            vllm_config, prefix=prefix, attn_layer_type=NemotronDecisionAttention
+            vllm_config,
+            prefix=prefix,
+            attn_layer_type=(
+                NemotronPackedReadAttention if packs else NemotronDecisionAttention
+            ),
         )
 
 
@@ -256,9 +257,8 @@ class NemotronForDecision(LlamaForCausalLM):
             prefix=prefix,
             layer_type=NemotronDecisionDecoderLayer,
         )
-        if packed_read(vllm_config.model_config.hf_config):
-            # Only then does the model give its model state; otherwise the
-            # model runner resolves the stock encoder-only one.
+        if cannot_pack(vllm_config) is None:
+            # Otherwise the model runner resolves the stock encoder-only state.
             self.get_model_state_cls = self._packed_read_model_state_cls
 
     @staticmethod

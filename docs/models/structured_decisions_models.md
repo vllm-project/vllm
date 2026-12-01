@@ -201,6 +201,7 @@ The response adds a `joint` object, `null` when each question was read on its ow
 | `chat_template_kwargs` | passed to the chat template, for example `{"enable_thinking": false}` |
 | `cache_salt` | optional [prefix-cache salt](../usage/security.md#cache-salting) applied to every question |
 | `joint` | optional boolean, default `false`; see [Joint reads](#joint-reads). DiffusionGemma only, other models return 400 |
+| `read_kwargs` | optional options of the model's read strategy, also on `/v1/decisions`. [NemotronForDecision](#attention-layout) only, other models return 400 |
 | `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
 
 By default, `/v1/systemone` rejects `chat_template_kwargs.chat_template` with
@@ -468,12 +469,12 @@ vllm serve baselabs/bison-1 --tensor-parallel-size 2
 
 `NemotronForDecision` runs the checkpoint's bidirectional Ministral 3
 backbone using vLLM's Mistral attention. It reads each question's full prompt
-in one forward pass and scores the option tokens at the final mask. With the
-[attention layout](#attention-layout) `state_sees_no_questions` it reads the
-questions of a request in one forward pass instead. Serving such a checkpoint
-requires Transformers 5.23.0 or newer and works without
-`--trust-remote-code`. `<model>` is the checkpoint's local directory or
-Hugging Face repository, and `<tokens>` the longest prompt to serve:
+in one forward pass and scores the option tokens at the final mask. A request
+can ask for a [packed read](#attention-layout) instead, which reads its
+questions in one forward pass. Serving such a checkpoint requires Transformers
+5.23.0 or newer and works without `--trust-remote-code`. `<model>` is the
+checkpoint's local directory or Hugging Face repository, and `<tokens>` the
+longest prompt to serve:
 
 ```bash
 vllm serve <model> --max-num-batched-tokens <tokens>
@@ -500,10 +501,7 @@ vllm serve <model> --max-num-batched-tokens <tokens>
   same question: its text input is the state, a `predicate` is a `noul`
   question with the default meanings, a choice without a description has a
   null meaning, and a score level is read as `label: description`. A state
-  that is not text has to be sent as text and is read as a JSON string. A
-  score whose level labels are distinct and each `true`, `false` or a
-  double-quoted JSON string such as `"low"` is read as the choice between
-  those values.
+  that is not text has to be sent as text and is read as a JSON string.
 - For raw text generation requests, supply the complete prompt and set
   `max_tokens=1`: only the first token reads the prompt. The decision
   endpoints build the prompt and set this limit automatically. A raw prompt
@@ -511,91 +509,60 @@ vllm serve <model> --max-num-batched-tokens <tokens>
 
 #### Attention layout
 
-The checkpoint's `config.json` names how the state attends, in
-`decision_attention_layout`:
+A request to `/v1/systemone` or `/v1/decisions` names how the state attends in
+`read_kwargs`:
+
+```json
+{"read_kwargs": {"decision_attention_layout": "state_sees_no_questions"}}
+```
 
 | `decision_attention_layout` | Read |
 | --- | --- |
-| `state_sees_own_question`, also without the key | Each question is one read of its own prompt, in which the state and the question attend to each other. |
-| `state_sees_no_questions` | A packed read: the questions of a request share one state, which attends only to itself. Each question attends to the state and to itself. |
+| `state_sees_own_question` | One read per question: a forward pass over the question's own prompt, in which the state and the question attend to each other. |
+| `state_sees_no_questions` | A packed read: the questions of a request share one forward pass. The tokens through the state-end token attend to each other, and each question to them and to itself. |
 
-`state_sees_all_questions` is named by the checkpoint format and is not
-served yet. `--hf-overrides` sets the layout for a server, in either of its
-spellings, and wins over the checkpoint:
+The two layouts give different answers, because in a packed read the state
+does not attend to the question. A request without the key is read with the
+layout the checkpoint's `config.json` names under the same key, and with
+`state_sees_own_question` when it names none.
+`--hf-overrides.decision_attention_layout` sets that layout for a server.
+Another key or value in `read_kwargs` returns 400, as does
+`state_sees_all_questions`, which the checkpoint format names and the server
+does not read.
 
-```bash
-vllm serve <model> --max-num-batched-tokens <tokens> \
-    --hf-overrides.decision_attention_layout state_sees_no_questions
-vllm serve <model> --max-num-batched-tokens <tokens> \
-    --hf-overrides '{"decision_attention_layout": "state_sees_no_questions"}'
-```
+A server runs packed reads when the checkpoint's `config.json` has
+`state_end_token_id`, the id of the token the prompt writes right after the
+state value, and the model's FlashAttention backend can run: FlashAttention is
+available, `--dtype` is float16 or bfloat16, and no other
+`--attention-backend` is set. Any other server reads one question at a time:
+its startup log says why, a request for a packed read returns 400, and it
+does not start when `state_sees_no_questions` is the layout of a request that
+names none.
 
-The server does not start with another value, or with a key that differs
-from `decision_attention_layout` or `state_end_token_id` only by its case or a
-hyphen. Any other misspelled key is not an error and changes nothing.
-
-Give all overrides in one spelling. A `--hf-overrides.<key>` argument replaces
-a JSON `--hf-overrides` on the same command line, in either order, and the
-`hf-overrides` of a `--config` file. A second JSON `--hf-overrides` replaces
-the first. A key in the replaced one is dropped without an error. In a YAML
-`--config` file, nest the key under `hf-overrides`. A dotted
-`hf-overrides.decision_attention_layout` key does not work there:
-
-```yaml
-hf-overrides:
-  decision_attention_layout: state_sees_no_questions
-```
-
-The startup log says which read the server does and which token closes the
-state. Every process of a deployment needs the same value. An engine started
-with `--headless` reads its own command line, and with one read per question
-it reads a packed prompt from an API server that packs as one plain prompt,
-without an error.
-
-| | `state_sees_own_question` | `state_sees_no_questions` |
-| --- | --- | --- |
-| Engine requests | One per question | One per request, or more when a request does not fit one read |
-| Attention | Every token of a question's prompt attends to the whole prompt | The shared tokens attend to each other, each question to the shared tokens and itself |
-| Answers | Those of one read per question | Different, because the state does not attend to the question |
-| `usage` | `input_tokens` is the sum of the full prompts, `output_tokens` one token for each question | `input_tokens` counts the shared tokens once for each read, `output_tokens` one token for each read |
-| Attention backend | The one vLLM selects, in any dtype it takes | FlashAttention in float16 or bfloat16 |
-| Raw requests with `segment_lengths` in `vllm_xargs` | Read as a plain prompt; the lengths are ignored | Read as a packed prompt when the lengths cover it |
+- A packed read shares the template header and the tokens through the
+  state-end token. A request with one question has the same layout, so an
+  answer does not depend on how many questions a request asks.
+- A read fits a scheduler step and gathers at most 1,048,576 key rows: the
+  shared tokens for themselves and once more for every question, and each
+  question's own. A larger request is split into several reads. Only the last
+  question of a read can have more options than `--max-logprobs`.
+- `usage` counts each packed read once: `input_tokens` its prompt, the shared
+  tokens included, and `output_tokens` one token.
+- A server that runs packed reads keeps steps with prompts out of full CUDA
+  graphs.
+- A raw generation request is read packed when its `vllm_xargs` have
+  `segment_lengths`: the number of shared tokens, then of each question's
+  tokens. Lengths that are not two or more positive integers return 400, as
+  does any `segment_lengths` on a server that does not run packed reads.
+  Lengths that do not sum to the prompt length are read as a plain prompt.
 
 #### The state-end token
-
-`state_end_token_id` in the checkpoint's `config.json` is the id of the token
-the prompt writes right after the state value, as the checkpoint's reference
-prompt builder writes it. Without the key the prompt is the plain JSON
-object.
 
 - With a state-end token, a control token in the request's text is read as
   text: the first character of each is written as a JSON `\uXXXX` escape,
   which leaves the JSON value as it is. Without one, the tokenizer's
   sanitizing reads such a token as text.
-- A packed read shares the template header and the tokens through the
-  state-end token, for any number of questions. A request with one question
-  has the same layout, so an answer does not depend on how many questions a
-  request asks. Each question attends to the shared tokens and to its own
-  segment, at the positions it has in its own prompt.
-- Only a prompt with a state-end token is read packed. The server does not
-  start with `state_sees_no_questions` and a checkpoint without
-  `state_end_token_id`, and nothing falls back to one read per question.
 - The token has to be an added token of the tokenizer other than the mask
   token, and `decision_template.jinja` must not write it. Otherwise the
   server starts with `/v1/systemone` and `/v1/decisions` off, and its log
   says why.
-- A read must fit a scheduler step, as a question's prompt must
-  (`--max-num-batched-tokens`, or `--max-num-scheduled-tokens` when that is
-  smaller), and be shorter than `--max-model-len`. It also gathers at most
-  1,048,576 key rows: the shared tokens for themselves and once more for
-  every question, and each question's own. A larger request is split into
-  several reads, each with the shared tokens.
-- Only the last question of a read can have more options than
-  `--max-logprobs` (20 by default), so a question with more ends its read.
-- `usage` counts each read once: `input_tokens` its prompt, the shared tokens
-  included, and `output_tokens` one token, not one per question.
-- A packed read runs on FlashAttention in float16 or bfloat16. The server does
-  not start with `--dtype float32` or with an `--attention-backend` other than
-  `FLASH_ATTN`. Steps with prompts do not run in full CUDA graphs. With
-  `state_sees_own_question` none of this applies: the server starts with the
-  dtype and the attention backend it would use for any encoder-only model.

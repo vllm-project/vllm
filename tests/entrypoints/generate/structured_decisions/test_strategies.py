@@ -1502,7 +1502,14 @@ def test_joint_prompt_numbers_each_question():
 @pytest.mark.parametrize("endpoint", ["decisions", "systemone"])
 @pytest.mark.parametrize(
     "field,value,error",
-    [("samples", 4, "samples"), ("joint", "true", "boolean"), ("joint", True, "joint")],
+    [
+        ("samples", 4, "samples"),
+        ("joint", "true", "boolean"),
+        ("joint", True, "joint"),
+        ("read_kwargs", "packed", "dictionary"),
+        # Only a strategy that takes some reads `read_kwargs`.
+        ("read_kwargs", {"layout": "x"}, "read_kwargs: this model takes none"),
+    ],
 )
 def test_bad_top_level_fields_are_a_400(decision_server, endpoint, field, value, error):
     server = decision_server
@@ -1622,12 +1629,17 @@ NEMOTRON_STATE_END = "<|fim_pad|>"
 # state-end token under this key and stores the token's id as
 # `state_end_token_id`.
 NEMOTRON_STATE_END_TOKEN = "state_end_token"
-# A checkpoint without the keys: the plain JSON prompt, one read per question.
+# A checkpoint without the keys: the plain JSON prompt, which a server cannot
+# read packed.
 NEMOTRON_PLAIN_JSON: dict[str, Any] = {}
-# A prompt that closes the state with a token, read one question at a time.
+# A prompt that closes the state with a token. A request that names no layout
+# is read one question at a time.
 NEMOTRON_OWN_QUESTION = {NEMOTRON_STATE_END_TOKEN: NEMOTRON_STATE_END}
-# The same prompt, read packed.
+# The same prompt. A request that names no layout is read packed.
 NEMOTRON_PACKED = {ATTENTION_LAYOUT: NO_QUESTIONS, **NEMOTRON_OWN_QUESTION}
+# What a request sends to name its layout.
+NEMOTRON_READ_PACKED = {ATTENTION_LAYOUT: NO_QUESTIONS}
+NEMOTRON_READ_EACH = {ATTENTION_LAYOUT: OWN_QUESTION}
 
 
 @pytest.fixture
@@ -1664,10 +1676,17 @@ def nemotron(engine_and_renderer, tmp_path, monkeypatch, request):
         declared[STATE_END_TOKEN_ID] = tokenizer.convert_tokens_to_ids(token)
     for name, value in declared.items():
         setattr(hf_config, name, value)
+    # A server that runs packed reads when the prompt has a state-end token.
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.fa_utils.is_flash_attn_varlen_func_available",
+        lambda: True,
+    )
     engine.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config, dtype=torch.bfloat16),
+        attention_config=SimpleNamespace(backend=None),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=512, max_num_scheduled_tokens=None
-        )
+        ),
     )
 
     def answer(ids, num_codes):
@@ -1772,7 +1791,7 @@ async def nemotron_one_by_one(nemotron, state, questions):
         assert isinstance(response, StructuredDecisionResponse)
         (ids,), (params,) = nemotron_reads(nemotron)
         assert params.prompt_logprob_token_ids is None
-        if nemotron.strategy.prompt.packed:
+        if nemotron.strategy.layout == NO_QUESTIONS:
             shared = nemotron_state_boundary(nemotron.tokenizer, ids)
             assert params.extra_args == {"segment_lengths": [shared, len(ids) - shared]}
         else:
@@ -1976,23 +1995,17 @@ def test_nemotron_recovers_the_type_of_a_decisions_question(nemotron):
         "score",
         ["1", "2: more"],
     )
-    # Equal labels cannot be a choice, whose values are distinct.
+    # A score keeps its level labels as they are, also equal ones and ones
+    # that look like a choice's JSON-encoded values.
     repeated = [{"label": '"a"', "description": "first"}, {"label": '"a"'}]
     assert kind({"type": "score", "instructions": "?", "levels": repeated}) == (
         "score",
         ['"a": first', '"a"'],
     )
-    # A label nested too deeply to parse as JSON is a level label.
-    deep = [{"label": "[" * 100_000}, {"label": "x"}]
-    assert kind({"type": "score", "instructions": "?", "levels": deep}) == (
-        "score",
-        ["[" * 100_000, "x"],
-    )
-    # Levels labelled like a choice's values arrive as that choice does.
-    quoted = [{"label": '"low"'}, {"label": '"high"', "description": "more"}]
+    quoted = [{"label": '"low"'}, {"label": "true", "description": "more"}]
     assert kind({"type": "score", "instructions": "?", "levels": quoted}) == (
-        "choice",
-        {"low": None, "high": "more"},
+        "score",
+        ['"low"', "true: more"],
     )
 
 
@@ -2207,7 +2220,8 @@ async def test_nemotron_reads_each_question_alone_without_packed_reads(nemotron)
     codes = tokenizer.convert_tokens_to_ids(["A", "B", "C"])
     end = tokenizer.convert_tokens_to_ids(NEMOTRON_STATE_END)
     prompt = nemotron.strategy.prompt
-    assert prompt.state_end is None and not prompt.packed
+    assert prompt.state_end is None
+    assert nemotron.strategy.layout == OWN_QUESTION and nemotron.strategy.cannot_pack
     # A state whose prompts are tokenized in one call, one with control tokens
     # and one with the private-use characters the tokenizer's sanitizing
     # drops. The last two are tokenized as they are for one question.
@@ -2381,7 +2395,8 @@ async def test_nemotron_state_end_prompt_reads_each_question_alone_without_packe
     """With the layout `state_sees_own_question`, which a checkpoint that
     names none has, the state-end token stays in the prompt, and each question
     is one read of its whole prompt."""
-    assert not nemotron.strategy.prompt.packed
+    assert nemotron.strategy.layout == OWN_QUESTION
+    assert nemotron.strategy.cannot_pack is None
     end = nemotron.tokenizer.convert_tokens_to_ids(NEMOTRON_STATE_END)
     state = {"ticket": 'He said "my card was charged twice" (é).'}
     prompts, plain = await nemotron_one_by_one(nemotron, state, NEMOTRON_QUESTIONS)
@@ -2544,31 +2559,34 @@ def test_nemotron_state_end_token_id_is_a_token_id(nemotron, token_id):
     ],
     ids=["all-questions", "not-a-layout"],
 )
-def test_nemotron_prompt_takes_only_a_layout_the_server_reads(
+def test_nemotron_strategy_takes_only_a_layout_the_server_reads(
     nemotron, layout, message
 ):
     hf_config = nemotron.engine.model_config.hf_config
     setattr(hf_config, ATTENTION_LAYOUT, layout)
-    prompt = nemotron.strategy.prompt
+    strategy = nemotron.strategy
     with pytest.raises(ValueError, match=re.escape(message)):
-        type(prompt)(nemotron.engine.model_config, nemotron.tokenizer)
+        type(strategy)(strategy.context)
 
 
 @pytest.mark.parametrize("nemotron", [NEMOTRON_PLAIN_JSON], indirect=True)
 def test_nemotron_prompt_is_plain_json_without_a_state_end_token_id(nemotron):
     hf_config = nemotron.engine.model_config.hf_config
-    prompt = nemotron.strategy.prompt
-    assert prompt.state_end is None and not prompt.packed
-    # The checkpoint's token id gives the prompt its state-end token.
+    strategy = nemotron.strategy
+    assert strategy.prompt.state_end is None
+    # Without the token the server has no place to split a packed read.
+    assert STATE_END_TOKEN_ID in strategy.cannot_pack
+    # The checkpoint's token id gives the prompt its state-end token, and the
+    # server packed reads. A request that names no layout is still read one
+    # question at a time, unless the checkpoint names the packed layout.
     end = nemotron.tokenizer.convert_tokens_to_ids(NEMOTRON_STATE_END)
     setattr(hf_config, STATE_END_TOKEN_ID, end)
-    built = type(prompt)(nemotron.engine.model_config, nemotron.tokenizer)
-    assert built.state_end == (NEMOTRON_STATE_END, end)
-    # The token alone does not pack the questions. The layout does.
-    assert not built.packed
+    built = type(strategy)(strategy.context)
+    assert built.prompt.state_end == (NEMOTRON_STATE_END, end)
+    assert built.cannot_pack is None and built.layout == OWN_QUESTION
     setattr(hf_config, ATTENTION_LAYOUT, NO_QUESTIONS)
-    built = type(prompt)(nemotron.engine.model_config, nemotron.tokenizer)
-    assert built.state_end == (NEMOTRON_STATE_END, end) and built.packed
+    built = type(strategy)(strategy.context)
+    assert built.cannot_pack is None and built.layout == NO_QUESTIONS
 
 
 @pytest.mark.asyncio
@@ -2778,3 +2796,139 @@ async def test_nemotron_split_request_answers_each_question(nemotron):
     # Two engine requests: their prompts and one sampled token each.
     assert response.usage.input_tokens == sum(map(len, reads))
     assert response.usage.output_tokens == 2
+
+
+async def nemotron_request(nemotron, endpoint, read_kwargs):
+    """The same three questions on either endpoint, with `read_kwargs`."""
+    if endpoint == "systemone":
+        return await nemotron.systemone.create_decision(
+            StructuredDecisionRequest(
+                model="Qwen/Qwen3-0.6B",
+                state="Charged twice.",
+                questions=NEMOTRON_QUESTIONS,
+                read_kwargs=read_kwargs,
+            )
+        )
+    return await nemotron.decisions.create_decisions(
+        DecisionRequest(
+            model="Qwen/Qwen3-0.6B",
+            input="Charged twice.",
+            questions=NEMOTRON_DECISIONS,
+            read_kwargs=read_kwargs,
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["systemone", "decisions"])
+@pytest.mark.parametrize(
+    "nemotron",
+    [NEMOTRON_OWN_QUESTION, NEMOTRON_PACKED],
+    indirect=True,
+    ids=["own-question", "packed"],
+)
+async def test_nemotron_request_names_its_layout(nemotron, endpoint):
+    """`read_kwargs` names the layout of a request on both endpoints, whichever
+    layout the server gives a request that names none."""
+
+    async def decide(read_kwargs):
+        response = await nemotron_request(nemotron, endpoint, read_kwargs)
+        assert not isinstance(response, ErrorResponse), response
+        return response, *nemotron_reads(nemotron)
+
+    each, prompts, params = await decide(NEMOTRON_READ_EACH)
+    assert len(prompts) == 3
+    assert all(
+        p.extra_args is None and p.prompt_logprob_token_ids is None for p in params
+    )
+    assert each.usage.input_tokens == sum(map(len, prompts))
+
+    packed, (ids,), (read,) = await decide(NEMOTRON_READ_PACKED)
+    shared = nemotron_state_boundary(nemotron.tokenizer, prompts[0])
+    assert read.extra_args == {
+        "segment_lengths": [shared, *(len(p) - shared for p in prompts)]
+    }
+    assert nemotron_question_prompts(ids, read) == prompts
+    assert packed.usage.input_tokens == len(ids) < each.usage.input_tokens
+    if endpoint == "systemone":
+        # The fake model answers a question from the shared tokens and the
+        # question alone, so both layouts give its answers.
+        nemotron_same_answers(packed, each.answers)
+
+    # A request that names no layout has the server's, also with empty
+    # `read_kwargs`.
+    server_packs = nemotron.strategy.layout == NO_QUESTIONS
+    unnamed: list[dict[str, str] | None] = [None, {}]
+    for read_kwargs in unnamed:
+        _, default, _ = await decide(read_kwargs)
+        assert default == ([ids] if server_packs else prompts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["systemone", "decisions"])
+@pytest.mark.parametrize(
+    ("read_kwargs", "message"),
+    [
+        (
+            {"layout": NO_QUESTIONS},
+            f"read_kwargs: this model takes {ATTENTION_LAYOUT}, not ['layout']",
+        ),
+        ({**NEMOTRON_READ_PACKED, "joint": True}, "not ['joint']"),
+        (
+            {ATTENTION_LAYOUT: "packed"},
+            f"{ATTENTION_LAYOUT} is {OWN_QUESTION} or {NO_QUESTIONS}, not 'packed'",
+        ),
+        ({ATTENTION_LAYOUT: ALL_QUESTIONS}, f"not {ALL_QUESTIONS!r}"),
+        ({ATTENTION_LAYOUT: True}, "not True"),
+        ({ATTENTION_LAYOUT: [NO_QUESTIONS]}, f"not [{NO_QUESTIONS!r}]"),
+    ],
+    ids=[
+        "other-key",
+        "second-key",
+        "not-a-layout",
+        "all-questions",
+        "true",
+        "list",
+    ],
+)
+async def test_nemotron_refuses_read_kwargs_it_does_not_read(
+    nemotron, endpoint, read_kwargs, message
+):
+    response = await nemotron_request(nemotron, endpoint, read_kwargs)
+    assert isinstance(response, ErrorResponse) and response.error.code == 400
+    assert message in response.error.message
+    assert not nemotron.engine.generate.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["systemone", "decisions"])
+@pytest.mark.parametrize(
+    ("nemotron", "dtype", "reason"),
+    [
+        (NEMOTRON_PLAIN_JSON, torch.bfloat16, f"has no {STATE_END_TOKEN_ID}"),
+        (NEMOTRON_OWN_QUESTION, torch.float32, "float16 and bfloat16"),
+    ],
+    indirect=["nemotron"],
+    ids=["no-state-end-token", "float32"],
+)
+async def test_nemotron_refuses_a_packed_read_the_server_does_not_run(
+    nemotron, endpoint, dtype, reason
+):
+    """A server that cannot run packed reads says why, and reads one question
+    at a time."""
+    nemotron.engine.vllm_config.model_config.dtype = dtype
+    strategy = NemotronDecisionStrategy(nemotron.strategy.context)
+    nemotron.systemone.strategy = nemotron.decisions.strategy = strategy
+    response = await nemotron_request(nemotron, endpoint, NEMOTRON_READ_PACKED)
+    assert isinstance(response, ErrorResponse) and response.error.code == 400
+    assert (
+        f"read_kwargs: this server does not run packed reads: {strategy.cannot_pack}"
+        in response.error.message
+    )
+    assert reason in response.error.message
+    assert not nemotron.engine.generate.called
+    for read_kwargs in (None, NEMOTRON_READ_EACH):
+        response = await nemotron_request(nemotron, endpoint, read_kwargs)
+        assert not isinstance(response, ErrorResponse), response
+        _, params = nemotron_reads(nemotron)
+        assert len(params) == 3 and all(p.extra_args is None for p in params)

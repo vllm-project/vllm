@@ -1390,9 +1390,7 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
 
         config = model_config.hf_config
         config.is_causal = False
-        # The API server's strategy and the engine's model read the layout
-        # and the state-end token from this config. A value that is not one
-        # stops the server, and so does a key that would be ignored.
+        # A read key with a wrong value or spelling stops the server.
         check_read_keys(config)
         # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
         rope = config.rope_parameters
@@ -1406,76 +1404,47 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        import torch
-
-        from vllm.v1.attention.backends.fa_utils import (
-            is_flash_attn_varlen_func_available,
-        )
-        from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
         from .nemotron_packed_layout import (
             ATTENTION_LAYOUT,
             NO_QUESTIONS,
             OWN_QUESTION,
-            STATE_END_TOKEN_ID,
-            packed_read,
-            state_end_token_id,
+            NemotronPackedReadValidator,
+            NemotronPlainReadValidator,
+            attention_layout,
+            cannot_pack,
         )
 
-        hf_config = vllm_config.model_config.hf_config
+        model_config = vllm_config.model_config
         # Every prompt token can attend to the final question and mask.
         vllm_config.cache_config.enable_prefix_caching = False
         vllm_config.scheduler_config.enable_chunked_prefill = False
-        if (token_id := state_end_token_id(hf_config)) is None:
+        layout = attention_layout(model_config.hf_config)
+        reason = cannot_pack(vllm_config)
+        if reason is None:
             logger.info(
-                "NemotronForDecision prompts have no state-end token (the "
-                "checkpoint has no %s).",
-                STATE_END_TOKEN_ID,
+                "NemotronForDecision runs packed reads and reads a request "
+                "without a layout as %s %s.",
+                ATTENTION_LAYOUT,
+                layout,
+            )
+        elif layout == NO_QUESTIONS:
+            raise ValueError(
+                f"NemotronForDecision cannot run packed reads: {reason}. "
+                f"--hf-overrides.{ATTENTION_LAYOUT} {OWN_QUESTION} serves "
+                "without them."
             )
         else:
-            logger.info(
-                "NemotronForDecision prompts close the state with token %d (%s).",
-                token_id,
-                STATE_END_TOKEN_ID,
-            )
-        if not packed_read(hf_config):
-            # The layers run on the backend the selector chooses.
-            logger.info(
-                "NemotronForDecision reads each question of a request in a "
-                "forward of its own (%s %s).",
-                ATTENTION_LAYOUT,
-                OWN_QUESTION,
-            )
-            return
-        # The model gives its own FlashAttention backend, which the backend
-        # selector does not validate. Each refusal names the way around it.
-        off = (
-            f"--hf-overrides.{ATTENTION_LAYOUT} {OWN_QUESTION} serves without "
-            "packed reads."
+            logger.info("NemotronForDecision does not run packed reads: %s.", reason)
+        # A request's segment lengths are checked when it is admitted.
+        validator = (
+            NemotronPackedReadValidator
+            if reason is None
+            else NemotronPlainReadValidator
         )
-        backend = vllm_config.attention_config.backend
-        if backend is not None and backend != AttentionBackendEnum.FLASH_ATTN:
-            raise ValueError(
-                "NemotronForDecision runs packed reads on FLASH_ATTN, not on "
-                f"--attention-backend {backend.name}. {off}"
-            )
-        dtype = vllm_config.model_config.dtype
-        if dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError(
-                "NemotronForDecision runs packed reads on FLASH_ATTN, which takes "
-                f"float16 and bfloat16, not {dtype}. {off}"
-            )
-        if not is_flash_attn_varlen_func_available():
-            raise ValueError(
-                "NemotronForDecision needs FlashAttention for packed reads, and it "
-                f"is not available on this platform. {off}"
-            )
-        logger.info(
-            "NemotronForDecision reads the questions of a request in one forward, "
-            "the state once (%s %s).",
-            ATTENTION_LAYOUT,
-            NO_QUESTIONS,
-        )
+        name = f"{validator.__module__}:{validator.__name__}"
+        processors = list(model_config.logits_processors or ())
+        if name not in processors:
+            model_config.logits_processors = [*processors, name]
 
 
 class NemotronShortcutConfig(VerifyAndUpdateConfig):

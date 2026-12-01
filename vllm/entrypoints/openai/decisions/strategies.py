@@ -35,11 +35,15 @@ from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.models.nemotron_packed_layout import (
+    ATTENTION_LAYOUT,
     MAX_KEY_ROWS,
+    NO_QUESTIONS,
+    OWN_QUESTION,
     SEGMENT_LENGTHS,
     STATE_END_TOKEN_ID,
+    attention_layout,
+    cannot_pack,
     key_rows,
-    packed_read,
     state_end_token_id,
 )
 from vllm.multimodal.media import (
@@ -187,6 +191,13 @@ class ReadStrategy(ABC):
     def num_requests(self, questions: list[Question], joint: bool = False) -> int:
         """The engine requests a decision takes."""
         return len(questions)
+
+    def check_read_kwargs(self, read_kwargs: dict[str, Any]) -> None:
+        """Refuse a request's `read_kwargs`. A strategy that takes some
+        overrides this, and its `read` takes them as `read_kwargs`."""
+        raise StructuredDecisionError(
+            f"read_kwargs: this model takes none, got {sorted(read_kwargs)}"
+        )
 
     async def read_joint(
         self,
@@ -1474,23 +1485,19 @@ def _nemotron_dumps(value: Any) -> str:
 
 class NemotronDecisionPrompt:
     """One prompt per question: `decision_template.jinja` around a JSON object
-    holding the state, the question and its coded options, ending in the mask
-    token whose position is read. `decision.json` names the codes of each
-    question type.
+    with the state, the question and its coded options, ending in the mask
+    token that is read. `decision.json` names the codes.
 
-    A checkpoint whose `config.json` has `state_end_token_id` closes the state
-    with that token, written right after the state value, as the checkpoint's
-    reference prompt builder writes it. A packed read shares the tokens
-    through that token, and only such a prompt can be read packed. Without the
-    key the prompt is the plain JSON object."""
+    With `state_end_token_id` in `config.json`, the prompt writes that token
+    right after the state value, and a packed read shares the tokens through
+    it. Without the key the prompt is the plain JSON object."""
 
     NOUL_OPTIONS = ["false", "true"]
     NOUL_MEANINGS = {
         "false": "No, the condition does not hold.",
         "true": "Yes, the condition holds.",
     }
-    #: A tokenizer call holds the encodings of all its prompts at once, so it
-    #: takes this much text or one prompt.
+    #: The text one tokenizer call encodes, or one prompt.
     BATCH_CHARS = 1 << 20
     #: A JSON string, and an escape inside one.
     _STRING = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"', re.S)
@@ -1508,8 +1515,7 @@ class NemotronDecisionPrompt:
             path = cached_file(model_config.model, name, **location)
             return Path(path).read_text()
 
-        # Transformers has the decision helpers from 5.23.0. They are imported
-        # here, so that this module loads with an older Transformers too.
+        # Transformers has these from 5.23.0.
         from transformers.decision import Question as CheckpointQuestion
         from transformers.decision import label_token_ids
 
@@ -1520,8 +1526,6 @@ class NemotronDecisionPrompt:
         self.template = read("decision_template.jinja")
         self.tokenizer = tokenizer
         self.mask_token_id: int = hf_config.mask_token_id
-        #: Whether the questions of a request share one read.
-        self.packed = packed_read(hf_config)
         #: The token that closes the state, and its id; None without one.
         self.state_end = self._state_end_token(hf_config)
         self.max_questions: int = config["max_questions"]
@@ -1536,16 +1540,15 @@ class NemotronDecisionPrompt:
             kind: label_token_ids(tokenizer, tuple(labels))
             for kind, labels in self.labels.items()
         }
-        # `sanitize_control_tokens` reads an added token of the user's text as
-        # text and drops the private-use markers it wraps such a token in.
+        # The added tokens and private-use markers `sanitize_control_tokens`
+        # takes out of the user's text.
         added = sorted(tokenizer.get_added_vocab(), key=len, reverse=True)
         self.controls = re.compile("|".join(map(re.escape, added)) or "(?!)")
         self.markers = re.compile("[\U000f0000-\U000ffffd]")
         # As much of a text as an added token that ends in the next text takes.
         self.overlap = max(map(len, added), default=1) - 1
         if self.state_end:
-            # The template must leave the state-end token to the prompt built
-            # here: a prompt holds it once, where the state ends.
+            # Refuse a template that writes the state-end token itself.
             probe = self._checkpoint_question(
                 "",
                 "noul",
@@ -1572,9 +1575,8 @@ class NemotronDecisionPrompt:
 
     def _plain(self, text: str) -> str:
         """JSON text of the same value in which no string holds an added
-        token: the first character of each is written as a \\uXXXX escape,
-        as the checkpoint's reference prompt builder writes it. The tokenizer then
-        reads the user's text as text."""
+        token: each one's first character is written as a \\uXXXX escape, so
+        the tokenizer reads the user's text as text."""
         if self.controls.search(text) is None:
             return text
         return self._STRING.sub(lambda m: f'"{self._plain_string(m.group(1))}"', text)
@@ -1605,43 +1607,26 @@ class NemotronDecisionPrompt:
 
     @staticmethod
     def from_decisions(question: Question) -> tuple[str, Any]:
-        """The type and criteria of a /v1/decisions choice or score, which
-        arrives as the labelled choice `adapters.make_read_question` builds: a
-        choice with JSON-encoded values, a score with its level labels. The
-        model then reads what it reads for the same question on /v1/systemone.
-        A predicate arrives as the noul question it is there.
-
-        A score whose level labels are distinct and each `true`, `false` or a
-        double-quoted JSON string arrives as the choice between those values
-        does, and is read as that choice."""
+        """The type and criteria of a /v1/decisions choice or score, so that
+        the model reads what it reads for the same question on /v1/systemone.
+        A choice arrives with JSON-encoded values, a score with its levels."""
         options = question.options
-        encoded = [o.name for o in options]
-        try:
-            values = [json.loads(name) for name in encoded]
-        except (ValueError, RecursionError):
-            values = []
-        # A choice has distinct values, each a string or a boolean.
-        if (
-            values
-            and len(set(encoded)) == len(encoded)
-            and all(
-                isinstance(value, (str, bool)) and _nemotron_dumps(value) == name
-                for value, name in zip(values, encoded)
-            )
-        ):
-            names = [
-                value if isinstance(value, str) else name
-                for value, name in zip(values, encoded)
+        if question.type.name == "score":
+            return "score", [
+                f"{o.name}: {o.description}" if o.description else o.name
+                for o in options
             ]
-            if len(set(names)) != len(names):
-                # Keep true and "true" apart.
-                names = encoded
-            return "choice", {
-                name: o.description or None for name, o in zip(names, options)
-            }
-        return "score", [
-            f"{o.name}: {o.description}" if o.description else o.name for o in options
+        encoded = [o.name for o in options]
+        names = [
+            value if isinstance(value := json.loads(name), str) else name
+            for name in encoded
         ]
+        if len(set(names)) != len(names):
+            # Keep true and "true" apart.
+            names = encoded
+        return "choice", {
+            name: o.description or None for name, o in zip(names, options)
+        }
 
     def checkpoint_question(self, question: Question) -> "CheckpointQuestion":
         """The question with the options, codes and meanings the model reads."""
@@ -1727,11 +1712,10 @@ class NemotronDecisionPrompt:
         self, state: str, questions: list["CheckpointQuestion"]
     ) -> tuple[list[list[int]], int]:
         """The prompt of each question, and the number of tokens a packed read
-        shares: those through the state-end token, or 0 when each question is
-        read on its own."""
+        shares: those through the state-end token, or 0 for a prompt without
+        one, which is never packed."""
         if self.state_end:
             return self._closed_state_token_ids(state, questions)
-        # The plain JSON prompt has no state-end token and is never packed.
         shared, *rests = self._contents(state, questions)
         # The state is searched once, and each question with the end of the
         # state, where a token it ends could start.
@@ -1762,8 +1746,7 @@ class NemotronDecisionPrompt:
         self, state: str, questions: list["CheckpointQuestion"]
     ) -> tuple[list[list[int]], int]:
         """The prompts whose state a token closes, and the number of tokens
-        through that token, which a packed read shares: the state attends to
-        nothing after it. 0 when each question is read on its own."""
+        through that token, which a packed read shares."""
         assert self.state_end is not None
         token, token_id = self.state_end
         shared, *rests = self._contents(state, questions)
@@ -1783,7 +1766,7 @@ class NemotronDecisionPrompt:
                 "The state-end token has to close the state once in every prompt, "
                 "so decision_template.jinja must not write it"
             )
-        return prompts, cut if self.packed else 0
+        return prompts, cut
 
 
 class _SerializedState(str):
@@ -1793,15 +1776,14 @@ class _SerializedState(str):
 
 
 class NemotronDecisionStrategy(ReadStrategy):
-    """NemotronForDecision. Each question is one bidirectional forward over its
-    own prompt, read at the trailing mask token (the layout
-    `state_sees_own_question`). With packed reads (`state_sees_no_questions`,
-    see `nemotron_packed_layout`), the questions of a request share one
-    forward: the tokens through the state-end token are read once, without the
-    questions, then what is left of each question's prompt, read at its mask.
-    A request with one question has the same layout, so the state never
-    attends to a question. The checkpoint owns the prompt, the option codes
-    and the default layout."""
+    """NemotronForDecision. With `state_sees_own_question`, each question is
+    one bidirectional forward over its own prompt, read at the trailing mask
+    token. With `state_sees_no_questions`, a packed read (see
+    `nemotron_packed_layout`), the questions of a request share one forward:
+    the tokens through the state-end token once, without the questions, then
+    what is left of each question's prompt, read at its mask. A request names
+    its layout in `read_kwargs`. The checkpoint owns the prompt, the option
+    codes and the layout of a request that names none."""
 
     def __init__(self, context: ReadContext):
         super().__init__(context)
@@ -1810,13 +1792,14 @@ class NemotronDecisionStrategy(ReadStrategy):
         if getattr(model_config.hf_config, "is_causal", True):
             raise ValueError("NemotronForDecision requires bidirectional reads")
         renderer = context.online_renderer.renderer
-        # The prompt gives shared tokens only for a packed read, so only then
-        # does a request pack its questions.
         self.prompt = NemotronDecisionPrompt(model_config, renderer.get_tokenizer())
+        #: The layout of a request that names none.
+        self.layout = attention_layout(model_config.hf_config)
+        #: Why this server cannot run packed reads; None when it can.
+        self.cannot_pack = cannot_pack(engine_client.vllm_config)
         # The renderer's pool has a tokenizer copy for each of its threads.
         self._token_ids = make_async(self._prompts, executor=renderer._executor)
-        # A prompt runs in one step, because a chunk could not attend to the
-        # chunks after it. A longer prompt would wait in the queue forever.
+        # A prompt runs in one step, so a longer one is never scheduled.
         scheduler = engine_client.vllm_config.scheduler_config
         limits = [
             (self.prompt.max_input_tokens, "the checkpoint's max_input_tokens"),
@@ -1854,6 +1837,24 @@ class NemotronDecisionStrategy(ReadStrategy):
         except ValueError as e:
             raise StructuredDecisionError(f"state: {e}") from e
 
+    def check_read_kwargs(self, read_kwargs: dict[str, Any]) -> None:
+        if unknown := read_kwargs.keys() - {ATTENTION_LAYOUT}:
+            raise StructuredDecisionError(
+                f"read_kwargs: this model takes {ATTENTION_LAYOUT}, not "
+                f"{sorted(unknown)}"
+            )
+        layout = read_kwargs[ATTENTION_LAYOUT]
+        if layout not in (OWN_QUESTION, NO_QUESTIONS):
+            raise StructuredDecisionError(
+                f"read_kwargs: {ATTENTION_LAYOUT} is {OWN_QUESTION} or "
+                f"{NO_QUESTIONS}, not {layout!r}"
+            )
+        if layout == NO_QUESTIONS and self.cannot_pack:
+            raise StructuredDecisionError(
+                f"read_kwargs: this server does not run packed reads: "
+                f"{self.cannot_pack}"
+            )
+
     def _prompts(self, state: str, asked: list[Any]) -> tuple[list[list[int]], int]:
         return self.prompt.batch_token_ids(state, asked)
 
@@ -1888,13 +1889,12 @@ class NemotronDecisionStrategy(ReadStrategy):
         codes: Sequence[Sequence[int]],
         shared: int,
     ) -> tuple[list[int], SamplingParams, list[int]]:
-        """One prompt for the questions of `pack`: the `shared` tokens their
-        prompts start with, then the rest of each, which ends in its mask.
+        """One prompt for the questions of `pack`: the `shared` tokens, then
+        the rest of each question's prompt, which ends in its mask.
 
         Returns the token ids, the params of the read and the mask position of
-        every question but the last. The last question's mask is the prompt's
-        last token, read as the next token; the codes of the others are scored
-        at the prompt row of their mask."""
+        every question but the last, whose codes are scored at that prompt
+        row. The last question's mask is read as the next token."""
         rests = [prompts[i][shared:] for i in pack]
         ids = prompts[pack[0]][:shared] + list(itertools.chain.from_iterable(rests))
         masks = list(itertools.accumulate(map(len, rests), initial=shared - 1))[1:]
@@ -1929,15 +1929,14 @@ class NemotronDecisionStrategy(ReadStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        read_kwargs: dict[str, Any] | None = None,
     ) -> list[QuestionRead]:
         if instructions or chat_template_kwargs:
             raise StructuredDecisionError(
                 "this model reads the checkpoint's own prompt, so it takes no "
                 "instructions or chat_template_kwargs"
             )
-        # /v1/systemone renders the state with render_state. /v1/decisions
-        # passes its input text as it is. A copy of a rendered state (str(),
-        # a slice, an f-string) is a plain str and would be rendered again.
+        # /v1/decisions passes its input text, which is not rendered yet.
         if not isinstance(state, _SerializedState):
             state = self.render_state(state)
         asked = [self.prompt.checkpoint_question(q) for q in questions]
@@ -1945,6 +1944,9 @@ class NemotronDecisionStrategy(ReadStrategy):
             prompts, shared = await self._token_ids(state, asked)
         except ValueError as e:
             raise StructuredDecisionError(str(e)) from e
+        # Only a packed read shares the tokens through the state-end token.
+        if (read_kwargs or {}).get(ATTENTION_LAYOUT, self.layout) != NO_QUESTIONS:
+            shared = 0
         for q, ids in zip(asked, prompts):
             if len(ids) > self.max_prompt_tokens:
                 raise StructuredDecisionError(
@@ -1961,8 +1963,7 @@ class NemotronDecisionStrategy(ReadStrategy):
             if len(pack) > 1:
                 ids, sampling, masks = self._packed_read(pack, prompts, codes, shared)
             else:
-                # Alone in its read, a question of a packed request keeps the
-                # layout: its answer does not depend on how questions group.
+                # A question alone in a packed read keeps the layout.
                 ids, masks = prompts[pack[0]], []
                 sampling = SamplingParams(
                     max_tokens=1,
