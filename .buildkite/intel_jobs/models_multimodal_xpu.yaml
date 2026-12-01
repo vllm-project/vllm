@@ -61,7 +61,8 @@ steps:
     'cd tests &&
     pytest --continue-on-collection-errors -v -s models/multimodal/generation/test_common.py -m core_model -k 'qwen3 or gemma' || true &&
     pytest --continue-on-collection-errors -v -s models/multimodal/generation/test_mm_prefix_lm.py -m core_model || true &&
-    pytest --continue-on-collection-errors -v -s models/multimodal/generation/test_qwen2_5_vl.py -m core_model || true'
+    pytest --continue-on-collection-errors -v -s models/multimodal/generation/test_qwen2_5_vl.py -m core_model || true &&
+    pytest --continue-on-collection-errors -v -s models/multimodal/generation/test_qwen3_vl.py -m core_model || true' 
 - label: ':nvidia: (H200 MIG 35GB) Multimodal Models (Standard) 3: llava + qwen2_vl'
   key: multi-modal-models-standard-3-llava-qwen2-vl-xpu
   device: intel_gpu
