@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, TypeAlias
 
 from typing_extensions import override
 
-import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.device_communicators.shm_object_storage import (
     MsgpackSerde,
@@ -80,7 +79,7 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
 
         ring_buffer = SingleWriterShmRingBuffer(
             data_buffer_size=int(mm_config.mm_processor_cache_gb * GiB_bytes),
-            name=envs.VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME,
+            name=mm_config.mm_shm_cache_buffer_name,
             create=True,  # sender is the writer
         )
         self._shm_cache = SingleWriterShmObjectStorage(
@@ -170,9 +169,12 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
 
     @override
     def touch_sender_cache_item(self, mm_hash: str) -> None:
-        """Touch the item in shared memory cache to prevent eviction.
-        Increments writer_flag on sender side."""
+        """Touch the item in shared memory cache to prevent eviction."""
         self._shm_cache.touch(mm_hash)
+
+    @override
+    def release_sender_touches(self) -> None:
+        self._shm_cache.release_touches()
 
     @override
     def validate_input_item(
@@ -263,7 +265,7 @@ class ShmObjectStoreReceiverCache(BaseMultiModalReceiverCache):
 
         ring_buffer = SingleWriterShmRingBuffer(
             data_buffer_size=int(mm_config.mm_processor_cache_gb * GiB_bytes),
-            name=envs.VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME,
+            name=mm_config.mm_shm_cache_buffer_name,
             create=False,  # Server is a reader
         )
         self._shm_cache = SingleWriterShmObjectStorage(
@@ -305,8 +307,7 @@ class ShmObjectStoreReceiverCache(BaseMultiModalReceiverCache):
         mm_hash: str,
         mm_item: MultiModalKwargsItem | None = None,
     ) -> None:
-        """Touch the item in shared memory cache to prevent eviction.
-        Increments reader_count on receiver side."""
+        """Validate the item's handle in shared memory cache."""
         assert mm_item is not None
         if (handle := _get_shm_handle(mm_item)) is not None:
             address, monotonic_id, signature = handle
