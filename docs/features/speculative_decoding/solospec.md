@@ -106,6 +106,33 @@ when the adapter changes its shared expert or its convolution. The kernels sum i
 BF16 between their steps, so drafts can differ in their last bits. Verification
 runs the target's own kernels.
 
+### Tree head
+
+With `tree_head` in `--speculative-config`, the tree head of
+[TreeFlash](treeflash.md) arranges the drafts of a block as a tree: the pending
+token is the root, and each draft token is the child of an earlier node. The
+head reads the draft rows' hidden states and logits and the target's token
+embedding. The target verifies the tree in one forward pass and accepts drafts
+by sample-and-match.
+
+```bash
+vllm serve /path/to/nemotron-3.5-super-nvfp4 \
+    --max-num-seqs 1 --no-enable-prefix-caching \
+    --kv-cache-dtype fp8 --mamba-backend flashinfer \
+    --speculative-config '{"method": "solospec", "num_speculative_tokens": 11,
+      "speculator_options": {"adapter_path": "/path/to/solospec-adapter"},
+      "tree_head": "/path/to/tree_head.pt", "tree_hedge_weight": 0.7}'
+```
+
+- The server must meet the [TreeFlash requirements](treeflash.md#requirements),
+  with `"method": "solospec"` in place of the LiLiCorr draft model.
+  `num_speculative_tokens` is the depth of the tree head, and
+  `tree_hedge_weight` the weight of its hedge in training.
+- The draft block runs the target's tree layers as stock layers.
+- After a tree step, the carry reads the verified rows of the first-child chain
+  below the node where acceptance stopped. The rows after that node in node
+  order can be on other branches.
+
 ## Scope
 
 SoloSpec supports text-only targets whose attention backend supports non-causal

@@ -31,9 +31,13 @@ def init_speculator(
     assert speculative_config is not None
     speculator_config = speculative_config.speculator_config
     qualname = speculator_config.speculator_class
-    if speculative_config.tree_head is not None:
+    if (
+        speculative_config.tree_head is not None
+        and speculative_config.method == "dflash"
+    ):
         # TreeFlash: the LiLiCorr drafter proposes a tree (checked in
-        # SpeculativeConfig._verify_tree_head).
+        # SpeculativeConfig._verify_tree_head). SoloSpec keeps its own class,
+        # which reads tree_head itself.
         qualname = (
             "vllm.v1.worker.gpu.spec_decode.treeflash.speculator.TreeFlashSpeculator"
         )

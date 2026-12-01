@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from functools import partial
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -36,6 +36,7 @@ from vllm.v1.worker.gpu.spec_decode.solospec.carry import (
     blend_carry,
     carry_source_rows,
     carry_top_k,
+    tree_carry_source_rows,
 )
 from vllm.v1.worker.gpu.spec_decode.solospec.config import SoloSpecSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.solospec.cudagraph import (
@@ -46,6 +47,11 @@ from vllm.v1.worker.gpu.spec_decode.solospec.replay import ReplayDraftState
 from vllm.v1.worker.gpu.spec_decode.solospec.routing import DraftRouting
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.treeflash.head import TreeHead
+    from vllm.v1.worker.gpu.spec_decode.treeflash.tree import TreeState
+    from vllm.v1.worker.gpu.states import RequestState
 
 logger = init_logger(__name__)
 
@@ -125,7 +131,12 @@ class SoloSpecSpeculator(DraftModelSpeculator):
     without storing theirs, so drafting leaves the target's state as it was.
     """
 
-    def __init__(self, vllm_config: VllmConfig, device: torch.device):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device: torch.device,
+        req_states: "RequestState | None" = None,
+    ):
         if (reason := unsupported_reason(vllm_config)) is not None:
             raise ValueError(f"SoloSpec is not supported here: {reason}.")
         super().__init__(vllm_config, device)
@@ -205,6 +216,22 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         self.replay_state: ReplayDraftState | None = None
         self.cudagraph_manager: SoloSpecCudaGraphManager | None = None
 
+        # With `tree_head`, the tree head arranges the drafts of the one
+        # request as a tree (vllm/v1/worker/gpu/spec_decode/treeflash/).
+        self.req_states = req_states
+        self.tree_head: TreeHead | None = None
+        self.tree: TreeState | None = None
+        if self.speculative_config.tree_head is not None:
+            from vllm.v1.worker.gpu.spec_decode.treeflash.speculator import (
+                check_requirements,
+            )
+
+            check_requirements(vllm_config)
+            # The parent of each node: the target's tree once set_attn binds it.
+            self._tree_parent = torch.zeros(
+                self.num_query_per_req, dtype=torch.int32, device=device
+            )
+
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
     ) -> nn.Module:
@@ -269,6 +296,17 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             self.adapter.nbytes / 1e9,
             (torch.accelerator.memory_allocated(self.device) - allocated) / 1e9,
         )
+        if self.speculative_config.tree_head is not None:
+            from vllm.v1.worker.gpu.spec_decode.treeflash.speculator import (
+                load_tree_head,
+            )
+
+            self.tree_head = load_tree_head(
+                self.speculative_config,
+                language_model.model.embed_tokens,
+                self.hidden_size,
+                self.device,
+            )
         return target_model
 
     def build_draft_model(
@@ -371,6 +409,11 @@ class SoloSpecSpeculator(DraftModelSpeculator):
                 self.kv_group_ids.append(group_id)
         if not self.kv_group_ids:
             raise ValueError("SoloSpec needs a target with attention layers.")
+        if self.tree_head is not None:
+            from vllm.v1.worker.gpu.spec_decode.treeflash.speculator import bind_tree
+
+            self.tree = bind_tree(model_state, self._on_accept)
+            self._tree_parent = self.tree.parent[0]
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if cudagraph_mode != CUDAGraphMode.NONE:
@@ -452,17 +495,38 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             return
         num_steps = self.num_speculative_steps
         num_rejected = num_rejected[:num_reqs]
-        if target_logits is not None:
+        query_start_loc = input_batch.query_start_loc[: num_reqs + 1]
+        tree = self.tree
+        if tree is not None and tree.active and not input_batch.has_prefill:
+            # After a tree step, the rows past the stop node can be on other
+            # branches: the carry reads the first-child chain below that node,
+            # gathered into num_steps rows for each request. Request i's nodes
+            # start at cu_num_logits[i] in the sampler's logits and at
+            # query_start_loc[i] in the hidden states.
+            if target_logits is not None:
+                starts, source = input_batch.cu_num_logits, target_logits
+            else:
+                starts, source = query_start_loc, last_hidden_states
+            rows, num_rejected = tree_carry_source_rows(
+                starts[: num_reqs + 1],
+                tree.parent[:num_reqs],
+                tree.path[:num_reqs],
+                tree.count[:num_reqs],
+                num_steps,
+                source.shape[0],
+            )
+            logits = source[rows.flatten()]
+            if target_logits is None:
+                logits = self.model.compute_logits(logits)
+            row_ends = self.carry_row_starts[:num_reqs] + num_rejected
+        elif target_logits is not None:
             # The sampler's logits: request i's rows end at cu_num_logits[i + 1].
             logits = target_logits
             row_ends = input_batch.cu_num_logits[1 : num_reqs + 1].to(torch.int64)
         else:
             # Without them, the LM head again, on the rows the carry reads.
             rows, _ = carry_source_rows(
-                input_batch.query_start_loc[: num_reqs + 1],
-                num_rejected,
-                num_steps,
-                last_hidden_states.shape[0],
+                query_start_loc, num_rejected, num_steps, last_hidden_states.shape[0]
             )
             logits = self.model.compute_logits(last_hidden_states[rows.flatten()])
             row_ends = self.carry_row_starts[:num_reqs] + num_rejected
@@ -581,6 +645,11 @@ class SoloSpecSpeculator(DraftModelSpeculator):
     ) -> None:
         if attn_metadata is not None:
             attn_metadata = self._with_read_only_state(attn_metadata)
+        # The target's tree layers verify a tree while `tree.active` is set,
+        # which keeps the last verify step's value: the draft block is no tree.
+        tree_active = self.tree is not None and self.tree.active
+        if self.tree is not None:
+            self.tree.active = False
         with set_forward_context(
             attn_metadata,
             self.vllm_config,
@@ -597,6 +666,8 @@ class SoloSpecSpeculator(DraftModelSpeculator):
                 positions=self.input_buffers.positions[:num_tokens_padded],
                 inputs_embeds=self.inputs_embeds[:num_tokens_padded],
             )
+        if self.tree is not None:
+            self.tree.active = tree_active
         num_sample = num_reqs * self.num_speculative_steps
         self._draft_from_rows(hidden_states[self.sample_indices[:num_sample]], num_reqs)
 
@@ -605,6 +676,21 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         `[num_reqs * num_speculative_steps, hidden_size]`, request by request.
         A draft head replaces the sampler here."""
         num_sample = num_reqs * self.num_speculative_steps
+        if self.tree_head is not None:
+            # One request; the head keys its noise as sample_draft does.
+            self.tree_head.draft(
+                hidden_rows,
+                self.compute_draft_logits(hidden_rows, 0),
+                self.input_buffers.input_ids[:1],
+                self.seeds,
+                self.temperature,
+                self.sample_pos[:num_sample],
+                self.sample_idx_mapping[:num_sample],
+                self.use_fp64_gumbel,
+                self._tree_parent,
+                self.draft_tokens[0],
+            )
+            return
         draft_tokens = self.sample_draft(
             hidden_rows,
             # A draw is keyed by the position before the sampled token.
@@ -619,6 +705,14 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         self.draft_tokens[:num_reqs] = draft_tokens.view(
             num_reqs, self.num_speculative_steps
         )
+
+    def _on_accept(
+        self, logits: torch.Tensor, node_tokens: torch.Tensor, sampled: torch.Tensor
+    ) -> None:
+        """Fold a verified tree into the tree head's Markov tables."""
+        assert self.tree_head is not None and self.tree is not None
+        tree = self.tree
+        self.tree_head.update(logits, node_tokens, tree.path[0], tree.count, sampled)
 
     @torch.inference_mode()
     def propose(
@@ -658,6 +752,13 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             # Memory profiling runs before the block tables exist.
             self._dummy_draft(num_reqs)
             return self.draft_tokens[:num_reqs]
+        if self.tree_head is not None and not dummy_run:
+            from vllm.v1.worker.gpu.spec_decode.treeflash.speculator import (
+                maybe_start_request,
+            )
+
+            assert self.req_states is not None
+            maybe_start_request(self.tree_head, self.req_states, input_batch)
         if num_speculative_tokens == 0:
             return self.draft_tokens[:num_reqs]
 

@@ -340,7 +340,11 @@ def head_state(
     hidden: int,
     feat: int,
     num_drafts: int = NUM_DRAFTS,
+    embed_dim: int = HEAD_EMBED_DIM,
+    hidden_size: int = HEAD_HIDDEN_SIZE,
 ) -> dict[str, torch.Tensor]:
+    """A random head; `embed_dim` and `hidden_size` are the widths of the
+    target's token embedding and of the drafter rows."""
     d, k, s = num_drafts, NUM_CANDIDATES, NUM_PARENT_SLOTS
     # (shape, scale, offset): small layers, and wide ones scaled by their
     # fan-in, keep the scores well conditioned.
@@ -353,10 +357,10 @@ def head_state(
         "g": ((d, rank), 0.1, 1.0),
         "gh": ((d, rank), 0.1, 1.0),
         "q.weight": ((1, 2 * (k + 1)), 0.1, 0.0),
-        "w.weight": ((1, HEAD_EMBED_DIM), 0.02, 0.0),
-        "Wv.weight": ((rank, HEAD_EMBED_DIM), 0.05, 0.0),
-        "Wu.weight": ((rank, HEAD_EMBED_DIM), 0.05, 0.0),
-        "Wh.weight": ((rank, HEAD_HIDDEN_SIZE), 0.05, 0.0),
+        "w.weight": ((1, embed_dim), 0.02, 0.0),
+        "Wv.weight": ((rank, embed_dim), 0.05, 0.0),
+        "Wu.weight": ((rank, embed_dim), 0.05, 0.0),
+        "Wh.weight": ((rank, hidden_size), 0.05, 0.0),
         "Wm.weight": ((feat, rank), 0.5 / math.sqrt(rank), 0.0),
         "M.weight": ((rank, rank), 0.25 / math.sqrt(rank), 0.0),
         "mlp.0.weight": ((hidden, 3 * k + s + 3 + d + feat), 0.05, 0.0),

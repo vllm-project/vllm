@@ -92,6 +92,31 @@ def tree_carry_rows(
     return rows.clamp_(max=max(num_rows - 1, 0)), chain_nodes >= 0
 
 
+def tree_carry_source_rows(
+    # [num_reqs + 1]
+    query_start_loc: torch.Tensor,
+    # [num_reqs, num_nodes]: the verified tree, as for `tree_carry_rows`
+    parent: torch.Tensor,
+    # [num_reqs, num_nodes] and [num_reqs]: the accepted node at each depth
+    # and the accepted depth, as the tree acceptor writes them
+    path: torch.Tensor,
+    count: torch.Tensor,
+    num_steps: int,
+    num_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`tree_carry_rows` below the node where acceptance stopped, `path[count]`.
+
+    Returns:
+        `[num_reqs, num_steps]` row indices into the target's hidden states, and
+        the length of each request's chain, which `carry_top_k` takes in place
+        of the rejected count: the valid rows are the first ones.
+
+    """
+    stop = path.gather(1, count[:, None].long())[:, 0]
+    rows, valid = tree_carry_rows(query_start_loc, parent, stop, num_steps, num_rows)
+    return rows, valid.sum(dim=1)
+
+
 @triton.jit
 def _slice_top_k_kernel(
     logits_ptr,

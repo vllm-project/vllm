@@ -620,6 +620,8 @@ steps:
     - vllm/model_executor/layers/mamba/
     - vllm/v1/attention/backends/
     - csrc/solospec/
+    - vllm/models/nemotron_h/
+    - tests/models/nemotron_h/utils.py
     - tests/v1/e2e/spec_decode/acceptance_rates/solospec/
   working_dir: "/vllm-workspace/"
   commands:

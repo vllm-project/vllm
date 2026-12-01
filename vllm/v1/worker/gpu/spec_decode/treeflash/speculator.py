@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""TreeFlash speculator: a LiLiCorr drafter that proposes a draft tree."""
+"""TreeFlash speculator: a LiLiCorr drafter that proposes a draft tree. The
+tree-head setup below is shared with the SoloSpec drafter."""
 
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any
@@ -8,8 +9,9 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 
-from vllm.config import VllmConfig
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
@@ -18,7 +20,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
 from vllm.v1.worker.gpu.spec_decode.treeflash.head import TreeHead
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import TreeState
+from vllm.v1.worker.gpu.spec_decode.treeflash.tree import OnAccept, TreeState
 from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
@@ -71,6 +73,68 @@ def check_requirements(vllm_config: VllmConfig) -> None:
         raise ValueError(f"tree_head requires {'; '.join(unmet)}")
 
 
+def load_tree_head(
+    speculative_config: SpeculativeConfig,
+    embedding: VocabParallelEmbedding,
+    hidden_size: int,
+    device: torch.device,
+) -> TreeHead:
+    """The head of `speculative_config.tree_head` for the target's token
+    `embedding`, `hidden_size`-wide drafter rows and `num_speculative_tokens`
+    draft rows per step. Call it at load: before memory profiling and before
+    any graph capture."""
+    # The head network belongs to the target's model folder.
+    from vllm.models.nemotron_h.nvidia.tree_head import TreeHeadNetwork
+
+    checkpoint = speculative_config.tree_head
+    assert checkpoint is not None
+    network = TreeHeadNetwork.from_checkpoint(
+        checkpoint,
+        embedding.weight[: embedding.num_embeddings],
+        hidden_size,
+        device,
+        speculative_config.num_speculative_tokens,
+        speculative_config.tree_hedge_weight,
+    )
+    return TreeHead(network, device)
+
+
+def bind_tree(model_state: ModelState, on_accept: OnAccept) -> TreeState:
+    """The tree that the target's model state verifies, into whose `parent`
+    the drafter writes its trees; `on_accept` gets every verified tree."""
+    tree_verify = getattr(model_state, "tree_verify", None)
+    if tree_verify is None:
+        raise ValueError(
+            "tree_head requires a target model whose model state verifies "
+            f"draft trees ({type(model_state).__name__} has no tree_verify)"
+        )
+    tree = tree_verify.tree
+    tree.on_accept = on_accept
+    return tree
+
+
+def maybe_start_request(
+    head: TreeHead, req_states: "RequestState", input_batch: InputBatch
+) -> None:
+    """A request starts decoding with the draft of its final prefill chunk:
+    rebuild the head's Markov tables right before that draft, from the
+    request's prompt and first sampled token."""
+    if not (
+        input_batch.is_prefilling_np[0]
+        and input_batch.num_computed_prefill_tokens_np[0]
+        + input_batch.num_scheduled_tokens[0]
+        >= input_batch.prefill_len_np[0]
+    ):
+        return
+    req_idx = int(input_batch.idx_mapping_np[0])
+    prefill_len = int(input_batch.prefill_len_np[0])
+    last_sampled = req_states.last_sampled_tokens[req_idx]
+    tokens = torch.empty(prefill_len + 1, dtype=torch.int64, device=last_sampled.device)
+    tokens[:prefill_len].copy_(req_states.all_token_ids.gpu[req_idx, :prefill_len])
+    tokens[prefill_len:].copy_(last_sampled)
+    head.start_request(tokens)
+
+
 class TreeFlashSpeculator(LiLiCorrSpeculator):
     """LiLiCorr drafter whose candidates are arranged into a draft tree.
 
@@ -107,28 +171,16 @@ class TreeFlashSpeculator(LiLiCorrSpeculator):
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
     ) -> nn.Module:
-        # The head network belongs to the target's model folder.
-        from vllm.models.nemotron_h.nvidia.tree_head import TreeHeadNetwork
-
         model = super().load_draft_model(target_model, target_attn_layer_names)
-        checkpoint = self.speculative_config.tree_head
-        assert checkpoint is not None
         embedding = self.target_embeddings
         if model.lm_head.num_embeddings != embedding.num_embeddings:
             raise ValueError(
                 "tree_head requires a draft LM head over the target vocabulary, got "
                 f"{model.lm_head.num_embeddings} and {embedding.num_embeddings} tokens"
             )
-        # At load: before memory profiling and before any graph capture.
-        network = TreeHeadNetwork.from_checkpoint(
-            checkpoint,
-            embedding.weight[: embedding.num_embeddings],
-            self.hidden_size,
-            self.device,
-            self.num_speculative_steps,
-            self.speculative_config.tree_hedge_weight,
+        self.head = load_tree_head(
+            self.speculative_config, embedding, self.hidden_size, self.device
         )
-        self.head = TreeHead(network, self.device)
         return model
 
     def set_attn(
@@ -148,15 +200,8 @@ class TreeFlashSpeculator(LiLiCorrSpeculator):
             target_attn_groups,
             kernel_block_sizes,
         )
-        tree_verify = getattr(model_state, "tree_verify", None)
-        if tree_verify is None:
-            raise ValueError(
-                "tree_head requires a target model whose model state verifies "
-                f"draft trees ({type(model_state).__name__} has no tree_verify)"
-            )
-        self.tree = tree = tree_verify.tree
+        self.tree = tree = bind_tree(model_state, self.on_accept)
         self._parent = tree.parent[0]
-        tree.on_accept = self.on_accept
 
     def _generate_draft(
         self,
@@ -222,15 +267,6 @@ class TreeFlashSpeculator(LiLiCorrSpeculator):
         self.head.update(logits, node_tokens, path, tree.count, sampled)
         self._accepted_rows.copy_(path)
 
-    def _start_request(self, input_batch: InputBatch) -> None:
-        req_states = self.req_states
-        req_idx = int(input_batch.idx_mapping_np[0])
-        prefill_len = int(input_batch.prefill_len_np[0])
-        tokens = torch.empty(prefill_len + 1, dtype=torch.int64, device=self.device)
-        tokens[:prefill_len].copy_(req_states.all_token_ids.gpu[req_idx, :prefill_len])
-        tokens[prefill_len:].copy_(req_states.last_sampled_tokens[req_idx])
-        self.head.start_request(tokens)
-
     @torch.inference_mode()
     def propose(
         self,
@@ -252,16 +288,8 @@ class TreeFlashSpeculator(LiLiCorrSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        # A request starts decoding with the draft of its final prefill chunk:
-        # its Markov tables are rebuilt right before that draft.
-        if (
-            not dummy_run
-            and input_batch.is_prefilling_np[0]
-            and input_batch.num_computed_prefill_tokens_np[0]
-            + input_batch.num_scheduled_tokens[0]
-            >= input_batch.prefill_len_np[0]
-        ):
-            self._start_request(input_batch)
+        if not dummy_run:
+            maybe_start_request(self.head, self.req_states, input_batch)
         return super().propose(
             input_batch,
             attn_metadata,

@@ -704,14 +704,14 @@ class SpeculativeConfig:
     checkpoint's config, which is used when this is unset."""
 
     tree_head: str | None = None
-    """Path to a TreeFlash tree-head checkpoint. When set, the LiLiCorr drafter
+    """Path to a TreeFlash tree-head checkpoint. When set, the drafter
     proposes a draft tree of num_speculative_tokens + 1 nodes (the pending
     token plus one node per draft token) instead of a chain, the target
     verifies the tree in one forward pass and drafts are accepted by
     sample-and-match. num_speculative_tokens must equal the depth of the
     checkpoint. Only supported for a Nemotron-H target on a GPU with compute
-    capability 10.x, method="dflash" with a LiLiCorr draft model and a single
-    running request."""
+    capability 10.x, a single running request and one of two drafters:
+    method="dflash" with a LiLiCorr draft model, or method="solospec"."""
 
     tree_hedge_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     """Mixture weight w of the tree head's hedge, (1 - w) * q + w * M * c: q is
@@ -2083,9 +2083,13 @@ class SpeculativeConfig:
         if self.tree_head is None:
             return
         requirements = {
-            "method='dflash' with a LiLiCorr draft model": (
-                self.method == "dflash"
-                and "LiLiCorrDraftModel" in self.draft_model_config.architectures
+            # The drafters with a tree head.
+            "method='dflash' with a LiLiCorr draft model, or method='solospec'": (
+                self.method == "solospec"
+                or (
+                    self.method == "dflash"
+                    and "LiLiCorrDraftModel" in self.draft_model_config.architectures
+                )
             ),
             # The tree fills the verify rows of every step: the pending token
             # plus one node per draft token. A node's root path is a bit set

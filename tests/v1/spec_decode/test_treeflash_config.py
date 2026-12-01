@@ -40,14 +40,14 @@ def _tree_head_config(
     return config
 
 
+DRAFTERS = "method='dflash' with a LiLiCorr draft model, or method='solospec'"
+
+
 @pytest.mark.parametrize(
     ("overrides", "unmet"),
     [
-        ({"method": "dspark"}, "method='dflash' with a LiLiCorr draft model"),
-        (
-            {"architecture": "DFlash2DraftModel"},
-            "method='dflash' with a LiLiCorr draft model",
-        ),
+        ({"method": "dspark"}, DRAFTERS),
+        ({"architecture": "DFlash2DraftModel"}, DRAFTERS),
         ({"num_speculative_tokens": 31}, "num_speculative_tokens <= 30"),
         ({"enable_adaptive_verification": True}, "enable_adaptive_verification=False"),
         (
@@ -67,6 +67,25 @@ def test_tree_head_rejects_unsupported_setups(overrides, unmet):
     with pytest.raises(ValueError) as exc_info:
         _tree_head_config(**overrides)._verify_tree_head()
     assert str(exc_info.value) == f"tree_head requires {unmet}"
+
+
+def test_tree_head_accepts_solospec():
+    """SoloSpec drafts with the target: there is no draft model to check."""
+    options = {"adapter_path": "adapter"}
+    config = SpeculativeConfig(
+        method="solospec",
+        num_speculative_tokens=11,
+        tree_head=TREE_HEAD,
+        speculator_options=options,
+    )
+    assert config.tree_head == TREE_HEAD
+    with pytest.raises(ValueError, match="tree_head requires num_speculative_tokens"):
+        SpeculativeConfig(
+            method="solospec",
+            num_speculative_tokens=31,
+            tree_head=TREE_HEAD,
+            speculator_options=options,
+        )
 
 
 def test_tree_head_is_validated_at_construction():

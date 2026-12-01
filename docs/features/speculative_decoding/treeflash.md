@@ -9,6 +9,8 @@ forward pass, and the deepest root path that matches the target's own draws is
 accepted. Sibling nodes cover alternative continuations, so more tokens are
 accepted per step from the same number of target rows.
 
+The [SoloSpec](solospec.md#tree-head) drafter can use the tree head too.
+
 TreeFlash is opt-in; the default stays the chain. It is implemented for one
 model family and platform, Nemotron-H on NVIDIA GPUs with compute capability
 10.x: see [Requirements](#requirements) and [Limitations](#limitations).
@@ -142,9 +144,10 @@ vLLM's. The checks run at several points of start-up, so fixing one error can
 reveal the next. Model Runner V2 is required: vLLM refuses a LiLiCorr drafter
 on Model Runner V1.
 
-- `"method": "dflash"` with a LiLiCorr draft model, `num_speculative_tokens`
-  equal to the depth of the tree head and at most 30, greedy draft sampling and
-  standard rejection sampling (both defaults), no adaptive verification and no
+- `"method": "dflash"` with a LiLiCorr draft model, or `"method": "solospec"`;
+  `num_speculative_tokens` equal to the depth of the tree head and at most 30,
+  greedy draft sampling and standard rejection sampling (both defaults), no
+  adaptive verification and no
   `num_speculative_tokens_per_batch_size`.
 - A Nemotron-H target whose model dtype is bfloat16, on a GPU with compute
   capability 10.x, and `--max-num-seqs 1`.
