@@ -387,13 +387,16 @@ def _create_kv_cache(
         layer_stride=layer_stride,
         block_stride=block_stride,
     )
-    return create_kv_cache_views(
+    pages = create_kv_cache_views(
         buf,
         spec,
         max_num_blocks,
         layout,
         tensor,
     )
+    return [
+        backend_class.get_runtime_views(page, spec, layout) or page for page in pages
+    ]
 
 
 # ============================================================================

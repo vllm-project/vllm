@@ -305,32 +305,29 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         pass
 
 
-def _per_token_head_views(
-    packed: torch.Tensor, mode: KVQuantMode
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Each padded K/V half ends in four bytes of FP32 scale per (token, head).
-    # Keep the padding in the data views: the kernels consume their physical stride.
-    half = packed.shape[-1] // 2
-    key, value = packed.transpose(1, 2).split(half, dim=-1)
-    scale_width = get_dtype_size(torch.float32) // packed.element_size()
-    key_scale = key[..., -scale_width:].view(torch.float32).squeeze(-1)
-    value_scale = value[..., -scale_width:].view(torch.float32).squeeze(-1)
-    if mode == KVQuantMode.FP8_PER_TOKEN_HEAD:
-        dtype = current_platform.fp8_dtype()
-        key, value = key.view(dtype), value.view(dtype)
-    if current_platform.is_rocm():
-        set_triton_ptr_range(packed, key, key_scale, value, value_scale)
-    return packed, key, key_scale, value, value_scale
-
-
 class TritonAttentionBackend(AttentionBackend):
     @classmethod
     def get_runtime_views(
         cls, kv_cache: torch.Tensor, spec: KVCacheSpec, layout: KVCacheLayout
     ) -> tuple[torch.Tensor, ...] | None:
-        if isinstance(spec, AttentionSpec) and spec.kv_quant_mode.is_per_token_head:
-            return _per_token_head_views(kv_cache, spec.kv_quant_mode)
-        return None
+        if (
+            not isinstance(spec, AttentionSpec)
+            or not spec.kv_quant_mode.is_per_token_head
+        ):
+            return None
+        # Each padded K/V half ends in four bytes of FP32 scale per (token, head).
+        # Keep the padding in the data views: the kernels consume their physical stride.
+        half = kv_cache.shape[-1] // 2
+        key, value = kv_cache.transpose(1, 2).split(half, dim=-1)
+        scale_width = get_dtype_size(torch.float32) // kv_cache.element_size()
+        key_scale = key[..., -scale_width:].view(torch.float32).squeeze(-1)
+        value_scale = value[..., -scale_width:].view(torch.float32).squeeze(-1)
+        if spec.kv_quant_mode == KVQuantMode.FP8_PER_TOKEN_HEAD:
+            dtype = current_platform.fp8_dtype()
+            key, value = key.view(dtype), value.view(dtype)
+        if current_platform.is_rocm():
+            set_triton_ptr_range(kv_cache, key, key_scale, value, value_scale)
+        return kv_cache, key, key_scale, value, value_scale
 
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
@@ -620,13 +617,14 @@ class TritonAttentionImpl(AttentionImpl):
         # Per-token-head quantized KV cache: handled by the core unified
         # kernel, which dequantizes per-(token, head) inline via constexpr
         # branches (INT8 / FP8) and dispatches to the packed INT4 kernel.
-        if isinstance(kv_cache, torch.Tensor) and self._is_per_token_head_quant:
-            kv_cache = _per_token_head_views(kv_cache, self._kv_quant_mode)
         if isinstance(kv_cache, tuple):
             _, key_cache, k_scale_cache, value_cache, v_scale_cache = kv_cache
             q_descale = k_descale = v_descale = None
         # FP8 per-tensor / auto path (original flow).
         else:
+            assert not self._is_per_token_head_quant, (
+                "Per-token-head KV cache requires bound views"
+            )
             kv_cache = kv_cache.transpose(1, 2)
             hs = self.head_size
             key_cache, value_cache = kv_cache.split(hs, dim=-1)
@@ -772,8 +770,6 @@ class TritonAttentionImpl(AttentionImpl):
             # we use direct Q, K, V tensors without caching
             return
         # Reshape the input keys and values and store them in the cache.
-        if isinstance(kv_cache, torch.Tensor) and self._is_per_token_head_quant:
-            kv_cache = _per_token_head_views(kv_cache, self._kv_quant_mode)
         if isinstance(kv_cache, tuple):
             _, key_cache, k_scale_cache, value_cache, v_scale_cache = kv_cache
             triton_reshape_and_cache_flash_per_token_head_quant(
@@ -787,6 +783,9 @@ class TritonAttentionImpl(AttentionImpl):
                 kv_quant_mode=self._kv_quant_mode,
             )
             return
+        assert not self._is_per_token_head_quant, (
+            "Per-token-head KV cache requires bound views"
+        )
         # For decoder and cross-attention, use KV cache as before.
         # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
