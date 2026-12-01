@@ -3,7 +3,7 @@
 
 # Please update any changes made here to
 # docs/contributing/dockerfile/dockerfile.md and
-# docs/assets/contributing/dockerfile-stages-dependency.png
+# docs/assets/contributing/dockerfile-stages-dependency.png 
 
 # =============================================================================
 # VERSION MANAGEMENT
