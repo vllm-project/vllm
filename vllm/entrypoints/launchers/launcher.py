@@ -376,7 +376,7 @@ def setup_server(args, *, reuse_port: bool):
         logger,
         VLLM_VERSION,
         args.model,
-        disable_log_logo=getattr(args, "disable_log_logo", None),
+        disable_log_logo=args.disable_log_logo,
     )
     log_non_default_args(args)
     init_parser_plugin(args)

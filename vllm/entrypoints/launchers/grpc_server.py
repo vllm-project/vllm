@@ -169,7 +169,7 @@ async def serve_grpc(args: argparse.Namespace):
         logger,
         VLLM_VERSION,
         args.model,
-        disable_log_logo=getattr(args, "disable_log_logo", None),
+        disable_log_logo=args.disable_log_logo,
     )
     logger.info("vLLM gRPC server args: %s", args)
 
