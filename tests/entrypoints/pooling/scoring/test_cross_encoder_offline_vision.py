@@ -328,7 +328,9 @@ class TestInstructionHandling:
 # =============================================================================
 # Cache salt
 # =============================================================================
-@pytest.mark.parametrize("llm", [pytest.param(("auto", True), id="auto")], indirect=True)
+@pytest.mark.parametrize(
+    "llm", [pytest.param(("auto", True), id="auto")], indirect=True
+)
 @pytest.mark.skip_global_cleanup
 class TestCacheSaltPrefixReuse:
     """A warmed scoring prefix can be reused only with the same cache salt."""
@@ -377,6 +379,7 @@ class TestCacheSaltScoreCompatibility:
         omitted = _score(engine, QUERY, DOCUMENT)[0]
         explicit_none = _score(engine, QUERY, DOCUMENT, cache_salt=None)[0]
         _assert_close(explicit_none, omitted, backend, "salt_none_vs_omitted")
+
 
 # =============================================================================
 # TestMediaIoKwargs
