@@ -1287,7 +1287,10 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         if (
             mm_config.is_multimodal_pruning_enabled()
             and not split_defaults
-            and num_tokens(max_size, max_size_frames) <= video_tokens
+            and (
+                max_size == self.get_image_size_with_most_features()
+                or num_tokens(max_size, max_size_frames) <= video_tokens
+            )
         ):
             return max_size, max_size_frames
 

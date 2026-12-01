@@ -862,6 +862,33 @@ def test_pruned_video_budget_covers_frames_with_smaller_video_limit(
     assert dummy_tokens <= max_video_tokens <= 32768
 
 
+@pytest.mark.parametrize(
+    ("max_model_len", "num_frames"), [(1024, 10), (4096, 42), (8192, 84)]
+)
+def test_pruned_dummy_video_covers_admitted_video_at_short_context(
+    max_model_len: int, num_frames: int
+) -> None:
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        model_config_kwargs={
+            "max_model_len": max_model_len,
+            "video_pruning_rate": 0.25,
+        },
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+    def encoder_patches(processor_inputs) -> int:
+        grid = processor_inputs["mm_kwargs"].get_data()["video_grid_thw"]
+        return sum(t * h * w for t, h, w in grid.tolist())
+
+    dummy = processor.get_dummy_mm_inputs({"video": 1})
+    video = _process_video(processor, num_frames, 448, 448)
+
+    assert len(video["prompt_token_ids"]) <= max_model_len
+    assert encoder_patches(dummy) >= encoder_patches(video)
+
+
 def test_size_hints_keep_scoped_budget() -> None:
     ctx = build_model_context(
         "Qwen/Qwen2-VL-2B-Instruct",
