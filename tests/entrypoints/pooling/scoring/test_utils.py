@@ -88,16 +88,30 @@ def test_truncate_text_to_tokens_handles_shared_character_offsets():
 
 
 @pytest.mark.parametrize(
-    "model_name",
-    ["mistralai/Mistral-7B-Instruct-v0.3", "mistralai/Magistral-Small-2509"],
+    ("model_name", "expected_merged_newline"),
+    [
+        ("mistralai/Mistral-7B-Instruct-v0.3", "(good)"),
+        ("mistralai/Magistral-Small-2509", "(good)\n"),
+    ],
 )
-def test_truncate_text_to_tokens_with_mistral_tokenizer(model_name: str):
+def test_truncate_text_to_tokens_with_mistral_tokenizer(
+    model_name: str,
+    expected_merged_newline: str,
+):
     """MistralTokenizer cannot return offset_mapping, but limits still apply."""
     tokenizer = MistralTokenizer.from_pretrained(model_name)
     text = "The quick brown fox jumps over the lazy dog"
 
     assert truncate_text_to_tokens(text, tokenizer, max_tokens=3) == "The quick brown"
     assert truncate_text_to_tokens(text, tokenizer, max_tokens=100) == text
+
+    # Trailing whitespace that is part of a merged token (e.g. `")\n"` in
+    # Magistral-Small-2509) must not be stripped if doing so changes token IDs.
+    sample = "(good)\ntoday"
+    expected_ids = tokenizer.encode(sample, add_special_tokens=False)[:3]
+    truncated = truncate_text_to_tokens(sample, tokenizer, max_tokens=3)
+    assert truncated == expected_merged_newline
+    assert tokenizer.encode(truncated, add_special_tokens=False) == expected_ids
 
 
 def test_truncate_text_to_tokens_with_siglip_slow_tokenizer():
@@ -284,3 +298,94 @@ def test_truncate_text_to_tokens_slow_tokenizer_non_monotonic_fallback():
     assert tokenizer.encode_calls <= 30
     assert long_spaced.startswith(truncated_spaced)
     assert len(tokenizer.encode(truncated_spaced, add_special_tokens=False)) == 1_000
+
+
+def test_truncate_text_to_tokens_preserves_merged_trailing_whitespace_ids():
+    """Trailing whitespace is only trimmed when doing so keeps exact token IDs,
+    not merely the same token count."""
+
+    class _MergedWhitespaceSlowTokenizer(PythonBackend):
+        def __init__(self, *, align_decode: bool) -> None:
+            self._vocab = {
+                "(": 1040,
+                "good": 26578,
+                ")": 1041,
+                ")\n": 1456,
+                "today": 82934,
+                "foo": 10,
+                "bar": 11,
+                "x": 12,
+            }
+            self._ids = {v: k for k, v in self._vocab.items()}
+            self._align_decode = align_decode
+            super().__init__()
+
+        @property
+        def vocab_size(self) -> int:
+            return len(self._vocab)
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._vocab)
+
+        def _tokenize(self, text: str, **kwargs) -> list[str]:
+            tokens: list[str] = []
+            i = 0
+            while i < len(text):
+                if text.startswith(")\n", i):
+                    tokens.append(")\n")
+                    i += 2
+                elif text.startswith("good", i):
+                    tokens.append("good")
+                    i += 4
+                elif text.startswith("today", i):
+                    tokens.append("today")
+                    i += 5
+                elif text.startswith("foo", i):
+                    tokens.append("foo")
+                    i += 3
+                elif text.startswith("bar", i):
+                    tokens.append("bar")
+                    i += 3
+                elif text[i] in ("(", ")"):
+                    tokens.append(text[i])
+                    i += 1
+                else:
+                    if not text[i].isspace():
+                        tokens.append("x")
+                    i += 1
+            return tokens
+
+        def _convert_token_to_id(self, token: str) -> int:
+            return self._vocab[token]
+
+        def _convert_id_to_token(self, index: int) -> str:
+            return self._ids[index]
+
+        def convert_tokens_to_string(self, tokens: list[str]) -> str:
+            if not self._align_decode:
+                return "<unaligned>"
+            return "".join(tokens)
+
+    for align_decode in (True, False):
+        tokenizer = _MergedWhitespaceSlowTokenizer(align_decode=align_decode)
+        assert not tokenizer.is_fast
+
+        # Merged `")\n"` (id 1456) vs `")"` (id 1041) have the same token count
+        # (3), so trimming `"\n"` would silently alter token IDs and must be
+        # skipped.
+        truncated, num_tokens = _truncate_text_to_tokens(
+            "(good)\ntoday", tokenizer, max_tokens=3
+        )
+        assert (truncated, num_tokens) == ("(good)\n", 3)
+        assert tokenizer.encode(truncated, add_special_tokens=False) == [
+            1040,
+            26578,
+            1456,
+        ]
+
+        # Genuine zero-token trailing space keeps identical token IDs (`[10]`)
+        # and is still trimmed.
+        assert _truncate_text_to_tokens("foo   bar", tokenizer, max_tokens=1) == (
+            "foo",
+            1,
+        )
