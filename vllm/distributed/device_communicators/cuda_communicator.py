@@ -141,7 +141,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
             )
 
-        # HipCustomCommunicator is opt-in and, when chosen, takes the all-reduces.
         if (
             use_custom_allreduce
             and register
@@ -154,7 +153,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device_group=self.device_group,
                 device=self.device,
             )
-        elif (
+
+        if (
             self.use_flashinfer_pcie_ipc_allreduce
             and self.world_size > 1
             and self.device_group is not None
@@ -165,23 +165,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
             )
 
-        if (
-            self.use_aiter_allreduce
-            and self.world_size > 1
-            and self.hip_custom_communicator is None
-        ):
+        if self.use_aiter_allreduce and self.world_size > 1:
             self.aiter_ar_comm = AiterCustomAllreduce(
                 group=self.cpu_group,
                 device=self.device,
                 register_graph_buffers=register,
             )
 
-        if (
-            use_custom_allreduce
-            and self.aiter_ar_comm is None
-            and self.world_size > 1
-            and self.hip_custom_communicator is None
-        ):
+        if use_custom_allreduce and self.aiter_ar_comm is None and self.world_size > 1:
             # Initialize a custom fast all-reduce implementation.
             self.ca_comm = CustomAllreduce(
                 group=self.cpu_group,
@@ -224,7 +215,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and self.world_size > 1
             and current_platform.is_rocm()
             and not envs.VLLM_BATCH_INVARIANT
-            and self.hip_custom_communicator is None
         ):
             # Initialize a custom quick all-reduce implementation for AMD.
             # Quick reduce is designed as a complement to custom allreduce
