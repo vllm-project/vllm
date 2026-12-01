@@ -257,12 +257,11 @@ steps:
             test -s "$$workdir/$$artifact_dir/vllm-rs"
             cp LICENSE "$$workdir/"
             staging_repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
-            export VLLM_DOCKER_IMAGE_NAME=$${VLLM_DOCKER_IMAGE_NAME:-vllm/vllm-rust-frontend}
             aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
             # BuildKit resolves the build base even when the artifact supplies the binary.
             docker buildx build -f docker/Dockerfile --target vllm-rust-frontend \
               --build-arg BUILD_BASE_IMAGE=scratch --build-context "rust-frontend-binary=$$workdir/$$artifact_dir" \
-              $(bash .buildkite/scripts/docker-build-metadata-args.sh rust-frontend "") \
+              $(bash .buildkite/scripts/docker-build-metadata-args.sh rust-frontend) \
               --provenance=false --push "$$workdir"
             docker run --rm --pull=always "$$staging_repo:$$BUILDKITE_COMMIT-$$arch-rust-frontend" --version
 

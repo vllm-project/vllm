@@ -110,9 +110,6 @@ target "rust-frontend" {
   target   = "vllm-rust-frontend"
   tags     = ["local/vllm-rust-frontend:dev"]
   output   = ["type=docker"]
-  args = {
-    VLLM_IMAGE_TAG = "local/vllm-rust-frontend:dev"
-  }
 }
 
 # Ubuntu 24.04 targets

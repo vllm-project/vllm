@@ -112,25 +112,6 @@ def test_nightly_variant_tags_match_published_nightly_tags(
     assert build_args(args)["VLLM_IMAGE_TAG"] == expected_image_tag
 
 
-def test_empty_public_variant_keeps_staging_suffix() -> None:
-    args = run_helper(
-        "rust-frontend",
-        "",
-        env={
-            "BUILDKITE_COMMIT": "def456",
-            "NIGHTLY": "1",
-            "VLLM_DOCKER_IMAGE_NAME": "vllm/vllm-rust-frontend",
-        },
-    )
-    assert (
-        build_args(args)["VLLM_IMAGE_TAG"] == "vllm/vllm-rust-frontend:nightly-def456"
-    )
-    assert option_values(args, "--tag") == [
-        "public.ecr.aws/q9t5s3a7/vllm-release-repo:"
-        f"def456-{os.uname().machine}-rust-frontend"
-    ]
-
-
 def test_local_metadata_args_use_local_overrides() -> None:
     args = run_helper(
         env={

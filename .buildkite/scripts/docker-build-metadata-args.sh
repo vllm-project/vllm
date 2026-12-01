@@ -3,9 +3,8 @@
 # Keep this helper best-effort: missing Buildkite metadata should fall back to
 # local/default values instead of blocking the Docker build.
 
-# The public variant defaults to the staging variant. Pass "" for an unsuffixed public tag.
-staging_variant="${1:-}"
-variant="${2-${staging_variant}}"
+# Variant examples: "", "cu135", "ubuntu2404", "xpu".
+variant="${1:-}"
 variant_suffix="${variant:+-${variant}}"
 
 image_name="${VLLM_DOCKER_IMAGE_NAME:-vllm/vllm-openai}"
@@ -23,7 +22,7 @@ if [[ -n "${BUILDKITE:-}" || -n "${BUILDKITE_COMMIT:-}" ]]; then
   release_version="${release_version#v}"
   release_version="${release_version:-${tag_commit}}"
 
-  staging_image_ref="${staging_repo}:${tag_commit}-$(uname -m)${staging_variant:+-${staging_variant}}"
+  staging_image_ref="${staging_repo}:${tag_commit}-$(uname -m)${variant_suffix}"
 
   if [[ "${NIGHTLY:-}" == "1" ]]; then
     if [[ -z "${variant}" ]]; then

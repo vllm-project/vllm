@@ -385,10 +385,8 @@ COPY LICENSE /usr/share/doc/vllm/LICENSE
 ARG VLLM_BUILD_COMMIT
 ARG VLLM_BUILD_PIPELINE
 ARG VLLM_BUILD_URL
-ARG VLLM_IMAGE_TAG
 LABEL org.opencontainers.image.source="https://github.com/vllm-project/vllm" \
       org.opencontainers.image.revision="${VLLM_BUILD_COMMIT:-unknown}" \
-      org.opencontainers.image.version="${VLLM_IMAGE_TAG:-local/vllm-rust-frontend:dev}" \
       ai.vllm.build.pipeline="${VLLM_BUILD_PIPELINE:-local}" \
       ai.vllm.build.url="${VLLM_BUILD_URL}"
 ENV HOME=/home/vllm
