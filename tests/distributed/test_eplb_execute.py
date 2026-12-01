@@ -9,6 +9,7 @@ import torch
 import torch.distributed
 
 import vllm.distributed.eplb.eplb_communicator as eplb_comm
+import vllm.distributed.eplb.rebalance_execute as rebalance_exec
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import (
@@ -168,6 +169,96 @@ def test_gloo_receive_staging_does_not_force_gpu_sync(monkeypatch):
     communicator.add_recv([dst], src_rank=1, expert_id=0)
     gsd.with_gpu_sync_check(communicator.execute)()
     torch.testing.assert_close(dst.cpu(), torch.full((32,), 7.0))
+
+
+def test_gloo_communicator_skips_profile_buffer_reservation(monkeypatch):
+    """Gloo uses CPU staging and must not run a dummy NCCL all_gather
+    during memory profiling."""
+    monkeypatch.setattr(eplb_comm, "is_local_first_rank", lambda: False)
+    communicator = eplb_comm.TorchDistGlooStagedEplbCommunicator(cpu_group=None)
+    assert communicator.needs_profile_buffer_reservation is False
+
+    fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    old_indices = torch.tensor([[0, 1, 2, 3]])
+    new_indices = torch.tensor([[0, 1, 2, 3]])
+    weights = [[torch.ones(2, 4), torch.full((2, 2), 2.0)]]
+    expert_buffer = [torch.empty_like(w) for w in weights[0]]
+
+    def fail(*args, **kwargs):
+        raise AssertionError("No collective should run for gloo in profile mode")
+
+    monkeypatch.setattr(rebalance_exec, "all_gather", fail)
+    monkeypatch.setattr(torch.distributed, "barrier", fail)
+
+    rearrange_expert_weights_inplace(
+        old_indices,
+        new_indices,
+        weights,
+        expert_buffer,
+        fake_group,
+        communicator,
+        is_profile=True,
+    )
+
+
+def test_profile_buffer_reservation_reuses_expert_buffer(monkeypatch):
+    """Profile-mode NCCL buffer reservation should reuse expert_buffer
+    rather than allocating a second full-layer buffer."""
+    monkeypatch.setattr(eplb_comm, "is_local_first_rank", lambda: False)
+    fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    communicator = eplb_comm.TorchDistNcclEplbCommunicator(ep_group=fake_group)
+    assert communicator.needs_profile_buffer_reservation is True
+
+    old_indices = torch.tensor([[0, 1, 2, 3]])
+    new_indices = torch.tensor([[0, 1, 2, 3]])
+    weights = [[torch.ones(2, 4), torch.full((2, 2), 2.0)]]
+    expert_buffer = [torch.empty_like(w) for w in weights[0]]
+
+    captured_recv_lists: list[list[torch.Tensor]] = []
+    barrier_calls = 0
+
+    def fake_barrier():
+        nonlocal barrier_calls
+        barrier_calls += 1
+
+    def fake_all_gather(tensor_list, tensor, group=None):
+        assert group is fake_group
+        captured_recv_lists.append(list(tensor_list))
+
+    monkeypatch.setattr(torch.distributed, "barrier", fake_barrier)
+    monkeypatch.setattr(rebalance_exec, "all_gather", fake_all_gather)
+
+    rearrange_expert_weights_inplace(
+        old_indices,
+        new_indices,
+        weights,
+        expert_buffer,
+        fake_group,
+        communicator,
+        is_profile=True,
+    )
+
+    assert barrier_calls == 2
+    assert len(captured_recv_lists) == 2
+    for recv_list, expected_buf in zip(captured_recv_lists, expert_buffer):
+        assert len(recv_list) == 2
+        assert all(buf is expected_buf for buf in recv_list)
+
+    # Empty expert_buffer should still fall back cleanly without crashing.
+    captured_recv_lists.clear()
+    rearrange_expert_weights_inplace(
+        old_indices,
+        new_indices,
+        weights,
+        [],
+        fake_group,
+        communicator,
+        is_profile=True,
+    )
+    assert len(captured_recv_lists) == 2
+    for recv_list, w in zip(captured_recv_lists, weights[0]):
+        assert len(recv_list) == 2
+        assert recv_list[0].shape == w.shape and recv_list[0].dtype == w.dtype
 
 
 def create_expert_indices_with_redundancy(
