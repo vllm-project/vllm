@@ -292,7 +292,10 @@ def a2a_heads_to_tokens(
     if head_dim is not None:
         send = fp8_a2a.quant_pack(y, 1, shard.rows * shard.world, head_dim)
         recv = torch.empty_like(send)
-        dist.all_to_all_single(recv, send, group=_group())
+        # torch >= 2.14 requires dim 0 to split evenly across the group.
+        dist.all_to_all_single(
+            recv.view(shard.world, -1), send.view(shard.world, -1), group=_group()
+        )
         return fp8_a2a.dequant_unpack(
             recv.view(shard.world, shard.rows, -1), shard.rows, cols, head_dim, y.dtype
         )
