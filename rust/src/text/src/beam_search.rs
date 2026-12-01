@@ -40,8 +40,11 @@ struct BeamSequence {
     /// Generated token IDs, without the prompt. A terminating EOS token is kept
     /// only with `include_stop_str_in_output`.
     tokens: Vec<u32>,
-    /// Per generated position, including a terminating EOS: the chosen token,
-    /// then the engine's top-k.
+    /// Generated positions, including a terminating EOS, which normalize the
+    /// score.
+    num_generated: usize,
+    /// Per generated position when the request asks for logprobs: the chosen
+    /// token, then the requested top-k. Empty otherwise.
     logprobs: Vec<PositionLogprobs>,
     cum_logprob: f64,
     /// `None` while the beam is live; reported as `length` once returned.
@@ -52,12 +55,15 @@ impl BeamSequence {
     fn root() -> Self {
         Self {
             tokens: Vec::new(),
+            num_generated: 0,
             logprobs: Vec::new(),
             cum_logprob: 0.0,
             finish_reason: None,
         }
     }
 
+    /// Extend by `chosen`, keeping at most `kept_logprobs` entries of its
+    /// position, or none.
     fn extend(
         &self,
         chosen: &TokenLogprob,
@@ -65,19 +71,23 @@ impl BeamSequence {
         cum_logprob: f64,
         keep_token: bool,
         finish_reason: Option<FinishReason>,
+        kept_logprobs: Option<usize>,
     ) -> Self {
         let mut tokens = self.tokens.clone();
         if keep_token {
             tokens.push(chosen.token_id);
         }
         let mut logprobs = self.logprobs.clone();
-        // Replace the child's sampled token with the chosen one.
-        let entries = std::iter::once(chosen).chain(position.entries.iter().skip(1));
-        logprobs.push(PositionLogprobs {
-            entries: entries.cloned().collect(),
-        });
+        if let Some(kept) = kept_logprobs {
+            // Replace the child's sampled token with the chosen one.
+            let entries = std::iter::once(chosen).chain(position.entries.iter().skip(1));
+            logprobs.push(PositionLogprobs {
+                entries: entries.take(kept).cloned().collect(),
+            });
+        }
         Self {
             tokens,
+            num_generated: self.num_generated + 1,
             logprobs,
             cum_logprob,
             finish_reason,
@@ -106,11 +116,16 @@ struct BeamSelector {
     eos_token_ids: BTreeSet<u32>,
     ignore_eos: bool,
     include_stop_str_in_output: bool,
+    /// Logprob entries kept per position: the chosen token plus the requested
+    /// top-k, or `None` when the request asks for no logprobs.
+    kept_logprobs: Option<usize>,
 }
 
 impl BeamSelector {
     /// Run one step: EOS candidates finish into `completed`, and the best
-    /// `beam_width` of the rest become the new live beams.
+    /// `beam_width` of the rest become the new live beams. Like Python,
+    /// `completed` keeps only the `beam_width` best: a finished beam's score
+    /// never changes, so one ranked below them can never be returned.
     fn expand(
         &self,
         beams: &[BeamSequence],
@@ -137,11 +152,15 @@ impl BeamSelector {
                         Some(FinishReason::Stop(Some(StopReason::TokenId(
                             entry.token_id,
                         )))),
+                        self.kept_logprobs,
                     ));
                 } else {
                     candidates.push((cum_logprob, beam_index, entry, position));
                 }
             }
+        }
+        if completed.len() > self.beam_width {
+            self.keep_best(completed);
         }
 
         // Stable, so ties are deterministic, unlike Python's `np.argpartition`.
@@ -150,7 +169,14 @@ impl BeamSelector {
             .into_iter()
             .take(self.beam_width)
             .map(|(cum_logprob, beam_index, entry, position)| {
-                beams[beam_index].extend(entry, position, cum_logprob, true, None)
+                beams[beam_index].extend(
+                    entry,
+                    position,
+                    cum_logprob,
+                    true,
+                    None,
+                    self.kept_logprobs,
+                )
             })
             .collect()
     }
@@ -161,17 +187,22 @@ impl BeamSelector {
         live: Vec<BeamSequence>,
     ) -> Vec<BeamSequence> {
         completed.extend(live);
+        self.keep_best(&mut completed);
+        completed
+    }
+
+    /// Keep the `beam_width` best-scored beams, best first. The sort is
+    /// stable, so tied beams keep the order they finished in, as in Python.
+    fn keep_best(&self, beams: &mut Vec<BeamSequence>) {
         let score = |beam: &BeamSequence| {
-            // `logprobs`, unlike `tokens`, always counts a terminating EOS.
             rank_key(beam_score(
-                beam.logprobs.len(),
+                beam.num_generated,
                 beam.cum_logprob,
                 self.length_penalty,
             ))
         };
-        completed.sort_by(|a, b| score(b).total_cmp(&score(a)));
-        completed.truncate(self.beam_width);
-        completed
+        beams.sort_by(|a, b| score(b).total_cmp(&score(a)));
+        beams.truncate(self.beam_width);
     }
 }
 
@@ -300,6 +331,8 @@ fn step_sampling_params(request: &SamplingParams, beam_width: NonZeroU32) -> Sam
         None => candidates,
     };
     SamplingParams {
+        // Like Python, temperature only picks the sampled token, one extra
+        // candidate; the raw logprobs that rank candidates ignore it.
         temperature: request.temperature,
         watermarking: Some(false),
         top_p: Some(1.0),
@@ -362,6 +395,9 @@ impl TextLlm {
             eos_token_ids,
             ignore_eos,
             include_stop_str_in_output: text_request.decode_options.include_stop_str_in_output,
+            // `-1` keeps the whole vocabulary.
+            kept_logprobs: requested_logprobs
+                .map(|requested| usize::try_from(requested).map_or(usize::MAX, |k| k + 1)),
         };
 
         let mut beams = vec![BeamSequence::root()];
@@ -428,7 +464,7 @@ impl TextLlm {
                 prompt_token_ids,
                 // Stamped at submission, like Python.
                 arrival_time: None,
-                // Unlike Python, steps keep the request's `data_parallel_rank`,
+                // Like Python, steps keep the request's `data_parallel_rank`,
                 // so a routed request stays on its rank and reuses its prefix cache.
                 ..template.clone()
             };
@@ -446,22 +482,15 @@ impl TextLlm {
     ) -> impl TextOutputStream + use<> {
         let BeamSequence {
             tokens,
+            num_generated: _,
             mut logprobs,
             cum_logprob: _,
             finish_reason,
         } = beam;
         // Like Python: one position per returned token, `requested` top-k each.
         logprobs.truncate(tokens.len());
-        let logprobs = requested_logprobs.map(|requested| Logprobs {
-            positions: logprobs
-                .into_iter()
-                .map(|mut position| {
-                    if let Ok(requested) = usize::try_from(requested) {
-                        position.entries.truncate(requested + 1);
-                    }
-                    position
-                })
-                .collect(),
+        let logprobs = requested_logprobs.map(|_| Logprobs {
+            positions: logprobs,
         });
         let output = GenerateOutput {
             request_id: text_request.request_id.clone(),
@@ -525,6 +554,7 @@ mod tests {
             eos_token_ids: BTreeSet::from([0]),
             ignore_eos: false,
             include_stop_str_in_output: false,
+            kept_logprobs: Some(usize::MAX),
         }
     }
 
@@ -629,8 +659,8 @@ mod tests {
             &mut completed,
         );
 
-        // The EOS token is not in `tokens`, but its logprob counts toward the
-        // length that normalizes the score.
+        // The EOS token is not in `tokens`, but counts toward the length that
+        // normalizes the score.
         expect![[r#"
             (
                 [
@@ -670,8 +700,95 @@ mod tests {
         .assert_debug_eq(&(
             summary(&beams),
             summary(&completed),
-            completed[0].logprobs.len(),
+            completed[0].num_generated,
         ));
+    }
+
+    /// Without requested logprobs no position history is kept; with them,
+    /// each position keeps the chosen token plus the requested top-k.
+    #[test]
+    fn positions_keep_only_the_requested_logprobs() {
+        let step = [Some(position(&[
+            (1, -0.5),
+            (1, -0.5),
+            (2, -1.0),
+            (3, -2.0),
+        ]))];
+        let kept = |kept_logprobs| {
+            let selector = BeamSelector {
+                kept_logprobs,
+                ..selector(2)
+            };
+            let beams = selector.expand(&[BeamSequence::root()], &step, &mut Vec::new());
+            let beams =
+                selector.expand(&beams, &[step[0].clone(), step[0].clone()], &mut Vec::new());
+            (beams.iter())
+                .map(|beam| {
+                    let entries = beam.logprobs.iter().map(|position| position.entries.len());
+                    (beam.num_generated, entries.collect_vec())
+                })
+                .collect_vec()
+        };
+        expect![[r#"
+            (
+                [
+                    (
+                        2,
+                        [],
+                    ),
+                    (
+                        2,
+                        [],
+                    ),
+                ],
+                [
+                    (
+                        2,
+                        [
+                            2,
+                            2,
+                        ],
+                    ),
+                    (
+                        2,
+                        [
+                            2,
+                            2,
+                        ],
+                    ),
+                ],
+            )
+        "#]]
+        .assert_debug_eq(&(kept(None), kept(Some(2))));
+    }
+
+    /// `completed` holds at most `beam_width` beams after every step, and
+    /// pruning it early returns the same beams as keeping all of them.
+    #[test]
+    fn completed_keeps_only_beams_that_can_still_be_returned() {
+        let pruning = selector(2);
+        // Each step, every beam can finish at EOS (0) or continue.
+        let step = || Some(position(&[(1, -0.2), (0, -0.1), (1, -0.2), (2, -0.9)]));
+        let mut completed = Vec::new();
+        let mut unpruned = Vec::new();
+        let mut beams = vec![BeamSequence::root()];
+        for _ in 0..5 {
+            let steps = vec![step(); beams.len()];
+            let mut finished = Vec::new();
+            // A width no step reaches, so nothing is pruned.
+            let unpruned_selector = BeamSelector {
+                beam_width: 1000,
+                ..selector(2)
+            };
+            unpruned_selector.expand(&beams, &steps, &mut finished);
+            unpruned.extend(finished);
+            beams = pruning.expand(&beams, &steps, &mut completed);
+            assert!(completed.len() <= 2, "{}", completed.len());
+        }
+        assert_eq!(
+            summary(&pruning.finalize(completed, beams.clone())),
+            summary(&pruning.finalize(unpruned, beams)),
+        );
     }
 
     #[test]
@@ -728,7 +845,8 @@ mod tests {
             &mut completed,
         );
         assert_eq!(summary(&beams), [(vec![1], "-1.00".to_string(), None)]);
-        assert_eq!(completed.len(), 3);
+        // Three candidates finish at EOS; the best `beam_width` are kept.
+        assert_eq!(completed.len(), 2);
         // The beam still reports every returned entry.
         assert_eq!(beams[0].logprobs[0].entries.len(), 6);
     }
@@ -779,7 +897,8 @@ mod tests {
     fn finalize_ranks_by_length_penalized_score() {
         let beam = |len: usize, cum_logprob: f64| BeamSequence {
             tokens: vec![1; len],
-            logprobs: vec![position(&[(1, 0.0)]); len],
+            num_generated: len,
+            logprobs: Vec::new(),
             cum_logprob,
             finish_reason: None,
         };
