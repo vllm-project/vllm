@@ -1137,6 +1137,11 @@ class Base(
         converters = self.weight_converters
         pattern_to_converter = {p: c for c in converters for p in c.source_patterns}
 
+        def get_parameter(name: str) -> torch.Tensor:
+            """A tensor with the full output size of the linear that loads `name`,
+            which `Split` reads."""
+            return torch.empty(self._output_size(name), device="meta")
+
         def split_like_weight(
             name: str, tensor: torch.Tensor
         ) -> dict[str, torch.Tensor] | None:
@@ -1169,11 +1174,6 @@ class Base(
                     f"weight, into {sizes} along dim {dim}."
                 )
             return dict(zip(names, tensor.split(sizes, dim)))
-
-        def get_parameter(name: str) -> torch.Tensor:
-            """A tensor with the full output size of the linear that loads `name`,
-            which `Split` reads."""
-            return torch.empty(self._output_size(name), device="meta")
 
         # Stands in for the model whose parameters `Split` reads the sizes of
         unfused = SimpleNamespace(get_parameter=get_parameter)
