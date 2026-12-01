@@ -14,7 +14,9 @@ from vllm.v1.worker.gpu.spec_decode.eagle.config import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+    from torch import nn
+
+    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
 
 
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
@@ -207,6 +209,32 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             self.spec_config.enable_adaptive_verification,
             self.spec_config.draft_tensor_parallel_size,
         ]
+
+    def get_draft_decode_query_lens(
+        self, config: "VllmConfig", model: "nn.Module"
+    ) -> dict[int, int]:
+        """Maximum batch size for each physical draft query length."""
+        # A DSpark subclass may require a fixed block size.
+        if (
+            not self.spec_config.uses_dynamic_speculative_decoding()
+            or type(self) is not DSparkSpeculatorConfig
+            or _QWEN3_OMNI_DSPARK_ARCHITECTURE
+            in self.spec_config.draft_model_config.architectures
+            or config.kernel_config.monokernel
+            or callable(getattr(model, "sample_sequential", None))
+            or callable(getattr(model, "sample_markov_chain", None))
+        ):
+            return {self.num_query_tokens: config.scheduler_config.max_num_seqs}
+        # Target verification queries K + 1 positions. An anchor-first draft
+        # queries only K. K=0 stores context without a draft forward.
+        target_lens = config.get_decode_cudagraph_query_lens(
+            self.num_speculative_tokens + 1
+        )
+        return {
+            q - int(self.sample_from_anchor): max_reqs
+            for q, max_reqs in target_lens.items()
+            if q > 1
+        } or {self.num_query_tokens: 0}
 
     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
         dcp_size = parallel_config.decode_context_parallel_size

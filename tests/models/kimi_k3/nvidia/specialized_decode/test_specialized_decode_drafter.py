@@ -101,6 +101,7 @@ def _setup(R, k, vocab, rank, dtype, exact, fp64, seed=0, max_reqs=None):
     spec = types.SimpleNamespace(
         model=model,
         num_speculative_steps=k,
+        num_draft_steps=k,
         max_num_reqs=max_reqs,
         sample_indices=torch.randperm(num_tokens, generator=g, device="cuda")[:num],
         sample_idx_mapping=idx,
