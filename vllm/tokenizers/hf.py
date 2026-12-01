@@ -42,6 +42,23 @@ def encode_with_special_tokens_mask(
         return encoding
 
 
+def get_encoding_added_token_mask(encoding: BatchEncoding) -> list[int] | None:
+    """An encoding can identify added tokens even without character offsets."""
+    ids = encoding["input_ids"]
+    mask = encoding.get("special_tokens_mask")
+    if mask is None:
+        try:
+            natives = encoding.encodings
+            if not natives or len(natives) != 1 or natives[0].ids != ids:
+                return None
+            mask = natives[0].special_tokens_mask
+        except (AttributeError, NotImplementedError, TypeError, ValueError):
+            return None
+    if not isinstance(mask, list) or len(mask) != len(ids):
+        return None
+    return mask if all(bit in (0, 1) for bit in mask) else None
+
+
 def get_encoding_offsets(
     encoding: BatchEncoding,
     tokenizer: TokenizerLike,

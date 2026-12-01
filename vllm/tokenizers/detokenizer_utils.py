@@ -22,7 +22,11 @@ def _byte_level_decoder() -> dict[str, int]:
 
 
 def decode_token_ids_with_offsets(
-    tokenizer: TokenizerLike, token_ids: list[int], *, skip_special_tokens: bool = False
+    tokenizer: TokenizerLike,
+    token_ids: list[int],
+    *,
+    skip_special_tokens: bool = False,
+    special_tokens_mask: list[int] | None = None,
 ) -> tuple[str, list[int]] | None:
     """Return backend-native prompt decoding and character starts if supported.
 
@@ -30,18 +34,24 @@ def decode_token_ids_with_offsets(
     """
     if skip_special_tokens:
         special_ids = set(tokenizer.all_special_ids)
-        visible = [i for i, tid in enumerate(token_ids) if tid not in special_ids]
+        special_tokens_mask = [int(tid in special_ids) for tid in token_ids]
+    if special_tokens_mask is not None:
+        if len(special_tokens_mask) != len(token_ids):
+            return None
+        visible = [i for i, special in enumerate(special_tokens_mask) if not special]
         decoded = decode_token_ids_with_offsets(
             tokenizer, [token_ids[i] for i in visible]
         )
         if decoded is None:
             return None
         text, starts = decoded
+        if len(starts) != len(visible):
+            return None
         offsets = [len(text)] * len(token_ids)
         for i, start in zip(visible, starts):
             offsets[i] = start
         for i in range(len(offsets) - 2, -1, -1):
-            if token_ids[i] in special_ids:
+            if special_tokens_mask[i]:
                 offsets[i] = offsets[i + 1]
         return text, offsets
 

@@ -285,7 +285,11 @@ def test_internal_offsets_preserve_original_encoding(
         encoding = original_call(self, *args, **kwargs)
         if calls[-1]:
             encoding["input_ids"][1] = 0
-        return encoding if native_offsets else BatchEncoding(dict(encoding))
+        if native_offsets:
+            return encoding
+        native = encoding.encodings[0]
+        mask_only = Mock(ids=native.ids, special_tokens_mask=native.special_tokens_mask)
+        return BatchEncoding(dict(encoding), encoding=[mask_only], n_sequences=1)
 
     monkeypatch.setattr(type(tokenizer), "__call__", encode)
     renderer = HfRenderer.__new__(HfRenderer)
@@ -303,6 +307,7 @@ def test_internal_offsets_preserve_original_encoding(
     assert prompt["prompt"] == ("é x" if truncate == 3 else " É x")
     expected = [(0, 0), (1, 2), (3, 4), (0, 0)][:truncate]
     assert prompt.get("prompt_token_offsets") == (expected if native_offsets else None)
+    assert prompt["prompt_added_token_mask"] == [1, 0, 0, 1][:truncate]
 
 
 @pytest.mark.parametrize(
@@ -390,6 +395,25 @@ def test_ascii_echo_matches_reported_strings_before_contextual_decoding(monkeypa
         assert _get_prompt_text_offsets(
             tokenizer, ids, "x x", prompt_logprobs=rows
         ) == [0, 1, 3]
+        # The first and last slots are added; the middle <s> is literal.
+        patch.setattr(tokenizer.backend_tokenizer, "decoder", decoders.ByteLevel())
+        # Some backends expose the original added-token mask but no source spans.
+        text = "<s>x"
+        special_ids = [1, 1, 4, 2]
+        prompt = tokens_input(special_ids, prompt=text)
+        prompt["prompt_added_token_mask"] = [1, 0, 0, 1]
+        special_rows = [
+            {tid: Logprob(-1, decoded_token=tokenizer.decode(tid))}
+            for tid in special_ids[1:]
+        ]
+        assert _get_prompt_text_offsets(
+            tokenizer,
+            special_ids,
+            text,
+            prompt_logprobs=[None, *special_rows],
+            prompt_input=prompt,
+            source_text=text,
+        ) == [0, 0, 3, 4, 4]
     # Incomplete rows cannot establish reported token boundaries.
     assert _get_prompt_text_offsets(
         tokenizer, ids, "x x", prompt_logprobs=[{}, rows[1]]
