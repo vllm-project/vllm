@@ -1237,6 +1237,15 @@ class FlexAttentionImpl(AttentionImpl):
         if block_n is not None:
             self.block_n = block_n
 
+        # Use the smaller Triton configuration reported for 512-wide heads
+        # on B200 (pytorch/pytorch#160018).
+        self.use_small_encoder_tiles = (
+            attn_type == AttentionType.ENCODER_ONLY
+            and head_size == 512
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+        )
+
         # Optional post-attention epilogue transform
         self.out_transform = kwargs.get("out_transform")
 
@@ -1396,6 +1405,10 @@ class FlexAttentionImpl(AttentionImpl):
         kernel_options = get_kernel_options(
             query, block_m, block_n, attn_metadata.direct_build
         )
+        if self.use_small_encoder_tiles:
+            kernel_options["BLOCK_M"] = min(block_m, 16)
+            kernel_options["BLOCK_N"] = 16
+            kernel_options["num_stages"] = 1
 
         if self.block_m is not None:
             kernel_options["BLOCK_M"] = self.block_m
