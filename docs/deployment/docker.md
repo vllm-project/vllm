@@ -48,6 +48,9 @@ For inference with an [external engine](https://github.com/vllm-project/vllm/blo
 use `serve --data-parallel-size-local 0` and match the frontend and engine tags
 (`v<version>` or `nightly-<full-commit-sha>`).
 
+To use a remote gRPC worker with `vllm-rs serve`, set `--remote-generation-url`
+to the worker’s address and `--max-model-len` to its effective context limit.
+
 ## Run a vLLM Recipes configuration
 
 [vLLM Recipes](https://recipes.vllm.ai/) can be converted into `config.yaml`
