@@ -542,7 +542,7 @@ def test_small_tensors_pack_into_an_export_slot_as_publish_rebuilds_them(monkeyp
     ]
     storages, views, _ = eng._pack_for_export(held, 0)
     (slot,) = eng._export_ring
-    assert len(storages) == 1
+    assert slot is not None and len(storages) == 1
     for name, t in held:
         _, dt, shape, stride, off = views[name]
         got = torch.as_strided(slot.view(getattr(torch, dt)), shape, stride, off)
