@@ -106,10 +106,30 @@ ignore-var-parameters = true
 [tool.ruff.format]
 docstring-code-format = true
 
-# Not run in CI, mirrors the ty config below for contributors who use mypy
+[tool.ty.src]
+include = ["vllm", "tests"]
+exclude = ["**/third_party/**"]
+
+[tool.ty.rules]
+# Minimize noise from optional/extra dependencies not installed in pre-commit environment
+import-not-found = "ignore"
+missing-attribute = "ignore"
+
+[[tool.ty.overrides]]
+# Tests deliberately pass mocks and stand-ins where real types are expected,
+# and a None where an attribute is expected fails the test anyway
+include = ["tests/**", "**/test_*.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+missing-union-attribute = "ignore"
+
+# Not run in CI, mirrors the ty config above for contributors who use mypy
 [tool.mypy]
 files = ["vllm", "tests"]
 exclude = ["/third_party/"]
+plugins = ['pydantic.mypy']
 ignore_missing_imports = true
 check_untyped_defs = true
 follow_imports = "silent"
@@ -178,25 +198,6 @@ directory = "htmlcov"
 
 [tool.coverage.xml]
 output = "coverage.xml"
-
-[tool.ty.src]
-include = ["vllm", "tests"]
-exclude = ["**/third_party/**"]
-
-[tool.ty.rules]
-# Minimize noise from optional/extra dependencies not installed in pre-commit environment
-import-not-found = "ignore"
-missing-attribute = "ignore"
-
-[[tool.ty.overrides]]
-# Tests deliberately pass mocks and stand-ins where real types are expected,
-# and a None where an attribute is expected fails the test anyway
-include = ["tests/**", "**/test_*.py"]
-
-[tool.ty.overrides.rules]
-invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
-missing-union-attribute = "ignore"
 
 [tool.typos.files]
 # these files may be written in non english words
