@@ -108,7 +108,7 @@ inline bool on_gfx12() {
 
 inline bool on_gfx117x() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx1170") != std::string::npos ||
            device_arch.find("gfx1171") != std::string::npos;
