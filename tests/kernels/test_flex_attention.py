@@ -378,7 +378,12 @@ def test_encoder_flex_attention_vs_default_backend(
     """
     is_embedding_gemma2 = model_name == "google/embeddinggemma-2"
     model_kwargs = (
-        {"limit_mm_per_prompt": {"image": 0, "audio": 0, "video": 0}}
+        {
+            "limit_mm_per_prompt": {"image": 0, "audio": 0, "video": 0},
+            # Keep the startup profiling batch within the test's token budget.
+            # All three prompts still fit in a single batch.
+            "max_num_batched_tokens": 1024,
+        }
         if is_embedding_gemma2
         else {}
     )
