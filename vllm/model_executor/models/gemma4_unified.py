@@ -50,6 +50,7 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.processing.processor import PromptUpdateDetails
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.mem_utils import device_memory_info
 
 from .utils import (
     AutoWeightsLoader,
@@ -406,9 +407,7 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
 
         patches_per_item = pixel_values.shape[1] if pixel_values.ndim == 3 else 1
         free_bytes, total_bytes = (
-            torch.accelerator.get_memory_info()
-            if pixel_values.is_cuda
-            else (1 << 60, 1 << 60)
+            device_memory_info() if pixel_values.is_cuda else (1 << 60, 1 << 60)
         )
         max_batch = self._vision_chunk(
             patches_per_item,
