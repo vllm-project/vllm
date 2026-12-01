@@ -397,7 +397,9 @@ class EngineCore:
             hash_block_size,
         )
         scheduler_kv_cache_config.hash_block_size = hash_block_size
-        scheduler_kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+        scheduler_kv_cache_config.cache_hit_alignment_tokens = (
+            cache_hit_alignment_tokens
+        )
         # Each worker allocates its pipeline stage's view of the resolved config.
         kv_cache_configs = [
             scheduler_kv_cache_config.for_stage(kv_cache_config.stage)

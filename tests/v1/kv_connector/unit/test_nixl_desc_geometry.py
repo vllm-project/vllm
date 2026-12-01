@@ -1064,9 +1064,7 @@ def _pp_stage_kv_cache_config(
         layers=layers,
         kv_cache_tensors=tuple(tensors),
     )
-    return KVCacheConfig(
-        num_blocks, [], groups, pipeline_stages=(stage,)
-    ).for_stage(0)
+    return KVCacheConfig(num_blocks, [], groups, pipeline_stages=(stage,)).for_stage(0)
 
 
 # Kimi K3 with a FLASH_ATTN DSpark draft, scaled down: the MLA target takes

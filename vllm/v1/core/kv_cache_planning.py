@@ -1309,7 +1309,9 @@ def _whole_model_views(
     configuration of the whole model. The workers of a stage hold the same
     layers; stages come in PP rank order, as the workers do."""
     worker_layers = [
-        frozenset(name for group in config.kv_cache_groups for name in group.layer_names)
+        frozenset(
+            name for group in config.kv_cache_groups for name in group.layer_names
+        )
         for config in kv_cache_configs
     ]
     stages: dict[frozenset[str], KVCacheConfig] = {}

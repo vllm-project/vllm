@@ -60,7 +60,9 @@ class Qwen3_5SlotDecisionModelState(MambaHybridModelState):
         # With ranges, this state builds the full-attention groups.
         own = [
             ranged
-            and isinstance(next(iter(group.kv_cache_specs.values()), None), AttentionSpec)
+            and isinstance(
+                next(iter(group.kv_cache_specs.values()), None), AttentionSpec
+            )
             for group in kv_cache_config.kv_cache_groups
         ]
         attn_metadata = super().prepare_attn(

@@ -732,7 +732,9 @@ class KVCacheGroup:
         return replace(
             self,
             kv_cache_specs={
-                name: spec for name, spec in self.kv_cache_specs.items() if name in layers
+                name: spec
+                for name, spec in self.kv_cache_specs.items()
+                if name in layers
             },
         )
 

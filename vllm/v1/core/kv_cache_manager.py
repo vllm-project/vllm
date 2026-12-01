@@ -808,7 +808,8 @@ class KVCacheManager:
         clipped_block_ids: list[list[int]] = []
         for group, ids in zip(self.kv_cache_config.kv_cache_groups, block_ids):
             is_attention = all(
-                isinstance(spec, AttentionSpec) for spec in group.kv_cache_specs.values()
+                isinstance(spec, AttentionSpec)
+                for spec in group.kv_cache_specs.values()
             )
             if not is_attention or issubclass(group.manager_cls, CrossAttentionManager):
                 clipped_block_ids.append(ids)
