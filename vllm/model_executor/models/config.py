@@ -164,10 +164,26 @@ class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
         # `--kv-cache-dtype bfloat16` opts out of FP8.
         cache_config = vllm_config.cache_config
         text_config = vllm_config.model_config.hf_text_config
+        if current_platform.is_xpu():
+            from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+
+            if is_quantized_kv_cache(cache_config.cache_dtype):
+                raise ValueError(
+                    "Mistral Large 4 on XPU does not support --kv-cache-dtype "
+                    f"{cache_config.cache_dtype} yet (XPU_MLA_SPARSE reads a "
+                    "bfloat16 latent cache); use --kv-cache-dtype auto or bfloat16."
+                )
         if cache_config.cache_dtype == "auto" and getattr(
             text_config, "fp8_kv_cache", False
         ):
-            if current_platform.is_rocm():
+            if current_platform.is_xpu():
+                # XPU sparse MLA has no fp8_ds_mla layout yet: keep the
+                # latent cache in bfloat16.
+                logger.info(
+                    "Using bfloat16 kv-cache for Mistral Large 4 on XPU "
+                    "(fp8_ds_mla is not supported by XPU_MLA_SPARSE yet)"
+                )
+            elif current_platform.is_rocm():
                 # ROCm sparse MLA has no fp8_ds_mla layout; honor the flag
                 # with the plain e4m3 latent cache of the AITER sparse kernel.
                 cache_config.cache_dtype = "fp8"

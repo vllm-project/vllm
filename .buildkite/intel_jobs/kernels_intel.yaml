@@ -77,6 +77,45 @@ steps:
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/kernels/core/test_uva.py'
 
+- label: ":intel: (BMG) Mistral Large 4 XPU Tests"
+  key: mistral-large-4-xpu-tests
+  timeout_in_minutes: 20
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/mistral/common/
+    - vllm/models/mistral/xpu/
+    - vllm/models/mistral/mistral_large4/__init__.py
+    - vllm/models/mistral/mistral_large4/xpu/
+    - vllm/model_executor/models/config.py
+    - vllm/model_executor/layers/fused_moe/
+    - vllm/model_executor/layers/quantization/modelopt.py
+    - vllm/model_executor/layers/sparse_attn_indexer.py
+    - vllm/platforms/xpu.py
+    - vllm/triton_utils/
+    - tests/models/mistral/xpu/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'cd tests &&
+      pytest -v -s models/mistral/xpu'
+    # The bitwise descriptor-vs-pointer tests of the NVFP4 GEMM need the
+    # fixed launch configs.
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'cd tests &&
+      export VLLM_TRITON_FORCE_FIRST_CONFIG=1 &&
+      pytest -v -s models/mistral/xpu/test_xpu_nvfp4_moe.py -k bitwise'
+
 - label: ":intel: (BMG) XPU Sparse MLA Tests"
   key: xpu-sparse-mla-tests
   timeout_in_minutes: 20
