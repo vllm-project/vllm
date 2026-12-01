@@ -285,7 +285,6 @@ impl HfChatRenderer {
         // `apply` borrows the template kwargs, so it stays in this block and
         // the owned map can still move into the rendered prompt below.
         let prompt = {
-            // Read the source before `apply` borrows the template for the render.
             let filters_by_role = effective_template.filters_by_role();
             let add_generation_prompt = request.chat_options.add_generation_prompt();
             let continue_final_message = request.chat_options.continue_final_message();
@@ -1651,6 +1650,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(length, "1");
+    }
+
+    #[test]
+    fn role_mentions_outside_code_keep_custom_roles() {
+        // The role text never reaches the prompt. A substring hit in a
+        // comment, literal, or raw block must not turn that into a 400.
+        let request = sample_request(vec![ChatMessage::custom("my-custom-role", "what is 1+1?")]);
+        for template in [
+            "{# message.role == 'user' and message['role'] in roles #}{{ messages|length }}",
+            "{{ \"message.role == 'user' and selectattr('role')\" }}{{ messages|length }}",
+            "{% raw %}message.role == 'user'{% endraw %}{{ messages|length }}",
+        ] {
+            let rendered = render(Some(template), &request).unwrap();
+            assert!(rendered.ends_with('1'), "{template} -> {rendered}");
+            assert!(
+                !rendered.contains("what is 1+1?"),
+                "{template} -> {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn role_filters_still_reject_custom_roles() {
+        for template in [
+            "{% for message in messages %}\
+                {% if message.role == 'user' %}{{ message.content }}{% endif %}\
+             {% endfor %}",
+            "{% for message in messages %}\
+                {% if message['role'] in ['user', 'assistant'] %}\
+                    {{ message.content }}\
+                {% endif %}\
+             {% endfor %}",
+            "{% for message in messages|selectattr('role', 'equalto', 'user') %}\
+                {{ message.content }}\
+             {% endfor %}",
+        ] {
+            assert_dropped_custom_role(
+                template,
+                vec![ChatMessage::custom("observer", "secret")],
+                "observer",
+            );
+        }
     }
 
     #[test]
