@@ -2065,6 +2065,25 @@ class ModelOptInt8PbWoMoEMethod(FusedMoEMethodBase):
         )
 
 
+def _reject_auto_nvfp4_moe_on_xpu(layer: RoutedExperts) -> None:
+    """XPU has no native NVFP4 MoE kernel. The emulation backend runs there but
+    is not validated, so NVFP4 experts of a mixed-precision checkpoint do not
+    select it automatically. A model with its own XPU experts returns its own
+    method first (e.g. `vllm/models/mistral/xpu/nvfp4.py`)."""
+    if not current_platform.is_xpu() or layer.moe_config.moe_backend != "auto":
+        return
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        is_requantization_source,
+    )
+
+    if not is_requantization_source():
+        raise NotImplementedError(
+            "ModelOpt NVFP4 MoE has no automatic backend on XPU; "
+            "`--moe-backend emulation` selects the dequantizing Triton "
+            "emulation, which is not validated on XPU."
+        )
+
+
 class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
     """Config class for ModelOpt MIXED_PRECISION.
 
@@ -2471,6 +2490,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     quant_config=self.fp8_config,
                     moe_config=layer.moe_config,
                 )
+            if quant_algo in ("NVFP4", "W4A16_NVFP4"):
+                _reject_auto_nvfp4_moe_on_xpu(layer)
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4FusedMoE(
                     quant_config=self.nvfp4_config,
