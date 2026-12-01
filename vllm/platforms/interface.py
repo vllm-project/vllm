@@ -235,6 +235,10 @@ class Platform:
         """Stateless version of [torch.cuda.is_available][]."""
         return self._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM)
 
+    def supports_non_gated_moe(self) -> bool:
+        """Whether this platform supports non-gated MoE activations."""
+        return self.is_cuda_alike() or self.is_xpu()
+
     def is_sleep_mode_available(self) -> bool:
         # TODO: Actually only mi3xx has the sleep mode support now
         # for ROCm, but currently we don't have a way to detect the

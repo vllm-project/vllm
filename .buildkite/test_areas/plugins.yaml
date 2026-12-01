@@ -55,6 +55,8 @@ steps:
   - vllm/__init__.py
   - vllm/env_override.py
   - vllm/platforms/__init__.py
+  - vllm/platforms/interface.py
+  - vllm/model_executor/layers/fused_moe/config.py
   - vllm/utils/torch_utils.py
   - vllm/utils/torch_version.py
   - tests/plugins_tests/test_platform_plugins.py
@@ -79,6 +81,8 @@ steps:
       - vllm/__init__.py
       - vllm/env_override.py
       - vllm/platforms/__init__.py
+      - vllm/platforms/interface.py
+      - vllm/model_executor/layers/fused_moe/config.py
       - vllm/utils/torch_utils.py
       - vllm/utils/torch_version.py
       - tests/plugins_tests/test_platform_plugins.py

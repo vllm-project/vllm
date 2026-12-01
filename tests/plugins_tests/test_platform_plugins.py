@@ -48,6 +48,33 @@ def test_import_vllm_does_not_resolve_platform():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+def test_oot_platform_supports_non_gated_moe():
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.platforms import current_platform
+
+    assert current_platform.is_out_of_tree()
+    config = FusedMoEConfig(
+        num_experts=2,
+        experts_per_token=1,
+        hidden_dim=16,
+        intermediate_size=32,
+        num_local_experts=2,
+        num_logical_experts=2,
+        activation=MoEActivation.RELU2_NO_MUL,
+        device=current_platform.device_type,
+        routing_method=RoutingMethodType.TopK,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+    )
+
+    assert config.w13_num_shards == 1
+
+
 def test_oot_custom_op(default_vllm_config, monkeypatch: pytest.MonkeyPatch):
     # simulate workload by running an example
     load_general_plugins()
