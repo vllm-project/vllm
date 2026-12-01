@@ -392,8 +392,11 @@ class Platform:
         Platforms whose Triton kernels need replacement implementations
         override this method and call
         `vllm.triton_utils.dispatcher.register_kernels`
-        with their overrides. It runs during model runner init, before any
-        kernel launch. The default implementation does nothing.
+        with their overrides. Platforms that only need other launch values
+        (e.g. block sizes) call
+        `vllm.triton_utils.dispatcher.override_kernel_heuristics`.
+        It runs during model runner init, before any kernel launch. The
+        default implementation does nothing.
         """
         return
 
@@ -1543,6 +1546,11 @@ class Platform:
     def get_static_graph_wrapper_cls(cls) -> str:
         """Get static graph wrapper class for static graph."""
         return "vllm.compilation.base_static_graph.AbstractStaticGraphWrapper"
+
+    @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        """Return whether the current accelerator stream is capturing a graph."""
+        return False
 
     @classmethod
     def stateless_init_device_torch_dist_pg(
