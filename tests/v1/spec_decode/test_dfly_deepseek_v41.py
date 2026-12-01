@@ -210,6 +210,64 @@ def test_b6_requires_five_proposals(checkpoint_configs):
         _engine_config(checkpoint_configs, num_speculative_tokens=6)
 
 
+@pytest.mark.parametrize("batch,heads", [(1, 64), (4, 8), (16, 64), (1, 128)])
+@torch.inference_mode()
+def test_split_context_attention_preserves_sparse_masks_and_empty_rows(batch, heads):
+    """An emptied request must not read the previous request's scratch values."""
+    from vllm.models.deepseek_v41.nvidia.ops.dfly import dfly_context_attention
+    from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
+
+    torch.manual_seed(34)
+    query = torch.randn(batch, heads, 512, device="cuda", dtype=torch.bfloat16)
+    keys = torch.randn(batch, 646, 512, device="cuda", dtype=torch.bfloat16)
+    indices = torch.arange(batch * 646, device="cuda", dtype=torch.int32)
+    indices = indices.view(batch, 646)[:, :640]
+    indices[:, ::7] = -1
+    sink = torch.linspace(-12, 12, heads, device="cuda")
+    expected = flash_mla_sparse_fwd(
+        query,
+        keys.view(-1, 1, 512),
+        indices[:, None].contiguous(),
+        512**-0.5,
+        512,
+        sink,
+    )[0]
+    actual = dfly_context_attention(query, keys, indices, sink)
+    torch.testing.assert_close(actual, expected, atol=0.004, rtol=0.02)
+    indices[-1].fill_(-1)
+    keys[-1].fill_(float("nan"))
+    actual = dfly_context_attention(query, keys, indices, sink)
+    assert torch.count_nonzero(actual[-1]) == 0
+    torch.testing.assert_close(actual[:-1], expected[:-1], atol=0.004, rtol=0.02)
+    query.fill_(-20)
+    keys.fill_(5)
+    indices.fill_(-1)
+    indices[:, 0] = torch.arange(batch, device="cuda", dtype=torch.int32) * 646
+    sink.fill_(float("-inf"))
+    actual = dfly_context_attention(query, keys, indices, sink)
+    torch.testing.assert_close(actual, torch.full_like(query, 5), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("batch,dim", [(1, 128), (4, 5120), (32, 5120)])
+@torch.inference_mode()
+def test_fused_correction_norm_concatenates_strided_slots(batch, dim):
+    from vllm.models.deepseek_v41.nvidia.ops.dfly import dfly_norm_concat
+
+    torch.manual_seed(17)
+    hidden = torch.randn(batch, 6, dim, device="cuda", dtype=torch.bfloat16)[:, 1]
+    original = hidden.clone()
+    embedding = torch.randn(batch, dim + 1, device="cuda", dtype=torch.bfloat16)[:, 1:]
+    weights = torch.randn(2, dim, device="cuda", dtype=torch.bfloat16)
+    for scale in (1e-8, 1.0, 1000.0):
+        hidden.copy_(original * scale)
+        expected = torch.cat(
+            (_norm(hidden, weights[0], 1e-20), _norm(embedding, weights[1], 1e-20)),
+            dim=-1,
+        )
+        actual = dfly_norm_concat(hidden, embedding, weights[0], weights[1], 1e-20)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def _norm(x, weight, eps):
     x = x.float()
     return (
@@ -372,3 +430,46 @@ def test_fused_block_read_preserves_sinks_gates_and_causality(
     expected = (context.double() + g[..., None] * block_read).bfloat16()
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.008)
     torch.testing.assert_close(keys, original_keys, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize(
+    "world,batch,vocab", [(2, 1, 16417), (3, 7, 4099), (8, 16, 129280)]
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_dp_head_argmax_preserves_ties_nan_and_request_ownership(
+    world, batch, vocab, dtype
+):
+    """Shard reduction must select the same token for each DP rank's own rows."""
+    from vllm.models.deepseek_v41.nvidia.ops.dfly import (
+        dfly_vocab_argmax_finish,
+        dfly_vocab_argmax_partial,
+    )
+    from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+    torch.manual_seed(17)
+    logits = torch.randn(world * batch, vocab, device="cuda", dtype=dtype)
+    logits[0].fill_(float("nan"))
+    logits[1].fill_(float("-inf"))
+    if logits.shape[0] > 2:
+        logits[2, 7] = logits[2, -1] = float("inf")
+        logits[3, 4095] = logits[3, -2] = 100
+    shard_size = (vocab + world - 1) // world
+    candidates = torch.cat(
+        [
+            dfly_vocab_argmax_partial(
+                logits[:, rank * shard_size : min((rank + 1) * shard_size, vocab)],
+                rank * shard_size,
+                shard_size,
+            )
+            for rank in range(world)
+        ],
+        dim=0,
+    )
+    actual = torch.cat(
+        [
+            dfly_vocab_argmax_finish(candidates, batch, rank, world)
+            for rank in range(world)
+        ]
+    )
+    torch.testing.assert_close(actual, greedy_argmax(logits), atol=0, rtol=0)

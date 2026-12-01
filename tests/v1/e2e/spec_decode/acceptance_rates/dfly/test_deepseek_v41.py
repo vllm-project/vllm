@@ -111,8 +111,10 @@ def test_dsv41_dfly2_preserves_target_generation(vllm_runner, eager):
 
 @multi_gpu_only(num_gpus=8)
 @pytest.mark.slow_test
-@pytest.mark.parametrize("eager", [True, False])
-def test_dsv41_dfly2_dp8_handles_idle_ranks(eager):
+@pytest.mark.parametrize(
+    "eager,quantization", [(True, None), (False, None), (False, "mxfp8")]
+)
+def test_dsv41_dfly2_dp8_handles_idle_ranks(eager, quantization):
     """Idle ranks join draft EP collectives without reading another request's KV."""
     target = "deepseek-ai/DeepSeek-V4.1-Flash"
     args = [
@@ -153,6 +155,7 @@ def test_dsv41_dfly2_dp8_handles_idle_ranks(eager):
                 "method": "dfly",
                 "model": "AngelSlim/DS-V4.1-Flash-DFly2-B6",
                 "num_speculative_tokens": 5,
+                "quantization": quantization,
             }
         ),
     ]

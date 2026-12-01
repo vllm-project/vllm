@@ -7,6 +7,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -40,7 +41,13 @@ from vllm.utils.math_utils import next_power_of_2, round_up
 from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
 
 from .model import DeepseekV4DecoderLayer, _use_sequence_parallel
-from .ops.dfly import dfly_block_attention
+from .ops.dfly import (
+    dfly_block_attention,
+    dfly_context_attention,
+    dfly_norm_concat,
+    dfly_vocab_argmax_finish,
+    dfly_vocab_argmax_partial,
+)
 from .ops.mhc import (
     boundary_all_reduce,
     mhc_all_reduce_ready,
@@ -48,11 +55,45 @@ from .ops.mhc import (
 )
 
 
+def dfly_dp_top_tokens(hidden, weight, vocab_size, head_dtype, group):
+    """Distribute a replicated greedy head over synchronized draft DP ranks."""
+    # Token IDs are packed with FP32 scores without losing integer precision.
+    assert group.world_size <= vocab_size <= 2**24
+    batch = hidden.shape[0]
+    shard_size = (vocab_size + group.world_size - 1) // group.world_size
+    start = group.rank_in_group * shard_size
+    shard = weight[start : min(start + shard_size, vocab_size)]
+    gathered = group.all_gather(hidden, dim=0)
+    if head_dtype == torch.float32:
+        logits = torch.mm(gathered, shard.t(), out_dtype=torch.float32)
+    else:
+        logits = torch.nn.functional.linear(gathered, shard)
+    candidates = dfly_vocab_argmax_partial(logits, start, shard_size)
+    candidates = group.all_gather(candidates, dim=0)
+    return dfly_vocab_argmax_finish(
+        candidates, batch, group.rank_in_group, group.world_size
+    )
+
+
 class DFlyQuantConfig(DeepseekV4FP8Config):
     """The checkpoint quantizes routed experts only; dense weights are BF16."""
 
+    correction_fp8 = False
+
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, LinearBase):
+            if self.correction_fp8 and prefix.endswith(
+                (
+                    ".hidden_correction.gate_up_proj",
+                    ".hidden_correction.attention.wq_b",
+                    ".hidden_correction.attention.wo_b",
+                )
+            ):
+                from vllm.model_executor.layers.quantization.online.mxfp8 import (
+                    Mxfp8OnlineLinearMethod,
+                )
+
+                return Mxfp8OnlineLinearMethod()
             return UnquantizedLinearMethod()
         return super().get_quant_method(layer, prefix)
 
@@ -89,6 +130,18 @@ class DFlyContext(nn.Module):
     ) -> torch.Tensor:
         width = self.query_width if block else 1
         batch, heads, dim = q.shape[0] // width, q.shape[1], q.shape[2]
+        if (
+            not block
+            and batch * heads <= 1024
+            and self.context_width == 640
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return dfly_context_attention(
+                q.contiguous(),
+                self.kv[:batch],
+                self.indices[:batch, : self.context_width],
+                sink,
+            )
         padded_heads = max(8, next_power_of_2(heads))
         if heads != padded_heads:
             q = torch.nn.functional.pad(q, (0, 0, 0, padded_heads - heads))
@@ -150,6 +203,7 @@ class DFlyMLA(nn.Module):
             hf.num_attention_heads * hf.head_dim,
             bias=False,
             return_bias=False,
+            quant_config=config.quant_config if correction else None,
             prefix=f"{prefix}.wq_b",
         )
         padded_heads = max(8, next_power_of_2(self.local_heads))
@@ -167,6 +221,7 @@ class DFlyMLA(nn.Module):
             hf.hidden_size,
             bias=False,
             return_bias=False,
+            quant_config=config.quant_config if correction else None,
             prefix=f"{prefix}.wo_b",
         )
         self.rotary_emb = build_deepseek_v4_rope(
@@ -300,6 +355,7 @@ class DFlyHiddenCorrection(nn.Module):
             [intermediate, intermediate],
             bias=False,
             return_bias=False,
+            quant_config=config.quant_config,
             prefix=f"{prefix}.gate_up_proj",
         )
         self.act = SiluAndMul()
@@ -313,6 +369,14 @@ class DFlyHiddenCorrection(nn.Module):
         self.attention = DFlyAttentiveCorrection(config, f"{prefix}.attention")
 
     def combine(self, hidden, embedding):
+        if not envs.VLLM_BATCH_INVARIANT:
+            return dfly_norm_concat(
+                hidden,
+                embedding,
+                self.hidden_norm.weight,
+                self.embed_norm.weight,
+                self.hidden_norm.variance_epsilon,
+            )
         return torch.cat((self.hidden_norm(hidden), self.embed_norm(embedding)), dim=-1)
 
     def forward(self, hidden, embedding, positions, block_kv, slot):

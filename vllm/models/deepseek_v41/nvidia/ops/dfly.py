@@ -8,6 +8,88 @@ from vllm.triton_utils import tl, tldevice, triton
 
 
 @triton.jit
+def _vocab_argmax_partial(
+    logits,
+    candidates,
+    VOCAB: tl.constexpr,
+    STRIDE: tl.constexpr,
+    START: tl.constexpr,
+    SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row, part = tl.program_id(0), tl.program_id(1)
+    col = part * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(
+        logits + row.to(tl.int64) * STRIDE + col, col < VOCAB, float("-inf")
+    ).to(tl.float32)
+    value = tl.where(value == value, value, float("-inf"))
+    index = START + part * BLOCK + tl.argmax(value, axis=0)
+    offset = (row * SPLITS + part) * 2
+    tl.store(candidates + offset, tl.max(value, axis=0))
+    tl.store(candidates + offset + 1, index)
+
+
+def dfly_vocab_argmax_partial(logits, start, shard_size):
+    """Pack shard maxima and token IDs for a small DP all-gather."""
+    block = 4096
+    splits = triton.cdiv(shard_size, block)
+    candidates = torch.empty(
+        (logits.shape[0], splits, 2), device=logits.device, dtype=torch.float32
+    )
+    _vocab_argmax_partial[(logits.shape[0], splits)](
+        logits,
+        candidates,
+        logits.shape[1],
+        logits.stride(0),
+        start,
+        splits,
+        block,
+        num_warps=4,
+    )
+    return candidates
+
+
+@triton.jit
+def _vocab_argmax_finish(
+    candidates,
+    output,
+    BATCH: tl.constexpr,
+    RANK: tl.constexpr,
+    WORLD: tl.constexpr,
+    SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    c = tl.arange(0, BLOCK)
+    peer, part = c // SPLITS, c % SPLITS
+    offset = ((peer * WORLD + RANK) * BATCH + row) * SPLITS * 2 + part * 2
+    value = tl.load(candidates + offset, c < WORLD * SPLITS, float("-inf"))
+    index = tl.load(candidates + offset + 1, c < WORLD * SPLITS, 0).to(tl.int32)
+    # Resolve ties by token ID, including the all-NaN/-inf case.
+    maximum = tl.max(value, axis=0)
+    best = tl.min(
+        tl.where((c < WORLD * SPLITS) & (value == maximum), index, 2147483647), 0
+    )
+    tl.store(output + row, best.to(tl.int64))
+
+
+def dfly_vocab_argmax_finish(candidates, batch, rank, world_size):
+    output = torch.empty(batch, device=candidates.device, dtype=torch.int64)
+    splits = candidates.shape[1]
+    _vocab_argmax_finish[(batch,)](
+        candidates,
+        output,
+        batch,
+        rank,
+        world_size,
+        splits,
+        triton.next_power_of_2(world_size * splits),
+        num_warps=1,
+    )
+    return output
+
+
+@triton.jit
 def _block_attention(
     query,
     keys,
@@ -82,6 +164,177 @@ def dfly_block_attention(
         SLOT=slot,
         BIAS_STRIDE=gate_bias.stride(0),
         BLOCK=triton.next_power_of_2(slot + 1),
+        enable_fp_fusion=False,
+    )
+    return output
+
+
+@triton.jit
+def _context_attention_partial(
+    query,
+    keys,
+    indices,
+    partial,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    KEY_ROWS: tl.constexpr,
+    INDEX_STRIDE: tl.constexpr,
+    PARTS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    group = tl.program_id(0)
+    request = group // triton.cdiv(HEADS, BLOCK_H)
+    head = group % triton.cdiv(HEADS, BLOCK_H) * BLOCK_H + tl.arange(0, BLOCK_H)
+    part = tl.program_id(1)
+    column = part * BLOCK_K + tl.arange(0, BLOCK_K)
+    d = tl.arange(0, 512)
+    index = tl.load(
+        indices + request.to(tl.int64) * INDEX_STRIDE + column,
+        column < WIDTH,
+        other=-1,
+    )
+    valid = (column < WIDTH) & (index >= 0) & (index < KEY_ROWS)
+    q = tl.load(
+        query + (request.to(tl.int64) * HEADS + head[:, None]) * 512 + d[None, :],
+        head[:, None] < HEADS,
+        other=0,
+    )
+    kv = tl.load(
+        keys + index[None, :].to(tl.int64) * 512 + d[:, None],
+        valid[None, :],
+        other=0,
+    )
+    scores = tl.dot(q, kv) * 512**-0.5
+    scores = tl.where(valid[None, :], scores, float("-inf"))
+    maximum = tl.max(scores, 1)
+    safe_maximum = tl.where(maximum == float("-inf"), 0.0, maximum)
+    probs = tl.exp(scores - safe_maximum[:, None])
+    total = tl.sum(probs, 1)
+    read = tl.dot(probs.to(q.dtype), tl.trans(kv))
+    row = ((request.to(tl.int64) * HEADS + head) * PARTS + part) * 514
+    tl.store(partial + row[:, None] + d[None, :], read, head[:, None] < HEADS)
+    tl.store(partial + row + 512, maximum, head < HEADS)
+    tl.store(partial + row + 513, total, head < HEADS)
+
+
+@triton.jit
+def _context_attention_reduce(
+    partial,
+    sink,
+    output,
+    HEADS: tl.constexpr,
+    PARTS: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    p = tl.arange(0, BLOCK_P)
+    d = tl.arange(0, 512)
+    maximum = tl.load(
+        partial + (row * PARTS + p) * 514 + 512,
+        p < PARTS,
+        other=float("-inf"),
+    )
+    total = tl.load(partial + (row * PARTS + p) * 514 + 513, p < PARTS, other=0)
+    sink_value = tl.load(sink + row % HEADS)
+    global_maximum = tl.maximum(tl.max(maximum, 0), sink_value)
+    global_maximum = tl.where(global_maximum == float("-inf"), 0.0, global_maximum)
+    scale = tl.exp(maximum - global_maximum)
+    denominator = tl.sum(scale * total, 0) + tl.exp(sink_value - global_maximum)
+    read = tl.load(
+        partial + (row * PARTS + p[:, None]) * 514 + d[None, :],
+        p[:, None] < PARTS,
+        other=0,
+    )
+    result = tl.sum(scale[:, None] * read, 0) / tl.maximum(denominator, 1e-20)
+    tl.store(output + row * 512 + d, result)
+
+
+def dfly_context_attention(query, keys, indices, sink):
+    """Split the fixed sparse context across CTAs for a single query per request."""
+    batch, heads, dim = query.shape
+    assert dim == 512 and query.is_contiguous() and keys.is_contiguous()
+    assert query.dtype == keys.dtype == torch.bfloat16
+    assert indices.shape[0] == batch and indices.stride(1) == 1
+    assert sink.numel() >= heads
+    width = indices.shape[1]
+    parts = triton.cdiv(width, 64)
+    partial = torch.empty(
+        (batch, heads, parts, 514), device=query.device, dtype=torch.float32
+    )
+    output = torch.empty_like(query)
+    _context_attention_partial[(batch * triton.cdiv(heads, 16), parts)](
+        query,
+        keys,
+        indices,
+        partial,
+        HEADS=heads,
+        WIDTH=width,
+        KEY_ROWS=keys.numel() // dim,
+        INDEX_STRIDE=indices.stride(0),
+        PARTS=parts,
+        BLOCK_H=16,
+        BLOCK_K=64,
+        num_warps=4,
+    )
+    _context_attention_reduce[(batch * heads,)](
+        partial,
+        sink,
+        output,
+        HEADS=heads,
+        PARTS=parts,
+        BLOCK_P=triton.next_power_of_2(parts),
+        num_warps=4,
+    )
+    return output
+
+
+@triton.jit
+def _norm_concat(
+    hidden,
+    embedding,
+    hidden_weight,
+    embed_weight,
+    output,
+    HIDDEN_STRIDE: tl.constexpr,
+    EMBED_STRIDE: tl.constexpr,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    side = tl.program_id(1)
+    d = tl.arange(0, BLOCK)
+    if side == 0:
+        value = tl.load(hidden + row * HIDDEN_STRIDE + d, d < DIM, other=0)
+        weight = tl.load(hidden_weight + d, d < DIM, other=0)
+    else:
+        value = tl.load(embedding + row * EMBED_STRIDE + d, d < DIM, other=0)
+        weight = tl.load(embed_weight + d, d < DIM, other=0)
+    value = value.to(tl.float32)
+    variance = tl.sum(value * value, 0) / DIM
+    normalized = value * tl.rsqrt(variance + EPS) * weight.to(tl.float32)
+    tl.store(output + row * (2 * DIM) + side * DIM + d, normalized, d < DIM)
+
+
+def dfly_norm_concat(hidden, embedding, hidden_weight, embed_weight, eps):
+    """Normalize both correction inputs directly into their concatenated buffer."""
+    batch, dim = hidden.shape
+    assert hidden.shape == embedding.shape
+    assert hidden.stride(1) == embedding.stride(1) == 1
+    output = torch.empty((batch, 2 * dim), device=hidden.device, dtype=hidden.dtype)
+    _norm_concat[(batch, 2)](
+        hidden,
+        embedding,
+        hidden_weight,
+        embed_weight,
+        output,
+        HIDDEN_STRIDE=hidden.stride(0),
+        EMBED_STRIDE=embedding.stride(0),
+        DIM=dim,
+        EPS=eps,
+        BLOCK=triton.next_power_of_2(dim),
+        num_warps=4,
         enable_fp_fusion=False,
     )
     return output

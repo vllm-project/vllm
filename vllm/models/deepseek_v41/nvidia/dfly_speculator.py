@@ -7,8 +7,10 @@ from copy import copy
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS
+from vllm.distributed import get_dp_group
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
@@ -21,7 +23,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     share_target_lm_head,
 )
 
-from .dfly import DFlyDeepseekV41DraftModel, DFlyQuantConfig
+from .dfly import DFlyDeepseekV41DraftModel, DFlyQuantConfig, dfly_dp_top_tokens
 from .ops.dfly import gather_dfly_context, map_dfly_replay_rows
 
 logger = init_logger(__name__)
@@ -228,6 +230,33 @@ class DeepseekV41DFlySpeculator(HYV4DFlySpeculator):
         config.kernel_config = copy(config.kernel_config)
         if config.kernel_config.moe_backend in MEGA_MOE_BACKENDS:
             config.kernel_config.moe_backend = "auto"
+        parallel = config.parallel_config
+        self._use_dp_head = (
+            parallel.enable_expert_parallel
+            and parallel.tensor_parallel_size == 1
+            and parallel.data_parallel_size > 1
+            and parallel.data_parallel_size == parallel.data_parallel_size_local
+            and not envs.VLLM_BATCH_INVARIANT
+            and vllm_config.model_config.head_dtype in (torch.bfloat16, torch.float32)
+        )
+
+    def _sample_step(self, step, hidden):
+        # The MoE draft synchronizes padded batch sizes, including idle ranks.
+        # Large batches amortize the replicated head's bandwidth already.
+        if (
+            self._use_dp_head
+            and self.draft_logits is None
+            and hidden.shape[0] <= 16
+            and hidden.shape[0] * self.dp_size <= 128
+        ):
+            return dfly_dp_top_tokens(
+                hidden,
+                self.model.lm_head.weight,
+                self.model.logits_processor.org_vocab_size,
+                self.model.logits_processor.head_dtype,
+                get_dp_group(),
+            )
+        return super()._sample_step(step, hidden)
 
     def load_draft_model(self, target_model, target_attn_layer_names):
         config = self._draft_vllm_config
@@ -237,6 +266,12 @@ class DeepseekV41DFlySpeculator(HYV4DFlySpeculator):
         config.quant_config = (
             DFlyQuantConfig.from_config(hf_quant) if hf_quant else None
         )
+        spec = self.vllm_config.speculative_config
+        assert spec is not None
+        if spec.quantization == "mxfp8":
+            if not isinstance(config.quant_config, DFlyQuantConfig):
+                raise ValueError("DFly2 correction MXFP8 requires native MXFP4 experts")
+            config.quant_config.correction_fp8 = True
         draft = get_model(
             vllm_config=config,
             model_config=self.draft_model_config,
