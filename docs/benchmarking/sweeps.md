@@ -107,6 +107,9 @@ Both options are also supported by `vllm bench sweep serve_workload`.
 A fully cached workload sweep can rebuild its summary without starting a model
 server. Missing, failed, or invalid results, including a requested warmup,
 require server startup for the affected workload plan.
+Workload results with missing, nonnumeric, nonfinite, or negative
+`request_throughput` (or `mean_e2el_ms` when exploring `max_concurrency`) are
+rerun rather than reused.
 In either sweep mode, an unrecovered built-in reset failure stops measurements
 on the current server. With `--continue-on-error`, the sweep then starts the next
 server configuration; without it, the error stops the sweep.

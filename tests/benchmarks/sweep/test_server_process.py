@@ -417,6 +417,38 @@ def test_cached_workload_resume_needs_no_server(
     repaired = explore_combs_workloads(**kwargs)
     pd.testing.assert_frame_equal(repaired, original, check_exact=True)
 
+    endpoint = next(output.rglob(f"*WL--{workload_var}=1/run=0.json"))
+    valid_endpoint = json.loads(endpoint.read_text())
+    metric = (
+        "mean_e2el_ms" if workload_var == "max_concurrency" else "request_throughput"
+    )
+    for invalid_metric in (None, "invalid", float("nan"), float("inf"), -1):
+        invalid_endpoint = dict(valid_endpoint)
+        if invalid_metric is None:
+            del invalid_endpoint["request_throughput"]
+        else:
+            invalid_endpoint[metric] = invalid_metric
+        endpoint.write_text(json.dumps(invalid_endpoint))
+        before_repair = events.read_text().splitlines()
+        repaired = explore_combs_workloads(**kwargs)
+        pd.testing.assert_frame_equal(repaired, original, check_exact=True)
+        assert json.loads(endpoint.read_text()) == valid_endpoint
+        repair_events = [
+            json.loads(line)
+            for line in events.read_text().splitlines()[len(before_repair) :]
+        ]
+        assert repair_events == (
+            [["start", "false"], ["inference", "false"]] + [["reset", "false"]] * 3
+        )
+        assert not list(output.rglob("*.failure.json"))
+
+    script.rename(offline)
+    before = events.read_text()
+    pd.testing.assert_frame_equal(
+        explore_combs_workloads(**kwargs), original, check_exact=True
+    )
+    assert events.read_text() == before
+
 
 def test_resume_after_interruption_runs_missing_measurements(tmp_path, sweep_commands):
     """A partial summary cannot certify completion after a retry is interrupted."""
