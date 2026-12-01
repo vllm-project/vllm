@@ -40,6 +40,7 @@ from transformers.models.whisper import WhisperFeatureExtractor
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import ModalityData, MultiModalDataDict
+from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     AudioItem,
@@ -60,7 +61,6 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
 )
-from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.multimodal.processing.processor import HFMultiModalInputs
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -312,8 +312,8 @@ class Qwen2AudioEncoder(nn.Module):
 
     The checkpoint layout matches `transformers`' `Qwen2AudioEncoder`; only the
     forward differs: valid frames are packed into a single sequence and
-    attention is bounded per item by `cu_seqlens`, so padded frames are never
-    computed past the longest valid clip.
+    attention is bounded per item by `cu_seqlens`, so padding frames are never
+    computed.
     """
 
     def __init__(self, config: Qwen2AudioConfig) -> None:
@@ -367,7 +367,7 @@ class Qwen2AudioEncoder(nn.Module):
         if time_extent > self.max_source_positions:
             raise ValueError(
                 f"Qwen2-Audio expects at most {self.max_source_positions * 2} "
-                f"mel frames, got {max(length_list) * 2}"
+                f"mel frames, got {max(length_list)}"
             )
         cu_seqlens = lengths_to_cu_seqlens(feat_lengths, input_features.device)
         position_ids = packed_position_ids(

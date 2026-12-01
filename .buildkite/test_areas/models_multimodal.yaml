@@ -14,6 +14,7 @@ steps:
   commands:
     - pytest -v -s models/multimodal/generation/test_common.py -m core_model -k "qwen2"
     - pytest -v -s models/multimodal/generation/test_ultravox.py -m core_model
+    - pytest -v -s models/multimodal/test_qwen2_audio_encoder.py
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Multimodal Models (Standard) 1: qwen2"
