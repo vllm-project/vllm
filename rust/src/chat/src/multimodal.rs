@@ -480,26 +480,6 @@ struct PreparedItem {
     mm_hash: String,
 }
 
-#[cfg(test)]
-fn keyed_sources<Source>(
-    media: Vec<Source>,
-    uuids: Vec<Option<String>>,
-    content_hash: impl Fn(&Source) -> &str,
-) -> Vec<(Source, String)> {
-    // Like Python, tag the cache key with its source, so a client
-    // `uuid` spelled like another item's content hash cannot hit
-    // that item's entries in the engine's caches.
-    izip!(media, uuids)
-        .map(|(source, uuid)| {
-            let key = match uuid {
-                Some(uuid) => format!("uuid:{uuid}"),
-                None => format!("content:{}", content_hash(&source)),
-            };
-            (source, key)
-        })
-        .collect()
-}
-
 impl MultimodalModelInfo {
     /// Load and resolve multimodal support from model files.
     ///
@@ -1245,10 +1225,10 @@ impl MultimodalModelInfo {
             );
         }
         if !fetched.videos.is_empty() {
-            prepared.push(self.prepare_videos_raw(fetched.videos, model_dtype, mm_cache).await?);
+            prepared.push(self.prepare_videos(fetched.videos, model_dtype, mm_cache).await?);
         }
         if !fetched.audios.is_empty() {
-            prepared.push(self.prepare_audios_raw(fetched.audios, mm_cache).await?);
+            prepared.push(self.prepare_audios(fetched.audios, mm_cache).await?);
         }
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
@@ -1826,6 +1806,18 @@ mod tests {
         assert_ne!(transparent, encoder_input([0, 0, 0, 255]).await);
     }
 
+    pub(super) fn kimi_k3_info() -> MultimodalModelInfo {
+        test_info(
+            "kimi_k3",
+            serde_json::json!({"model_type": "kimi_k3", "media_placeholder_token_id": 163_605}),
+            TestTokenizer::new()
+                .with_regular_token("<|media_begin|>", 163_602)
+                .with_regular_token("<|media_content|>", 163_603)
+                .with_regular_token("<|media_end|>", 163_604)
+                .with_regular_token("<|media_pad|>", 163_605),
+        )
+    }
+
     /// A processor that handles the alpha channel itself gets the image as
     /// decoded; every other one gets it composited over white.
     #[tokio::test]
@@ -1837,18 +1829,9 @@ mod tests {
                 ::image::ImageFormat::Png,
             )
             .unwrap();
-        let kimi_k3_info = test_info(
-            "kimi_k3",
-            serde_json::json!({"model_type": "kimi_k3", "media_placeholder_token_id": 163605}),
-            TestTokenizer::new()
-                .with_regular_token("<|media_begin|>", 163602)
-                .with_regular_token("<|media_content|>", 163603)
-                .with_regular_token("<|media_end|>", 163604)
-                .with_regular_token("<|media_pad|>", 163605),
-        );
         for (info, expected) in [
             (qwen3_vl_info(), TransparencyPolicy::CompositeOverWhite),
-            (kimi_k3_info, TransparencyPolicy::KeepAlpha),
+            (kimi_k3_info(), TransparencyPolicy::KeepAlpha),
         ] {
             let media = MediaContentPart::ImageData {
                 data: png.clone(),
@@ -2392,8 +2375,18 @@ mod tests {
             AudioSource::InlineBytes,
             "audio".to_owned(),
         ));
-        let prepared = info.prepare_audios(vec![audio], vec![None], None).await.unwrap();
-        assert_eq!(prepared.replacements[0].tokens, [201463, 200038, 201464]);
+        let audio_support = info.audio.as_ref().unwrap();
+        let preprocessed = info.preprocess_audios(audio_support, &[audio]).await.unwrap();
+        let (replacements, _) = audio_support
+            .spec
+            .build_batch(
+                &info.context,
+                preprocessed,
+                vec!["content:audio".to_owned()],
+                ModelDtype::Float32,
+            )
+            .unwrap();
+        assert_eq!(replacements[0].tokens, [201463, 200038, 201464]);
 
         let frame_len = 3 * 28 * 28;
         let video = DecodedRgbVideo::new(
@@ -2414,12 +2407,16 @@ mod tests {
             "video".to_owned(),
             2.0,
         ));
-        let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+        let (replacement, _) = info
+            .preprocess_video_item(
+                info.video.as_ref().unwrap(),
+                clip,
+                "content:video".to_owned(),
+                ModelDtype::Float32,
+            )
             .await
             .unwrap();
-        let token_ids =
-            prepared.replacements[0].tokens.iter().map(|&id| id as u32).collect::<Vec<_>>();
+        let token_ids = replacement.tokens.iter().map(|&id| id as u32).collect::<Vec<_>>();
         // Two frames uniformly sampled at 2 fps with temporal_patch_size=2
         // form one clip whose first frame is stamped at 0/2.0 = 0.00s.
         assert_eq!(
@@ -2606,7 +2603,7 @@ mod tests {
         );
 
         let error = info
-            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32, None)
+            .prepare_videos(Vec::new(), ModelDtype::Float32, None)
             .await
             .err()
             .expect("video input should be rejected");
@@ -2615,7 +2612,7 @@ mod tests {
         // The checkpoint does not declare audio, so the model itself does not
         // take it.
         let error = info
-            .prepare_audios(Vec::new(), Vec::new(), None)
+            .prepare_audios(Vec::new(), None)
             .await
             .err()
             .expect("audio input should be rejected");
@@ -3202,9 +3199,10 @@ mod tests {
     }
 
     /// The connector's container decode needs a real video file, so the
-    /// in-process harness feeds `prepare_videos` a synthesized clip directly
-    /// (the same reach the muse_spark and GLM video tests use) and then runs
-    /// the shared prompt-expansion step, covering everything but the fetch.
+    /// in-process harness feeds `preprocess_video_item` a synthesized clip
+    /// directly (the same reach the muse_spark and GLM video tests use) and
+    /// then runs the shared prompt-expansion step, covering everything but
+    /// the fetch.
     #[tokio::test]
     async fn hy4_vl_video_preprocessing_stamps_frames_and_builds_engine_features() {
         use ::image::{DynamicImage, Rgb, RgbImage};
@@ -3221,10 +3219,22 @@ mod tests {
             "clip".to_string(),
             2.0,
         ));
-        let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+        let support = info.video.as_ref().unwrap();
+        let (replacement, item) = info
+            .preprocess_video_item(
+                support,
+                clip,
+                "content:clip".to_string(),
+                ModelDtype::Float32,
+            )
             .await
             .unwrap();
+        let prepared = PreparedMedia::from_preprocessed(
+            Modality::Video,
+            support.placeholder.clone(),
+            vec![replacement],
+            vec![item],
+        );
 
         // 512x512 frames survive adaptive_resize; each frame's 32x32 patch
         // grid merges to 16 x (16 + 1 newline) = 272 embed tokens, and the

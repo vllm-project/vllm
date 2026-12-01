@@ -27,7 +27,7 @@ impl MultimodalModelInfo {
         skip_all,
         fields(stage = "preprocess_audio")
     )]
-    pub(super) async fn prepare_audios_raw(
+    pub(super) async fn prepare_audios(
         &self,
         sources: Vec<(RawMediaInput<AudioSource>, String)>,
         mm_cache: Option<&MmProcessorCache>,
@@ -66,38 +66,8 @@ impl MultimodalModelInfo {
         .await
     }
 
-    /// Preprocess fetched audio clips as one batch and build per-item features.
-    #[cfg(test)]
-    pub(super) async fn prepare_audios(
-        &self,
-        clips: Vec<Arc<AudioClip>>,
-        uuids: Vec<Option<String>>,
-        mm_cache: Option<&MmProcessorCache>,
-    ) -> Result<PreparedMedia> {
-        let support = self
-            .audio
-            .as_ref()
-            .ok_or_else(|| self.unsupported_modality(MmModality::Audio))?;
-
-        let sources = super::keyed_sources(clips, uuids, |media| &media.hash);
-        self.prepare_media(
-            Modality::Audio,
-            &support.placeholder,
-            sources,
-            mm_cache,
-            async |misses| {
-                let (clips, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
-                let preprocessed = self.preprocess_audios(support, &clips).await?;
-                support
-                    .spec
-                    .build_batch(&self.context, preprocessed, hashes, ModelDtype::Float32)
-            },
-        )
-        .await
-    }
-
     /// Run CPU-heavy audio preprocessing in a blocking task.
-    async fn preprocess_audios(
+    pub(super) async fn preprocess_audios(
         &self,
         support: &AudioModalitySupport,
         clips: &[Arc<AudioClip>],
@@ -372,7 +342,7 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios_raw(fetched.audios, None).await.unwrap();
+        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         assert!(
@@ -416,7 +386,7 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios_raw(fetched.audios, None).await.unwrap();
+        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         // Every replacement token is the soft placeholder; the typed

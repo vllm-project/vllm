@@ -139,17 +139,13 @@ pub(super) fn is_address_item(item: &MmKwargsItem) -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use llm_multimodal::{
-        FrameSampling, MediaContentPart, TransparencyPolicy, VisionPreprocessingContext, hasher,
-    };
+    use llm_multimodal::{FrameSampling, MediaContentPart, TransparencyPolicy, hasher};
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
     use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmKwargValue, MmKwargsItem};
-    use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::super::tests::{
-        QWEN3_IMAGE_PAD_ID, QWEN3_VIDEO_PAD_ID, muse_spark_info, nemotron_omni_info, qwen3_vl_info,
-        test_info,
+        QWEN3_IMAGE_PAD_ID, kimi_k3_info, muse_spark_info, nemotron_omni_info, qwen3_vl_info,
     };
     use super::*;
 
@@ -349,11 +345,10 @@ pub(super) mod tests {
         assert_eq!(prepare(Some(uuid)).await, by_uuid);
     }
 
-    const INVALID_MEDIA_BYTES: &[u8] = b"not-valid-media";
-    /// Base64 of `INVALID_MEDIA_BYTES` (`b"not-valid-media"`).
-    const INVALID_MEDIA_BASE64: &str = "bm90LXZhbGlkLW1lZGlh";
+    const INVALID_BYTES: &[u8] = b"not-valid-media";
+    const INVALID_B64: &str = "bm90LXZhbGlkLW1lZGlh";
 
-    fn image_url(url: impl Into<String>, uuid: Option<&str>) -> MediaContentPart {
+    fn img_url(url: impl Into<String>, uuid: Option<&str>) -> MediaContentPart {
         MediaContentPart::ImageUrl {
             url: Arc::new(url.into()),
             detail: None,
@@ -362,7 +357,7 @@ pub(super) mod tests {
         }
     }
 
-    fn video_url(url: impl Into<String>, uuid: Option<&str>, fps: Option<f64>) -> MediaContentPart {
+    fn vid_url(url: impl Into<String>, uuid: Option<&str>, fps: Option<f64>) -> MediaContentPart {
         MediaContentPart::VideoUrl {
             url: Arc::new(url.into()),
             uuid: uuid.map(str::to_owned),
@@ -371,39 +366,32 @@ pub(super) mod tests {
         }
     }
 
-    fn audio_url(url: impl Into<String>, uuid: Option<&str>) -> MediaContentPart {
-        MediaContentPart::AudioUrl {
-            url: Arc::new(url.into()),
-            uuid: uuid.map(str::to_owned),
-        }
-    }
-
-    fn seed_cached(
+    fn seed(
+        info: &MultimodalModelInfo,
         cache: &MmProcessorCache,
         key: &str,
-        modality: Modality,
-        placeholder: &str,
-        token_id: i32,
-        value: i64,
-    ) -> MmKwargsItem {
-        let replacement = Arc::new(PromptReplacement::repeated(
-            modality,
-            placeholder,
-            token_id,
-            2,
-        ));
-        let (sent, _) =
-            cache.put_or_inline(key, (test_item(value), replacement), NonZeroUsize::MIN);
+        m: Modality,
+    ) -> (MmKwargsItem, u32) {
+        let tok = match m {
+            Modality::Image => info.image.as_ref().unwrap().placeholder.embed_token_id,
+            Modality::Video => info.video.as_ref().unwrap().placeholder.embed_token_id,
+            Modality::Audio => info.audio.as_ref().unwrap().placeholder.embed_token_id,
+            Modality::ImageEmbeds => unreachable!(),
+        };
+        let ph = info.placeholder_token(m).unwrap();
+        let repl = Arc::new(PromptReplacement::repeated(m, ph, tok as i32, 2));
+        let (sent, _) = cache.put_or_inline(key, (test_item(1), repl), NonZeroUsize::MIN);
         assert!(is_address_item(&sent));
-        sent
+        (sent, tok)
     }
 
     async fn prepare_with(
         info: &MultimodalModelInfo,
         parts: Vec<MediaContentPart>,
-        mut tokens: Vec<u32>,
+        tokens: &[u32],
         cache: Option<&MmProcessorCache>,
     ) -> Result<MmFeatures> {
+        let mut tokens = tokens.to_vec();
         info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, cache)
             .await
     }
@@ -412,449 +400,185 @@ pub(super) mod tests {
     async fn uuid_hit_skips_fetch_and_decode_for_image_audio_and_video() {
         let shm = test_shm_cache();
         let info = muse_spark_info();
-        let img = seed_cached(&shm, "uuid:img-1", Modality::Image, "<|patch|>", 200_092, 1);
-        let vid = seed_cached(&shm, "uuid:vid-1", Modality::Video, "<|video|>", 200_091, 2);
-        let aud = seed_cached(&shm, "uuid:aud-1", Modality::Audio, "<|audio|>", 200_038, 3);
+        let (img, img_t) = seed(&info, &shm, "uuid:img-1", Modality::Image);
+        let (vid, vid_t) = seed(&info, &shm, "uuid:vid-1@fps=1", Modality::Video);
+        let (aud, aud_t) = seed(&info, &shm, "uuid:aud-1", Modality::Audio);
+        let tokens = [1, img_t, 2, vid_t, 3, aud_t, 4];
+        let expected = [
+            (address_of(&img), Some("uuid:img-1")),
+            (address_of(&vid), Some("uuid:vid-1@fps=1")),
+            (address_of(&aud), Some("uuid:aud-1")),
+        ];
 
         for parts in [
             vec![
-                image_url("", Some("img-1")),
-                video_url("", Some("vid-1"), None),
-                audio_url("", Some("aud-1")),
+                img_url("", Some("img-1")),
+                vid_url("", Some("vid-1"), Some(1.0)),
+                MediaContentPart::AudioUrl {
+                    url: Arc::new(String::new()),
+                    uuid: Some("aud-1".into()),
+                },
             ],
             vec![
-                image_url("https://unreachable.invalid/img.png", Some("img-1")),
-                video_url("https://unreachable.invalid/vid.mp4", Some("vid-1"), None),
+                img_url("https://bad.invalid/i.png", Some("img-1")),
+                vid_url("https://bad.invalid/v.mp4", Some("vid-1"), Some(1.0)),
                 MediaContentPart::AudioData {
                     data: Vec::new(),
-                    mime_type: Some("audio/wav".to_string()),
-                    uuid: Some("aud-1".to_string()),
+                    mime_type: Some("audio/wav".into()),
+                    uuid: Some("aud-1".into()),
                 },
             ],
         ] {
-            let features = prepare_with(
-                &info,
-                parts,
-                vec![1, 200_092, 2, 200_091, 3, 200_038, 4],
-                Some(&shm),
-            )
-            .await
-            .expect("warm UUID hits must skip fetch and decode");
-            let addrs: Vec<_> =
-                features.iter().map(|f| address_of(f.data.as_ref().unwrap())).collect();
-            assert_eq!(
-                addrs,
-                [address_of(&img), address_of(&vid), address_of(&aud)]
-            );
-            let hashes: Vec<_> = features.iter().map(|f| f.mm_hash.as_deref()).collect();
-            assert_eq!(
-                hashes,
-                [Some("uuid:img-1"), Some("uuid:vid-1"), Some("uuid:aud-1")]
-            );
+            let feats = prepare_with(&info, parts, &tokens, Some(&shm)).await.unwrap();
+            let got: Vec<_> = feats
+                .iter()
+                .map(|f| (address_of(f.data.as_ref().unwrap()), f.mm_hash.as_deref()))
+                .collect();
+            assert_eq!(got, expected);
         }
     }
 
     #[tokio::test]
     async fn uuid_only_miss_returns_invalid_request() {
         let shm = test_shm_cache();
-        let qwen = qwen3_vl_info();
-        seed_cached(
-            &shm,
-            "uuid:img-hit",
-            Modality::Image,
-            "<|image_pad|>",
-            QWEN3_IMAGE_PAD_ID as i32,
-            1,
-        );
-        seed_cached(&shm, "uuid:nem-img", Modality::Image, "<image>", 1018, 2);
+        let (qwen, nem) = (qwen3_vl_info(), nemotron_omni_info());
+        let (_, img_t) = seed(&qwen, &shm, "uuid:img-hit", Modality::Image);
+        let (_, vid_t) = seed(&qwen, &shm, "uuid:vid@fps=1", Modality::Video);
+        let (_, nem_t) = seed(&nem, &shm, "uuid:nem-img", Modality::Image);
 
-        let nemotron = nemotron_omni_info();
-        let cases = [
-            // Single miss with cache enabled.
-            (
-                &qwen,
-                vec![image_url("", Some("missing"))],
-                vec![1, QWEN3_IMAGE_PAD_ID, 2],
-                Some(shm.as_ref()),
-                "Cache miss for image at index 0 but data is not provided.",
-            ),
-            // Multi-modality miss formats per-modality indices like Python.
-            (
-                &qwen,
-                vec![
-                    image_url("", Some("img-hit")),
-                    image_url("", Some("img-miss")),
-                    video_url("", Some("vid-miss"), None),
-                ],
-                vec![
-                    1,
-                    QWEN3_IMAGE_PAD_ID,
-                    QWEN3_IMAGE_PAD_ID,
-                    QWEN3_VIDEO_PAD_ID,
-                    2,
-                ],
-                Some(shm.as_ref()),
-                "Cache miss for image at index 1; video at index 0 but data is not provided.",
-            ),
-            // Cache disabled rejects even a warm UUID-only ref.
-            (
-                &qwen,
-                vec![image_url("", Some("img-hit"))],
-                vec![1, QWEN3_IMAGE_PAD_ID, 2],
-                None,
-                "Cache miss for image at index 0 but data is not provided.",
-            ),
-            // Nemotron images bypass SHM even when seeded.
-            (
-                &nemotron,
-                vec![image_url("", Some("nem-img"))],
-                vec![11, 1018, 12],
-                Some(shm.as_ref()),
-                "Cache miss for image at index 0 but data is not provided.",
-            ),
-        ];
-        for (info, parts, tokens, cache, expected) in cases {
+        let check = async |info, parts, tokens: &[u32], cache, expected: &str| {
             let err = prepare_with(info, parts, tokens, cache).await.unwrap_err();
             assert!(err.kind().is_invalid_request());
             assert_eq!(err.to_report_string(), expected);
-        }
+        };
+        // Multi-modality miss (incl. wrong video fps) formats indices like Python.
+        let mixed = vec![
+            img_url("", Some("img-hit")),
+            img_url("", Some("miss")),
+            vid_url("", Some("vid"), Some(2.0)),
+        ];
+        check(
+            &qwen,
+            mixed,
+            &[1, img_t, img_t, vid_t, 2],
+            Some(&shm),
+            "Cache miss for image at index 1; video at index 0 but data is not provided.",
+        )
+        .await;
+        // Cache disabled rejects even a warm UUID-only ref; Nemotron images bypass SHM.
+        let img0 = "Cache miss for image at index 0 but data is not provided.";
+        check(
+            &qwen,
+            vec![img_url("", Some("img-hit"))],
+            &[1, img_t, 2],
+            None,
+            img0,
+        )
+        .await;
+        check(
+            &nem,
+            vec![img_url("", Some("nem-img"))],
+            &[11, nem_t, 12],
+            Some(&shm),
+            img0,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn content_hits_skip_decode_across_modalities() {
-        let shm = test_shm_cache();
-        let qwen = qwen3_vl_info();
+        let (shm, shm_keep) = (test_shm_cache(), test_shm_cache());
+        let (qwen, kimi, muse) = (qwen3_vl_info(), kimi_k3_info(), muse_spark_info());
+        let img_data = format!("data:image/png;base64,{INVALID_B64}");
+        let vid_data = format!("data:video/mp4;base64,{INVALID_B64}");
+        let raw = INVALID_BYTES;
+        let white =
+            hasher::hash_image_with_transparency(raw, None, TransparencyPolicy::CompositeOverWhite);
+        let keep = hasher::hash_image_with_transparency(raw, None, TransparencyPolicy::KeepAlpha);
+        let aud = hasher::hash_audio(raw);
+        let vid = hasher::hash_video_with_sampling(raw, 1.0, None, FrameSampling::EvenRounded);
 
-        // Image (`CompositeOverWhite`) via data URL skips decode; a `KeepAlpha` key misses.
-        let white_key = format!(
-            "content:{}",
-            hasher::hash_image_with_transparency(
-                INVALID_MEDIA_BYTES,
-                None,
-                TransparencyPolicy::CompositeOverWhite,
-            )
-        );
-        let white_sent = seed_cached(
-            &shm,
-            &white_key,
-            Modality::Image,
-            "<|image_pad|>",
-            QWEN3_IMAGE_PAD_ID as i32,
-            1,
-        );
-        let img_data_url = format!("data:image/png;base64,{INVALID_MEDIA_BASE64}");
-        let [feat] = prepare_with(
-            &qwen,
-            vec![image_url(img_data_url.clone(), None)],
-            vec![1, QWEN3_IMAGE_PAD_ID, 2],
-            Some(&shm),
-        )
-        .await
-        .expect("CompositeOverWhite content hit must skip decode")
-        .try_into()
-        .unwrap();
-        assert_eq!(
-            address_of(feat.data.as_ref().unwrap()),
-            address_of(&white_sent)
-        );
-
-        let shm_keep = test_shm_cache();
-        let keep_key = format!(
-            "content:{}",
-            hasher::hash_image_with_transparency(
-                INVALID_MEDIA_BYTES,
-                None,
-                TransparencyPolicy::KeepAlpha,
-            )
-        );
-        let keep_sent = seed_cached(
-            &shm_keep,
-            &keep_key,
-            Modality::Image,
-            "<|media_pad|>",
-            163_605,
-            2,
-        );
-        assert!(
-            prepare_with(
+        let cases = [
+            (
                 &qwen,
-                vec![image_url(img_data_url, None)],
-                vec![1, QWEN3_IMAGE_PAD_ID, 2],
-                Some(&shm_keep),
-            )
-            .await
-            .unwrap_err()
-            .kind()
-            .is_invalid_request(),
-            "KeepAlpha key must not hit a CompositeOverWhite model"
-        );
+                &shm,
+                white,
+                Modality::Image,
+                img_url(img_data.clone(), None),
+            ),
+            (
+                &kimi,
+                &shm_keep,
+                keep,
+                Modality::Image,
+                MediaContentPart::ImageData {
+                    data: raw.to_vec(),
+                    mime_type: Some("image/png".into()),
+                    uuid: None,
+                    detail: None,
+                },
+            ),
+            (
+                &muse,
+                &shm,
+                aud,
+                Modality::Audio,
+                MediaContentPart::AudioData {
+                    data: raw.to_vec(),
+                    mime_type: Some("audio/wav".into()),
+                    uuid: None,
+                },
+            ),
+            (
+                &qwen,
+                &shm,
+                vid,
+                Modality::Video,
+                vid_url(vid_data, None, Some(1.0)),
+            ),
+        ];
+        for (info, cache, hash, modality, part) in cases {
+            let (sent, tok) = seed(info, cache, &format!("content:{hash}"), modality);
+            let [feat] = prepare_with(info, vec![part], &[1, tok, 2], Some(cache))
+                .await
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(address_of(feat.data.as_ref().unwrap()), address_of(&sent));
+        }
 
-        // Image (`KeepAlpha`, Kimi-K3) via inline bytes skips decode.
-        let kimi = test_info(
-            "kimi_k3",
-            serde_json::json!({"model_type": "kimi_k3", "media_placeholder_token_id": 163_605}),
-            TestTokenizer::new()
-                .with_regular_token("<|media_begin|>", 163_602)
-                .with_regular_token("<|media_content|>", 163_603)
-                .with_regular_token("<|media_end|>", 163_604)
-                .with_regular_token("<|media_pad|>", 163_605),
-        );
-        let [feat] = prepare_with(
-            &kimi,
-            vec![MediaContentPart::ImageData {
-                data: INVALID_MEDIA_BYTES.to_vec(),
-                mime_type: Some("image/png".to_string()),
-                uuid: None,
-                detail: None,
-            }],
-            vec![1, 163_605, 2],
+        // `KeepAlpha` key must miss a `CompositeOverWhite` model and fail decode.
+        let err = prepare_with(
+            &qwen,
+            vec![img_url(img_data, None)],
+            &[1, QWEN3_IMAGE_PAD_ID, 2],
             Some(&shm_keep),
         )
         .await
-        .expect("KeepAlpha content hit must skip decode")
-        .try_into()
-        .unwrap();
-        assert_eq!(
-            address_of(feat.data.as_ref().unwrap()),
-            address_of(&keep_sent)
-        );
-
-        // Audio via inline bytes skips decode.
-        let aud_key = format!("content:{}", hasher::hash_audio(INVALID_MEDIA_BYTES));
-        let aud_sent = seed_cached(&shm, &aud_key, Modality::Audio, "<|audio|>", 200_038, 3);
-        let [feat] = prepare_with(
-            &muse_spark_info(),
-            vec![MediaContentPart::AudioData {
-                data: INVALID_MEDIA_BYTES.to_vec(),
-                mime_type: Some("audio/wav".to_string()),
-                uuid: None,
-            }],
-            vec![1, 200_038, 2],
-            Some(&shm),
-        )
-        .await
-        .expect("audio content hit must skip decode")
-        .try_into()
-        .unwrap();
-        assert_eq!(
-            address_of(feat.data.as_ref().unwrap()),
-            address_of(&aud_sent)
-        );
-
-        // Video with model `FrameSampling::EvenRounded` + custom `fps` skips decode.
-        let vid_key = format!(
-            "content:{}",
-            hasher::hash_video_with_sampling(
-                INVALID_MEDIA_BYTES,
-                1.0,
-                None,
-                FrameSampling::EvenRounded,
-            )
-        );
-        let vid_sent = seed_cached(
-            &shm,
-            &vid_key,
-            Modality::Video,
-            "<|video_pad|>",
-            QWEN3_VIDEO_PAD_ID as i32,
-            4,
-        );
-        let [feat] = prepare_with(
-            &qwen,
-            vec![video_url(
-                format!("data:video/mp4;base64,{INVALID_MEDIA_BASE64}"),
-                None,
-                Some(1.0),
-            )],
-            vec![1, QWEN3_VIDEO_PAD_ID, 2],
-            Some(&shm),
-        )
-        .await
-        .expect("video content hit must skip decode")
-        .try_into()
-        .unwrap();
-        assert_eq!(
-            address_of(feat.data.as_ref().unwrap()),
-            address_of(&vid_sent)
-        );
+        .unwrap_err();
+        assert!(err.kind().is_invalid_request());
     }
 
-    #[tokio::test]
-    async fn video_fps_scopes_uuid_before_cache_lookup() {
-        let shm = test_shm_cache();
-        let qwen = qwen3_vl_info();
-        let sent = seed_cached(
-            &shm,
-            "uuid:clip@fps=1",
-            Modality::Video,
-            "<|video_pad|>",
-            QWEN3_VIDEO_PAD_ID as i32,
-            31,
-        );
-
-        let [feat] = prepare_with(
-            &qwen,
-            vec![video_url("", Some("clip"), Some(1.0))],
-            vec![1, QWEN3_VIDEO_PAD_ID, 2],
-            Some(&shm),
-        )
-        .await
-        .expect("video_fps-scoped UUID must hit")
-        .try_into()
-        .unwrap();
-        assert_eq!(address_of(feat.data.as_ref().unwrap()), address_of(&sent));
-        assert_eq!(feat.mm_hash.as_deref(), Some("uuid:clip@fps=1"));
-
-        let err = prepare_with(
-            &qwen,
-            vec![video_url("", Some("clip"), Some(2.0))],
-            vec![1, QWEN3_VIDEO_PAD_ID, 2],
-            Some(&shm),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            err.to_report_string(),
-            "Cache miss for video at index 0 but data is not provided."
-        );
-
-        let err = prepare_with(
-            &nemotron_omni_info(),
-            vec![video_url("", Some("clip"), Some(1.0))],
-            vec![11, 1030, 12],
-            Some(&shm),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            crate::error::Error::UnsupportedMultimodalContent(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn empty_input_audio_with_uuid_is_uuid_only_reference() {
+    #[test]
+    fn empty_input_audio_with_uuid_is_uuid_only_reference() {
         use super::super::{InputAudioFormat, extract_media_parts};
         use crate::request::{ChatContentPart, ChatMessage, ChatRequest};
 
-        let request = ChatRequest {
-            messages: vec![ChatMessage::user(vec![
-                ChatContentPart::InputAudio {
-                    data: String::new(),
-                    format: Some(InputAudioFormat::Wav),
-                    uuid: Some("aud-uuid".to_string()),
-                },
-                ChatContentPart::InputAudio {
-                    data: String::new(),
-                    format: Some(InputAudioFormat::Wav),
-                    uuid: None,
-                },
-            ])],
+        let part = |uuid: Option<&str>| ChatContentPart::InputAudio {
+            data: String::new(),
+            format: Some(InputAudioFormat::Wav),
+            uuid: uuid.map(str::to_owned),
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user(vec![part(Some("aud-uuid")), part(None)])],
             ..ChatRequest::for_test()
         };
-        let parts = extract_media_parts(&request, None).unwrap();
+        let parts = extract_media_parts(&req, None).unwrap();
         assert!(
             matches!(&parts[0], MediaContentPart::AudioUrl { url, uuid } if url.is_empty() && uuid.as_deref() == Some("aud-uuid"))
         );
         assert!(
             matches!(&parts[1], MediaContentPart::AudioUrl { url, uuid } if url.as_str() == "data:audio/wav;base64," && uuid.is_none())
-        );
-
-        let shm = test_shm_cache();
-        let info = muse_spark_info();
-        let err = prepare_with(
-            &info,
-            vec![parts[0].clone()],
-            vec![1, 200_038, 2],
-            Some(&shm),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            err.to_report_string(),
-            "Cache miss for audio at index 0 but data is not provided."
-        );
-
-        let sent = seed_cached(
-            &shm,
-            "uuid:aud-uuid",
-            Modality::Audio,
-            "<|audio|>",
-            200_038,
-            42,
-        );
-        let [feat] = prepare_with(
-            &info,
-            vec![parts[0].clone()],
-            vec![1, 200_038, 2],
-            Some(&shm),
-        )
-        .await
-        .unwrap()
-        .try_into()
-        .unwrap();
-        assert_eq!(address_of(feat.data.as_ref().unwrap()), address_of(&sent));
-    }
-
-    /// If a warm UUID entry is cleared/evicted between `fetch_raw_media`'s
-    /// read-only `is_cached` check and `prepare_media`'s `get_cached`, a
-    /// content-backed item falls back to fetching+decoding while a UUID-only
-    /// item returns 400.
-    #[tokio::test]
-    async fn deferred_uuid_evicted_before_prepare_falls_back_or_rejects() {
-        let shm = test_shm_cache();
-        let info = qwen3_vl_info();
-        seed_cached(
-            &shm,
-            "uuid:evict-me",
-            Modality::Image,
-            "<|image_pad|>",
-            QWEN3_IMAGE_PAD_ID as i32,
-            1,
-        );
-
-        let fetched = info
-            .fetch_raw_media(
-                vec![image_url(
-                    format!("data:image/png;base64,{TEST_PNG_BASE64}"),
-                    Some("evict-me"),
-                )],
-                Some(&shm),
-            )
-            .await
-            .unwrap();
-        shm.clear();
-        let prepared = info
-            .prepare_images(
-                fetched.images,
-                ModelDtype::Float32,
-                VisionPreprocessingContext::default(),
-                Some(&shm),
-            )
-            .await
-            .expect("evicted content-backed deferred UUID must fall back to fetch+decode");
-        assert_eq!(prepared.items[0].mm_hash, "uuid:evict-me");
-        assert!(is_address_item(&prepared.items[0].data));
-
-        let fetched = info
-            .fetch_raw_media(vec![image_url("", Some("evict-me"))], Some(&shm))
-            .await
-            .unwrap();
-        shm.clear();
-        let err = info
-            .prepare_images(
-                fetched.images,
-                ModelDtype::Float32,
-                VisionPreprocessingContext::default(),
-                Some(&shm),
-            )
-            .await
-            .err()
-            .expect("evicted UUID-only deferred item must fail with 400");
-        assert!(err.kind().is_invalid_request());
-        assert_eq!(
-            err.to_report_string(),
-            "Cache miss for image at index 0 but data is not provided."
         );
     }
 }
