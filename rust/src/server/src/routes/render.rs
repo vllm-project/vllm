@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use serde_json::Value;
@@ -18,8 +17,9 @@ use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_text::TextRequest;
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
-use crate::error::{ApiError, chat_submit_error, text_submit_error};
+use crate::error::{ApiError, chat_request_error, text_request_error};
 use crate::render::{RenderContext, RenderState};
+use crate::routes::health::HealthGenerateParams;
 use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
     validate_request as validate_generate_request,
@@ -34,6 +34,7 @@ use crate::utils::{resolve_request_context, unix_timestamp};
 pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/health_generate", get(health_generate))
         .route("/ping", get(health).post(health))
         .route("/v1/models", get(list_models))
         .route(
@@ -50,6 +51,15 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
 
 async fn health() -> StatusCode {
     StatusCode::OK
+}
+
+/// A render server has no engine, so it is ready whenever it is up; the query
+/// is still validated as on the serve router.
+async fn health_generate(
+    params: Result<Query<HealthGenerateParams>, QueryRejection>,
+) -> Result<StatusCode, ApiError> {
+    params?.0.timeout()?;
+    Ok(StatusCode::OK)
 }
 
 /// Base cards carry `max_model_len` and `root` = model path; LoRA cards carry
@@ -94,7 +104,7 @@ fn lower_render_request(
     let prepared = state
         .text_processor()
         .prepare(text_request)
-        .map_err(|error| text_submit_error("failed to prepare render request", error))?;
+        .map_err(|error| text_request_error("failed to prepare render request", error))?;
     let token_ids = prepared.generate_request.prompt_token_ids;
     let features = (prepared.generate_request.mm_features)
         .filter(|features| !features.is_empty())
@@ -178,7 +188,8 @@ pub(crate) async fn lower_chat_render_request<S: RenderContext>(
     let lora_resolution = state.resolve_model(requested_model).await;
     let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
 
-    let request_context = resolve_request_context(headers, body.request_id.as_deref())?;
+    let request_context =
+        resolve_request_context(headers, "chatcmpl-", body.request_id.as_deref())?;
 
     let chat_request = lower_chat_request(body, &lora_resolution, request_context)?;
     validate_max_output_tokens(
@@ -217,9 +228,9 @@ pub(crate) async fn render_chat<S: RenderContext>(
         .chat_processor()
         // The parallel samples of `n` are the generate request's to fan out;
         // its output grammar is the same for every sample.
-        .prepare(chat_request, NonZeroU32::MIN, state.text_processor())
+        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
         .await
-        .map_err(|error| chat_submit_error("failed to prepare render chat request", error))?
+        .map_err(|error| chat_request_error("failed to prepare render chat request", error))?
         .text_request;
     Ok(Json(lower_render_request(
         state.as_ref(),
@@ -248,7 +259,7 @@ pub(crate) async fn render_completion<S: RenderContext>(
     let stream = body.stream;
     let stream_options = body.stream_options.clone();
     let return_token_ids = body.return_token_ids;
-    let request_context = resolve_request_context(&headers, body.request_id.as_deref())?;
+    let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
     let text_requests =
         lower_completion_request(body, &lora_resolution, request_context, state.as_ref())?;
     for text_request in &text_requests {

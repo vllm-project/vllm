@@ -26,6 +26,7 @@ prost-types.workspace = true
 rmp-serde.workspace = true
 rmpv.workspace = true
 serde.workspace = true
+serde-json-fmt.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
@@ -52,8 +53,10 @@ vllm-chat.workspace = true
 vllm-engine-core-client.workspace = true
 vllm-llm.workspace = true
 vllm-metrics.workspace = true
+vllm-mm-cache.workspace = true
 vllm-proto.workspace = true
 vllm-text.workspace = true
+vllm-tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
