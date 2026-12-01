@@ -370,38 +370,35 @@ class Projector(nn.Module):
         image_grid_thw: torch.Tensor,
     ) -> torch.Tensor:
         m1, m2 = self.merge_kernel_size
-        if isinstance(image_features, (list, tuple)):
-            # Norm and MLP are per-token, so run them once over all images;
-            # only the 2x2 merge depends on each image's grid.
-            sizes = [image_feature.shape[0] for image_feature in image_features]
-            normed_features = self.pre_norm(torch.cat(image_features)).split(sizes)
-            merged_features = [
-                rearrange(
-                    image_feature,
-                    "(t h p1 w p2) d -> (t h w) (p1 p2 d)",
-                    t=t,
-                    h=h // m1,
-                    p1=m1,
-                    w=w // m2,
-                    p2=m2,
-                )
-                for image_feature, (t, h, w) in zip(normed_features, image_grid_thw)
-            ]
-            hidden_states, _ = self.linear_1(torch.cat(merged_features))
-            hidden_states = self.act(hidden_states)
-            hidden_states, _ = self.linear_2(hidden_states)
+        if not isinstance(image_features, (list, tuple)):
+            # Concatenated (N, d) vision tokens: split by grid first.
+            # A flat view(-1, self.hidden_size) packs tokens without
+            # image_grid_thw and cannot restore pre-merge leading dims.
+            flat = image_features.reshape(-1, image_features.shape[-1])
+            sizes = [int(t * h * w) for t, h, w in image_grid_thw.tolist()]
+            image_features = list(flat.split(sizes, dim=0))
 
-            return hidden_states.split([f.shape[0] for f in merged_features])
-
-        dims = image_features.shape[:-1]
-        dim = image_features.shape[-1]
-        image_features = image_features.view(np.prod(dims), dim)
-        hidden_states = self.pre_norm(image_features).view(-1, self.hidden_size)
-        hidden_states, _ = self.linear_1(hidden_states)
+        # Norm and MLP are per-token, so run them once over all images;
+        # only the spatial merge depends on each image's grid.
+        sizes = [image_feature.shape[0] for image_feature in image_features]
+        normed_features = self.pre_norm(torch.cat(image_features)).split(sizes)
+        merged_features = [
+            rearrange(
+                image_feature,
+                "(t h p1 w p2) d -> (t h w) (p1 p2 d)",
+                t=t,
+                h=h // m1,
+                p1=m1,
+                w=w // m2,
+                p2=m2,
+            )
+            for image_feature, (t, h, w) in zip(normed_features, image_grid_thw)
+        ]
+        hidden_states, _ = self.linear_1(torch.cat(merged_features))
         hidden_states = self.act(hidden_states)
         hidden_states, _ = self.linear_2(hidden_states)
 
-        return hidden_states.view(*dims, -1)
+        return hidden_states.split([f.shape[0] for f in merged_features])
 
 
 class PaddleOCRImagePixelInputs(TensorSchema):
