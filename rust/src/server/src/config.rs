@@ -41,6 +41,10 @@ pub const DEFAULT_REQUEST_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// Default upper bound on a request's `n`, like Python's `VLLM_MAX_N_SEQUENCES`.
 pub const DEFAULT_MAX_N_SEQUENCES: i64 = 16384;
 
+/// Default upper bound on the prompts in one completions request, like
+/// Python's `VLLM_MAX_COMPLETION_PROMPTS`.
+pub const DEFAULT_MAX_COMPLETION_PROMPTS: i64 = 1024;
+
 /// How the HTTP or gRPC server obtains its listening socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum HttpListenerMode {
@@ -111,6 +115,19 @@ pub struct ApiServerOptions {
     /// Upper bound on a request's `n` (`VLLM_MAX_N_SEQUENCES`, default 16384).
     #[educe(Default(expression = DEFAULT_MAX_N_SEQUENCES))]
     pub max_n_sequences: i64,
+    /// Upper bound on the prompts in one completions request
+    /// (`VLLM_MAX_COMPLETION_PROMPTS`, default 1024).
+    #[educe(Default(expression = DEFAULT_MAX_COMPLETION_PROMPTS))]
+    pub max_completion_prompts: i64,
+}
+
+/// The Decisions API read strategies the Rust frontend implements, named
+/// after Python's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum DecisionsReadStrategy {
+    /// Python's `NextTokenStrategy`: each question is one request, read from
+    /// the logprobs of the option labels as the reply's first token.
+    NextToken,
 }
 
 /// Which generated outputs to log, like Python's `--enable-log-outputs` and
@@ -381,6 +398,9 @@ pub struct ServerConfig {
     /// Server-default chat template override, as a file path or inline
     /// template.
     pub chat_template: Option<String>,
+    /// How `/v1/decisions` reads the model, the strategy Python's
+    /// `select_read_strategy` picks for it. Without one, it answers 501.
+    pub decisions_read_strategy: Option<DecisionsReadStrategy>,
     /// Server-default keyword arguments merged into every chat-template render.
     pub default_chat_template_kwargs: Option<HashMap<String, Value>>,
     /// Server-side rewrites of the request's typed reasoning effort.
