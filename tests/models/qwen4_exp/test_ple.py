@@ -95,24 +95,53 @@ from vllm.v1.kv_cache_interface import MambaSpec
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("full_graph", [False, True])
 @pytest.mark.parametrize(
-    "query_lens,drafts,spec_rows,non_spec_rows,token_order",
+    "query_lens,device_query_lens,drafts,spec_rows,non_spec_rows,token_order",
     [
-        pytest.param([4, 2, 0], [3, 1, -1], [0, 1], [], None, id="spec-padding"),
+        pytest.param([4, 2, 0], None, [3, 1, -1], [0, 1], [], None, id="spec-padding"),
         pytest.param(
             [3, 1, 2, 5, 0],
+            None,
             [2, -1, 1, -1, -1],
             [0, 2],
             [1, 3],
             [0, 1, 2, 4, 5, 3, 6, 7, 8, 9, 10],
             id="mixed-padding",
         ),
-        pytest.param([1, 5], [-1, -1], [], [0, 1], None, id="non-spec"),
+        pytest.param([1, 5], None, [-1, -1], [], [0, 1], None, id="non-spec"),
+        # Adaptive verification trims drafts on device only.
+        pytest.param(
+            [3, 3, 3, 0],
+            [1, 4, 4, 0],
+            [2, 2, 2, -1],
+            [0, 1, 2],
+            [],
+            None,
+            id="adaptive-spec-padding",
+        ),
+        pytest.param(
+            [3, 1, 3, 5],
+            [1, 1, 5, 5],
+            [2, -1, 2, -1],
+            [0, 2],
+            [1, 3],
+            [0, 2, 3, 4, 5, 6, 1, 7, 8, 9, 10, 11],
+            id="adaptive-mixed",
+        ),
     ],
 )
 def test_ple_metadata_preserves_request_and_token_order(
-    device, full_graph, query_lens, drafts, spec_rows, non_spec_rows, token_order
+    device,
+    full_graph,
+    query_lens,
+    device_query_lens,
+    drafts,
+    spec_rows,
+    non_spec_rows,
+    token_order,
 ):
-    """Preserve state routing, acceptance and prefill offsets without GPU sync."""
+    """Preserve state routing, acceptance and prefill offsets without GPU sync.
+    Spec rows follow the device query lengths, which adaptive verification can
+    trim below the CPU ones."""
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = torch.device(device)
@@ -137,6 +166,11 @@ def test_ple_metadata_preserves_request_and_token_order(
         device,
         arange_block_indices=True,
     )
+    if device_query_lens is not None:
+        assert sum(device_query_lens) == sum(query_lens)
+        query_start_loc = torch.tensor([0, *accumulate(device_query_lens)])
+        common = common.replace(query_start_loc=query_start_loc.int().to(device))
+    device_query_lens = device_query_lens or query_lens
     common.is_prefilling = torch.tensor(
         [q > 1 and d < 0 for q, d in zip(query_lens, drafts)]
     )
@@ -179,7 +213,7 @@ def test_ple_metadata_preserves_request_and_token_order(
         )
         check(
             metadata.spec_query_start_loc[: len(spec_rows) + 1],
-            [0, *accumulate(query_lens[i] for i in spec_rows)],
+            [0, *accumulate(device_query_lens[i] for i in spec_rows)],
         )
         if full_graph and not non_spec_rows:
             check(metadata.spec_state_indices_tensor[len(spec_rows) :], [NULL_BLOCK_ID])
