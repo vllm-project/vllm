@@ -21,6 +21,7 @@ from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core_client import DPLBAsyncMPClient
+from vllm.v1.engine.exceptions import EngineSleepingError
 from vllm.v1.metrics.loggers import StatLoggerBase
 from vllm.v1.metrics.stats import IterationStats, MultiModalCacheStats, SchedulerStats
 
@@ -68,7 +69,7 @@ async def generate(
     "model",
     [
         "ibm-research/PowerMoE-3b",
-        "vllm-project/tiny-random-LlamaForCausalLM",
+        "vllm/tiny-random-LlamaForCausalLM",
     ],
 )
 @pytest.mark.parametrize(
@@ -129,22 +130,32 @@ async def test_load(
         )
         after.callback(engine.shutdown)
 
-        # A ready first rank must not hide a paused peer from the API server.
-        core_client = engine.engine_core
-        assert isinstance(core_client, DPLBAsyncMPClient)
-        paused_engine = core_client.core_engines[-1]
-        await core_client._call_utility_async(
-            "pause_scheduler", "abort", False, engine=paused_engine
-        )
-        try:
-            readiness = await core_client.call_utility_all_async("check_ready")
-            assert readiness == [True] * (DP_SIZE - 1) + [False]
-            assert not await engine.check_health_gpu()
-        finally:
-            await core_client._call_utility_async(
-                "resume_scheduler", engine=paused_engine
-            )
-        assert await engine.check_health_gpu()
+        # Dense ranks can pause independently. MoE DP pause requires all ranks.
+        if not engine.model_config.is_moe:
+            core_client = engine.engine_core
+            assert isinstance(core_client, DPLBAsyncMPClient)
+            paused_engine = core_client.core_engines[-1]
+            try:
+                await asyncio.wait_for(
+                    core_client._call_utility_async(
+                        "pause_scheduler", "abort", False, engine=paused_engine
+                    ),
+                    timeout=30,
+                )
+                with pytest.raises(EngineSleepingError) as exc_info:
+                    await engine.check_health_generate(30)
+                assert exc_info.value.details["engine_ranks"] == [
+                    int.from_bytes(paused_engine, "little")
+                ]
+                assert not await engine.check_health_gpu()
+            finally:
+                await asyncio.wait_for(
+                    core_client._call_utility_async(
+                        "resume_scheduler", engine=paused_engine
+                    ),
+                    timeout=30,
+                )
+            assert await engine.check_health_gpu()
 
         # The first request an engine serves pays a few hundred milliseconds of
         # one-off setup, and while it does the engine holds the requests already
@@ -289,7 +300,7 @@ async def test_dp_prefill_schedule_interval(prefill_schedule_interval: int):
 # When expert_parallel=False: uses non-MoE model (DP replicas as separate engines).
 # When expert_parallel=True: uses MoE model + EP (DPEngineCoreProc, sync pause path).
 
-DP_PAUSE_MODEL = "vllm-project/tiny-random-LlamaForCausalLM"
+DP_PAUSE_MODEL = "vllm/tiny-random-LlamaForCausalLM"
 DP_PAUSE_MODEL_MOE = "ibm-research/PowerMoE-3b"
 DP_PAUSE_PROMPT = "This is a test of data parallel pause"
 
