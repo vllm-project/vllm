@@ -681,6 +681,40 @@ class TestLoadWeightsExpertMapping:
             )
         ]
 
+    @pytest.mark.parametrize(
+        "projs,gate_up,w13_shards",
+        [
+            (("gate_proj", "down_proj", "up_proj"), "gate_up_proj", ("w1", "w3")),
+            (("up_proj", "down_proj", None), "up_proj", ("w1",)),
+        ],
+    )
+    def test_stacked_input_scales_load_into_input_scale_params(
+        self, projs, gate_up, w13_shards
+    ):
+        is_gated = projs[2] is not None
+        mapping = self._mapping(projs, is_gated=is_gated)
+        w13_scale = torch.arange(16 * len(w13_shards), dtype=torch.float32).reshape(
+            16, len(w13_shards), 1
+        )
+        w2_scale = torch.arange(16, dtype=torch.float32).reshape(16, 1, 1) + 100
+        calls = self._load(
+            mapping,
+            [
+                (f"{gate_up}_input_scale", w13_scale),
+                ("down_proj_input_scale", w2_scale),
+            ],
+            "input_scale",
+            is_gated=is_gated,
+        )
+        expected = [
+            ("w13_input_scale", shard, expert, w13_scale[expert, chunk : chunk + 1])
+            for chunk, shard in enumerate(w13_shards)
+            for expert in range(16)
+        ] + [("w2_input_scale", "w2", expert, w2_scale[expert]) for expert in range(16)]
+        assert [call[:3] for call in calls] == [entry[:3] for entry in expected]
+        for call, entry in zip(calls, expected):
+            torch.testing.assert_close(call[3], entry[3], rtol=0, atol=0)
+
     def test_gated_mapping_with_unknown_names_warns_and_skips_fused(self, caplog_vllm):
         mapping = self._mapping(("fc1", "fc2", "fc3"))
         assert "Unexpected gate/up projection names: fc1, fc3" in caplog_vllm.text
@@ -752,9 +786,13 @@ class TestLoadWeightsExpertMapping:
             torch.testing.assert_close(call[3], tensor, rtol=0, atol=0)
 
     def test_fused_weights_stop_after_first_matching_run(self):
-        mapping = self._mapping()
+        gate, up, down = [
+            entry
+            for entry in self._mapping()
+            if entry[1] in ("experts.gate_up_proj", "experts.down_proj")
+        ]
         calls = self._load(
-            [mapping[0], mapping[2], mapping[1]],
+            [gate, down, up],
             [("gate_up_proj", torch.ones(2, 4, 3))],
         )
         assert [call[:3] for call in calls] == [
